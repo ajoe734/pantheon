@@ -1862,7 +1862,8 @@ def test_taifex_ssf_csv_with_bom_decodes_as_utf8_sig() -> None:
 def test_taifex_ssf_rows_need_a_unit_and_a_numeric_settlement() -> None:
     payload = _ssf_payload()
     payload["stockLists"] = {}
-    assert _tw_official.TaifexDerivativesChipAdapter().normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts") == ()
+    with pytest.raises(SourceEvidenceError, match="stockLists"):
+        _tw_official.TaifexDerivativesChipAdapter().normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts")
     payload = _ssf_payload()
     payload["DailyMarketReportFut"] = [
         {**row, "SettlementPrice": "NULL"} for row in payload["DailyMarketReportFut"]
@@ -1933,11 +1934,68 @@ def test_taifex_ssf_completeness_fields_and_tombstone_requires_market_date() -> 
             {**r, "Date": ""} for r in payload["DailyMarketReportFut"]
         ],
     }
-    with pytest.raises(SourceEvidenceError, match="no single-stock futures regular-session row|missing authoritative market date"):
+    with pytest.raises(SourceEvidenceError, match="no single-stock futures regular-session row|missing authoritative market date|missing/invalid Date"):
         adapter.normalized_rows_from_payload(
             bad_market, dataset="taifex_ssf_contracts", contracts=["2317"],
             trade_date="2026-11-06", available_time="2026-11-06T17:00:00Z",
         )
+
+
+def test_taifex_ssf_rejects_join_field_and_html_failures_and_isolates_tombstone_date() -> None:
+    """Codex2 R1 Finding 2: missing stockLists entry, missing SettlementPrice, error HTML, and TX after-hours date."""
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+
+    def _build_21() -> dict:
+        codes = [str(2000 + i) for i in range(21)]
+        p: dict = {
+            "SingleStockFuturesMargining": [], "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": [], "FinalSettlementPriceSSF": [], "stockLists": {},
+        }
+        for i, code in enumerate(codes):
+            fam = "A" + chr(ord("A") + i)
+            p["stockLists"][fam] = {"unit": 2000, "underlying_code": code}
+            p["SingleStockFuturesMargining"].append({
+                "Contract": fam + "F", "UnderlyingSecurityCode": code, "Date": "20261224",
+            })
+            for m in range(1, 6):
+                p["DailyMarketReportFut"].append({
+                    "Date": "20261224", "Contract": fam + "F", "ContractMonth(Week)": f"20270{m}",
+                    "TradingSession": "一般", "SettlementPrice": "123",
+                })
+        return p
+
+    codes_21 = [str(2000 + i) for i in range(21)]
+    p_no_au = _build_21()
+    del p_no_au["stockLists"]["AU"]
+    with pytest.raises(SourceEvidenceError, match="stockLists"):
+        adapter.normalized_rows_from_payload(p_no_au, dataset="taifex_ssf_contracts", contracts=codes_21)
+    p_no_sp = _build_21()
+    for row in p_no_sp["DailyMarketReportFut"][-5:]:
+        row.pop("SettlementPrice")
+    with pytest.raises(SourceEvidenceError, match="SettlementPrice"):
+        adapter.normalized_rows_from_payload(p_no_sp, dataset="taifex_ssf_contracts", contracts=codes_21)
+    p_html = _build_21()
+    p_html["stockLists"] = "<html><body>Error</body></html>"
+    with pytest.raises(SourceEvidenceError, match="stockLists"):
+        adapter.normalized_rows_from_payload(p_html, dataset="taifex_ssf_contracts", contracts=codes_21)
+    p_tomb = {
+        "SingleStockFuturesMargining": [],
+        "SingleStockFuturesETFMargining": [],
+        "FinalSettlementPriceSSF": [],
+        "stockLists": {"AA": {"unit": 2000, "underlying_code": "2330"}},
+        "DailyMarketReportFut": [
+            {"Date": "20261223", "Contract": "AAF", "ContractMonth(Week)": "202701", "TradingSession": "一般", "SettlementPrice": "123"},
+            {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "盤後", "SettlementPrice": "23000"},
+        ],
+    }
+    tomb, = adapter.normalized_rows_from_payload(p_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
+    assert tomb["tombstone"] is True and tomb["date"] == tomb["snapshot_market_date"] == "2026-12-23"
+    assert tomb["snapshot_empty_underlyings"] == ["2330"]
+    assert tomb["snapshot_contract_underlyings"] == {}
+    p_miss_mkt = _build_21()
+    p_miss_mkt["DailyMarketReportFut"] = [r for r in p_miss_mkt["DailyMarketReportFut"] if r["Contract"] != "AUF"]
+    with pytest.raises(SourceEvidenceError, match="2020"):
+        adapter.normalized_rows_from_payload(p_miss_mkt, dataset="taifex_ssf_contracts", contracts=codes_21)
 
 
 def test_taifex_ssf_rejects_a_non_mapping_payload() -> None:
@@ -3323,7 +3381,7 @@ def _synthetic_ssf_payload(underlyings: Sequence[str], months: Sequence[str], *,
         "SingleStockFuturesETFMargining": [],
         "DailyMarketReportFut": market if market else [{
             "Date": trade_date,
-            "Contract": "ZZF",
+            "Contract": _code(0),
             "ContractMonth(Week)": months[0],
             "TradingSession": "一般",
             "SettlementPrice": "100",

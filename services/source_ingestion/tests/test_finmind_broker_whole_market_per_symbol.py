@@ -443,3 +443,32 @@ def test_prelease_probe_uses_governed_saturday_session_and_oldest_pending(
     assert out["trade_date"] == expected_day and out["passed"] is expected_passed, out
     after = {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
     assert before == after
+
+
+def test_whole_market_rejects_missing_or_stale_row_dates(tmp_path):
+    """Codex2 R1 Finding 5: broker whole-market path must not treat missing/stale date rows as today's data."""
+    class MissingDateFetcher(fm.FinMindLiveFetcher):
+        def __init__(self, row_date):
+            super().__init__()
+            self.row_date = row_date
+            self.calls = []
+
+        def resolve_token(self):
+            return TOKEN
+
+        def fetch_broker_report(self, symbol, day):
+            self.calls.append((symbol, day))
+            buy_row = {"stock_id": symbol, "securities_trader": "甲", "buy": 1000, "sell": 0}
+            sell_row = {"stock_id": symbol, "securities_trader": "乙", "buy": 0, "sell": 1000}
+            if self.row_date is not None:
+                buy_row["date"] = sell_row["date"] = self.row_date
+            return {"status": 200, "data": [buy_row, sell_row]}, {"http_status": 200}
+
+    for bad_date in (None, "2026-11-27"):
+        root = tmp_path / ("missing" if bad_date is None else "stale")
+        f1 = MissingDateFetcher(bad_date)
+        r1 = run(root, f1, {"1101", "2330"}, max_requests=2)
+        assert r1["status"] == "partial" and r1["symbols_done"] == 0, (bad_date, r1)
+        f2 = MissingDateFetcher(bad_date)
+        r2 = run(root, f2, {"1101", "2330"}, max_requests=2)
+        assert r2["status"] != "already_complete" and len(f2.calls) == 2, (bad_date, r2)

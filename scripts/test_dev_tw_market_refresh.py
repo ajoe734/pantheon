@@ -467,6 +467,7 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                         "dataset": rule.get("dataset"),
                         "contracts": contracts,
                         "symbols": contracts,
+                        **({"run_date": body.get("run_date")} if body.get("run_date") else {}),
                     },
                 })
             if state_file and state_file.exists():
@@ -1445,8 +1446,9 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
     ssf_meta = (
         {
             "underlying_code": "2330",
+            "contract_id": "ssf:CDF:202611",
             "normalized_row": {
-                "date": session, "underlying_code": "2330",
+                "date": session, "underlying_code": "2330", "contract_id": "ssf:CDF:202611",
                 "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"],
                 "snapshot_observed_underlyings": ["2317", "2330"], "snapshot_empty_underlyings": [],
                 "snapshot_contract_ids": ["ssf:CDF:202611", "ssf:DHF:202611"],
@@ -1472,12 +1474,20 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
 
 
 def _preflight_broker_coverage(session="2026-11-12", covered=("2330", "2317"), missing=()):
-    return [{
-        "connector_id": CHIP_PROFILES[1][0],
-        "metadata": {"refresh_coverage": {
-            "trade_date": session, "covered_symbols": list(covered), "missing_symbols": list(missing),
-        }},
-    }]
+    return [
+        {
+            "connector_id": CHIP_PROFILES[1][0],
+            "source_id": f"finmind-broker-top:{sym}:{session}:buy:pf",
+            "metadata": {
+                "symbol": sym,
+                "trade_date": session,
+                "refresh_coverage": {
+                    "trade_date": session, "covered_symbols": list(covered), "missing_symbols": list(missing),
+                },
+            },
+        }
+        for sym in covered
+    ]
 
 
 @pytest.mark.parametrize("profile", CHIP_PROFILES)
@@ -3153,17 +3163,23 @@ def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforc
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc123",
                 "status": "normalized",
                 "metadata": {
-                    # Verifier binds to the latest published session at deploy start (real clock).
-                    "date": (ssf_day := _latest_closed_taipei_session(datetime.now(timezone.utc))),
+                    # Verifier binds to the same pinned preflight clock (2026-11-06T08:00:00Z -> published 2026-11-05).
+                    "date": (ssf_day := "2026-11-05"),
+                    "price_date": ssf_day,
                     "underlying_code": "2330",
+                    "contract": "QFF",
+                    "contract_month": "202611",
+                    "contract_id": "ssf:QFF:202611",
                     "dataset": "taifex_ssf_contracts",
                     "schema_hash": "tw_taifex_ssf_contracts.v1",
                     "normalized_row": {
-                        "date": ssf_day, "underlying_code": "2330",
+                        "date": ssf_day, "price_date": ssf_day, "underlying_code": "2330",
+                        "contract": "QFF", "contract_month": "202611", "contract_id": "ssf:QFF:202611",
                         "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
                         "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
                         "snapshot_contract_ids": ["ssf:QFF:202611"],
                         "snapshot_record_count": 1, "snapshot_market_date": ssf_day,
+                        "raw_market_row": {"Date": ssf_day.replace("-", "")},
                     },
                 },
                 "provenance": {
@@ -3791,6 +3807,9 @@ def _run_embedded_readback_verifier(
     symbols: str = "2330.TW",
     freshness_payload: dict | None = None,
     normalized_count: int | None = None,
+    selected_at: str | None = None,
+    receipt_at_override: str | None = None,
+    source_id: str | None = None,
 ) -> Any:
     script = _deploy_script_text()
     start = script.index("<<'PY'\nimport json\nimport math\n", script.index("verify_bounded_source_refresh_readback() {"))
@@ -3807,6 +3826,7 @@ def _run_embedded_readback_verifier(
             **nr,
             **({"date": d} if d else {}),
             **({"underlying_code": u} if u else {}),
+            **({"contract_id": "ssf:QFF:202611"} if u else {}),
             "snapshot_scope_mode": "scoped",
             "snapshot_scope": [u] if u else [],
             "snapshot_observed_underlyings": [u] if u else [],
@@ -3818,24 +3838,29 @@ def _run_embedded_readback_verifier(
     rec_count = normalized_count if normalized_count is not None else (
         int(nr["snapshot_record_count"]) if isinstance(nr.get("snapshot_record_count"), int) else 1
     )
-    receipt_at = (datetime.fromisoformat(started.replace("Z", "+00:00")) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt_at = receipt_at_override or (datetime.fromisoformat(started.replace("Z", "+00:00")) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     receipts = {"receipts": [{
         "connector_id": "tw-taifex-futures-options-chip", "status": "completed", "typed_failure": None,
         "source_timestamp": "2026-11-12T07:15:00Z", "source_timestamp_status": "valid",
         "created_at": receipt_at, "finished_at": receipt_at, "ingest_run_id": run,
         "normalized_count": rec_count,
     }]}
+    eff_sid = source_id or ("tw-taifex:taifex_ssf_contracts:QFF:202611:abc" if not has_snap else "tw-taifex:taifex_ssf_contracts:AAF:202701:abc")
     readback = {"connectors": [{
         "connector_id": "tw-taifex-futures-options-chip",
         "freshness": {**(freshness_payload or {}), "latest_receipt": {"ingest_run_id": run, "normalized_count": rec_count}, "source_timestamp_status": "valid"},
         "latest_source_record": {
-            "source_id": "tw-taifex:taifex_ssf_contracts:CDF:202611:abc", "status": "normalized",
+            "source_id": eff_sid, "status": "normalized",
             "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},
             "provenance": {"source_ingest_run_id": run, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }]}
     for name, payload in (("receipts", receipts), ("readback", readback), ("projection", {})):
+        tmp_path.mkdir(parents=True, exist_ok=True)
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    env = {"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}
+    if selected_at is not None:
+        env["SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT"] = selected_at
     return _exec_embedded_python(
         body,
         [
@@ -3847,7 +3872,7 @@ def _run_embedded_readback_verifier(
             symbols,
             "taifex_ssf_contracts",
         ],
-        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        env=env,
         label="verify",
     )
 
@@ -4283,17 +4308,17 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
     fm_records = {
         "source_records": [
             {
-                "source_id": "finmind-broker-top:0050:2026-11-18:sell:f2fb94ce10285c6c",
+                "source_id": f"finmind-broker-top:{sym}:2026-11-18:sell:f2fb94ce10285c6c",
                 "connector_id": "tw-finmind-broker-daily-report",
                 "source_type": "market",
-                "title": "FinMind broker top sell 0050 2026-11-18 #3 群益",
-                "content_ref": "finmind://broker-top/0050/2026-11-18/sell/3",
+                "title": f"FinMind broker top sell {sym} 2026-11-18 #3 群益",
+                "content_ref": f"finmind://broker-top/{sym}/2026-11-18/sell/3",
                 "status": "normalized",
                 "trace_id": "active-universe-tw-finmind-broker-daily-report-2026-11-18",
                 "created_at": "2026-11-18T23:41:43Z",
                 "metadata": {
                     "dataset": "tw_broker_top",
-                    "symbol": "0050",
+                    "symbol": sym,
                     "trade_date": "2026-11-18",
                     "source_ingest_run_id": "ingest-78b81ff0f04d",
                     "refresh_coverage": {
@@ -4305,6 +4330,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
                     },
                 },
             }
+            for sym in ("2330", "2317", "0050")
         ]
     }
     (tmp_path / "fm_receipts.json").write_text(json.dumps(fm_receipts), encoding="utf-8")
@@ -7378,6 +7404,8 @@ def _chip_readback_record(
         is_tomb = bool((meta_extra or {}).get("tombstone"))
         meta["provider_listed_count"] = 1 if is_tomb else 2
         meta["underlying_code"] = "" if is_tomb else "2330"
+        if not is_tomb:
+            meta["contract_id"] = "ssf:CDF:202611"
         meta["snapshot_scope_mode"] = "scoped"
         meta["snapshot_scope"] = ["2317", "2330"]
         meta["snapshot_observed_underlyings"] = [] if is_tomb else ["2317", "2330"]
@@ -7404,13 +7432,18 @@ def _chip_readback_record(
     }
     if freshness_extra:
         freshness.update(freshness_extra)
+    sid = (
+        f"{prefix}:{ds}:::{session}" if cid == "tw-taifex-futures-options-chip" and (meta_extra or {}).get("tombstone")
+        else f"{prefix}:{ds}:CDF:202611:{session}" if cid == "tw-taifex-futures-options-chip"
+        else f"{prefix}:{ds}:{venue}:2330:{session}"
+    )
     return {
         "connectors": [
             {
                 "connector_id": cid,
                 "freshness": freshness,
                 "latest_source_record": {
-                    "source_id": f"{prefix}:{ds}:{venue}:2330:{session}",
+                    "source_id": sid,
                     "status": "normalized",
                     "metadata": meta,
                     "provenance": prov,
@@ -8170,7 +8203,7 @@ def test_ssf_roundtrip_full_scope_single_job_and_no_truncation(tmp_path: Path) -
         return {
             "SingleStockFuturesMargining": margins,
             "SingleStockFuturesETFMargining": [],
-            "DailyMarketReportFut": market or [{"Date": "20261224", "Contract": "ZZF", "ContractMonth(Week)": months[0], "TradingSession": "一般", "SettlementPrice": "100", "Volume": "1", "OpenInterest": "1"}],
+            "DailyMarketReportFut": market or [{"Date": "20261224", "Contract": "AAF", "ContractMonth(Week)": months[0], "TradingSession": "一般", "SettlementPrice": "100", "Volume": "1", "OpenInterest": "1"}],
             "FinalSettlementPriceSSF": [],
             "stockLists": units,
         }
@@ -8423,15 +8456,16 @@ def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path
         meta = {"date": top_date, "underlying_code": nr.get("underlying_code", ""), "normalized_row": nr}
         vdir = tmp_path / label
         vdir.mkdir()
+        sid = f"tw-taifex:{ds}:QFF:202701:abc"
         proc = _run_embedded_readback_verifier(
             vdir, started=started_iso, record_meta=meta, symbols=symbols_csv,
-            freshness_payload={"last_success_at": finished_iso}, normalized_count=stored,
+            freshness_payload={"last_success_at": finished_iso}, normalized_count=stored, source_id=sid,
         )
         rb = {"connectors": [{
             "connector_id": cid,
             "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": stored}, "source_timestamp_status": "valid", "status": "fresh"},
             "latest_source_record": {
-                "source_id": f"tw-taifex:{ds}:AAF:202701:abc", "status": "normalized",
+                "source_id": sid, "status": "normalized",
                 "metadata": {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},
                 "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1"},
             },
@@ -8460,7 +8494,8 @@ def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path
     }, 100, expect_ok=False)
     # Valid mixed coverage (2330 has 1 contract, 2317 legitimately empty).
     _check("mixed_ok", "2330.TW,2317.TW", {
-        "date": "2026-12-24", "underlying_code": "2330", "snapshot_scope_mode": "scoped",
+        "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+        "snapshot_scope_mode": "scoped",
         "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2330"],
         "snapshot_empty_underlyings": ["2317"], "snapshot_contract_ids": ["ssf:QFF:202701"],
         "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
@@ -8492,13 +8527,15 @@ def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path
 
 
 def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Count exact worst-case external requests through real IngestionScheduler(max_attempts=2)."""
+    """Count exact worst-case external requests routed through SourceProvisioningReconciler._fetch_for_requirement."""
     from collections import Counter
+    from types import SimpleNamespace
     from services.foundation import DeadLetterQueue
-    from services.source_ingestion.configured import ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore
+    from services.source_ingestion import finmind_broker_backfill as fbb
+    from services.source_ingestion.configured import ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
     from services.source_ingestion.connectors import finmind_taiwan, taiwan_official
     from services.source_ingestion.ingest_manager import IngestManager
-    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
     from services.source_ingestion.scheduler import IngestionScheduler, JsonlIngestScheduleStore
 
     monkeypatch.setattr(taiwan_official.time, "sleep", lambda _: None)
@@ -8523,8 +8560,25 @@ def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatc
         )
         assert res.run.status == "failed", (label, res.run.status)
 
-    # 1. Single-endpoint TAIFEX PutCallRatio & TWSE MI_MARGN: 1 endpoint x 3 official x 2 scheduler = 6.
-    for cid, ds in (("tw-taifex-put-call", "taifex_options_chip"), ("tw-official-twse-margin-balances", "tw_margin_short_balance")):
+    rec_dir = tmp_path / "reconciler"
+    rec_dir.mkdir()
+    reconciler = SourceProvisioningReconciler(
+        manager=IngestManager(),
+        connector_store=JsonlConfiguredConnectorStore(rec_dir / "c.jsonl"),
+        schedule_store=JsonlConnectorScheduleStore(rec_dir / "s.jsonl"),
+    )
+
+    # 1. All 6 single-endpoint catch-up profiles routed through _fetch_for_requirement: 6 x (1 x 3 x 2) = 36.
+    single_profiles = (
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance"),
+        ("tw-official-tpex-margin-balances", "tw_margin_short_balance"),
+        ("tw-official-tpex-institutional-flow", "tw_institutional_flow"),
+        ("tw-taifex-institutional-positions", "taifex_futures_chip"),
+        ("tw-taifex-put-call", "taifex_options_chip"),
+        ("tw-taifex-tx-daily", "taifex_tx_daily"),
+    )
+    single_total = 0
+    for cid, ds in single_profiles:
         calls = Counter()
 
         def _timeout(req, **kw):
@@ -8533,10 +8587,15 @@ def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatc
 
         monkeypatch.setattr(taiwan_official, "open_external_url", _timeout)
         prov = chip_profile_provider(cid)
-        _run_scheduler_count(cid, prov.connector(), prov.fetch_config(), {"dataset": ds})
+        routed_fetch = reconciler._fetch_for_requirement(
+            prov.fetch_config(), connector_id=cid, requirement=SimpleNamespace(dataset=ds),
+        )
+        _run_scheduler_count(cid, prov.connector(), routed_fetch, {"dataset": ds})
         assert sum(calls.values()) == 6 and len(calls) == 1, (cid, dict(calls))
+        single_total += sum(calls.values())
+    assert single_total == 36
 
-    # 2. TAIFEX SSF: 4 OpenAPI tables succeed on 3rd attempt, stockLists times out all 3 -> 5 x 3 x 2 = 30.
+    # 2. TAIFEX SSF routed through _fetch_for_requirement: 5 endpoints x 3 official x 2 scheduler = 30 (combined 66).
     ssf_calls = Counter()
     ok_ssf_body = {
         "SingleStockFuturesMargining": b'[{"Contract":"AAF","UnderlyingSecurityCode":"2330","Date":"20261224"}]',
@@ -8557,8 +8616,13 @@ def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatc
     ssf_prov = taiwan_official.TaifexDerivativesChipAdapter(
         connector_id="tw-taifex-futures-options-chip", dataset="taifex_ssf_contracts", contracts=("2330",), max_records=5000,
     )
-    _run_scheduler_count("ssf", ssf_prov.connector(), ssf_prov.fetch_config(), {"dataset": "taifex_ssf_contracts", "contracts": ["2330"]})
+    ssf_fetch = reconciler._fetch_for_requirement(
+        ssf_prov.fetch_config(), connector_id="tw-taifex-futures-options-chip",
+        requirement=SimpleNamespace(dataset="taifex_ssf_contracts"),
+    )
+    _run_scheduler_count("ssf", ssf_prov.connector(), ssf_fetch, {"dataset": "taifex_ssf_contracts", "contracts": ["2330"]})
     assert len(ssf_calls) == 5 and set(ssf_calls.values()) == {6} and sum(ssf_calls.values()) == 30, dict(ssf_calls)
+    assert single_total + sum(ssf_calls.values()) == 66
 
     # 3. FinMind broker general scheduler path: 25 symbols x 1 x 2 scheduler attempts = 50.
     fm_calls: list[str] = []
@@ -8578,3 +8642,326 @@ def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatc
         {"dataset": "tw_broker_top", "symbols": fm_syms, "run_date": "2026-12-24"},
     )
     assert len(fm_calls) == 50, len(fm_calls)
+
+    # 4. FinMind broker whole-market per-symbol offline simulation (fake clock): 480s->297<=320, 2400s->1577<=1600.
+    class _FakeClock:
+        def __init__(self):
+            self.t = 0.0
+        def now(self):
+            return datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc) + timedelta(seconds=self.t)
+        def monotonic(self):
+            return self.t
+        def sleep(self, s):
+            self.t += s
+
+    class _CountingFetcher(finmind_taiwan.FinMindLiveFetcher):
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+        def resolve_token(self):
+            return "offline-test-token"
+        def fetch_broker_report(self, symbol: str, day: str):
+            self.count += 1
+            return {"status": 200, "data": [
+                {"stock_id": symbol, "date": day, "securities_trader": "甲", "buy": 1000, "sell": 0},
+                {"stock_id": symbol, "date": day, "securities_trader": "乙", "buy": 0, "sell": 1000},
+            ]}, {"http_status": 200}
+
+    universe = {f"{1101 + i}" for i in range(2000)}
+    for wall, ceiling in ((480.0, 320), (2400.0, 1600)):
+        clk = _FakeClock()
+        f = _CountingFetcher()
+        monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / f"wm_budget_{int(wall)}"))
+        res = fbb.run_whole_market_session(
+            market_data_root=tmp_path / f"wm_{int(wall)}", trade_date="2026-12-24", fetcher=f,
+            expected_symbols=universe, now=clk.now, monotonic=clk.monotonic, sleep=clk.sleep,
+            max_wall_seconds=wall,
+        )
+        assert res["requests_made"] == f.count <= ceiling, (wall, res["requests_made"], ceiling)
+
+
+def test_r1_cross_boundary_session_selection_clock_propagation(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 1: preflight at 12/25 06:49:59 vs refresh_started_at 06:50:00 keeps 2026-12-23."""
+    script = _deploy_script_text()
+    prepare_body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    selected_at = "2026-12-24T22:49:59Z"  # 2026-12-25 06:49:59+08:00
+    started_at = "2026-12-24T22:50:00Z"   # 2026-12-25 06:50:00+08:00 (past 06:50 boundary!)
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    pf = _run_preflight_script(
+        False, datetime.fromisoformat(selected_at), snap,
+        profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback={"connectors": []}, active_symbols="2330.TW",
+    )
+    assert (pf["status"], pf["session_date"]) == ("proceed", "2026-12-23"), pf
+
+    for server_run_date, expect_ok in (("2026-12-23", True), ("2026-12-24", False)):
+        posted = []
+        def _urlopen(req, *, timeout=30.0, _rd=server_run_date):
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
+            resp = MagicMock()
+            if req.full_url.endswith("/active-universe/schedule"):
+                payload = {"enqueued_items": [{"connector_id": "tw-taifex-futures-options-chip", "job_parameters": {"dataset": "taifex_ssf_contracts", "contracts": ["2330"], "run_date": _rd}}]}
+                resp.__enter__.return_value.read.return_value = json.dumps(payload).encode("utf-8")
+            else:
+                resp.__enter__.return_value.read.return_value = b"{}"
+            return resp
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, ["tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW"],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t", "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": selected_at},
+                label="r1-prepare-cross", fixed_now=started_at,
+            )
+        sched_post = next(p["body"] for p in posted if p["path"].endswith("/active-universe/schedule"))
+        assert sched_post["run_date"] == "2026-12-23"
+        assert (proc.returncode == 0) is expect_ok, (server_run_date, proc.stderr)
+
+    # Shell wiring check: run extracted bounded-refresh clock flow with stub date advancing 06:49:59 -> 06:50:00.
+    assert 'local bounded_session_selected_at="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${PANTHEON_REFRESH_PREFLIGHT_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}}"' in script
+    assert '-e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at}"' in script
+    fn_start = script.index("execute_bounded_source_refresh_entrypoint() {")
+    fn_end = script.index("\nassert_bff_source_sha() {", fn_start)
+    shell_log = tmp_path / "clock_trace.log"
+    clock_state = tmp_path / "clock_count"
+    clock_state.write_text("0", encoding="utf-8")
+    harness = f"""set -euo pipefail
+export SOURCE_INGEST_BOUNDED_CONNECTOR_ID="tw-taifex-futures-options-chip"
+export SOURCE_INGEST_BOUNDED_DATASET="taifex_ssf_contracts"
+export SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="30"
+export SOURCE_INGEST_API_URL="http://127.0.0.1:18097"
+export PANTHEON_DEV_COMPOSE_PROFILES="source-ingest-scheduler"
+export GIT_SHA="gitsha1"
+LOG="{shell_log}"
+CFILE="{clock_state}"
+date() {{
+  if [[ "${{1:-}}" == "-u" ]]; then
+    n="$(cat "$CFILE")"; echo $((n + 1)) > "$CFILE"
+    if (( n == 0 )); then echo "{selected_at}"; else echo "{started_at}"; fi
+  else command date "$@"; fi
+}}
+info() {{ :; }}
+error() {{ echo "$*" >&2; exit 1; }}
+sleep() {{ :; }}
+validate_source_refresh_profile() {{ :; }}
+curl_with_retry() {{ :; }}
+resolve_bounded_source_refresh_active_symbols() {{ SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="2330.TW"; }}
+check_taiwan_refresh_preflight() {{ echo "PREFLIGHT=$bounded_session_selected_at" >> "$LOG"; echo '{{"status":"proceed","reason":"dataset_missing","session_date":"2026-12-23"}}'; }}
+recover_bounded_source_refresh_dlq() {{ :; }}
+prepare_bounded_source_refresh_dataset() {{ echo "PREPARE=$bounded_session_selected_at" >> "$LOG"; }}
+manage_source_ingest_refresh_runtime() {{ :; }}
+remove_source_ingest_compose_leftovers() {{ :; }}
+verify_source_ingest_container_counts() {{ :; }}
+wait_for_bounded_source_refresh_service() {{ :; }}
+verify_bounded_source_refresh_readback() {{ echo "VERIFY_ARG=$1 SELECTED=$bounded_session_selected_at" >> "$LOG"; }}
+docker() {{
+  case "$*" in
+    "compose -p pantheon -f docker-compose.yml ps -q source-ingest") echo cid-src ;;
+    "inspect --format {{{{.Image}}}} cid-src") echo sha256:{'a' * 64} ;;
+    "compose -p pantheon -f docker-compose.yml images -q source-ingest") echo {'a' * 64} ;;
+    "inspect --format {{{{json .Config.Env}}}} cid-src") echo '["A=1"]' ;;
+    "compose -p pantheon -f docker-compose.yml ps --status running -q "*) echo steady-1 ;;
+    "inspect --format {{{{json .Config.Env}}}} steady-1") echo '["PANTHEON_TENANT_ID=t","PANTHEON_ENV=dev","GIT_SHA=gitsha1","SOURCE_INGEST_CONTROLLER_MODE=reconcile_only"]' ;;
+    "compose -p pantheon -f docker-compose.yml build "*) : ;;
+    "inspect --format {{{{.Id}}}} pantheon-source-ingest-agora-projector:latest") echo img-p ;;
+    "inspect --format "*image.revision*" img-p") echo gitsha1 ;;
+    *" run -d --no-deps "*) echo "CONTROLLER=$*" >> "$LOG" ;;
+  esac
+}}
+{script[fn_start:fn_end]}
+execute_bounded_source_refresh_entrypoint "false" "" "false"
+"""
+    sh_proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=30, check=False)
+    assert sh_proc.returncode == 0, sh_proc.stderr + sh_proc.stdout
+    trace = shell_log.read_text(encoding="utf-8")
+    assert f"PREFLIGHT={selected_at}" in trace, trace
+    assert f"PREPARE={selected_at}" in trace, trace
+    assert f"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT={selected_at}" in trace, trace
+    assert f"VERIFY_ARG={started_at} SELECTED={selected_at}" in trace, trace
+
+    # Terminal verifier accepts 12/23 with fresh receipt (>=06:50:00) and rejects stale receipt (<06:50:00).
+    meta_1223 = {"date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {
+        "date": "2026-12-23", "price_date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+        "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
+        "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-23", "raw_market_row": {"Date": "20261223"},
+    }}
+    ok = _run_embedded_readback_verifier(
+        tmp_path / "ok", started=started_at, selected_at=selected_at, record_meta=meta_1223,
+        receipt_at_override="2026-12-24T22:50:05Z", source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    )
+    assert ok.returncode == 0, ok.stderr
+    stale = _run_embedded_readback_verifier(
+        tmp_path / "stale", started=started_at, selected_at=selected_at, record_meta=meta_1223,
+        receipt_at_override="2026-12-24T22:49:59Z", source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    )
+    assert stale.returncode != 0
+
+
+def test_r1_ssf_and_taifex_readback_tampering_rejected(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 3: raw/price/as_of date mismatch, replaced contract_id, inflated obs, and 3 TAIFEX profiles."""
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = "2026-12-26T00:25:00Z"
+    finished_iso = "2026-12-26T00:27:00Z"
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+
+    base_nr = {
+        "date": "2026-12-24", "price_date": "2026-12-24", "underlying_code": "2330",
+        "contract_id": "ssf:QFF:202701", "snapshot_scope_mode": "scoped",
+        "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
+        "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+        "raw_market_row": {"Date": "20261224"},
+    }
+    cases = [
+        ("raw_date_stale", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "raw_market_row": {"Date": "20261223"}}}, 1),
+        ("price_date_stale", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "price_date": "2026-12-23", "normalized_row": {**base_nr, "price_date": "2026-12-23"}}, 1),
+        ("as_of_date_stale", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "as_of_date": "2026-12-23", "normalized_row": base_nr}, 1),
+        ("replaced_cid", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "snapshot_contract_ids": ["ssf:OTHER:202701"]}}, 1),
+        ("one_cid_two_obs", "2330.TW,2317.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2317", "2330"]}}, 1),
+        ("two_months_one_contract_two_obs", "2330.TW,2317.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2317", "2330"], "snapshot_contract_ids": ["ssf:QFF:202701", "ssf:QFF:202702"], "snapshot_record_count": 2}}, 2),
+    ]
+    for label, syms, meta, cnt in cases:
+        vdir = tmp_path / label
+        vdir.mkdir()
+        proc = _run_embedded_readback_verifier(
+            vdir, started=started_iso, record_meta=meta, symbols=syms, normalized_count=cnt,
+            source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+        )
+        assert proc.returncode != 0, (label, proc.stdout)
+        rb = {"connectors": [{
+            "connector_id": "tw-taifex-futures-options-chip",
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": cnt}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202701:abc", "status": "normalized",
+                "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},
+                "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            },
+        }]}
+        pf = _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback=rb, active_symbols=syms)
+        assert pf["status"] == "proceed", (label, pf)
+
+    # Independent ingest_job.run_date=2026-12-24 with stored/raw 2026-12-23 stays accepted for 2026-12-23.
+    ok_indep = _run_embedded_readback_verifier(
+        tmp_path / "indep_run_date", started="2026-12-24T22:49:59Z", selected_at="2026-12-24T22:49:59Z",
+        record_meta={"date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "ingest_job": {"run_date": "2026-12-24"}, "normalized_row": {
+            **base_nr, "date": "2026-12-23", "price_date": "2026-12-23", "snapshot_market_date": "2026-12-23", "raw_market_row": {"Date": "20261223"},
+        }},
+        source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    )
+    assert ok_indep.returncode == 0, ok_indep.stderr
+
+    # Other 3 TAIFEX profiles: raw_row.Date mismatch, mismatched run, normalized_count=0 must all be rejected.
+    for cid, ds, sh in (
+        ("tw-taifex-institutional-positions", "taifex_futures_chip", "tw_taifex_futures_chip.v1"),
+        ("tw-taifex-put-call", "taifex_options_chip", "tw_taifex_options_chip.v1"),
+        ("tw-taifex-tx-daily", "taifex_tx_daily", "tw_taifex_tx_daily.v1"),
+    ):
+        for mut, meta_ov, prov_ov, cnt in (
+            ("raw_stale", {"normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "20261223"}}}, {}, 1),
+            ("diff_run", {"normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "20261224"}}}, {"source_ingest_run_id": "other-run"}, 1),
+            ("zero_cnt", {"normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "20261224"}}}, {}, 0),
+        ):
+            rb = _chip_readback_record(cid, ds, "tw-taifex", sh, "TAIFEX", "2026-12-24", observed_at=finished_iso,
+                                       meta_extra=meta_ov, prov_extra=prov_ov,
+                                       freshness_extra={"latest_receipt": {"ingest_run_id": "run-2026-12-24", "finished_at": finished_iso, "normalized_count": cnt}})
+            pf = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb)
+            assert pf["status"] == "proceed", (cid, mut, pf)
+            tdir = tmp_path / f"{cid}_{mut}"
+            tdir.mkdir()
+            (tdir / "receipts.json").write_text(json.dumps({"receipts": [{
+                "connector_id": cid, "status": "completed", "typed_failure": None,
+                "source_timestamp": finished_iso, "source_timestamp_status": "valid",
+                "finished_at": finished_iso, "ingest_run_id": "run-2026-12-24", "normalized_count": cnt,
+            }]}))
+            (tdir / "readback.json").write_text(json.dumps(rb))
+            (tdir / "projection.json").write_text("{}")
+            proc = _exec_embedded_python(
+                body, [cid, started_iso, str(tdir / "receipts.json"), str(tdir / "readback.json"), str(tdir / "projection.json"), "2330.TW", ds],
+                env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=f"v_{cid}_{mut}",
+            )
+            assert proc.returncode != 0, (cid, mut, proc.stdout)
+
+
+def test_r1_full_market_published_early_and_missing_listed_coverage(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 4: published_early 1/1321 and missing provider_listed_count must fail closed."""
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    early_now = datetime.fromisoformat("2026-12-24T20:00:00+08:00")
+    started_iso = early_now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished_iso = (early_now + timedelta(minutes=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-24")
+
+    for label, listed, stored, expect_ok in (
+        ("early_1_of_1321", 1321, 1, False),
+        ("early_no_listed", None, 1321, False),
+        ("early_1321_of_1321", 1321, 1321, True),
+    ):
+        meta: dict[str, Any] = {"dataset": ds, "schema_hash": "tw_margin_short_balance.v1", "venue": "TWSE", "date": "2026-12-24",
+                                "normalized_row": {"date": "2026-12-24", "payload_raw_dates": {"Date": "1151224"}}}
+        if listed is not None:
+            meta["provider_listed_count"] = listed
+        rb = {"connectors": [{"connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-e", "finished_at": finished_iso, "normalized_count": stored}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {"source_id": f"tw-official:{ds}:TWSE:2330:1", "status": "normalized", "metadata": meta,
+                                     "provenance": {"source_ingest_run_id": "run-e", "dataset": ds, "schema_hash": "tw_margin_short_balance.v1"}}}]}
+        tdir = tmp_path / label
+        tdir.mkdir()
+        (tdir / "receipts.json").write_text(json.dumps({"receipts": [{
+            "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
+            "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-e", "normalized_count": stored,
+        }]}))
+        (tdir / "readback.json").write_text(json.dumps(rb))
+        (tdir / "projection.json").write_text("{}")
+        proc = _exec_embedded_python(
+            body, [cid, started_iso, str(tdir / "receipts.json"), str(tdir / "readback.json"), str(tdir / "projection.json"), "2330.TW", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=label,
+        )
+        assert (proc.returncode == 0) is expect_ok, (label, proc.stdout, proc.stderr)
+        pf = _run_preflight_script(False, early_now, snap, profile=(cid, ds), readback=rb)
+        assert (pf["status"] == "noop") is expect_ok, (label, pf)
+
+
+def test_r1_finmind_broker_per_record_symbol_and_date_validation(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 5: stale 2317 record cannot pass via tampered batch refresh_coverage claiming both 12/24."""
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    cid, ds = "tw-finmind-broker-daily-report", "tw_broker_top"
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = "2026-12-26T00:25:00Z"
+    finished_iso = "2026-12-26T00:26:00Z"
+    tampered_cov = {"status": "complete", "trade_date": "2026-12-24", "covered_symbols": ["2330", "2317"], "missing_symbols": []}
+    records = [
+        {"connector_id": cid, "source_id": "finmind-broker-top:2330:2026-12-24:buy:a",
+         "metadata": {"symbol": "2330", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm", "refresh_coverage": tampered_cov}},
+        {"connector_id": cid, "source_id": "finmind-broker-top:2317:2026-12-23:buy:b",
+         "metadata": {"symbol": "2317", "trade_date": "2026-12-23", "source_ingest_run_id": "run-fm", "refresh_coverage": tampered_cov}},
+    ]
+    rb = {"connectors": [{"connector_id": cid,
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-fm", "finished_at": finished_iso}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {"source_id": "finmind-broker-top:2330:2026-12-24:buy:a", "status": "normalized",
+            "metadata": {"dataset": ds, "date": "2026-12-24", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"},
+            "provenance": {"dataset": ds, "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"}}}]}
+    pf = _run_preflight_script(
+        False, now_tpe, _preflight_snapshot("2026-12-24", calendar_day="2026-12-26"),
+        profile=(cid, ds), readback=rb, source_records=records, active_symbols="2330.TW,2317.TW",
+    )
+    assert (pf["status"], pf["reason"], pf["missing_symbols"]) == ("proceed", "coverage_incomplete", ["2317"]), pf
+
+    (tmp_path / "receipts.json").write_text(json.dumps({"receipts": [{
+        "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
+        "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm",
+    }]}))
+    (tmp_path / "readback.json").write_text(json.dumps(rb))
+    (tmp_path / "projection.json").write_text("{}")
+    (tmp_path / "records.json").write_text(json.dumps({"source_records": records}))
+    proc = _exec_embedded_python(
+        body, [cid, started_iso, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "2330.TW,2317.TW", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json")},
+        label="r1-fm-verify",
+    )
+    assert proc.returncode != 0 and "2317" in proc.stderr, proc.stderr

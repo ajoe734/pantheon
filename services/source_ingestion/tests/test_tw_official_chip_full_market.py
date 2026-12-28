@@ -692,3 +692,35 @@ def test_margin_chain_replay_rejects_missing_balances_and_zero_overlap_gap_bridg
     assert {r.metadata["date"] for r in bridged} == {"2026-12-24"}
     chain = bridged[0].metadata["normalized_row"]["session_chain"]
     assert chain["status"] == "gap_bridged" and chain["compared_session"] == "2026-12-22"
+
+
+@pytest.mark.parametrize("alias", ["Date", "TradingDate", "PublicationDate"])
+def test_twse_margin_first_load_preserves_top_level_date_aliases(tmp_path: Path, alias: str) -> None:
+    """Codex2 R1 Finding 4: TradingDate/PublicationDate aliases match Date control on TWSE margin first load."""
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day, margin_chain_wiring
+
+    derive = _load_shared_derive_helper()
+    fetch_1226 = datetime(2026, 12, 26, 8, 25, tzinfo=TAIPEI_TZ)
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=tmp_path))
+    payload = {alias: "2026-12-23", "data": [{"Code": "2330", "融資今日餘額": "234"}]}
+    rec, = adapter.records_from_payload("tw_margin_short_balance", "TWSE", payload, fetch_time=fetch_1226, trace_id="alias-ok")
+    assert rec.metadata["date"] == rec.metadata["normalized_row"]["date"] == "2026-12-23"
+    assert rec.metadata["normalized_row"]["payload_raw_dates"] == {alias: "2026-12-23"}
+    assert "session_chain" not in rec.metadata["normalized_row"]
+    rsd, err = derive(
+        TWSE_MARGIN, rec.metadata, {"trade_date": "2026-12-23"}, {}, {}, is_session_day=governed_chip_session_day,
+    )
+    assert err is None and rsd.isoformat() == "2026-12-23"
+    # Tampering top-level alias to 2026-12-24 fails readback session derivation.
+    tampered = {**rec.metadata, "normalized_row": {**rec.metadata["normalized_row"], "payload_raw_dates": {alias: "2026-12-24"}}}
+    rsd_bad, err_bad = derive(
+        TWSE_MARGIN, tampered, {"trade_date": "2026-12-23"}, {}, {}, is_session_day=governed_chip_session_day,
+    )
+    assert rsd_bad is None and "conflicts" in err_bad
+    # Conflicting alias fails closed in adapter.
+    with pytest.raises(SourceEvidenceError, match="conflicting"):
+        adapter.records_from_payload(
+            "tw_margin_short_balance", "TWSE",
+            {alias: "2026-12-23", "Date": "2026-12-24", "data": [{"Code": "2330", "融資今日餘額": "234"}]},
+            fetch_time=fetch_1226, trace_id="alias-bad",
+        )

@@ -131,6 +131,18 @@ def test_finmind_broker_daily_report_adapter_emits_tw_broker_top_records() -> No
     assert records[0].metadata["schema_hash"] == "tw_broker_top.v1"
 
 
+def test_finmind_broker_top_rows_reject_missing_and_stale_dates() -> None:
+    """Codex2 R1 Finding 5: adapter must never stamp caller trade_date onto dateless or stale rows."""
+    adapter = FinMindTaiwanBrokerDailyReportAdapter(max_rank=2)
+    dateless = [{"stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}]
+    assert adapter.top_rows_from_payload(dateless, symbol="2330", trade_date="2026-12-24") == ()
+    stale = [{"date": "2026-12-23", "stock_id": "2317", "securities_trader": "乙", "buy": 0, "sell": 1000}]
+    assert adapter.top_rows_from_payload(stale, symbol="2317", trade_date="2026-12-24") == ()
+    fresh = [{"date": "2026-12-24", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}]
+    rows = adapter.top_rows_from_payload(fresh, symbol="2330", trade_date="2026-12-24")
+    assert len(rows) == 1 and rows[0]["date"] == "2026-12-24" and rows[0]["symbol"] == "2330"
+
+
 def test_finmind_generic_dataset_adapter_emits_research_records_without_raw_token() -> None:
     adapter = FinMindTaiwanDatasetAdapter(secret_ref_id="env://FINMIND_API_TOKEN")
     records = adapter.records_from_data_payload(

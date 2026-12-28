@@ -1843,6 +1843,7 @@ verify_bounded_source_refresh_readback() {
   readback_verdict_file="$(mktemp)"
   readback_err_file="$(mktemp)"
   if ! FINMIND_SOURCE_RECORDS_PATH="${finmind_records_file}" \
+    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at:-${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-}}" \
     BOUNDED_REFRESH_VERDICT_PATH="${readback_verdict_file}" \
     BOUNDED_REFRESH_PENDING_OLDER_SESSION="${BOUNDED_REFRESH_PENDING_OLDER_SESSION:-false}" \
     BOUNDED_REFRESH_PENDING_RUN_DATE="${BOUNDED_REFRESH_PENDING_RUN_DATE:-}" \
@@ -1867,83 +1868,87 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
-
 from services.execution.market_snapshot_admission import (
-    evaluate_taiwan_market_freshness,
-    is_taiwan_symbol,
+evaluate_taiwan_market_freshness,
+is_taiwan_symbol,
 )
-
 exec(
-    compile(
-        os.environ["TW_REFRESH_SHARED_HELPERS_PY"],
-        "<deploy_nonprod_vm.sh:SHARED_TW_REFRESH_HELPERS>",
-        "exec",
-    ),
-    globals(),
+compile(
+os.environ["TW_REFRESH_SHARED_HELPERS_PY"],
+"<deploy_nonprod_vm.sh:SHARED_TW_REFRESH_HELPERS>",
+"exec",
+),
+globals(),
 )
-
-
 def load(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
+ return json.loads(Path(path).read_text(encoding="utf-8"))
 def timestamp(value):
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
+ parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+ if parsed.tzinfo is None:
+  parsed = parsed.replace(tzinfo=timezone.utc)
+ return parsed.astimezone(timezone.utc)
 connector_id, deploy_started_at, receipts_path, readback_path, projection_path, priority_csv = sys.argv[1:7]
 bounded_dataset = (
-    sys.argv[7] if len(sys.argv) > 7 else os.environ.get("SOURCE_INGEST_BOUNDED_DATASET", "")
+sys.argv[7] if len(sys.argv) > 7 else os.environ.get("SOURCE_INGEST_BOUNDED_DATASET", "")
 ).strip()
 expected_dataset = bounded_dataset or (
-    "taifex_ssf_contracts" if connector_id == "tw-taifex-futures-options-chip" else ""
+"taifex_ssf_contracts" if connector_id == "tw-taifex-futures-options-chip" else ""
 )
 from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
 profile = TW_CHIP_REFRESH_PROFILES.get(connector_id)
 is_company_profile = profile is not None and bool(profile.get("company_profile"))
 if profile is not None and expected_dataset != profile["dataset"]:
-    raise SystemExit(
-        f"bounded chip dataset is outside the governed profile: "
-        f"connector={connector_id!r} actual={expected_dataset!r} != expected={profile['dataset']!r}"
-    )
+ raise SystemExit(
+ f"bounded chip dataset is outside the governed profile: "
+ f"connector={connector_id!r} actual={expected_dataset!r} != expected={profile['dataset']!r}"
+ )
 started = timestamp(deploy_started_at)
+_sel_raw = os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
+if _sel_raw:
+ try:
+  _sel_dt = datetime.fromisoformat(_sel_raw.replace("Z", "+00:00"))
+ except ValueError as exc:
+  raise SystemExit(f"invalid SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT: {_sel_raw!r}") from exc
+ if _sel_dt.tzinfo is None or _sel_dt.utcoffset() is None:
+  raise SystemExit(f"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT must be timezone-aware: {_sel_raw!r}")
+ session_now = _sel_dt.astimezone(timezone.utc)
+ if session_now > started:
+  raise SystemExit(f"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT {_sel_raw!r} exceeds deploy_started_at {deploy_started_at!r}")
+else:
+ session_now = started
 receipts = load(receipts_path).get("receipts") or []
 candidates = [
-    receipt
-    for receipt in receipts
-    if (
-        isinstance(receipt, dict)
-        and receipt.get("connector_id") == connector_id
-        and receipt.get("status") == "completed"
-        and receipt.get("typed_failure") is None
-        and receipt.get("source_timestamp")
-        and receipt.get("source_timestamp_status") == "valid"
-        and timestamp(receipt.get("finished_at") or receipt.get("created_at")) >= started
-    )
+receipt
+for receipt in receipts
+if (
+isinstance(receipt, dict)
+and receipt.get("connector_id") == connector_id
+and receipt.get("status") == "completed"
+and receipt.get("typed_failure") is None
+and receipt.get("source_timestamp")
+and receipt.get("source_timestamp_status") == "valid"
+and timestamp(receipt.get("finished_at") or receipt.get("created_at")) >= started
+)
 ]
 if not candidates:
-    raise SystemExit(
-        f"bounded source refresh produced no new successful source-time-valid receipt: "
-        f"connector={connector_id!r} deploy_started_at={started.isoformat()!r} total_receipts={len(receipts)}"
-    )
+ raise SystemExit(
+ f"bounded source refresh produced no new successful source-time-valid receipt: "
+ f"connector={connector_id!r} deploy_started_at={started.isoformat()!r} total_receipts={len(receipts)}"
+ )
 receipt = max(candidates, key=lambda item: timestamp(item.get("finished_at") or item.get("created_at")))
 run_id = str(receipt["ingest_run_id"])
-
 readback_doc = load(readback_path)
 connectors = readback_doc.get("connectors") or []
 connector = next(
-    (item for item in connectors if isinstance(item, dict) and item.get("connector_id") == connector_id),
-    None,
+(item for item in connectors if isinstance(item, dict) and item.get("connector_id") == connector_id),
+None,
 )
 if connector is None:
-    present_ids = [item.get("connector_id") for item in connectors if isinstance(item, dict)]
-    raise SystemExit(
-        f"bounded source refresh connector is absent from controller readback: "
-        f"expected={connector_id!r} present={present_ids!r}"
-    )
+ present_ids = [item.get("connector_id") for item in connectors if isinstance(item, dict)]
+ raise SystemExit(
+ f"bounded source refresh connector is absent from controller readback: "
+ f"expected={connector_id!r} present={present_ids!r}"
+ )
 freshness = connector.get("freshness") if isinstance(connector.get("freshness"), dict) else {}
 latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), dict) else {}
 latest_record = connector.get("latest_source_record") if isinstance(connector.get("latest_source_record"), dict) else {}
@@ -1951,412 +1956,406 @@ provenance = latest_record.get("provenance") if isinstance(latest_record.get("pr
 record_metadata = latest_record.get("metadata") if isinstance(latest_record.get("metadata"), dict) else {}
 source_id = str(latest_record.get("source_id") or "")
 if latest_receipt.get("ingest_run_id") != run_id:
-    raise SystemExit(
-        f"controller freshness does not bind the new ingest receipt: "
-        f"latest_receipt.ingest_run_id={latest_receipt.get('ingest_run_id')!r} != expected_run_id={run_id!r}"
-    )
+ raise SystemExit(
+ f"controller freshness does not bind the new ingest receipt: "
+ f"latest_receipt.ingest_run_id={latest_receipt.get('ingest_run_id')!r} != expected_run_id={run_id!r}"
+ )
 if freshness.get("source_timestamp_status") != "valid":
-    raise SystemExit(
-        f"controller freshness does not report valid provider source time: "
-        f"source_timestamp_status={freshness.get('source_timestamp_status')!r} != 'valid'"
-    )
+ raise SystemExit(
+ f"controller freshness does not report valid provider source time: "
+ f"source_timestamp_status={freshness.get('source_timestamp_status')!r} != 'valid'"
+ )
 if (provenance.get("source_ingest_run_id") != run_id and not is_company_profile) or not source_id:
-    raise SystemExit(
-        f"controller source record does not bind the new ingest run: "
-        f"provenance.source_ingest_run_id={provenance.get('source_ingest_run_id')!r} expected_run_id={run_id!r} source_id={source_id!r}"
-    )
+ raise SystemExit(
+ f"controller source record does not bind the new ingest run: "
+ f"provenance.source_ingest_run_id={provenance.get('source_ingest_run_id')!r} expected_run_id={run_id!r} source_id={source_id!r}"
+ )
 actual_dataset = str(provenance.get("dataset") or record_metadata.get("dataset") or "").strip()
 if expected_dataset and (profile is not None or connector_id == "tw-taifex-futures-options-chip" or actual_dataset):
-    if actual_dataset != expected_dataset:
-        raise SystemExit(
-            f"controller source record dataset mismatch for {connector_id}: "
-            f"{actual_dataset!r} != {expected_dataset!r}"
-        )
+ if actual_dataset != expected_dataset:
+  raise SystemExit(
+  f"controller source record dataset mismatch for {connector_id}: "
+  f"{actual_dataset!r} != {expected_dataset!r}"
+  )
 chip_verdict = None
 pending_drain_verdict = None
 if profile is not None:
-    expected_schema = profile["schema_hash"]
-    actual_schema = provenance.get("schema_hash") or record_metadata.get("schema_hash")
-    if actual_schema != expected_schema:
-        raise SystemExit(
-            f"bounded chip schema mismatch: connector={connector_id!r} actual={actual_schema!r} != expected={expected_schema!r}"
-        )
-    if profile["base"] == "tw-finmind-fundamentals":
-        allowed_prefixes = (f"finmind:{expected_dataset}:", f"tw-official:{expected_dataset}:")
-        expected_prefix = allowed_prefixes[0]
-    else:
-        prefix = "tw-taifex" if profile["base"] == "tw-taifex-futures-options-chip" else "tw-official"
-        expected_prefix = f"{prefix}:{expected_dataset}:"
-        allowed_prefixes = (expected_prefix,)
-    if not source_id.startswith(allowed_prefixes):
-        raise SystemExit(
-            f"bounded chip source identity does not bind the dataset: "
-            f"source_id={source_id!r} expected_prefix={expected_prefix!r}"
-        )
-    if profile.get("venues") and record_metadata.get("venue") not in profile["venues"]:
-        raise SystemExit(
-            f"bounded chip venue is outside the governed profile: "
-            f"venue={record_metadata.get('venue')!r} allowed={profile['venues']!r}"
-        )
-    row = record_metadata.get("normalized_row") if isinstance(record_metadata.get("normalized_row"), dict) else {}
-    from datetime import time as _time, timedelta
-    from services.source_ingestion.chip_publication_schedule import (
-        CHIP_PUBLICATION_SCHEDULES,
-        evaluate_chip_provider_session,
-        expected_finmind_fundamental_period_ends,
-        latest_published_chip_session,
-    )
-    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-
-    _is_dl = connector_id in CHIP_PUBLICATION_SCHEDULES and CHIP_PUBLICATION_SCHEDULES[connector_id].body_date_field is None
-
-    def _is_session_day(day):
-        cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-        if _is_dl and cal is None:
-            raise SystemExit(f"bounded dateless chip readback for {connector_id} lacks governed calendar evidence for {day.isoformat()}")
-        return is_governed_cal_session(day, cal)
-    _is_session_day.authoritative_weekends = True
-
-    record_session_date, session_err = derive_chip_record_provider_session(
-        connector_id,
-        record_metadata,
-        provenance,
-        latest_receipt,
-        freshness,
-        is_session_day=_is_session_day,
-    )
-    record_date = record_session_date.isoformat() if record_session_date is not None else ""
-    if connector_id in CHIP_PUBLICATION_SCHEDULES:
-        if record_session_date is None:
-            raise SystemExit(session_err)
-        chip_verdict = evaluate_chip_provider_session(
-            connector_id,
-            provider_session=record_date,
-            now=started,
-            is_session_day=_is_session_day,
-        )
-        verdict_path = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
-        if verdict_path and chip_verdict.status in {"not_yet_published", "provider_publication_late", "future_session"}:
-            Path(verdict_path).write_text(
-                json.dumps(chip_verdict.to_dict(), sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        if chip_verdict.is_failure:
-            raise SystemExit(chip_verdict.detail)
-        coverage = (
-            chip_row_coverage_outcome(
-                connector_id,
-                record_metadata,
-                receipt.get("normalized_count"),
-                record_session_date,
-                chip_verdict.expected_session,
-            )
-            if chip_verdict.status == "published"
-            else None
-        )
-        if coverage is not None:
-            print("chip_coverage " + json.dumps(coverage, sort_keys=True))
-            if coverage["status"] == "coverage_unverified_image_predates_full_market":
-                print("WARNING " + coverage["status"] + ": " + coverage["detail"], file=sys.stderr)
-            elif coverage["is_failure"]:
-                raise SystemExit(f"{coverage['status']}: {coverage['detail']}")
-    elif is_company_profile:
-        pass  # not a trading session; an unchanged venue keeps its stored record, the receipt above binds this run
-    elif profile["base"] == "tw-finmind-fundamentals":
-        from services.source_ingestion.connectors.finmind_taiwan import (
-            latest_published_broker_session,
-        )
-
-        expected_session = latest_published_broker_session(started, is_session_day=_is_session_day)
-        expected_period_ends = tuple(
-            d.isoformat() for d in expected_finmind_fundamental_period_ends(expected_dataset, expected_session)
-        )
-        run_session_raw = (
-            record_metadata.get("as_of_date")
-            or (record_metadata.get("ingest_job") or {}).get("run_date")
-            or (record_metadata.get("refresh_coverage") or {}).get("window_end")
-            or provenance.get("trade_date")
-        )
-        run_session = str(run_session_raw or "").strip()[:10]
-        pf_id = os.environ.get("BOUNDED_REFRESH_PENDING_FRONTIER_ID", "").strip()
-        rf_id = str(receipt.get("frontier_id") or "").strip()
-        if pf_id and rf_id and rf_id != pf_id:
-            raise SystemExit(f"bounded FinMind fundamentals receipt frontier_id {rf_id!r} != pending frontier_id {pf_id!r} for {connector_id}")
-        bmap = readback_doc.get("frontier_backlog_by_connector")
-        b_ok, rem_bl = isinstance(bmap, dict), None
-        if b_ok:
-            raw_bl = bmap.get(connector_id)
-            if raw_bl is None: rem_bl = 0
-            elif isinstance(raw_bl, bool): b_ok = False
-            else:
-                try: rem_bl = int(raw_bl)
-                except (TypeError, ValueError): b_ok = False
-        if (os.environ.get("BOUNDED_REFRESH_PENDING_OLDER_SESSION", "").strip().lower() == "true"
-                and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements")
-                and expected_dataset in ("tw_monthly_revenue", "tw_financial_statement")):
-            pr_raw = os.environ.get("BOUNDED_REFRESH_PENDING_RUN_DATE", "").strip()[:10]
-            try: pr_day = date.fromisoformat(pr_raw)
-            except ValueError as exc: raise SystemExit(f"invalid pending frontier run_date {pr_raw!r} for {connector_id}") from exc
-            if pr_day >= expected_session:
-                raise SystemExit(f"pending frontier run_date {pr_raw!r} is not older than expected session {expected_session.isoformat()!r} for {connector_id}")
-            if run_session != pr_raw:
-                raise SystemExit(f"bounded FinMind fundamentals drained pending session {run_session!r} != pending frontier run_date {pr_raw!r} for {connector_id}")
-            p_ends = tuple(d.isoformat() for d in expected_finmind_fundamental_period_ends(expected_dataset, pr_day))
-            if record_date not in p_ends:
-                raise SystemExit(f"bounded FinMind fundamentals drained pending period_end {record_date!r} not in expected {p_ends!r} for pending session {pr_raw!r} ({connector_id})")
-            pf_rsn = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_REASON", "").strip()
-            pf_day = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE", "").strip()[:10]
-            pf_src = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID", "").strip()
-            cur_fresh = pf_rsn == "pending_frontier_page" and pf_day == expected_session.isoformat() and bool(pf_src) and record_date in expected_period_ends
-            vp = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
-            v = dict(connector_id=connector_id, dataset=expected_dataset, drained_frontier_id=pf_id or None, drained_run_date=pr_raw, expected_session=expected_session.isoformat(), preflight_source_id=pf_src, current_period_already_fresh=cur_fresh, pending_page_drained=True, remaining_frontier_backlog=rem_bl, ingest_run_id=run_id, source_id=source_id)
-            if cur_fresh and b_ok and rem_bl == 0:
-                pending_drain_verdict = {**v, "status": "completed", "reason": "older_pending_page_drained_current_period_already_fresh"}
-                if vp: Path(vp).write_text(json.dumps(pending_drain_verdict, sort_keys=True) + "\n", encoding="utf-8")
-            else:
-                if not b_ok: fr, fd = "older_pending_page_drained_backlog_unverified", f"post-run frontier_backlog_by_connector missing or invalid for {connector_id}"
-                elif rem_bl != 0: fr, fd = "older_pending_page_drained_backlog_remaining", f"older pending page drained for {connector_id} but remaining_frontier_backlog={rem_bl} != 0"
-                elif record_date not in expected_period_ends: fr, fd = "older_pending_page_drained_prior_period_current_session_incomplete", f"older pending page drained prior period_end {record_date!r} not in current expected {expected_period_ends!r} for {connector_id}; current session {expected_session.isoformat()!r} incomplete"
-                else: fr, fd = "older_pending_page_drained_current_session_incomplete", f"older pending page drained for {connector_id} without verified fresh proof for current session {expected_session.isoformat()!r} (preflight_reason={pf_rsn!r}, preflight_session_date={pf_day!r})"
-                if vp: Path(vp).write_text(json.dumps({**v, "status": "failed", "reason": fr, "preflight_reason": pf_rsn, "preflight_session_date": pf_day}, sort_keys=True) + "\n", encoding="utf-8")
-                raise SystemExit(fd)
-        else:
-            if run_session and run_session != expected_session.isoformat():
-                raise SystemExit(f"bounded FinMind fundamentals session {run_session!r} != requested session {expected_session.isoformat()!r} for {connector_id}")
-            if expected_dataset == "tw_valuation_bwibbu":
-                eff = record_date or run_session
-                if eff != expected_session.isoformat():
-                    raise SystemExit(f"bounded FinMind fundamentals session {eff!r} != requested session {expected_session.isoformat()!r} for {connector_id}")
-            elif record_date not in expected_period_ends:
-                raise SystemExit(f"bounded FinMind fundamentals period_end {record_date!r} not in expected {expected_period_ends!r} for session {expected_session.isoformat()!r} ({connector_id})")
-            if pf_id and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements") and (not b_ok or rem_bl != 0):
-                raise SystemExit(f"bounded FinMind fundamentals same-session pending drain left unresolved backlog ({rem_bl!r}) for {connector_id}")
-    else:
-        taipei = started.astimezone(timezone(timedelta(hours=8)))
-        cursor = taipei.date() if taipei.time() >= _time(13, 30) else taipei.date() - timedelta(days=1)
-        for _ in range(20):
-            if _is_session_day(cursor):
-                break
-            cursor -= timedelta(days=1)
-        if record_date != cursor.isoformat():
-            raise SystemExit(f"bounded chip provider session {record_date!r} != requested {cursor.isoformat()!r}")
+ expected_schema = profile["schema_hash"]
+ actual_schema = provenance.get("schema_hash") or record_metadata.get("schema_hash")
+ if actual_schema != expected_schema:
+  raise SystemExit(
+  f"bounded chip schema mismatch: connector={connector_id!r} actual={actual_schema!r} != expected={expected_schema!r}"
+  )
+ if profile["base"] == "tw-finmind-fundamentals":
+  allowed_prefixes = (f"finmind:{expected_dataset}:", f"tw-official:{expected_dataset}:")
+  expected_prefix = allowed_prefixes[0]
+ else:
+  prefix = "tw-taifex" if profile["base"] == "tw-taifex-futures-options-chip" else "tw-official"
+  expected_prefix = f"{prefix}:{expected_dataset}:"
+  allowed_prefixes = (expected_prefix,)
+ if not source_id.startswith(allowed_prefixes):
+  raise SystemExit(
+  f"bounded chip source identity does not bind the dataset: "
+  f"source_id={source_id!r} expected_prefix={expected_prefix!r}"
+  )
+ if profile.get("venues") and record_metadata.get("venue") not in profile["venues"]:
+  raise SystemExit(
+  f"bounded chip venue is outside the governed profile: "
+  f"venue={record_metadata.get('venue')!r} allowed={profile['venues']!r}"
+  )
+ row = record_metadata.get("normalized_row") if isinstance(record_metadata.get("normalized_row"), dict) else {}
+ from datetime import time as _time, timedelta
+ from services.source_ingestion.chip_publication_schedule import (
+ CHIP_PUBLICATION_SCHEDULES,
+ evaluate_chip_provider_session,
+ expected_finmind_fundamental_period_ends,
+ latest_published_chip_session,
+ )
+ from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+ _is_dl = connector_id in CHIP_PUBLICATION_SCHEDULES and CHIP_PUBLICATION_SCHEDULES[connector_id].body_date_field is None
+ def _is_session_day(day):
+  cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+  if _is_dl and cal is None:
+   raise SystemExit(f"bounded dateless chip readback for {connector_id} lacks governed calendar evidence for {day.isoformat()}")
+  return is_governed_cal_session(day, cal)
+ _is_session_day.authoritative_weekends = True
+ record_session_date, session_err = derive_chip_record_provider_session(
+ connector_id,
+ record_metadata,
+ provenance,
+ latest_receipt,
+ freshness,
+ is_session_day=_is_session_day,
+ )
+ record_date = record_session_date.isoformat() if record_session_date is not None else ""
+ if connector_id in CHIP_PUBLICATION_SCHEDULES:
+  if record_session_date is None:
+   raise SystemExit(session_err)
+  chip_verdict = evaluate_chip_provider_session(
+  connector_id,
+  provider_session=record_date,
+  now=session_now,
+  is_session_day=_is_session_day,
+  )
+  verdict_path = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
+  if verdict_path and chip_verdict.status in {"not_yet_published", "provider_publication_late", "future_session"}:
+   Path(verdict_path).write_text(
+   json.dumps(chip_verdict.to_dict(), sort_keys=True) + "\n",
+   encoding="utf-8",
+   )
+  if chip_verdict.is_failure:
+   raise SystemExit(chip_verdict.detail)
+  if "normalized_count" in receipt and "normalized_count" in latest_receipt and receipt["normalized_count"] != latest_receipt["normalized_count"]:
+   raise SystemExit(f"chip normalized_count mismatch for {connector_id}: {receipt['normalized_count']!r} != {latest_receipt['normalized_count']!r}")
+  eff_count = receipt["normalized_count"] if "normalized_count" in receipt else latest_receipt.get("normalized_count")
+  if type(eff_count) is not int or eff_count < 1:
+   raise SystemExit(f"bounded chip run for {connector_id} has invalid normalized_count={eff_count!r}")
+  coverage = (
+  chip_row_coverage_outcome(
+  connector_id,
+  record_metadata,
+  eff_count,
+  record_session_date,
+  record_session_date if chip_verdict.status == "published_early" else chip_verdict.expected_session,
+  )
+  if chip_verdict.status in {"published", "published_early"}
+  else None
+  )
+  if coverage is not None:
+   print("chip_coverage " + json.dumps(coverage, sort_keys=True))
+   if coverage["is_failure"] or coverage["status"] != "complete":
+    raise SystemExit(f"{coverage['status']}: {coverage['detail']}")
+ elif is_company_profile:
+  pass  # not a trading session; an unchanged venue keeps its stored record, the receipt above binds this run
+ elif profile["base"] == "tw-finmind-fundamentals":
+  from services.source_ingestion.connectors.finmind_taiwan import (
+  latest_published_broker_session,
+  )
+  expected_session = latest_published_broker_session(session_now, is_session_day=_is_session_day)
+  expected_period_ends = tuple(
+  d.isoformat() for d in expected_finmind_fundamental_period_ends(expected_dataset, expected_session)
+  )
+  run_session_raw = (
+  record_metadata.get("as_of_date")
+  or (record_metadata.get("ingest_job") or {}).get("run_date")
+  or (record_metadata.get("refresh_coverage") or {}).get("window_end")
+  or provenance.get("trade_date")
+  )
+  run_session = str(run_session_raw or "").strip()[:10]
+  pf_id = os.environ.get("BOUNDED_REFRESH_PENDING_FRONTIER_ID", "").strip()
+  rf_id = str(receipt.get("frontier_id") or "").strip()
+  if pf_id and rf_id and rf_id != pf_id:
+   raise SystemExit(f"bounded FinMind fundamentals receipt frontier_id {rf_id!r} != pending frontier_id {pf_id!r} for {connector_id}")
+  bmap = readback_doc.get("frontier_backlog_by_connector")
+  b_ok, rem_bl = isinstance(bmap, dict), None
+  if b_ok:
+   raw_bl = bmap.get(connector_id)
+   if raw_bl is None: rem_bl = 0
+   elif isinstance(raw_bl, bool): b_ok = False
+   else:
+    try: rem_bl = int(raw_bl)
+    except (TypeError, ValueError): b_ok = False
+  if (os.environ.get("BOUNDED_REFRESH_PENDING_OLDER_SESSION", "").strip().lower() == "true"
+  and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements")
+  and expected_dataset in ("tw_monthly_revenue", "tw_financial_statement")):
+   pr_raw = os.environ.get("BOUNDED_REFRESH_PENDING_RUN_DATE", "").strip()[:10]
+   try: pr_day = date.fromisoformat(pr_raw)
+   except ValueError as exc: raise SystemExit(f"invalid pending frontier run_date {pr_raw!r} for {connector_id}") from exc
+   if pr_day >= expected_session:
+    raise SystemExit(f"pending frontier run_date {pr_raw!r} is not older than expected session {expected_session.isoformat()!r} for {connector_id}")
+   if run_session != pr_raw:
+    raise SystemExit(f"bounded FinMind fundamentals drained pending session {run_session!r} != pending frontier run_date {pr_raw!r} for {connector_id}")
+   p_ends = tuple(d.isoformat() for d in expected_finmind_fundamental_period_ends(expected_dataset, pr_day))
+   if record_date not in p_ends:
+    raise SystemExit(f"bounded FinMind fundamentals drained pending period_end {record_date!r} not in expected {p_ends!r} for pending session {pr_raw!r} ({connector_id})")
+   pf_rsn = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_REASON", "").strip()
+   pf_day = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE", "").strip()[:10]
+   pf_src = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID", "").strip()
+   cur_fresh = pf_rsn == "pending_frontier_page" and pf_day == expected_session.isoformat() and bool(pf_src) and record_date in expected_period_ends
+   vp = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
+   v = dict(connector_id=connector_id, dataset=expected_dataset, drained_frontier_id=pf_id or None, drained_run_date=pr_raw, expected_session=expected_session.isoformat(), preflight_source_id=pf_src, current_period_already_fresh=cur_fresh, pending_page_drained=True, remaining_frontier_backlog=rem_bl, ingest_run_id=run_id, source_id=source_id)
+   if cur_fresh and b_ok and rem_bl == 0:
+    pending_drain_verdict = {**v, "status": "completed", "reason": "older_pending_page_drained_current_period_already_fresh"}
+    if vp: Path(vp).write_text(json.dumps(pending_drain_verdict, sort_keys=True) + "\n", encoding="utf-8")
+   else:
+    if not b_ok: fr, fd = "older_pending_page_drained_backlog_unverified", f"post-run frontier_backlog_by_connector missing or invalid for {connector_id}"
+    elif rem_bl != 0: fr, fd = "older_pending_page_drained_backlog_remaining", f"older pending page drained for {connector_id} but remaining_frontier_backlog={rem_bl} != 0"
+    elif record_date not in expected_period_ends: fr, fd = "older_pending_page_drained_prior_period_current_session_incomplete", f"older pending page drained prior period_end {record_date!r} not in current expected {expected_period_ends!r} for {connector_id}; current session {expected_session.isoformat()!r} incomplete"
+    else: fr, fd = "older_pending_page_drained_current_session_incomplete", f"older pending page drained for {connector_id} without verified fresh proof for current session {expected_session.isoformat()!r} (preflight_reason={pf_rsn!r}, preflight_session_date={pf_day!r})"
+    if vp: Path(vp).write_text(json.dumps({**v, "status": "failed", "reason": fr, "preflight_reason": pf_rsn, "preflight_session_date": pf_day}, sort_keys=True) + "\n", encoding="utf-8")
+    raise SystemExit(fd)
+  else:
+   if run_session and run_session != expected_session.isoformat():
+    raise SystemExit(f"bounded FinMind fundamentals session {run_session!r} != requested session {expected_session.isoformat()!r} for {connector_id}")
+   if expected_dataset == "tw_valuation_bwibbu":
+    eff = record_date or run_session
+    if eff != expected_session.isoformat():
+     raise SystemExit(f"bounded FinMind fundamentals session {eff!r} != requested session {expected_session.isoformat()!r} for {connector_id}")
+   elif record_date not in expected_period_ends:
+    raise SystemExit(f"bounded FinMind fundamentals period_end {record_date!r} not in expected {expected_period_ends!r} for session {expected_session.isoformat()!r} ({connector_id})")
+   if pf_id and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements") and (not b_ok or rem_bl != 0):
+    raise SystemExit(f"bounded FinMind fundamentals same-session pending drain left unresolved backlog ({rem_bl!r}) for {connector_id}")
+ else:
+  taipei = session_now.astimezone(timezone(timedelta(hours=8)))
+  cursor = taipei.date() if taipei.time() >= _time(13, 30) else taipei.date() - timedelta(days=1)
+  for _ in range(20):
+   if _is_session_day(cursor):
+    break
+   cursor -= timedelta(days=1)
+  if record_date != cursor.isoformat():
+   raise SystemExit(f"bounded chip provider session {record_date!r} != requested {cursor.isoformat()!r}")
 if connector_id == "tw-taifex-futures-options-chip":
-    req_ds = expected_dataset or "taifex_ssf_contracts"
-    expected_source_prefix = f"tw-taifex:{req_ds}:"
-    if not source_id.startswith(expected_source_prefix):
-        raise SystemExit(
-            f"controller source record {source_id!r} does not bind dataset {req_ds!r}"
-        )
-    schema_hash = str(provenance.get("schema_hash") or record_metadata.get("schema_hash") or "").strip()
-    if req_ds == "taifex_ssf_contracts" and schema_hash != "tw_taifex_ssf_contracts.v1":
-        raise SystemExit(
-            f"controller source record schema_hash mismatch for {req_ds}: {schema_hash!r}"
-        )
-    if req_ds == "taifex_ssf_contracts":
-        # Bind the proof to the latest published TAIFEX stock-futures contract session
-        # at refresh start (evaluate_chip_provider_session) and to the active underlyings.
-        from services.source_ingestion.chip_publication_schedule import evaluate_chip_provider_session
-        from services.source_ingestion.chip_publication_schedule import governed_chip_session_day as _is_ssf_session_day
-
-        _record_session, _record_err = derive_chip_record_provider_session(
-            connector_id, record_metadata, provenance, latest_receipt, freshness, is_session_day=_is_ssf_session_day
-        )
-        if _record_session is None:
-            raise SystemExit(_record_err)
-        _record_date = _record_session.isoformat()
-        chip_verdict = evaluate_chip_provider_session(
-            connector_id,
-            provider_session=_record_date,
-            now=started,
-            is_session_day=_is_ssf_session_day,
-        )
-        verdict_path = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
-        if verdict_path and chip_verdict.status in {"not_yet_published", "provider_publication_late", "future_session"}:
-            Path(verdict_path).write_text(
-                json.dumps(chip_verdict.to_dict(), sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        if chip_verdict.is_failure:
-            raise SystemExit(chip_verdict.detail)
-        if "normalized_count" in receipt and "normalized_count" in latest_receipt and receipt["normalized_count"] != latest_receipt["normalized_count"]: raise SystemExit(f"SSF normalized_count mismatch: {receipt['normalized_count']!r}!={latest_receipt['normalized_count']!r}")
-        _scope_error = chip_ssf_scope_error(record_metadata, priority_csv.split(","), {**latest_receipt, "normalized_count": receipt["normalized_count"]} if "normalized_count" in receipt else latest_receipt, provenance, _record_session)
-        if _scope_error:
-            raise SystemExit(_scope_error)
-
+ req_ds = expected_dataset or "taifex_ssf_contracts"
+ expected_source_prefix = f"tw-taifex:{req_ds}:"
+ if not source_id.startswith(expected_source_prefix):
+  raise SystemExit(
+  f"controller source record {source_id!r} does not bind dataset {req_ds!r}"
+  )
+ schema_hash = str(provenance.get("schema_hash") or record_metadata.get("schema_hash") or "").strip()
+ if req_ds == "taifex_ssf_contracts" and schema_hash != "tw_taifex_ssf_contracts.v1":
+  raise SystemExit(
+  f"controller source record schema_hash mismatch for {req_ds}: {schema_hash!r}"
+  )
+ if req_ds == "taifex_ssf_contracts":
+  from services.source_ingestion.chip_publication_schedule import evaluate_chip_provider_session
+  from services.source_ingestion.chip_publication_schedule import governed_chip_session_day as _is_ssf_session_day
+  _record_session, _record_err = derive_chip_record_provider_session(
+  connector_id, record_metadata, provenance, latest_receipt, freshness, is_session_day=_is_ssf_session_day
+  )
+  if _record_session is None:
+   raise SystemExit(_record_err)
+  _record_date = _record_session.isoformat()
+  chip_verdict = evaluate_chip_provider_session(
+  connector_id,
+  provider_session=_record_date,
+  now=session_now,
+  is_session_day=_is_ssf_session_day,
+  )
+  verdict_path = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
+  if verdict_path and chip_verdict.status in {"not_yet_published", "provider_publication_late", "future_session"}:
+   Path(verdict_path).write_text(
+   json.dumps(chip_verdict.to_dict(), sort_keys=True) + "\n",
+   encoding="utf-8",
+   )
+  if chip_verdict.is_failure:
+   raise SystemExit(chip_verdict.detail)
+  if "normalized_count" in receipt and "normalized_count" in latest_receipt and receipt["normalized_count"] != latest_receipt["normalized_count"]: raise SystemExit(f"SSF normalized_count mismatch: {receipt['normalized_count']!r}!={latest_receipt['normalized_count']!r}")
+  _scope_error = chip_ssf_scope_error(record_metadata, priority_csv.split(","), {**latest_receipt, "normalized_count": receipt["normalized_count"]} if "normalized_count" in receipt else latest_receipt, provenance, _record_session, source_id)
+  if _scope_error:
+   raise SystemExit(_scope_error)
 projection = load(projection_path)
 rows = projection.values() if isinstance(projection, dict) else []
 projected = next(
-    (
-        row
-        for row in rows
-        if (
-            isinstance(row, dict)
-            and row.get("connectorId") == connector_id
-            and row.get("ingestRunId") == run_id
-            and row.get("sourceId") == source_id
-        )
-    ),
-    None,
+(
+row
+for row in rows
+if (
+isinstance(row, dict)
+and row.get("connectorId") == connector_id
+and row.get("ingestRunId") == run_id
+and row.get("sourceId") == source_id
+)
+),
+None,
 )
 if projected is None and connector_id == "tw-twse-tpex-official-market":
-    raise SystemExit(
-        f"Agora projection does not bind the new receipt/run/source: "
-        f"connector={connector_id!r} expected_run={run_id!r} expected_source={source_id!r}"
-    )
+ raise SystemExit(
+ f"Agora projection does not bind the new receipt/run/source: "
+ f"connector={connector_id!r} expected_run={run_id!r} expected_source={source_id!r}"
+ )
 if projected is not None:
-    projected_freshness = projected.get("freshness") if isinstance(projected.get("freshness"), dict) else {}
-    if (
-        not projected.get("asOf")
-        or projected_freshness.get("sourceTimestamp") != projected.get("asOf")
-        or projected_freshness.get("sourceTimeStatus") != "valid"
-        or projected_freshness.get("status") not in {"fresh", "stale"}
-        or not isinstance(projected_freshness.get("stale"), bool)
-    ):
-        raise SystemExit(
-            f"Agora projection is missing explicit source-time/freshness truth: "
-            f"asOf={projected.get('asOf')!r} freshness={projected_freshness!r}"
-        )
+ projected_freshness = projected.get("freshness") if isinstance(projected.get("freshness"), dict) else {}
+ if (
+ not projected.get("asOf")
+ or projected_freshness.get("sourceTimestamp") != projected.get("asOf")
+ or projected_freshness.get("sourceTimeStatus") != "valid"
+ or projected_freshness.get("status") not in {"fresh", "stale"}
+ or not isinstance(projected_freshness.get("stale"), bool)
+ ):
+  raise SystemExit(
+  f"Agora projection is missing explicit source-time/freshness truth: "
+  f"asOf={projected.get('asOf')!r} freshness={projected_freshness!r}"
+  )
 else:
-    projected_freshness = {"status": str(freshness.get("status") or "fresh")}
-
-
+ projected_freshness = {"status": str(freshness.get("status") or "fresh")}
 if connector_id == "tw-finmind-broker-daily-report":
-    run_ids = {
-        str(item["ingest_run_id"])
-        for item in candidates
-        if item.get("ingest_run_id")
-    }
-    expected_symbols = [item for item in priority_csv.split(",") if item.strip()]
-    if not expected_symbols:
-        raise SystemExit("FinMind coverage check requires the resolved active symbols")
-    records_path = os.environ.get("FINMIND_SOURCE_RECORDS_PATH", "").strip()
-    try:
-        if not records_path:
-            raise RuntimeError("authenticated source-records readback unavailable")
-        all_records = json.loads(Path(records_path).read_text(encoding="utf-8")).get("source_records") or []
-    except Exception as exc:
-        raise SystemExit(f"FinMind coverage readback failed: {exc}") from exc
-    seen, missing_syms, covered_syms, _ = finmind_coverage(
-        all_records,
-        expected_symbols,
-        accept=lambda rec: rec.get("connector_id") == connector_id
-        and finmind_record_run_id(rec) in run_ids,
-    )
-    if not seen or missing_syms:
-        raise SystemExit(
-            "FinMind bounded refresh status=partial: "
-            f"covered={covered_syms} missing={missing_syms}; not accepted as fresh"
-        )
-
-
+ run_ids = {
+ str(item["ingest_run_id"])
+ for item in candidates
+ if item.get("ingest_run_id")
+ }
+ expected_symbols = [item for item in priority_csv.split(",") if item.strip()]
+ if not expected_symbols:
+  raise SystemExit("FinMind coverage check requires the resolved active symbols")
+ records_path = os.environ.get("FINMIND_SOURCE_RECORDS_PATH", "").strip()
+ try:
+  if not records_path:
+   raise RuntimeError("authenticated source-records readback unavailable")
+  all_records = json.loads(Path(records_path).read_text(encoding="utf-8")).get("source_records") or []
+ except Exception as exc:
+  raise SystemExit(f"FinMind coverage readback failed: {exc}") from exc
+ from services.source_ingestion.chip_publication_schedule import governed_chip_session_day as _is_fm_day
+ from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
+ _fm_expected_session = (
+ os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
+ or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
+ )
+ seen, missing_syms, covered_syms, _ = finmind_coverage(
+ all_records,
+ expected_symbols,
+ accept=lambda rec: rec.get("connector_id") == connector_id
+ and finmind_record_run_id(rec) in run_ids,
+ expected_date=_fm_expected_session,
+ )
+ if not seen or missing_syms:
+  raise SystemExit(
+  "FinMind bounded refresh status=partial: "
+  f"covered={covered_syms} missing={missing_syms}; not accepted as fresh"
+  )
 def canonical_taiwan_symbol(value):
-    symbol, suffix = value.upper().rsplit(".", 1)
-    if suffix in {"TW", "TWSE"}:
-        return f"{symbol}.TWSE"
-    if suffix in {"TWO", "TPEX"}:
-        return f"{symbol}.TPEX"
-    raise SystemExit(f"unsupported active Taiwan paper symbol: {value}")
-
-
+ symbol, suffix = value.upper().rsplit(".", 1)
+ if suffix in {"TW", "TWSE"}:
+  return f"{symbol}.TWSE"
+ if suffix in {"TWO", "TPEX"}:
+  return f"{symbol}.TPEX"
+ raise SystemExit(f"unsupported active Taiwan paper symbol: {value}")
 spot_symbols = [item for item in priority_csv.split(",") if item] if connector_id == "tw-twse-tpex-official-market" else []
 for requested_symbol in spot_symbols:
-    url = (
-        "http://127.0.0.1:18097/api/source-ingest/snapshots/latest?symbol="
-        + urllib.parse.quote(requested_symbol, safe="")
-    )
-    try:
-        with urllib.request.urlopen(url, timeout=5) as response:
-            snapshot = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        raise SystemExit(
-            f"active paper snapshot is unavailable for {requested_symbol}: {exc}"
-        ) from exc
-    execution_symbol = requested_symbol.upper()
-    canonical_symbol = canonical_taiwan_symbol(execution_symbol)
-    if snapshot.get("symbol") != execution_symbol:
-        raise SystemExit(
-            f"active paper snapshot identity mismatch for {requested_symbol}: "
-            f"{snapshot.get('symbol')!r} != {execution_symbol!r}"
-        )
-    closes = snapshot.get("closes")
-    if (
-        not isinstance(closes, list)
-        or len(closes) < 2
-        or any(
-            isinstance(close, bool)
-            or not isinstance(close, (int, float))
-            or not math.isfinite(float(close))
-            or float(close) <= 0
-            for close in closes
-        )
-    ):
-        raise SystemExit(
-            f"active paper snapshot requires at least two finite official closes "
-            f"for {requested_symbol}: closes={closes!r}"
-        )
-    event_time = timestamp(snapshot.get("event_time"))
-    now_dt = datetime.now(timezone.utc)
-    age_seconds = (now_dt - event_time).total_seconds()
-    if age_seconds < 0:
-        raise SystemExit(
-            f"active paper snapshot event_time is in the future for {requested_symbol}: "
-            f"event_time={snapshot.get('event_time')} age_seconds={age_seconds:.6f}"
-        )
-    lineage = snapshot.get("lineage") if isinstance(snapshot.get("lineage"), dict) else {}
-    connector_ids = lineage.get("connector_ids") if isinstance(lineage.get("connector_ids"), list) else []
-    source_ids = lineage.get("source_ids") if isinstance(lineage.get("source_ids"), list) else []
-    source_venue = "TWSE" if canonical_symbol.endswith(".TWSE") else "TPEx"
-    expected_prefix = f"tw-official:tw_price_daily:{source_venue}:"
-    if connector_id not in connector_ids or not any(str(source_id).startswith(expected_prefix) for source_id in source_ids):
-        raise SystemExit(f"active paper snapshot lacks official exchange lineage for {requested_symbol}")
-    if is_taiwan_symbol(canonical_symbol):
-        # Asia/Taipei market-session freshness shared with market_snapshot_admission;
-        # fail closed on stale or unverifiable calendar, receipt or lineage.
-        observed_at_raw = snapshot.get("observed_at")
-        refresh_dt = timestamp(observed_at_raw) if observed_at_raw else None
-        ev = snapshot.get("calendar_evidence")
-        if ev is None and isinstance(lineage, dict):
-            ev = lineage.get("calendar_evidence")
-        tw_ok, tw_reason, tw_detail = evaluate_taiwan_market_freshness(
-            event_time_dt=event_time,
-            now_dt=now_dt,
-            refresh_receipt_dt=refresh_dt,
-            lineage=lineage,
-            max_refresh_age_seconds=86400,
-            calendar_evidence=ev,
-        )
-        if not tw_ok:
-            raise SystemExit(
-                f"active paper snapshot failed Taiwan market-session freshness for "
-                f"{requested_symbol}: {tw_reason} {tw_detail}"
-            )
-    elif age_seconds > 86400:
-        raise SystemExit(
-            f"active paper snapshot is outside 24h for {requested_symbol}: "
-            f"event_time={snapshot.get('event_time')} age_seconds={int(age_seconds)}"
-        )
-    print(
-        "active paper snapshot accepted "
-        f"execution={execution_symbol} official={canonical_symbol} "
-        f"event_time={snapshot.get('event_time')} closes={len(closes)} "
-        f"snapshot={snapshot.get('snapshot_id')}"
-    )
+ url = (
+ "http://127.0.0.1:18097/api/source-ingest/snapshots/latest?symbol="
+ + urllib.parse.quote(requested_symbol, safe="")
+ )
+ try:
+  with urllib.request.urlopen(url, timeout=5) as response:
+   snapshot = json.loads(response.read().decode("utf-8"))
+ except Exception as exc:
+  raise SystemExit(
+  f"active paper snapshot is unavailable for {requested_symbol}: {exc}"
+  ) from exc
+ execution_symbol = requested_symbol.upper()
+ canonical_symbol = canonical_taiwan_symbol(execution_symbol)
+ if snapshot.get("symbol") != execution_symbol:
+  raise SystemExit(
+  f"active paper snapshot identity mismatch for {requested_symbol}: "
+  f"{snapshot.get('symbol')!r} != {execution_symbol!r}"
+  )
+ closes = snapshot.get("closes")
+ if (
+ not isinstance(closes, list)
+ or len(closes) < 2
+ or any(
+ isinstance(close, bool)
+ or not isinstance(close, (int, float))
+ or not math.isfinite(float(close))
+ or float(close) <= 0
+ for close in closes
+ )
+ ):
+  raise SystemExit(
+  f"active paper snapshot requires at least two finite official closes "
+  f"for {requested_symbol}: closes={closes!r}"
+  )
+ event_time = timestamp(snapshot.get("event_time"))
+ now_dt = datetime.now(timezone.utc)
+ age_seconds = (now_dt - event_time).total_seconds()
+ if age_seconds < 0:
+  raise SystemExit(
+  f"active paper snapshot event_time is in the future for {requested_symbol}: "
+  f"event_time={snapshot.get('event_time')} age_seconds={age_seconds:.6f}"
+  )
+ lineage = snapshot.get("lineage") if isinstance(snapshot.get("lineage"), dict) else {}
+ connector_ids = lineage.get("connector_ids") if isinstance(lineage.get("connector_ids"), list) else []
+ source_ids = lineage.get("source_ids") if isinstance(lineage.get("source_ids"), list) else []
+ source_venue = "TWSE" if canonical_symbol.endswith(".TWSE") else "TPEx"
+ expected_prefix = f"tw-official:tw_price_daily:{source_venue}:"
+ if connector_id not in connector_ids or not any(str(source_id).startswith(expected_prefix) for source_id in source_ids):
+  raise SystemExit(f"active paper snapshot lacks official exchange lineage for {requested_symbol}")
+ if is_taiwan_symbol(canonical_symbol):
+  observed_at_raw = snapshot.get("observed_at")
+  refresh_dt = timestamp(observed_at_raw) if observed_at_raw else None
+  ev = snapshot.get("calendar_evidence")
+  if ev is None and isinstance(lineage, dict):
+   ev = lineage.get("calendar_evidence")
+  tw_ok, tw_reason, tw_detail = evaluate_taiwan_market_freshness(
+  event_time_dt=event_time,
+  now_dt=now_dt,
+  refresh_receipt_dt=refresh_dt,
+  lineage=lineage,
+  max_refresh_age_seconds=86400,
+  calendar_evidence=ev,
+  )
+  if not tw_ok:
+   raise SystemExit(
+   f"active paper snapshot failed Taiwan market-session freshness for "
+   f"{requested_symbol}: {tw_reason} {tw_detail}"
+   )
+ elif age_seconds > 86400:
+  raise SystemExit(
+  f"active paper snapshot is outside 24h for {requested_symbol}: "
+  f"event_time={snapshot.get('event_time')} age_seconds={int(age_seconds)}"
+  )
+ print(
+ "active paper snapshot accepted "
+ f"execution={execution_symbol} official={canonical_symbol} "
+ f"event_time={snapshot.get('event_time')} closes={len(closes)} "
+ f"snapshot={snapshot.get('snapshot_id')}"
+ )
 if chip_verdict is not None and chip_verdict.status == "not_yet_published":
-    print(chip_verdict.detail, file=sys.stderr)
-    print("::notice::" + chip_verdict.detail)
-    raise SystemExit(0)
+ print(chip_verdict.detail, file=sys.stderr)
+ print("::notice::" + chip_verdict.detail)
+ raise SystemExit(0)
 if pending_drain_verdict is not None:
-    print(
-        "bounded source refresh drained older pending page within 1-page cap; current period verified fresh "
-        f"connector={connector_id} run={run_id} drained_run_date={pending_drain_verdict['drained_run_date']} "
-        f"expected_session={pending_drain_verdict['expected_session']} "
-        f"remaining_backlog={pending_drain_verdict['remaining_frontier_backlog']}"
-    )
-    raise SystemExit(0)
+ print(
+ "bounded source refresh drained older pending page within 1-page cap; current period verified fresh "
+ f"connector={connector_id} run={run_id} drained_run_date={pending_drain_verdict['drained_run_date']} "
+ f"expected_session={pending_drain_verdict['expected_session']} "
+ f"remaining_backlog={pending_drain_verdict['remaining_frontier_backlog']}"
+ )
+ raise SystemExit(0)
 print(
-    "bounded source refresh accepted "
-    f"connector={connector_id} run={run_id} source={source_id} "
-    f"freshness={projected_freshness['status']}"
+"bounded source refresh accepted "
+f"connector={connector_id} run={run_id} source={source_id} "
+f"freshness={projected_freshness['status']}"
 )
 PY
   then
@@ -2440,312 +2439,346 @@ emit_taiwan_refresh_shared_helpers() {
 # --- BEGIN_SHARED_TW_REFRESH_HELPERS ---
 from datetime import date as _sd, datetime as _sdt, timedelta as _std, timezone as _stz
 from services.source_ingestion.chip_publication_schedule import (
-    CHIP_PUBLICATION_SCHEDULES as _SCHEDS,
-    latest_published_chip_session as _slpcs,
+CHIP_PUBLICATION_SCHEDULES as _SCHEDS,
+latest_published_chip_session as _slpcs,
 )
 CHIP_RECORD_DATE_FIELDS = ("metadata.date", "metadata.normalized_row.date", "provenance.trade_date")
 CHIP_RECORD_EVENT_TIME_FIELDS = (
-    "provenance.event_time", "metadata.event_time", "provenance.available_time",
-    "metadata.available_time", "latest_receipt.source_timestamp", "freshness.source_timestamp",
+"provenance.event_time", "metadata.event_time", "provenance.available_time",
+"metadata.available_time", "latest_receipt.source_timestamp", "freshness.source_timestamp",
 )
 def is_governed_cal_session(d, cal):
-  s = d.isoformat()
-  if isinstance(cal, dict):
-    if s in (cal.get("holidays") or {}): return False
-    td = cal.get("trading_days")
-    if td:
-      if s in {str(x)[:10] for x in td if str(x).strip()}: return True
-      cs, ce = str(cal.get("coverage_start") or "")[:10], str(cal.get("coverage_end") or "")[:10]
-      if cs and ce and cs <= s <= ce: return False
-  return d.weekday() < 5
+ s = d.isoformat()
+ if isinstance(cal, dict):
+  if s in (cal.get("holidays") or {}): return False
+  td = cal.get("trading_days")
+  if td:
+   if s in {str(x)[:10] for x in td if str(x).strip()}: return True
+   cs, ce = str(cal.get("coverage_start") or "")[:10], str(cal.get("coverage_end") or "")[:10]
+   if cs and ce and cs <= s <= ce: return False
+ return d.weekday() < 5
 def derive_chip_record_provider_session(connector_id, metadata, provenance, latest_receipt=None, freshness=None, *, is_session_day):
-  import re as _sre
-  d, s = (lambda x: x if isinstance(x, dict) else {}), (lambda v: "" if v is None else str(v).strip())
-  m, p, r, f = d(metadata), d(provenance), d(latest_receipt), d(freshness)
-  row, sc, tz8 = d(m.get("normalized_row")), _SCHEDS.get(connector_id), _stz(_std(hours=8))
-  dl = sc is not None and sc.body_date_field is None
-  w = f"bounded chip record for {connector_id} "
-  ep = f"bounded dateless chip record for {connector_id} " if dl else w
-  dvals = [s(x) for x in (m.get("date"), row.get("date"), p.get("trade_date")) if s(x)]
-  dr, er = dvals[0] if dvals else "", next((s(x) for x in (p.get("event_time"), m.get("event_time"), p.get("available_time"), m.get("available_time"), r.get("source_timestamp"), f.get("source_timestamp")) if s(x)), "")
-  if not dr and not er: return None, w + f"is missing both date ({', '.join(CHIP_RECORD_DATE_FIELDS)}) and event_time ({', '.join(CHIP_RECORD_EVENT_TIME_FIELDS)})"
-  rebuilding = lambda t: (et := t.astimezone(tz8)) and is_session_day(et.date() - _std(days=sc.publication_day_offset)) and sc.earliest_observed_publication_time_taipei <= et.time() < sc.publication_time_taipei
-  rsd = None
-  if sc is not None and len({x[:10] for x in dvals}) > 1: return None, w + "has conflicting explicit dates"
-  if dr:
-    try: rsd = _sd.fromisoformat(dr[:10])
-    except ValueError: return None, w + f"has invalid date {dr!r}"
-    if sc is not None and not is_session_day(rsd): return None, w + f"carries non-session date {rsd.isoformat()!r}"
-  if rsd is None and er:
+ import re as _sre
+ d, s = (lambda x: x if isinstance(x, dict) else {}), (lambda v: "" if v is None else str(v).strip())
+ m, p, r, f = d(metadata), d(provenance), d(latest_receipt), d(freshness)
+ row, sc, tz8 = d(m.get("normalized_row")), _SCHEDS.get(connector_id), _stz(_std(hours=8))
+ dl = sc is not None and sc.body_date_field is None
+ is_fm_br = connector_id == "tw-finmind-broker-daily-report"
+ w = f"bounded chip record for {connector_id} "
+ ep = f"bounded dateless chip record for {connector_id} " if dl else w
+ ds = [m.get("date"), row.get("date"), p.get("trade_date"), m.get("trade_date"), row.get("trade_date"), m.get("price_date"), row.get("price_date")]
+ if sc is not None or is_fm_br: ds += [m.get("as_of_date"), row.get("as_of_date")]
+ dvals = [s(x) for x in ds if s(x)]
+ dr, er = dvals[0] if dvals else "", next((s(x) for x in (p.get("event_time"), m.get("event_time"), p.get("available_time"), m.get("available_time"), r.get("source_timestamp"), f.get("source_timestamp")) if s(x)), "")
+ if not dr and not er: return None, w + f"is missing both date ({', '.join(CHIP_RECORD_DATE_FIELDS)}) and event_time ({', '.join(CHIP_RECORD_EVENT_TIME_FIELDS)})"
+ rebuilding = lambda t: (et := t.astimezone(tz8)) and is_session_day(et.date() - _std(days=sc.publication_day_offset)) and sc.earliest_observed_publication_time_taipei <= et.time() < sc.publication_time_taipei
+ rsd = None
+ if sc is not None or is_fm_br:
+  try: pds = {_sd.fromisoformat(x[:10]) if _sre.match(r"^\d{4}-\d{2}-\d{2}", x) else (_ for _ in ()).throw(ValueError(x)) for x in dvals}
+  except ValueError as exc: return None, w + f"has invalid date {str(exc)!r}"
+  if len(pds) > 1: return None, w + "has conflicting explicit dates"
+  if pds: rsd = next(iter(pds))
+ elif dr:
+  try: rsd = _sd.fromisoformat(dr[:10])
+  except ValueError: return None, w + f"has invalid date {dr!r}"
+ if rsd is not None and sc is not None and not is_session_day(rsd): return None, w + f"carries non-session date {rsd.isoformat()!r}"
+ if rsd is None and er:
+  try:
+   if "T" not in er and len(er) >= 10:
+    if dl: return None, ep + f"has date-only timestamp {er!r}"
+    rsd = _sd.fromisoformat(er[:10])
+   else:
+    dt = _sdt.fromisoformat(er.replace("Z", "+00:00"))
+    if dl and (dt.tzinfo is None or dt.utcoffset() is None): return None, ep + f"has timezone-naive timestamp {er!r}"
+    if dt.tzinfo is None: dt = dt.replace(tzinfo=_stz.utc)
+    if dl and rebuilding(dt): return None, ep + f"timestamp {er!r} in ambiguous provider rebuild window"
+    rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(tz8).date()
+  except ValueError: return None, w + f"has invalid event_time {er!r}"
+ raw_vals = []
+ if connector_id in _SCHEDS or connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS or dl:
+  dk, sq = {"date", "日期", "資料日期", "tradedate", "tradingdate", "publicationdate"}, lambda k: _sre.sub(r"[\s_-]+", "", str(k)).lower()
+  mraw = m.get("raw_row")
+  rsrcs = [x for x in (row.get("raw_row"), mraw, row.get("raw_market_row"), mraw.get("market") if isinstance(mraw, dict) else None) if isinstance(x, dict)]
+  raw_vals = [s(v) for src in rsrcs for k, v in src.items() if sq(k) in dk and not isinstance(v, (dict, list)) and s(v)]
+  for src in (row.get("payload_raw_dates"), m.get("payload_raw_dates")):
+   if src is None: continue
+   if not isinstance(src, dict): return None, ep + f"invalid payload_raw_dates {src!r}"
+   for k, v in src.items():
+    if sq(k) not in dk or not s(v): return None, ep + f"invalid payload_raw_dates {k!r}={v!r}"
+    raw_vals.append(s(v))
+  for rv in raw_vals:
+   g = _sre.fullmatch(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))", rv)
+   try:
+    if not g: raise ValueError(rv)
+    pd = _sd(int(g[1]) + (1911 if len(g[1]) == 3 else 0), int(g[3] or g[5]), int(g[4] or g[6]))
+   except ValueError: return None, ep + f"has invalid raw date {rv!r}"
+   if pd != rsd: return None, ep + f"raw date {rv!r} conflicts with session {rsd.isoformat()!r}"
+ if dl:
+  if not (dr and raw_vals):
+   at_vals = [s(x) for x in (m.get("ingest_time"), row.get("ingest_time"), p.get("ingest_time"), r.get("finished_at"), r.get("created_at"), f.get("last_success_at")) if s(x)]
+   if not at_vals: return None, ep + f"date {rsd.isoformat()!r} is missing acquisition time"
+   for at_raw in at_vals:
     try:
-      if "T" not in er and len(er) >= 10:
-        if dl: return None, ep + f"has date-only timestamp {er!r}"
-        rsd = _sd.fromisoformat(er[:10])
-      else:
-        dt = _sdt.fromisoformat(er.replace("Z", "+00:00"))
-        if dl and (dt.tzinfo is None or dt.utcoffset() is None): return None, ep + f"has timezone-naive timestamp {er!r}"
-        if dt.tzinfo is None: dt = dt.replace(tzinfo=_stz.utc)
-        if dl and rebuilding(dt): return None, ep + f"timestamp {er!r} in ambiguous provider rebuild window"
-        rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(tz8).date()
-    except ValueError: return None, w + f"has invalid event_time {er!r}"
-  raw_vals = []
-  if connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS or dl:
-    dk, sq = {"date", "日期", "資料日期", "tradedate"}, lambda k: _sre.sub(r"[\s_-]+", "", str(k)).lower()
-    raw_vals = [s(v) for src in (row.get("raw_row"), m.get("raw_row")) if isinstance(src, dict) for k, v in src.items() if sq(k) in dk and s(v)]
-    for src in (row.get("payload_raw_dates"), m.get("payload_raw_dates")):
-      if src is None: continue
-      if not isinstance(src, dict): return None, ep + f"invalid payload_raw_dates {src!r}"
-      for k, v in src.items():
-        if sq(k) not in dk or not s(v): return None, ep + f"invalid payload_raw_dates {k!r}={v!r}"
-        raw_vals.append(s(v))
-    for rv in raw_vals:
-      g = _sre.fullmatch(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))", rv)
-      try:
-        if not g: raise ValueError(rv)
-        pd = _sd(int(g[1]) + (1911 if len(g[1]) == 3 else 0), int(g[3] or g[5]), int(g[4] or g[6]))
-      except ValueError: return None, ep + f"has invalid raw date {rv!r}"
-      if pd != rsd: return None, ep + f"raw date {rv!r} conflicts with session {rsd.isoformat()!r}"
-  if dl:
-    if not (dr and raw_vals):
-      at_vals = [s(x) for x in (m.get("ingest_time"), row.get("ingest_time"), p.get("ingest_time"), r.get("finished_at"), r.get("created_at"), f.get("last_success_at")) if s(x)]
-      if not at_vals: return None, ep + f"date {rsd.isoformat()!r} is missing acquisition time"
-      for at_raw in at_vals:
-        try:
-          at = _sdt.fromisoformat(at_raw.replace("Z", "+00:00"))
-          if at.tzinfo is None or at.utcoffset() is None: raise ValueError("naive")
-          pub = None if rebuilding(at) else _slpcs(connector_id, at, is_session_day=is_session_day)
-        except ValueError: pub = None
-        if pub != rsd: return None, ep + f"date {rsd.isoformat()!r} mismatches acquisition time {at_raw!r}"
-    for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
-      ok = isinstance(ch, dict) and ch.get("connector_id") == connector_id and s(ch.get("session"))[:10] == rsd.isoformat()
-      if ok and ch.get("status") == "chain_verified":
-        h, ms = ch.get("matched_count"), ch.get("mismatched_count")
-        ok = type(h) is int and type(ms) is int and h > 0 and ms >= 0 and h >= 0.9 * (h + ms)
-      elif ok: ok = ch.get("status") in {"first_load_accepted", "gap_bridged"}
-      if not ok: return None, ep + f"has invalid session_chain evidence: {ch!r}"
-  return rsd, None
-
-
-# Full-market chip coverage helpers live in the running script (older images lack them).
+     at = _sdt.fromisoformat(at_raw.replace("Z", "+00:00"))
+     if at.tzinfo is None or at.utcoffset() is None: raise ValueError("naive")
+     pub = None if rebuilding(at) else _slpcs(connector_id, at, is_session_day=is_session_day)
+    except ValueError: pub = None
+    if pub != rsd: return None, ep + f"date {rsd.isoformat()!r} mismatches acquisition time {at_raw!r}"
+  for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
+   ok = isinstance(ch, dict) and ch.get("connector_id") == connector_id and s(ch.get("session"))[:10] == rsd.isoformat()
+   if ok and ch.get("status") == "chain_verified":
+    h, ms = ch.get("matched_count"), ch.get("mismatched_count")
+    ok = type(h) is int and type(ms) is int and h > 0 and ms >= 0 and h >= 0.9 * (h + ms)
+   elif ok: ok = ch.get("status") in {"first_load_accepted", "gap_bridged"}
+   if not ok: return None, ep + f"has invalid session_chain evidence: {ch!r}"
+ return rsd, None
 FULL_MARKET_CHIP_CONNECTOR_IDS = frozenset({
-    "tw-official-twse-margin-balances",
-    "tw-official-tpex-margin-balances",
-    "tw-official-tpex-institutional-flow",
+"tw-official-twse-margin-balances",
+"tw-official-tpex-margin-balances",
+"tw-official-tpex-institutional-flow",
 })
-
-
 def chip_row_coverage_outcome(connector_id, record_metadata, stored_count, record_session, expected_session):
-    """Coverage of one full-market chip run against the provider listed count; never raises."""
-    if connector_id not in FULL_MARKET_CHIP_CONNECTOR_IDS:
-        return None
-    listed = (record_metadata or {}).get("provider_listed_count")
-    stored = int(stored_count or 0)
-    expected = str(expected_session)[:10]
-    got = str(record_session or "")[:10]
-    base = {"connector_id": connector_id, "expected_session": expected, "stored_session": got,
-            "stored_count": stored, "provider_listed_count": listed}
-    if not isinstance(listed, int) or isinstance(listed, bool) or listed < 1:
-        return {**base, "status": "coverage_unverified_image_predates_full_market", "is_failure": False,
-                "missing_count": None,
-                "detail": f"{connector_id} record has no provider_listed_count (image predates full-market "
-                          f"chip storage); stored count {stored}; coverage not verified"}
-    if got != expected:
-        return {**base, "status": "session_mismatch", "is_failure": True, "missing_count": max(listed - stored, 0),
-                "detail": f"{connector_id} stored session {got!r} != expected {expected!r}"}
-    missing = max(listed - stored, 0)
-    if missing:
-        return {**base, "status": "partial", "is_failure": True, "missing_count": missing,
-                "detail": f"{connector_id} stored {stored} of {listed} provider rows; missing {missing}"}
-    return {**base, "status": "complete", "is_failure": False, "missing_count": 0,
-            "detail": f"{connector_id} stored all {listed} provider rows for {expected}"}
-
-
-def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None, record_session=None):
-  d=lambda x:x if isinstance(x,dict) else {}
-  m,row,lr,pv=d(metadata),d(d(metadata).get("normalized_row")),d(latest_receipt),d(provenance)
-  b=lambda v:str(v or "").strip().upper().removeprefix("EQ:").strip().split(".")[0]
-  w={b(x) for x in active}-{""}
-  if not w:return None
-  e=lambda msg:f"controller source record {msg} is outside active scope {sorted(w)}"
-  rid,prid,st=str(lr.get("ingest_run_id") or "").strip(),str(pv.get("source_ingest_run_id") or "").strip(),lr.get("normalized_count")
-  if not(rid and prid==rid and type(st) is int and st>=1):return e(f"bad normalized_count={st!r} run={rid!r}/{prid!r}")
-  def gl(k,fn):
-    vs=[fn(s[k]) for s in(m,row) if k in s]
-    return(None,e(f"bad/missing {k}")) if not vs or any(v is None for v in vs) or len(vs)>1 and vs[0]!=vs[1] else(vs[0],None)
-  bs=lambda r:{b(x) for x in r}-{""} if isinstance(r,(list,tuple)) else None
-  sl=lambda r:set(t) if isinstance(r,(list,tuple)) and all(isinstance(x,str) and x.strip() for x in r) and len(t:=[x.strip() for x in r])==len(set(t)) else None
-  cs={b(s["underlying_code"]) for s in(m,row) if "underlying_code" in s and b(s["underlying_code"])}
-  ms={str(s["snapshot_scope_mode"] or "").strip().lower() for s in(m,row) if "snapshot_scope_mode" in s and str(s["snapshot_scope_mode"] or "").strip()}
-  if len(cs)>1 or len(ms)>1:return e(f"conflicting underlying={sorted(cs)} mode={sorted(ms)}")
-  c,md=next(iter(cs),""),next(iter(ms),"")
-  if md!="scoped":return e(f"underlying {c!r} mode={md!r}")
-  sc,er=gl("snapshot_scope",bs)
-  if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
-  obs,er=gl("snapshot_observed_underlyings",bs)
-  if er:return er
-  emp,er=gl("snapshot_empty_underlyings",bs)
-  if er:return er
-  cids,er=gl("snapshot_contract_ids",sl)
-  if er:return er
-  rcnt,er=gl("snapshot_record_count",lambda v:v if type(v) is int and v>=1 else None)
-  if er or rcnt!=st:return er or e(f"snapshot_record_count {rcnt}!={st}")
-  def pd(v):
-    try:return v if isinstance(v,str) and len(v)==10 and _sd.fromisoformat(v).isoformat()==v else None
-    except ValueError:return None
-  mdi,er=gl("snapshot_market_date",pd)
-  rs=record_session.isoformat() if hasattr(record_session,"isoformat") else str(record_session or "").strip()[:10]
-  if er or(rs and mdi!=rs) or any(str(s.get("date") or "").strip()[:10] not in("",mdi) for s in(m,row)):return er or e(f"snapshot_market_date {mdi!r}!={rs!r}")
-  tv=[s["tombstone"] for s in(m,row) if "tombstone" in s]
-  kv={str(s["kind"]).strip().lower() for s in(m,row) if "kind" in s and str(s["kind"] or "").strip()}
-  if any(type(v) is not bool for v in tv) or len(set(tv))>1 or len(kv)>1:return e(f"bad tombstone={tv!r} kind={sorted(kv)}")
-  tb,kd=(tv[0] if tv else None),next(iter(kv),"")
-  if(tb is True and kd not in("","stock_future_tombstone")) or(tb is False and kd=="stock_future_tombstone"):return e(f"tombstone={tb!r} kind={kd!r}")
-  if(obs&emp) or not((obs|emp)<=sc) or not(w<=(obs|emp)):return e(f"incomplete obs={sorted(obs)} emp={sorted(emp)} scope={sorted(sc)}")
-  if tb is True or kd=="stock_future_tombstone":return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
-  return None if(obs and len(cids)==rcnt and c and c in obs) else e(f"underlying {c!r} obs={sorted(obs)} cids={len(cids)} rcnt={rcnt}")
-
-
+ """Coverage of one full-market chip run against the provider listed count; never raises."""
+ if connector_id not in FULL_MARKET_CHIP_CONNECTOR_IDS:
+  return None
+ listed = (record_metadata or {}).get("provider_listed_count")
+ stored = int(stored_count or 0)
+ expected = str(expected_session)[:10]
+ got = str(record_session or "")[:10]
+ base = {"connector_id": connector_id, "expected_session": expected, "stored_session": got,
+ "stored_count": stored, "provider_listed_count": listed}
+ if not isinstance(listed, int) or isinstance(listed, bool) or listed < 1:
+  return {**base, "status": "coverage_unverified_image_predates_full_market", "is_failure": False,
+  "missing_count": None,
+  "detail": f"{connector_id} record has no provider_listed_count (image predates full-market "
+  f"chip storage); stored count {stored}; coverage not verified"}
+ if got != expected:
+  return {**base, "status": "session_mismatch", "is_failure": True, "missing_count": max(listed - stored, 0),
+  "detail": f"{connector_id} stored session {got!r} != expected {expected!r}"}
+ missing = max(listed - stored, 0)
+ if missing:
+  return {**base, "status": "partial", "is_failure": True, "missing_count": missing,
+  "detail": f"{connector_id} stored {stored} of {listed} provider rows; missing {missing}"}
+ return {**base, "status": "complete", "is_failure": False, "missing_count": 0,
+ "detail": f"{connector_id} stored all {listed} provider rows for {expected}"}
+def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None, record_session=None, source_id=""):
+ d=lambda x:x if isinstance(x,dict) else {}
+ m,row,lr,pv=d(metadata),d(d(metadata).get("normalized_row")),d(latest_receipt),d(provenance)
+ b=lambda v:str(v or "").strip().upper().removeprefix("EQ:").strip().split(".")[0]
+ w={b(x) for x in active}-{""}
+ if not w:return None
+ e=lambda msg:f"controller source record {msg} is outside active scope {sorted(w)}"
+ rid,prid,st=str(lr.get("ingest_run_id") or "").strip(),str(pv.get("source_ingest_run_id") or "").strip(),lr.get("normalized_count")
+ if not(rid and prid==rid and type(st) is int and st>=1):return e(f"bad normalized_count={st!r} run={rid!r}/{prid!r}")
+ def gl(k,fn):
+  vs=[fn(s[k]) for s in(m,row) if k in s]
+  return(None,e(f"bad/missing {k}")) if not vs or any(v is None for v in vs) or len(vs)>1 and vs[0]!=vs[1] else(vs[0],None)
+ bs=lambda r:{b(x) for x in r}-{""} if isinstance(r,(list,tuple)) else None
+ sl=lambda r:set(t) if isinstance(r,(list,tuple)) and all(isinstance(x,str) and x.strip() for x in r) and len(t:=[x.strip() for x in r])==len(set(t)) else None
+ cs={b(s["underlying_code"]) for s in(m,row) if "underlying_code" in s and b(s["underlying_code"])}
+ ms={str(s["snapshot_scope_mode"] or "").strip().lower() for s in(m,row) if "snapshot_scope_mode" in s and str(s["snapshot_scope_mode"] or "").strip()}
+ if len(cs)>1 or len(ms)>1:return e(f"conflicting underlying={sorted(cs)} mode={sorted(ms)}")
+ c,md=next(iter(cs),""),next(iter(ms),"")
+ if md!="scoped":return e(f"underlying {c!r} mode={md!r}")
+ sc,er=gl("snapshot_scope",bs)
+ if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
+ obs,er=gl("snapshot_observed_underlyings",bs)
+ if er:return er
+ emp,er=gl("snapshot_empty_underlyings",bs)
+ if er:return er
+ cids,er=gl("snapshot_contract_ids",sl)
+ if er:return er
+ rcnt,er=gl("snapshot_record_count",lambda v:v if type(v) is int and v>=1 else None)
+ if er or rcnt!=st:return er or e(f"snapshot_record_count {rcnt}!={st}")
+ def pd(v):
+  try:return v if isinstance(v,str) and len(v)==10 and _sd.fromisoformat(v).isoformat()==v else None
+  except ValueError:return None
+ mdi,er=gl("snapshot_market_date",pd)
+ rs=record_session.isoformat() if hasattr(record_session,"isoformat") else str(record_session or "").strip()[:10]
+ if er or(rs and mdi!=rs) or any(str(s.get(k) or "").strip()[:10] not in("",mdi) for s in(m,row) for k in("date","price_date","as_of_date")):return er or e(f"snapshot_market_date {mdi!r}!={rs!r}")
+ tv=[s["tombstone"] for s in(m,row) if "tombstone" in s]
+ kv={str(s["kind"]).strip().lower() for s in(m,row) if "kind" in s and str(s["kind"] or "").strip()}
+ if any(type(v) is not bool for v in tv) or len(set(tv))>1 or len(kv)>1:return e(f"bad tombstone={tv!r} kind={sorted(kv)}")
+ tb,kd=(tv[0] if tv else None),next(iter(kv),"")
+ if(tb is True and kd not in("","stock_future_tombstone")) or(tb is False and kd=="stock_future_tombstone"):return e(f"tombstone={tb!r} kind={kd!r}")
+ if(obs&emp) or not((obs|emp)<=sc) or not(w<=(obs|emp)):return e(f"incomplete obs={sorted(obs)} emp={sorted(emp)} scope={sorted(sc)}")
+ if tb is True or kd=="stock_future_tombstone":return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
+ if not(obs and len(cids)==rcnt and c and c in obs):return e(f"underlying {c!r} obs={sorted(obs)} cids={len(cids)} rcnt={rcnt}")
+ parts=[x.split(":") for x in cids]
+ if any(len(p)!=3 or p[0]!="ssf" or not p[1] or not p[2] for p in parts):return e("bad snapshot_contract_ids format")
+ c_cts={p[1] for p in parts}
+ if len(obs)>len(c_cts):return e(f"obs={len(obs)} > contracts={len(c_cts)}")
+ id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}
+ id_evs|={f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
+ sp=str(source_id or "").strip().split(":")
+ if len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and sp[2] and sp[3]:id_evs.add(f"ssf:{sp[2]}:{sp[3]}")
+ if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"row contract_id={sorted(id_evs)} not uniquely in snapshot_contract_ids")
+ this_ct=next(iter(id_evs)).split(":")[1]
+ for s in(m,row):
+  if "snapshot_contracts" in s:
+   sct=sl(s["snapshot_contracts"])
+   if sct is None or sct!=c_cts or this_ct not in sct:return e("snapshot_contracts mismatch")
+  if "snapshot_contract_underlyings" in s:
+   scu=s["snapshot_contract_underlyings"]
+   if not isinstance(scu,dict) or set(scu)!=c_cts or {b(v) for v in scu.values()}!=obs or b(scu.get(this_ct))!=c:return e("snapshot_contract_underlyings mismatch")
+ return None
 def finmind_bare_symbol(value):
-    text = str(value).strip().upper()
-    for suffix in (".TWSE", ".TPEX", ".TWO", ".TW"):
-        if text.endswith(suffix):
-            return text[: -len(suffix)]
-    return text
-
-
+ text = str(value).strip().upper()
+ for suffix in (".TWSE", ".TPEX", ".TWO", ".TW"):
+  if text.endswith(suffix):
+   return text[: -len(suffix)]
+ return text
 def finmind_record_run_id(record):
-    if not isinstance(record, dict):
-        return ""
-    prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
-    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-    return str(prov.get("source_ingest_run_id") or meta.get("source_ingest_run_id") or "").strip()
-
-
-def finmind_coverage(records, expected, *, accept):
-    """Union refresh_coverage across every accepted batch record against the current symbols."""
-    covered = set()
-    partial_missing = set()
-    seen = False
-    for record in records:
-        if not isinstance(record, dict) or not accept(record):
-            continue
-        meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        cov = meta.get("refresh_coverage")
-        if not isinstance(cov, dict):
-            continue
-        seen = True
-        covered.update(finmind_bare_symbol(item) for item in (cov.get("covered_symbols") or []))
-        partial_missing.update(finmind_bare_symbol(item) for item in (cov.get("missing_symbols") or []))
-    wanted = [finmind_bare_symbol(item) for item in expected]
-    missing = [item for item in dict.fromkeys(wanted) if item not in covered]
-    return seen, missing, sorted(covered), sorted(partial_missing)
-
-
+ if not isinstance(record, dict):
+  return ""
+ prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+ meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+ return str(prov.get("source_ingest_run_id") or meta.get("source_ingest_run_id") or "").strip()
+def finmind_coverage(records, expected, *, accept, expected_date=None):
+ """Verify per-record symbol and actual trade_date across accepted broker records."""
+ import re as _fre
+ covered, partial_missing, seen = set(), set(), False
+ exp_d = str(expected_date)[:10] if expected_date else ""
+ for record in records:
+  if not isinstance(record, dict) or not accept(record): continue
+  meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+  prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+  row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+  cov = meta.get("refresh_coverage")
+  if cov is not None and not isinstance(cov, dict): continue
+  sp = str(record.get("source_id") or "").strip().split(":")
+  sid_sym = sp[1] if len(sp) >= 4 and sp[0] == "finmind-broker-top" else ""
+  sid_dt = sp[2] if len(sp) >= 4 and sp[0] == "finmind-broker-top" and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}", sp[2]) else ""
+  d_raws = [meta.get("trade_date"), meta.get("date"), meta.get("as_of_date"), str(meta.get("event_time") or "")[:10], prov.get("trade_date"), row.get("trade_date"), row.get("date"), sid_dt]
+  dates = set()
+  bad = False
+  for v in d_raws:
+   t = str(v or "").strip()
+   if not t: continue
+   try:
+    if not _fre.match(r"^\d{4}-\d{2}-\d{2}", t): raise ValueError(t)
+    dates.add(_sd.fromisoformat(t[:10]).isoformat())
+   except ValueError: bad = True; break
+  if bad or len(dates) != 1: continue
+  rec_date = next(iter(dates))
+  if exp_d and rec_date != exp_d: continue
+  syms = {finmind_bare_symbol(v) for v in (meta.get("symbol"), row.get("symbol"), prov.get("symbol"), sid_sym) if str(v or "").strip()}
+  if len(syms) != 1: continue
+  rec_sym = next(iter(syms))
+  if isinstance(cov, dict):
+   ctd = str(cov.get("trade_date") or "").strip()[:10]
+   if ctd and ctd != rec_date: continue
+   c_cov = {finmind_bare_symbol(x) for x in (cov.get("covered_symbols") or []) if str(x or "").strip()}
+   if c_cov and rec_sym not in c_cov: continue
+   partial_missing.update(finmind_bare_symbol(item) for item in (cov.get("missing_symbols") or []))
+  seen = True
+  covered.add(rec_sym)
+ wanted = [finmind_bare_symbol(item) for item in expected]
+ missing = [item for item in dict.fromkeys(wanted) if item not in covered]
+ return seen, missing, sorted(covered), sorted(partial_missing)
 def load_monitored_close_snapshots(snap_path_raw=None):
-    """Read-only collector_close lineage strictly for governed SnapshotUniverse members.
+ """Read-only collector_close lineage strictly for governed SnapshotUniverse members.
 
     Never instantiates LatestMarketSnapshotStore (avoids compaction/seeding), never touches
     universe recency, and never scans snapshots outside SnapshotUniverse membership.
     """
-    import fcntl
-    import json as _json
-    import os as _os
-    import sqlite3 as _sqlite3
-    from pathlib import Path as _Path
-    from services.source_ingestion.requirement_state import (
-        DAILY_SNAPSHOT_DATASET,
-        MARKET_SNAPSHOT_STORE_ENV,
-        _market_snapshots_from_lines,
-        _snapshot_from_row,
-    )
-    from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION, member_key
-
-    raw_path = (
-        str(snap_path_raw or "").strip()
-        or str(_os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH") or "").strip()
-        or "/data/source-ingest/latest_market_snapshots.jsonl"
-    )
-    snap_path = _Path(raw_path)
-    universe_path = snap_path.with_name(snap_path.name + ".universe.json")
-    if not universe_path.is_file():
-        return {"universe_state": "missing", "monitored_snapshots": {}}
+ import fcntl
+ import json as _json
+ import os as _os
+ import sqlite3 as _sqlite3
+ from pathlib import Path as _Path
+ from services.source_ingestion.requirement_state import (
+ DAILY_SNAPSHOT_DATASET,
+ MARKET_SNAPSHOT_STORE_ENV,
+ _market_snapshots_from_lines,
+ _snapshot_from_row,
+ )
+ from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION, member_key
+ raw_path = (
+ str(snap_path_raw or "").strip()
+ or str(_os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH") or "").strip()
+ or "/data/source-ingest/latest_market_snapshots.jsonl"
+ )
+ snap_path = _Path(raw_path)
+ universe_path = snap_path.with_name(snap_path.name + ".universe.json")
+ if not universe_path.is_file():
+  return {"universe_state": "missing", "monitored_snapshots": {}}
+ try:
+  data = _json.loads(universe_path.read_text(encoding="utf-8"))
+  members = data.get("members") if isinstance(data, dict) else None
+  if data.get("schema_version") != STATE_SCHEMA_VERSION or not isinstance(members, dict):
+   return {"universe_state": "unreadable", "monitored_snapshots": {}}
+ except Exception:
+  return {"universe_state": "unreadable", "monitored_snapshots": {}}
+ member_keys = {str(k).strip().upper() for k in members if str(k).strip()}
+ if not member_keys:
+  return {"universe_state": "ready", "monitored_snapshots": {}}
+ candidate_symbols = set()
+ for raw_key, entry in members.items():
+  key = str(raw_key).strip().upper()
+  if not key:
+   continue
+  candidate_symbols.update((key, f"{key}.TWSE", f"{key}.TPEX", f"{key}.TW", f"{key}.TWO"))
+  if isinstance(entry, dict):
+   sym_val = str(entry.get("symbol") or "").strip().upper()
+   if sym_val:
+    candidate_symbols.add(sym_val)
+ mode = str(_os.environ.get(MARKET_SNAPSHOT_STORE_ENV) or "journal").strip().lower()
+ sqlite_path = _Path(str(snap_path) + ".current.sqlite3")
+ matched = []
+ try:
+  if mode in ("sqlite", "dual") and sqlite_path.is_file():
+   conn = _sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=5.0)
+   try:
+    ordered_candidates = sorted(candidate_symbols)
+    rows = []
+    for idx in range(0, len(ordered_candidates), 200):
+     chunk = ordered_candidates[idx : idx + 200]
+     placeholders = ",".join("?" for _ in chunk)
+     rows.extend(
+     conn.execute(
+     f"SELECT symbol, digest, record, observed_at FROM snapshot_current "
+     f"WHERE dataset=? AND symbol IN ({placeholders})",
+     (DAILY_SNAPSHOT_DATASET, *chunk),
+     ).fetchall()
+     )
+   finally:
+    conn.close()
+   for sym, digest, blob, observed_at in rows:
+    if member_key(sym) in member_keys:
+     matched.append(
+     _snapshot_from_row(
+     (str(sym), DAILY_SNAPSHOT_DATASET),
+     (str(digest), bytes(blob), str(observed_at)),
+     )
+     )
+  elif snap_path.is_file():
+   with snap_path.open("rb") as handle:
+    fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
     try:
-        data = _json.loads(universe_path.read_text(encoding="utf-8"))
-        members = data.get("members") if isinstance(data, dict) else None
-        if data.get("schema_version") != STATE_SCHEMA_VERSION or not isinstance(members, dict):
-            return {"universe_state": "unreadable", "monitored_snapshots": {}}
-    except Exception:
-        return {"universe_state": "unreadable", "monitored_snapshots": {}}
-    member_keys = {str(k).strip().upper() for k in members if str(k).strip()}
-    if not member_keys:
-        return {"universe_state": "ready", "monitored_snapshots": {}}
-    candidate_symbols = set()
-    for raw_key, entry in members.items():
-        key = str(raw_key).strip().upper()
-        if not key:
-            continue
-        candidate_symbols.update((key, f"{key}.TWSE", f"{key}.TPEX", f"{key}.TW", f"{key}.TWO"))
-        if isinstance(entry, dict):
-            sym_val = str(entry.get("symbol") or "").strip().upper()
-            if sym_val:
-                candidate_symbols.add(sym_val)
-    mode = str(_os.environ.get(MARKET_SNAPSHOT_STORE_ENV) or "journal").strip().lower()
-    sqlite_path = _Path(str(snap_path) + ".current.sqlite3")
-    matched = []
-    try:
-        if mode in ("sqlite", "dual") and sqlite_path.is_file():
-            conn = _sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                ordered_candidates = sorted(candidate_symbols)
-                rows = []
-                for idx in range(0, len(ordered_candidates), 200):
-                    chunk = ordered_candidates[idx : idx + 200]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows.extend(
-                        conn.execute(
-                            f"SELECT symbol, digest, record, observed_at FROM snapshot_current "
-                            f"WHERE dataset=? AND symbol IN ({placeholders})",
-                            (DAILY_SNAPSHOT_DATASET, *chunk),
-                        ).fetchall()
-                    )
-            finally:
-                conn.close()
-            for sym, digest, blob, observed_at in rows:
-                if member_key(sym) in member_keys:
-                    matched.append(
-                        _snapshot_from_row(
-                            (str(sym), DAILY_SNAPSHOT_DATASET),
-                            (str(digest), bytes(blob), str(observed_at)),
-                        )
-                    )
-        elif snap_path.is_file():
-            with snap_path.open("rb") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-                try:
-                    lines = handle.read().decode("utf-8").splitlines()
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            loaded = _market_snapshots_from_lines(lines, path=snap_path)
-            for (sym, ds), snap in loaded.items():
-                if ds == DAILY_SNAPSHOT_DATASET and member_key(sym) in member_keys:
-                    matched.append(snap)
-    except Exception:
-        return {"universe_state": "unreadable", "monitored_snapshots": {}}
-    monitored = {}
-    for snap in matched:
-        pub = snap.to_public_dict()
-        cc = (pub.get("lineage") or {}).get("collector_close") or []
-        if not cc:
-            continue
-        sym_key = str(pub.get("symbol") or snap.symbol).upper()
-        monitored[sym_key] = {
-            "symbol": sym_key,
-            "event_time": pub.get("event_time"),
-            "observed_at": pub.get("observed_at"),
-            "lineage": {"collector_close": cc},
-        }
-    return {"universe_state": "ready", "monitored_snapshots": monitored}
-# --- END_SHARED_TW_REFRESH_HELPERS ---
+     lines = handle.read().decode("utf-8").splitlines()
+    finally:
+     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+   loaded = _market_snapshots_from_lines(lines, path=snap_path)
+   for (sym, ds), snap in loaded.items():
+    if ds == DAILY_SNAPSHOT_DATASET and member_key(sym) in member_keys:
+     matched.append(snap)
+ except Exception:
+  return {"universe_state": "unreadable", "monitored_snapshots": {}}
+ monitored = {}
+ for snap in matched:
+  pub = snap.to_public_dict()
+  cc = (pub.get("lineage") or {}).get("collector_close") or []
+  if not cc:
+   continue
+  sym_key = str(pub.get("symbol") or snap.symbol).upper()
+  monitored[sym_key] = {
+  "symbol": sym_key,
+  "event_time": pub.get("event_time"),
+  "observed_at": pub.get("observed_at"),
+  "lineage": {"collector_close": cc},
+  }
+ return {"universe_state": "ready", "monitored_snapshots": monitored}
 SHARED_TW_REFRESH_HELPERS_PY
 }
 
@@ -2865,7 +2898,7 @@ run_finmind_broker_whole_market() {
     -e PANTHEON_EXTERNAL_EGRESS=allowlist \
     -e PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=api.finmindtrade.com,storage.googleapis.com \
     -e SOURCE_INGEST_BOUNDED_TRADE_DATE="${SOURCE_INGEST_BOUNDED_TRADE_DATE:-}" \
-    -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-}" \
+    -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at:-${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-}}" \
     -e SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
     -e BROKER_WHOLE_MARKET_MAX_WALL_SECONDS="${BROKER_WHOLE_MARKET_MAX_WALL_SECONDS:-480}" \
     -e FINMIND_BROKER_STORAGE_OBJECTS_ENABLED="${FINMIND_BROKER_STORAGE_OBJECTS_ENABLED:-false}" \
@@ -2886,9 +2919,15 @@ from services.source_ingestion.chip_publication_schedule import governed_chip_se
 now = datetime.now(timezone.utc)
 selected = os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
 if selected:
-    parsed = datetime.fromisoformat(selected.replace("Z", "+00:00"))
-    if parsed.tzinfo is not None and parsed <= now:
-        now = parsed
+    try:
+        parsed = datetime.fromisoformat(selected.replace("Z", "+00:00"))
+    except ValueError:
+        print(json.dumps({"status": "failed", "reason": f"invalid session selection time: {selected!r}", "fallback_required": False, "requests_made": 0}))
+        raise SystemExit(0)
+    if parsed.tzinfo is None or parsed.utcoffset() is None or parsed > now:
+        print(json.dumps({"status": "failed", "reason": f"session selection time must be aware and not future: {selected!r}", "fallback_required": False, "requests_made": 0}))
+        raise SystemExit(0)
+    now = parsed
 trade_date = latest_published_broker_session(now, is_session_day=session_day).isoformat()
 explicit = os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()
 if explicit:
@@ -2932,298 +2971,269 @@ check_taiwan_refresh_preflight() {
     fetch_tw_monitored_close_snapshots "${monitored_close_file}" || { rm -f "${monitored_close_file}"; monitored_close_file=""; }
   fi
   FINMIND_SOURCE_RECORDS_PATH="${finmind_records_file}" \
+    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at:-${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-}}" \
     TW_MONITORED_CLOSE_SNAPSHOTS_PATH="${monitored_close_file}" \
     TW_REFRESH_SHARED_HELPERS_PY="$(emit_taiwan_refresh_shared_helpers)" \
     python3 - "${force}" <<'PREFLIGHT_PY'
 import json, os, sys, urllib.error, urllib.parse, urllib.request
 from datetime import date, datetime, time, timedelta, timezone
-
 tz = timezone(timedelta(hours=8))
 force = str(sys.argv[1]).lower() == "true"
-# PANTHEON_REFRESH_PREFLIGHT_NOW pins the clock so delayed scheduled runs can be reproduced.
-pinned_now = os.environ.get("PANTHEON_REFRESH_PREFLIGHT_NOW", "").strip()
-now_u = datetime.fromisoformat(pinned_now.replace("Z", "+00:00")) if pinned_now else datetime.now(timezone.utc)
+pinned_now = (
+os.environ.get("PANTHEON_REFRESH_PREFLIGHT_NOW", "").strip()
+or os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
+)
+try:
+ now_u = datetime.fromisoformat(pinned_now.replace("Z", "+00:00")) if pinned_now else datetime.now(timezone.utc)
+ if pinned_now and (now_u.tzinfo is None or now_u.utcoffset() is None):
+  raise ValueError("must be timezone-aware")
+except ValueError as exc:
+ sys.exit(print(json.dumps({"status": "error", "reason": "invalid_session_selected_at", "detail": str(exc)}, sort_keys=True)))
 now_t = now_u.astimezone(tz)
 d_str = str(now_t.date())
 def emit(status, **kw):
-    sys.exit(print(json.dumps({"status": status, "taipei_date": d_str, **kw}, sort_keys=True)))
-
+ sys.exit(print(json.dumps({"status": status, "taipei_date": d_str, **kw}, sort_keys=True)))
 from services.execution.market_snapshot_admission import evaluate_taiwan_market_freshness, validate_taiwan_calendar_evidence
-
 exec(
-    compile(
-        os.environ["TW_REFRESH_SHARED_HELPERS_PY"],
-        "<deploy_nonprod_vm.sh:SHARED_TW_REFRESH_HELPERS>",
-        "exec",
-    ),
-    globals(),
+compile(
+os.environ["TW_REFRESH_SHARED_HELPERS_PY"],
+"<deploy_nonprod_vm.sh:SHARED_TW_REFRESH_HELPERS>",
+"exec",
+),
+globals(),
 )
-
-
 raw_connector = os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID", "").strip()
 raw_dataset = os.environ.get("SOURCE_INGEST_BOUNDED_DATASET", "").strip()
 connector_id = raw_connector or (
-    "tw-taifex-futures-options-chip" if raw_dataset == "taifex_ssf_contracts" else "tw-twse-tpex-official-market"
+"tw-taifex-futures-options-chip" if raw_dataset == "taifex_ssf_contracts" else "tw-twse-tpex-official-market"
 )
 from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
 CHIP_CONNECTORS = {"tw-taifex-futures-options-chip", "tw-finmind-broker-daily-report", *TW_CHIP_REFRESH_PROFILES}
 bounded_dataset = raw_dataset or (
-    "taifex_ssf_contracts" if connector_id == "tw-taifex-futures-options-chip"
-    else "tw_broker_top" if connector_id == "tw-finmind-broker-daily-report"
-    else "tw_price_daily"
+"taifex_ssf_contracts" if connector_id == "tw-taifex-futures-options-chip"
+else "tw_broker_top" if connector_id == "tw-finmind-broker-daily-report"
+else "tw_price_daily"
 )
-
 symbols = list(dict.fromkeys(s.strip().upper() for s in os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "").split(",") if s.strip()))
 if not symbols:
-    baseline = os.environ.get("PANTHEON_DEV_PAPER_BASELINE_SYMBOL")
-    if baseline is None:
-        try:
-            from scripts.bootstrap_dev_paper_baseline import DEFAULT_MARKET_SYMBOL as baseline
-        except Exception:
-            baseline = "2330.TW"
-    symbols = [baseline.strip().upper()] if baseline.strip() else []
+ baseline = os.environ.get("PANTHEON_DEV_PAPER_BASELINE_SYMBOL")
+ if baseline is None:
+  try:
+   from scripts.bootstrap_dev_paper_baseline import DEFAULT_MARKET_SYMBOL as baseline
+  except Exception:
+   baseline = "2330.TW"
+ symbols = [baseline.strip().upper()] if baseline.strip() else []
 if not symbols:
-    symbols = ["2330.TW"]
-
+ symbols = ["2330.TW"]
 api_url = os.environ.get("SOURCE_INGEST_API_URL", "http://127.0.0.1:18097")
-
-
 def _urlopen_waiting_for_source_ingest(request):
-    # source-ingest may still be warming up (a deploy or a restore may have started it): wait for it
-    # (bounded: attempts x (10s call + pause)) instead of failing on one 3 second call.
-    import http.client
-    import time
-    attempts = max(1, int(os.environ.get("PANTHEON_PREFLIGHT_API_ATTEMPTS") or "12"))
-    pause = float(os.environ.get("PANTHEON_PREFLIGHT_API_PAUSE_SECONDS") or "5")
-    for attempt in range(1, attempts + 1):
-        try:
-            return urllib.request.urlopen(request, timeout=10)
-        except urllib.error.HTTPError:
-            raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
-            if attempt == attempts:
-                raise
-            time.sleep(pause)
-
-
+ import http.client
+ import time
+ attempts = max(1, int(os.environ.get("PANTHEON_PREFLIGHT_API_ATTEMPTS") or "12"))
+ pause = float(os.environ.get("PANTHEON_PREFLIGHT_API_PAUSE_SECONDS") or "5")
+ for attempt in range(1, attempts + 1):
+  try:
+   return urllib.request.urlopen(request, timeout=10)
+  except urllib.error.HTTPError:
+   raise
+  except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+   if attempt == attempts:
+    raise
+   time.sleep(pause)
 snaps = []
 for symbol in symbols:
-    try:
-        url = f"{api_url}/api/source-ingest/snapshots/latest?symbol={urllib.parse.quote(symbol)}"
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with _urlopen_waiting_for_source_ingest(req) as resp:
-            snaps.append((symbol, json.loads(resp.read().decode("utf-8"))))
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            emit("error", reason="snapshot_lookup_failed", detail=f"{symbol}: HTTP {exc.code}: {exc.reason}")
-        snaps.append((symbol, None))
-    except urllib.error.URLError as exc:
-        emit("error", reason="source_ingest_unreachable", detail=str(exc.reason))
-    except Exception as exc:
-        emit("error", reason="preflight_failed", detail=str(exc))
-
+ try:
+  url = f"{api_url}/api/source-ingest/snapshots/latest?symbol={urllib.parse.quote(symbol)}"
+  req = urllib.request.Request(url, headers={"Accept": "application/json"})
+  with _urlopen_waiting_for_source_ingest(req) as resp:
+   snaps.append((symbol, json.loads(resp.read().decode("utf-8"))))
+ except urllib.error.HTTPError as exc:
+  if exc.code != 404:
+   emit("error", reason="snapshot_lookup_failed", detail=f"{symbol}: HTTP {exc.code}: {exc.reason}")
+  snaps.append((symbol, None))
+ except urllib.error.URLError as exc:
+  emit("error", reason="source_ingest_unreachable", detail=str(exc.reason))
+ except Exception as exc:
+  emit("error", reason="preflight_failed", detail=str(exc))
 is_official_cash = connector_id == "tw-twse-tpex-official-market" and bounded_dataset == "tw_price_daily"
 OFFICIAL_PUBLISH_TIME = time(7, 0)  # Taipei, morning after the session; 07:30 refresh is past it
 OFFICIAL_PENDING_LOOKBACK_DAYS = 7
-
-
 def _load_monitored_close_snaps():
-    if not is_official_cash:
-        return {}
-    monitored_path = os.environ.get("TW_MONITORED_CLOSE_SNAPSHOTS_PATH", "").strip()
-    if monitored_path:
-        try:
-            with open(monitored_path, encoding="utf-8") as mf:
-                payload = json.load(mf)
-            if isinstance(payload, dict) and isinstance(payload.get("monitored_snapshots"), dict):
-                return payload["monitored_snapshots"]
-        except Exception:
-            pass
-    local_snap_path = os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", "").strip()
-    if local_snap_path:
-        try:
-            payload = load_monitored_close_snapshots(local_snap_path)
-            if isinstance(payload, dict) and isinstance(payload.get("monitored_snapshots"), dict):
-                return payload["monitored_snapshots"]
-        except Exception:
-            pass
-    return {}
-
-
+ if not is_official_cash:
+  return {}
+ monitored_path = os.environ.get("TW_MONITORED_CLOSE_SNAPSHOTS_PATH", "").strip()
+ if monitored_path:
+  try:
+   with open(monitored_path, encoding="utf-8") as mf:
+    payload = json.load(mf)
+   if isinstance(payload, dict) and isinstance(payload.get("monitored_snapshots"), dict):
+    return payload["monitored_snapshots"]
+  except Exception:
+   pass
+ local_snap_path = os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", "").strip()
+ if local_snap_path:
+  try:
+   payload = load_monitored_close_snapshots(local_snap_path)
+   if isinstance(payload, dict) and isinstance(payload.get("monitored_snapshots"), dict):
+    return payload["monitored_snapshots"]
+  except Exception:
+   pass
+ return {}
 def _canonical_pending_symbol(raw_symbol, collector_source_id=""):
-    from services.source_ingestion.connectors.taiwan_official import canonical_taiwan_equity_symbol
-
-    text = str(raw_symbol or "").strip().upper()
-    if not text:
-        return None
-    if "." not in text:
-        src = str(collector_source_id or "").upper()
-        if ":TPEX:" in src or src.endswith(":TPEX") or "TPEX" in src:
-            text = f"{text}.TPEX"
-        elif ":TWSE:" in src or src.endswith(":TWSE") or "TWSE" in src:
-            text = f"{text}.TWSE"
-        else:
-            return None
-    try:
-        return canonical_taiwan_equity_symbol(text)
-    except Exception:
-        return None
-
-
+ from services.source_ingestion.connectors.taiwan_official import canonical_taiwan_equity_symbol
+ text = str(raw_symbol or "").strip().upper()
+ if not text:
+  return None
+ if "." not in text:
+  src = str(collector_source_id or "").upper()
+  if ":TPEX:" in src or src.endswith(":TPEX") or "TPEX" in src:
+   text = f"{text}.TPEX"
+  elif ":TWSE:" in src or src.endswith(":TWSE") or "TWSE" in src:
+   text = f"{text}.TWSE"
+  else:
+   return None
+ try:
+  return canonical_taiwan_equity_symbol(text)
+ except Exception:
+  return None
 def _collect_pending_official(target_session):
-    if not is_official_cash or target_session is None:
-        return {}, [], {}
-    pending_official = {}
-    pending_session_symbols = set()
-    prior_session_pending = {}
-    active_canonical = set()
-    for symbol, snap in snaps:
-        if not isinstance(snap, dict):
-            continue
-        snap_sym = snap.get("symbol") or symbol
-        canonical = _canonical_pending_symbol(snap_sym) or _canonical_pending_symbol(symbol)
-        if canonical:
-            active_canonical.add(canonical)
-        for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
-            if not isinstance(entry, dict):
-                continue
-            try:
-                entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
-            except (AttributeError, ValueError):
-                continue
-            published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
-            if (
-                entry_date <= target_session
-                and (target_session - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
-                and now_u >= published_at.astimezone(timezone.utc)
-            ):
-                date_key = str(entry_date)
-                pending_official.setdefault(date_key, set()).add(symbol)
-                entry_canonical = canonical or _canonical_pending_symbol(
-                    snap_sym, entry.get("collector_source_id") or ""
-                )
-                if entry_canonical:
-                    if entry_date == target_session:
-                        pending_session_symbols.add(entry_canonical)
-                    else:
-                        prior_session_pending.setdefault(date_key, set()).add(entry_canonical)
-    monitored_snaps = _load_monitored_close_snaps()
-    for sym_key in sorted(monitored_snaps):
-        snap = monitored_snaps.get(sym_key)
-        if not isinstance(snap, dict):
-            continue
-        snap_sym = snap.get("symbol") or sym_key
-        base_canonical = _canonical_pending_symbol(snap_sym) or _canonical_pending_symbol(sym_key)
-        if base_canonical and base_canonical in active_canonical:
-            continue
-        for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
-            if not isinstance(entry, dict):
-                continue
-            try:
-                entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
-            except (AttributeError, ValueError):
-                continue
-            published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
-            if (
-                entry_date <= target_session
-                and (target_session - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
-                and now_u >= published_at.astimezone(timezone.utc)
-            ):
-                entry_canonical = base_canonical or _canonical_pending_symbol(
-                    snap_sym, entry.get("collector_source_id") or ""
-                )
-                if not entry_canonical or entry_canonical in active_canonical:
-                    continue
-                date_key = str(entry_date)
-                pending_official.setdefault(date_key, set()).add(entry_canonical)
-                if entry_date == target_session:
-                    pending_session_symbols.add(entry_canonical)
-                else:
-                    prior_session_pending.setdefault(date_key, set()).add(entry_canonical)
-    return (
-        pending_official,
-        sorted(pending_session_symbols),
-        {k: sorted(v) for k, v in sorted(prior_session_pending.items())},
+ if not is_official_cash or target_session is None:
+  return {}, [], {}
+ pending_official = {}
+ pending_session_symbols = set()
+ prior_session_pending = {}
+ active_canonical = set()
+ for symbol, snap in snaps:
+  if not isinstance(snap, dict):
+   continue
+  snap_sym = snap.get("symbol") or symbol
+  canonical = _canonical_pending_symbol(snap_sym) or _canonical_pending_symbol(symbol)
+  if canonical:
+   active_canonical.add(canonical)
+  for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
+   if not isinstance(entry, dict):
+    continue
+   try:
+    entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
+   except (AttributeError, ValueError):
+    continue
+   published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
+   if (
+   entry_date <= target_session
+   and (target_session - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
+   and now_u >= published_at.astimezone(timezone.utc)
+   ):
+    date_key = str(entry_date)
+    pending_official.setdefault(date_key, set()).add(symbol)
+    entry_canonical = canonical or _canonical_pending_symbol(
+    snap_sym, entry.get("collector_source_id") or ""
     )
-
-
+    if entry_canonical:
+     if entry_date == target_session:
+      pending_session_symbols.add(entry_canonical)
+     else:
+      prior_session_pending.setdefault(date_key, set()).add(entry_canonical)
+ monitored_snaps = _load_monitored_close_snaps()
+ for sym_key in sorted(monitored_snaps):
+  snap = monitored_snaps.get(sym_key)
+  if not isinstance(snap, dict):
+   continue
+  snap_sym = snap.get("symbol") or sym_key
+  base_canonical = _canonical_pending_symbol(snap_sym) or _canonical_pending_symbol(sym_key)
+  if base_canonical and base_canonical in active_canonical:
+   continue
+  for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
+   if not isinstance(entry, dict):
+    continue
+   try:
+    entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
+   except (AttributeError, ValueError):
+    continue
+   published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
+   if (
+   entry_date <= target_session
+   and (target_session - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
+   and now_u >= published_at.astimezone(timezone.utc)
+   ):
+    entry_canonical = base_canonical or _canonical_pending_symbol(
+    snap_sym, entry.get("collector_source_id") or ""
+    )
+    if not entry_canonical or entry_canonical in active_canonical:
+     continue
+    date_key = str(entry_date)
+    pending_official.setdefault(date_key, set()).add(entry_canonical)
+    if entry_date == target_session:
+     pending_session_symbols.add(entry_canonical)
+    else:
+     prior_session_pending.setdefault(date_key, set()).add(entry_canonical)
+ return (
+ pending_official,
+ sorted(pending_session_symbols),
+ {k: sorted(v) for k, v in sorted(prior_session_pending.items())},
+ )
 def _pending_official_extras(target_session):
-    pending_official, pending_session_symbols, prior_session_pending = _collect_pending_official(target_session)
-    if not pending_official:
-        return {}
-    extras = {
-        "pending_trade_dates": sorted(pending_official),
-        "pending_session_symbols": pending_session_symbols,
-    }
-    if prior_session_pending:
-        extras["prior_session_pending"] = prior_session_pending
-    return extras
-
-
+ pending_official, pending_session_symbols, prior_session_pending = _collect_pending_official(target_session)
+ if not pending_official:
+  return {}
+ extras = {
+ "pending_trade_dates": sorted(pending_official),
+ "pending_session_symbols": pending_session_symbols,
+ }
+ if prior_session_pending:
+  extras["prior_session_pending"] = prior_session_pending
+ return extras
 def _latest_closed_session(is_day_fn):
-    cursor = now_t.date() if now_t.time() >= time(13, 30) else now_t.date() - timedelta(days=1)
-    for _ in range(20):
-        if is_day_fn(cursor):
-            break
-        cursor -= timedelta(days=1)
-    return cursor
-
-
+ cursor = now_t.date() if now_t.time() >= time(13, 30) else now_t.date() - timedelta(days=1)
+ for _ in range(20):
+  if is_day_fn(cursor):
+   break
+  cursor -= timedelta(days=1)
+ return cursor
 def _governed_fallback_session(extra_holidays=None):
-    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-
-    known_holidays = dict(extra_holidays or {})
-
-    def _is_governed_day(day):
-        if day.weekday() >= 5:
-            return False
-        iso = day.isoformat()
-        if iso in known_holidays:
-            return False
-        ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso)
-        return not (isinstance(ev, dict) and iso in (ev.get("holidays") or {}))
-
-    return _latest_closed_session(_is_governed_day)
-
-
+ from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+ known_holidays = dict(extra_holidays or {})
+ def _is_governed_day(day):
+  if day.weekday() >= 5:
+   return False
+  iso = day.isoformat()
+  if iso in known_holidays:
+   return False
+  ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso)
+  return not (isinstance(ev, dict) and iso in (ev.get("holidays") or {}))
+ return _latest_closed_session(_is_governed_day)
 def _official_cash_recovery_fields(extra_holidays=None):
-    if not is_official_cash:
-        return {}
-    fallback_session = _governed_fallback_session(extra_holidays)
-    return {
-        "session_date": str(fallback_session),
-        **_pending_official_extras(fallback_session),
-    }
-
-
+ if not is_official_cash:
+  return {}
+ fallback_session = _governed_fallback_session(extra_holidays)
+ return {
+ "session_date": str(fallback_session),
+ **_pending_official_extras(fallback_session),
+ }
 def _validated_snapshot_holidays():
-    valid_holidays = {}
-    for _, snap in snaps:
-        if not isinstance(snap, dict):
-            continue
-        cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
-        if not cal:
-            continue
-        c_ok, _, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u)
-        if c_ok and isinstance(c_norm, dict):
-            valid_holidays.update(c_norm.get("holidays") or {})
-    return valid_holidays
-
-
+ valid_holidays = {}
+ for _, snap in snaps:
+  if not isinstance(snap, dict):
+   continue
+  cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
+  if not cal:
+   continue
+  c_ok, _, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u)
+  if c_ok and isinstance(c_norm, dict):
+   valid_holidays.update(c_norm.get("holidays") or {})
+ return valid_holidays
 if connector_id not in CHIP_CONNECTORS and any(snap is None for _, snap in snaps):
-    recovery_fields = _official_cash_recovery_fields(_validated_snapshot_holidays())
-    if force:
-        emit("proceed", **recovery_fields)
-    emit(
-        "proceed",
-        reason="snapshot_missing",
-        symbols=[sym for sym, snap in snaps if snap is None],
-        **recovery_fields,
-    )
-
+ recovery_fields = _official_cash_recovery_fields(_validated_snapshot_holidays())
+ if force:
+  emit("proceed", **recovery_fields)
+ emit(
+ "proceed",
+ reason="snapshot_missing",
+ symbols=[sym for sym, snap in snaps if snap is None],
+ **recovery_fields,
+ )
 from services.source_ingestion.chip_publication_schedule import (
-    CHIP_PUBLICATION_SCHEDULES, company_profile_collected_today, evaluate_chip_provider_session,
-    expected_finmind_fundamental_period_ends, latest_published_chip_session,
+CHIP_PUBLICATION_SCHEDULES, company_profile_collected_today, evaluate_chip_provider_session,
+expected_finmind_fundamental_period_ends, latest_published_chip_session,
 )
 CATCHUP_CHIP_CONNECTORS = set(CHIP_PUBLICATION_SCHEDULES) | {"tw-finmind-broker-daily-report"}
 is_dateless_chip = connector_id in CHIP_PUBLICATION_SCHEDULES and CHIP_PUBLICATION_SCHEDULES[connector_id].body_date_field is None
@@ -3231,38 +3241,37 @@ holidays, calendars = {}, {}
 cd = dict(connector_id=connector_id, dataset=bounded_dataset)
 def _cal_err(d): emit("error", reason="calendar_evidence_missing_for_dateless_chip" if is_dateless_chip else "calendar_evidence_missing", detail=str(d), **cd)
 if connector_id not in CATCHUP_CHIP_CONNECTORS:
-    if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
-        from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-        c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(governed_taiwan_calendar_evidence(venue="TWSE", trade_date=d_str), now_dt=now_u)
-        if not c_ok:
-            emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err), **cd)
-        holidays.update(c_norm.get("holidays") or {})
-    else:
-        first_calendar_err = None
-        for symbol, snap in snaps:
-            if snap is None: continue
-            cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
-            c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u) if cal else (False, "snapshot missing calendar evidence", None)
-            if not c_ok:
-                if first_calendar_err is None: first_calendar_err = str(c_err)
-                continue
-            calendars[symbol] = cal
-            holidays.update(c_norm.get("holidays") or {})
-        if first_calendar_err is not None:
-            print(f"refresh needed: existing snapshot calendar evidence unusable: {first_calendar_err}", file=sys.stderr)
-            emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **_official_cash_recovery_fields(holidays))
+ if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
+  from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+  c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(governed_taiwan_calendar_evidence(venue="TWSE", trade_date=d_str), now_dt=now_u)
+  if not c_ok:
+   emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err), **cd)
+  holidays.update(c_norm.get("holidays") or {})
+ else:
+  first_calendar_err = None
+  for symbol, snap in snaps:
+   if snap is None: continue
+   cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
+   c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u) if cal else (False, "snapshot missing calendar evidence", None)
+   if not c_ok:
+    if first_calendar_err is None: first_calendar_err = str(c_err)
+    continue
+   calendars[symbol] = cal
+   holidays.update(c_norm.get("holidays") or {})
+  if first_calendar_err is not None:
+   print(f"refresh needed: existing snapshot calendar evidence unusable: {first_calendar_err}", file=sys.stderr)
+   emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **_official_cash_recovery_fields(holidays))
 def is_session_day(day):
-    iso = day.isoformat()
-    if connector_id not in CATCHUP_CHIP_CONNECTORS:
-        return day.weekday() < 5 and iso not in holidays
-    # Per day, so a later emergency-closure revision is never shadowed by an older year-wide calendar.
-    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-    c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso), now_dt=now_u)
-    if not c_ok:
-        if (now_t.date() - day).days <= 20: _cal_err(f"calendar does not cover {iso}: {c_err}")
-        return day.weekday() < 5
-    holidays.update(c_norm.get("holidays") or {})
-    return is_governed_cal_session(day, c_norm)
+ iso = day.isoformat()
+ if connector_id not in CATCHUP_CHIP_CONNECTORS:
+  return day.weekday() < 5 and iso not in holidays
+ from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+ c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso), now_dt=now_u)
+ if not c_ok:
+  if (now_t.date() - day).days <= 20: _cal_err(f"calendar does not cover {iso}: {c_err}")
+  return day.weekday() < 5
+ holidays.update(c_norm.get("holidays") or {})
+ return is_governed_cal_session(day, c_norm)
 is_session_day.authoritative_weekends = True
 if connector_id in CATCHUP_CHIP_CONNECTORS: is_session_day(now_t.date())
 session_date = _latest_closed_session(is_session_day)
@@ -3271,287 +3280,265 @@ profile = TW_CHIP_REFRESH_PROFILES.get(connector_id)
 is_finmind_fundamental = profile is not None and profile.get("base") == "tw-finmind-fundamentals"
 is_company_profile = profile is not None and bool(profile.get("company_profile"))
 if connector_id == "tw-finmind-broker-daily-report" or is_finmind_fundamental:
-    from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
-    session_date = latest_published_broker_session(now_u, is_session_day=is_session_day)
-    session_close = datetime(session_date.year, session_date.month, session_date.day, 18, 0, tzinfo=tz).astimezone(timezone.utc)
+ from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
+ session_date = latest_published_broker_session(now_u, is_session_day=is_session_day)
+ session_close = datetime(session_date.year, session_date.month, session_date.day, 18, 0, tzinfo=tz).astimezone(timezone.utc)
 elif connector_id in CHIP_PUBLICATION_SCHEDULES:
-    session_date = latest_published_chip_session(connector_id, now_u, is_session_day=is_session_day)
-    session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
-# (2) a dateless payload fetched while the provider rebuilds cannot be assigned to a session.
+ session_date = latest_published_chip_session(connector_id, now_u, is_session_day=is_session_day)
+ session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
 if is_dateless_chip:
-    sch = CHIP_PUBLICATION_SCHEDULES[connector_id]
-    if is_session_day(now_t.date() - timedelta(days=sch.publication_day_offset)) and sch.earliest_observed_publication_time_taipei <= now_t.time() < sch.publication_time_taipei:
-        emit("skipped", reason="provider_rebuild_window", **cd, checked_at=now_u.isoformat())
+ sch = CHIP_PUBLICATION_SCHEDULES[connector_id]
+ if is_session_day(now_t.date() - timedelta(days=sch.publication_day_offset)) and sch.earliest_observed_publication_time_taipei <= now_t.time() < sch.publication_time_taipei:
+  emit("skipped", reason="provider_rebuild_window", **cd, checked_at=now_u.isoformat())
 if force:
-    if d_str in holidays and connector_id not in CATCHUP_CHIP_CONNECTORS: emit("skipped", reason="holiday", checked_at=now_u.isoformat())
-    if connector_id in CATCHUP_CHIP_CONNECTORS: emit("proceed", **cd, session_date=str(session_date))
-    if is_official_cash: emit("proceed", session_date=str(session_date), **_pending_official_extras(session_date))
-    emit("proceed")
-
+ if d_str in holidays and connector_id not in CATCHUP_CHIP_CONNECTORS: emit("skipped", reason="holiday", checked_at=now_u.isoformat())
+ if connector_id in CATCHUP_CHIP_CONNECTORS: emit("proceed", **cd, session_date=str(session_date))
+ if is_official_cash: emit("proceed", session_date=str(session_date), **_pending_official_extras(session_date))
+ emit("proceed")
 if connector_id in CHIP_CONNECTORS:
-    if connector_id not in CATCHUP_CHIP_CONNECTORS and not is_session_day(now_t.date()):
-        emit("skipped", reason="holiday" if d_str in holidays else "weekend", **cd, checked_at=now_u.isoformat())
-    # Morning recovery checks the selected CLOSED/PUBLISHED session, not today's
-    # open session. Missing prior-session data must reach the bounded refresh;
-    # valid complete prior-session data can noop without fetching today's data.
-    readback_payload = None
-    try:
-        rb_url = (
-            f"{api_url}/api/source-ingest/controller/readback?"
-            f"connector_id={urllib.parse.quote(connector_id)}&dataset={urllib.parse.quote(bounded_dataset)}"
-        )
-        rb_req = urllib.request.Request(rb_url, headers={"Accept": "application/json"})
-        with _urlopen_waiting_for_source_ingest(rb_req) as rb_resp:
-            readback_payload = json.loads(rb_resp.read().decode("utf-8"))
-        if not isinstance(readback_payload, dict) or not isinstance(readback_payload.get("connectors"), list):
-            raise ValueError("readback has no connectors list")
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            emit("error", reason="readback_lookup_failed", detail=f"HTTP {exc.code}: {exc.reason}", **cd)
-    except Exception as exc:
-        emit("error", reason="readback_lookup_failed", detail=f"{type(exc).__name__}: {exc}", **cd)
-
-    taifex_conn = next(
-        (
-            item
-            for item in ((readback_payload or {}).get("connectors") or [])
-            if isinstance(item, dict) and item.get("connector_id") == connector_id
-        ),
-        None,
-    )
-    if taifex_conn is None:
-        emit("proceed", reason="dataset_missing", **cd, session_date=str(session_date))
-
-    latest_record = taifex_conn.get("latest_source_record") if isinstance(taifex_conn.get("latest_source_record"), dict) else {}
-    provenance = latest_record.get("provenance") if isinstance(latest_record.get("provenance"), dict) else {}
-    metadata = latest_record.get("metadata") if isinstance(latest_record.get("metadata"), dict) else {}
-    freshness = taifex_conn.get("freshness") if isinstance(taifex_conn.get("freshness"), dict) else {}
-    latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), dict) else {}
-    source_id = str(latest_record.get("source_id") or "")
-    record_dataset = str(provenance.get("dataset") or metadata.get("dataset") or "")
-    schema_hash = str(provenance.get("schema_hash") or metadata.get("schema_hash") or "")
-    if profile is not None:
-        if is_finmind_fundamental:
-            allowed_prefixes = (f"finmind:{bounded_dataset}:", f"tw-official:{bounded_dataset}:")
-        else:
-            prefix = "tw-taifex" if profile["base"] == "tw-taifex-futures-options-chip" else "tw-official"
-            allowed_prefixes = (f"{prefix}:{bounded_dataset}:",)
-        if (schema_hash != profile["schema_hash"]
-                or not source_id.startswith(allowed_prefixes)
-                or (profile.get("venues") and metadata.get("venue") not in profile["venues"])):
-            emit("proceed", reason="dataset_missing", **cd, session_date=str(session_date))
-    if (
-        not latest_record
-        or latest_record.get("status") not in (None, "", "normalized", "valid")
-        or (connector_id == "tw-taifex-futures-options-chip" and not source_id.startswith(f"tw-taifex:{bounded_dataset}:"))
-        or record_dataset != bounded_dataset
-        or (bounded_dataset == "taifex_ssf_contracts" and schema_hash not in ("", "tw_taifex_ssf_contracts.v1"))
-    ):
-        emit("proceed", reason="dataset_missing", **cd, session_date=str(session_date))
-
-    obs_raw = (
-        freshness.get("last_success_at")
-        or latest_receipt.get("finished_at")
-        or latest_receipt.get("created_at")
-        or provenance.get("ingest_time")
-        or metadata.get("ingest_time")
-    )
-    record_session_date, _session_err = derive_chip_record_provider_session(
-        connector_id,
-        metadata,
-        provenance,
-        latest_receipt,
-        freshness,
-        is_session_day=is_session_day,
-    )
-    obs_dt = None
-    if obs_raw:
-        try:
-            obs_dt = datetime.fromisoformat(str(obs_raw).replace("Z", "+00:00"))
-        except ValueError:
-            obs_dt = None
-    if is_finmind_fundamental:
-        expected_periods = set(expected_finmind_fundamental_period_ends(bounded_dataset, session_date))
-        run_session_raw = (
-            metadata.get("as_of_date")
-            or (metadata.get("ingest_job") or {}).get("run_date")
-            or (metadata.get("refresh_coverage") or {}).get("window_end")
-            or provenance.get("trade_date")
-        )
-        run_session_date = None
-        if run_session_raw:
-            try:
-                run_session_date = date.fromisoformat(str(run_session_raw)[:10])
-            except ValueError:
-                run_session_date = None
-        if bounded_dataset == "tw_valuation_bwibbu":
-            effective_session = record_session_date or run_session_date
-            session_ok = (
-                effective_session == session_date
-                and (run_session_date is None or run_session_date == session_date)
-            )
-        else:
-            session_ok = (
-                record_session_date in expected_periods
-                and (run_session_date is None or run_session_date == session_date)
-            )
-        if not session_ok or obs_dt is None or obs_dt < session_close:
-            emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
-    elif is_company_profile:
-        # A company profile is not a trading session: at most one fetch per venue and Taipei day, judged by the
-        # observation time of the last successful fetch (an unchanged day stores no new record).
-        if not company_profile_collected_today(obs_dt, now_u):
-            emit("proceed", reason="company_profile_not_collected_today", **cd)
-    elif connector_id in CHIP_PUBLICATION_SCHEDULES:
-        verdict = evaluate_chip_provider_session(
-            connector_id,
-            provider_session=record_session_date,
-            now=now_u,
-            is_session_day=is_session_day,
-        )
-        effective_close = (
-            datetime(record_session_date.year, record_session_date.month, record_session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
-            if record_session_date is not None and verdict.status == "published_early"
-            else session_close
-        )
-        if verdict.status not in {"published", "published_early"} or obs_dt is None or obs_dt < effective_close:
-            emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
-        if connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS:
-            run_id, stored = latest_receipt.get("ingest_run_id"), latest_receipt.get("normalized_count")
-            if not run_id or provenance.get("source_ingest_run_id") != run_id or type(stored) is not int:
-                stored = 0
-            if chip_row_coverage_outcome(connector_id, metadata, stored, record_session_date, record_session_date)["status"] != "complete":
-                emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
-    elif record_session_date != session_date or obs_dt is None or obs_dt < session_close:
-        emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
-    if connector_id == "tw-taifex-futures-options-chip" and chip_ssf_scope_error(metadata, symbols, latest_receipt, provenance, record_session_date):
-        emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
-    if connector_id == "tw-finmind-broker-daily-report":
-        records_path = os.environ.get("FINMIND_SOURCE_RECORDS_PATH", "").strip()
-        try:
-            if not records_path:
-                raise RuntimeError("authenticated source-records readback unavailable")
-            with open(records_path, encoding="utf-8") as rec_file:
-                all_records = json.load(rec_file).get("source_records") or []
-        except Exception:
-            emit("proceed", reason="coverage_readback_unavailable", **cd, session_date=str(session_date))
-
-        def current_session_batch(rec):
-            rec_meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
-            rec_cov = rec_meta.get("refresh_coverage") if isinstance(rec_meta.get("refresh_coverage"), dict) else {}
-            return (
-                rec.get("connector_id") == connector_id
-                and str(rec_cov.get("trade_date") or rec_meta.get("trade_date") or "")[:10] == str(session_date)
-            )
-
-        _seen, missing_syms, covered_syms, _pm = finmind_coverage(all_records, symbols, accept=current_session_batch)
-        if not _seen or missing_syms:
-            emit(
-                "proceed",
-                reason="coverage_incomplete",
-                connector_id=connector_id,
-                dataset=bounded_dataset,
-                session_date=str(session_date),
-                covered_symbols=covered_syms,
-                missing_symbols=missing_syms,
-            )
-    if {"tw-finmind-monthly-revenue":"tw_monthly_revenue","tw-finmind-quarterly-statements":"tw_financial_statement"}.get(connector_id) == bounded_dataset:
-        bmap = (readback_payload or {}).get("frontier_backlog_by_connector")
-        b_cnt = int(bmap.get(connector_id) or 0) if isinstance(bmap, dict) else 0
-        if b_cnt > 0:
-            try:
-                f_items = []
-                for fs in ("queued", "retry", "running"):
-                    with _urlopen_waiting_for_source_ingest(urllib.request.Request(f"{api_url}/api/source-ingest/frontier?status={fs}", headers={"Accept": "application/json"})) as r:
-                        fp = json.loads(r.read().decode("utf-8"))
-                    if not isinstance(fp, dict) or not isinstance(fp.get("frontier"), list): raise ValueError(f"frontier response missing list for status={fs}")
-                    f_items.extend(fp["frontier"])
-            except Exception as exc:
-                emit("error", reason="frontier_lookup_failed", detail=str(exc), **cd, session_date=str(session_date))
-            due_ids, fut_ids, blk_ids = [], [], []
-            for it in f_items:
-                if not isinstance(it, dict) or it.get("connector_id") != connector_id: continue
-                st = str(it.get("status") or "")
-                if st not in {"queued", "retry", "running"}: continue
-                jp = it.get("job_parameters") if isinstance(it.get("job_parameters"), dict) else {}
-                if str(jp.get("dataset") or "").strip() not in ("", bounded_dataset): continue
-                fid = str(it.get("frontier_id") or "")
-                av_dt, av_ok = None, True
-                av_raw = str(it.get("available_at") or "").strip()
-                if av_raw:
-                    try:
-                        av_dt = datetime.fromisoformat(av_raw.replace("Z", "+00:00"))
-                        av_dt = (av_dt.replace(tzinfo=timezone.utc) if av_dt.tzinfo is None else av_dt).astimezone(timezone.utc)
-                    except ValueError: av_ok = False
-                ir_d, ir_ok = None, True
-                ir_raw = str(jp.get("run_date") or jp.get("date") or "").strip()[:10]
-                if ir_raw:
-                    try: ir_d = date.fromisoformat(ir_raw)
-                    except ValueError: ir_ok = False
-                if not av_ok or not ir_ok or st == "running": blk_ids.append(fid)
-                elif st in {"queued", "retry"} and (av_dt is None or av_dt <= now_u) and (ir_d is None or ir_d <= session_date): due_ids.append(fid)
-                elif st == "queued" and int(it.get("attempts") or 0) == 0 and not it.get("last_error") and ((av_dt is not None and av_dt > now_u) or (ir_d is not None and ir_d > session_date)): fut_ids.append(fid)
-                else: blk_ids.append(fid)
-            be = dict(**cd, session_date=str(session_date), checked_at=now_u.isoformat())
-            if blk_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=blk_ids, backlog_count=b_cnt, **be)
-            if due_ids: emit("proceed", reason="pending_frontier_page", pending_frontier_ids=due_ids, source_id=source_id, **be)
-            if not fut_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=[], backlog_count=b_cnt, **be)
-            emit("noop", reason="already_fresh", source_id=source_id, deferred_future_frontier_ids=fut_ids, **be)
-    st, rsn = ("noop", "already_fresh") if is_session_day(now_t.date()) else ("skipped", "holiday" if d_str in holidays else "weekend")
-    emit(st, reason=rsn, **cd, session_date=str(session_date), source_id=source_id, checked_at=now_u.isoformat())
-
+ if connector_id not in CATCHUP_CHIP_CONNECTORS and not is_session_day(now_t.date()):
+  emit("skipped", reason="holiday" if d_str in holidays else "weekend", **cd, checked_at=now_u.isoformat())
+ readback_payload = None
+ try:
+  rb_url = (
+  f"{api_url}/api/source-ingest/controller/readback?"
+  f"connector_id={urllib.parse.quote(connector_id)}&dataset={urllib.parse.quote(bounded_dataset)}"
+  )
+  rb_req = urllib.request.Request(rb_url, headers={"Accept": "application/json"})
+  with _urlopen_waiting_for_source_ingest(rb_req) as rb_resp:
+   readback_payload = json.loads(rb_resp.read().decode("utf-8"))
+  if not isinstance(readback_payload, dict) or not isinstance(readback_payload.get("connectors"), list):
+   raise ValueError("readback has no connectors list")
+ except urllib.error.HTTPError as exc:
+  if exc.code != 404:
+   emit("error", reason="readback_lookup_failed", detail=f"HTTP {exc.code}: {exc.reason}", **cd)
+ except Exception as exc:
+  emit("error", reason="readback_lookup_failed", detail=f"{type(exc).__name__}: {exc}", **cd)
+ taifex_conn = next(
+ (
+ item
+ for item in ((readback_payload or {}).get("connectors") or [])
+ if isinstance(item, dict) and item.get("connector_id") == connector_id
+ ),
+ None,
+ )
+ if taifex_conn is None:
+  emit("proceed", reason="dataset_missing", **cd, session_date=str(session_date))
+ latest_record = taifex_conn.get("latest_source_record") if isinstance(taifex_conn.get("latest_source_record"), dict) else {}
+ provenance = latest_record.get("provenance") if isinstance(latest_record.get("provenance"), dict) else {}
+ metadata = latest_record.get("metadata") if isinstance(latest_record.get("metadata"), dict) else {}
+ freshness = taifex_conn.get("freshness") if isinstance(taifex_conn.get("freshness"), dict) else {}
+ latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), dict) else {}
+ source_id = str(latest_record.get("source_id") or "")
+ record_dataset = str(provenance.get("dataset") or metadata.get("dataset") or "")
+ schema_hash = str(provenance.get("schema_hash") or metadata.get("schema_hash") or "")
+ if profile is not None:
+  if is_finmind_fundamental:
+   allowed_prefixes = (f"finmind:{bounded_dataset}:", f"tw-official:{bounded_dataset}:")
+  else:
+   prefix = "tw-taifex" if profile["base"] == "tw-taifex-futures-options-chip" else "tw-official"
+   allowed_prefixes = (f"{prefix}:{bounded_dataset}:",)
+  if (schema_hash != profile["schema_hash"]
+  or not source_id.startswith(allowed_prefixes)
+  or (profile.get("venues") and metadata.get("venue") not in profile["venues"])):
+   emit("proceed", reason="dataset_missing", **cd, session_date=str(session_date))
+ if (
+ not latest_record
+ or latest_record.get("status") not in (None, "", "normalized", "valid")
+ or (connector_id == "tw-taifex-futures-options-chip" and not source_id.startswith(f"tw-taifex:{bounded_dataset}:"))
+ or record_dataset != bounded_dataset
+ or (bounded_dataset == "taifex_ssf_contracts" and schema_hash not in ("", "tw_taifex_ssf_contracts.v1"))
+ ):
+  emit("proceed", reason="dataset_missing", **cd, session_date=str(session_date))
+ obs_raw = (
+ freshness.get("last_success_at")
+ or latest_receipt.get("finished_at")
+ or latest_receipt.get("created_at")
+ or provenance.get("ingest_time")
+ or metadata.get("ingest_time")
+ )
+ record_session_date, _session_err = derive_chip_record_provider_session(
+ connector_id,
+ metadata,
+ provenance,
+ latest_receipt,
+ freshness,
+ is_session_day=is_session_day,
+ )
+ obs_dt = None
+ if obs_raw:
+  try:
+   obs_dt = datetime.fromisoformat(str(obs_raw).replace("Z", "+00:00"))
+  except ValueError:
+   obs_dt = None
+ if is_finmind_fundamental:
+  expected_periods = set(expected_finmind_fundamental_period_ends(bounded_dataset, session_date))
+  run_session_raw = (
+  metadata.get("as_of_date")
+  or (metadata.get("ingest_job") or {}).get("run_date")
+  or (metadata.get("refresh_coverage") or {}).get("window_end")
+  or provenance.get("trade_date")
+  )
+  run_session_date = None
+  if run_session_raw:
+   try:
+    run_session_date = date.fromisoformat(str(run_session_raw)[:10])
+   except ValueError:
+    run_session_date = None
+  if bounded_dataset == "tw_valuation_bwibbu":
+   effective_session = record_session_date or run_session_date
+   session_ok = (
+   effective_session == session_date
+   and (run_session_date is None or run_session_date == session_date)
+   )
+  else:
+   session_ok = (
+   record_session_date in expected_periods
+   and (run_session_date is None or run_session_date == session_date)
+   )
+  if not session_ok or obs_dt is None or obs_dt < session_close:
+   emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
+ elif is_company_profile:
+  if not company_profile_collected_today(obs_dt, now_u):
+   emit("proceed", reason="company_profile_not_collected_today", **cd)
+ elif connector_id in CHIP_PUBLICATION_SCHEDULES:
+  verdict = evaluate_chip_provider_session(
+  connector_id,
+  provider_session=record_session_date,
+  now=now_u,
+  is_session_day=is_session_day,
+  )
+  effective_close = (
+  datetime(record_session_date.year, record_session_date.month, record_session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
+  if record_session_date is not None and verdict.status == "published_early"
+  else session_close
+  )
+  if verdict.status not in {"published", "published_early"} or obs_dt is None or obs_dt < effective_close:
+   emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
+  run_id, stored = str(latest_receipt.get("ingest_run_id") or "").strip(), latest_receipt.get("normalized_count")
+  if not run_id or str(provenance.get("source_ingest_run_id") or "").strip() != run_id or type(stored) is not int or stored < 1:
+   emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
+  if connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS:
+   if chip_row_coverage_outcome(connector_id, metadata, stored, record_session_date, record_session_date)["status"] != "complete":
+    emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
+ elif record_session_date != session_date or obs_dt is None or obs_dt < session_close:
+  emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
+ if connector_id == "tw-taifex-futures-options-chip" and chip_ssf_scope_error(metadata, symbols, latest_receipt, provenance, record_session_date, source_id):
+  emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
+ if connector_id == "tw-finmind-broker-daily-report":
+  records_path = os.environ.get("FINMIND_SOURCE_RECORDS_PATH", "").strip()
+  try:
+   if not records_path:
+    raise RuntimeError("authenticated source-records readback unavailable")
+   with open(records_path, encoding="utf-8") as rec_file:
+    all_records = json.load(rec_file).get("source_records") or []
+  except Exception:
+   emit("proceed", reason="coverage_readback_unavailable", **cd, session_date=str(session_date))
+  _seen, missing_syms, covered_syms, _pm = finmind_coverage(
+  all_records, symbols,
+  accept=lambda rec: rec.get("connector_id") == connector_id,
+  expected_date=str(session_date),
+  )
+  if not _seen or missing_syms:
+   emit(
+   "proceed",
+   reason="coverage_incomplete",
+   connector_id=connector_id,
+   dataset=bounded_dataset,
+   session_date=str(session_date),
+   covered_symbols=covered_syms,
+   missing_symbols=missing_syms,
+   )
+ if {"tw-finmind-monthly-revenue":"tw_monthly_revenue","tw-finmind-quarterly-statements":"tw_financial_statement"}.get(connector_id) == bounded_dataset:
+  bmap = (readback_payload or {}).get("frontier_backlog_by_connector")
+  b_cnt = int(bmap.get(connector_id) or 0) if isinstance(bmap, dict) else 0
+  if b_cnt > 0:
+   try:
+    f_items = []
+    for fs in ("queued", "retry", "running"):
+     with _urlopen_waiting_for_source_ingest(urllib.request.Request(f"{api_url}/api/source-ingest/frontier?status={fs}", headers={"Accept": "application/json"})) as r:
+      fp = json.loads(r.read().decode("utf-8"))
+     if not isinstance(fp, dict) or not isinstance(fp.get("frontier"), list): raise ValueError(f"frontier response missing list for status={fs}")
+     f_items.extend(fp["frontier"])
+   except Exception as exc:
+    emit("error", reason="frontier_lookup_failed", detail=str(exc), **cd, session_date=str(session_date))
+   due_ids, fut_ids, blk_ids = [], [], []
+   for it in f_items:
+    if not isinstance(it, dict) or it.get("connector_id") != connector_id: continue
+    st = str(it.get("status") or "")
+    if st not in {"queued", "retry", "running"}: continue
+    jp = it.get("job_parameters") if isinstance(it.get("job_parameters"), dict) else {}
+    if str(jp.get("dataset") or "").strip() not in ("", bounded_dataset): continue
+    fid = str(it.get("frontier_id") or "")
+    av_dt, av_ok = None, True
+    av_raw = str(it.get("available_at") or "").strip()
+    if av_raw:
+     try:
+      av_dt = datetime.fromisoformat(av_raw.replace("Z", "+00:00"))
+      av_dt = (av_dt.replace(tzinfo=timezone.utc) if av_dt.tzinfo is None else av_dt).astimezone(timezone.utc)
+     except ValueError: av_ok = False
+    ir_d, ir_ok = None, True
+    ir_raw = str(jp.get("run_date") or jp.get("date") or "").strip()[:10]
+    if ir_raw:
+     try: ir_d = date.fromisoformat(ir_raw)
+     except ValueError: ir_ok = False
+    if not av_ok or not ir_ok or st == "running": blk_ids.append(fid)
+    elif st in {"queued", "retry"} and (av_dt is None or av_dt <= now_u) and (ir_d is None or ir_d <= session_date): due_ids.append(fid)
+    elif st == "queued" and int(it.get("attempts") or 0) == 0 and not it.get("last_error") and ((av_dt is not None and av_dt > now_u) or (ir_d is not None and ir_d > session_date)): fut_ids.append(fid)
+    else: blk_ids.append(fid)
+   be = dict(**cd, session_date=str(session_date), checked_at=now_u.isoformat())
+   if blk_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=blk_ids, backlog_count=b_cnt, **be)
+   if due_ids: emit("proceed", reason="pending_frontier_page", pending_frontier_ids=due_ids, source_id=source_id, **be)
+   if not fut_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=[], backlog_count=b_cnt, **be)
+   emit("noop", reason="already_fresh", source_id=source_id, deferred_future_frontier_ids=fut_ids, **be)
+ st, rsn = ("noop", "already_fresh") if is_session_day(now_t.date()) else ("skipped", "holiday" if d_str in holidays else "weekend")
+ emit(st, reason=rsn, **cd, session_date=str(session_date), source_id=source_id, checked_at=now_u.isoformat())
 missing = []
 admission_failure = None
 for symbol, snap in snaps:
-    ev_dt = datetime.fromisoformat(snap["event_time"].replace("Z", "+00:00"))
-    obs = snap.get("observed_at")
-    obs_dt = datetime.fromisoformat(obs.replace("Z", "+00:00")) if obs else None
-    if ev_dt.astimezone(tz).date() < session_date or not obs_dt or obs_dt < session_close:
-        missing.append(symbol)
-        continue
-    ok, reason, detail = evaluate_taiwan_market_freshness(
-        event_time_dt=ev_dt,
-        now_dt=now_u,
-        refresh_receipt_dt=obs_dt,
-        lineage=snap.get("lineage") or {},
-        max_refresh_age_seconds=86400,
-        calendar_evidence=calendars[symbol],
-    )
-    if not ok:
-        admission_failure = admission_failure or f"{symbol}: {reason}: {detail}"
+ ev_dt = datetime.fromisoformat(snap["event_time"].replace("Z", "+00:00"))
+ obs = snap.get("observed_at")
+ obs_dt = datetime.fromisoformat(obs.replace("Z", "+00:00")) if obs else None
+ if ev_dt.astimezone(tz).date() < session_date or not obs_dt or obs_dt < session_close:
+  missing.append(symbol)
+  continue
+ ok, reason, detail = evaluate_taiwan_market_freshness(
+ event_time_dt=ev_dt,
+ now_dt=now_u,
+ refresh_receipt_dt=obs_dt,
+ lineage=snap.get("lineage") or {},
+ max_refresh_age_seconds=86400,
+ calendar_evidence=calendars[symbol],
+ )
+ if not ok:
+  admission_failure = admission_failure or f"{symbol}: {reason}: {detail}"
 if missing:
-    missing_extras = _pending_official_extras(session_date)
-    emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing, **missing_extras)
+ missing_extras = _pending_official_extras(session_date)
+ emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing, **missing_extras)
 if admission_failure:
-    emit("error", reason="existing_snapshot_admission_failed", detail=admission_failure)
-# TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 + TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204:
-# Sessions covered only by provisional collector closes lack official rows: after
-# publication time, report them as pending_session_symbols so the bounded refresh
-# requests them without widening active Paper history.
+ emit("error", reason="existing_snapshot_admission_failed", detail=admission_failure)
 pending_official, pending_session_symbols, prior_session_pending = _collect_pending_official(session_date)
 if pending_official:
-    pending_kwargs = {
-        "session_date": str(session_date),
-        "pending_trade_dates": sorted(pending_official),
-        "pending_session_symbols": pending_session_symbols,
-        "symbols": sorted({sym for syms in pending_official.values() for sym in syms}),
-        "checked_at": now_u.isoformat(),
-    }
-    if prior_session_pending:
-        pending_kwargs["prior_session_pending"] = prior_session_pending
-    emit(
-        "proceed",
-        reason="official_rows_missing_collector_only",
-        **pending_kwargs,
-    )
-# Reconcile earlier sessions on nontrading days too, once their official publication is due.
-# With no pending official rows, preserve the normal weekend/holiday skip.
+ pending_kwargs = {
+ "session_date": str(session_date),
+ "pending_trade_dates": sorted(pending_official),
+ "pending_session_symbols": pending_session_symbols,
+ "symbols": sorted({sym for syms in pending_official.values() for sym in syms}),
+ "checked_at": now_u.isoformat(),
+ }
+ if prior_session_pending:
+  pending_kwargs["prior_session_pending"] = prior_session_pending
+ emit(
+ "proceed",
+ reason="official_rows_missing_collector_only",
+ **pending_kwargs,
+ )
 if now_t.weekday() >= 5:
-    emit("skipped", reason="weekend", checked_at=now_u.isoformat())
+ emit("skipped", reason="weekend", checked_at=now_u.isoformat())
 if d_str in holidays:
-    emit("skipped", reason="holiday", checked_at=now_u.isoformat())
+ emit("skipped", reason="holiday", checked_at=now_u.isoformat())
 if now_t.time() < time(13, 30):
-    emit("skipped", reason="session_not_closed", checked_at=now_u.isoformat())
+ emit("skipped", reason="session_not_closed", checked_at=now_u.isoformat())
 emit("noop", reason="already_fresh", session_date=str(session_date), snapshot_id=snaps[0][1].get("snapshot_id"), checked_at=now_u.isoformat())
 PREFLIGHT_PY
   local preflight_rc=$?
@@ -4120,7 +4107,7 @@ prepare_bounded_source_refresh_dataset() {
     SOURCE_INGEST_API_URL="${api_url}" \
     SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
     SOURCE_INGEST_MAX_RECORDS="${PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS:-${SOURCE_INGEST_MAX_RECORDS:-100}}" \
-    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}" \
+    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at:-${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}}" \
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
       python3 - "${connector_id}" "${dataset}" "${pending_symbols_csv}" "${pending_session_date}" <<'PREPARE_OFFICIAL_CASH_PENDING_PY' \
       || error "failed to bind pending Taiwan cash symbols for ${connector_id}"
@@ -4174,7 +4161,7 @@ if len(matching) != 1: raise SystemExit(f"Active-universe schedule must enqueue 
 job_params = matching[0].get("job_parameters") or {}
 uncovered = [sym for sym in pending_symbols if sym not in {canonical_taiwan_equity_symbol(s) for s in (job_params.get("symbols") or []) if str(s).strip()}]
 if uncovered: raise SystemExit(f"Active-universe schedule did not bind all pending Taiwan cash symbols; missing={uncovered}")
-if job_params.get("run_date") and str(job_params.get("run_date"))[:10] != run_date: raise SystemExit(f"Active-universe schedule run_date mismatch: {job_params.get('run_date')!r} != {run_date!r}")
+if str(job_params.get("run_date") or "").strip()[:10] != run_date: raise SystemExit(f"Active-universe schedule run_date mismatch: {job_params.get('run_date')!r} != {run_date!r}")
 PREPARE_OFFICIAL_CASH_PENDING_PY
     info "bound pending Taiwan cash symbols for ${connector_id} (session=${pending_session_date:-auto} symbols=${pending_symbols_csv})"
     return 0
@@ -4188,7 +4175,7 @@ PREPARE_OFFICIAL_CASH_PENDING_PY
   desired_state_json="$(
     SOURCE_INGEST_API_URL="${api_url}" \
     SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
-    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}" \
+    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at:-${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}}" \
     BOUNDED_PREPARE_SCHEDULE_META_PATH="${schedule_meta_file}" \
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
       python3 - "${connector_id}" "${dataset}" "${active_symbols_csv}" <<'PREPARE_DATASET_PY'
@@ -4234,7 +4221,7 @@ FINMIND_MAX_SYMBOLS_PER_JOB, FINMIND_FETCH_MAX_RECORDS_CAP = 25, 1000
 ssf_batch_size = max(len(members), 50)
 fanout_rules = [dataclass_replace(r, max_symbols_per_run=FINMIND_MAX_SYMBOLS_PER_JOB if is_finmind else ssf_batch_size) if not is_fund and r.connector_id == connector_id and r.dataset == dataset else r for r in DEFAULT_SOURCE_UPDATE_RULES]
 fanout = build_active_universe_job_fanout(members=members, rules=fanout_rules, run_date=run_date, **({} if is_finmind else {"active_paper_symbols": raw_symbols}))
-matching_jobs = [j for j in (fanout.get("jobs") or []) if isinstance(j, dict) and j.get("connector_id") == connector_id and j.get("dataset") == dataset]
+matching_jobs = [job for job in (fanout.get("jobs") or []) if isinstance(job, dict) and job.get("connector_id") == connector_id and job.get("dataset") == dataset]
 if not matching_jobs: raise SystemExit(f"Active-universe fanout did not produce a {dataset} job for {connector_id} from symbols {raw_symbols}")
 if not is_finmind and len(matching_jobs) != 1: raise SystemExit(f"Active-universe fanout split {connector_id}:{dataset} into {len(matching_jobs)} jobs; expected 1")
 selected_job = matching_jobs[0]
@@ -4348,6 +4335,7 @@ else:
     if enq_items:
       me = [it for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset]
       if not is_finmind and len(me) != 1: raise SystemExit(f"Active-universe schedule enqueued {len(me)} {dataset} jobs for {connector_id}; expected 1: {schedule_resp}")
+      if any(str((it.get("job_parameters") or {}).get("run_date") or "").strip()[:10] != run_date for it in me): raise SystemExit(f"Active-universe schedule returned job run_date mismatch for {connector_id}:{dataset}; expected {run_date!r}: {schedule_resp}")
       if not next((it for it in me if is_finmind or list((it.get("job_parameters") or {}).get("contracts") or []) == contracts), None): raise SystemExit(f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}")
       if is_finmind:
         unc = [s for s in contracts if s not in {str(x).strip() for it in me for x in ((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}]
@@ -5851,6 +5839,7 @@ OUTCOME_PY
       || error "source-ingest /readyz did not become ready before bounded refresh preflight"
   fi
   resolve_bounded_source_refresh_active_symbols
+  local bounded_session_selected_at="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${PANTHEON_REFRESH_PREFLIGHT_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}}"
   local broker_whole_market=false
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" && "${BROKER_WHOLE_MARKET_DISABLED:-false}" != "true" ]]; then
     broker_whole_market=true
@@ -6266,7 +6255,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       docker compose -p pantheon -f docker-compose.yml run -d --no-deps \
         -e SOURCE_INGEST_CONTROLLER_ALIVE_PATH=/data/source-ingest/bounded-refresh/controller_alive \
         -e SOURCE_INGEST_BOUNDED_DATASET="${SOURCE_INGEST_BOUNDED_DATASET:-}" \
-        -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${refresh_started_at}" \
+        -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at}" \
         "${extra_bounded_env_args[@]}" \
         --name "${SOURCE_INGEST_BOUNDED_CONTAINER_PREFIX}-${bounded_service}" "${bounded_service}"
     wait_for_bounded_source_refresh_service "${bounded_service}"

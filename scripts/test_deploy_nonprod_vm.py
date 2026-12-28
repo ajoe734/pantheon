@@ -2595,10 +2595,12 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
 
 
 def _finmind_batch_record(covered: list[str], missing: list[str], trade_date: str = "2026-11-06") -> dict[str, Any]:
+    sym = covered[0] if covered else "2330"
     return {
         "connector_id": "tw-finmind-broker-daily-report",
-        "source_id": "finmind-broker-top:2330:x",
+        "source_id": f"finmind-broker-top:{sym}:{trade_date}:buy:x",
         "metadata": {
+            "symbol": sym,
             "trade_date": trade_date,
             "refresh_coverage": {
                 "status": "partial" if missing else "complete",
@@ -2643,7 +2645,7 @@ def test_finmind_preflight_partial_coverage_is_not_already_fresh_and_retries_mis
     assert (split_batches["status"], split_batches["reason"]) == ("noop", "already_fresh")
     stale_session = _run_pinned_taiwan_preflight(
         "2026-11-06T12:30:00Z",
-        source_records=[_finmind_batch_record(["2330", "2317"], [], trade_date="2026-11-05")],
+        source_records=[_finmind_batch_record(["2330"], [], trade_date="2026-11-05"), _finmind_batch_record(["2317"], [], trade_date="2026-11-05")],
         **kwargs,
     )
     assert stale_session["status"] == "proceed"
@@ -5493,6 +5495,7 @@ def _chip_readback_entry(
     norm_row: dict[str, Any] = {"date": session_date, "venue": venue, "underlying_code": underlying_code}
     if connector_id == "tw-taifex-futures-options-chip":
         norm_row.update({
+            "contract_id": "ssf:QFF:202611",
             "snapshot_scope_mode": "scoped",
             "snapshot_scope": [underlying_code],
             "snapshot_observed_underlyings": [underlying_code],
@@ -5528,7 +5531,11 @@ def _chip_readback_entry(
             "status": "fresh",
         },
         "latest_source_record": {
-            "source_id": f"{prefix}:{dataset}:{venue}:2330:hash1",
+            "source_id": (
+                f"{prefix}:{dataset}:QFF:202611:hash1"
+                if connector_id == "tw-taifex-futures-options-chip"
+                else f"{prefix}:{dataset}:{venue}:2330:hash1"
+            ),
             "status": "normalized",
             "metadata": metadata,
             "provenance": provenance,
@@ -6639,10 +6646,11 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
     assert "bounded source refresh accepted" in verify_ok.stdout
 
     # A stored record shape that truly lacks coverage of an active symbol (0050 missing) still fails as partial.
-    partial_record = _hosted_broker_record(
-        "2330", "buy", "e9aa0f42481f8696", run_id=run_id, covered=["2330", "2317"], missing=["0050"]
-    )
-    (tmp_path / "partial_records.json").write_text(json.dumps({"source_records": [partial_record]}), encoding="utf-8")
+    partial_records = [
+        _hosted_broker_record("2330", "buy", "e9aa0f42481f8696", run_id=run_id, covered=["2330", "2317"], missing=["0050"]),
+        _hosted_broker_record("2317", "buy", "a1b2c3d4e5f60708", run_id=run_id, covered=["2330", "2317"], missing=["0050"]),
+    ]
+    (tmp_path / "partial_records.json").write_text(json.dumps({"source_records": partial_records}), encoding="utf-8")
     verify_partial = subprocess.run(
         [
             "python3",

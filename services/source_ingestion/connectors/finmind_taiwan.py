@@ -511,12 +511,21 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         available_time: str | None = None,
     ) -> tuple[dict[str, Any], ...]:
         grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        expected_day = _text(trade_date)[:10] if trade_date else ""
         for row in _rows_from_payload(payload):
             row_symbol = _text(_first(row, "stock_id", "data_id", "symbol", "stock_code"), symbol or "").upper()
-            row_date = _text(_first(row, "date", "mdate"), trade_date or "")
+            raw_row_date = _text(_first(row, "date", "mdate"))
+            row_date = ""
+            if re.match(r"^\d{4}-\d{2}-\d{2}", raw_row_date):
+                try:
+                    row_date = date.fromisoformat(raw_row_date[:10]).isoformat()
+                except ValueError:
+                    row_date = ""
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
             if not row_symbol or not row_date or not broker:
+                continue
+            if expected_day and row_date != expected_day:
                 continue
             key = (row_date, row_symbol, broker_id, broker)
             bucket = grouped.setdefault(

@@ -774,7 +774,9 @@ def _float(value: Any) -> float | None:
 
 
 _STRICT_TW_DATE_RE = re.compile(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))")
-_CHIP_RAW_DATE_SQUASHED_KEYS = frozenset({"date", "日期", "資料日期", "tradedate"})
+_CHIP_RAW_DATE_SQUASHED_KEYS = frozenset(
+    {"date", "日期", "資料日期", "tradedate", "tradingdate", "publicationdate"}
+)
 
 
 def _raw_date_text(value: Any) -> str | None:
@@ -1752,7 +1754,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             trade_date = payload_date
         elif trade_date is None and isinstance(payload, Mapping):
             trade_date = _roc_date_to_iso(
-                payload.get("date") or payload.get("Date") or payload.get("日期") or payload.get("資料日期")
+                _first(payload, "date", "Date", "日期", "資料日期", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date")
             )
         normalized_rows = self.normalized_rows_from_payload(
             dataset,
@@ -2261,7 +2263,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         available_time: str | None,
     ) -> dict[str, Any] | None:
         symbol = _text(_first(row, "證券代號", "SecuritiesCompanyCode", "Code", "股票代號", "symbol")).upper()
-        raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date")
+        raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date")
         raw_date_text = _raw_date_text(raw_date)
         date = _roc_date_to_iso(raw_date_text if raw_date_text is not None else trade_date)
         if not symbol:
@@ -2341,7 +2343,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         available_time: str | None,
     ) -> dict[str, Any] | None:
         symbol = _text(_first(row, "股票代號", "SecuritiesCompanyCode", "Code", "證券代號")).upper()
-        raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date")
+        raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date")
         raw_date_text = _raw_date_text(raw_date)
         date = _roc_date_to_iso(raw_date_text if raw_date_text is not None else trade_date)
         if not symbol:
@@ -2391,7 +2393,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         else:
             symbol = _text(_first(row, "SecuritiesCompanyCode", "證券代號", "Code")).upper()
             available_volume = _int(_first(row, "AvailableVolumesForSBLShortSale"))
-        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date") or trade_date)
+        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
         if not symbol:
             return None
         return {
@@ -2425,7 +2427,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         available_time: str | None,
     ) -> dict[str, Any] | None:
         symbol = _text(_first(row, "Code", "證券代號", "SecuritiesCompanyCode")).upper()
-        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date") or trade_date)
+        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
         suspension = _text(_first(row, "Suspension", "暫停現股賣出後現款買進當沖註記", "Note"))
         if not symbol:
             return None
@@ -3006,15 +3008,23 @@ def taifex_ssf_normalized_rows(
     scope_mode = "scoped" if scope else "all"
     scope_list = sorted(scope)
     margins: dict[str, dict[str, Any]] = {}
+    margin_contracts_by_underlying: dict[str, set[str]] = {}
     latest_margin_date = ""
     for row in _taifex_text_rows(payload.get("SingleStockFuturesMargining")):
-        margin_date = _roc_date_to_iso(row.get("Date"))
+        raw_margin_date = _raw_date_text(row.get("Date"))
+        parsed_margin_date = _parse_strict_tw_date(raw_margin_date) if raw_margin_date is not None else None
+        if raw_margin_date is not None and parsed_margin_date is None:
+            raise SourceEvidenceError(f"SingleStockFuturesMargining invalid Date {row.get('Date')!r}")
+        margin_date = parsed_margin_date.isoformat() if parsed_margin_date is not None else ""
         if margin_date and margin_date > latest_margin_date:
             latest_margin_date = margin_date
         code = _text(row.get("Contract"))
         if _SSF_CONTRACT_CODE.match(code):
+            u_code = _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode"))
+            if u_code:
+                margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
             margins[code] = {
-                "underlying_code": _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode")),
+                "underlying_code": u_code,
                 "contract_name": _text(row.get("ContractName")),
                 "margin_mode": "rate",
                 "margin_tier": _text(row.get("GroupLevel")),
@@ -3025,13 +3035,20 @@ def taifex_ssf_normalized_rows(
                 "raw_margin_row": dict(row),
             }
     for row in _taifex_text_rows(payload.get("SingleStockFuturesETFMargining")):
-        margin_date = _roc_date_to_iso(row.get("Date"))
+        raw_margin_date = _raw_date_text(row.get("Date"))
+        parsed_margin_date = _parse_strict_tw_date(raw_margin_date) if raw_margin_date is not None else None
+        if raw_margin_date is not None and parsed_margin_date is None:
+            raise SourceEvidenceError(f"SingleStockFuturesETFMargining invalid Date {row.get('Date')!r}")
+        margin_date = parsed_margin_date.isoformat() if parsed_margin_date is not None else ""
         if margin_date and margin_date > latest_margin_date:
             latest_margin_date = margin_date
         code = _text(row.get("Contract"))
         if _SSF_CONTRACT_CODE.match(code):
+            u_code = _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode"))
+            if u_code:
+                margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
             margins[code] = {
-                "underlying_code": _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode")),
+                "underlying_code": u_code,
                 "contract_name": _text(row.get("ContractName")),
                 "margin_mode": "fixed",
                 "margin_tier": "",
@@ -3042,7 +3059,25 @@ def taifex_ssf_normalized_rows(
                 "raw_margin_row": dict(row),
             }
     stock_lists = payload.get("stockLists")
-    units = parse_taifex_stock_lists_units(stock_lists) if isinstance(stock_lists, str) else dict(stock_lists or {})
+    units = (
+        parse_taifex_stock_lists_units(stock_lists)
+        if isinstance(stock_lists, str)
+        else (dict(stock_lists) if isinstance(stock_lists, Mapping) else {})
+    )
+    if not units:
+        raise SourceEvidenceError(
+            "taifex_ssf_contracts stockLists parse failure: no valid contract families"
+        )
+    if not isinstance(stock_lists, str):
+        for fam, u_entry in units.items():
+            if (
+                not isinstance(u_entry, Mapping)
+                or (_int(u_entry.get("unit")) or 0) <= 0
+                or not _normalize_ssf_underlying_code(u_entry.get("underlying_code"))
+            ):
+                raise SourceEvidenceError(
+                    f"taifex_ssf_contracts stockLists invalid entry for family {fam!r}: {u_entry!r}"
+                )
     last_final: dict[str, dict[str, Any]] = {}
     for row in _taifex_text_rows(payload.get("FinalSettlementPriceSSF")):
         code = _text(row.get("Contract"))
@@ -3058,35 +3093,51 @@ def taifex_ssf_normalized_rows(
     results: list[dict[str, Any]] = []
     absent_contracts: set[str] = set()
     absent_underlyings: set[str] = set()
-    latest_market_date = ""
+    ssf_regular_dates: set[str] = set()
     if max_records is not None and (isinstance(max_records, bool) or int(max_records) < 1):
         raise SourceEvidenceError(f"taifex_ssf_contracts max_records must be >= 1, got {max_records!r}")
     limit = TAIFEX_SSF_MAX_RECORDS if max_records is None else int(max_records)
     market_rows = _taifex_text_rows(payload.get("DailyMarketReportFut"))
     parsed_ssf_regular_rows = 0
     for row in market_rows:
-        price_date = _roc_date_to_iso(_first(row, "Date", "日期"))
-        valid_price_date = bool(price_date and re.match(r"^\d{4}-\d{2}-\d{2}$", price_date))
-        if valid_price_date and price_date > latest_market_date:
-            latest_market_date = price_date
         code = _text(_first(row, "Contract", "契約代號"))
         month = _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)"))
         session = _text(_first(row, "TradingSession", "交易時段"))
-        if (
-            not valid_price_date
-            or not _SSF_CONTRACT_CODE.match(code)
-            or not _SSF_CONTRACT_MONTH.match(month)
-            or session != "一般"
-            or not _has_any_key(row, "SettlementPrice", "結算價")
-        ):
+        is_known_ssf = bool(_SSF_CONTRACT_CODE.match(code)) and (code[:2] in units or code in margins)
+        if not is_known_ssf:
             continue
+        if session not in ("一般", "盤後"):
+            raise SourceEvidenceError(
+                f"DailyMarketReportFut unrecognized TradingSession {session!r} for SSF {code}"
+            )
+        if session == "盤後" or "/" in month:
+            continue
+        raw_date = _first(row, "Date", "日期", "date", "TradingDate", "PublicationDate", "trade_date")
+        parsed_date = _parse_strict_tw_date(raw_date)
+        price_date = parsed_date.isoformat() if parsed_date is not None else ""
+        if not price_date:
+            raise SourceEvidenceError(
+                f"DailyMarketReportFut missing/invalid Date {raw_date!r} for SSF {code}"
+            )
+        if not _SSF_CONTRACT_MONTH.match(month):
+            raise SourceEvidenceError(
+                f"DailyMarketReportFut invalid ContractMonth {month!r} for SSF {code}"
+            )
+        if not _has_any_key(row, "SettlementPrice", "結算價"):
+            raise SourceEvidenceError(
+                f"DailyMarketReportFut missing SettlementPrice for SSF {code} {month}"
+            )
+        ssf_regular_dates.add(price_date)
         parsed_ssf_regular_rows += 1
         settlement = _float(_first(row, "SettlementPrice", "結算價"))
         if settlement is not None and (not math.isfinite(settlement) or settlement <= 0):
             settlement = None
         unit_row = units.get(code[:2])
         if unit_row is None:
-            continue
+            raise SourceEvidenceError(
+                f"taifex_ssf_contracts join failure: contract {code} "
+                f"(underlying {margins[code]['underlying_code']}) missing from stockLists"
+            )
         unit_underlying = _normalize_ssf_underlying_code(unit_row.get("underlying_code"))
         if code not in margins:
             if not scope or (unit_underlying and unit_underlying in scope):
@@ -3095,6 +3146,11 @@ def taifex_ssf_normalized_rows(
                     absent_underlyings.add(unit_underlying)
             continue
         margin = margins[code]
+        if unit_underlying and margin["underlying_code"] and unit_underlying != margin["underlying_code"]:
+            raise SourceEvidenceError(
+                f"taifex_ssf_contracts join mismatch for {code}: "
+                f"stockLists underlying {unit_underlying!r} != margin underlying {margin['underlying_code']!r}"
+            )
         if scope and margin["underlying_code"] not in scope:
             continue
         normalized = {
@@ -3127,16 +3183,24 @@ def taifex_ssf_normalized_rows(
         }
         normalized.update({k: v for k, v in margin.items() if k != "underlying_code" and k != "contract_name"})
         results.append(normalized)
-    if not market_rows or parsed_ssf_regular_rows == 0:
+    if not market_rows or parsed_ssf_regular_rows == 0 or not ssf_regular_dates:
         raise SourceEvidenceError(
             "DailyMarketReportFut parse failure: no single-stock futures regular-session row could be read"
         )
+    if len(ssf_regular_dates) > 1:
+        raise SourceEvidenceError(
+            f"DailyMarketReportFut mixed regular-session SSF dates: {sorted(ssf_regular_dates)!r}"
+        )
+    ssf_market_date = next(iter(ssf_regular_dates))
     if len(results) > limit:
         raise SourceEvidenceError(
             f"taifex_ssf_contracts rows ({len(results)}) exceed max_records {limit}; refusing to truncate"
         )
     snapshot_contracts = sorted({r["contract"] for r in results if r.get("contract")})
     snapshot_contract_ids = sorted({r["contract_id"] for r in results if r.get("contract_id")})
+    snapshot_contract_underlyings = {
+        r["contract"]: r["underlying_code"] for r in sorted(results, key=lambda x: x["contract"])
+    }
     snapshot_underlyings = sorted(
         scope
         if scope
@@ -3153,7 +3217,21 @@ def taifex_ssf_normalized_rows(
     )
     snapshot_absent = sorted(absent_contracts)
     snapshot_observed_underlyings = sorted({r["underlying_code"] for r in results if r.get("underlying_code")})
-    snapshot_empty_underlyings = sorted(scope - set(snapshot_observed_underlyings)) if scope else []
+    observed_set = set(snapshot_observed_underlyings)
+    if scope:
+        empty_set: set[str] = set()
+        for u in sorted(scope):
+            if u in observed_set:
+                continue
+            if margin_contracts_by_underlying.get(u):
+                raise SourceEvidenceError(
+                    f"taifex_ssf_contracts missing market/unit evidence for in-scope underlying {u}: "
+                    f"margin contracts {sorted(margin_contracts_by_underlying[u])}"
+                )
+            empty_set.add(u)
+        snapshot_empty_underlyings = sorted(empty_set)
+    else:
+        snapshot_empty_underlyings = []
     snapshot_record_count = len(results)
     if results:
         for item in results:
@@ -3163,17 +3241,18 @@ def taifex_ssf_normalized_rows(
             item["snapshot_observed_underlyings"] = snapshot_observed_underlyings
             item["snapshot_empty_underlyings"] = snapshot_empty_underlyings
             item["snapshot_record_count"] = snapshot_record_count
-            item["snapshot_market_date"] = latest_market_date
+            item["snapshot_market_date"] = ssf_market_date
             item["snapshot_contracts"] = snapshot_contracts
             item["snapshot_contract_ids"] = snapshot_contract_ids
+            item["snapshot_contract_underlyings"] = dict(snapshot_contract_underlyings)
             item["snapshot_absent_contracts"] = snapshot_absent
     elif scope or absent_contracts or units:
-        if not latest_market_date:
+        if not ssf_market_date:
             raise SourceEvidenceError(
                 "DailyMarketReportFut missing authoritative market date for SSF tombstone"
             )
         stamp_rfc3339 = _validate_or_convert_rfc3339(stamp, name="available_time") if stamp else ""
-        tombstone_date = latest_market_date
+        tombstone_date = ssf_market_date
         tombstone_avail = stamp_rfc3339 or _validate_or_convert_rfc3339(
             f"{tombstone_date}T16:30:00Z",
             name="available_time",
@@ -3204,9 +3283,10 @@ def taifex_ssf_normalized_rows(
                 "snapshot_observed_underlyings": [],
                 "snapshot_empty_underlyings": list(scope_list),
                 "snapshot_record_count": 1,
-                "snapshot_market_date": latest_market_date,
+                "snapshot_market_date": ssf_market_date,
                 "snapshot_contracts": [],
                 "snapshot_contract_ids": [],
+                "snapshot_contract_underlyings": {},
                 "snapshot_absent_contracts": snapshot_absent,
             }
         )
@@ -3890,7 +3970,7 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         for raw in rows:
             if limit is not None and len(results) >= limit:
                 break
-            date = _roc_date_to_iso(_first(raw, "Date", "日期", "date", "TradingDate") or trade_date)
+            date = _roc_date_to_iso(_first(raw, "Date", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
             if not date:
                 continue
 

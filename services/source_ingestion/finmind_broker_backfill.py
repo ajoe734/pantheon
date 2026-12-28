@@ -1136,13 +1136,18 @@ def run_whole_market_session(
             stamp = now()
             next_request = monotonic() + receipt["min_interval_seconds"]
             pause_until = _quota_pause_until(meta, stamp.timestamp())
-            raw_rows = [r for r in (payload.get("data") or []) if isinstance(r, Mapping)
-                        and str(r.get("date") or trade_date)[:10] == trade_date
-                        and str(r.get("stock_id") or r.get("data_id") or symbol) == symbol]
+            data_rows = payload.get("data") or []
+            raw_rows = [
+                r for r in data_rows
+                if isinstance(r, Mapping)
+                and str(r.get("date") or r.get("mdate") or "").strip()[:10] == trade_date
+                and str(r.get("stock_id") or r.get("data_id") or symbol).strip().upper() == symbol
+            ]
             rows = report.top_rows_from_payload(raw_rows, symbol=symbol,
                                                 trade_date=trade_date, available_time=stamp.isoformat())
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
-            attempted.add(symbol)
+            if not data_rows or rows:
+                attempted.add(symbol)
             if not is_retry:
                 cursor["after_symbol"] = symbol
             if rows:
