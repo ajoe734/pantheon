@@ -4242,6 +4242,8 @@ def record_replayed_ladder_events(
 
 def _journal_replayed_reads(current: dict[str, Any], pool_str: str, events: Sequence[Mapping[str, Any]]) -> bool:
     """Journal the verified inventory's account reads and apply the same verdict as live projection."""
+    equity_pairs: set[tuple[float, float]] = set()
+    other_pairs: set[tuple[float, float]] = set()
     for ev in events:
         if not isinstance(ev, Mapping) or ev.get("event_type") not in ("runtime_state_snapshot", "heartbeat"):
             continue
@@ -4252,12 +4254,21 @@ def _journal_replayed_reads(current: dict[str, Any], pool_str: str, events: Sequ
         init_cash, cash = _finite(facts.get("initial_cash")), _finite(facts.get("cash"))
         if init_cash is None or init_cash <= 0 or cash is None:
             continue
+        (other_pairs if _cash_is_not_equity(facts) else equity_pairs).add((init_cash, cash))
         _journal_account_read(
             current, ev.get("binding_id") or meta.get("runtime_binding_id"), ev.get("created_at"),
             _ledger_count(facts.get("fill_count")), facts.get("ledger_revision"), init_cash,
             None if _cash_is_not_equity(facts) else cash,
         )
     rows = [dict(r) for r in current.get(ROWS_KEY) or []]
+    for row in rows:
+        # The older writer stored a non-equity read's cash as equity; the journal judges that day again.
+        if (
+            str(row.get("pool_id") or "").strip() == pool_str and int(row.get("_rank", 0)) == 1
+            and row.get("equity_basis") == "flat_cash_ledger"
+            and _account_pair(row) in other_pairs - equity_pairs
+        ):
+            row[_NON_EQUITY_REFUSAL] = True
     account = current.get(ACCOUNT_KEY)
     if not _apply_account_journal(current, rows, pool_str):
         return current.get(ACCOUNT_KEY) != account
@@ -5499,7 +5510,7 @@ def _journal_account_read(
     seen = _bounded_ladder_text(at, _MAX_POLICY_OBSERVED_AT_BYTES)
     if seen is None or _parse(seen) is None or _ledger_count(fill_count) is None:
         return
-    bid = str(binding_id or "")
+    bid = _bounded_ladder_text(str(binding_id or ""), _MAX_LADDER_BINDING_ID_BYTES) or ""
     journal = dict(current.get(ACCOUNT_JOURNAL_KEY) or {})
     read = [seen, fill_count, _ledger_count(revision), init_cash, cash]
     # Of identical readings on one day only the first (it raises the floor) and last (it wins) matter.
@@ -5584,16 +5595,22 @@ def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any
         ):
             continue
         day_iso = str(row.get("as_of") or "")
-        read = _journal_verdict(
-            journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or [], day_iso,
-            _account_pair(row), row.get("_measurement_observed_at"), row.get("_measurement_order"),
-        )
+        reads = journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or []
+        if row.get(_NON_EQUITY_REFUSAL):
+            # The amounts shown were never this day's equity, so they do not compete with the journal.
+            read = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            if read is None:
+                continue
+        else:
+            read = _journal_verdict(
+                reads, day_iso, _account_pair(row),
+                row.get("_measurement_observed_at"), row.get("_measurement_order"),
+            )
         if read is not None and read[4] is None:
             # The ledger's reading of this day is not an equity: nothing measures the day.
             # Show the last equity the ledger had, never the cash of the reading that is not one.
             last = _journal_winner([
-                r for r in journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or []
-                if r[4] is not None and _read_day(r) <= day_iso
+                r for r in reads if r[4] is not None and _read_day(r) <= day_iso
             ])
             amounts = dict.fromkeys(("initial_cash", "cash", "equity"))
             if last is not None:

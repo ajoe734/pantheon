@@ -8095,3 +8095,19 @@ def test_round27_one_failing_pool_does_not_stop_the_others(tmp_path, monkeypatch
         )
     store.close()
     assert len(set(seen)) == 2
+
+
+def test_round27_account_journal_byte_bound():
+    """R27 finding 5: the recorded ceiling covers the widest reading the journal can hold."""
+    current: dict = {}
+    widest = 1.2345678901234567e308
+    for binding in range(prs._MAX_ACCOUNT_JOURNAL_BINDINGS):
+        for i in range(prs._MAX_ACCOUNT_JOURNAL_READS + 1):
+            at = f"2026-12-08T06:{i // 60:02d}:{i % 60:02d}.999999999999+08:00"
+            prs._journal_account_read(
+                current, f"{binding}" * 64, at.ljust(40), 2**63 - 1, 2**63 - 1 - i, widest, widest)
+    journal = current[prs.ACCOUNT_JOURNAL_KEY]
+    reads = [r for held in journal.values() for r in held]
+    assert len(reads) == 4 * 128
+    assert max(len(json.dumps(r, separators=(",", ":"))) for r in reads) <= 132
+    assert len(json.dumps({prs.ACCOUNT_JOURNAL_KEY: journal}, separators=(",", ":"))) <= 68404

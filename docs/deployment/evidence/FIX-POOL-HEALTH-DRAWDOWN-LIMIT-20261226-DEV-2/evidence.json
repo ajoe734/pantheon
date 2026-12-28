@@ -365,14 +365,75 @@
    "writer": "existing runtime summary projection writer (no new writer, job or table)",
    "served": false,
    "bound": "<= 4 bindings x <= 128 reads per runtime summary; identical same-day readings keep first and last only; repeats of the held reading are not appended",
-   "bytes_per_read_max": 114,
-   "bytes_typical_1_binding_40_reads": 1956,
-   "bytes_worst_case_per_summary": 59188,
+   "bytes_per_read_max": 132,
+   "bytes_typical_1_binding_40_reads": 2001,
+   "bytes_worst_case_per_summary": 68404,
    "cleanup": "oldest reads evicted past the bound, keeping the highest evicted ledger position; oldest binding dropped past 4; reset with the other account keys at binding rollover",
    "manifest_suggestion": "add the account journal to the runtime summary entry of storage-manifest.json",
-   "manifest_sync_required": true
+   "manifest_sync_required": true,
+   "note": "Bounds corrected in R27; see review_reopen_round_27.journal_budget."
   },
   "verification": "telemetry, persona pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital risk_policy: 1686 passed, 7 skipped, 320 subtests passed (local, offline); rerun on 1c93d35a45 before merging dev 20384e23e7 (two unrelated test/evidence files) gave the same counts. CI on 1c93d35a45 passed every job except the canonical review gate (no approval proof yet).",
   "residual": "An account-only read outside the event inventory still cannot be ordered on backfill. A read older than the journal's eviction horizon is judged against the kept floor only. ledger_book, ledger_fill_count and total_trades over-limit retention is unchanged (parent card)."
+ },
+ "review_reopen_round_27": {
+  "pr": 9452,
+  "reopened_head": "e49a31c356e6a9582a213b56863a12107c9f731d",
+  "reviewer": "Codex",
+  "addressed": [
+   "1-2. A read with held or unlisted positions, or non-positive cash, orders the ledger but measures no day: the day is refused and shows the last equity reading; finalize takes no ratio from non-positive equity; a replay that raises for one pool no longer stops the others.",
+   "3. The journal verdict also replaces the source time and ledger order when the amount is equal.",
+   "4. A day whose only reads the ledger refused keeps the earlier proven reading on backfill, as live does.",
+   "5. Journal byte bounds corrected and pinned by test_round27_account_journal_byte_bound."
+  ],
+  "journal_budget": {
+   "key": "_pool_risk_account_journal",
+   "measured_compact_bytes": {
+    "read_32_char_timestamp": 122,
+    "summary_32_char_timestamp": 63284,
+    "read_38_char_timestamp": 130,
+    "summary_38_char_timestamp": 67380,
+    "three_pools_38_char_timestamp": 202140,
+    "summary_indent2_38_char_timestamp": 97640
+   },
+   "enforced_ceiling_compact_bytes": {
+    "per_read": 132,
+    "per_summary": 68404,
+    "three_pools": 205212,
+    "assumption": "ASCII timestamps (<=40) and binding ids (<=64)"
+   },
+   "growth_per_day_per_pool": "idle: about 1-2 reads (<=264 B); active: one read per changed reading, up to 128 per binding, then 0 (eviction). Three pools: <=792 B/day idle, never above the three-pool ceiling.",
+   "row_marker": "_non_equity_read: 23 B per refused row compact; <=9200 B per pool at 400 rows",
+   "proposed_manifest_entry": {
+    "name": "Telemetry pool risk account journal (inside runtime summaries)",
+    "kind": "json_field_in_existing_summary",
+    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py)",
+    "pattern": "runtime_summaries.json[*]._pool_risk_account_journal",
+    "writer": "existing runtime summary projection writer",
+    "cadence": "account_facts events and the startup backfill",
+    "cap": "<=4 bindings x <=128 reads per summary; <=68404 B compact",
+    "cleanup": "oldest read evicted (highest ledger position kept), oldest binding dropped past 4, reset at binding rollover",
+    "bound_proof": {
+     "file": "services/telemetry/pool_risk_snapshot.py",
+     "contains": "_MAX_ACCOUNT_JOURNAL_READS = 128"
+    }
+   },
+   "manifest_sync_required": true
+  },
+  "residual": "Unchanged: ledger_book, ledger_fill_count and total_trades over-limit retention (parent card); account-only reads outside the event inventory cannot be ordered on backfill.",
+  "verification": "telemetry main routes, runtime_summary*, pool risk snapshot and event reader, persona pool_policy, capital risk_policy, pool_risk_snapshot_day and drawdown ladder acceptance: 1245 passed, 5 skipped, 246 subtests passed (local, offline).",
+  "order_sweep": {
+   "shape": "400 seeded sequences of 2-3 extra same-window reads (amounts incl. held-position 50000 and flat 0, fill counts 1-2, revisions none/9/11/12), fresh vs upgrade vs redelivery; scratch probe, not committed",
+   "parity_failures": {
+    "reopened_head": 95,
+    "this_change": 94
+   },
+   "served_non_equity_cash_with_utilisation": {
+    "reopened_head": 50,
+    "this_change": 0
+   },
+   "health_status": "399 of 400 agree; the other is unknown on upgrade and known on fresh",
+   "not_closed": "Full parity is not reached for these mixed sequences: 47 previously failing now pass, 46 previously passing now differ. The differing set is mostly non-equity mixes where one path keeps a refused row the other never wrote. Two sequences without any non-equity read differ at both heads: (8,06,96000,f2,r11)(9,04,100000,f2,r9)(10,08,93500,f1,r12), upgrade refuses d10 while fresh does not; (8,06,93500,f1,r9)(8,04,96000,f2,r9), both refuse d08 with different amounts."
+  }
  }
 }
