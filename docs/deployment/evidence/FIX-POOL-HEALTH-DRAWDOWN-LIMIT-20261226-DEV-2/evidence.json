@@ -2,7 +2,7 @@
   "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
   "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
   "root_cause_class": "RC2",
-  "base": "9365502d7bde709737487269ea652c3ea570ae87",
+  "base": "35a47c5c775b851f7a6ef89007f4776c20187eeb",
   "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "prerequisite_pr": {
     "pr": 9448,
@@ -127,6 +127,17 @@
       "6. Updated _newer_unavailable() to compare via _ts_compare(), rejected same-day failures <= prev_obs in _store_policy(), and unified same-digest, unavailable-on-resolved, resolved-on-unavailable (including new_key == old_key valuation 07Z fail -> 06Z .05), and resolved-on-resolved policy_unavailable side-car handling in upsert(). Verified 06Z .05 -> 07Z fail -> 08Z .05 clears stale failure, reverse 08Z .05 -> 07Z fail ignores stale failure, and reverse 07Z fail -> 06Z .05 preserves the newer 07Z failure."
     ]
   },
+  "review_reopen_round_7": {
+    "pr": 9452,
+    "reopened_head": "6975f749805035c75aed47bae1c87441e196b758",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. Broadened _is_unverified_pre_upgrade_row() (removed the _row_has_ladder_evidence bypass; returns False when rank < 1 or already quarantined; returns True when _runtime_binding_id is missing or when is_pre_upgrade and _policy_observed_at is missing on a resolved/ladder row) and _is_policy_key_pre_upgrade_unverified() (covers pre-upgrade risk_policy_digest without _pool_risk_policy_observed_at). Preserved R6 Finding 3's _store_policy() incoming_has_ladder quarantine check so fail-closed missing-threshold reads still record POLICY_OBSERVED_AT_KEY while ladder-bearing reads stay refused. Guarded upsert() (preserving row's _runtime_binding_id on quarantined rank 1->2), _idle_policy_facts(), _recompute_affected_derived_rows(), and _apply_event() rank 1->2 snapshot so legacy missing-limit rows stay quarantined across ranks, duplicate resends, cross-day late arrivals, and restarts (history_complete=False, failed/1).",
+      "2. Removed day_after_close_binding from _reconcile_rows_from_events() and extracted _build_verified_replay_plan() with strict _prove_row_binding() ownership verification. Multi-binding unlabelled pre-upgrade rows require unique binding proof (excluding later bindings not yet effective and earlier bindings only when binding_last_day < day_iso and a later binding either already arrived before close or is never_filled with effective_at < close and no event on day_iso). Any unproven row downgrades verified_complete=False BEFORE LADDER_EVIDENCE_KEY or rows are mutated, refusing to borrow B's 0.05 across ambiguous A->B rollovers for unavailable_reason, missing account_facts, and non-empty positions (incomplete=1, verified=0, history_complete=False, failed/1).",
+      "3. Allowed post-close runtime_state_snapshot/heartbeat events to run idle merge onto existing rank=2 rows in both _apply_event() and _build_verified_replay_plan() (never creating a rank=0 placeholder when has_rank2 is True), reconciled persisted rank=2 rows with rank=1 sim_rows when policy-less pnl_snapshot is omitted by #9448's reader, added is_rank1_missing_cache guard in upsert() so policy-less rank=1 idle rows do not fabricate spurious policy_unavailable sidecars, and reconciled policy_unavailable sidecars by timestamp in upsert()'s new_key < old_key resolved-on-resolved branch. Verified all cross-permutations (pnl_fail_06+idle_05_07, idle_05_06+pnl_fail_07, pnl_05_06+idle_fail_07, idle_fail_06+pnl_05_07, pnl_no_pol_06+idle_05_07, idle_05_06+pnl_no_pol_07, pnl_05_06+idle_no_pol_07, and day-0 pnl_05_06+idle_no_pol_07) converge identically across fresh-fwd, fresh-rev, frozen b9495a9d fwd+replay, and frozen b9495a9d rev+replay.",
+      "4. Clarified policy_observed_at_max vs _MAX_POLICY_OBSERVED_AT_BYTES=40 in runtime_budget: 34 B is the JSON-quoted length of a typical 32-char microsecond+offset RFC3339 timestamp (\"2026-12-31T23:59:59.999999+08:00\", 66 B compact top-level field); the enforced 40-byte content cap allows up to 42 B JSON-quoted (74 B compact top-level field, 75 B with trailing comma). No new writers, tables, or schedules added; manifest_sync_required=true remains."
+    ]
+  },
   "parent_handback": {
     "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
     "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -152,12 +163,12 @@
     {
       "name": "final_pytest_batch_1_telemetry_core_and_reader",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
-      "result": "PASSED (exit 0): 226 passed, 67 subtests passed in 252.02s (0:04:12) (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4/R5/R6 regressions)."
+      "result": "PASSED (exit 0): 242 passed, 78 subtests passed in 253.96s (0:04:13) (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4/R5/R6/R7 regressions)."
     },
     {
       "name": "final_pytest_batch_2_projection_policy_and_acceptance",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 55.68s + 39 passed, 3 warnings in 26.82s (total 259 passed, 115 subtests passed, 3 warnings)."
+      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 58.08s + 39 passed, 3 warnings in 25.20s (total 259 passed, 115 subtests passed, 3 warnings)."
     },
     {
       "name": "runtime_budget_row_binding_id_measurement",
@@ -178,7 +189,12 @@
       "worst_case_1_pool_at_byte_caps": 8504,
       "worst_case_8_pools_at_byte_caps": 68025,
       "policy_resolved_day_max": 12,
-      "policy_observed_at_max": 34,
+      "policy_observed_at_max": 42,
+      "policy_observed_at_typical_rfc3339_value_bytes": 34,
+      "policy_observed_at_cap_40_value_bytes": 42,
+      "policy_observed_at_cap_40_top_level_compact_bytes": 74,
+      "policy_observed_at_cap_40_top_level_with_comma_bytes": 75,
+      "policy_observed_at_note": "34 B is the JSON-quoted length of a typical 32-char microsecond+offset RFC3339 timestamp (e.g. \"2026-12-31T23:59:59.999999+08:00\"). The enforced _MAX_POLICY_OBSERVED_AT_BYTES=40 content cap allows up to 42 B as a JSON-quoted value (74 B compact top-level key+value, 75 B with trailing comma).",
       "policy_history_steady_state": 0,
       "policy_history_1_day_typical_compact": 332,
       "policy_history_1_day_typical_indent2": 413,
@@ -223,7 +239,7 @@
         "name": "PoolRiskSnapshot ladder evidence",
         "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_ladder_evidence.<pool_id>, _pool_risk_policy_resolved_day, _pool_risk_policy_observed_at",
         "cadence": "At startup only when unverified/missing/malformed lineage; during runtime only when an event carries risk_policy_facts, tracked bindings change, or POLICY_KEY is preserved on rollover/overwrite.",
-        "size": "272 B typical (1 pool, 1 non-ladder ref, 4 bindings); 5,444 B hosted-shape cap (64 UUIDs + 16 rp-paper-low-v2 refs); 8,504 B 1-pool / 68,025 B 8-pool measured worst-case at byte caps; plus <=12 B resolved_day and <=34 B observed_at (compact JSON)",
+        "size": "272 B typical (1 pool, 1 non-ladder ref, 4 bindings); 5,444 B hosted-shape cap (64 UUIDs + 16 rp-paper-low-v2 refs); 8,504 B 1-pool / 68,025 B 8-pool measured worst-case at byte caps; plus <=12 B resolved_day and 34 B typical RFC3339 observed_at (up to 42 B JSON-quoted / 74 B top-level compact at _MAX_POLICY_OBSERVED_AT_BYTES=40 cap)",
         "growth_per_day": "0 B on unchanged policy/binding; bounded by policy version/binding count and string byte caps",
         "cap": "8 pools, 64 bindings (<=64 B), 16 non-ladder refs (pid<=64 B, ver<=32 B, dig<=64 B), observed_at<=40 B; overflow fails closed",
         "cleanup": "oldest unreferenced pools (lowest rebased _seq) evicted past cap; leaves with summary on retirement; stripped from served_view",

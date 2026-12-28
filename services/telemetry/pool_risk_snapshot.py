@@ -514,8 +514,10 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
             q_nulls["drawdown_limit"] = "policy_drawdown_risk_off_missing"
             q_row = {
                 k: v for k, v in base.items()
-                if k not in ("policy_unavailable", "_policy_observed_at")
+                if k not in ("policy_unavailable", "_policy_observed_at", "_runtime_binding_id")
             }
+            if row.get("_runtime_binding_id"):
+                q_row["_runtime_binding_id"] = row["_runtime_binding_id"]
             q_row["policy_ref"] = {"unavailable_reason": _QUARANTINE_UNAVAILABLE_REASON}
             q_row["gross_limit"] = None
             q_row["drawdown_limit"] = None
@@ -605,9 +607,15 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
         ):
             base_pobs = base.get("_policy_observed_at")
             row_fail_obs = row.get("_observed_at") or row.get("_policy_observed_at") or row.get("valuation_as_of")
+            is_rank1_missing_cache = (
+                int(row.get("_rank", 1)) == 1
+                and row["policy_ref"].get("unavailable_reason") == "risk_policy_facts_missing"
+                and not row.get("_policy_observed_at")
+            )
             row_fail_obj = (
                 {"reason": row["policy_ref"]["unavailable_reason"], "observed_at": row_fail_obs}
-                if int(row.get("_rank", 1)) >= 1
+                if not is_rank1_missing_cache
+                and int(row.get("_rank", 1)) >= 1
                 and (base_pobs is None or row_fail_obs is None or _ts_compare(row_fail_obs, base_pobs) == 1)
                 else None
             )
@@ -631,6 +639,36 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
             else:
                 base = {k: v for k, v in base.items() if k != "policy_unavailable"}
         if new_key < old_key:
+            if (
+                _policy_resolved(row)
+                and _policy_resolved(base)
+                and not _policy_carried_from_prior_day(base)
+            ):
+                row_pobs = row.get("_policy_observed_at")
+                base_pobs = base.get("_policy_observed_at")
+                eff_pobs = (
+                    base_pobs
+                    if base_pobs is not None and (row_pobs is None or _ts_compare(base_pobs, row_pobs) == 1)
+                    else row_pobs
+                )
+                kept_u = row.get("policy_unavailable") if isinstance(row.get("policy_unavailable"), Mapping) else None
+                base_u = base.get("policy_unavailable") if isinstance(base.get("policy_unavailable"), Mapping) else None
+                cand_u = _newer_unavailable(kept_u, base_u)
+                if (
+                    isinstance(cand_u, Mapping)
+                    and eff_pobs is not None
+                    and cand_u.get("observed_at") is not None
+                    and _ts_compare(cand_u.get("observed_at"), eff_pobs) != 1
+                ):
+                    cand_u = None
+                if cand_u != kept_u:
+                    updated_row = dict(row)
+                    if cand_u is not None:
+                        updated_row["policy_unavailable"] = dict(cand_u)
+                    else:
+                        updated_row.pop("policy_unavailable", None)
+                    rows[index] = updated_row
+                    return rows, "replaced"
             return rows, "ignored_stale"
         if new_key == old_key:
             if _policy_resolved(row) and _policy_resolved(base):
@@ -1356,21 +1394,30 @@ def _row_covers_history_entry(row: Mapping[str, Any], hist_entry: Mapping[str, A
 def _is_unverified_pre_upgrade_row(row: Mapping[str, Any], *, is_pre_upgrade: bool) -> bool:
     if int(row.get("_rank", 1)) < 1:
         return False
-    if not _row_has_ladder_evidence(row):
+    if _is_quarantined_pre_upgrade_row(row):
         return False
     if not str(row.get("_runtime_binding_id") or "").strip():
         return True
-    if is_pre_upgrade and not str(row.get("_policy_observed_at") or "").strip():
+    if is_pre_upgrade and not str(row.get("_policy_observed_at") or "").strip() and (
+        _row_has_ladder_evidence(row) or _policy_resolved(row)
+    ):
         return True
     return False
 
 
 def _is_policy_key_pre_upgrade_unverified(current: Mapping[str, Any], pool_str: str) -> bool:
-    """True when POLICY_KEY holds pre-upgrade ladder limits with no timestamp proof."""
+    """True when POLICY_KEY holds pre-upgrade resolved policy facts with no timestamp proof."""
     if not pool_str or not _is_summary_pre_upgrade_unverified(current, pool_str):
         return False
     stored = current.get(POLICY_KEY)
-    if not isinstance(stored, Mapping) or not _policy_has_ladder_evidence(stored):
+    if not isinstance(stored, Mapping):
+        return False
+    if (
+        stored.get("unavailable_reason") == _QUARANTINE_UNAVAILABLE_REASON
+        and not stored.get("risk_policy_digest")
+    ):
+        return False
+    if not (_policy_has_ladder_evidence(stored) or bool(stored.get("risk_policy_digest"))):
         return False
     return not str(current.get(POLICY_OBSERVED_AT_KEY) or "").strip()
 
@@ -1718,71 +1765,25 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return None
 
 
-def _reconcile_rows_from_events(
-    current: dict[str, Any],
+def _build_verified_replay_plan(
+    current: Mapping[str, Any],
     pool_str: str,
     events: Sequence[Mapping[str, Any]],
     *,
-    verified_complete: bool,
     binding_order: Sequence[str] = (),
     binding_effective_days: Optional[Mapping[str, str]] = None,
     binding_effective_ats: Optional[Mapping[str, Any]] = None,
-    retired_bindings: Optional[set[str] | frozenset[str]] = None,
-) -> bool:
-    """Reconcile persisted rows (and current-binding POLICY_KEY) against proven event facts."""
-    raw_rows = current.get(ROWS_KEY)
-    changed = False
+) -> Optional[dict[str, Any]]:
+    """Simulate verified replay and strictly prove ownership of every persisted row.
 
-    # Incomplete retained sequences cannot prove any day's final policy (a later same-day read
-    # such as 06Z after 04Z or 07Z after 06Z may have been omitted). Only fail closed on
-    # unproven pre-upgrade ladder rows and isolate unverified POLICY_KEY; never upgrade or fill rows.
-    if not verified_complete:
-        if isinstance(raw_rows, list) and raw_rows:
-            raw_ev_store = current.get(LADDER_EVIDENCE_KEY)
-            pool_ev = raw_ev_store.get(pool_str) if isinstance(raw_ev_store, Mapping) else None
-            is_pre_upgrade = isinstance(pool_ev, Mapping) and bool(pool_ev.get("pre_upgrade_unverified"))
-            rows = [dict(r) for r in raw_rows]
-            rows_changed = False
-            for row in rows:
-                if str(row.get("pool_id") or "").strip() != pool_str:
-                    continue
-                if _is_unverified_pre_upgrade_row(row, is_pre_upgrade=is_pre_upgrade):
-                    if _apply_policy_to_row(row, {"unavailable_reason": "pre_upgrade_row_policy_unverified"}):
-                        rows_changed = True
-            if rows_changed:
-                holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
-                pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
-                others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
-                finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
-                current[ROWS_KEY] = others + pool_rows
-                changed = True
-        cur_binding = _current_runtime_binding_id(current)
-        retained_days: list[str] = []
-        for ev in events:
-            if not isinstance(ev, Mapping):
-                continue
-            meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-            ev_bid = str(
-                ev.get("binding_id")
-                or ev.get("runtime_binding_id")
-                or meta.get("binding_id")
-                or meta.get("runtime_binding_id")
-                or ""
-            ).strip()
-            if cur_binding and ev_bid and ev_bid != cur_binding:
-                continue
-            ev_day = _taipei_date(ev.get("created_at"))
-            if ev_day is not None:
-                retained_days.append(ev_day.isoformat())
-        max_retained_day = max(retained_days) if retained_days else None
-        if _quarantine_pre_upgrade_policy_key(current, pool_str, max_day_iso=max_retained_day):
-            changed = True
-        return changed
-
+    Returns ``None`` if any persisted row's owning binding cannot be proven without
+    borrowing across bindings. Never mutates ``current``.
+    """
     sorted_events = [ev for _, ev in sorted(enumerate(events), key=_replay_event_sort_key) if isinstance(ev, Mapping)]
 
     # Seed binding effective boundaries from catalog, event metadata, and current summary.
     binding_effective_day: dict[str, str] = {}
+    parsed_eff_ats: dict[str, datetime] = {}
 
     def _set_effective_day(bid_raw: Any, iso_day: Optional[str]) -> None:
         if not isinstance(bid_raw, str) or not bid_raw.strip():
@@ -1800,14 +1801,21 @@ def _reconcile_rows_from_events(
     if isinstance(binding_effective_ats, Mapping):
         for b, ts in binding_effective_ats.items():
             eff_dt = ts if isinstance(ts, datetime) else _parse(ts)
-            if eff_dt is not None:
+            if eff_dt is not None and isinstance(b, str) and b.strip():
+                bs = b.strip()
+                if bs not in parsed_eff_ats or eff_dt < parsed_eff_ats[bs]:
+                    parsed_eff_ats[bs] = eff_dt
                 _set_effective_day(
-                    b, eff_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat()
+                    bs, eff_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat()
                 )
     cur_binding = _current_runtime_binding_id(current)
-    cur_eff_day = _taipei_date(current.get("_binding_effective_at"))
-    if cur_binding and cur_eff_day is not None:
-        _set_effective_day(cur_binding, cur_eff_day.isoformat())
+    cur_eff_dt = _parse(current.get("_binding_effective_at"))
+    if cur_binding and cur_eff_dt is not None:
+        if cur_binding not in parsed_eff_ats or cur_eff_dt < parsed_eff_ats[cur_binding]:
+            parsed_eff_ats[cur_binding] = cur_eff_dt
+        _set_effective_day(
+            cur_binding, cur_eff_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat()
+        )
 
     # Simulate rank-1 and rank-2 rows together using the exact same observation/build_base/
     # build_idle_base/upsert rules as live projection, with strict per-binding isolation.
@@ -1815,6 +1823,8 @@ def _reconcile_rows_from_events(
     holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
     # Per-binding chronological timeline (strictly per binding — zero cross-binding carryover).
     binding_first_day: dict[str, str] = {}
+    binding_first_dt: dict[str, datetime] = {}
+    binding_last_day: dict[str, str] = {}
     binding_order_seen: list[str] = []
     # (binding_id, day_iso) -> state dict
     day_state: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1824,7 +1834,8 @@ def _reconcile_rows_from_events(
     binding_latest_policy: dict[str, dict[str, Any]] = {}
     b_flat: dict[str, bool] = {}
     b_has_idle_val: dict[str, bool] = {}
-    day_after_close_binding: dict[str, str] = {}
+    b_saw_fc_zero: dict[str, bool] = {}
+    b_saw_fc_pos: dict[str, bool] = {}
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
 
@@ -1866,6 +1877,7 @@ def _reconcile_rows_from_events(
             or ""
         ).strip()
         created_at = ev.get("created_at")
+        obs_dt = _parse(created_at)
         obs_day = _taipei_date(created_at)
         obs_iso = obs_day.isoformat() if obs_day is not None else None
         ev_type = str(ev.get("event_type") or "")
@@ -1878,9 +1890,19 @@ def _reconcile_rows_from_events(
                 continue
             sim_retired_bids.add(sim_active_bid)
             sim_active_bid = bid
-        _set_effective_day(bid, _event_binding_effective_day(ev, meta))
+        ev_eff_dt = _event_binding_effective_at(ev, meta)
+        if ev_eff_dt is not None:
+            if bid not in parsed_eff_ats or ev_eff_dt < parsed_eff_ats[bid]:
+                parsed_eff_ats[bid] = ev_eff_dt
+            _set_effective_day(
+                bid, ev_eff_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat()
+            )
+        if obs_dt is not None and (bid not in binding_first_dt or obs_dt < binding_first_dt[bid]):
+            binding_first_dt[bid] = obs_dt
         if bid not in binding_first_day or obs_iso < binding_first_day[bid]:
             binding_first_day[bid] = obs_iso
+        if bid not in binding_last_day or obs_iso > binding_last_day[bid]:
+            binding_last_day[bid] = obs_iso
         if bid not in binding_order_seen:
             binding_order_seen.append(bid)
 
@@ -1907,6 +1929,11 @@ def _reconcile_rows_from_events(
                 init_cash = _finite(raw_acc.get("initial_cash"))
                 cash = _finite(raw_acc.get("cash"))
                 raw_fc = raw_acc.get("fill_count")
+                if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
+                    if raw_fc == 0:
+                        b_saw_fc_zero[bid] = True
+                    else:
+                        b_saw_fc_pos[bid] = True
                 if (
                     init_cash is not None and init_cash > 0
                     and cash is not None
@@ -1928,6 +1955,11 @@ def _reconcile_rows_from_events(
                 init_cash = _finite(raw_acc.get("initial_cash"))
                 cash = _finite(raw_acc.get("cash"))
                 raw_fc = raw_acc.get("fill_count")
+                if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
+                    if raw_fc == 0:
+                        b_saw_fc_zero[bid] = True
+                    else:
+                        b_saw_fc_pos[bid] = True
                 if (
                     init_cash is not None and init_cash > 0
                     and cash is not None
@@ -2007,14 +2039,17 @@ def _reconcile_rows_from_events(
 
         after_close_day = _taipei_day_after_close(created_at)
         if after_close_day is not None and is_trading_day(after_close_day, holidays):
-            day_after_close_binding[obs_iso] = bid
             has_rank2 = any(
                 r.get("as_of") == after_close_day.isoformat()
                 and r.get("pool_id") == pool_str
                 and int(r.get("_rank", 0)) >= 2
                 for r in sim_rows
             )
-            if not has_rank2 and b_flat.get(bid, False) and b_has_idle_val.get(bid, False):
+            if (
+                (not has_rank2 or ev_type in ("runtime_state_snapshot", "heartbeat"))
+                and b_flat.get(bid, False)
+                and b_has_idle_val.get(bid, False)
+            ):
                 idle_pol, idle_pol_obs = _effective_policy_for_day(bid, obs_iso)
                 idle_unavail_at: Any = None
                 if st["unavail"] is not None:
@@ -2051,19 +2086,219 @@ def _reconcile_rows_from_events(
     for b in binding_order_seen:
         if b not in effective_order:
             effective_order.append(b)
+    effective_order_set = set(effective_order)
 
-    binding_start_day: dict[str, str] = {}
-    for b in set(effective_order) | set(binding_effective_day) | set(binding_first_day):
-        eff_d = binding_effective_day.get(b)
-        first_d = binding_first_day.get(b)
-        if eff_d is not None and first_d is not None:
-            binding_start_day[b] = min(eff_d, first_d)
-        elif eff_d is not None:
-            binding_start_day[b] = eff_d
-        elif first_d is not None:
-            binding_start_day[b] = first_d
+    b_never_filled = {
+        b: (b_saw_fc_zero.get(b, False) and not b_saw_fc_pos.get(b, False) and b_flat.get(b, False))
+        for b in effective_order_set
+    }
+
+    def _prove_row_binding(row: Mapping[str, Any], day_iso: str) -> Optional[str]:
+        explicit = str(row.get("_runtime_binding_id") or "").strip()
+        if explicit:
+            return explicit if explicit in effective_order_set else None
+        if len(effective_order) == 1:
+            return effective_order[0]
+        if not effective_order:
+            return None
+        d_obj = date.fromisoformat(day_iso)
+        tz = ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])
+        close_dt = _market_close(d_obj, _DEFAULT_MARKET)
+        day_end_dt = datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=tz) + timedelta(days=1)
+        candidates: list[str] = []
+        for idx, b_i in enumerate(effective_order):
+            eff_dt_i = parsed_eff_ats.get(b_i)
+            eff_day_i = binding_effective_day.get(b_i)
+            if (eff_dt_i is not None and eff_dt_i >= day_end_dt) or (
+                eff_day_i is not None and eff_day_i > day_iso
+            ):
+                continue
+            last_i = binding_last_day.get(b_i)
+            already_retired = False
+            if last_i is not None and last_i < day_iso:
+                for b_j in effective_order[idx + 1:]:
+                    first_j = binding_first_dt.get(b_j)
+                    eff_dt_j = parsed_eff_ats.get(b_j)
+                    if first_j is not None and close_dt is not None and first_j < close_dt:
+                        already_retired = True
+                        break
+                    if (
+                        eff_dt_j is not None
+                        and close_dt is not None
+                        and eff_dt_j < close_dt
+                        and day_state.get((b_j, day_iso)) is None
+                        and b_never_filled.get(b_j, False)
+                    ):
+                        already_retired = True
+                        break
+            if already_retired:
+                continue
+            candidates.append(b_i)
+        return candidates[0] if len(candidates) == 1 else None
 
     sim_by_day = {r["as_of"]: r for r in sim_rows if r.get("pool_id") == pool_str}
+    raw_rows = current.get(ROWS_KEY)
+    row_proven_bindings: dict[str, str] = {}
+    if isinstance(raw_rows, list) and raw_rows:
+        for row in raw_rows:
+            if not isinstance(row, Mapping) or str(row.get("pool_id") or "").strip() != pool_str:
+                continue
+            day_iso = _iso_day_str(row.get("as_of"))
+            if day_iso is None:
+                continue
+            row_rank = int(row.get("_rank", 1))
+            sim_row = sim_by_day.get(day_iso)
+            if row_rank == 2:
+                if sim_row is not None and int(sim_row.get("_rank", 0)) == 2:
+                    continue
+                if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
+                    proven = _prove_row_binding(row, day_iso)
+                    sim_bid = str(sim_row.get("_runtime_binding_id") or "").strip()
+                    if proven is None or (sim_bid and proven != sim_bid):
+                        return None
+                    row_proven_bindings[day_iso] = proven
+                elif sim_row is None and _row_has_ladder_evidence(row) and not str(row.get("_runtime_binding_id") or "").strip():
+                    return None
+                continue
+            if row_rank != 1:
+                continue
+            if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
+                continue
+            proven = _prove_row_binding(row, day_iso)
+            if proven is None:
+                return None
+            row_proven_bindings[day_iso] = proven
+
+    return {
+        "holidays": holidays,
+        "sim_by_day": sim_by_day,
+        "day_state": day_state,
+        "binding_resolved_days": binding_resolved_days,
+        "binding_latest_policy": binding_latest_policy,
+        "row_proven_bindings": row_proven_bindings,
+        "cur_binding": cur_binding,
+    }
+
+
+def _reconcile_rows_from_events(
+    current: dict[str, Any],
+    pool_str: str,
+    events: Sequence[Mapping[str, Any]],
+    *,
+    verified_complete: bool,
+    binding_order: Sequence[str] = (),
+    binding_effective_days: Optional[Mapping[str, str]] = None,
+    binding_effective_ats: Optional[Mapping[str, Any]] = None,
+    retired_bindings: Optional[set[str] | frozenset[str]] = None,
+    verified_plan: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Reconcile persisted rows (and current-binding POLICY_KEY) against proven event facts."""
+    raw_rows = current.get(ROWS_KEY)
+    changed = False
+
+    # Incomplete retained sequences cannot prove any day's final policy (a later same-day read
+    # such as 06Z after 04Z or 07Z after 06Z may have been omitted). Only fail closed on
+    # unproven pre-upgrade ladder rows and isolate unverified POLICY_KEY; never upgrade or fill rows.
+    if not verified_complete:
+        if isinstance(raw_rows, list) and raw_rows:
+            raw_ev_store = current.get(LADDER_EVIDENCE_KEY)
+            pool_ev = raw_ev_store.get(pool_str) if isinstance(raw_ev_store, Mapping) else None
+            is_pre_upgrade = isinstance(pool_ev, Mapping) and bool(pool_ev.get("pre_upgrade_unverified"))
+            rows = [dict(r) for r in raw_rows]
+            rows_changed = False
+            for row in rows:
+                if str(row.get("pool_id") or "").strip() != pool_str:
+                    continue
+                if _is_unverified_pre_upgrade_row(row, is_pre_upgrade=is_pre_upgrade):
+                    if _apply_policy_to_row(row, {"unavailable_reason": "pre_upgrade_row_policy_unverified"}):
+                        rows_changed = True
+            if rows_changed:
+                holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
+                pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
+                others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
+                finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+                current[ROWS_KEY] = others + pool_rows
+                changed = True
+        cur_binding = _current_runtime_binding_id(current)
+        retained_days: list[str] = []
+        for ev in events:
+            if not isinstance(ev, Mapping):
+                continue
+            meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+            ev_bid = str(
+                ev.get("binding_id")
+                or ev.get("runtime_binding_id")
+                or meta.get("binding_id")
+                or meta.get("runtime_binding_id")
+                or ""
+            ).strip()
+            if cur_binding and ev_bid and ev_bid != cur_binding:
+                continue
+            ev_day = _taipei_date(ev.get("created_at"))
+            if ev_day is not None:
+                retained_days.append(ev_day.isoformat())
+        max_retained_day = max(retained_days) if retained_days else None
+        if _quarantine_pre_upgrade_policy_key(current, pool_str, max_day_iso=max_retained_day):
+            changed = True
+        return changed
+
+    plan = verified_plan
+    if plan is None:
+        plan = _build_verified_replay_plan(
+            current,
+            pool_str,
+            events,
+            binding_order=binding_order,
+            binding_effective_days=binding_effective_days,
+            binding_effective_ats=binding_effective_ats,
+        )
+    if plan is None:
+        return _reconcile_rows_from_events(
+            current,
+            pool_str,
+            events,
+            verified_complete=False,
+            binding_order=binding_order,
+            binding_effective_days=binding_effective_days,
+            binding_effective_ats=binding_effective_ats,
+            retired_bindings=retired_bindings,
+        )
+
+    holidays = plan["holidays"]
+    sim_by_day = plan["sim_by_day"]
+    day_state = plan["day_state"]
+    binding_resolved_days = plan["binding_resolved_days"]
+    binding_latest_policy = plan["binding_latest_policy"]
+    row_proven_bindings = plan["row_proven_bindings"]
+    cur_binding = plan["cur_binding"]
+
+    def _latest_resolved_before(bid: str, day_iso: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        days_map = binding_resolved_days.get(bid)
+        if not days_map:
+            return None, None
+        prior = [d for d in days_map if d < day_iso]
+        if not prior:
+            return None, None
+        pol, obs_at = days_map[max(prior)]
+        return dict(pol), obs_at
+
+    def _effective_policy_for_day(bid: str, day_iso: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        st = day_state.get((bid, day_iso))
+        if st is not None:
+            if st["resolved"] is not None:
+                eff = dict(st["resolved"])
+                if st["unavail"] is not None and (
+                    st["resolved_at"] is None
+                    or _ts_compare(st["unavail"].get("observed_at"), st["resolved_at"]) == 1
+                ):
+                    eff["_unavailable"] = dict(st["unavail"])
+                return eff, _bounded_ladder_text(st["resolved_at"], _MAX_POLICY_OBSERVED_AT_BYTES)
+            if st["unavail"] is not None:
+                return (
+                    {"unavailable_reason": st["unavail"]["reason"]},
+                    _bounded_ladder_text(st["unavail"].get("observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES),
+                )
+        return _latest_resolved_before(bid, day_iso)
 
     if isinstance(raw_rows, list) and raw_rows:
         rows = [dict(r) for r in raw_rows]
@@ -2089,6 +2324,23 @@ def _reconcile_rows_from_events(
                     if sim_pobs is not None and row.get("_policy_observed_at") != sim_pobs:
                         row["_policy_observed_at"] = sim_pobs
                         rows_changed = True
+                elif sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
+                    sim_obs = sim_row.get("_policy_observed_at") or sim_row.get("_observed_at")
+                    merged_list, outcome = upsert(
+                        [dict(row)],
+                        dict(sim_row),
+                        rank=1,
+                        observed_at=sim_obs,
+                        retire_unlabelled=False,
+                    )
+                    if outcome == "replaced" and merged_list:
+                        row.clear()
+                        row.update(merged_list[0])
+                        rows_changed = True
+                    sim_bid = _bounded_ladder_text(sim_row.get("_runtime_binding_id"), _MAX_LADDER_BINDING_ID_BYTES)
+                    if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
+                        row["_runtime_binding_id"] = sim_bid
+                        rows_changed = True
                 continue
 
             if row_rank != 1:
@@ -2107,17 +2359,7 @@ def _reconcile_rows_from_events(
                     rows_changed = True
                 continue
 
-            row_binding = str(row.get("_runtime_binding_id") or "").strip()
-            if not row_binding:
-                row_binding = day_after_close_binding.get(day_iso) or ""
-            if not row_binding:
-                chosen_bid: Optional[str] = None
-                for b in effective_order:
-                    sday = binding_start_day.get(b)
-                    if sday is not None and sday <= day_iso:
-                        chosen_bid = b
-                row_binding = chosen_bid or ""
-
+            row_binding = row_proven_bindings.get(day_iso) or ""
             target_pobs: Optional[str] = None
             if not row_binding:
                 target_pol: Optional[dict[str, Any]] = None
@@ -2272,6 +2514,7 @@ def record_replayed_ladder_events(
     replay_events: Sequence[Mapping[str, Any]] = events
     merged_eff_ats: Optional[Mapping[str, Any]] = binding_effective_ats
     retired_bids: Optional[set[str]] = None
+    verified_plan: Optional[dict[str, Any]] = None
     if verified_complete:
         ok, accepted_events, prepared_eff_ats, prepared_retired = _prepare_verified_replay_events(
             current,
@@ -2286,6 +2529,16 @@ def record_replayed_ladder_events(
             replay_events = accepted_events
             merged_eff_ats = prepared_eff_ats
             retired_bids = prepared_retired
+            verified_plan = _build_verified_replay_plan(
+                current,
+                pool_str,
+                replay_events,
+                binding_order=effective_order,
+                binding_effective_days=binding_effective_days,
+                binding_effective_ats=merged_eff_ats,
+            )
+            if verified_plan is None:
+                verified_complete = False
     before = json.dumps(entry, sort_keys=True, default=str)
     if verified_complete:
         rebuilt: dict[str, Any] = {}
@@ -2335,6 +2588,7 @@ def record_replayed_ladder_events(
         binding_effective_days=binding_effective_days,
         binding_effective_ats=merged_eff_ats,
         retired_bindings=retired_bids,
+        verified_plan=verified_plan,
     )
     return preserved or ev_changed or reconciled
 
@@ -2915,6 +3169,8 @@ def _idle_policy_facts(
         if bad_h:
             hist_exact = None
         row_exact = _same_binding_row_for_day(current, day_iso, rows=source_rows)
+        if row_exact is not None and _is_quarantined_pre_upgrade_row(row_exact):
+            return {"unavailable_reason": _QUARANTINE_UNAVAILABLE_REASON}, None, None
         if (
             row_exact is not None
             and _policy_resolved(row_exact)
@@ -3044,6 +3300,15 @@ def _recompute_affected_derived_rows(
         return []
     cur_binding = _current_runtime_binding_id(current)
     cur_binding_marker = {"_runtime_binding_id": cur_binding} if cur_binding else {}
+    for r in rows:
+        if (
+            str(r.get("pool_id") or "").strip() == pool_str
+            and r.get("as_of") == policy_day_iso
+            and int(r.get("_rank", 0)) >= 1
+            and _is_quarantined_pre_upgrade_row(r)
+            and not _different_bindings(r, cur_binding_marker, retire_unlabelled=retire_unlabelled)
+        ):
+            return []
 
     # Separate resolved vs failed ordering: a later failure on policy_day_iso must not
     # block a late resolved read from updating gap days, while a resolved read >= failure
@@ -3315,6 +3580,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             if (
                 existing_same_day is not None
                 and int(existing_same_day.get("_rank", 0)) == 1
+                and not _is_quarantined_pre_upgrade_row(existing_same_day)
                 and not _different_bindings(existing_same_day, base, retire_unlabelled=retire_unlabelled)
             ):
                 ex_pobs = existing_same_day.get("_policy_observed_at")
@@ -3357,8 +3623,17 @@ def _apply_event(current, event, *, observation, metadata) -> None:
 
     day = _taipei_day_after_close(event.get("created_at"))
     idle_policy_obs_at: Any = None
-    if day is not None and pool_id and is_trading_day(day, holidays) and not any(
-            r["as_of"] == day.isoformat() and r["pool_id"] == str(pool_id) and r.get("_rank", 0) >= 2 for r in rows):
+    has_rank2 = (
+        day is not None
+        and bool(pool_id)
+        and any(
+            r["as_of"] == day.isoformat() and r["pool_id"] == str(pool_id) and r.get("_rank", 0) >= 2
+            for r in rows
+        )
+    )
+    if day is not None and pool_id and is_trading_day(day, holidays) and (
+        not has_rank2 or event_type in ("runtime_state_snapshot", "heartbeat")
+    ):
         known = [o for o in current.get("quarter_equity_observations") or [] if o.get("status") == "known"]
         valuation = known[-1] if known else None
         account = current.get(ACCOUNT_KEY) if isinstance(current.get(ACCOUNT_KEY), Mapping) else None
@@ -3507,7 +3782,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 for r in rows
             )
             before_account_facts = (not never_filled and acc_day is not None and day < acc_day)
-            if has_later_valued or before_account_facts:
+            if has_rank2 or has_later_valued or before_account_facts:
                 base = None
                 rank = 0
             else:

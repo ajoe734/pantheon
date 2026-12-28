@@ -5019,6 +5019,238 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                     s, "failed", 1, as_of=date(2026, 12, 24), parent_verdict="pending", parent_exit=0
                 )
 
+    def test_round7_startup_backfill_findings_1_2_3(self) -> None:
+        """Codex R7 Findings 1-3 via _run_startup() + real b9495a9d + independent inventory."""
+        from datetime import date
+        from pathlib import Path
+        from services.telemetry import test_pool_risk_snapshot as tprs
+        from services.telemetry.test_runtime_summary_projection import _event
+
+        pool_policy = tprs._pool_health_module()
+        policy = pool_policy.load_policy()
+        dev_check = tprs._load_daily_check()
+        parent_check = tprs._load_parent_acceptance_check()
+        days = tprs._trading_days_from(date(2026, 12, 8), 20)
+
+        def _assert_probes(served, verdict, exit_code):
+            import io
+            from contextlib import redirect_stdout
+            import pytest
+
+            health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+            for check in (dev_check, parent_check):
+                if check is None:
+                    continue
+                mp = pytest.MonkeyPatch()
+                try:
+                    with redirect_stdout(io.StringIO()):
+                        report, code = tprs._run_daily_main(mp, check, served, health, days[-1])
+                finally:
+                    mp.undo()
+                self.assertEqual((report["verdict"], code), (verdict, exit_code))
+
+        # Finding 1: b9495a9d 12/08 07Z missing -> _run_startup(None) -> 19 days -> late 06Z .05 -> _run_startup(None).
+        for mode in ("idle", "valuation"):
+            with self.subTest(finding=1, mode=mode), tempfile.TemporaryDirectory() as tmp_dir:
+                rt = f"rt-r7m1-{mode}"
+                pool_id = f"pool-r7m1-{mode}"
+                ev_07z = tprs._ladder_event(
+                    mode, rt, 0, days[0], pool=pool_id, tenant="tenant-dev",
+                    created=f"{days[0].isoformat()}T07:00:00Z", event_id=f"r7m1-{mode}-07z",
+                    version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+                )
+                ev_06z = tprs._ladder_event(
+                    mode, rt, 0, days[0], pool=pool_id, tenant="tenant-dev",
+                    created=f"{days[0].isoformat()}T06:00:00Z", event_id=f"r7m1-{mode}-06z",
+                    version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                )
+                rest = [
+                    tprs._ladder_event(
+                        mode, rt, i, d, pool=pool_id, tenant="tenant-dev",
+                        created=f"{d.isoformat()}T06:00:00Z", event_id=f"r7m1-{mode}-d{i}",
+                        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                    )
+                    for i, d in enumerate(days[1:], start=1)
+                ]
+                sf = Path(tmp_dir) / "runtime_summaries.json"
+                self._write_real_b9495a9d_summary(sf, [ev_07z])
+                svc1 = self._run_startup(tmp_dir, sf, None, None, inventory_path=None)
+                svc1._runtime_summary_store.close()
+
+                store2 = RuntimeSummaryProjectionStore(path=str(sf))
+                for ev in rest:
+                    store2.project_event(dict(ev))
+                store2.project_event(dict(ev_06z))
+                store2.close()
+
+                svc2 = self._run_startup(tmp_dir, sf, None, None, inventory_path=None)
+                s = svc2.get_runtime_summary(rt, tenant_id="tenant-dev")
+                self.assertEqual(len(s["pool_risk_snapshots"]), 20)
+                self.assertIsNone(s["pool_risk_snapshots"][0]["drawdown_limit"])
+                self.assertTrue(all(r["drawdown_limit"] == 0.05 for r in s["pool_risk_snapshots"][1:]))
+                self.assertFalse(s["pool_drawdown_ladder_history"]["history_complete"])
+                _assert_probes(s, "failed", 1)
+
+        # Finding 2: all 3 account_facts variants refuse to borrow B's 0.05 through _run_startup().
+        for variant in ("unavailable_reason", "missing_account_facts", "non_empty_positions"):
+            with self.subTest(finding=2, variant=variant), tempfile.TemporaryDirectory() as tmp_dir:
+                rt = f"rt-r7m2-{variant}"
+                pool_id = f"pool-r7m2-{variant}"
+                eff_a = f"{days[0].isoformat()}T00:00:00Z"
+                eff_b = f"{days[0].isoformat()}T07:00:00Z"
+                ev_a = tprs._ladder_event(
+                    "idle", rt, 0, days[0], binding="rtb-a", pool=pool_id, tenant="tenant-dev",
+                    effective_at=eff_a, created=f"{days[0].isoformat()}T04:00:00Z",
+                    event_id=f"r7m2-{variant}-a", version="3.0", digest="3" * 64,
+                    risk_off=None, warn=None, fill_count=1,
+                )
+                hb = {
+                    **_event("heartbeat", created_at=f"{days[0].isoformat()}T06:00:00Z"),
+                    "tenant_id": "tenant-dev", "runtime_id": rt, "binding_id": "rtb-a",
+                    "capital_pool_id": pool_id, "event_id": f"r7m2-{variant}-hb",
+                }
+                hb["metadata"] = {
+                    **(hb.get("metadata") or {}),
+                    "runtime_binding_id": "rtb-a",
+                    "runtime_binding_effective_at": eff_a,
+                }
+                ev_b0 = tprs._ladder_event(
+                    "idle", rt, 0, days[0], binding="rtb-b", pool=pool_id, tenant="tenant-dev",
+                    effective_at=eff_b, created=f"{days[0].isoformat()}T08:00:00Z",
+                    event_id=f"r7m2-{variant}-b0", version="3.0", digest="3" * 64,
+                    risk_off=0.05, warn=0.025, fill_count=1,
+                )
+                if variant == "unavailable_reason":
+                    ev_b0["metadata"]["account_facts"] = {"unavailable_reason": "LedgerError"}
+                elif variant == "missing_account_facts":
+                    ev_b0["metadata"].pop("account_facts", None)
+                else:
+                    ev_b0["metadata"]["account_facts"]["positions"] = [{"symbol": "2330", "quantity": 100}]
+                rest = [
+                    tprs._ladder_event(
+                        "idle", rt, i, d, binding="rtb-b", pool=pool_id, tenant="tenant-dev",
+                        effective_at=eff_b, created=f"{d.isoformat()}T06:00:00Z",
+                        event_id=f"r7m2-{variant}-d{i}", version="3.0", digest="3" * 64,
+                        risk_off=0.05, warn=0.025, fill_count=1,
+                    )
+                    for i, d in enumerate(days[1:], start=1)
+                ]
+                all_ev = [ev_a, hb, ev_b0, *rest]
+                reader_ev = [ev_a, ev_b0, *rest]
+                by_id, catalog = self._catalog_for(reader_ev)
+                by_id["rtb-a"]["effective_at"] = eff_a
+                by_id["rtb-b"]["effective_at"] = eff_b
+                inv_file = Path(tmp_dir) / "inv.json"
+                inv_file.write_text(
+                    json.dumps(
+                        {
+                            "inventories": [
+                                {
+                                    "tenant_id": "tenant-dev",
+                                    "runtime_id": rt,
+                                    "capital_pool_id": pool_id,
+                                    "binding_ids": ["rtb-a", "rtb-b"],
+                                    "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in reader_ev},
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                sf = Path(tmp_dir) / "runtime_summaries.json"
+                self._write_real_b9495a9d_summary(sf, all_ev)
+
+                def reader_f2(binding_id, tenant_id=None, limit=50):
+                    return []
+
+                reader_f2.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": reader_ev}  # type: ignore[attr-defined]
+                svc = self._run_startup(
+                    tmp_dir, sf, reader_f2, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+                )
+                s = svc.get_runtime_summary(rt, tenant_id="tenant-dev")
+                self.assertEqual(len(s["pool_risk_snapshots"]), 20)
+                self.assertIsNone(s["pool_risk_snapshots"][0]["drawdown_limit"])
+                self.assertFalse(s["pool_drawdown_ladder_history"]["history_complete"])
+                _assert_probes(s, "failed", 1)
+
+        # Finding 3: rank 1/2 cross-permutations converge through _run_startup().
+        f3_cases = [
+            ("pnl_fail_06_idle_05_07", None),
+            ("idle_05_06_pnl_fail_07", {"reason": "CapitalPoolReadError", "observed_at": f"{days[1]}T07:00:00Z"}),
+            ("pnl_05_06_idle_fail_07", {"reason": "CapitalPoolReadError", "observed_at": f"{days[1]}T07:00:00Z"}),
+        ]
+        for case_name, expected_unavail in f3_cases:
+            for order_name in ("fwd", "rev"):
+                with self.subTest(finding=3, case=case_name, order=order_name), tempfile.TemporaryDirectory() as tmp_dir:
+                    rt = f"rt-r7m3-{case_name}-{order_name}"
+                    pool_id = f"pool-r7m3-{case_name}"
+                    d1 = days[1]
+                    ev_d0 = tprs._ladder_event(
+                        "idle", rt, 0, days[0], pool=pool_id, tenant="tenant-dev",
+                        created=f"{days[0].isoformat()}T06:00:00Z", event_id=f"r7m3-{case_name}-d0",
+                        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                    )
+                    rest = [
+                        tprs._ladder_event(
+                            "idle", rt, i, d, pool=pool_id, tenant="tenant-dev",
+                            created=f"{d.isoformat()}T06:00:00Z", event_id=f"r7m3-{case_name}-d{i}",
+                            version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                        )
+                        for i, d in enumerate(days[2:], start=2)
+                    ]
+                    if case_name == "pnl_fail_06_idle_05_07":
+                        e1 = tprs._unavail(tprs._ladder_event("valuation", rt, 1, d1, pool=pool_id, tenant="tenant-dev", created=f"{d1}T06:00:00Z", event_id=f"r7m3-{case_name}-e1", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1), reason="CapitalPoolReadError", created=f"{d1}T06:00:00Z", event_id=f"r7m3-{case_name}-e1")
+                        e2 = tprs._ladder_event("idle", rt, 1, d1, pool=pool_id, tenant="tenant-dev", created=f"{d1}T07:00:00Z", event_id=f"r7m3-{case_name}-e2", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1)
+                    elif case_name == "idle_05_06_pnl_fail_07":
+                        e1 = tprs._ladder_event("idle", rt, 1, d1, pool=pool_id, tenant="tenant-dev", created=f"{d1}T06:00:00Z", event_id=f"r7m3-{case_name}-e1", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1)
+                        e2 = tprs._unavail(tprs._ladder_event("valuation", rt, 1, d1, pool=pool_id, tenant="tenant-dev", created=f"{d1}T07:00:00Z", event_id=f"r7m3-{case_name}-e2", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1), reason="CapitalPoolReadError", created=f"{d1}T07:00:00Z", event_id=f"r7m3-{case_name}-e2")
+                    else:
+                        e1 = tprs._ladder_event("valuation", rt, 1, d1, pool=pool_id, tenant="tenant-dev", created=f"{d1}T06:00:00Z", event_id=f"r7m3-{case_name}-e1", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1)
+                        e2 = tprs._unavail(tprs._ladder_event("idle", rt, 1, d1, pool=pool_id, tenant="tenant-dev", created=f"{d1}T07:00:00Z", event_id=f"r7m3-{case_name}-e2", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1), reason="CapitalPoolReadError", created=f"{d1}T07:00:00Z", event_id=f"r7m3-{case_name}-e2")
+                    seq = [ev_d0, e1, e2, *rest] if order_name == "fwd" else [ev_d0, e2, e1, *rest]
+                    fresh_store = RuntimeSummaryProjectionStore(path=str(Path(tmp_dir) / "fresh.json"))
+                    for ev in seq:
+                        fresh_store.project_event(dict(ev))
+                    fresh_served = fresh_store.get(rt, tenant_id="tenant-dev")
+                    fresh_store.close()
+
+                    by_id, catalog = self._catalog_for(seq)
+                    inv_file = Path(tmp_dir) / "inv.json"
+                    inv_file.write_text(
+                        json.dumps(
+                            {
+                                "inventories": [
+                                    {
+                                        "tenant_id": "tenant-dev",
+                                        "runtime_id": rt,
+                                        "capital_pool_id": pool_id,
+                                        "binding_ids": list(by_id),
+                                        "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in seq},
+                                    }
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    sf = Path(tmp_dir) / "runtime_summaries.json"
+                    self._write_real_b9495a9d_summary(sf, seq)
+
+                    def reader_f3(binding_id, tenant_id=None, limit=50):
+                        return []
+
+                    reader_f3.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": seq}  # type: ignore[attr-defined]
+                    svc = self._run_startup(
+                        tmp_dir, sf, reader_f3, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+                    )
+                    s = svc.get_runtime_summary(rt, tenant_id="tenant-dev")
+                    self.assertEqual(s["pool_risk_snapshots"][1]["drawdown_limit"], 0.05)
+                    self.assertEqual(s["pool_risk_snapshots"][1].get("policy_unavailable"), expected_unavail)
+                    self.assertEqual(s["pool_observations"], fresh_served["pool_observations"])
+                    self.assertEqual(
+                        s["pool_drawdown_ladder_history"], fresh_served["pool_drawdown_ladder_history"]
+                    )
+                    _assert_probes(s, "passed", 0)
+
 
 if __name__ == "__main__":
     unittest.main()
