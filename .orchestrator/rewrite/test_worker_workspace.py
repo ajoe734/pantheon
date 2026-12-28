@@ -30,8 +30,8 @@ import worker_workspace
 
 
 class WorkerWorkspaceModuleTests(unittest.TestCase):
-    def test_disposable_index_user_probe(self):
-        """Run alone with -s under the Supervisor account to qualify its proc view."""
+    def probe_disposable_index_users(self):
+        """Explicit unittest target for the Supervisor's unfiltered host PID view."""
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory) / "checkout"
             checkout.mkdir()
@@ -806,6 +806,19 @@ class ReviewIndexLockTests(unittest.TestCase):
         }
         self.leases = self.state["worker_worktrees"]["leases"]
 
+        # Exercise the real proc entries of this process and all its children.
+        # Unrelated runner services may deny cwd access even for the same uid.
+        # The separate host probe above intentionally has no such boundary.
+        iterdir = Path.iterdir
+
+        def fixture_iterdir(path):
+            if path != Path("/proc"):
+                return iterdir(path)
+            children = Path("/proc/thread-self/children").read_text().split()
+            return (path / pid for pid in [str(os.getpid()), *children])
+
+        self.enterContext(mock.patch.object(Path, "iterdir", fixture_iterdir))
+
     def git(self, *args):
         return self.fixture._git(self.workspace, *args)
 
@@ -953,19 +966,22 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertFalse((self.root / "archive").exists())
 
     def test_process_outside_worktree_holding_lock_or_inside_checkout(self):
-        for cwd, code in (
-            (self.root, "held = open(sys.argv[1], 'ab')"),
-            (self.workspace, "held = None"),
+        for cwd, hold_lock in (
+            (self.root, True),
+            (self.workspace, False),
+            (self.root, False),
         ):
-            with self.subTest(cwd=cwd), subprocess.Popen(
+            code = "held = open(sys.argv[1], 'ab')" if hold_lock else "held = None"
+            with self.subTest(cwd=cwd, hold_lock=hold_lock), subprocess.Popen(
                 [sys.executable, "-c", f"import sys; {code}; print('ready', flush=True); sys.stdin.read()",
-                 *([str(self.lock.relative_to(cwd))] if cwd == self.root else [])],
+                 *([str(self.lock.relative_to(cwd))] if hold_lock else [])],
                 cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             ) as child:
                 process = Path("/proc") / str(child.pid)
                 try:
                     self.assertEqual(child.stdout.readline().strip(), "ready")
-                    self.refused("index_lock_in_use")
+                    if hold_lock or cwd == self.workspace:
+                        self.refused("index_lock_in_use")
                     readlink = os.readlink
 
                     def deny_cwd(path, *args, **kwargs):
@@ -973,27 +989,38 @@ class ReviewIndexLockTests(unittest.TestCase):
                             raise PermissionError(13, "Permission denied", str(path))
                         return readlink(path, *args, **kwargs)
 
+                    # EACCES alone cannot classify even an unrelated child.
                     with mock.patch.object(os, "readlink", deny_cwd):
                         self.refused("index_lock_process_view_unknown: [Errno 13]")
                 finally:
                     child.communicate(timeout=5)
 
     @contextmanager
-    def nondumpable(self, *fds, name=sys.executable):
+    def nondumpable(self, *fds, git=False):
         # Inherit descriptors without leaking the target path via argv or cwd.
+        executable = Path(sys.executable)
+        if git:
+            # A bare argv[0] of "git" makes Python resolve its library prefix
+            # relative to the runner's system Git instead of its own toolchain.
+            executable = self.root / "git"
+            executable.symlink_to(sys.executable)
         code = (
             "import ctypes, sys; "
             "assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0; "  # PR_SET_DUMPABLE
             "print('ready', flush=True); sys.stdin.read()"
         )
         with subprocess.Popen(
-            [name, "-c", code], executable=sys.executable, pass_fds=fds, cwd="/",
+            [executable, "-c", code], pass_fds=fds, cwd="/",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ) as child:
             try:
                 self.assertEqual(child.stdout.readline().strip(), "ready")
                 process = Path("/proc") / str(child.pid)
                 self.assertEqual(process.stat().st_uid, os.geteuid())
+                self.assertIn(process, Path("/proc").iterdir())
+                if git:
+                    argv0 = (process / "cmdline").read_bytes().split(b"\0", 1)[0]
+                    self.assertEqual(os.path.basename(argv0), b"git")
                 with self.assertRaises(PermissionError):
                     os.readlink(process / "cwd")
                 yield
@@ -1001,9 +1028,12 @@ class ReviewIndexLockTests(unittest.TestCase):
                 child.communicate(timeout=5)
 
     def test_nondumpable_bystander_does_not_prevent_review(self):
-        with self.nondumpable():
+        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", wraps=fcntl.fcntl) as calls:
             ok, error, _ = self.prepare()
             self.assertTrue(ok, error)
+            # Both inodes must be leased at both checks, even on a CI runner.
+            self.assertEqual(sum(c.args[1:] == (fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                                 for c in calls.call_args_list), 4)
             self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
             self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
             self.assertFalse(self.lock.exists())
@@ -1018,7 +1048,7 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertFalse((self.root / "archive").exists())
 
     def test_nondumpable_unknown_or_git_process_preserves_checkout(self):
-        with self.nondumpable(name="git"):
+        with self.nondumpable(git=True):
             self.refused("index_lock_process_view_unknown")
         real = fcntl.fcntl
 
