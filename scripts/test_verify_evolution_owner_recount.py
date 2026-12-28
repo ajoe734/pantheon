@@ -424,7 +424,7 @@ def test_positive_multipage_snapshot_passes_and_cli_exits_zero(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None:
+def _qualified_owner_stores(tmp_path: Path):
     now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=60)
     dec_created = (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     dec_store = EvolutionDecisionStore(storage_path=str(tmp_path / "decisions.json"))
@@ -560,6 +560,122 @@ def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None
     )
     qualifier.run(tenant_id=TENANT, sweep_id="daily-int")
 
+    return dec_store, prog_service, qualifier
+
+
+def test_scoped_owner_and_legacy_bff_draft_recount(tmp_path, monkeypatch):
+    """Exercise the actual GET handlers with independent owner and BFF credentials."""
+    from io import BytesIO
+
+    for name in ("EVOLUTION_DATA_DIR", "INCIDENT_DATA_DIR", "POSTMORTEMS_DATA_DIR"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    for name in ("EVOLUTION_STORE_BACKEND", "INCIDENT_STORE_BACKEND", "POSTMORTEM_STORE_BACKEND"):
+        monkeypatch.setenv(name, "json")
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://runtime.invalid")
+    from services.evolution import main as evo
+    from services.incident.incident import IncidentStore
+    from services.incident.test_postmortem_default_tenant_paging import _record
+    from services.postmortems import main as pm
+    from services.postmortems.test_main_routes import _tenant_headers, _TENANT_SECRET
+
+    dec_store, prog_service, qualifier = _qualified_owner_stores(tmp_path)
+    monkeypatch.setattr(evo, "store", dec_store)
+    monkeypatch.setattr(evo, "program_qualifier", qualifier)
+    monkeypatch.setattr(evo.program_service, "_store", prog_service._store)
+    monkeypatch.setenv("EVOLUTION_AUTH_MODE", "token")
+    monkeypatch.setenv("EVOLUTION_AUTH_ALLOWED_TENANTS", TENANT)
+    monkeypatch.setenv("EVOLUTION_AUTH_TOKEN", "test-write")
+    monkeypatch.setenv("EVOLUTION_READ_AUTH_TOKEN", "test-read")
+    evo_client = TestClient(evo.app, headers={"Authorization": "Bearer test-read", "X-Tenant-Id": TENANT})
+
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _TENANT_SECRET)
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_ISSUER", "pm-test")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_AUDIENCE", "pm-test")
+    monkeypatch.delenv("POSTMORTEMS_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("POSTMORTEMS_AUTH_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("POSTMORTEMS_DEFAULT_TENANT_ID", raising=False)
+    monkeypatch.setattr(pm, "store", IncidentStore())
+    for row in (_record("legacy", None, 2), _record("older", None, 1), _record("hidden", None, 3, infra=True)):
+        pm.store._postmortems[row.postmortem_id] = row
+    pm_client = TestClient(pm.app)
+    headers = _tenant_headers(TENANT)
+
+    def open_pm(request, timeout):
+        assert request.get_method() == "GET"
+        response = pm_client.get(request.selector, headers=dict(request.header_items()))
+        response.raise_for_status()
+        return BytesIO(response.content)
+
+    def read_evolution(path, params=None):
+        response = evo_client.get("/api/evolution/" + path, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    class Viewer:
+        operator_id = "viewer"
+        roles = {"viewer"}
+        claims = {"tenant_id": TENANT}
+
+    decisions = read_evolution("proposals")
+    programs = read_evolution("programs")["items"]
+    ports = create_in_memory_read_surface_ports(
+        persona_capital_runtime_kwargs={
+            "evolution_qualification_reader": lambda query: read_evolution("program-qualification", query),
+            "evolution_programs": programs,
+            "evolution_decisions": decisions,
+        },
+        lifecycle_telemetry_governance_kwargs={
+            "evolution_decisions": {d["decision_id"]: d for d in decisions},
+        },
+    )
+    incident_port = ports.lifecycle_telemetry_governance.incidents
+    monkeypatch.setattr(incident_port, "_postmortems_api_url", "http://pm.local")
+    monkeypatch.setattr(incident_port, "_opener", open_pm)
+    app = FastAPI()
+    for router in (create_evolution_router, create_postmortem_router):
+        app.include_router(router(read_surface=ports, extract_identity=lambda authorization=None: Viewer()))
+    clients = {"bff": TestClient(app), "postmortems": pm_client, "evolution": evo_client}
+    pages = {}
+
+    def request(kind, path):
+        response = clients[kind].get(path, headers=headers if kind == "postmortems" else {})
+        response.raise_for_status()
+        body = response.json()
+        pages.setdefault(urlparse(path).path, []).append(body)
+        return body
+
+    def recount():
+        pages.clear()
+        return verifier.verify_http(
+            bff_url="http://bff.local", evolution_url="http://evo.local",
+            postmortems_url="http://pm.local", tenant_id=TENANT, page_size=1, requester=request,
+        )
+
+    # No configured default: the signed owner read and the anonymous BFF disagree.
+    denied = recount()
+    assert pages["/api/postmortems"][0]["items"] == []
+    assert pages["/api/v1/postmortems"][0]["data"][0]["postmortem_id"] == "legacy"
+    assert denied["failures"] == [
+        "owner_bff_mismatch:postmortem_draft:0!=2",
+        "journal_recount_mismatch:postmortem_draft:bff=2!=recounted=0",
+    ]
+
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", TENANT)
+    report = recount()
+    assert report["passed"], report["failures"]
+    assert report["journal_recount"]["recounted"]["postmortem_draft"] == 2
+    for path, key in (("/api/postmortems", "items"), ("/api/v1/postmortems", "data")):
+        assert [page[key][0]["postmortem_id"] for page in pages[path]] == ["legacy", "older"]
+    assert report["qualification_recount"]["evaluated"] == 2
+    assert report["qualification_recount"]["qualified"] == report["qualification_recount"]["drafted"] == 1
+    assert report["forbidden_program_links"]["programs_checked"] == len(programs) == 1
+    assert report["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+
+
+def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None:
+    dec_store, prog_service, qualifier = _qualified_owner_stores(tmp_path)
     raw_decisions = [d.to_dict() for d in dec_store.list_all()]
     raw_programs = prog_service.list_programs(tenant_id=TENANT)
     postmortem_rows = [
