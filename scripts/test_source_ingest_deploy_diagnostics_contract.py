@@ -1536,6 +1536,7 @@ def test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed
                             "enqueued_count": 1,
                             "enqueued_items": [
                                 {
+                                    "frontier_id": "fr-diag-1",
                                     "connector_id": "tw-taifex-futures-options-chip",
                                     "job_parameters": {
                                         "connector_id": "tw-taifex-futures-options-chip",

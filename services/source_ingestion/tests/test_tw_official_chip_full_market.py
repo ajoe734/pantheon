@@ -725,3 +725,50 @@ def test_twse_margin_first_load_preserves_top_level_date_aliases(tmp_path: Path,
             {alias: "2026-12-23", other_alias: "2026-12-24", "data": [{"Code": "2330", "融資今日餘額": "234"}]},
             fetch_time=fetch_1226, trace_id="alias-bad",
         )
+
+
+def test_margin_multiday_gap_rejects_1221_replay_and_writes_no_1224(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex2 R3 Finding 2: exact 12/21 (80,90) -> 12/22 (90,100) -> missing 12/23 -> 12/25 replay of 12/21 (80,90)."""
+    from types import SimpleNamespace
+    from services.source_ingestion.chip_publication_schedule import margin_chain_wiring
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "run_files")
+    writer = MarketDataStorageWriter(tmp_path)
+
+    def _margin_payload(previous: int, own: int, n: int = 20) -> list[dict]:
+        return [
+            {"股票代號": f"{1000 + i}", "股票名稱": f"S{i}", "融資前日餘額": str(previous + i),
+             "融資今日餘額": str(own + i), "融券前日餘額": str(50 + i), "融券今日餘額": str(50 + i)}
+            for i in range(n)
+        ]
+
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=tmp_path))
+    # 12/22 08:25 Taipei stores 12/21 (80, 90).
+    r1 = adapter.records_from_payload(
+        "tw_margin_short_balance", "TWSE", _margin_payload(80, 90),
+        fetch_time=datetime(2026, 12, 22, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-1221",
+    )
+    writer.write_run(result=SimpleNamespace(records=r1, run=SimpleNamespace(ingest_run_id="r-1221")), connector=adapter.connector())
+    # 12/23 08:25 Taipei stores 12/22 (90, 100).
+    r2 = adapter.records_from_payload(
+        "tw_margin_short_balance", "TWSE", _margin_payload(90, 100),
+        fetch_time=datetime(2026, 12, 23, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-1222",
+    )
+    writer.write_run(result=SimpleNamespace(records=r2, run=SimpleNamespace(ingest_run_id="r-1222")), connector=adapter.connector())
+    # Missing 12/23. On 12/25 08:25 Taipei, replaying 12/21 (80, 90) MUST fail closed and NOT write date=2026-12-24.
+    with pytest.raises(SourceEvidenceError, match="predates stored session|repeats stored session"):
+        adapter.records_from_payload(
+            "tw_margin_short_balance", "TWSE", _margin_payload(80, 90),
+            fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-replay-1221",
+        )
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
+
+    # Legitimate 12/24 payload (110, 120) still gap-bridges and writes date=2026-12-24.
+    r4 = adapter.records_from_payload(
+        "tw_margin_short_balance", "TWSE", _margin_payload(110, 120),
+        fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-1224",
+    )
+    assert {r.metadata["date"] for r in r4} == {"2026-12-24"}
+    assert r4[0].metadata["normalized_row"]["session_chain"]["status"] == "gap_bridged"

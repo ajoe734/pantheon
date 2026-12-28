@@ -1832,6 +1832,7 @@ verify_bounded_source_refresh_readback() {
     "${projector_container_id}:/data/bff/agora_watchlist.json" \
     "${evidence_dir}/agora_watchlist.json" \
     || { rm -rf "${evidence_dir}"; return 1; }
+  docker logs "${scheduler_container_id}" > "${evidence_dir}/scheduler.log" 2>&1 || true
 
   local finmind_records_file=""
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" == "tw-finmind-broker-daily-report" ]]; then
@@ -1850,6 +1851,8 @@ verify_bounded_source_refresh_readback() {
     BOUNDED_REFRESH_PENDING_FRONTIER_ID="${BOUNDED_REFRESH_PENDING_FRONTIER_ID:-}" \
     BOUNDED_REFRESH_SELECTED_FRONTIER_IDS="${BOUNDED_REFRESH_SELECTED_FRONTIER_IDS:-}" \
     BOUNDED_REFRESH_SELECTED_RUN_DATE="${BOUNDED_REFRESH_SELECTED_RUN_DATE:-}" \
+    BOUNDED_REFRESH_SCHEDULED_RUN_IDS="${BOUNDED_REFRESH_SCHEDULED_RUN_IDS:-}" \
+    BOUNDED_REFRESH_SCHEDULER_LOG_PATH="${evidence_dir}/scheduler.log" \
     BOUNDED_REFRESH_PREFLIGHT_REASON="${BOUNDED_REFRESH_PREFLIGHT_REASON:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE="${BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID="${BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID:-}" \
@@ -1972,11 +1975,40 @@ if (provenance.get("source_ingest_run_id") != run_id and not is_company_profile)
  f"controller source record does not bind the new ingest run: "
  f"provenance.source_ingest_run_id={provenance.get('source_ingest_run_id')!r} expected_run_id={run_id!r} source_id={source_id!r}"
  )
+import re as _re_id
 _sel_fids={x.strip() for x in os.environ.get("BOUNDED_REFRESH_SELECTED_FRONTIER_IDS","").split(",") if x.strip()}
 _rec_fid=str(receipt.get("frontier_id") or "").strip()
 if _sel_fids and _rec_fid and _rec_fid not in _sel_fids:raise SystemExit(f"frontier_id {_rec_fid!r} not in {sorted(_sel_fids)!r}")
-_sel_rd,_job_rd=os.environ.get("BOUNDED_REFRESH_SELECTED_RUN_DATE","").strip()[:10],str((record_metadata.get("ingest_job") or {}).get("run_date") or "").strip()[:10]
+_sel_rd=os.environ.get("BOUNDED_REFRESH_SELECTED_RUN_DATE","").strip()
+if _sel_rd:
+ if not _re_id.fullmatch(r"\d{4}-\d{2}-\d{2}",_sel_rd):raise SystemExit(f"bad selected run_date {_sel_rd!r}")
+ date.fromisoformat(_sel_rd)
+_job_rd=str((record_metadata.get("ingest_job") or {}).get("run_date") or "").strip()
 if _sel_rd and _job_rd and _job_rd!=_sel_rd:raise SystemExit(f"ingest_job.run_date {_job_rd!r}!={_sel_rd!r}")
+_sched_rids={x.strip() for x in os.environ.get("BOUNDED_REFRESH_SCHEDULED_RUN_IDS","").split(",") if x.strip()}
+_seen_fids,_saw_tick=set(),False
+_slog=os.environ.get("BOUNDED_REFRESH_SCHEDULER_LOG_PATH","").strip()
+if _slog and Path(_slog).is_file():
+ for _ln in Path(_slog).read_text(encoding="utf-8",errors="replace").splitlines():
+  _ln=_ln.strip()
+  if not(_ln[:1]=="{" and _ln[-1:]=="}"):continue
+  try:_td=json.loads(_ln)
+  except ValueError:continue
+  if not isinstance(_td,dict) or not("ran_frontier_runs" in _td or "ran_ingest_run_ids" in _td):continue
+  _saw_tick=True
+  for _e in _td.get("ran_frontier_runs") or []:
+   if not isinstance(_e,dict) or str(_e.get("connector_id") or "").strip()!=connector_id:continue
+   _ef,_er,_ei=str(_e.get("frontier_id") or "").strip(),str(_e.get("run_date") or "").strip(),str(_e.get("ingest_run_id") or "").strip()
+   if not _ef or not _ei:raise SystemExit(f"bad ran_frontier_runs {_e!r}")
+   if _sel_fids and _ef not in _sel_fids:raise SystemExit(f"frontier_id {_ef!r} not in {sorted(_sel_fids)!r}")
+   if _sel_rd and _er!=_sel_rd:raise SystemExit(f"run_date {_er!r}!={_sel_rd!r}")
+   _seen_fids.add(_ef);_sched_rids.add(_ei)
+  _sched_rids|={str(x).strip() for x in _td.get("ran_ingest_run_ids") or [] if str(x or "").strip()}
+if _saw_tick and _sel_fids and not(_sel_fids<=_seen_fids):raise SystemExit(f"missed frontiers {sorted(_sel_fids-_seen_fids)!r}")
+if _sched_rids:
+ _cids={str(c.get("ingest_run_id") or "").strip() for c in candidates}
+ if run_id not in _sched_rids:raise SystemExit(f"run_id {run_id!r} not in scheduled {sorted(_sched_rids)!r}")
+ if _sched_rids-_cids:raise SystemExit(f"missing receipts {sorted(_sched_rids-_cids)!r}")
 actual_dataset = str(provenance.get("dataset") or record_metadata.get("dataset") or "").strip()
 if expected_dataset and (profile is not None or connector_id == "tw-taifex-futures-options-chip" or actual_dataset):
  if actual_dataset != expected_dataset:
@@ -2231,6 +2263,8 @@ if connector_id == "tw-finmind-broker-daily-report":
  for item in candidates
  if item.get("ingest_run_id")
  }
+ if _sched_rids:
+  run_ids &= _sched_rids
  expected_symbols = [item for item in priority_csv.split(",") if item.strip()]
  if not expected_symbols:
   raise SystemExit("FinMind coverage check requires the resolved active symbols")
@@ -2490,11 +2524,16 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
   except ValueError:return None,w+f"has invalid date {dr!r}"
  if rsd is None and sc is not None and not dl:return None,w+f"missing trade date ({', '.join(CHIP_RECORD_DATE_FIELDS)})"
  if rsd is not None and sc is not None and not is_session_day(rsd):return None,w+f"non-session date {rsd.isoformat()!r}"
- if rsd is not None and sc is not None:
+ if rsd is not None and(sc is not None or is_fm_br):
   for ev in(s(x) for x in(p.get("event_time"),m.get("event_time"),row.get("event_time")) if s(x)):
-   try:ev_d=_sd.fromisoformat(ev) if("T" not in ev and _sre.fullmatch(r"\d{4}-\d{2}-\d{2}",ev)) else(_sdt.fromisoformat(ev.replace("Z","+00:00")).replace(tzinfo=_stz.utc) if "T" in ev and _sdt.fromisoformat(ev.replace("Z","+00:00")).tzinfo is None else _sdt.fromisoformat(ev.replace("Z","+00:00")) if "T" in ev else(_ for _ in ()).throw(ValueError(ev))).astimezone(tz8).date()
+   try:
+    if _sre.fullmatch(r"\d{4}-\d{2}-\d{2}",ev):ed=_sd.fromisoformat(ev)
+    elif _sre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",ev) and("T" in ev or is_fm_br):
+     t=_sdt.fromisoformat(ev.replace("Z","+00:00"));ed=(t if t.tzinfo else t.replace(tzinfo=_stz.utc))
+     ed=ed.date() if is_fm_br else ed.astimezone(tz8).date()
+    else:raise ValueError(ev)
    except ValueError:return None,ep+f"invalid event_time {ev!r}"
-   if ev_d!=rsd:return None,ep+f"event_time {ev!r} conflicts with {rsd.isoformat()!r}"
+   if ed!=rsd:return None,ep+f"event_time {ev!r} conflicts with {rsd.isoformat()!r}"
  if rsd is None and er:
   try:
    if "T" not in er and len(er) >= 10:
@@ -2510,8 +2549,8 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
  raw_vals = []
  if connector_id in _SCHEDS or connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS or dl:
   dk, sq = {"date", "日期", "資料日期", "tradedate", "tradingdate", "publicationdate"}, lambda k: _sre.sub(r"[\s_-]+", "", str(k)).lower()
-  mraw = m.get("raw_row")
-  rsrcs = [x for x in (row.get("raw_row"), mraw, row.get("raw_market_row"), mraw.get("market") if isinstance(mraw, dict) else None) if isinstance(x, dict)]
+  mraw, rraw = m.get("raw_row"), row.get("raw_row")
+  rsrcs = [x for x in (rraw, mraw, row.get("raw_market_row"), m.get("raw_market_row"), mraw.get("market") if isinstance(mraw, dict) else None, rraw.get("market") if isinstance(rraw, dict) else None) if isinstance(x, dict)]
   raw_vals = [s(v) for src in rsrcs for k, v in src.items() if sq(k) in dk and not isinstance(v, (dict, list)) and s(v)]
   for src in (row.get("payload_raw_dates"), m.get("payload_raw_dates")):
    if src is None: continue
@@ -2651,47 +2690,51 @@ def finmind_record_run_id(record):
  meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
  return str(prov.get("source_ingest_run_id") or meta.get("source_ingest_run_id") or "").strip()
 def finmind_coverage(records, expected, *, accept, expected_date=None):
- """Verify per-record symbol and actual trade_date across accepted broker records."""
  import re as _fre
- covered, partial_missing, seen = set(), set(), False
- exp_d = str(expected_date)[:10] if expected_date else ""
- for record in records:
-  if not isinstance(record, dict) or not accept(record): continue
-  meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-  prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
-  row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
-  cov = meta.get("refresh_coverage")
-  if cov is not None and not isinstance(cov, dict): continue
-  sp = str(record.get("source_id") or "").strip().split(":")
-  sid_sym = sp[1] if len(sp) >= 4 and sp[0] == "finmind-broker-top" else ""
-  sid_dt = sp[2] if len(sp) >= 4 and sp[0] == "finmind-broker-top" and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}", sp[2]) else ""
-  d_raws=[(meta.get("trade_date"),0),(meta.get("date"),0),(meta.get("as_of_date"),0),(meta.get("event_time"),1),(prov.get("trade_date"),0),(row.get("trade_date"),0),(row.get("date"),0),(sid_dt,0)]
-  dates,bad=set(),False
-  for v,ats in d_raws:
-   t=str(v or "").strip()
+ covd,pm,seen=set(),set(),False
+ wanted=[finmind_bare_symbol(x) for x in expected]
+ exp_d=""
+ if expected_date is not None and str(expected_date).strip():
+  _re_e=str(expected_date).strip()
+  try:
+   if not _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",_re_e):raise ValueError(_re_e)
+   exp_d=_sd.fromisoformat(_re_e).isoformat()
+  except ValueError:return False,list(dict.fromkeys(wanted)),[],[]
+ for rec in records:
+  if not isinstance(rec,dict) or not accept(rec):continue
+  m=rec.get("metadata") if isinstance(rec.get("metadata"),dict) else {}
+  p=rec.get("provenance") if isinstance(rec.get("provenance"),dict) else {}
+  rw=m.get("normalized_row") if isinstance(m.get("normalized_row"),dict) else {}
+  cv=m.get("refresh_coverage")
+  if cv is not None and not isinstance(cv,dict):continue
+  sp=str(rec.get("source_id") or "").strip().split(":")
+  ok_s=len(sp)>=4 and sp[0]=="finmind-broker-top"
+  ss,sd=(sp[1].strip(),sp[2].strip()) if ok_s else("","")
+  dr=[(x.get(k),k=="event_time") for x in(m,p,rw) for k in("trade_date","date","as_of_date","event_time")]+[(sd,0)]
+  if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append((cv.get("trade_date"),0))
+  ds,bad=set(),False
+  for v,a in dr:
+   if v is None:continue
+   if not isinstance(v,str):bad=True;break
+   t=v.strip()
    if not t:continue
    try:
-    if _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",t):dates.add(_sd.fromisoformat(t).isoformat())
-    elif ats and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):dates.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
+    if _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",t):ds.add(_sd.fromisoformat(t).isoformat())
+    elif a and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):ds.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
     else:raise ValueError(t)
    except ValueError:bad=True;break
-  if bad or len(dates) != 1: continue
-  rec_date = next(iter(dates))
-  if exp_d and rec_date != exp_d: continue
-  syms = {finmind_bare_symbol(v) for v in (meta.get("symbol"), row.get("symbol"), prov.get("symbol"), sid_sym) if str(v or "").strip()}
-  if len(syms) != 1: continue
-  rec_sym = next(iter(syms))
-  if isinstance(cov, dict):
-   ctd = str(cov.get("trade_date") or "").strip()[:10]
-   if ctd and ctd != rec_date: continue
-   c_cov = {finmind_bare_symbol(x) for x in (cov.get("covered_symbols") or []) if str(x or "").strip()}
-   if c_cov and rec_sym not in c_cov: continue
-   partial_missing.update(finmind_bare_symbol(item) for item in (cov.get("missing_symbols") or []))
-  seen = True
-  covered.add(rec_sym)
- wanted = [finmind_bare_symbol(item) for item in expected]
- missing = [item for item in dict.fromkeys(wanted) if item not in covered]
- return seen, missing, sorted(covered), sorted(partial_missing)
+  if bad or len(ds)!=1:continue
+  rd=next(iter(ds))
+  if exp_d and rd!=exp_d:continue
+  sy={finmind_bare_symbol(v) for v in(m.get("symbol"),rw.get("symbol"),p.get("symbol"),ss) if str(v or "").strip()}
+  if len(sy)!=1:continue
+  rs=next(iter(sy))
+  if isinstance(cv,dict):
+   cc={finmind_bare_symbol(x) for x in(cv.get("covered_symbols") or []) if str(x or "").strip()}
+   if cc and rs not in cc:continue
+   pm.update(finmind_bare_symbol(x) for x in(cv.get("missing_symbols") or []))
+  seen=True;covd.add(rs)
+ return seen,[x for x in dict.fromkeys(wanted) if x not in covd],sorted(covd),sorted(pm)
 def load_monitored_close_snapshots(snap_path_raw=None):
  """Read-only collector_close lineage strictly for governed SnapshotUniverse members.
 
@@ -4129,7 +4172,7 @@ prepare_bounded_source_refresh_dataset() {
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
       python3 - "${connector_id}" "${dataset}" "${pending_symbols_csv}" "${pending_session_date}" <<'PREPARE_OFFICIAL_CASH_PENDING_PY' \
       || error "failed to bind pending Taiwan cash symbols for ${connector_id}"
-import json, os, sys, urllib.error, urllib.request
+import json, os, re, sys, urllib.error, urllib.request
 from dataclasses import replace as dataclass_replace
 from datetime import date, datetime, time, timedelta, timezone
 from services.source_ingestion.active_universe import DEFAULT_SOURCE_UPDATE_RULES
@@ -4200,7 +4243,7 @@ PREPARE_OFFICIAL_CASH_PENDING_PY
     BOUNDED_PREPARE_SCHEDULE_META_PATH="${schedule_meta_file}" \
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
       python3 - "${connector_id}" "${dataset}" "${active_symbols_csv}" <<'PREPARE_DATASET_PY'
-import json, os, sys, urllib.error, urllib.request
+import json, os, re, sys, urllib.error, urllib.request
 from dataclasses import replace as dataclass_replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -4296,18 +4339,19 @@ enq_st=str(schedule_resp.get("enqueue_status") or "").strip()
 if enq_st=="pending_frontier_exists":
  if not(is_fund and connector_id in("tw-finmind-monthly-revenue","tw-finmind-quarterly-statements")):raise SystemExit(f"Unexpected pending_frontier_exists: {schedule_resp}")
  mp=next((it for it in(schedule_resp.get("pending_frontier") or []) if isinstance(it,dict) and it.get("connector_id")==connector_id and str((it.get("job_parameters") or {}).get("dataset") or "").strip() in("",dataset) and it.get("status") in("queued","retry")),None)
- if mp is None:raise SystemExit(f"Missing runnable pending frontier: {schedule_resp}")
+ if mp is None:raise SystemExit(f"Missing pending frontier: {schedule_resp}")
+ ex_fid=str(mp.get("frontier_id") or "").strip()
+ if not ex_fid:raise SystemExit(f"Missing frontier_id: {mp!r}")
  av=str(mp.get("available_at") or "").strip()
  if av:
   try:ad=datetime.fromisoformat(av.replace("Z","+00:00"))
-  except ValueError as exc:raise SystemExit(f"Bad pending available_at: {av!r}") from exc
-  if(ad.replace(tzinfo=timezone.utc) if ad.tzinfo is None else ad).astimezone(timezone.utc)>_now:raise SystemExit(f"Pending frontier not due: {av!r}")
- ex_rd=str((mp.get("job_parameters") or {}).get("run_date") or (mp.get("job_parameters") or {}).get("date") or "").strip()[:10]
- if not ex_rd:raise SystemExit("Pending frontier missing run_date")
- try:date.fromisoformat(ex_rd)
- except ValueError as exc:raise SystemExit(f"Bad pending run_date: {ex_rd!r}") from exc
- if ex_rd>run_date:raise SystemExit(f"Pending frontier future date {ex_rd!r}>{run_date!r}")
- if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":enq_st,"deferred_older_session":ex_rd<run_date,"existing_frontier_id":mp.get("frontier_id"),"existing_run_date":ex_rd,"requested_run_date":run_date},sort_keys=True),encoding="utf-8")
+  except ValueError as e:raise SystemExit(f"Bad available_at: {av!r}") from e
+  if(ad if ad.tzinfo else ad.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)>_now:raise SystemExit(f"Not due: {av!r}")
+ ex_rd=str((mp.get("job_parameters") or {}).get("run_date") or (mp.get("job_parameters") or {}).get("date") or "").strip()
+ if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",ex_rd):raise SystemExit(f"Bad pending run_date: {ex_rd!r}")
+ date.fromisoformat(ex_rd)
+ if ex_rd>run_date:raise SystemExit(f"Future pending {ex_rd!r}>{run_date!r}")
+ if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":enq_st,"deferred_older_session":ex_rd<run_date,"existing_frontier_id":ex_fid,"existing_run_date":ex_rd,"requested_run_date":run_date,"selected_frontier_ids":[ex_fid],"selected_run_date":ex_rd},sort_keys=True),encoding="utf-8")
 else:
  sk=[it for it in(schedule_resp.get("skipped") or []) if isinstance(it,dict) and it.get("connector_id")==connector_id]
  if sk:raise SystemExit(f"Schedule skipped {connector_id}:{dataset}: {sk}")
@@ -4315,13 +4359,14 @@ else:
  if not enq:raise SystemExit(f"Schedule enqueued 0 items for {connector_id}:{dataset}: {schedule_resp}")
  me=[it for it in enq if isinstance(it,dict) and it.get("connector_id")==connector_id and (it.get("job_parameters") or {}).get("dataset")==dataset]
  if(not is_finmind and len(me)!=1) or(is_finmind and not me):raise SystemExit(f"Bad enqueued count ({len(me)}) for {connector_id}:{dataset}")
- if any(str((it.get("job_parameters") or {}).get("run_date") or "").strip()[:10]!=run_date for it in me):raise SystemExit(f"Enqueued run_date!={run_date!r}: {schedule_resp}")
+ if any(str((it.get("job_parameters") or {}).get("run_date") or "").strip()!=run_date for it in me):raise SystemExit(f"Enqueued run_date!={run_date!r}: {schedule_resp}")
  if not next((it for it in me if is_finmind or list((it.get("job_parameters") or {}).get("contracts") or [])==contracts),None):raise SystemExit(f"Enqueued contracts mismatch: {schedule_resp}")
  if is_finmind:
   unc=[s for s in contracts if s not in {str(x).strip() for it in me for x in((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}]
   if unc:raise SystemExit(f"Active-universe schedule did not cover full FinMind universe; missing={unc}")
- sel=[str(it.get("frontier_id") or "").strip() for it in me if str(it.get("frontier_id") or "").strip()]
- if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":enq_st or "enqueued","deferred_older_session":False,"requested_run_date":run_date,"selected_frontier_ids":sel},sort_keys=True),encoding="utf-8")
+ sel=[str(it.get("frontier_id") or "").strip() for it in me]
+ if len(sel)!=len(me) or any(not x for x in sel) or len(set(sel))!=len(sel):raise SystemExit(f"Enqueued items missing/duplicate frontier_id: {me!r}")
+ if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":enq_st or "enqueued","deferred_older_session":False,"requested_run_date":run_date,"selected_frontier_ids":sel,"selected_run_date":run_date},sort_keys=True),encoding="utf-8")
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY
   )" || prepare_rc=$?
@@ -4331,7 +4376,7 @@ PREPARE_DATASET_PY
   fi
   if [[ -s "${schedule_meta_file}" ]]; then
     local pending_meta="" p_def="" p_date="" p_fid="" p_sfids="" p_srd=""
-    pending_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("deferred_older_session") else "false"); print(str(d.get("existing_run_date") or "").strip()); print(str(d.get("existing_frontier_id") or "").strip()); print(",".join(str(x).strip() for x in (d.get("selected_frontier_ids") or []) if str(x).strip())); print(str(d.get("requested_run_date") or "").strip())' "${schedule_meta_file}" 2>/dev/null || true)"
+    pending_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("deferred_older_session") else "false"); print(str(d.get("existing_run_date") or "").strip()); print(str(d.get("existing_frontier_id") or "").strip()); sf=d.get("selected_frontier_ids") or ([d["existing_frontier_id"]] if d.get("existing_frontier_id") else []); print(",".join(str(x).strip() for x in sf if str(x).strip())); print(str(d.get("selected_run_date") or d.get("existing_run_date") or d.get("requested_run_date") or "").strip())' "${schedule_meta_file}" 2>/dev/null || true)"
     { IFS= read -r p_def; IFS= read -r p_date; IFS= read -r p_fid; IFS= read -r p_sfids; IFS= read -r p_srd; } <<< "${pending_meta}" || true
     if [[ -n "${p_fid}" ]]; then
       BOUNDED_REFRESH_PENDING_FRONTIER_ID="${p_fid}"

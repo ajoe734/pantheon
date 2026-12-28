@@ -54,6 +54,8 @@ from .connectors.finmind_taiwan import (
     FinMindQuotaError,
     FinMindTransientError,
     sanitize_finmind_message,
+    _bare_tw_symbol,
+    parse_strict_finmind_broker_date,
     validate_broker_row_identity,
     _quota_pause_until,
     FinMindTaiwanBrokerDailyReportAdapter,
@@ -467,7 +469,7 @@ def run_backfill(
             result.requests_made += 1
             if raw[:4] == PARQUET_MAGIC:
                 try:
-                    agg = aggregate_branch_rows(raw)
+                    agg = aggregate_branch_rows(raw, expected_trade_date=trade_date)
                 except Exception as exc:  # corrupt/truncated body: fail this day only
                     raise FinMindFetchError(
                         f"parquet decode failed: {type(exc).__name__}"
@@ -687,16 +689,26 @@ def traded_share_symbols(root: str | Path, trade_date: str) -> set[str] | None:
     return out
 
 
-def aggregate_branch_rows(raw: bytes) -> list[dict[str, Any]]:
+def aggregate_branch_rows(raw: bytes, *, expected_trade_date: str | None = None) -> list[dict[str, Any]]:
     """Decode a whole-day parquet body and sum it per (date, symbol, branch) inside pyarrow, so the
     1-2 M price-level rows of a session never become Python dicts. Each output row keeps the count
     of price levels it summarised."""
     import io
 
+    expected_day: str | None = None
+    if expected_trade_date is not None:
+        expected_day = parse_strict_finmind_broker_date(expected_trade_date)
+        if expected_day is None:
+            raise FinMindFetchError(f"whole-day parquet invalid expected_trade_date: {expected_trade_date!r}")
     pq = require_pyarrow()
     if pq is None:
-        return decode_parquet_bytes(raw)
+        decoded = decode_parquet_bytes(raw)
+        for row in decoded:
+            if validate_broker_row_identity(row, expected_trade_date=expected_day) is None:
+                raise FinMindFetchError(f"whole-day parquet contains invalid/conflicting/off-date row: {row!r}")
+        return decoded
     import pyarrow as pa  # type: ignore[import-not-found]
+    import pyarrow.compute as pc  # type: ignore[import-not-found]
 
     table = pq.read_table(io.BytesIO(raw))
     names = set(table.column_names)
@@ -711,6 +723,48 @@ def aggregate_branch_rows(raw: bytes) -> list[dict[str, Any]]:
     buy_col, sell_col = pick("buy"), pick("sell")
     if not sym_col or not date_col or not (broker_col or broker_id_col) or not buy_col or not sell_col:
         raise FinMindFetchError(f"whole-day parquet lacks required columns: {sorted(names)[:12]}")
+    if table.num_rows == 0:
+        return []
+    date_cols = [c for c in ("date", "mdate", "trade_date", "Date") if c in names]
+    sym_cols = [c for c in ("stock_id", "data_id", "symbol", "stock_code") if c in names]
+    all_parsed_dates: set[str] = set()
+    for dc in date_cols:
+        col_str = table[dc].cast(pa.string())
+        if dc == date_col and col_str.null_count > 0:
+            raise FinMindFetchError(f"whole-day parquet has null value in {dc!r}")
+        for val in pc.unique(col_str).to_pylist():
+            if val is None or not str(val).strip():
+                if dc == date_col:
+                    raise FinMindFetchError(f"whole-day parquet has blank value in {dc!r}")
+                continue
+            parsed = parse_strict_finmind_broker_date(val)
+            if parsed is None:
+                raise FinMindFetchError(f"whole-day parquet invalid date {val!r} in column {dc!r}")
+            if expected_day is not None and parsed != expected_day:
+                raise FinMindFetchError(
+                    f"whole-day parquet date {parsed!r} in column {dc!r} != expected {expected_day!r}"
+                )
+            all_parsed_dates.add(parsed)
+    if len(all_parsed_dates) != 1:
+        raise FinMindFetchError(
+            f"whole-day parquet has missing or conflicting dates: {sorted(all_parsed_dates)!r}"
+        )
+    canonical_date = next(iter(all_parsed_dates))
+    primary_sym_str = table[sym_col].cast(pa.string())
+    if primary_sym_str.null_count > 0:
+        raise FinMindFetchError(f"whole-day parquet has null value in {sym_col!r}")
+    for val in pc.unique(primary_sym_str).to_pylist():
+        if val is None or not _bare_tw_symbol(val):
+            raise FinMindFetchError(f"whole-day parquet has blank symbol in {sym_col!r}")
+    if len(sym_cols) > 1:
+        sym_pairs = pa.table({c: table[c].cast(pa.string()) for c in sym_cols}).group_by(sym_cols).aggregate([])
+        pair_cols = [sym_pairs[c].to_pylist() for c in sym_cols]
+        for tup in zip(*pair_cols):
+            distinct = {_bare_tw_symbol(v) for v in tup if v is not None and _bare_tw_symbol(v)}
+            if len(distinct) != 1:
+                raise FinMindFetchError(
+                    f"whole-day parquet has conflicting symbol aliases across {sym_cols!r}: {dict(zip(sym_cols, tup))!r}"
+                )
     keys = [c for c in (date_col, sym_col, broker_id_col, broker_col) if c]
     cols = {c: table[c].cast(pa.string()) for c in keys}
     cols["buy"] = table[buy_col].cast(pa.int64())
@@ -721,7 +775,7 @@ def aggregate_branch_rows(raw: bytes) -> list[dict[str, Any]]:
     n = grouped.num_rows
     return [
         {
-            "date": str(out_cols[date_col][i])[:10],
+            "date": canonical_date,
             "stock_id": out_cols[sym_col][i],
             "securities_trader_id": out_cols[broker_id_col][i] if broker_id_col else "",
             "securities_trader": out_cols[broker_col][i] if broker_col else out_cols[broker_id_col][i],
@@ -859,7 +913,7 @@ def _run_whole_market_storage_objects(
             if payload.get("data"):
                 raise FinMindFetchError("unexpected non-parquet storage_objects body")
             return finish("no_data", "provider returned no whole-day file for the session")
-        agg = aggregate_branch_rows(raw)
+        agg = aggregate_branch_rows(raw, expected_trade_date=trade_date)
     except FinMindCredentialError as exc:
         receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
         return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="credential_or_plan_rejected",
@@ -878,7 +932,12 @@ def _run_whole_market_storage_objects(
     for row in agg:
         ident = validate_broker_row_identity(row, expected_trade_date=trade_date)
         if ident is None:
-            continue
+            return finish(
+                "provider_refused",
+                f"whole-day parquet row failed identity validation for {trade_date}",
+                provider_reason_code="provider_error",
+                source_branch_rows=len(agg),
+            )
         _, sym = ident
         by_symbol[sym].append(row)
     if not by_symbol:

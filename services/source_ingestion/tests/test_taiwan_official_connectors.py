@@ -3503,3 +3503,62 @@ def test_taifex_ssf_r2_missing_underlying_incomplete_contracts_and_error_bodies(
         assert fetched["SingleStockFuturesMargining"] == ()
         tomb, = adapter.normalized_rows_from_payload(fetched, dataset="taifex_ssf_contracts", contracts=["2330"])
         assert tomb["tombstone"] is True and tomb["date"] == "2026-12-24"
+
+
+def test_taifex_ssf_r3_row_identity_missing_table_and_tombstone_guards() -> None:
+    """Codex2 R3 Finding 1: reject missing Contract on rows 0,5,10,15,20, deleted margin table, and Contract='?'."""
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+    codes_21 = [f"{2000 + i}" for i in range(21)]
+    months_5 = ["202701", "202702", "202703", "202704", "202705"]
+
+    # Removing Contract from rows 0, 5, 10, 15, 20 leaves 100/105 rows; must fail closed instead of accepting 100.
+    p_dropped = _synthetic_ssf_payload(codes_21, months_5)
+    for idx in (0, 5, 10, 15, 20):
+        del p_dropped["DailyMarketReportFut"][idx]["Contract"]
+    with pytest.raises(SourceEvidenceError, match="DailyMarketReportFut row missing/invalid Contract"):
+        adapter.normalized_rows_from_payload(p_dropped, dataset="taifex_ssf_contracts", contracts=codes_21)
+
+    # Deleting SingleStockFuturesMargining (absent or None) must raise instead of synthesizing a tombstone.
+    p_no_margin = _synthetic_ssf_payload(["2330"], months_5)
+    del p_no_margin["SingleStockFuturesMargining"]
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesMargining"):
+        adapter.normalized_rows_from_payload(p_no_margin, dataset="taifex_ssf_contracts", contracts=["2330"])
+    p_none_margin = _synthetic_ssf_payload(["2330"], months_5)
+    p_none_margin["SingleStockFuturesMargining"] = None
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesMargining"):
+        adapter.normalized_rows_from_payload(p_none_margin, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Contract="?" in margin or market table must fail closed instead of synthesizing a tombstone.
+    p_bad_margin_code = _synthetic_ssf_payload(["2330"], months_5)
+    p_bad_margin_code["SingleStockFuturesMargining"][0]["Contract"] = "?"
+    with pytest.raises(SourceEvidenceError, match="missing/invalid Contract"):
+        adapter.normalized_rows_from_payload(p_bad_margin_code, dataset="taifex_ssf_contracts", contracts=["2330"])
+    p_bad_mkt_code = _synthetic_ssf_payload(["2330"], months_5)
+    p_bad_mkt_code["DailyMarketReportFut"][0]["Contract"] = "?"
+    with pytest.raises(SourceEvidenceError, match="missing/invalid Contract"):
+        adapter.normalized_rows_from_payload(p_bad_mkt_code, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Duplicate regular-session SSF row (code, month) fails closed.
+    p_dup = _synthetic_ssf_payload(["2330"], ["202701"])
+    p_dup["DailyMarketReportFut"].append(dict(p_dup["DailyMarketReportFut"][0]))
+    with pytest.raises(SourceEvidenceError, match="duplicate"):
+        adapter.normalized_rows_from_payload(p_dup, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Missing ETF margin table fails closed on tombstone / empty scope / ETF units.
+    p_no_etf_tomb = _synthetic_ssf_payload(["2330"], ["202701"])
+    p_no_etf_tomb["SingleStockFuturesMargining"] = []
+    del p_no_etf_tomb["SingleStockFuturesETFMargining"]
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesETFMargining"):
+        adapter.normalized_rows_from_payload(p_no_etf_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Valid empty margin tables with non-SSF/spread/after-hours rows still emit a valid tombstone.
+    p_valid_tomb = _synthetic_ssf_payload(["2330"], ["202701"])
+    p_valid_tomb["SingleStockFuturesMargining"] = []
+    p_valid_tomb["SingleStockFuturesETFMargining"] = []
+    p_valid_tomb["DailyMarketReportFut"].extend([
+        {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "一般", "SettlementPrice": "23000"},
+        {"Date": "20261224", "Contract": "AAF", "ContractMonth(Week)": "202701/202702", "TradingSession": "一般", "SettlementPrice": "1"},
+        {"Date": "20261224", "Contract": "AAF", "ContractMonth(Week)": "202701", "TradingSession": "盤後", "SettlementPrice": "100"},
+    ])
+    tomb, = adapter.normalized_rows_from_payload(p_valid_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
+    assert tomb["tombstone"] is True and tomb["date"] == "2026-12-24"

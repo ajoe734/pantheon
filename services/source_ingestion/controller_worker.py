@@ -7,6 +7,7 @@ import fcntl
 import importlib
 import json
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -995,6 +996,45 @@ def _agora_pull_completed(freshness: Mapping[str, Any]) -> bool:
     )
 
 
+def _strict_iso_date(value: Any, *, field: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(f"invalid {field}: {value!r}")
+    date.fromisoformat(text)
+    return text
+
+
+def _extract_ran_frontier_runs(
+    schedule: Mapping[str, Any] | None,
+    exclusive_connector_ids: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    if not isinstance(schedule, Mapping):
+        return []
+    excl_filter = {str(cid).strip() for cid in exclusive_connector_ids if str(cid).strip()}
+    out: list[dict[str, str]] = []
+    for item in schedule.get("ran") or []:
+        if not isinstance(item, Mapping):
+            continue
+        cid = str(item.get("connector_id") or "").strip()
+        if excl_filter and cid not in excl_filter:
+            continue
+        fr = item.get("frontier") if isinstance(item.get("frontier"), Mapping) else {}
+        jp = fr.get("job_parameters") if isinstance(fr.get("job_parameters"), Mapping) else {}
+        run_obj = item.get("run") if isinstance(item.get("run"), Mapping) else {}
+        rcp_obj = item.get("receipt") if isinstance(item.get("receipt"), Mapping) else {}
+        run_id = str(run_obj.get("ingest_run_id") or "").strip()
+        rcp_id = str(rcp_obj.get("ingest_run_id") or "").strip()
+        out.append({
+            "connector_id": cid,
+            "frontier_id": str(fr.get("frontier_id") or "").strip(),
+            "run_date": str(jp.get("run_date") or "").strip(),
+            "ingest_run_id": run_id or rcp_id,
+        })
+    return out
+
+
 def _validate_expected_frontier_queue_head(
     *,
     frontier_items: Sequence[Mapping[str, Any]],
@@ -1007,14 +1047,17 @@ def _validate_expected_frontier_queue_head(
     """Fail closed before scheduling if the next claimed frontier job does not match the prepared job."""
     scope = {str(cid).strip() for cid in exclusive_connector_ids if str(cid).strip()}
     exp_fids = {str(fid).strip() for fid in expected_frontier_ids if str(fid).strip()}
-    exp_rd = str(expected_run_date or "").strip()[:10]
+    try:
+        exp_rd = _strict_iso_date(expected_run_date, field="expected_run_date")
+    except ValueError as exc:
+        raise ControllerTickError("pre_schedule_frontier", str(exc)) from exc
     if not exp_fids and not exp_rd:
         return
 
     def _matches(item: Mapping[str, Any]) -> str | None:
         fid = str(item.get("frontier_id") or "").strip()
         jp = item.get("job_parameters") if isinstance(item.get("job_parameters"), Mapping) else {}
-        rd = str(jp.get("run_date") or "").strip()[:10]
+        rd = str(jp.get("run_date") or "").strip()
         if exp_fids and fid not in exp_fids:
             return f"frontier {fid!r} not in expected {sorted(exp_fids)!r}"
         if exp_rd and rd != exp_rd:
@@ -1146,7 +1189,17 @@ def _validate_terminal_readback(
             actual_readback=actual,
         )
     exp_fids_set = {str(fid).strip() for fid in expected_frontier_ids if str(fid).strip()}
-    exp_rd_str = str(expected_run_date or "").strip()[:10]
+    try:
+        exp_rd_str = _strict_iso_date(expected_run_date, field="expected_run_date")
+    except ValueError as exc:
+        raise ControllerTickError(
+            "schedule_contract",
+            str(exc),
+            reconcile=reconcile,
+            schedule=schedule,
+            actual_readback=actual,
+        ) from exc
+    ran_run_ids_by_connector: dict[str, set[str]] = {}
     if exp_fids_set or exp_rd_str:
         excl_filter = {str(cid).strip() for cid in expected_exclusive_connector_ids if str(cid).strip()}
         ran_items = [
@@ -1164,10 +1217,19 @@ def _validate_terminal_readback(
                 actual_readback=actual,
             )
         for item in ran_items:
+            cid = str(item.get("connector_id") or "").strip()
             fr = item.get("frontier") if isinstance(item.get("frontier"), Mapping) else {}
             fid = str(fr.get("frontier_id") or "").strip()
             jp = fr.get("job_parameters") if isinstance(fr.get("job_parameters"), Mapping) else {}
-            rd = str(jp.get("run_date") or "").strip()[:10]
+            rd = str(jp.get("run_date") or "").strip()
+            if not fid:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier item missing frontier_id for {cid!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
             if exp_fids_set and fid not in exp_fids_set:
                 raise ControllerTickError(
                     "schedule_contract",
@@ -1184,6 +1246,45 @@ def _validate_terminal_readback(
                     schedule=schedule,
                     actual_readback=actual,
                 )
+            run_obj = item.get("run") if isinstance(item.get("run"), Mapping) else {}
+            rcp_obj = item.get("receipt") if isinstance(item.get("receipt"), Mapping) else {}
+            run_id = str(run_obj.get("ingest_run_id") or "").strip()
+            rcp_id = str(rcp_obj.get("ingest_run_id") or "").strip()
+            if not (run_id or rcp_id):
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier {fid!r} missing ingest_run_id on run/receipt",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if run_id and rcp_id and run_id != rcp_id:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier {fid!r} run/receipt ingest_run_id mismatch ({run_id!r} != {rcp_id!r})",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if "status" in run_obj and run_obj.get("status") != "completed":
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier {fid!r} with non-completed run status {run_obj.get('status')!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if rcp_obj and ("status" in rcp_obj or "typed_failure" in rcp_obj):
+                if rcp_obj.get("status") != "completed" or rcp_obj.get("typed_failure") is not None:
+                    raise ControllerTickError(
+                        "schedule_contract",
+                        f"scheduled tick ran frontier {fid!r} with invalid receipt status={rcp_obj.get('status')!r} typed_failure={rcp_obj.get('typed_failure')!r}",
+                        reconcile=reconcile,
+                        schedule=schedule,
+                        actual_readback=actual,
+                    )
+            eff_run_id = run_id or rcp_id
+            ran_run_ids_by_connector.setdefault(cid, set()).add(eff_run_id)
     pending_dlq_count = actual.get("pending_dlq_count")
     if type(pending_dlq_count) is not int or pending_dlq_count < 0:
         raise ControllerTickError(
@@ -1473,17 +1574,37 @@ def _validate_terminal_readback(
                 and not collector_cover_applies
                 and connector_id in CHIP_PUBLICATION_SCHEDULES
                 and session_selected_at is not None
-                and freshness_status == "stale"
+                and freshness_status in {"stale", "provider_publication_late"}
                 and freshness.get("source_timestamp_status") == "valid"
+                and freshness.get("schedule_enabled") is not False
                 and isinstance(freshness.get("chip_publication"), Mapping)
-                and freshness["chip_publication"].get("status") == "provider_publication_late"
+                and freshness["chip_publication"].get("status") in {"provider_publication_late", "provider_session_stale"}
                 and isinstance(record, Mapping)
             ):
+                _lr_f = freshness.get("latest_run")
+                _lrcp_f = freshness.get("latest_receipt")
                 _prov_f = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else {}
-                _meta_f = dict(record.get("metadata")) if isinstance(record.get("metadata"), Mapping) else {}
-                _meta_f.setdefault("trade_date", _prov_f.get("trade_date"))
-                if not evaluate_chip_record_session(connector_id, record_metadata=_meta_f, now=chip_eval_now).is_failure:
-                    freshness_status = "not_yet_published"
+                _lr_id_f = str(_lr_f.get("ingest_run_id") or "").strip() if isinstance(_lr_f, Mapping) else ""
+                _run_ok_f = (
+                    isinstance(_lr_f, Mapping)
+                    and _lr_f.get("status") == "completed"
+                    and bool(_lr_id_f)
+                    and _prov_f.get("source_ingest_run_id") == _lr_id_f
+                )
+                _rcp_ok_f = _lrcp_f is None or (
+                    isinstance(_lrcp_f, Mapping)
+                    and _lrcp_f.get("status") == "completed"
+                    and _lrcp_f.get("typed_failure") is None
+                    and _lrcp_f.get("ingest_run_id") == _lr_id_f
+                )
+                if _run_ok_f and _rcp_ok_f:
+                    _meta_f = dict(record.get("metadata")) if isinstance(record.get("metadata"), Mapping) else {}
+                    _meta_f.setdefault("trade_date", _prov_f.get("trade_date"))
+                    _sel_verdict = evaluate_chip_record_session(connector_id, record_metadata=_meta_f, now=chip_eval_now)
+                    if not _sel_verdict.is_failure:
+                        freshness_status = (
+                            "not_yet_published" if _sel_verdict.status == "not_yet_published" else "fresh"
+                        )
             if freshness_status not in accepted_freshness and not is_collector and not collector_cover_applies:
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
@@ -1748,6 +1869,15 @@ def _validate_terminal_readback(
                 latest_run = freshness.get("latest_run") if isinstance(freshness.get("latest_run"), Mapping) else {}
                 if latest_run.get("status") != "completed":
                     invalid.append(f"{connector_id}:latest_run_not_completed")
+                if connector_id in ran_run_ids_by_connector:
+                    allowed_runs = ran_run_ids_by_connector[connector_id]
+                    lr_id = str(latest_run.get("ingest_run_id") or "").strip()
+                    lrcp = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), Mapping) else None
+                    lrcp_id = str(lrcp.get("ingest_run_id") or "").strip() if lrcp is not None else ""
+                    if lr_id not in allowed_runs:
+                        invalid.append(f"{connector_id}:latest_run_not_in_scheduled_ran")
+                    if lrcp is not None and (lrcp_id not in allowed_runs or lrcp_id != lr_id):
+                        invalid.append(f"{connector_id}:latest_receipt_not_in_scheduled_ran")
                 if health_metadata.get("last_ingest_run_id") != latest_run.get("ingest_run_id"):
                     invalid.append(f"{connector_id}:health_run_mismatch")
                 if isinstance(record, Mapping):
@@ -2204,7 +2334,10 @@ def config_from_env() -> ControllerConfig:
         frontier_recovery_connector_ids=frontier_recovery_connector_ids,
         session_selected_at=_env_session_selected_at(),
         expected_frontier_ids=_env_csv("SOURCE_INGEST_BOUNDED_FRONTIER_IDS"),
-        expected_run_date=str(os.getenv("SOURCE_INGEST_BOUNDED_RUN_DATE") or "").strip()[:10],
+        expected_run_date=_strict_iso_date(
+            os.getenv("SOURCE_INGEST_BOUNDED_RUN_DATE") or "",
+            field="SOURCE_INGEST_BOUNDED_RUN_DATE",
+        ),
     )
 
 
@@ -2824,6 +2957,12 @@ def run_controller_tick(
             "reconcile_summary": reconcile.get("summary"),
             "frontier_recovery": frontier_recovery,
             "schedule_summary": schedule.get("summary"),
+            "ran_frontier_runs": _extract_ran_frontier_runs(schedule, exclusive_connector_ids if provider_egress_attempted else ()),
+            "ran_ingest_run_ids": [
+                entry["ingest_run_id"]
+                for entry in _extract_ran_frontier_runs(schedule, exclusive_connector_ids if provider_egress_attempted else ())
+                if entry["ingest_run_id"]
+            ],
             "actual_readback": state.actual_readback,
             "retention": retention,
         }
@@ -2938,6 +3077,8 @@ def run_controller_loop(
             context = getattr(exc, "context", None)
             schedule = context.get("schedule") if isinstance(context, Mapping) else None
             failed_connectors = summarize_schedule(schedule)["failed"] if isinstance(schedule, Mapping) else []
+            ran_frontier_runs = _extract_ran_frontier_runs(schedule, resolved_config.exclusive_connector_ids) if isinstance(schedule, Mapping) else []
+            ran_ingest_run_ids = [entry["ingest_run_id"] for entry in ran_frontier_runs if entry["ingest_run_id"]]
             print(
                 _canonical_json(
                     {
@@ -2947,6 +3088,8 @@ def run_controller_loop(
                         "error": f"{type(exc).__name__}: {exc}",
                         "state_sequence_no": state.sequence_no,
                         **({"failed_connectors": failed_connectors} if failed_connectors else {}),
+                        **({"ran_frontier_runs": ran_frontier_runs} if ran_frontier_runs else {}),
+                        **({"ran_ingest_run_ids": ran_ingest_run_ids} if ran_ingest_run_ids else {}),
                     }
                 ),
                 flush=True,

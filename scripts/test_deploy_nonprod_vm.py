@@ -2755,7 +2755,7 @@ def _prepare_finmind_dataset(
 
                 rules = [r for r in data["rules"]]
                 fanout = build_active_universe_job_fanout(data["members"], rules=rules, run_date=data["run_date"])
-                self._reply({**fanout, "enqueued": [{"connector_id": j["connector_id"], "job_parameters": j} for j in fanout["jobs"]]})
+                self._reply({**fanout, "enqueued": [{"frontier_id": f"fr-{idx}", "connector_id": j["connector_id"], "job_parameters": j} for idx, j in enumerate(fanout["jobs"])]})
                 return
             self._reply({})
 

@@ -503,3 +503,93 @@ def test_whole_market_rejects_suffix_date_alias_conflict_and_wrong_symbol(tmp_pa
         f = BadBatchFetcher(rows)
         res = run(root, f, {"2330", "1101"}, max_requests=1, active_symbols=["2330.TW"])
         assert res["status"] == "partial" and res["symbols_done"] == 0, (label, res)
+
+
+def test_storage_objects_parquet_rejects_bad_dates_alias_conflicts_and_mixed_rows(tmp_path):
+    """Codex2 R3 Finding 5: real pyarrow 1000-symbol two-sided Parquet validates raw table before grouping."""
+    import io
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    syms = [f"{1100 + i}" for i in range(1000)]
+
+    def _build_parquet(
+        *,
+        date_val: str = "2026-12-24",
+        bad_last_date: str | None = None,
+        mdate_col: bool = False,
+        mdate_conflict: bool = False,
+        data_id_col: bool = False,
+        data_id_conflict: bool = False,
+    ) -> bytes:
+        n = len(syms) * 2
+        stock_ids = [s for s in syms for _ in range(2)]
+        dates = [date_val] * n
+        if bad_last_date is not None:
+            dates[-1] = bad_last_date
+        cols: dict[str, Any] = {
+            "date": dates,
+            "stock_id": stock_ids,
+            "securities_trader_id": ["B1", "B2"] * len(syms),
+            "securities_trader": ["甲", "乙"] * len(syms),
+            "buy": [1000, 0] * len(syms),
+            "sell": [0, 1000] * len(syms),
+        }
+        if mdate_col:
+            mdates = [date_val] * n
+            if mdate_conflict:
+                mdates[0] = "2026-12-23"
+            cols["mdate"] = mdates
+        if data_id_col:
+            dids = list(stock_ids)
+            if data_id_conflict:
+                dids[0] = "9999"
+            cols["data_id"] = dids
+        buf = io.BytesIO()
+        pq.write_table(pa.table(cols), buf)
+        return buf.getvalue()
+
+    class _ParquetFetcher(fm.FinMindLiveFetcher):
+        def __init__(self, body: bytes):
+            super().__init__()
+            self.body = body
+            self.calls = 0
+
+        def resolve_token(self):
+            return TOKEN
+
+        def fetch_storage_objects_raw(self, dataset: str, trade_date: str):
+            self.calls += 1
+            return self.body, {"http_status": 200}
+
+    expected = set(syms)
+    bad_cases = (
+        ("junk_date", _build_parquet(date_val="2026-12-24junk")),
+        ("mdate_conflict", _build_parquet(mdate_col=True, mdate_conflict=True)),
+        ("data_id_conflict", _build_parquet(data_id_col=True, data_id_conflict=True)),
+        ("mixed_1223", _build_parquet(bad_last_date="2026-12-23")),
+    )
+    for label, raw_pq in bad_cases:
+        root = tmp_path / label
+        f1 = _ParquetFetcher(raw_pq)
+        r1 = fbb.run_whole_market_session(
+            market_data_root=root, trade_date="2026-12-24", fetcher=f1,
+            expected_symbols=expected, storage_objects_enabled=True,
+        )
+        assert r1["status"] == "provider_refused", (label, r1)
+        assert r1.get("partition_row_count", 0) == 0
+        f2 = _ParquetFetcher(raw_pq)
+        r2 = fbb.run_whole_market_session(
+            market_data_root=root, trade_date="2026-12-24", fetcher=f2,
+            expected_symbols=expected, storage_objects_enabled=True,
+        )
+        assert r2["status"] != "already_complete" and f2.calls == 1, (label, r2)
+
+    # Valid 1000-symbol two-sided Parquet still writes 2000 rows and reports complete.
+    ok_root = tmp_path / "valid_1000"
+    ok_pq = _build_parquet(date_val="2026-12-24", mdate_col=True, data_id_col=True)
+    ok_res = fbb.run_whole_market_session(
+        market_data_root=ok_root, trade_date="2026-12-24", fetcher=_ParquetFetcher(ok_pq),
+        expected_symbols=expected, storage_objects_enabled=True,
+    )
+    assert ok_res["status"] == "complete" and ok_res["rows"] == 2000, ok_res

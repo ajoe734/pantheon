@@ -806,3 +806,39 @@ def test_gap_bridge_requires_comparable_numeric_evidence() -> None:
     ):
         with pytest.raises(ChipSessionUndecidable, match=match):
             verify_margin_session_chain(twse, date(2026, 12, 24), rows, stored, **kw)
+
+
+def test_margin_gap_bridge_rejects_replay_matching_earlier_anchor() -> None:
+    """Codex2 R3 Finding 2: replay of 12/21 (80,90) with 12/22 (90,100) stored and 12/23 missing must fail closed."""
+    from services.source_ingestion.chip_publication_schedule import ChipSessionUndecidable, verify_margin_session_chain
+
+    twse = "tw-official-twse-margin-balances"
+    stored_1222 = {f"{1000 + i}": {"margin_balance": 100 + i, "short_balance": 50 + i,
+                                    "margin_previous_balance": 90 + i, "short_previous_balance": 50 + i} for i in range(20)}
+    stored_1221 = {f"{1000 + i}": {"margin_balance": 90 + i, "short_balance": 50 + i,
+                                    "margin_previous_balance": 80 + i, "short_previous_balance": 50 + i} for i in range(20)}
+    replay_1221 = [{"symbol": f"{1000 + i}", "margin_previous_balance": 80 + i, "margin_balance": 90 + i,
+                    "short_previous_balance": 50 + i, "short_balance": 50 + i} for i in range(20)]
+    fresh_1224 = [{"symbol": f"{1000 + i}", "margin_previous_balance": 110 + i, "margin_balance": 120 + i,
+                   "short_previous_balance": 50 + i, "short_balance": 50 + i} for i in range(20)]
+    with pytest.raises(ChipSessionUndecidable, match="predates stored session|repeats stored session"):
+        verify_margin_session_chain(
+            twse, date(2026, 12, 24), replay_1221, stored_1222,
+            compared_session=date(2026, 12, 22), missing_sessions=(date(2026, 12, 23),),
+            earlier_sessions=((date(2026, 12, 21), stored_1221),),
+        )
+    # Also rejected when 12/22 lacks stored previous balances because 12/21 anchor catches the repeat.
+    stored_1222_no_prev = {k: {"margin_balance": v["margin_balance"], "short_balance": v["short_balance"]} for k, v in stored_1222.items()}
+    with pytest.raises(ChipSessionUndecidable, match="repeats stored session 2026-12-21"):
+        verify_margin_session_chain(
+            twse, date(2026, 12, 24), replay_1221, stored_1222_no_prev,
+            compared_session=date(2026, 12, 22), missing_sessions=(date(2026, 12, 23),),
+            earlier_sessions=((date(2026, 12, 21), stored_1221),),
+        )
+    bridged = verify_margin_session_chain(
+        twse, date(2026, 12, 24), fresh_1224, stored_1222,
+        compared_session=date(2026, 12, 22), missing_sessions=(date(2026, 12, 23),),
+        earlier_sessions=((date(2026, 12, 21), stored_1221),),
+    )
+    assert bridged["status"] == "gap_bridged"
+    assert bridged["compared_sessions"] == ["2026-12-22", "2026-12-21"]

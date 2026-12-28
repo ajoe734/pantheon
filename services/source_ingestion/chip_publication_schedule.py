@@ -1194,12 +1194,56 @@ def stored_margin_earlier_session_lookup(
     return lookup
 
 
+def stored_margin_earlier_sessions_lookup(
+    root: str | Path | None = None,
+) -> Callable[..., tuple[tuple[date, dict[str, dict[str, Any]]], ...]]:
+    """All stored sessions of one connector within ``max_sessions`` backwards from ``start``, newest first."""
+    from .market_data_storage import _iter_normalized_rows
+
+    def lookup(connector_id: str, start: date, *, is_session_day: Callable[[date], bool] | None = None,
+               max_sessions: int = MARGIN_CHAIN_GAP_LOOKBACK_SESSIONS):
+        base = (Path(root) if root is not None else _margin_store_root()) / "normalized" / MARGIN_DATASET
+        session = start
+        found: list[tuple[date, dict[str, dict[str, Any]]]] = []
+        for index in range(max_sessions):
+            if index:
+                session = previous_chip_session(session, is_session_day=is_session_day)
+            part = base / f"date={session.isoformat()}"
+            if not part.is_dir():
+                continue
+            out: dict[str, dict[str, Any]] = {}
+            for path in sorted(part.glob("*.jsonl*")):
+                for row in _iter_normalized_rows(path):
+                    if row.get("connector_id") != connector_id:
+                        continue
+                    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+                    nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+                    if str(meta.get("date") or nrow.get("date") or "")[:10] != session.isoformat():
+                        continue
+                    symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+                    if symbol:
+                        entry: dict[str, Any] = {
+                            "margin_balance": nrow.get("margin_balance"),
+                            "short_balance": nrow.get("short_balance"),
+                        }
+                        if "margin_previous_balance" in nrow or "short_previous_balance" in nrow:
+                            entry["margin_previous_balance"] = nrow.get("margin_previous_balance")
+                            entry["short_previous_balance"] = nrow.get("short_previous_balance")
+                        out[symbol] = entry
+            if out:
+                found.append((session, out))
+        return tuple(found)
+
+    return lookup
+
+
 def margin_chain_wiring(connector_id: str, *, root: str | Path | None = None) -> dict[str, Any]:
     """Adapter kwargs that wire the chain check for a margin connector; empty for every other connector."""
     if connector_id not in margin_chain_connector_ids():
         return {}
     lookup = stored_margin_session_lookup(root)
     lookup.earlier_session_lookup = stored_margin_earlier_session_lookup(root)  # type: ignore[attr-defined]
+    lookup.earlier_sessions_lookup = stored_margin_earlier_sessions_lookup(root)  # type: ignore[attr-defined]
     return {"previous_session_lookup": lookup, "accept_first_load": True}
 
 
@@ -1243,6 +1287,7 @@ def verify_margin_session_chain(
     accept_first_load: bool = False,
     compared_session: date | None = None,
     missing_sessions: Sequence[date] = (),
+    earlier_sessions: Sequence[tuple[date, Mapping[str, Mapping[str, Any]]]] = (),
 ) -> dict[str, Any]:
     """Verify an inferred margin session with the provider's own balance chain.
 
@@ -1263,7 +1308,7 @@ def verify_margin_session_chain(
         )
     if compared_session is not None:
         return _verify_gap_bridge(connector_id, inferred_session, rows, stored_previous, compared_session,
-                                  missing_sessions)
+                                  missing_sessions, earlier_sessions=earlier_sessions)
     matched = mismatched = uncomparable = 0
     mismatched_symbols: list[str] = []
     for row in rows:
@@ -1312,8 +1357,42 @@ def _balance_match(rows: Sequence[Mapping[str, Any]], stored: Mapping[str, Mappi
     return matched, mismatched, uncomparable
 
 
-def _verify_gap_bridge(connector_id, inferred_session, rows, stored, compared_session, missing_sessions):
-    """The session before the inferred one is not stored: compare with the newest stored earlier session."""
+def _compare_against_stored_previous(
+    rows: Sequence[Mapping[str, Any]],
+    stored: Mapping[str, Mapping[str, Any]],
+) -> tuple[int, int, int]:
+    """Compare incoming own balances against stored previous balances when stored carries them."""
+    matched = mismatched = uncomparable = 0
+    for row in rows:
+        prev = stored.get(str(row.get("symbol") or "").strip().upper())
+        if prev is None:
+            continue
+        rm = _numeric_balance(row.get("margin_balance"))
+        pm = _numeric_balance(prev.get("margin_previous_balance"))
+        rs = _numeric_balance(row.get("short_balance"))
+        ps = _numeric_balance(prev.get("short_previous_balance"))
+        m_both = rm is not None and pm is not None
+        s_both = rs is not None and ps is not None
+        if not m_both and not s_both:
+            uncomparable += 1
+        elif (not m_both or rm == pm) and (not s_both or rs == ps):
+            matched += 1
+        else:
+            mismatched += 1
+    return matched, mismatched, uncomparable
+
+
+def _verify_gap_bridge(
+    connector_id,
+    inferred_session,
+    rows,
+    stored,
+    compared_session,
+    missing_sessions,
+    *,
+    earlier_sessions: Sequence[tuple[date, Mapping[str, Mapping[str, Any]]]] = (),
+):
+    """The session before the inferred one is not stored: compare with all stored earlier sessions in window."""
     label = f"{connector_id}: inferred session {inferred_session.isoformat()} vs stored {compared_session.isoformat()}"
     for kind, keys, why in (
         ("previous", ("margin_previous_balance", "short_previous_balance"), "payload is an earlier session"),
@@ -1334,7 +1413,34 @@ def _verify_gap_bridge(connector_id, inferred_session, rows, stored, compared_se
                 f"{label} (insufficient comparable numeric {kind} balances: comparable {comparable}, "
                 f"uncomparable {uncomparable}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); refusing to store"
             )
+    matched, mismatched, _ = _compare_against_stored_previous(rows, stored)
+    comparable = matched + mismatched
+    if comparable > 0 and matched and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * comparable:
+        raise ChipSessionUndecidable(
+            f"{label} (payload predates stored session: own vs stored previous matched {matched}, mismatched {mismatched}); "
+            "refusing to store"
+        )
+    for anc_session, anc_stored in earlier_sessions:
+        anc_label = f"{connector_id}: inferred session {inferred_session.isoformat()} vs stored {anc_session.isoformat()}"
+        for kind, keys, why in (
+            ("previous", ("margin_previous_balance", "short_previous_balance"), f"payload is an earlier session after {anc_session.isoformat()}"),
+            ("own", ("margin_balance", "short_balance"), f"payload repeats stored session {anc_session.isoformat()}"),
+        ):
+            m, ms, _ = _balance_match(rows, anc_stored, *keys)
+            comp = m + ms
+            if comp > 0 and m and m >= MARGIN_CHAIN_MIN_MATCH_RATIO * comp:
+                raise ChipSessionUndecidable(
+                    f"{anc_label} ({why}: {kind} balances matched {m}, mismatched {ms}); refusing to store"
+                )
+        m, ms, _ = _compare_against_stored_previous(rows, anc_stored)
+        comp = m + ms
+        if comp > 0 and m and m >= MARGIN_CHAIN_MIN_MATCH_RATIO * comp:
+            raise ChipSessionUndecidable(
+                f"{anc_label} (payload predates stored session {anc_session.isoformat()}: own vs stored previous matched {m}, mismatched {ms}); "
+                "refusing to store"
+            )
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "gap_bridged",
             "compared_session": compared_session.isoformat(),
+            "compared_sessions": [compared_session.isoformat(), *(s.isoformat() for s, _ in earlier_sessions)],
             "missing_sessions": [d.isoformat() for d in missing_sessions],
             "matched_count": 0, "mismatched_count": 0, "first_load_accepted": False}
