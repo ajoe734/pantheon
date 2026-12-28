@@ -40,18 +40,9 @@
   "blob": "430f91efba7da8c3bd9540a540d899e0af8bafd3",
   "rounds_1_9_blob": "f6a4c1d33dd03389c896737aa2d5e4ba9afc1beb"
  },
- "review_reopen_round_18": {
-  "pr": 9452,
-  "reopened_head": "f1e09475b6",
-  "reviewer": "Codex",
-  "rule": "A legacy rewrite is explained only by the day's distinct closing values and policy changes (not event totals or equal amounts). A newer read of an equal value advances the read time; the same event redelivered writes nothing. The pre-close refusal follows the read to every row that carries it, live and upgraded.",
-  "addressed": [
-   "1. AEXFDC / AEXFPC in both directions: upgraded d1 is refused.",
-   "2. APQCHB / APBCQH / APHQCB over 22 days: fresh and upgraded rows and health agree; redelivery changes nothing.",
-   "3. AHJB / AJHB / ABHJ, both directions, 20/22/23 days: d2 is refused like d1 and leaves the window at day 23."
-  ],
-  "behaviour_change": "Fresh projections now report pool health unknown while a row carried from a pre-close-only read is inside the window.",
-  "round_17": "Rule and findings are in git blob of this file at f1e09475b6."
+ "review_reopen_rounds_18_22": {
+  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_18..22.",
+  "blob": "3f3b69a9cffa3306ef0ef655483f48cc56eea153"
  },
  "parent_handback": {
   "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -353,54 +344,6 @@
   "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified.",
   "Legacy delivery order was not retained. An order that rewrote a row more often than the bound is refused; where actual delivery rewrote it less often than event-time order would, one account-only write can fit inside the difference and is not detected by revision."
  ],
- "review_reopen_round_19": {
-  "pr": 9452,
-  "reopened_head": "ec868ace10dfac9369f2cf06bcaa50780c6a6123",
-  "reviewer": "Codex",
-  "rule": "A legacy revision is explained only up to what the b9495a9d writer reaches from the inventory's own events: one per event that actually changes the row, whichever fields change together. A judgement that changes an amount uses event-time order; keeping the latest amount may also use the reversed order within a day. A later-timed close read lifts the same day's refusal.",
-  "addressed": [
-   "1. One event changing amount and policy counts once; the account-only write is kept and refused (both directions, limits missing->present and v2->v3).",
-   "2. Return-to-original amounts and policy versions, basis-only changes and pre-close-then-close sequences upgrade like a fresh projection, both directions.",
-   "3. APHEC, APHJEC and APHCEJ now match APEHC on fresh, upgraded and redelivered paths, including the carried day; a redelivered close read never lifts a later unproven bound."
-  ],
-  "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round19"
- },
- "review_reopen_round_20": {
-  "pr": 9452,
-  "reopened_head": "42a0d1e35a",
-  "reviewer": "Codex",
-  "addressed": [
-   "1. The legacy revision model now keeps resolved policy over a failed read, as the b9495a9d writer did; it matched the frozen writer's persisted revision on 600 random day sequences (40 kept as tests).",
-   "2. A read behind the kept one in ledger order (fill_count, revision) no longer replaces or clears a same-day or carried row, on live projection and on redelivery after upgrade.",
-   "3. When the stored amount already equals the latest inventoried read, every delivery order of that day's events is searched for the stored revision."
-  ],
-  "residual": "A legacy row ending on an earlier amount after more writes than in-order delivery gives stays refused: inventory reads delivered out of order and an account-only read produce the same row, so the latest value cannot be proven.",
-  "added_state": "_pool_risk_account_order: one [fill_count, ledger_revision] per summary; _measurement_order: the same pair per retained row (<=400 rows per pool, about 40 bytes each). No new writer, table or job."
- },
- "review_reopen_round_21": {
-  "pr": 9452,
-  "reopened_head": "16668759ac",
-  "reviewer": "Codex",
-  "addressed": [
-   "1. A read behind the ledger's order is kept only as a legacy-writer record: it neither closes a day nor dates its reading, so a pre-close day stays refused (amount, equal value and fill_count, with and without a carried day).",
-   "2. Ledger order (fill_count, revision) is compared before observation time in live rows, upsert, pre-close reads and backfill; the previous revision comes from the kept reading, not the already-updated book. Rows showing an adopted reading keep its order after upgrade.",
-   "3. The bounded revision search stops at the required revision and keeps what it proved when it reaches the bound; the bound is unchanged.",
-   "4. _pool_risk_account_order, _measurement_order and the pre-close ledger_revision are in runtime_budget and manifest_suggested_entries."
-  ],
-  "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round21 (27 cases fail on 16668759ac)"
- },
- "review_reopen_round_22": {
-  "pr": 9452,
-  "reopened_head": "95be57c938",
-  "reviewer": "Codex",
-  "addressed": [
-   "1. A day whose reads the ledger all refused carries the adopted source's order, time and provability instead of being judged as a new source.",
-   "2. [fill_count, null] is kept for account, row, pre-close and carried order, so a lower-fill read cannot pass on time alone.",
-   "3. Ledger counters are bounded by _MAX_LEDGER_COUNT before any pool-risk field stores them."
-  ],
-  "residual": "A refused-only day built from plain heartbeats is outside the event inventory, so the upgrade may refuse it where a fresh replay is known. The ledger_book copy of account_facts written by runtime_summary.py predates this task and is not bounded here.",
-  "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round22"
- },
  "review_reopen_round_23": {
   "pr": 9452,
   "reopened_head": "72fb80f7aee05ed3c964d4e79212af489d478b44",
