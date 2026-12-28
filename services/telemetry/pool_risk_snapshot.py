@@ -2311,6 +2311,12 @@ def _build_verified_replay_plan(
     close_event_days: set[tuple[str, str]] = set()
     account_order_by_day: dict[tuple[str, str], list[Any]] = {}  # ledger order of the day's adopted reading
     b_lfc: dict[str, int] = {}
+    # Reads refused for their counters: no amount they carry is proven, and none is adopted.
+    b_unbounded: dict[str, bool] = {}
+    unbounded_by_day: dict[str, dict[str, bool]] = {}
+    unbounded_pairs: dict[str, set[tuple[float, float]]] = {}
+    first_unbounded_day: dict[str, str] = {}
+    refused_reads: set[int] = set()  # id() of events whose read the ledger's order refused
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
 
@@ -2421,7 +2427,14 @@ def _build_verified_replay_plan(
                     )
                 init_cash = _finite(raw_acc.get("initial_cash"))
                 cash = _finite(raw_acc.get("cash"))
-                raw_fc = None if _unbounded_counters(raw_acc) else raw_acc.get("fill_count")
+                raw_fc = raw_acc.get("fill_count")
+                if _unbounded_counters(raw_acc):
+                    raw_fc = None
+                    b_unbounded[bid] = True
+                    first_unbounded_day.setdefault(bid, obs_iso)
+                    pair = _account_pair(raw_acc)
+                    if pair is not None:
+                        unbounded_pairs.setdefault(bid, set()).add(pair)
                 if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
                     b_lfc[bid] = max(b_lfc.get(bid, -1), raw_fc)
                     if raw_fc == 0:
@@ -2436,6 +2449,8 @@ def _build_verified_replay_plan(
                     b_has_idle_val[bid] = True
                     raw_rev = raw_acc.get("ledger_revision")
                     inc_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+                    prev_obs = b_account_obs.get(bid)
+                    prev_order = [(b_account.get(bid) or {}).get("fill_count"), b_account_rev.get(bid)]
                     new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                         b_account.get(bid),
                         b_account_obs.get(bid),
@@ -2450,13 +2465,16 @@ def _build_verified_replay_plan(
                     b_account[bid] = new_acc
                     if new_obs is not None:
                         b_account_obs[bid] = new_obs
-                    if new_rev is not None:
-                        b_account_rev[bid] = new_rev
+                    b_account_rev[bid] = new_rev  # an adopted read without a revision never borrows one
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
                     account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
                     # A read behind the ledger's order was still written by the legacy writer, but it
                     # neither closes a day nor dates its reading.
                     adopted = accepted and new_obs == _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+                    if adopted:
+                        b_unbounded[bid] = False
+                    elif _ts_compare(created_at, prev_obs) == 1 and _ledger_order_older([raw_fc, inc_rev], prev_order):
+                        refused_reads.add(id(ev))
                     if closes_own_day:
                         (close_reads if adopted else stale_closes).setdefault((bid, obs_iso), set()).add(
                             (init_cash, cash)
@@ -2483,7 +2501,14 @@ def _build_verified_replay_plan(
                     )
                 init_cash = _finite(raw_acc.get("initial_cash"))
                 cash = _finite(raw_acc.get("cash"))
-                raw_fc = None if _unbounded_counters(raw_acc) else raw_acc.get("fill_count")
+                raw_fc = raw_acc.get("fill_count")
+                if _unbounded_counters(raw_acc):
+                    raw_fc = None
+                    b_unbounded[bid] = True
+                    first_unbounded_day.setdefault(bid, obs_iso)
+                    pair = _account_pair(raw_acc)
+                    if pair is not None:
+                        unbounded_pairs.setdefault(bid, set()).add(pair)
                 if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
                     b_lfc[bid] = max(b_lfc.get(bid, -1), raw_fc)
                     if raw_fc == 0:
@@ -2498,6 +2523,8 @@ def _build_verified_replay_plan(
                     b_has_idle_val[bid] = True
                     raw_rev = raw_acc.get("ledger_revision")
                     inc_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+                    prev_obs = b_account_obs.get(bid)
+                    prev_order = [(b_account.get(bid) or {}).get("fill_count"), b_account_rev.get(bid)]
                     new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                         b_account.get(bid),
                         b_account_obs.get(bid),
@@ -2512,13 +2539,16 @@ def _build_verified_replay_plan(
                     b_account[bid] = new_acc
                     if new_obs is not None:
                         b_account_obs[bid] = new_obs
-                    if new_rev is not None:
-                        b_account_rev[bid] = new_rev
+                    b_account_rev[bid] = new_rev  # an adopted read without a revision never borrows one
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
                     account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
                     # A read behind the ledger's order was still written by the legacy writer, but it
                     # neither closes a day nor dates its reading.
                     adopted = accepted and new_obs == _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+                    if adopted:
+                        b_unbounded[bid] = False
+                    elif _ts_compare(created_at, prev_obs) == 1 and _ledger_order_older([raw_fc, inc_rev], prev_order):
+                        refused_reads.add(id(ev))
                     if closes_own_day:
                         (close_reads if adopted else stale_closes).setdefault((bid, obs_iso), set()).add(
                             (init_cash, cash)
@@ -2532,6 +2562,7 @@ def _build_verified_replay_plan(
         else:
             continue
 
+        unbounded_by_day.setdefault(bid, {})[obs_iso] = b_unbounded.get(bid, False)
         st = day_state.setdefault(
             (bid, obs_iso),
             {
@@ -2939,6 +2970,10 @@ def _build_verified_replay_plan(
         "account_order_by_day": account_order_by_day,
         "carried_days": carried_days,
         "b_account_rev": b_account_rev,
+        "unbounded_by_day": unbounded_by_day,
+        "unbounded_pairs": unbounded_pairs,
+        "first_unbounded_day": first_unbounded_day,
+        "refused_reads": refused_reads,
         "close_event_days": close_event_days,
         "legacy_revisions": _legacy_row_revisions(sorted_events),
     }
@@ -3027,6 +3062,31 @@ def _unbounded_counters(facts: Any) -> bool:
         isinstance(facts.get(k), int) and abs(facts[k]) > _MAX_LEDGER_COUNT
         for k in ("fill_count", "ledger_revision")
     )
+
+
+def _bounded_book(book: Any) -> Optional[Mapping[str, Any]]:
+    """The retained ledger book, unless its counters are too long for it to prove any amount."""
+    if not isinstance(book, Mapping) or _unbounded_counters(book.get("account_facts")):
+        return None
+    revision = book.get("revision")
+    return None if isinstance(revision, int) and abs(revision) > _MAX_LEDGER_COUNT else book
+
+
+def _drop_unbounded_account(current: dict[str, Any]) -> bool:
+    """Isolate account state a legacy writer stored with counters no later read could be ordered after."""
+    if not _unbounded_counters(current.get(ACCOUNT_KEY)):
+        return False
+    for key in (ACCOUNT_KEY, ACCOUNT_ORDER_KEY, ACCOUNT_OBSERVED_AT_KEY):
+        current.pop(key, None)
+    current[ACCOUNT_UNVERIFIED_KEY] = True
+    return True
+
+
+def _unbounded_at(plan: Mapping[str, Any], bid: str, day_iso: str) -> bool:
+    """True when the last account read by the end of ``day_iso`` was refused for its counters."""
+    days = plan["unbounded_by_day"].get(bid) or {}
+    last = max((d for d in days if d <= day_iso), default=None)
+    return last is not None and days[last]
 
 
 def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
@@ -3200,7 +3260,21 @@ def _judge_stored_measurement(
         return None
     latest = _account_pair(acc_days[source])
     latest_at = plan["account_obs_by_day"].get((bid, source))
-    if isinstance(ledger_book, Mapping) and ledger_book.get("binding_id") == bid:
+    first_unbounded = plan["first_unbounded_day"].get(bid)
+    if not account_probe and first_unbounded is not None and day_iso >= first_unbounded:
+        if _unbounded_at(plan, bid, day_iso):
+            doubted_days.add((bid, day_iso))
+            return latest, False, latest_at, latest[1]
+        # A legacy writer holding an unbounded fill count rejected every later read, so the day's own
+        # adopted close replaces the amount that refused source left behind.
+        if (
+            source == day_iso
+            and latest in (plan["close_reads"].get((bid, day_iso)) or ())
+            and (stored == latest or stored in (plan["unbounded_pairs"].get(bid) or ()))
+        ):
+            return latest, True, latest_at, latest[1]
+    ledger_book = _bounded_book(ledger_book)
+    if ledger_book is not None and ledger_book.get("binding_id") == bid:
         book = _account_pair(ledger_book.get("account_facts"))
         book_at = ledger_book.get("event_time")
         book_day = _taipei_date(book_at)
@@ -3231,6 +3305,8 @@ def _judge_stored_measurement(
         # close, with no more revisions than those reads and policy changes can account for.
         explained = rewrites_explained
         superseded = stored in closing or stored in (plan["stale_closes"].get((bid, day_iso)) or ())
+        # With no adopted read of its own, a day's refused read is only what the legacy writer left.
+        superseded = superseded or ((bid, day_iso) in plan["carried_days"] and stored in (reads.get((bid, day_iso)) or ()))
     else:  # carried forward: only a read that could have closed the source day can have been kept
         explained = rewrites_explained and (bid, source) not in doubted_days
         superseded = any(stored in (plan[k].get((bid, source)) or ()) for k in ("close_reads", "stale_closes"))
@@ -3305,6 +3381,7 @@ def _measurement_superseded(
     old, new = _account_pair(stored), _account_pair(replayed)
     if old is None or old == new:
         return True
+    ledger_book = _bounded_book(ledger_book)
     if not isinstance(ledger_book, Mapping) or ledger_book.get("binding_id") != bid:
         return False
     if new is None or _account_pair(ledger_book.get("account_facts")) != new:
@@ -3716,6 +3793,8 @@ def _reconcile_rows_from_events(
                 take = judged[0] == _account_pair(replay_acc)
         elif not take and not skip_account_sync:
             take = _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
+        if _unbounded_at(plan, cur_binding, "9999-12-31"):
+            take, proven = True, False
         if take:
             if cur_acc != replay_acc:
                 current[ACCOUNT_KEY] = replay_acc
@@ -3737,7 +3816,11 @@ def _reconcile_rows_from_events(
         for ev in events:
             meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
             bid = str(ev.get("binding_id") or meta.get("runtime_binding_id") or "").strip()
-            if bid == cur_binding and ev.get("event_type") in ("runtime_state_snapshot", "heartbeat"):
+            if (
+                bid == cur_binding
+                and ev.get("event_type") in ("runtime_state_snapshot", "heartbeat")
+                and id(ev) not in plan["refused_reads"]
+            ):
                 facts = meta.get("account_facts")
                 if _remember_preclose_read(current, ev.get("created_at"), facts, holidays):
                     changed = True
@@ -3776,6 +3859,14 @@ def _reconcile_rows_from_events(
         ):
             refused = _refuse_row(row, max(cash for _, cash in pairs)) or refused
     refused = _refuse_preclose_closes(current, judged_rows, pool_str, holidays) or refused
+    for row in judged_rows:
+        if (
+            str(row.get("pool_id") or "").strip() == pool_str
+            and int(row.get("_rank", 0)) == 1
+            and row.get("equity_basis") == "flat_cash_ledger"
+            and _unbounded_at(plan, str(row.get("_runtime_binding_id") or ""), str(row.get("as_of") or ""))
+        ):
+            refused = _refuse_row(row, _finite(row.get("equity")) or 0.0) or refused
     if refused:
         pool_rows = [r for r in judged_rows if str(r.get("pool_id") or "").strip() == pool_str]
         others = [r for r in judged_rows if str(r.get("pool_id") or "").strip() != pool_str]
@@ -3907,6 +3998,7 @@ def record_replayed_ladder_events(
     if not pool_id:
         return False
     preserved = preserve_stored_policy_evidence(current, pool_id=pool_id)
+    preserved = _drop_unbounded_account(current) or preserved
     pool_str, store, entry, existed = _ladder_evidence_entry(current, pool_id)
     if pool_str is None:
         return preserved
@@ -5197,6 +5289,7 @@ def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observatio
 def _apply_event(current, event, *, observation, metadata) -> None:
     if str(current.get("deployment_stage") or "").lower() != "paper":
         return
+    _drop_unbounded_account(current)
     pool_id = current.get("capital_pool_id")
     runtime_binding_id = _current_runtime_binding_id(current)
     bounded_binding_id = (
@@ -5321,7 +5414,18 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             basis_name = "runtime_state_snapshot" if event_type == "runtime_state_snapshot" else "last_valuation_event"
             policy_accepted = _store_policy(current, raw_policy, basis_name, event.get("created_at"))
 
-    preclose_read = event_acc is not None and not out_of_order and bool(pool_id) and event_acc["fill_count"] > 0 and _remember_preclose_read(
+    refused_read = out_of_order
+    if event_acc is not None and pool_id and not refused_read:
+        # A redelivery arrives after newer state: judge it against the reading its own day already shows.
+        shown, shown_at = _account_from_rows(
+            rows, str(pool_id), event_acc.get("as_of") or "", bounded_binding_id, event_acc["fill_count"]
+        )
+        refused_read = bool(
+            shown and shown.get("_order")
+            and _ts_compare(event.get("created_at"), shown_at) == 1
+            and _ledger_order_older(event_order, shown["_order"])
+        )
+    preclose_read = event_acc is not None and not refused_read and bool(pool_id) and event_acc["fill_count"] > 0 and _remember_preclose_read(
         current, event.get("created_at"), {**event_acc, "ledger_revision": event_order[1]}, holidays
     )
 

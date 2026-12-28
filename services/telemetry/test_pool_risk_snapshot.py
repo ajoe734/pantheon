@@ -7660,3 +7660,109 @@ def test_round22_order_without_revision_survives_a_carried_day(tmp_path, carry_h
     for served in (fresh, upgraded, _r21_redeliver(path, rt, [c])):
         row = _r18_row(served, days[2])
         assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
+
+
+_R23_HUGE = [("fill_count", 2**63), ("fill_count", 10**50), ("ledger_revision", 2**63)]
+
+
+def _r23_read(rt, day, hour, cash, key, fills, revision):
+    ev = _r21_read(rt, day, hour, cash, key, fills=fills)
+    facts = ev["metadata"]["account_facts"]
+    if revision is None:
+        facts.pop("ledger_revision", None)
+    else:
+        facts["ledger_revision"] = revision
+    return ev
+
+
+def _r23_tail(rt, days, start, fills):
+    return [_r23_read(rt, day, "06", 100000.0, f"d{i}", fills, 20 + i)
+            for i, day in enumerate(days[start:], start=start)]
+
+
+def _r23_assert_parity(tmp_path, monkeypatch, seq, rt, redeliver, last_day):
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    stored = upgraded.get("_pool_risk_account_facts") or {}
+    assert 0 <= stored.get("fill_count", 0) <= 2**63 - 1
+    for served in (upgraded, _r21_redeliver(path, rt, redeliver)):
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+    expected = ("failed", 1) if _r15_health(fresh)["status"] == "unknown" else ("passed", 0)
+    _r19_probes(monkeypatch, fresh, upgraded, last_day, *expected)
+    return fresh
+
+
+@pytest.mark.parametrize("shape", ["alone", "after_good", "before_good", "preclose_before_good"])
+@pytest.mark.parametrize("cash", [93500.0, 100000.0])
+@pytest.mark.parametrize("field,value", _R23_HUGE)
+def test_round23_unbounded_source_is_isolated_on_upgrade(tmp_path, monkeypatch, field, value, cash, shape):
+    """R23 finding 1: a read refused for its counters proves no amount, and recovery matches fresh."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r23f1-{field}-{len(str(value))}-{int(cash)}-{shape}"
+    huge = _r23_read(rt, days[1], "04" if shape == "preclose_before_good" else "06", cash, "h", 1, 20)
+    huge["metadata"]["account_facts"][field] = value
+    good_hour = {"after_good": "04", "before_good": "07", "preclose_before_good": "06"}.get(shape)
+    day1 = [huge]
+    if good_hour:
+        good = _r23_read(rt, days[1], good_hour, 100000.0, "g", 1, 21)
+        day1 = [good, huge] if shape == "after_good" else [huge, good]
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), *day1, *_r23_tail(rt, days, 2, 1)]
+    _r23_assert_parity(tmp_path, monkeypatch, seq, rt, [huge], days[-1])
+
+
+@pytest.mark.parametrize("carrier", ["snapshot", "heartbeat"])
+@pytest.mark.parametrize("first,second", [(100000.0, 93500.0), (93500.0, 100000.0)])
+def test_round23_adopted_read_without_revision_borrows_none(tmp_path, monkeypatch, first, second, carrier):
+    """R23 finding 2: the order after a revision-less read is [fills, None], not the older revision."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r23f2-{int(first)}-{carrier}"
+    b = _r23_read(rt, days[1], "06", first, "b", 2, None)
+    c = _r23_read(rt, days[1], "07", second, "c", 2, 9)
+    if carrier == "heartbeat":
+        heartbeats = [_r22_heartbeat(ev) for ev in (b, c)]
+        for hb, ev in zip(heartbeats, (b, c)):
+            hb["metadata"]["risk_policy_facts"] = ev["metadata"]["risk_policy_facts"]
+        b, c = heartbeats
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), b, c, *_r23_tail(rt, days, 2, 2)]
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, [b, c], days[-1])
+    assert _r18_row(fresh, days[1])["equity"] == second
+
+
+@pytest.mark.parametrize("close", ["stale", "no_account"])
+@pytest.mark.parametrize("fills", [2, 1])
+def test_round23_refused_preclose_read_is_not_restored(tmp_path, monkeypatch, fills, close):
+    """R23 finding 3: a pre-close read the ledger refused never becomes the day's pre-close record."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r23f3-{fills}-{close}"
+    b = _r23_read(rt, days[1], "06", 93500.0, "b", 2, 20)
+    early = _r23_read(rt, days[2], "04", 100000.0, "e", fills, 19)
+    late = (
+        _r23_read(rt, days[2], "06", 100000.0, "l", fills, 19)
+        if close == "stale" else _r11_plain_hb(rt, days[2], "06", f"{rt}-l")
+    )
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), b, early, late, *_r23_tail(rt, days, 3, 2)]
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, [early], days[-1])
+    row = _r18_row(fresh, days[2])
+    assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
+
+
+@pytest.mark.parametrize("where", ["then_heartbeat", "last"])
+@pytest.mark.parametrize("cash", [93500.0, 100000.0])
+@pytest.mark.parametrize("field,value", _R23_HUGE)
+def test_round23_unbounded_source_across_days(tmp_path, monkeypatch, field, value, cash, where):
+    """R23 finding 1: a carried day and a trailing refused read agree with a fresh replay."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r23f1x-{field}-{len(str(value))}-{int(cash)}-{where}"
+    at = 1 if where == "then_heartbeat" else 19
+    huge = _r23_read(rt, days[at], "06", cash, "h", 1, 20 + at)
+    huge["metadata"]["account_facts"][field] = value
+    rest = [] if where == "last" else [
+        _r11_plain_hb(rt, days[2], "06", f"{rt}-d2"), *_r23_tail(rt, days, 3, 1),
+    ]
+    seq = [
+        _r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10),
+        *(_r23_tail(rt, days[:19], 1, 1) if where == "last" else []),
+        huge, *rest,
+    ]
+    _r23_assert_parity(tmp_path, monkeypatch, seq, rt, [huge], days[-1])
