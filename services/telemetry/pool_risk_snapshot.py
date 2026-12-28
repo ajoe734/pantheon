@@ -2084,6 +2084,73 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return None
 
 
+def _legacy_row_revisions(events: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], dict[str, int]]:
+    """Highest revision the inventory's own events can give each day's pre-upgrade flat row.
+
+    Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order`` also follows each
+    day in reverse; only a judgement that replaces no amount may rely on it.
+    """
+    in_order = _simulate_legacy_revisions(events)
+    days_reversed = sorted(reversed(events), key=lambda ev: str(_taipei_date(ev.get("created_at")) or ""))
+    backward = _simulate_legacy_revisions(days_reversed)
+    return in_order, {day: max(count, backward.get(day, 1)) for day, count in in_order.items()}
+
+
+def _simulate_legacy_revisions(events: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Row revisions the b9495a9d writer reaches when ``events`` arrive in this order.
+
+    Only an event after the close writes its day's row, and the revision moves only when that write
+    changes the row, whichever fields change together.
+    """
+    account: Optional[tuple[float, float]] = None
+    fill_count = -1
+    policy: Optional[tuple[Any, ...]] = None  # resolved row fields
+    unresolved: Optional[str] = None
+    resolved_day = unavail_day = None
+    last: dict[str, Any] = {}
+    revisions: dict[str, int] = {}
+    for ev in events:
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        ev_type = str(ev.get("event_type") or "")
+        day = _taipei_date(ev.get("created_at"))
+        if day is None:
+            continue
+        failed = None
+        raw = meta.get("risk_policy_facts")
+        if isinstance(raw, Mapping) and ev_type in ("runtime_state_snapshot", "heartbeat", "pnl_snapshot"):
+            if raw.get("unavailable_reason") and not raw.get("risk_policy_digest"):
+                failed = str(raw["unavailable_reason"])
+                unresolved, unavail_day = failed, day
+            elif raw.get("risk_policy_digest"):
+                limits = (_finite(raw.get(k)) for k in ("gross_limit", "drawdown_risk_off", "drawdown_warn"))
+                policy = (
+                    *(raw.get(k) for k in ("risk_policy_id", "risk_policy_version", "risk_policy_digest")),
+                    "runtime_state_snapshot" if ev_type == "runtime_state_snapshot" else "last_valuation_event",
+                    *(v if v is not None and v > 0 else None for v in limits),
+                )
+                resolved_day = max(day, resolved_day or day)
+        acc = meta.get("account_facts")
+        if ev_type in ("runtime_state_snapshot", "heartbeat") and _account_pair(acc) is not None:
+            fc = acc.get("fill_count")
+            if isinstance(fc, int) and not isinstance(fc, bool) and fc >= max(fill_count, 0):
+                account, fill_count = _account_pair(acc), fc
+        if account is None or _taipei_day_after_close(ev.get("created_at")) != day:
+            continue
+        if policy is None:
+            state = (account, unresolved)
+        elif resolved_day != day and (unavail_day == day or failed):
+            state = (account, unresolved)
+        else:
+            state = (account, policy)
+        iso = day.isoformat()
+        if iso not in last:
+            revisions[iso] = 1
+        elif last[iso] != state:
+            revisions[iso] += 1
+        last[iso] = state
+    return revisions
+
+
 def _build_verified_replay_plan(
     current: Mapping[str, Any],
     pool_str: str,
@@ -2167,7 +2234,6 @@ def _build_verified_replay_plan(
     account_obs_by_day: dict[tuple[str, str], Any] = {}
     close_reads: dict[tuple[str, str], set[tuple[float, float]]] = {}
     close_event_days: set[tuple[str, str]] = set()
-    close_policies: dict[tuple[str, str], set[str]] = {}
     b_lfc: dict[str, int] = {}
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
@@ -2219,14 +2285,6 @@ def _build_verified_replay_plan(
         closes_own_day = _taipei_day_after_close(created_at) == obs_day
         if closes_own_day and ev_type in ("runtime_state_snapshot", "heartbeat"):
             close_event_days.add((bid, obs_iso))
-        closed_day = _taipei_day_after_close(created_at)
-        closed_policy = meta.get("risk_policy_facts")
-        if closed_day is not None and isinstance(closed_policy, Mapping):
-            close_policies.setdefault((bid, closed_day.isoformat()), set()).add(
-                json.dumps(closed_policy, sort_keys=True, default=str)
-            )
-        elif closes_own_day:
-            close_policies.setdefault((bid, obs_iso), set()).add("")  # a close without policy facts
         if sim_active_bid is None:
             sim_active_bid = bid
         elif bid != sim_active_bid:
@@ -2775,7 +2833,7 @@ def _build_verified_replay_plan(
         "account_obs_by_day": account_obs_by_day,
         "close_reads": close_reads,
         "close_event_days": close_event_days,
-        "close_policies": close_policies,
+        "legacy_revisions": _legacy_row_revisions(sorted_events),
     }
 
 
@@ -3018,15 +3076,11 @@ def _judge_stored_measurement(
         ):
             return book, True, book_at, book[1]
     reads = plan["account_reads"]
-    # Legacy revisions count the rewrites of this row. Only the day's distinct closing values and
-    # policy changes (of any binding, as the row is per pool) explain them; repeats explain nothing.
-    values = {p for (_, d), found in plan["close_reads"].items() if d == day_iso for p in found}
-    policies = {p for (_, d), found in plan["close_policies"].items() if d == day_iso for p in found}
-    # A close without policy facts inherits the limits in force, so it is a policy change of its
-    # own only beside a read that did not resolve them.
-    if all(json.loads(p).get("drawdown_risk_off") is not None for p in policies - {""}):
-        policies.discard("")
-    rewrites_explained = int(row.get("revision") or 1) <= max(1, len(values)) + max(0, len(policies) - 1)
+    # A legacy revision beyond what the inventory's events can produce is a write it does not hold.
+    # Equal amounts cannot tell that write's reading from an inventoried one, so nothing replaces it.
+    in_order, any_order = plan["legacy_revisions"]
+    bound = (any_order if stored == latest else in_order).get(day_iso, 1)
+    rewrites_explained = int(row.get("revision") or 1) <= bound
     closing = plan["close_reads"].get((bid, day_iso)) or ()
     if account_probe:  # ACCOUNT_KEY is not a row: it has no close and no revision
         explained = (bid, source) not in doubted_days
@@ -5009,6 +5063,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     rows: list[dict[str, Any]] = [dict(r) for r in current.get(ROWS_KEY) or []]
     holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
     holidays_before = set(holidays)
+    prior_read_at = {(str(r.get("pool_id") or "").strip(), r.get("as_of")): r.get("_measurement_observed_at") for r in rows}
     outcomes: list[tuple[str, str]] = []
     if pool_id and _is_summary_pre_upgrade_unverified(current, pool_str):
         for r in rows:
@@ -5485,6 +5540,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         if ev_mobs is not None:
             cur_binding_marker = {"_runtime_binding_id": runtime_binding_id} if runtime_binding_id else {}
             acc_as_of = event_acc["as_of"]
+            closed = _taipei_day_after_close(event.get("created_at"))
+            own_close = closed is not None and closed.isoformat() == acc_as_of
             pool_str_acc = str(pool_id).strip()
             for r in rows:
                 if (
@@ -5496,9 +5553,12 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     continue
                 r_day = r.get("as_of")
                 r_mobs = r.get("_measurement_observed_at")
+                if own_close and r_day == acc_as_of and r.get("measurement_unverified"):
+                    # upsert may already have advanced the row's time to this read's own.
+                    r_mobs = prior_read_at.get((pool_str_acc, r_day), r_mobs)
                 if (
                     isinstance(r_day, str)
-                    and (r_day > acc_as_of or (preclose_read and r_day == acc_as_of))
+                    and (r_day > acc_as_of or ((preclose_read or own_close) and r_day == acc_as_of))
                     and r_mobs is not None
                     and _ts_compare(r_mobs, ev_mobs) == -1
                 ):

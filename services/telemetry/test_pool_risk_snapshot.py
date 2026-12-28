@@ -7150,3 +7150,132 @@ def test_round18_refusal_follows_the_read_to_the_day_that_carries_it(
             monkeypatch, pool_policy, pool_policy.load_policy(), _load_daily_check(), _load_parent_acceptance_check(),
             fresh, upgraded, days[-1], expected_verdict="failed", expected_code=1,
         )
+
+
+def _r19_events(rt, days, spec):
+    """d1 reads from ``spec`` = (hour, cash, version, limits, kind); kind: idle | hb (policy only) | x (account only)."""
+    out = []
+    for n, (hour, cash, version, limits, kind) in enumerate(spec):
+        ev = _r12_idle(rt, 1, days[1], hour, cash, event_id=f"{rt}-r{n}")
+        policy = ev["metadata"]["risk_policy_facts"]
+        policy.update(risk_policy_version=version, risk_policy_digest=version[0] * 64)
+        if not limits:
+            policy.update(drawdown_risk_off=None, drawdown_warn=None)
+        if kind == "x":
+            ev = _r12_account_only_heartbeat(rt, days[1], hour, cash)
+        elif kind == "hb":
+            hb = _r11_plain_hb(rt, days[1], hour, f"{rt}-r{n}")
+            hb["metadata"]["risk_policy_facts"] = copy.deepcopy(policy)
+            ev = hb
+        out.append(ev)
+    return out
+
+
+def _r19_probes(monkeypatch, fresh, upgraded, day, verdict, code):
+    pool_policy = _pool_health_module()
+    _r9_assert_parity(
+        monkeypatch, pool_policy, pool_policy.load_policy(), _load_daily_check(), _load_parent_acceptance_check(),
+        fresh, upgraded, day, expected_verdict=verdict, expected_code=code,
+    )
+
+
+def _r19_run(tmp_path, name, spec, base):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r19-{name}-{int(base)}"
+    reads = _r19_events(rt, days, spec)
+    seq = [_r12_idle(rt, 0, days[0], cash=base), *reads, *_r16_days(rt, days, 2, base)]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for ev in _r8_reader_events(reads):
+        store.project_event(copy.deepcopy(ev))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    return days, fresh, upgraded, redelivered
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("first,later", [(("3.0", False), "3.0"), (("2.0", True), "3.0")])
+def test_round19_one_event_changing_amount_and_policy_explains_one_rewrite(tmp_path, odd, base, first, later):
+    """R19 finding 1: the account-only read X is the third write; two inventoried events cannot cover it."""
+    spec = [("06", odd, *first, "idle"), ("07", base, later, True, "idle"), ("09", odd, later, True, "x")]
+    days, fresh, upgraded, redelivered = _r19_run(tmp_path, f"f1-{first[0]}", spec, base)
+    assert _r18_row(fresh, days[1])["equity"] == odd
+    for served in (upgraded, redelivered):
+        assert _r18_row(served, days[1])["equity"] == odd
+        assert _r18_row(served, days[1])["drawdown_utilisation"] is None
+        assert _r15_health(served)["status"] == "unknown"
+
+
+_R19_LEGITIMATE = {
+    "amount-returns": lambda odd, base: [("06", base, "3.0", True, "idle"), ("07", odd, "3.0", True, "idle"),
+                                         ("08", base, "3.0", True, "idle")],
+    "policy-returns": lambda odd, base: [("06", base, "3.0", True, "idle"), ("07", base, "2.0", True, "idle"),
+                                         ("08", base, "3.0", True, "idle")],
+    "basis": lambda odd, base: [("06", base, "3.0", True, "idle"), ("07", base, "3.0", True, "hb")],
+    "preclose-basis": lambda odd, base: [("03", base, "3.0", True, "idle"), ("06", base, "3.0", True, "idle"),
+                                         ("07", base, "3.0", True, "hb")],
+}
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("case", list(_R19_LEGITIMATE))
+def test_round19_inventoried_rewrites_upgrade_like_a_fresh_projection(tmp_path, monkeypatch, odd, base, case):
+    """R19 finding 2: every legacy write is an inventoried event, so nothing is refused."""
+    days, fresh, upgraded, redelivered = _r19_run(tmp_path, case, _R19_LEGITIMATE[case](odd, base), base)
+    assert _r15_health(fresh)["status"] == "known"
+    for served in (upgraded, redelivered):
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("name", ["APEHC", "APHEC", "APHJEC", "APHCEJ"])
+def test_round19_close_read_lifts_a_preclose_refusal_in_any_order(tmp_path, monkeypatch, name, odd, base):
+    """R19 finding 3: H (no account) before E leaves d1 pre-close only until E's close read arrives."""
+    rt, days, seq, events = _r18_case(name, 20, base, base)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for key in "PEH":
+        if key in name:
+            store.project_event(copy.deepcopy(events[key]))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    for served in (fresh, upgraded, redelivered):
+        _r16_assert_served(served, days, [base] * 20)
+    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
+
+
+def test_round19_close_read_redelivered_never_lifts_a_later_unproven_bound(tmp_path):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    spec = [("06", 93500.0, "3.0", False, "idle"), ("07", 100000.0, "3.0", True, "idle"),
+            ("09", 93500.0, "3.0", True, "x")]
+    rt = "rt-r19-bound"
+    reads = _r19_events(rt, days, spec)
+    seq = [_r12_idle(rt, 0, days[0]), *reads, *_r16_days(rt, days, 2, 100000.0)]
+    path, _ = _r12_upgrade_twice(tmp_path, seq, rt)
+    for _ in range(2):
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        for ev in reads[:2]:
+            store.project_event(copy.deepcopy(ev))
+        assert _r18_row(store.get(rt, tenant_id="tenant-dev"), days[1])["drawdown_utilisation"] is None
+        store.close()
+
+
+def test_round19_reverse_delivery_allowance_never_authorises_an_amount_change(tmp_path):
+    """Reversed delivery would add a third write here; the account-only X must not borrow it."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r19-slack"
+    reads = _r19_events(rt, days, [
+        ("06", 93500.0, "3.0", True, "idle"), ("07", 93500.0, "3.0", True, "idle"),
+        ("08", 100000.0, "3.0", True, "idle"), ("09", 93500.0, "3.0", True, "x"),
+    ])
+    reads[0]["metadata"]["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+    for ev in reads[1:3]:
+        ev["metadata"].pop("risk_policy_facts")
+    seq = [_r12_idle(rt, 0, days[0]), *reads, *_r16_days(rt, days, 2, 100000.0)]
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert _r18_row(upgraded, days[1])["equity"] == 93500.0
+    assert _r18_row(upgraded, days[1])["drawdown_utilisation"] is None

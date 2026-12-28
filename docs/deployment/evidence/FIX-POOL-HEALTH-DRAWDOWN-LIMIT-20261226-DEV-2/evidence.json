@@ -68,7 +68,7 @@
   {
    "name": "telemetry_policy_acceptance",
    "command": "python -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_runtime_summary*.py services/telemetry/test_pool*.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-   "result": "exit 0: 835 passed, 3 skipped, 246 subtests passed in 254.47s (local, offline, after merging origin/dev)"
+   "result": "exit 0: 857 passed, 3 skipped, 246 subtests passed in 280.10s (local, offline, round 19 tree)"
   }
  ],
  "runtime_budget": {
@@ -242,6 +242,19 @@
   "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
   "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
   "Persisted rows carry no observation time and account-only heartbeats are outside the #9448 inventory. Unprovable days therefore differ from a fresh replay by being unknown, not by value parity.",
-  "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified."
- ]
+  "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified.",
+  "Legacy delivery order was not retained. An order that rewrote a row more often than the bound is refused; where actual delivery rewrote it less often than event-time order would, one account-only write can fit inside the difference and is not detected by revision."
+ ],
+ "review_reopen_round_19": {
+  "pr": 9452,
+  "reopened_head": "ec868ace10dfac9369f2cf06bcaa50780c6a6123",
+  "reviewer": "Codex",
+  "rule": "A legacy revision is explained only up to what the b9495a9d writer reaches from the inventory's own events: one per event that actually changes the row, whichever fields change together. A judgement that changes an amount uses event-time order; keeping the latest amount may also use the reversed order within a day. A later-timed close read lifts the same day's refusal.",
+  "addressed": [
+   "1. One event changing amount and policy counts once; the account-only write is kept and refused (both directions, limits missing->present and v2->v3).",
+   "2. Return-to-original amounts and policy versions, basis-only changes and pre-close-then-close sequences upgrade like a fresh projection, both directions.",
+   "3. APHEC, APHJEC and APHCEJ now match APEHC on fresh, upgraded and redelivered paths, including the carried day; a redelivered close read never lifts a later unproven bound."
+  ],
+  "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round19"
+ }
 }
