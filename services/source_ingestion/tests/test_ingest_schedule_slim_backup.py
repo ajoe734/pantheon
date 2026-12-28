@@ -339,6 +339,21 @@ def test_retention_keeps_each_pin_independently_of_newest_run(tmp_path):
     _check_retention(store, {"watermark", "frontier", "external", "open", "newest"}, pins=pins)
 
 
+@pytest.mark.parametrize("now,days", [
+    (datetime.min.replace(tzinfo=timezone.utc), 30),
+    (RETENTION_NOW, 10**12),
+])
+def test_retention_keeps_receipts_when_cutoff_predates_datetime_range(tmp_path, now, days):
+    path = tmp_path / "schedule.jsonl"
+    store = JsonlIngestScheduleStore(path, retention_days=0)
+    _write_receipt(store, "old", OLD, paired=False)
+    before = path.read_bytes()
+    store.retention_days = days
+    assert not sched.scan_journal(path, retention_days=days, now=now).drop_ids
+    assert store.enforce_retention(now=now)["expired_rows"] == 0
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("case", ["zero", "missing", "malformed"])
 def test_retention_disabled_or_unresolved_drops_nothing(tmp_path, case):
     from services.source_ingestion.pin_source import PinSource

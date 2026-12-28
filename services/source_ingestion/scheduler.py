@@ -668,7 +668,11 @@ def scan_journal(
     scan = JournalScan()
     cutoff = _retention_instant(now or datetime.now(timezone.utc)) if retention_days > 0 else None
     if cutoff is not None:
-        cutoff -= timedelta(days=retention_days)
+        try:
+            cutoff -= timedelta(days=retention_days)
+        except OverflowError:
+            # The window reaches before the earliest representable receipt.
+            cutoff = None
     expired: set[str] = set()
     watermark_runs: dict[str, str | None] = {}
     frontier_runs: dict[str, str | None] = {}
