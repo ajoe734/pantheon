@@ -491,6 +491,10 @@ ROWS_KEY = "_pool_risk_snapshot_rows"          # retained store, <= 400 days per
 HOLIDAYS_KEY = "_pool_risk_holidays"
 POLICY_KEY = "_pool_risk_policy_facts"         # last bound-policy facts a valuation or state snapshot stamped
 POLICY_RESOLVED_DAY_KEY = "_pool_risk_policy_resolved_day"  # Taipei date of the latest resolved read in POLICY_KEY
+LADDER_EVIDENCE_KEY = "_pool_risk_ladder_evidence"          # bounded pool-scoped monotonic ladder/pre-ladder evidence
+_MAX_LADDER_EVIDENCE_POOLS = 8
+_MAX_TRACKED_BINDINGS = 64
+_MAX_PRE_LADDER_POLICY_REFS = 16
 ACCOUNT_KEY = "_pool_risk_account_facts"       # last account facts (initial_cash, cash, fill_count)
 LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
 _POLICY_FACT_KEYS = (
@@ -527,12 +531,422 @@ def _taipei_day_after_close(created_at: Any) -> Optional[date]:
     return local.date() if local.time() >= _CLOSES[_DEFAULT_MARKET][1] else None
 
 
+def _iso_day_str(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or len(value) != 10:
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value if parsed.isoformat() == value else None
+
+
+def _current_runtime_binding_id(current: Mapping[str, Any]) -> Optional[str]:
+    return str(current.get("runtime_binding_id") or current.get("binding_id") or "").strip() or None
+
+
+def _row_has_ladder_evidence(row: Mapping[str, Any]) -> bool:
+    dd_lim = _finite(row.get("drawdown_limit"))
+    dd_warn = _finite(row.get("drawdown_warn_limit"))
+    return (
+        (dd_lim is not None and dd_lim > 0.0)
+        or (dd_warn is not None and dd_warn > 0.0)
+        or row.get("ladder_state") is not None
+    )
+
+
+def _policy_has_ladder_evidence(policy: Any) -> bool:
+    if not isinstance(policy, Mapping):
+        return False
+    dd_off = _finite(policy.get("drawdown_risk_off"))
+    dd_warn = _finite(policy.get("drawdown_warn"))
+    return (dd_off is not None and dd_off > 0.0) or (dd_warn is not None and dd_warn > 0.0)
+
+
+def _ladder_evidence_entry(
+    current: Mapping[str, Any], pool_id: Any
+) -> tuple[Optional[str], dict[str, dict[str, Any]], dict[str, Any], bool]:
+    pool_str = str(pool_id).strip() if pool_id else ""
+    if not pool_str:
+        return None, {}, {}, False
+    raw_store = current.get(LADDER_EVIDENCE_KEY)
+    store: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_store, Mapping):
+        for key, value in raw_store.items():
+            if isinstance(key, str) and key.strip() and isinstance(value, Mapping):
+                store[key.strip()] = dict(value)
+    existed = pool_str in store
+    entry = dict(store.get(pool_str) or {})
+    return pool_str, store, entry, existed
+
+
+def _save_ladder_evidence(
+    current: dict[str, Any],
+    store: dict[str, dict[str, Any]],
+    pool_str: str,
+    entry: dict[str, Any],
+) -> None:
+    store[pool_str] = entry
+    if len(store) > _MAX_LADDER_EVIDENCE_POOLS:
+        referenced = {
+            str(r.get("pool_id")).strip()
+            for r in (current.get(ROWS_KEY) or [])
+            if isinstance(r, Mapping) and str(r.get("pool_id") or "").strip()
+        }
+        keep = [pool_str]
+        for key in sorted(referenced):
+            if key != pool_str and key in store and len(keep) < _MAX_LADDER_EVIDENCE_POOLS:
+                keep.append(key)
+        for key in sorted(store):
+            if key not in keep and len(keep) < _MAX_LADDER_EVIDENCE_POOLS:
+                keep.append(key)
+        store = {k: store[k] for k in sorted(keep)}
+    current[LADDER_EVIDENCE_KEY] = store
+
+
+def _track_ladder_binding(entry: dict[str, Any], binding_id: Any) -> bool:
+    bid = str(binding_id).strip() if binding_id else ""
+    if not bid:
+        return False
+    raw_list = entry.get("tracked_bindings")
+    tracked = [b.strip() for b in raw_list if isinstance(b, str) and b.strip()] if isinstance(raw_list, list) else []
+    if bid in tracked:
+        return False
+    if len(tracked) >= _MAX_TRACKED_BINDINGS:
+        if not entry.get("tracked_bindings_capped"):
+            entry["tracked_bindings_capped"] = True
+            return True
+        return False
+    tracked.append(bid)
+    entry["tracked_bindings"] = sorted(set(tracked))
+    return True
+
+
+def _record_ladder_error_day(entry: dict[str, Any], obs_iso: Optional[str]) -> bool:
+    if obs_iso is None:
+        if not entry.get("error_without_day"):
+            entry["error_without_day"] = True
+            return True
+        return False
+    prev = _iso_day_str(entry.get("first_error_day"))
+    if prev is None or obs_iso < prev:
+        entry["first_error_day"] = obs_iso
+        return True
+    return False
+
+
+def _record_ladder_evidence_fact(
+    entry: dict[str, Any],
+    raw: Mapping[str, Any],
+    obs_iso: Optional[str],
+    *,
+    record_unresolved_error: bool = True,
+) -> bool:
+    changed = False
+    if _policy_has_ladder_evidence(raw):
+        if obs_iso is None:
+            if not entry.get("ladder_without_day"):
+                entry["ladder_without_day"] = True
+                changed = True
+        else:
+            prev = _iso_day_str(entry.get("first_ladder_day"))
+            if prev is None or obs_iso < prev:
+                entry["first_ladder_day"] = obs_iso
+                changed = True
+        return changed
+    unavail = raw.get("unavailable_reason")
+    if unavail and not raw.get("risk_policy_digest"):
+        if record_unresolved_error and unavail != "risk_policy_facts_missing":
+            changed = _record_ladder_error_day(entry, obs_iso) or changed
+        return changed
+    if not raw.get("risk_policy_digest"):
+        return changed
+    pid = raw.get("risk_policy_id")
+    ver = raw.get("risk_policy_version")
+    dig = raw.get("risk_policy_digest")
+    if (
+        (unavail and unavail != "risk_policy_facts_missing")
+        or not all(isinstance(v, str) and v.strip() for v in (pid, ver, dig))
+    ):
+        return _record_ladder_error_day(entry, obs_iso) or changed
+    key = (pid.strip(), ver.strip(), dig.strip())
+    raw_refs = entry.get("non_ladder_refs")
+    refs = [dict(r) for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
+    for item in refs:
+        if (
+            item.get("risk_policy_id") == key[0]
+            and item.get("risk_policy_version") == key[1]
+            and item.get("risk_policy_digest") == key[2]
+        ):
+            prev_day = _iso_day_str(item.get("first_day")) if "first_day" in item and item.get("first_day") is not None else None
+            if obs_iso is None:
+                if item.get("first_day") is not None:
+                    item["first_day"] = None
+                    changed = True
+            elif "first_day" in item and item.get("first_day") is None:
+                pass
+            elif prev_day is None or obs_iso < prev_day:
+                item["first_day"] = obs_iso
+                changed = True
+            if changed:
+                entry["non_ladder_refs"] = refs
+            return changed
+    if len(refs) >= _MAX_PRE_LADDER_POLICY_REFS:
+        if not entry.get("non_ladder_refs_capped"):
+            entry["non_ladder_refs_capped"] = True
+            changed = True
+        return changed
+    refs.append({
+        "risk_policy_id": key[0],
+        "risk_policy_version": key[1],
+        "risk_policy_digest": key[2],
+        "first_day": obs_iso,
+    })
+    refs.sort(key=lambda r: (
+        str(r.get("risk_policy_id") or ""),
+        str(r.get("risk_policy_version") or ""),
+        str(r.get("risk_policy_digest") or ""),
+    ))
+    entry["non_ladder_refs"] = refs
+    return True
+
+
+def _known_summary_bindings(current: Mapping[str, Any], pool_str: str) -> set[str]:
+    bindings: set[str] = set()
+    cur_binding = _current_runtime_binding_id(current)
+    if cur_binding:
+        bindings.add(cur_binding)
+    raw_retired = current.get("_retired_binding_ids")
+    if isinstance(raw_retired, (list, tuple, set)):
+        for bid in raw_retired:
+            if isinstance(bid, str) and bid.strip():
+                bindings.add(bid.strip())
+    raw_rows = current.get(ROWS_KEY)
+    if isinstance(raw_rows, list):
+        for row in raw_rows:
+            if not isinstance(row, Mapping):
+                continue
+            if pool_str and str(row.get("pool_id") or "").strip() != pool_str:
+                continue
+            rb = row.get("_runtime_binding_id")
+            if isinstance(rb, str) and rb.strip():
+                bindings.add(rb.strip())
+    return bindings
+
+
+def _has_pre_upgrade_state(current: Mapping[str, Any], pool_str: str) -> bool:
+    if POLICY_KEY in current:
+        return True
+    raw_retired = current.get("_retired_binding_ids")
+    if isinstance(raw_retired, (list, tuple, set)) and any(
+        isinstance(b, str) and b.strip() for b in raw_retired
+    ):
+        return True
+    raw_rows = current.get(ROWS_KEY)
+    if isinstance(raw_rows, list) and any(
+        isinstance(r, Mapping) and (not pool_str or str(r.get("pool_id") or "").strip() == pool_str)
+        for r in raw_rows
+    ):
+        return True
+    return False
+
+
+def preserve_stored_policy_evidence(current: dict[str, Any], *, pool_id: Any = None) -> bool:
+    """Save dated policy facts from POLICY_KEY into LADDER_EVIDENCE_KEY before overwrite/clear.
+
+    Never copies preserved evidence back into POLICY_KEY or reuses it as a limit.
+    """
+    target_pool = pool_id if pool_id is not None else current.get("capital_pool_id")
+    stored = current.get(POLICY_KEY)
+    if not target_pool or not isinstance(stored, Mapping):
+        return False
+    has_unavail_side = isinstance(stored.get("_unavailable"), Mapping)
+    if not (
+        _policy_has_ladder_evidence(stored)
+        or stored.get("risk_policy_digest")
+        or stored.get("unavailable_reason")
+        or has_unavail_side
+    ):
+        return False
+    pool_str, store, entry, existed = _ladder_evidence_entry(current, target_pool)
+    if pool_str is None:
+        return False
+    before = json.dumps(entry, sort_keys=True, default=str)
+    if not existed:
+        entry["pre_upgrade_unverified"] = True
+    obs_iso = _iso_day_str(current.get(POLICY_RESOLVED_DAY_KEY))
+    if obs_iso is None and stored.get("unavailable_reason") and not stored.get("risk_policy_digest") and has_unavail_side:
+        u_day = _taipei_date(stored["_unavailable"].get("observed_at"))
+        obs_iso = u_day.isoformat() if u_day is not None else None
+    _record_ladder_evidence_fact(entry, stored, obs_iso, record_unresolved_error=True)
+    if has_unavail_side:
+        u_map = stored["_unavailable"]
+        u_reason = u_map.get("reason")
+        if u_reason and u_reason != "risk_policy_facts_missing":
+            u_day = _taipei_date(u_map.get("observed_at"))
+            _record_ladder_error_day(entry, u_day.isoformat() if u_day is not None else None)
+    after = json.dumps(entry, sort_keys=True, default=str)
+    if not existed or after != before:
+        _save_ladder_evidence(current, store, pool_str, entry)
+        return True
+    return False
+
+
+def _record_ladder_evidence(
+    current: dict[str, Any],
+    pool_id: Any,
+    raw: Any,
+    observed_at: Any,
+    *,
+    binding_id: Any = None,
+    track_binding: bool = True,
+) -> None:
+    """Record monotonic pool-scoped ladder/pre-ladder evidence independent of POLICY_KEY."""
+    if not pool_id or not isinstance(raw, Mapping):
+        return
+    if not (
+        _policy_has_ladder_evidence(raw)
+        or raw.get("risk_policy_digest")
+        or raw.get("unavailable_reason")
+    ):
+        return
+    pool_str, store, entry, existed = _ladder_evidence_entry(current, pool_id)
+    if pool_str is None:
+        return
+    changed = False
+    if not existed and _has_pre_upgrade_state(current, pool_str):
+        preserve_stored_policy_evidence(current, pool_id=pool_str)
+        pool_str, store, entry, existed = _ladder_evidence_entry(current, pool_str)
+        if pool_str is None:
+            return
+        if not entry.get("pre_upgrade_unverified"):
+            entry["pre_upgrade_unverified"] = True
+            changed = True
+    obs_day = _taipei_date(observed_at)
+    obs_iso = obs_day.isoformat() if obs_day is not None else None
+    if track_binding:
+        changed = _track_ladder_binding(entry, binding_id) or changed
+    changed = _record_ladder_evidence_fact(entry, raw, obs_iso, record_unresolved_error=True) or changed
+    if changed or not existed:
+        _save_ladder_evidence(current, store, pool_str, entry)
+
+
+def _mark_ladder_history_truncated(current: dict[str, Any], pool_id: Any) -> None:
+    pool_str, store, entry, existed = _ladder_evidence_entry(current, pool_id)
+    if pool_str is None:
+        return
+    if not entry.get("history_truncated") or not existed:
+        entry["history_truncated"] = True
+        _save_ladder_evidence(current, store, pool_str, entry)
+
+
+def record_replayed_ladder_events(
+    current: dict[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    verified_complete: bool,
+    verified_binding_ids: Sequence[str] = (),
+) -> bool:
+    """Fold replayed ladder history events into pool-scoped LADDER_EVIDENCE_KEY.
+
+    When ``verified_complete`` is False, only positive facts (ladder reads, errors,
+    non-ladder refs) are recorded; no binding is added to ``tracked_bindings`` and
+    ``pre_upgrade_unverified`` stays set.
+    """
+    pool_id = current.get("capital_pool_id")
+    if not pool_id:
+        return False
+    preserved = preserve_stored_policy_evidence(current, pool_id=pool_id)
+    pool_str, store, entry, existed = _ladder_evidence_entry(current, pool_id)
+    if pool_str is None:
+        return preserved
+    before = json.dumps(entry, sort_keys=True, default=str)
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        meta = ev.get("metadata")
+        raw_policy = meta.get("risk_policy_facts") if isinstance(meta, Mapping) else None
+        if not isinstance(raw_policy, Mapping):
+            continue
+        if not (
+            _policy_has_ladder_evidence(raw_policy)
+            or raw_policy.get("risk_policy_digest")
+            or raw_policy.get("unavailable_reason")
+        ):
+            continue
+        obs_day = _taipei_date(ev.get("created_at"))
+        obs_iso = obs_day.isoformat() if obs_day is not None else None
+        _record_ladder_evidence_fact(entry, raw_policy, obs_iso, record_unresolved_error=True)
+    if verified_complete:
+        for bid in verified_binding_ids:
+            _track_ladder_binding(entry, bid)
+        entry.pop("pre_upgrade_unverified", None)
+    else:
+        known = _known_summary_bindings(current, pool_str)
+        raw_tracked = entry.get("tracked_bindings")
+        tracked = (
+            {b.strip() for b in raw_tracked if isinstance(b, str) and b.strip()}
+            if isinstance(raw_tracked, list)
+            else set()
+        )
+        if not existed or entry.get("pre_upgrade_unverified") or not known.issubset(tracked):
+            entry["pre_upgrade_unverified"] = True
+    after = json.dumps(entry, sort_keys=True, default=str)
+    if not existed or after != before:
+        _save_ladder_evidence(current, store, pool_str, entry)
+        return True
+    return preserved
+
+
+def needs_ladder_history_backfill(
+    current: Mapping[str, Any], *, required_bindings: Sequence[str] = ()
+) -> bool:
+    """True when a paper summary lacks verified ladder evidence for its binding lineage."""
+    if str(current.get("deployment_stage") or "").lower() != "paper":
+        return False
+    pool_str = str(current.get("capital_pool_id") or "").strip()
+    if not pool_str:
+        return False
+    raw_store = current.get(LADDER_EVIDENCE_KEY)
+    pool_ev = raw_store.get(pool_str) if isinstance(raw_store, Mapping) else None
+    if pool_ev is None and not _has_pre_upgrade_state(current, pool_str):
+        return False
+    if not isinstance(pool_ev, Mapping):
+        return True
+    if pool_ev.get("tracked_bindings_capped") or pool_ev.get("history_truncated"):
+        return False
+    if pool_ev.get("pre_upgrade_unverified"):
+        return True
+    known = _known_summary_bindings(current, pool_str)
+    known |= {b.strip() for b in required_bindings if isinstance(b, str) and b.strip()}
+    raw_tracked = pool_ev.get("tracked_bindings")
+    tracked = (
+        {b.strip() for b in raw_tracked if isinstance(b, str) and b.strip()}
+        if isinstance(raw_tracked, list)
+        else set()
+    )
+    return not known.issubset(tracked)
+
+
 def _store_policy(current: dict[str, Any], raw: Mapping[str, Any], basis: str, observed_at: Any) -> None:
-    """Keep the last resolved policy facts; an unavailable read is recorded beside them, not over them."""
+    """Keep the last resolved policy facts; preserve historical evidence before any overwrite."""
+    preserve_stored_policy_evidence(current)
+    _record_ladder_evidence(
+        current,
+        current.get("capital_pool_id"),
+        raw,
+        observed_at,
+        binding_id=_current_runtime_binding_id(current),
+    )
     stored = current.get(POLICY_KEY)
     had_resolved = isinstance(stored, Mapping) and bool(stored.get("risk_policy_digest"))
+    obs_day = _taipei_date(observed_at)
+    obs_iso = obs_day.isoformat() if obs_day is not None else None
+    prev_day = current.get(POLICY_RESOLVED_DAY_KEY)
     if raw.get("unavailable_reason") and not raw.get("risk_policy_digest"):
         if had_resolved:
+            if obs_iso is not None and isinstance(prev_day, str) and obs_iso < prev_day:
+                return
             prev = stored.get("_unavailable")
             if isinstance(prev, Mapping) and str(prev.get("observed_at") or "") > str(observed_at or ""):
                 return
@@ -542,18 +956,15 @@ def _store_policy(current: dict[str, Any], raw: Mapping[str, Any], basis: str, o
         current[POLICY_KEY] = {**{k: raw[k] for k in _POLICY_FACT_KEYS if k in raw}, "_basis": basis}
         current.pop(POLICY_RESOLVED_DAY_KEY, None)
         return
+    if had_resolved and obs_iso is not None and isinstance(prev_day, str) and prev_day > obs_iso:
+        return
     new_stored: dict[str, Any] = {**{k: raw[k] for k in _POLICY_FACT_KEYS if k in raw}, "_basis": basis}
     if had_resolved and isinstance(stored.get("_unavailable"), Mapping):
         prev_unavail = stored["_unavailable"]
         if str(prev_unavail.get("observed_at") or "") > str(observed_at or ""):
             new_stored["_unavailable"] = dict(prev_unavail)
     current[POLICY_KEY] = new_stored
-    obs_day = _taipei_date(observed_at)
-    if obs_day is not None:
-        obs_iso = obs_day.isoformat()
-        prev_day = current.get(POLICY_RESOLVED_DAY_KEY)
-        if had_resolved and isinstance(prev_day, str) and prev_day > obs_iso:
-            return
+    if obs_iso is not None:
         current[POLICY_RESOLVED_DAY_KEY] = obs_iso
     elif not had_resolved:
         current.pop(POLICY_RESOLVED_DAY_KEY, None)
@@ -611,6 +1022,27 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     if str(current.get("deployment_stage") or "").lower() != "paper":
         return
     pool_id = current.get("capital_pool_id")
+    runtime_binding_id = _current_runtime_binding_id(current)
+    had_pool_evidence = False
+    if pool_id:
+        pool_str = str(pool_id).strip()
+        raw_ev_store = current.get(LADDER_EVIDENCE_KEY)
+        had_pool_evidence = isinstance(raw_ev_store, Mapping) and pool_str in raw_ev_store
+        if not had_pool_evidence and _has_pre_upgrade_state(current, pool_str):
+            preserve_stored_policy_evidence(current, pool_id=pool_str)
+            raw_ev_store = current.get(LADDER_EVIDENCE_KEY)
+            had_pool_evidence = isinstance(raw_ev_store, Mapping) and pool_str in raw_ev_store
+        raw_meta_policy = (metadata or {}).get("risk_policy_facts")
+        if isinstance(raw_meta_policy, Mapping):
+            _record_ladder_evidence(
+                current, pool_id, raw_meta_policy, event.get("created_at"), binding_id=runtime_binding_id
+            )
+            raw_ev_store = current.get(LADDER_EVIDENCE_KEY)
+            had_pool_evidence = isinstance(raw_ev_store, Mapping) and pool_str in raw_ev_store
+        elif had_pool_evidence:
+            p_str, ev_store, ev_entry, ev_existed = _ladder_evidence_entry(current, pool_id)
+            if p_str is not None and (_track_ladder_binding(ev_entry, runtime_binding_id) or not ev_existed):
+                _save_ladder_evidence(current, ev_store, p_str, ev_entry)
     binding = current.get("persona_capital_binding_id")
     rows: list[dict[str, Any]] = [dict(r) for r in current.get(ROWS_KEY) or []]
     holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
@@ -762,6 +1194,13 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         backfill_days.append(cursor)
                     cursor += timedelta(days=1)
                 for b_day in backfill_days[-(RETENTION_TRADING_DAYS - 1):]:
+                    if any(
+                        r["pool_id"] == str(pool_id)
+                        and r["as_of"] == b_day.isoformat()
+                        and (r.get("_rank", 0) >= 1 or r.get("equity") is not None)
+                        for r in rows
+                    ):
+                        continue
                     back_policy, _ = _idle_policy_facts(current, b_day)
                     back_meta = {**idle_meta, "risk_policy_facts": back_policy} if back_policy is not None else idle_meta
                     back, _ = build_idle_base(day=b_day, valuation=idle_valuation, metadata=back_meta,
@@ -814,6 +1253,14 @@ def _apply_event(current, event, *, observation, metadata) -> None:
 
     if not outcomes:
         return
+    if pool_id:
+        p_str, ev_store, ev_entry, ev_existed = _ladder_evidence_entry(current, pool_id)
+        if p_str is not None:
+            changed_ev = _track_ladder_binding(ev_entry, runtime_binding_id)
+            if changed_ev or not ev_existed:
+                _save_ladder_evidence(current, ev_store, p_str, ev_entry)
+        if sum(1 for r in rows if r["pool_id"] == str(pool_id)) > RETENTION_TRADING_DAYS:
+            _mark_ladder_history_truncated(current, pool_id)
     rows = enforce_retention(rows)
     pool_rows = [r for r in rows if r["pool_id"] == str(pool_id)]
     others = [r for r in rows if r["pool_id"] != str(pool_id)]
@@ -892,17 +1339,199 @@ def equity_history(summary: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]
             for r in ordered]
 
 
+def drawdown_ladder_history(
+    summary: Mapping[str, Any],
+    rows: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
+    """Read-time summary of the full retained drawdown-ladder history for this pool.
+
+    Derived solely from already-retained rows, POLICY_KEY/POLICY_RESOLVED_DAY_KEY, and
+    pool-scoped LADDER_EVIDENCE_KEY so acceptance can distinguish a genuine pre-ladder ->
+    post-ladder transition from a post-ladder drop or unverified upgrade.
+    """
+    source = served_rows(summary) if rows is None else list(rows)
+    if source is None:
+        return None
+    ordered = sorted(source, key=lambda r: r["as_of"])
+    first_row_day = ordered[0]["as_of"] if ordered else None
+    raw_rows = summary.get(ROWS_KEY)
+    pool = summary.get("capital_pool_id")
+    pool_str = str(pool).strip() if pool else ""
+    raw_pool_rows = (
+        [r for r in raw_rows if isinstance(r, Mapping) and (not pool_str or r.get("pool_id") == pool_str)]
+        if isinstance(raw_rows, list)
+        else []
+    )
+    ladder_days: list[str] = [r["as_of"] for r in ordered if _row_has_ladder_evidence(r)]
+    for r in raw_pool_rows:
+        if isinstance(r.get("as_of"), str) and _row_has_ladder_evidence(r):
+            ladder_days.append(r["as_of"])
+    evidence_complete = True
+    if POLICY_KEY in summary:
+        stored_policy = summary.get(POLICY_KEY)
+        if _policy_has_ladder_evidence(stored_policy):
+            rday = _iso_day_str(summary.get(POLICY_RESOLVED_DAY_KEY))
+            if rday is None:
+                evidence_complete = False
+            else:
+                ladder_days.append(rday)
+    pool_ev: Optional[Mapping[str, Any]] = None
+    tracked_bindings: set[str] = set()
+    raw_ev_store = summary.get(LADDER_EVIDENCE_KEY)
+    if raw_ev_store is None:
+        evidence_complete = False
+    elif not isinstance(raw_ev_store, Mapping):
+        evidence_complete = False
+    elif pool_str and pool_str in raw_ev_store:
+        cand_ev = raw_ev_store[pool_str]
+        if not isinstance(cand_ev, Mapping):
+            evidence_complete = False
+        else:
+            pool_ev = cand_ev
+    else:
+        evidence_complete = False
+    if pool_ev is not None:
+        if pool_ev.get("ladder_without_day") or pool_ev.get("history_truncated") or pool_ev.get("pre_upgrade_unverified"):
+            evidence_complete = False
+        if "first_ladder_day" in pool_ev and pool_ev.get("first_ladder_day") is not None:
+            ev_first_ladder = _iso_day_str(pool_ev.get("first_ladder_day"))
+            if ev_first_ladder is None:
+                evidence_complete = False
+            else:
+                ladder_days.append(ev_first_ladder)
+        raw_tracked = pool_ev.get("tracked_bindings")
+        if raw_tracked is not None:
+            if not isinstance(raw_tracked, list) or not all(isinstance(b, str) and b.strip() for b in raw_tracked):
+                evidence_complete = False
+            else:
+                tracked_bindings = {b.strip() for b in raw_tracked}
+    known_bindings = _known_summary_bindings(summary, pool_str)
+    if known_bindings and (
+        pool_ev is None
+        or pool_ev.get("tracked_bindings_capped")
+        or not known_bindings.issubset(tracked_bindings)
+    ):
+        evidence_complete = False
+    first_ladder_day = min(ladder_days) if ladder_days else None
+    history_complete = (
+        len(ordered) < RETENTION_TRADING_DAYS
+        and len(raw_pool_rows) < RETENTION_TRADING_DAYS
+        and evidence_complete
+    )
+    pre_refs_seen: list[dict[str, str]] = []
+    pre_refs_keys: set[tuple[str, str, str]] = set()
+    pre_refs_capped = False
+    pre_ladder_policy_errors = False
+
+    def _add_pre_ref(ref_map: Mapping[str, Any]) -> None:
+        nonlocal pre_refs_capped, pre_ladder_policy_errors
+        pid = ref_map.get("risk_policy_id")
+        ver = ref_map.get("risk_policy_version")
+        dig = ref_map.get("risk_policy_digest")
+        if not all(isinstance(v, str) and v.strip() for v in (pid, ver, dig)):
+            pre_ladder_policy_errors = True
+            return
+        key = (pid.strip(), ver.strip(), dig.strip())
+        if key in pre_refs_keys:
+            return
+        if len(pre_refs_seen) >= _MAX_PRE_LADDER_POLICY_REFS:
+            pre_refs_capped = True
+            return
+        pre_refs_keys.add(key)
+        pre_refs_seen.append({
+            "risk_policy_id": key[0],
+            "risk_policy_version": key[1],
+            "risk_policy_digest": key[2],
+        })
+
+    if first_ladder_day is not None:
+        for r in ordered:
+            if r["as_of"] >= first_ladder_day:
+                break
+            if r.get("policy_unavailable"):
+                pre_ladder_policy_errors = True
+            ref = r.get("policy_ref")
+            if isinstance(ref, Mapping):
+                unavail = ref.get("unavailable_reason")
+                if unavail:
+                    if unavail != "risk_policy_facts_missing":
+                        pre_ladder_policy_errors = True
+                else:
+                    _add_pre_ref(ref)
+            else:
+                pre_ladder_policy_errors = True
+        if POLICY_KEY in summary and isinstance(summary.get(POLICY_KEY), Mapping):
+            stored_policy = summary[POLICY_KEY]
+            u_map = stored_policy.get("_unavailable")
+            if isinstance(u_map, Mapping):
+                u_reason = u_map.get("reason")
+                if u_reason and u_reason != "risk_policy_facts_missing":
+                    u_day = _taipei_date(u_map.get("observed_at"))
+                    if u_day is None or u_day.isoformat() < first_ladder_day:
+                        pre_ladder_policy_errors = True
+            if stored_policy.get("risk_policy_digest"):
+                rday = _iso_day_str(summary.get(POLICY_RESOLVED_DAY_KEY))
+                if rday is not None and rday < first_ladder_day:
+                    if stored_policy.get("unavailable_reason") and stored_policy.get("unavailable_reason") != "risk_policy_facts_missing":
+                        pre_ladder_policy_errors = True
+                    else:
+                        _add_pre_ref(stored_policy)
+        if pool_ev is not None:
+            if pool_ev.get("error_without_day"):
+                pre_ladder_policy_errors = True
+            if "first_error_day" in pool_ev and pool_ev.get("first_error_day") is not None:
+                ev_err_day = _iso_day_str(pool_ev.get("first_error_day"))
+                if ev_err_day is None or ev_err_day < first_ladder_day:
+                    pre_ladder_policy_errors = True
+            if pool_ev.get("non_ladder_refs_capped"):
+                pre_refs_capped = True
+            raw_non_ladder = pool_ev.get("non_ladder_refs")
+            if raw_non_ladder is not None:
+                if not isinstance(raw_non_ladder, list):
+                    pre_ladder_policy_errors = True
+                else:
+                    for item in raw_non_ladder:
+                        if not isinstance(item, Mapping):
+                            pre_ladder_policy_errors = True
+                            continue
+                        raw_fday = item.get("first_day")
+                        if raw_fday is None:
+                            _add_pre_ref(item)
+                        else:
+                            fday = _iso_day_str(raw_fday)
+                            if fday is None:
+                                pre_ladder_policy_errors = True
+                            elif fday < first_ladder_day:
+                                _add_pre_ref(item)
+
+    return {
+        "retained_days": len(ordered),
+        "history_complete": history_complete,
+        "first_row_day": first_row_day,
+        "first_ladder_day": first_ladder_day,
+        "pre_ladder_policy_refs": None if pre_refs_capped else pre_refs_seen,
+        "pre_ladder_policy_errors": pre_ladder_policy_errors,
+    }
+
+
 def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
     """The summary as served: the retained rows are replaced by the last OBSERVATION_ROWS only.
 
     Bounds the response (about 20 rows, never 400) and populates pool_observations.
     """
+    internal = (POLICY_RESOLVED_DAY_KEY, LADDER_EVIDENCE_KEY)
     rows = served_rows(summary)
     if rows is None:
+        if any(k in summary for k in internal):
+            return {k: v for k, v in summary.items() if k not in internal}
         return summary
-    out = {k: v for k, v in summary.items() if k != ROWS_KEY}
+    out = {k: v for k, v in summary.items() if k != ROWS_KEY and k not in internal}
     tail = list(rows)[-OBSERVATION_ROWS:]
     out["pool_risk_snapshots"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in tail]
     out["pool_observations"] = observations(rows)
     out["pool_risk_snapshot_retained_days"] = len(rows)
+    out.pop("pool_drawdown_ladder_history", None)
+    ladder_hist = drawdown_ladder_history(summary, rows)
+    if ladder_hist is not None and ladder_hist.get("first_ladder_day") is not None:
+        out["pool_drawdown_ladder_history"] = ladder_hist
     return out

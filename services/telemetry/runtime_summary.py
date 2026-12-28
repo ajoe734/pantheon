@@ -1675,7 +1675,9 @@ class RuntimeSummaryProjectionStore:
                     "ledger_fill_count", "positions_status", "positions_unavailable_reason",
                     "positions_unavailable_error_class", "positions_source",
                     "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
-                    _pool_risk_snapshot.ACCOUNT_KEY, _pool_risk_snapshot.POLICY_KEY,
+                    _pool_risk_snapshot.ACCOUNT_KEY,
+                    _pool_risk_snapshot.POLICY_KEY,
+                    _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
                     "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key",
                     "_decision_by_key", "_pending_decision_by_instrument",
                     "last_heartbeat_at", "last_heartbeat_event_id",
@@ -1687,6 +1689,7 @@ class RuntimeSummaryProjectionStore:
                     "retired", "retired_at", "retired_event_id",
                     "retired_binding_id",
                 ]
+                _pool_risk_snapshot.preserve_stored_policy_evidence(current)
                 for key in keys_to_clear:
                     current.pop(key, None)
                 for key in _PAPER_ACCOUNT_BOOK_KEYS:
@@ -2817,6 +2820,316 @@ class RuntimeSummaryProjectionStore:
                 trade_episode_store, raw_events or [], binding_id, runtime_id
             )
         return projected
+
+    @staticmethod
+    def _validate_ladder_replay_events(
+        raw_events: Any,
+        *,
+        tenant_id: str,
+        runtime_id: str,
+        capital_pool_id: str,
+        allowed_bindings: list[str],
+        expected_event_bindings: Optional[dict[str, str]] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Defense-in-depth scope, alias, deduplication, and coverage validation."""
+        if not isinstance(raw_events, list) or len(raw_events) > 5000:
+            return None
+        identity = {
+            "tenant_id": tenant_id,
+            "runtime_id": runtime_id,
+            "capital_pool_id": capital_pool_id,
+        }
+        allowed_set = set(allowed_bindings)
+        seen: dict[str, str] = {}
+        validated: list[dict[str, Any]] = []
+        for event in raw_events:
+            if not isinstance(event, dict):
+                return None
+            eid = event.get("event_id")
+            if not isinstance(eid, str) or not eid.strip() or eid in seen:
+                return None
+            meta = event.get("metadata", {})
+            envelope = event.get("correlation_envelope", {})
+            if not isinstance(meta, dict) or not isinstance(envelope, dict):
+                return None
+            if "risk_policy_facts" in meta and not isinstance(meta["risk_policy_facts"], dict):
+                return None
+            if event.get("deployment_stage") != "paper" or event.get("execution_mode", "paper") != "paper":
+                return None
+            if any(event.get(k) != v or meta.get(k, v) != v for k, v in identity.items()):
+                return None
+            if envelope.get("tenant_id", tenant_id) != tenant_id:
+                return None
+            account = meta.get("paper_account")
+            if account is not None and account != {**identity, "deployment_mode": "paper"}:
+                return None
+            bid = event.get("binding_id", event.get("runtime_binding_id"))
+            if (
+                not isinstance(bid, str)
+                or bid not in allowed_set
+                or any(
+                    source.get(key, bid) != bid
+                    for source in (event, meta)
+                    for key in ("binding_id", "runtime_binding_id")
+                )
+            ):
+                return None
+            seen[eid] = bid
+            validated.append(event)
+        if expected_event_bindings is not None:
+            if seen != expected_event_bindings or set(seen.values()) != allowed_set:
+                return None
+        return validated
+
+    @staticmethod
+    def _resolve_pool_risk_binding_lineage(
+        *,
+        tenant_id: str,
+        runtime_id: str,
+        capital_pool_id: str,
+        current_binding_id: str,
+        summary_bindings: list[str],
+        binding_store: Any,
+    ) -> tuple[list[str], bool]:
+        """Resolve and verify the complete forward binding lineage for one paper pool."""
+        if (
+            binding_store is None
+            or not callable(getattr(binding_store, "get_binding", None))
+            or not callable(getattr(binding_store, "list_by_pool", None))
+        ):
+            return list(summary_bindings), False
+        try:
+            from services.execution.lean_runtime.paper_runtime import (
+                paper_account_identity,
+                verified_paper_account_lineage,
+            )
+
+            raw_cur = binding_store.get_binding(current_binding_id)
+            cur_binding = (
+                dict(raw_cur)
+                if isinstance(raw_cur, dict)
+                else (dict(vars(raw_cur)) if raw_cur is not None else None)
+            )
+            if not isinstance(cur_binding, dict):
+                return list(summary_bindings), False
+            identity = paper_account_identity(cur_binding)
+            if (
+                identity.get("tenant_id") != tenant_id
+                or identity.get("runtime_id") != runtime_id
+                or identity.get("capital_pool_id") != capital_pool_id
+                or identity.get("deployment_mode") != "paper"
+            ):
+                return list(summary_bindings), False
+            raw_catalog = binding_store.list_by_pool(capital_pool_id)
+            if not isinstance(raw_catalog, list) or not all(
+                isinstance(item, dict) for item in raw_catalog
+            ):
+                return list(summary_bindings), False
+            for item in raw_catalog:
+                try:
+                    item_id = paper_account_identity(item)
+                except ValueError:
+                    continue
+                if (
+                    item_id.get("tenant_id") == tenant_id
+                    and item_id.get("capital_pool_id") == capital_pool_id
+                    and item_id.get("deployment_mode") == "paper"
+                    and item_id.get("runtime_id") != runtime_id
+                ):
+                    return list(summary_bindings), False
+            lineage = verified_paper_account_lineage(cur_binding, raw_catalog)
+            lineage_ids = [str(item["binding_id"]).strip() for item in lineage if str(item.get("binding_id") or "").strip()]
+            if (
+                not lineage_ids
+                or len(lineage_ids) > _pool_risk_snapshot._MAX_TRACKED_BINDINGS
+                or not set(summary_bindings).issubset(set(lineage_ids))
+            ):
+                return list(summary_bindings), False
+            return lineage_ids, True
+        except Exception as exc:  # noqa: BLE001 - fail closed on catalog/lineage error
+            log.warning(
+                "pool risk ladder binding lineage verification failed for %s: %s",
+                runtime_id,
+                exc,
+            )
+            return list(summary_bindings), False
+
+    def backfill_pool_risk_ladder_history(
+        self,
+        binding_events_reader: Any,
+        *,
+        binding_store: Any = None,
+        expected_event_inventory: Any = None,
+    ) -> dict[str, int]:
+        """Bounded startup replay of pool drawdown-ladder evidence using #9448's reader.
+
+        Performs all catalog, inventory, and PostgreSQL reads outside ``self._lock``.
+        Only marks a summary's lineage complete when catalog lineage verification,
+        an independent pre-retention event inventory, and the bounded reader all
+        confirm exact coverage. Without an independent inventory, only positive facts
+        from ``retained_events`` are recorded and completeness remains false.
+        """
+        stats = {"verified": 0, "retained_only": 0, "incomplete": 0, "skipped": 0, "updated": 0}
+        ladder_reader = getattr(binding_events_reader, "pool_risk_ladder_events", None)
+        if not callable(ladder_reader):
+            return stats
+        with self._lock:
+            candidates = [
+                (key, _clone_json_value(current))
+                for key, current in self._summaries.items()
+                if isinstance(current, dict)
+                and current.get("retired") is not True
+                and str(current.get("state") or "") != "retired"
+                and str(current.get("deployment_stage") or "").lower() == "paper"
+            ]
+        for summary_key, snapshot in candidates:
+            identity = _summary_identity(snapshot)
+            pool_id = str(snapshot.get("capital_pool_id") or "").strip()
+            current_binding_id = str(
+                snapshot.get("binding_id") or snapshot.get("runtime_binding_id") or ""
+            ).strip()
+            if identity is None or not pool_id or not current_binding_id:
+                stats["skipped"] += 1
+                continue
+            tenant_id, runtime_id = identity
+            if tenant_id == "tenant-capacity":
+                stats["skipped"] += 1
+                continue
+            ordered_bindings: list[str] = []
+            for raw_bid in (
+                *(snapshot.get("_retired_binding_ids") or []),
+                *(
+                    r.get("_runtime_binding_id")
+                    for r in (snapshot.get(_pool_risk_snapshot.ROWS_KEY) or [])
+                    if isinstance(r, dict)
+                ),
+                current_binding_id,
+            ):
+                if isinstance(raw_bid, str):
+                    bid = raw_bid.strip()
+                    if bid and bid not in ordered_bindings:
+                        ordered_bindings.append(bid)
+            if not _pool_risk_snapshot.needs_ladder_history_backfill(
+                snapshot, required_bindings=ordered_bindings
+            ):
+                stats["skipped"] += 1
+                continue
+            binding_ids, lineage_verified = self._resolve_pool_risk_binding_lineage(
+                tenant_id=tenant_id,
+                runtime_id=runtime_id,
+                capital_pool_id=pool_id,
+                current_binding_id=current_binding_id,
+                summary_bindings=ordered_bindings,
+                binding_store=binding_store,
+            )
+            if not (1 <= len(binding_ids) <= _pool_risk_snapshot._MAX_TRACKED_BINDINGS):
+                stats["incomplete"] += 1
+                continue
+            expected_event_bindings: Optional[dict[str, str]] = None
+            if lineage_verified and callable(expected_event_inventory):
+                try:
+                    raw_expected = expected_event_inventory(
+                        tenant_id=tenant_id,
+                        runtime_id=runtime_id,
+                        capital_pool_id=pool_id,
+                        binding_ids=list(binding_ids),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("pool risk ladder inventory lookup failed for %s: %s", runtime_id, exc)
+                    raw_expected = None
+                if (
+                    isinstance(raw_expected, dict)
+                    and 1 <= len(raw_expected) <= 5000
+                    and all(
+                        isinstance(eid, str)
+                        and eid.strip()
+                        and isinstance(bid, str)
+                        and bid in binding_ids
+                        for eid, bid in raw_expected.items()
+                    )
+                    and set(raw_expected.values()) == set(binding_ids)
+                ):
+                    expected_event_bindings = dict(raw_expected)
+            try:
+                result = ladder_reader(
+                    list(binding_ids),
+                    tenant_id,
+                    runtime_id=runtime_id,
+                    capital_pool_id=pool_id,
+                    expected_event_bindings=expected_event_bindings,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("pool risk ladder history read failed for %s: %s", runtime_id, exc)
+                result = None
+            verified_complete = False
+            replay_events: list[dict[str, Any]] = []
+            mode = "incomplete"
+            if isinstance(result, dict) and isinstance(result.get("complete"), bool):
+                if (
+                    lineage_verified
+                    and expected_event_bindings is not None
+                    and result.get("complete") is True
+                ):
+                    validated = self._validate_ladder_replay_events(
+                        result.get("events"),
+                        tenant_id=tenant_id,
+                        runtime_id=runtime_id,
+                        capital_pool_id=pool_id,
+                        allowed_bindings=binding_ids,
+                        expected_event_bindings=expected_event_bindings,
+                    )
+                    if validated is not None:
+                        replay_events = validated
+                        verified_complete = True
+                        mode = "verified"
+                if not verified_complete and isinstance(result.get("retained_events"), list):
+                    validated_retained = self._validate_ladder_replay_events(
+                        result.get("retained_events"),
+                        tenant_id=tenant_id,
+                        runtime_id=runtime_id,
+                        capital_pool_id=pool_id,
+                        allowed_bindings=binding_ids,
+                        expected_event_bindings=None,
+                    )
+                    if validated_retained is not None:
+                        replay_events = validated_retained
+                        mode = "retained_only"
+            with self._lock:
+                live = self._summaries.get(summary_key)
+                if (
+                    not isinstance(live, dict)
+                    or live.get("retired") is True
+                    or str(live.get("state") or "") == "retired"
+                    or str(live.get("deployment_stage") or "").lower() != "paper"
+                ):
+                    stats["skipped"] += 1
+                    continue
+                live_identity = _summary_identity(live)
+                live_pool = str(live.get("capital_pool_id") or "").strip()
+                if live_identity != identity or live_pool != pool_id:
+                    stats["skipped"] += 1
+                    continue
+                live_binding = str(
+                    live.get("binding_id") or live.get("runtime_binding_id") or ""
+                ).strip()
+                effective_verified = verified_complete and (live_binding in binding_ids)
+                if verified_complete and not effective_verified:
+                    mode = "retained_only"
+                updated = _clone_json_value(live)
+                _pool_risk_snapshot.record_replayed_ladder_events(
+                    updated,
+                    replay_events,
+                    verified_complete=effective_verified,
+                    verified_binding_ids=binding_ids if effective_verified else (),
+                )
+                if not _json_value_equal(live, updated):
+                    self._summaries[summary_key] = updated
+                    self._persist_summary_change(summary_key, live, updated)
+                    stats["updated"] += 1
+            stats[mode] += 1
+        if stats["updated"] > 0:
+            self.flush()
+        return stats
 
     @staticmethod
     def _project_missing_episodes(

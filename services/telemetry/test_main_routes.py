@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
 import sys
+import tempfile
 import threading
 import types
 import unittest
+from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
 
@@ -3112,6 +3115,565 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         self.assertTrue(all("drift_details" in r for r in res_50_b2))
         self.assertTrue(all("padding" in r for r in res_50_b1))
 
+
+class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
+    """End-to-end startup replay via main._build_service() using #9448's reader contract."""
+
+    @staticmethod
+    def _hosted_history(index: int, idle: bool) -> list[dict[str, Any]]:
+        from datetime import date, timedelta
+        from services.telemetry import test_runtime_summary_facts_without_recompute as replay
+        from services.telemetry.test_pool_risk_snapshot import _idle_state_snapshot, valuation
+
+        runtime = replay.HOSTED_ACCOUNTS[index][0]
+        bindings = replay.RecordedBookReplay.cases[index][2][-3:]
+        switches = [date(2026, 12, 2), date(2026, 12, 9 if index == 1 else 14)]
+        days = [date(2026, 12, 24) - timedelta(days=n) for n in range(40)]
+        days = sorted(d for d in days if d.weekday() < 5)[-(23, 23, 27)[index]:]
+        events = []
+        for idx, day in enumerate(days):
+            bid = bindings[sum(day >= switch for switch in switches)]
+            kwargs = dict(runtime=runtime, binding=bid, created=f"{day}T06:00:00Z")
+            if idle:
+                kwargs["fill_count"] = 1
+            ev = _idle_state_snapshot(day, **kwargs) if idle else valuation(day, 100000.0 + idx * 50, **kwargs)
+            ev.update(tenant_id="tenant-dev", capital_pool_id=f"pool-{index}")
+            meta = ev["metadata"]
+            meta["runtime_binding_id"] = bid
+            if day in switches:
+                meta["runtime_binding_effective_at"] = f"{day}T01:00:00Z"
+            if day < date(2026, 11, 27):
+                meta.pop("risk_policy_facts", None)
+            else:
+                ladder = day >= date(2026, 12, 7)
+                ver = "3.0" if ladder else "2.0"
+                meta["risk_policy_facts"].update(
+                    risk_policy_id="rp-paper-low-v2",
+                    risk_policy_version=ver,
+                    risk_policy_digest=("3" if ladder else "2") * 64,
+                    drawdown_risk_off=0.05 if ladder else None,
+                    drawdown_warn=0.025 if ladder else None,
+                )
+            events.append(ev)
+        return events
+
+    @staticmethod
+    def _catalog_for(events: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        bids = list(dict.fromkeys(e["binding_id"] for e in events))
+        tenant_id = events[0]["tenant_id"]
+        runtime_id = events[0]["runtime_id"]
+        pool_id = events[0]["capital_pool_id"]
+        catalog = []
+        by_id = {}
+        for i, bid in enumerate(bids):
+            meta: dict[str, Any] = {"tenant_id": tenant_id, "persona_id": f"persona-{pool_id}"}
+            if i > 0:
+                meta["replacement_kind"] = "forward"
+                meta["replacement_parent_binding_id"] = bids[i - 1]
+            item: dict[str, Any] = {
+                "binding_id": bid,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": f"persona-{pool_id}",
+                "deployment_mode": "paper",
+                "deployment_stage": "paper",
+                "status": "retired" if i < len(bids) - 1 else "active",
+                "metadata": meta,
+            }
+            if i < len(bids) - 1:
+                item["replacement_binding_id"] = bids[i + 1]
+            catalog.append(item)
+            by_id[bid] = item
+        return by_id, catalog
+
+    @staticmethod
+    def _fake_binding_store(by_id: dict[str, dict[str, Any]], catalog: list[dict[str, Any]]):
+        class _Store:
+            def get_binding(self, binding_id: str):
+                return by_id.get(binding_id)
+
+            def list_by_pool(self, pool_id: str):
+                return list(catalog)
+
+        return _Store()
+
+    @staticmethod
+    def _write_frozen_summary(summary_path: Path, events: list[dict[str, Any]]) -> RuntimeSummaryProjectionStore:
+        from services.telemetry import pool_risk_snapshot as prs
+
+        fresh = RuntimeSummaryProjectionStore(path=str(summary_path))
+        for ev in events:
+            fresh.project_event(json.loads(json.dumps(ev)))
+        fresh.close()
+        raw = json.loads(summary_path.read_text(encoding="utf-8"))
+        for item in raw.values():
+            item.pop(prs.LADDER_EVIDENCE_KEY, None)
+        summary_path.write_text(json.dumps(raw, indent=2, sort_keys=True), encoding="utf-8")
+        return fresh
+
+    def _run_startup(
+        self,
+        tmp_dir: str,
+        summary_file: Path,
+        binding_events_fn,
+        binding_store,
+        *,
+        inventory_path: Optional[Path] = None,
+    ):
+        env = {
+            "TELEMETRY_STORAGE_DIR": tmp_dir,
+            "TELEMETRY_RUNTIME_SUMMARY_STORE": str(summary_file),
+            "TELEMETRY_TRADE_EPISODE_PROJECTION_STORE": str(Path(tmp_dir) / "ep_proj.json"),
+            "TELEMETRY_TRADE_EPISODE_EVENTS_STORE": str(Path(tmp_dir) / "ep_ev.json"),
+            "TELEMETRY_BUFFER_BACKEND": "memory",
+            "TELEMETRY_DB_DSN": "postgresql://unused/unused",
+            "PANTHEON_RUNTIME_MANAGER_URL": "http://owner.test",
+        }
+        if inventory_path is not None:
+            env["TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH"] = str(inventory_path)
+        else:
+            env["TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH"] = ""
+        with patch.dict(os.environ, env), patch.object(
+            _main, "build_postgres_write_fn", return_value=None
+        ), patch.object(
+            _main, "build_postgres_event_reader", return_value=(lambda *a, **k: None, binding_events_fn)
+        ), patch.object(
+            _main, "_RuntimeBindingAdapter", return_value=binding_store
+        ):
+            return _main._build_service()
+
+    def test_build_service_backfills_all_three_hosted_pools_with_idempotent_restart(self):
+        from services.telemetry import pool_risk_snapshot as prs
+
+        for index in range(3):
+            for idle in (True, False):
+                with self.subTest(index=index, idle=idle), tempfile.TemporaryDirectory() as tmp_dir:
+                    events = self._hosted_history(index, idle)
+                    rt = events[0]["runtime_id"]
+                    pool_id = events[0]["capital_pool_id"]
+                    bids = list(dict.fromkeys(e["binding_id"] for e in events))
+                    expected_map = {e["event_id"]: e["binding_id"] for e in events}
+                    by_id, catalog = self._catalog_for(events)
+                    summary_file = Path(tmp_dir) / "runtime_summaries.json"
+                    fresh_file = Path(tmp_dir) / "fresh.json"
+                    fresh = self._write_frozen_summary(fresh_file, events)
+                    summary_file.write_text(fresh_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+                    inv_file = Path(tmp_dir) / "inventory.json"
+                    inv_file.write_text(
+                        json.dumps(
+                            {
+                                "inventories": [
+                                    {
+                                        "tenant_id": "tenant-dev",
+                                        "runtime_id": rt,
+                                        "capital_pool_id": pool_id,
+                                        "binding_ids": bids,
+                                        "expected_event_bindings": expected_map,
+                                    }
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    calls = []
+
+                    def fake_reader(binding_id, tenant_id=None, limit=50):
+                        return []
+
+                    def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+                        calls.append((list(binding_ids), tenant_id, runtime_id, capital_pool_id, expected_event_bindings))
+                        if expected_event_bindings == expected_map:
+                            return {"complete": True, "events": events}
+                        return {"complete": False, "reason": "ladder_coverage_gap"}
+
+                    fake_reader.pool_risk_ladder_events = fake_ladder
+                    svc = self._run_startup(
+                        tmp_dir,
+                        summary_file,
+                        fake_reader,
+                        self._fake_binding_store(by_id, catalog),
+                        inventory_path=inv_file,
+                    )
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0], bids)
+                    self.assertEqual(calls[0][4], expected_map)
+
+                    served = svc.get_runtime_summary(rt, tenant_id="tenant-dev")
+                    served_fresh = fresh.get(rt, tenant_id="tenant-dev")
+                    for field in (
+                        "pool_risk_snapshots",
+                        "pool_observations",
+                        "pool_risk_snapshot_retained_days",
+                        "pool_drawdown_ladder_history",
+                    ):
+                        self.assertEqual(served[field], served_fresh[field])
+                    self.assertTrue(served["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertNotIn(prs.LADDER_EVIDENCE_KEY, served)
+                    self.assertNotIn(prs.POLICY_RESOLVED_DAY_KEY, served)
+
+                    # Second restart is idempotent: 0 reader calls and identical file bytes.
+                    after_first = summary_file.read_text(encoding="utf-8")
+                    self._run_startup(
+                        tmp_dir,
+                        summary_file,
+                        fake_reader,
+                        self._fake_binding_store(by_id, catalog),
+                        inventory_path=inv_file,
+                    )
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(summary_file.read_text(encoding="utf-8"), after_first)
+
+    def test_build_service_without_inventory_uses_positive_evidence_only(self):
+        from services.telemetry import pool_risk_snapshot as prs
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            events = self._hosted_history(0, True)
+            rt = events[0]["runtime_id"]
+            # Earlier 12/04 04Z ladder read was purged from summary rows but still retained in DB.
+            early_ladder = json.loads(json.dumps(events[0]))
+            early_ladder["event_id"] = "early-ladder-1204"
+            early_ladder["created_at"] = "2026-12-04T04:00:00Z"
+            early_ladder["metadata"]["risk_policy_facts"] = {
+                "risk_policy_id": "rp-paper-low-v2",
+                "risk_policy_version": "3.0",
+                "risk_policy_digest": "3" * 64,
+                "gross_limit": 0.10,
+                "drawdown_risk_off": 0.05,
+                "drawdown_warn": 0.025,
+            }
+            by_id, catalog = self._catalog_for(events)
+            summary_file = Path(tmp_dir) / "runtime_summaries.json"
+            self._write_frozen_summary(summary_file, events)
+            calls = []
+
+            def fake_reader(*_a, **_k):
+                return []
+
+            def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+                calls.append(expected_event_bindings)
+                return {
+                    "complete": False,
+                    "reason": "ladder_coverage_unverified",
+                    "retained_events": [early_ladder, *events],
+                }
+
+            fake_reader.pool_risk_ladder_events = fake_ladder
+            svc = self._run_startup(
+                tmp_dir, summary_file, fake_reader, self._fake_binding_store(by_id, catalog), inventory_path=None
+            )
+            self.assertEqual(calls, [None])
+            served = svc.get_runtime_summary(rt, tenant_id="tenant-dev")
+            hist = served["pool_drawdown_ladder_history"]
+            self.assertFalse(hist["history_complete"])
+            self.assertEqual(hist["first_ladder_day"], "2026-12-04")
+            self.assertNotIn(prs.LADDER_EVIDENCE_KEY, served)
+
+    def test_build_service_lineage_and_reader_fault_matrix_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            events = self._hosted_history(1, False)
+            rt = events[0]["runtime_id"]
+            pool_id = events[0]["capital_pool_id"]
+            bids = list(dict.fromkeys(e["binding_id"] for e in events))
+            expected_map = {e["event_id"]: e["binding_id"] for e in events}
+            by_id, catalog = self._catalog_for(events)
+            inv_file = Path(tmp_dir) / "inv.json"
+            inv_file.write_text(
+                json.dumps(
+                    {
+                        "inventories": [
+                            {
+                                "tenant_id": "tenant-dev",
+                                "runtime_id": rt,
+                                "capital_pool_id": pool_id,
+                                "binding_ids": bids,
+                                "expected_event_bindings": expected_map,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Broken catalog variants must never mark history_complete=True.
+            bad_missing_retired = (dict(by_id), catalog[1:])
+            bad_rollback_edge_cat = json.loads(json.dumps(catalog))
+            bad_rollback_edge_cat[-1]["rollback_parent"] = bids[0]
+            bad_rollback = ({b["binding_id"]: b for b in bad_rollback_edge_cat}, bad_rollback_edge_cat)
+            bad_second_rt_cat = json.loads(json.dumps(catalog)) + [
+                dict(catalog[-1], binding_id="rtb-other-rt", runtime_id="rt-other")
+            ]
+            bad_second_rt = ({b["binding_id"]: b for b in bad_second_rt_cat}, bad_second_rt_cat)
+            for label, pair in (
+                ("missing_store", None),
+                ("missing_retired", bad_missing_retired),
+                ("rollback_edge", bad_rollback),
+                ("second_runtime", bad_second_rt),
+            ):
+                with self.subTest(lineage=label):
+                    sf = Path(tmp_dir) / f"lin-{label}.json"
+                    self._write_frozen_summary(sf, events)
+
+                    def reader(*_a, **_k):
+                        return []
+
+                    reader.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": events}
+                    bstore = None if pair is None else self._fake_binding_store(*pair)
+                    svc = self._run_startup(tmp_dir, sf, reader, bstore, inventory_path=inv_file)
+                    hist = svc.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]
+                    self.assertFalse(hist["history_complete"])
+
+            # Reader faults & cross-tenant/cross-pool/duplicate payloads fail closed without crashing startup.
+            dup_events = [events[0], dict(events[0])]
+            foreign_tenant = [dict(events[0], tenant_id="foreign"), *events[1:]]
+            foreign_pool = [dict(events[0], capital_pool_id="other-pool"), *events[1:]]
+            foreign_rt = [dict(events[0], runtime_id="other-rt"), *events[1:]]
+            env_mismatch = [
+                dict(events[0], correlation_envelope={"tenant_id": "foreign"}),
+                *events[1:],
+            ]
+            bad_results = [
+                ("page_gap", {"complete": False, "reason": "ladder_page_gap"}),
+                ("row_limit", {"complete": False, "reason": "ladder_row_limit"}),
+                ("byte_limit", {"complete": False, "reason": "ladder_byte_limit"}),
+                ("timeout", {"complete": False, "reason": "ladder_timeout"}),
+                ("read_failed", {"complete": False, "reason": "ladder_read_failed"}),
+                ("dup_event_id", {"complete": True, "events": dup_events}),
+                ("cross_tenant", {"complete": True, "events": foreign_tenant}),
+                ("cross_pool", {"complete": True, "events": foreign_pool}),
+                ("cross_runtime", {"complete": True, "events": foreign_rt}),
+                ("envelope_mismatch", {"complete": True, "events": env_mismatch}),
+                ("raises_timeout", TimeoutError("deadline")),
+                ("raises_runtime", RuntimeError("boom")),
+            ]
+            for label, outcome in bad_results:
+                with self.subTest(fault=label):
+                    sf = Path(tmp_dir) / f"fault-{label}.json"
+                    self._write_frozen_summary(sf, events)
+
+                    def reader(*_a, **_k):
+                        return []
+
+                    def ladder_fault(*_a, _out=outcome, **_k):
+                        if isinstance(_out, Exception):
+                            raise _out
+                        return _out
+
+                    reader.pool_risk_ladder_events = ladder_fault
+                    svc = self._run_startup(
+                        tmp_dir, sf, reader, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+                    )
+                    hist = svc.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]
+                    self.assertFalse(hist["history_complete"])
+
+            # Recovery after transient fault succeeds on next startup.
+            sf_retry = Path(tmp_dir) / "fault-retry.json"
+            self._write_frozen_summary(sf_retry, events)
+            attempt = {"n": 0}
+
+            def retry_reader(*_a, **_k):
+                return []
+
+            def retry_ladder(*_a, **_k):
+                attempt["n"] += 1
+                if attempt["n"] == 1:
+                    raise TimeoutError("transient")
+                return {"complete": True, "events": events}
+
+            retry_reader.pool_risk_ladder_events = retry_ladder
+            svc1 = self._run_startup(
+                tmp_dir, sf_retry, retry_reader, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+            )
+            self.assertFalse(
+                svc1.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]["history_complete"]
+            )
+            svc2 = self._run_startup(
+                tmp_dir, sf_retry, retry_reader, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+            )
+            self.assertTrue(
+                svc2.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]["history_complete"]
+            )
+
+    def test_inventory_loader_rejects_malformed_and_tenant_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bad_json = Path(tmp_dir) / "bad.json"
+            bad_json.write_text("{not-json", encoding="utf-8")
+            with patch.dict(os.environ, {"TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH": str(bad_json)}):
+                self.assertIsNone(_main._load_pool_risk_ladder_event_inventory())
+
+            cap_json = Path(tmp_dir) / "cap.json"
+            cap_json.write_text(
+                json.dumps(
+                    {
+                        "inventories": [
+                            {
+                                "tenant_id": "tenant-capacity",
+                                "runtime_id": "rt-1",
+                                "capital_pool_id": "pool-1",
+                                "binding_ids": ["b1"],
+                                "expected_event_bindings": {"e1": "b1"},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH": str(cap_json)}):
+                self.assertIsNone(_main._load_pool_risk_ladder_event_inventory())
+
+            dup_json = Path(tmp_dir) / "dup.json"
+            entry = {
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-1",
+                "capital_pool_id": "pool-1",
+                "binding_ids": ["b1"],
+                "expected_event_bindings": {"e1": "b1"},
+            }
+            dup_json.write_text(json.dumps({"inventories": [entry, entry]}), encoding="utf-8")
+            with patch.dict(os.environ, {"TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH": str(dup_json)}):
+                self.assertIsNone(_main._load_pool_risk_ladder_event_inventory())
+
+    def test_build_service_handles_multi_page_and_65_bindings_safely(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Multi-page (>100 events) through real replay validator succeeds when complete.
+            base_events = self._hosted_history(0, True)
+            rt = base_events[0]["runtime_id"]
+            pool_id = base_events[0]["capital_pool_id"]
+            bids = list(dict.fromkeys(e["binding_id"] for e in base_events))
+            extra_events = [
+                {**json.loads(json.dumps(base_events[0])), "event_id": f"extra-{i}"}
+                for i in range(105)
+            ]
+            all_events = [*extra_events, *base_events]
+            expected_map = {e["event_id"]: e["binding_id"] for e in all_events}
+            by_id, catalog = self._catalog_for(base_events)
+            inv_file = Path(tmp_dir) / "inv-page.json"
+            inv_file.write_text(
+                json.dumps(
+                    {
+                        "inventories": [
+                            {
+                                "tenant_id": "tenant-dev",
+                                "runtime_id": rt,
+                                "capital_pool_id": pool_id,
+                                "binding_ids": bids,
+                                "expected_event_bindings": expected_map,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sf = Path(tmp_dir) / "page.json"
+            self._write_frozen_summary(sf, base_events)
+
+            def paged_reader(*_a, **_k):
+                return []
+
+            paged_reader.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": all_events}
+            svc = self._run_startup(
+                tmp_dir, sf, paged_reader, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+            )
+            hist = svc.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]
+            self.assertTrue(hist["history_complete"])
+
+            # >64 bindings must fail closed without invoking reader.
+            sf65 = Path(tmp_dir) / "b65.json"
+            self._write_frozen_summary(sf65, base_events)
+            raw65 = json.loads(sf65.read_text(encoding="utf-8"))
+            for item in raw65.values():
+                item["_retired_binding_ids"] = [f"ret-{i}" for i in range(65)]
+            sf65.write_text(json.dumps(raw65), encoding="utf-8")
+            invoked = []
+
+            def never_reader(*_a, **_k):
+                return []
+
+            never_reader.pool_risk_ladder_events = lambda *a, **k: invoked.append(1) or {"complete": True, "events": []}
+            svc65 = self._run_startup(
+                tmp_dir, sf65, never_reader, self._fake_binding_store(by_id, catalog), inventory_path=None
+            )
+            self.assertEqual(invoked, [])
+            self.assertFalse(
+                svc65.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]["history_complete"]
+            )
+
+    def test_build_service_with_real_postgres_reader_end_to_end(self):
+        import asyncio
+        from datetime import datetime
+        import asyncpg
+        from scripts.disposable_container import PostgresUnavailable, postgres_container
+
+        def probe(dsn: str):
+            async def check():
+                conn = await asyncpg.connect(dsn, timeout=1)
+                await conn.close()
+            asyncio.run(check())
+
+        try:
+            with postgres_container("pantheon-ladder-main-e2e", probe) as dsn:
+                events = self._hosted_history(2, False)
+                rt = events[0]["runtime_id"]
+                pool_id = events[0]["capital_pool_id"]
+                bids = list(dict.fromkeys(e["binding_id"] for e in events))
+                expected_map = {e["event_id"]: e["binding_id"] for e in events}
+                by_id, catalog = self._catalog_for(events)
+
+                async def seed():
+                    conn = await asyncpg.connect(dsn, timeout=5)
+                    try:
+                        await conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS telemetry_events (
+                                event_id text PRIMARY KEY, event_type text NOT NULL,
+                                created_at timestamptz NOT NULL, payload jsonb NOT NULL,
+                                ingested_seq bigserial UNIQUE
+                            );
+                            TRUNCATE telemetry_events;
+                            """
+                        )
+                        await conn.copy_records_to_table(
+                            "telemetry_events",
+                            columns=["event_id", "event_type", "created_at", "payload"],
+                            records=[
+                                (e["event_id"], e["event_type"], datetime.fromisoformat(e["created_at"]), json.dumps(e))
+                                for e in reversed(events)
+                            ],
+                        )
+                    finally:
+                        await conn.close()
+
+                asyncio.run(seed())
+                _, real_binding_events = build_postgres_event_reader(dsn)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    sf = Path(tmp_dir) / "runtime_summaries.json"
+                    self._write_frozen_summary(sf, events)
+                    inv_file = Path(tmp_dir) / "inv.json"
+                    inv_file.write_text(
+                        json.dumps(
+                            {
+                                "inventories": [
+                                    {
+                                        "tenant_id": "tenant-dev",
+                                        "runtime_id": rt,
+                                        "capital_pool_id": pool_id,
+                                        "binding_ids": bids,
+                                        "expected_event_bindings": expected_map,
+                                    }
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    svc = self._run_startup(
+                        tmp_dir, sf, real_binding_events, self._fake_binding_store(by_id, catalog), inventory_path=inv_file
+                    )
+                    hist = svc.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]
+                    self.assertTrue(hist["history_complete"])
+                    self.assertEqual(hist["first_ladder_day"], "2026-12-07")
+        except PostgresUnavailable as exc:
+            self.skipTest(str(exc))
 
 
 if __name__ == "__main__":

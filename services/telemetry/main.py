@@ -534,6 +534,86 @@ def _canonical_telemetry_table_dependency() -> dict[str, Any]:
     return _run_async(_probe_canonical_telemetry_table(dsn), timeout=3.0)
 
 
+_MAX_LADDER_INVENTORY_BYTES = 32 * 1024 * 1024
+
+
+def _load_pool_risk_ladder_event_inventory():
+    """Load an optional read-only independent pre-retention event inventory.
+
+    Returns ``None`` when unconfigured, unreadable, oversized, or malformed so
+    startup replay degrades to positive-evidence-only mode (fail closed).
+    """
+    raw_path = os.getenv("TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH", "").strip()
+    if not raw_path:
+        return None
+    try:
+        with open(raw_path, "rb") as handle:
+            raw = handle.read(_MAX_LADDER_INVENTORY_BYTES + 1)
+    except OSError as exc:
+        log.warning("pool risk ladder event inventory unreadable (%s): %s", raw_path, exc)
+        return None
+    if len(raw) > _MAX_LADDER_INVENTORY_BYTES:
+        log.warning("pool risk ladder event inventory exceeds %d bytes", _MAX_LADDER_INVENTORY_BYTES)
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.warning("pool risk ladder event inventory invalid JSON: %s", exc)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    entries = payload.get("inventories")
+    if not isinstance(entries, list):
+        return None
+    indexed: dict[tuple[str, str, str], tuple[set[str], dict[str, str]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        tenant_id = entry.get("tenant_id")
+        runtime_id = entry.get("runtime_id")
+        capital_pool_id = entry.get("capital_pool_id")
+        binding_ids = entry.get("binding_ids")
+        expected = entry.get("expected_event_bindings")
+        if (
+            not all(isinstance(v, str) and v and v.strip() == v for v in (tenant_id, runtime_id, capital_pool_id))
+            or tenant_id == "tenant-capacity"
+            or not isinstance(binding_ids, list)
+            or not (1 <= len(binding_ids) <= 64)
+            or not all(isinstance(b, str) and b and b.strip() == b for b in binding_ids)
+            or len(set(binding_ids)) != len(binding_ids)
+            or not isinstance(expected, dict)
+            or not (1 <= len(expected) <= 5000)
+        ):
+            return None
+        binding_set = set(binding_ids)
+        if (
+            any(not isinstance(eid, str) or not eid.strip() or bid not in binding_set for eid, bid in expected.items())
+            or set(expected.values()) != binding_set
+        ):
+            return None
+        scope = (tenant_id, runtime_id, capital_pool_id)
+        if scope in indexed:
+            return None
+        indexed[scope] = (binding_set, dict(expected))
+
+    def _lookup(
+        *,
+        tenant_id: str,
+        runtime_id: str,
+        capital_pool_id: str,
+        binding_ids: list[str],
+    ) -> dict[str, str] | None:
+        item = indexed.get((tenant_id, runtime_id, capital_pool_id))
+        if item is None:
+            return None
+        expected_bindings, mapping = item
+        if set(binding_ids) != expected_bindings or len(binding_ids) != len(expected_bindings):
+            return None
+        return dict(mapping)
+
+    return _lookup
+
+
 def _build_service(lineage_write_store: LineageReadService | None = None) -> TelemetryIngestService:
     """Instantiate TelemetryIngestService with production Postgres and RuntimeBinding wiring.
 
@@ -648,6 +728,15 @@ def _build_service(lineage_write_store: LineageReadService | None = None) -> Tel
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("trade episode startup backfill failed: %s", exc)
+        if callable(getattr(binding_events, "pool_risk_ladder_events", None)):
+            try:
+                runtime_summary_store.backfill_pool_risk_ladder_history(
+                    binding_events,
+                    binding_store=binding_store,
+                    expected_event_inventory=_load_pool_risk_ladder_event_inventory(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("pool risk ladder startup backfill failed: %s", exc)
 
     ingest_svc = TelemetryIngestService(
         schema_path=schema_path,

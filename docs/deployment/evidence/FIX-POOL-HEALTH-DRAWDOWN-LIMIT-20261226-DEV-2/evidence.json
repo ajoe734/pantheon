@@ -1,0 +1,133 @@
+{
+  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
+  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+  "root_cause_class": "RC2",
+  "base": "37923b429fa8917692eb05afd7869e53f85c70eb",
+  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
+  "prerequisite_pr": {
+    "pr": 9448,
+    "merge_commit": "b9495a9d79554e32246543f343f666227137d889",
+    "note": "Reused merged binding_events.pool_risk_ladder_events without modifying services/telemetry/ingest_svc.py."
+  },
+  "parent_reference": {
+    "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+    "pr": 9365,
+    "reviewed_candidate": "1c7e59c1879eb6f78a734748439aa5f5ef8b44af",
+    "parent_run": 51912494104,
+    "observations": "Parent run reported pool_health_unknown (drawdown_or_drawdown_limit_missing) across 23/23/27 rows with first 6 rows missing ladder thresholds. Two reopen rounds found lost same-day pre-close facts (12/08 04Z vs 06Z) and unproved retired bindings on upgrade (12/07 -> 12/16 rollover)."
+  },
+  "scope": {
+    "changed_files": [
+      "services/telemetry/main.py",
+      "services/telemetry/pool_risk_snapshot.py",
+      "services/telemetry/runtime_summary.py",
+      "services/telemetry/test_main_routes.py",
+      "services/telemetry/test_pool_risk_snapshot.py",
+      "services/telemetry/test_runtime_summary_ledger_book.py",
+      "docs/deployment/evidence/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2/evidence.json"
+    ],
+    "not_modified": [
+      "services/telemetry/ingest_svc.py",
+      "acceptance/pool_risk_snapshot_day.py",
+      "acceptance/test_pool_risk_snapshot_day.py",
+      "services/control-plane/persona/test_pool_policy.py",
+      "docs/operations/storage-manifest.json"
+    ],
+    "hosted_actions": "none"
+  },
+  "summary": {
+    "pool_risk_snapshot": [
+      "Added bounded pool-scoped monotonic LADDER_EVIDENCE_KEY (_pool_risk_ladder_evidence) with caps _MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16 (stripped from served_view; never used as a policy limit).",
+      "Added preserve_stored_policy_evidence() called before any overwrite, replacement, or rollover clear of POLICY_KEY / POLICY_RESOLVED_DAY_KEY, preserving dated ladder/non-ladder/error facts without marking legacy bindings tracked.",
+      "Added record_replayed_ladder_events() and needs_ladder_history_backfill() supporting verified-complete replay and retained-only positive-evidence mode (fail-closed).",
+      "Guarded _store_policy() against older-day regression of POLICY_KEY and guarded never_filled backfill_days loop against overwriting existing rank>=1 or valued rows.",
+      "Added read-only drawdown_ladder_history() matching parent 1c7e59c1 schema and emitted on served_view() only when first_ladder_day is present; strips POLICY_RESOLVED_DAY_KEY and LADDER_EVIDENCE_KEY from served_view()."
+    ],
+    "runtime_summary": [
+      "Calls _pool_risk_snapshot.preserve_stored_policy_evidence(current) before keys_to_clear on binding rollover, clears POLICY_RESOLVED_DAY_KEY alongside POLICY_KEY, and preserves LADDER_EVIDENCE_KEY across rollover.",
+      "Added backfill_pool_risk_ladder_history() doing catalog lineage verification (verified_paper_account_lineage + no cross-runtime pool sharing), independent inventory lookup, #9448 reader call, and defense-in-depth scope/alias/dedupe/coverage validation outside self._lock."
+    ],
+    "main": [
+      "Added bounded read-only _load_pool_risk_ladder_event_inventory() (32 MiB cap, strict scope/binding/tenant-capacity validation; returns None when unset or invalid so startup degrades to positive-evidence-only mode).",
+      "Wired runtime_summary_store.backfill_pool_risk_ladder_history() in _build_service() alongside backfill_missing_trade_episodes() reusing #9448 binding_events.pool_risk_ladder_events."
+    ]
+  },
+  "parent_handback": {
+    "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+    "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+    "integration_steps": [
+      "After this PR merges to dev, sync task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 with origin/dev.",
+      "Keep this PR's startup backfill, _load_pool_risk_ladder_event_inventory(), preserve_stored_policy_evidence(), and LADDER_EVIDENCE_KEY implementation; reconcile overlapping hunks in pool_risk_snapshot.py and runtime_summary.py without dropping the never_filled skip-existing-rows guard or rollover POLICY_RESOLVED_DAY_KEY clear.",
+      "Diff remaining undelivered parent changes (acceptance/pool_risk_snapshot_day.py, acceptance/test_pool_risk_snapshot_day.py, services/control-plane/persona/test_pool_policy.py, provenance/account-day additions).",
+      "Re-run full independent cross-family review and CI on the merged parent branch before any hosted acceptance."
+    ],
+    "note": "Parent card retains original delivery, acceptance/pool_risk_snapshot_day.py changes, and hosted acceptance."
+  },
+  "verification": [
+    {
+      "name": "real_frozen_b9495a9d_upgrade_parity",
+      "command": "disposable script in $TMPDIR extracting real b9495a9d runtime_summary.py + pool_risk_snapshot.py and 1c7e59c1 acceptance/pool_risk_snapshot_day.py (with PANTHEON_POOL_POLICY_PATH set)",
+      "result": "PASSED (exit 0): 6/6 hosted-shaped pools (3 pools x idle/valuation, fill_count=1 for idle) exact parity on pool_risk_snapshots, pool_observations, pool_risk_snapshot_retained_days, pool_drawdown_ladder_history; retained-only failed/1 on parent acceptance; verified upgrade pending_14_20/0 on parent acceptance. 4/4 same-day 12/08 04Z/06Z (idle/valuation x forward/reverse) first_ladder_day=2026-12-08 failed/1 on both origin/dev and 1c7e59c1 acceptance. 2/2 cross-binding 12/07->12/16 rollover (idle/valuation) first_ladder_day=2026-12-07 failed/1 on both origin/dev and 1c7e59c1 acceptance."
+    },
+    {
+      "name": "storage_manifest_check",
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "result": "PASSED (exit 0): 406 entries, 0 failures, 4 waivers."
+    },
+    {
+      "name": "final_pytest_batch_1_telemetry_core_and_reader",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
+      "result": "PASSED (exit 0): 161 passed, 41 subtests passed in 92.47s (includes real PostgreSQL 16 end-to-end startup backfill test)."
+    },
+    {
+      "name": "final_pytest_batch_2_projection_policy_and_acceptance",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
+      "result": "PASSED (exit 0): 259 passed, 3 dependency deprecation warnings, 115 subtests passed in 79.29s."
+    }
+  ],
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_tables": 0,
+    "manifest_sync_required": true,
+    "cadence": "Startup backfill runs once per _build_service() boot, only for non-retired paper summaries whose ladder evidence is missing, pre_upgrade_unverified, or missing known bindings (0 DB calls on steady-state already-verified restart). In-event updates run only when an event carries risk_policy_facts, tracked bindings change, or retention truncation triggers.",
+    "hosted_scale": "3 trading paper pools (3 runtime summaries). _load_pool_risk_ladder_event_inventory() reads optional file once at startup (capped at 32 MiB). Reader bounds inherited from #9448 (<=64 bindings, <=100 rows/page, <=5000 events, <=32 MiB JSON, 5s op / 30s total).",
+    "measured_sizes_bytes": {
+      "typical_1_pool_1_non_ladder_ref_4_bindings": 295,
+      "worst_case_1_pool_at_cap": 3473,
+      "worst_case_8_pools_at_cap": 27777
+    },
+    "growth_per_day": "0 B/day on unchanged policy and binding set; bounded strictly by policy version count (<=16 unique non-ladder refs) and binding count (<=64 tracked bindings).",
+    "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16 (overflow sets fail-closed flags); POLICY_RESOLVED_DAY_KEY is one ISO date string (~10 B).",
+    "cleanup": "Oldest unreferenced pools evicted past _MAX_LADDER_EVIDENCE_POOLS; fields leave with the summary on retirement; stripped from served_view(). Delta journal bytes are compacted by the existing RuntimeSummaryProjectionStore flush/full-persist mechanism.",
+    "manifest_suggested_entries": [
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot ladder evidence",
+        "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_ladder_evidence.<pool_id>",
+        "cadence": "At startup only when unverified/missing bindings; during runtime only when an event carries risk_policy_facts, tracked bindings change, or POLICY_KEY is preserved on rollover/overwrite.",
+        "size": "295 B typical (1 pool, 1 non-ladder ref, 4 bindings); 3,473 B worst-case 1 pool at cap; 27,777 B worst-case 8 pools at cap (compact JSON)",
+        "growth_per_day": "0 B on unchanged policy/binding; bounded by policy version/binding count",
+        "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16 (cap flags fail closed)",
+        "cleanup": "oldest unreferenced pools evicted past cap; leaves with summary on retirement; stripped from served_view",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "if len(store) > _MAX_LADDER_EVIDENCE_POOLS:"
+        }
+      }
+    ]
+  },
+  "review_independence": {
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "cross_family": true
+  },
+  "residuals": [
+    "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry for serialized registration.",
+    "Real frozen b9495a9d idle pools with fill_count=0 (never_filled) historically overwrote existing pre-v3.0 rows (2026-12-02..2026-12-04) with v3.0 because b9495a9d lacked the backfill_days skip-existing-rows guard. This PR adds the guard for fresh/post-upgrade runs without rewriting historical ROWS_KEY rows during startup backfill (since #9448's reader intentionally omits plain heartbeats and fills). Any pre-upgrade never_filled idle summary already overwritten by b9495a9d continues to reflect its persisted rows honestly and fails closed.",
+    "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed on immediate rerun.",
+    "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows."
+  ]
+}

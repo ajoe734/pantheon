@@ -498,6 +498,75 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
                           for r in before["positions"]])
         self.assertEqual((summary["executed_trade_count"], summary["ledger_cash"]), (1, after["cash"]))
 
+    def test_ladder_evidence_persists_across_delta_and_rollover_and_is_stripped(self):
+        from services.telemetry import pool_risk_snapshot as prs
+
+        store_path = Path(self._tmp.name) / "ladder-summaries.json"
+        store = RuntimeSummaryProjectionStore(str(store_path))
+        pool_id = self.base["capital_pool_id"]
+        policy = {
+            "risk_policy_id": "rp-1",
+            "risk_policy_version": "3.0",
+            "risk_policy_digest": "3" * 64,
+            "gross_limit": 0.10,
+            "drawdown_risk_off": 0.05,
+            "drawdown_warn": 0.025,
+        }
+        first_ev = {
+            **heartbeat(
+                facts(1, binding_lineage=("old",)),
+                n=1,
+                binding="old",
+                at="2026-12-08T04:00:00Z",
+                extra={"risk_policy_facts": policy},
+            ),
+            **self.base,
+        }
+        raw_first = store.project_event(first_ev)
+        self.assertEqual(raw_first[prs.POLICY_RESOLVED_DAY_KEY], "2026-12-08")
+        self.assertEqual(raw_first[prs.LADDER_EVIDENCE_KEY][pool_id]["first_ladder_day"], "2026-12-08")
+        served_first = store.get(self.base["runtime_id"], tenant_id=self.base["tenant_id"])
+        self.assertNotIn(prs.LADDER_EVIDENCE_KEY, served_first)
+        self.assertNotIn(prs.POLICY_RESOLVED_DAY_KEY, served_first)
+
+        # Second event writes a delta record; verify delta replay before full compaction.
+        second_ev = {
+            **heartbeat(
+                facts(2, binding_lineage=("old",)),
+                n=2,
+                binding="old",
+                at="2026-12-08T06:00:00Z",
+                extra={"risk_policy_facts": {**policy, "drawdown_risk_off": None, "drawdown_warn": None}},
+            ),
+            **self.base,
+        }
+        store.project_event(second_ev)
+        self.assertGreater(store._delta_persist_count, 0)
+        store._close_delta_fd()
+        delta_reloaded = RuntimeSummaryProjectionStore(str(store_path))
+        raw_delta = delta_reloaded._summaries[key_of(delta_reloaded)]
+        self.assertEqual(raw_delta[prs.LADDER_EVIDENCE_KEY][pool_id]["first_ladder_day"], "2026-12-08")
+        self.assertEqual(raw_delta[prs.POLICY_RESOLVED_DAY_KEY], "2026-12-08")
+
+        store.close()
+        reloaded = RuntimeSummaryProjectionStore(str(store_path))
+
+        # Forward rollover clears POLICY_KEY and POLICY_RESOLVED_DAY_KEY but preserves LADDER_EVIDENCE_KEY.
+        roll_ev = {
+            **heartbeat(
+                facts(3, binding_lineage=("old", "new")),
+                n=3,
+                binding="new",
+                at="2026-12-16T01:00:00Z",
+            ),
+            **self.base,
+        }
+        raw_after = reloaded.project_event(roll_ev)
+        self.assertNotIn(prs.POLICY_KEY, raw_after)
+        self.assertNotIn(prs.POLICY_RESOLVED_DAY_KEY, raw_after)
+        self.assertEqual(raw_after[prs.LADDER_EVIDENCE_KEY][pool_id]["first_ladder_day"], "2026-12-08")
+        self.assertEqual(raw_after[prs.LADDER_EVIDENCE_KEY][pool_id]["tracked_bindings"], ["new", "old"])
+
 
 if __name__ == "__main__":
     unittest.main()
