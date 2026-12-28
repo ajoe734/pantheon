@@ -1,12 +1,15 @@
 """Controls for the read-only published-positions probe; ledgers are written by the real runtime, summaries by the real store."""
 import importlib.machinery
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -83,6 +86,84 @@ def fx(tmp_path):
 
 def run(args):
     return probe.judge(args, sleep=lambda _s: None)
+
+
+def strict_owner_reads(monkeypatch, tenant, bindings, telemetry_url, telemetry_payload):
+    """Use the real inbound validators at the two paper probes' HTTP boundary."""
+    from flask import Flask
+    from services.runtime_auth_inbound import AuthError, validate_request_auth
+    from services.telemetry.auth import resolve_telemetry_authority
+
+    manager_url = "https://rm.invalid/api/runtime-bindings"
+    strict_env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "test-only-paper-signing-key",
+        "PANTHEON_RUNTIME_JWT_ISSUER": "test-issuer",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE": "test-runtime",
+    }
+    for key, value in strict_env.items():
+        monkeypatch.setenv(key, value)
+        monkeypatch.delenv(key.replace("RUNTIME_", "RUNTIME_MANAGER_"), raising=False)
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "legacy:operator")
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_ROLES", "operator")
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_TENANT_ID", "other-tenant")
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_JWT_TTL_SECONDS", "86400")
+    monkeypatch.setenv("PANTHEON_TENANT_ID", tenant)
+    monkeypatch.setenv("PANTHEON_TELEMETRY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "test-telemetry-only")
+    monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TENANTS", tenant)
+    app = Flask(__name__)
+    reads = []
+
+    def urlopen(request, timeout):
+        assert request.get_method() == "GET"
+        assert request.get_header("X-tenant-id") == tenant
+        reads.append(request.full_url)
+        if request.full_url == manager_url:
+            try:
+                ctx = validate_request_auth(
+                    authorization=request.get_header("Authorization"), env=strict_env,
+                    required_roles=("viewer",), allow_shared_secret=True,
+                )
+            except AuthError as exc:
+                raise HTTPError(manager_url, exc.status_code, exc.code, {}, None) from exc
+            assert ctx.roles == {"viewer"}
+            assert ctx.claims["tenant_id"] == tenant
+            assert ctx.claims["allowed_tenants"] == [tenant]
+            assert 0 < ctx.claims["exp"] - ctx.claims["iat"] <= 120
+            payload = {"bindings": bindings}
+        else:
+            assert request.full_url == telemetry_url
+            with app.test_request_context(headers=request.headers):
+                authority = resolve_telemetry_authority(required_roles=("service",))
+                assert (authority.token_kind, authority.tenant_id) == ("service", tenant)
+            payload = telemetry_payload
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(HTTPError) as rejected:
+        urlopen(urllib.request.Request(manager_url, headers={
+            "Authorization": "Bearer legacy:operator", "X-Tenant-Id": tenant,
+        }), timeout=35)
+    assert (rejected.value.code, rejected.value.reason) == (401, "AUTH_TOKEN_FORMAT")
+    reads.clear()
+    return reads
+
+
+def test_published_positions_with_strict_runtime_manager(fx, monkeypatch, capsys):
+    summary_url = f"https://tel.invalid/api/telemetry/runtime-summaries/{fx.runtime_id}"
+    reads = strict_owner_reads(monkeypatch, "tenant-a", fx.bindings, summary_url, fx.publish())
+    args = ["--runtime-manager-url", "https://rm.invalid", "--telemetry-url", "https://tel.invalid",
+            "--state-root", str(fx.root), "--window", "0"]
+    assert probe.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["runtimes_with_open_position"] == [fx.runtime_id]
+    assert reads == ["https://rm.invalid/api/runtime-bindings", summary_url]
+
+    reads.clear()
+    monkeypatch.delenv("PANTHEON_RUNTIME_JWT_SECRET")
+    assert probe.main(args) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "paper_ledger_published_positions_unreadable"
+    assert reads == []
 
 
 def test_equal_book_and_rows_with_an_open_position_pass_and_name_the_holder(fx):
