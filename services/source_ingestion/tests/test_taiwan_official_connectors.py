@@ -3581,3 +3581,59 @@ def test_ssf_margin_date_must_match_the_market_date(table: str, margin_date: str
     payload[table] = [{**payload[table][0], "Date": margin_date}]
     with pytest.raises(SourceEvidenceError, match="margin table dates"):
         taifex_ssf_normalized_rows(payload)
+
+
+def _two_contract_ssf_payload() -> dict:
+    return {
+        "SingleStockFuturesMargining": [{"Contract": "CAF", "UnderlyingSecurityCode": "1303", "Date": "20261224"}],
+        "SingleStockFuturesETFMargining": [{"Contract": "NYF", "UnderlyingSecurityCode": "0050", "Date": "20261224"}],
+        "DailyMarketReportFut": [{"Date": "20261224", "Contract": code, "ContractMonth(Week)": "202701",
+                                  "TradingSession": "一般", "SettlementPrice": "10"} for code in ("CAF", "NYF")],
+        "stockLists": {"CA": {"unit": 2000, "underlying_code": "1303"},
+                       "NY": {"unit": 10000, "underlying_code": "0050", "is_etf": True}},
+    }
+
+
+@pytest.mark.parametrize("table", ["SingleStockFuturesMargining", "SingleStockFuturesETFMargining",
+                                   "DailyMarketReportFut"])
+def test_ssf_every_date_alias_of_every_row_must_agree(table: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = _two_contract_ssf_payload()
+    payload[table][-1]["PublicationDate"] = "20261223"
+    with pytest.raises(SourceEvidenceError, match="conflicting raw date"):
+        taifex_ssf_normalized_rows(payload)
+
+
+@pytest.mark.parametrize("table", ["SingleStockFuturesMargining", "SingleStockFuturesETFMargining"])
+def test_ssf_margin_rows_of_one_contract_must_not_conflict(table: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = _two_contract_ssf_payload()
+    payload[table].insert(0, {**payload[table][0], "Date": "20261223"})
+    with pytest.raises(SourceEvidenceError, match="conflicting margin rows"):
+        taifex_ssf_normalized_rows(payload)
+
+
+def test_ssf_margin_chinese_column_names_work_end_to_end() -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = _two_contract_ssf_payload()
+    for table in ("SingleStockFuturesMargining", "SingleStockFuturesETFMargining"):
+        row = payload[table][0]
+        payload[table] = f"契約代號,標的證券代號,日期\n{row['Contract']},{row['UnderlyingSecurityCode']},20261224\n"
+    rows = taifex_ssf_normalized_rows(payload)
+    assert [(r["contract"], r["date"], r["margin_date"]) for r in rows] == [
+        ("CAF", "2026-12-24", "2026-12-24"), ("NYF", "2026-12-24", "2026-12-24")]
+
+
+@pytest.mark.parametrize("dataset,venue", [("tw_margin_short_balance", "TWSE"), ("tw_margin_short_balance", "TPEx"),
+                                           ("tw_institutional_flow", "TPEx")])
+def test_malformed_official_rows_are_refused_not_dropped(dataset: str, venue: str) -> None:
+    adapter = _tw_official.TaiwanOfficialMarketDatasetAdapter()
+    good = {"股票代號": "2330", "Date": "20261224"}
+    for payload in ([good, None], {"data": [good, "x"]}, {"fields": ["股票代號", "Date"], "data": [["2330"]]},
+                    "股票代號,Date\n2330,20261224\n2317\n"):
+        with pytest.raises(SourceEvidenceError):
+            adapter.records_from_payload(dataset, venue, payload)
+    assert adapter.records_from_payload(dataset, venue, []) == ()

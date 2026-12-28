@@ -184,3 +184,11 @@ def test_every_reader_refuses_non_object_and_short_rows(name: str) -> None:
 def test_injected_daily_market_rows_refuse_non_objects() -> None:
     with pytest.raises(tw.SourceEvidenceError):
         tw._taifex_text_rows([{"Contract": "CAF"}, None])
+
+
+@pytest.mark.parametrize("parse", [tw._parse_taifex_options_chip_body, tw._parse_taifex_futures_chip_body])
+def test_date_only_row_after_a_valid_row_is_refused(parse) -> None:
+    good = json.loads(PCR_BYTES if parse is tw._parse_taifex_options_chip_body else JSON_DERIVED)[0]
+    date_only = {key: value for key, value in good.items() if key in ("Date", "日期")}
+    with pytest.raises(tw.SourceEvidenceError, match="in row 1"):
+        parse(json.dumps([good, date_only]).encode())

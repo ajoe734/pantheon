@@ -1012,8 +1012,7 @@ def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] 
             parsed = json.loads(payload)
             return _rows_from_payload(parsed)
         except json.JSONDecodeError:
-            reader = csv.DictReader(io.StringIO(payload))
-            return tuple(dict(r) for r in reader)
+            return _taifex_csv_rows(csv.DictReader(io.StringIO(payload)))
     if isinstance(payload, Mapping):
         fields = payload.get("fields")
         data = payload.get("data")
@@ -1022,18 +1021,28 @@ def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] 
             rows = []
             for item in data:
                 if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
+                    if len(item) != len(field_names):
+                        raise SourceEvidenceError("official payload row does not match its fields; refusing to drop it")
                     rows.append(dict(zip(field_names, item)))
                 elif isinstance(item, Mapping):
                     rows.append(dict(item))
+                else:
+                    raise SourceEvidenceError("official payload contains a non-object row; refusing to drop it")
             return tuple(rows)
         for key in ("data", "results", "items"):
             value = payload.get(key)
             if isinstance(value, list):
-                return tuple(dict(item) for item in value if isinstance(item, Mapping))
+                return _mapping_rows(value)
         return (dict(payload),)
     if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
-        return tuple(dict(item) for item in payload if isinstance(item, Mapping))
+        return _mapping_rows(payload)
     return tuple()
+
+
+def _mapping_rows(items: Sequence[Any]) -> tuple[dict[str, Any], ...]:
+    if any(not isinstance(item, Mapping) for item in items):
+        raise SourceEvidenceError("official payload contains a non-object row; refusing to drop it")
+    return tuple(dict(item) for item in items)
 
 
 def _endpoint_for(dataset: str, venue: str) -> Mapping[str, Any]:
@@ -1938,6 +1947,10 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 bridge: dict[str, Any] = {}
                 try:
                     stored_previous = self.previous_session_lookup(self.connector_id, previous)
+                    history = getattr(self.previous_session_lookup, "earlier_sessions_lookup", None)
+                    if stored_previous and history is not None:
+                        older = history(self.connector_id, previous, is_session_day=_is_session_day)
+                        bridge = {"earlier_sessions": tuple(item for item in older if item[0] < previous)}
                 except ChipSessionUndecidable:
                     # gap bridging: check all stored earlier sessions in the bounded lookback window
                     earlier_sessions_lookup = getattr(self.previous_session_lookup, "earlier_sessions_lookup", None)
@@ -2925,13 +2938,14 @@ def _parse_taifex_dataset_body(
             f"{dataset_name}: neither a JSON array of rows nor a comma separated table; "
             f"first bytes {_taifex_body_head(raw_bytes)}"
         )
-    present = set().union(*(r.keys() for r in rows))
-    missing = [list(group) for group in required if not any(name in present for name in group)]
-    if missing:
-        raise SourceEvidenceError(
-            f"{dataset_name} format changed: missing required columns {[g[0] for g in missing]} "
-            f"(accepted spellings {missing}); columns found {sorted(map(str, present))}"
-        )
+    for index, row in enumerate(rows):
+        present = {str(k) for k, v in row.items() if v is not None and str(v).strip()}
+        missing = [list(group) for group in required if not any(name in present for name in group)]
+        if missing:
+            raise SourceEvidenceError(
+                f"{dataset_name} format changed: missing required columns {[g[0] for g in missing]} "
+                f"in row {index} (accepted spellings {missing}); columns found {sorted(present)}"
+            )
     return list(rows)
 
 
@@ -3152,74 +3166,38 @@ def taifex_ssf_normalized_rows(
         raise SourceEvidenceError("DailyMarketReportFut: missing table from payload")
     if "stockLists" not in payload or payload.get("stockLists") is None:
         raise SourceEvidenceError("stockLists: missing table from payload")
-    for row in _ssf_payload_rows("SingleStockFuturesMargining", payload.get("SingleStockFuturesMargining"), _TAIFEX_SSF_MARGIN_REQUIRED):
-        raw_margin_date = _raw_date_text(row.get("Date"))
-        parsed_margin_date = _parse_strict_tw_date(raw_margin_date) if raw_margin_date is not None else None
-        if raw_margin_date is not None and parsed_margin_date is None:
-            raise SourceEvidenceError(f"SingleStockFuturesMargining invalid Date {row.get('Date')!r}")
-        margin_date = parsed_margin_date.isoformat() if parsed_margin_date is not None else ""
-        if margin_date and margin_date > latest_margin_date:
-            latest_margin_date = margin_date
-        code = _text(row.get("Contract"))
-        if not code or not _SSF_MARGIN_CONTRACT_CODE.fullmatch(code):
-            raise SourceEvidenceError(
-                f"SingleStockFuturesMargining row has missing/invalid Contract {row.get('Contract')!r}"
-            )
-        if _SSF_CONTRACT_CODE.match(code):
-            u_code = _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode"))
-            if not u_code:
-                raise SourceEvidenceError(
-                    f"SingleStockFuturesMargining missing/invalid UnderlyingSecurityCode for SSF {code}"
-                )
-            margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
-            margins[code] = {
-                "underlying_code": u_code,
-                "contract_name": _text(row.get("ContractName")),
-                "margin_mode": "rate",
-                "margin_tier": _text(row.get("GroupLevel")),
-                "clearing_margin_rate": _ssf_percent_to_fraction(row.get("ClearingMarginRate")),
-                "maintenance_margin_rate": _ssf_percent_to_fraction(row.get("MaintenanceMarginRate")),
-                "initial_margin_rate": _ssf_percent_to_fraction(row.get("InitialMarginRate")),
-                "margin_date": margin_date,
-                "raw_margin_row": dict(row),
-            }
     etf_margin_table_missing = "SingleStockFuturesETFMargining" not in payload
-    etf_margin_rows = (
-        ()
-        if etf_margin_table_missing
-        else _ssf_payload_rows("SingleStockFuturesETFMargining", payload.get("SingleStockFuturesETFMargining"), _TAIFEX_SSF_MARGIN_REQUIRED)
-    )
-    for row in etf_margin_rows:
-        raw_margin_date = _raw_date_text(row.get("Date"))
-        parsed_margin_date = _parse_strict_tw_date(raw_margin_date) if raw_margin_date is not None else None
-        if raw_margin_date is not None and parsed_margin_date is None:
-            raise SourceEvidenceError(f"SingleStockFuturesETFMargining invalid Date {row.get('Date')!r}")
-        margin_date = parsed_margin_date.isoformat() if parsed_margin_date is not None else ""
-        if margin_date and margin_date > latest_margin_date:
-            latest_margin_date = margin_date
-        code = _text(row.get("Contract"))
-        if not code or not _SSF_MARGIN_CONTRACT_CODE.fullmatch(code):
-            raise SourceEvidenceError(
-                f"SingleStockFuturesETFMargining row has missing/invalid Contract {row.get('Contract')!r}"
-            )
-        if _SSF_CONTRACT_CODE.match(code):
-            u_code = _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode"))
+    for table, margin_mode in (("SingleStockFuturesMargining", "rate"), ("SingleStockFuturesETFMargining", "fixed")):
+        if table not in payload:
+            continue
+        for row in _ssf_payload_rows(table, payload.get(table), _TAIFEX_SSF_MARGIN_REQUIRED):
+            margin_date = _extract_strict_chip_raw_date(row, connector_id=table, dataset=TAIFEX_SSF_DATASET)
+            latest_margin_date = max(latest_margin_date, margin_date)
+            code = _text(_first(row, "Contract", "契約代號"))
+            if not code or not _SSF_MARGIN_CONTRACT_CODE.fullmatch(code):
+                raise SourceEvidenceError(f"{table} row has missing/invalid Contract {code!r}")
+            if not _SSF_CONTRACT_CODE.match(code):
+                continue
+            u_code = _normalize_ssf_underlying_code(_first(row, "UnderlyingSecurityCode", "標的證券代號"))
             if not u_code:
-                raise SourceEvidenceError(
-                    f"SingleStockFuturesETFMargining missing/invalid UnderlyingSecurityCode for SSF {code}"
-                )
+                raise SourceEvidenceError(f"{table} missing/invalid UnderlyingSecurityCode for SSF {code}")
             margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
-            margins[code] = {
+            entry: dict[str, Any] = {
                 "underlying_code": u_code,
                 "contract_name": _text(row.get("ContractName")),
-                "margin_mode": "fixed",
-                "margin_tier": "",
-                "clearing_margin_amount": _float(row.get("ClearingMargin")),
-                "maintenance_margin_amount": _float(row.get("MaintenanceMargin")),
-                "initial_margin_amount": _float(row.get("InitialMargin")),
-                "margin_date": margin_date,
-                "raw_margin_row": dict(row),
+                "margin_mode": margin_mode,
+                "margin_tier": _text(row.get("GroupLevel")) if margin_mode == "rate" else "",
             }
+            for level in ("clearing", "maintenance", "initial"):
+                if margin_mode == "rate":
+                    entry[f"{level}_margin_rate"] = _ssf_percent_to_fraction(row.get(f"{level.title()}MarginRate"))
+                else:
+                    entry[f"{level}_margin_amount"] = _float(row.get(f"{level.title()}Margin"))
+            entry.update(margin_date=margin_date, raw_margin_row=dict(row))
+            previous = margins.get(code)
+            if previous is not None and previous != entry:
+                raise SourceEvidenceError(f"{table} conflicting margin rows for contract {code}")
+            margins[code] = entry
     stock_lists = payload.get("stockLists")
     units = (
         parse_taifex_stock_lists_units(stock_lists)
@@ -3247,8 +3225,8 @@ def taifex_ssf_normalized_rows(
         else _ssf_payload_rows("FinalSettlementPriceSSF", payload.get("FinalSettlementPriceSSF"), _TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED)
     )
     for row in final_settlement_rows:
-        code = _text(row.get("Contract"))
-        day = _roc_date_to_iso(row.get("TheFinalSettlementDay"))
+        code = _text(_first(row, "Contract", "契約代號"))
+        day = _roc_date_to_iso(_first(row, "TheFinalSettlementDay", "最後結算日"))
         if code and day and (code not in last_final or day > last_final[code]["day"]):
             last_final[code] = {
                 "day": day,
@@ -3288,13 +3266,9 @@ def taifex_ssf_normalized_rows(
             continue
         if session == "盤後" or "/" in month:
             continue
-        raw_date = _first(row, "Date", "日期", "date", "TradingDate", "PublicationDate", "trade_date")
-        parsed_date = _parse_strict_tw_date(raw_date)
-        price_date = parsed_date.isoformat() if parsed_date is not None else ""
+        price_date = _extract_strict_chip_raw_date(row, connector_id=code, dataset="DailyMarketReportFut")
         if not price_date:
-            raise SourceEvidenceError(
-                f"DailyMarketReportFut missing/invalid Date {raw_date!r} for SSF {code}"
-            )
+            raise SourceEvidenceError(f"DailyMarketReportFut missing/invalid Date for SSF {code}")
         if not _SSF_CONTRACT_MONTH.match(month):
             raise SourceEvidenceError(
                 f"DailyMarketReportFut invalid ContractMonth {month!r} for SSF {code}"

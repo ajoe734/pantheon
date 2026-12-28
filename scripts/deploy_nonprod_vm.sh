@@ -1851,7 +1851,6 @@ verify_bounded_source_refresh_readback() {
     BOUNDED_REFRESH_PENDING_FRONTIER_ID="${BOUNDED_REFRESH_PENDING_FRONTIER_ID:-}" \
     BOUNDED_REFRESH_SELECTED_FRONTIER_IDS="${BOUNDED_REFRESH_SELECTED_FRONTIER_IDS:-}" \
     BOUNDED_REFRESH_SELECTED_RUN_DATE="${BOUNDED_REFRESH_SELECTED_RUN_DATE:-}" \
-    BOUNDED_REFRESH_SCHEDULED_RUN_IDS="${BOUNDED_REFRESH_SCHEDULED_RUN_IDS:-}" \
     BOUNDED_REFRESH_SCHEDULER_LOG_PATH="${evidence_dir}/scheduler.log" \
     BOUNDED_REFRESH_PREFLIGHT_REASON="${BOUNDED_REFRESH_PREFLIGHT_REASON:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE="${BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE:-}" \
@@ -1985,8 +1984,7 @@ if _sel_rd:
  date.fromisoformat(_sel_rd)
 _job_rd=str((record_metadata.get("ingest_job") or {}).get("run_date") or "").strip()
 if _sel_rd and _job_rd and _job_rd!=_sel_rd:raise SystemExit(f"ingest_job.run_date {_job_rd!r}!={_sel_rd!r}")
-_sched_rids={x.strip() for x in os.environ.get("BOUNDED_REFRESH_SCHEDULED_RUN_IDS","").split(",") if x.strip()}
-_seen_fids,_saw_tick=set(),False
+_sched_rids,_seen_fids,_bound=set(),set(),{}
 _slog=os.environ.get("BOUNDED_REFRESH_SCHEDULER_LOG_PATH","").strip()
 if _slog and Path(_slog).is_file():
  for _ln in Path(_slog).read_text(encoding="utf-8",errors="replace").splitlines():
@@ -1995,21 +1993,24 @@ if _slog and Path(_slog).is_file():
   try:_td=json.loads(_ln)
   except ValueError:continue
   if not isinstance(_td,dict) or not("ran_frontier_runs" in _td or "ran_ingest_run_ids" in _td):continue
-  _saw_tick=True
   for _e in _td.get("ran_frontier_runs") or []:
    if not isinstance(_e,dict) or str(_e.get("connector_id") or "").strip()!=connector_id:continue
    _ef,_er,_ei=str(_e.get("frontier_id") or "").strip(),str(_e.get("run_date") or "").strip(),str(_e.get("ingest_run_id") or "").strip()
    if not _ef or not _ei:raise SystemExit(f"bad ran_frontier_runs {_e!r}")
    if _sel_fids and _ef not in _sel_fids:raise SystemExit(f"frontier_id {_ef!r} not in {sorted(_sel_fids)!r}")
    if _sel_rd and _er!=_sel_rd:raise SystemExit(f"run_date {_er!r}!={_sel_rd!r}")
+   if _bound.setdefault(_ei,(_ef,_er))!=(_ef,_er):raise SystemExit(f"ingest run {_ei!r} is claimed by two frontiers")
    _seen_fids.add(_ef);_sched_rids.add(_ei)
-  _sched_rids|={str(x).strip() for x in _td.get("ran_ingest_run_ids") or [] if str(x or "").strip()}
+  if not(_sel_fids or _sel_rd):_sched_rids|={str(x).strip() for x in _td.get("ran_ingest_run_ids") or [] if str(x or "").strip()}
 if(_sel_fids or _sel_rd) and not _seen_fids:raise SystemExit("no ran_frontier_runs for selected frontier")
 if not(_sel_fids<=_seen_fids):raise SystemExit(f"missed frontiers {sorted(_sel_fids-_seen_fids)!r}")
 if _sched_rids:
  _cids={str(c.get("ingest_run_id") or "").strip() for c in candidates}
  if run_id not in _sched_rids:raise SystemExit(f"run_id {run_id!r} not in scheduled {sorted(_sched_rids)!r}")
  if _sched_rids-_cids:raise SystemExit(f"missing receipts {sorted(_sched_rids-_cids)!r}")
+ for _c in candidates:
+  _b,_cf=_bound.get(str(_c.get("ingest_run_id") or "").strip()),str(_c.get("frontier_id") or "").strip()
+  if _b and _cf and _cf!=_b[0]:raise SystemExit(f"receipt frontier_id {_cf!r} contradicts scheduled {_b[0]!r}")
 actual_dataset = str(provenance.get("dataset") or record_metadata.get("dataset") or "").strip()
 if expected_dataset and (profile is not None or connector_id == "tw-taifex-futures-options-chip" or actual_dataset):
  if actual_dataset != expected_dataset:

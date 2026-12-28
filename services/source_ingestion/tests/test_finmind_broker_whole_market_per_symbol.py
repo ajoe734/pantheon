@@ -593,3 +593,11 @@ def test_storage_objects_parquet_rejects_bad_dates_alias_conflicts_and_mixed_row
         expected_symbols=expected, storage_objects_enabled=True,
     )
     assert ok_res["status"] == "complete" and ok_res["rows"] == 2000, ok_res
+
+
+def test_broker_row_without_a_stock_code_is_not_completion_evidence() -> None:
+    from services.source_ingestion.connectors.finmind_taiwan import validate_broker_row_identity
+
+    row = {"date": "2026-12-24", "buy": 1000, "sell": 1000}
+    assert validate_broker_row_identity(row, expected_symbol="2330", expected_trade_date="2026-12-24") is None
+    assert validate_broker_row_identity({**row, "stock_id": "2330"}, expected_symbol="2330") == ("2026-12-24", "2330")

@@ -834,3 +834,36 @@ def test_ssf_readback_refuses_margin_date_of_another_day(field: str) -> None:
         session, error = derive("tw-taifex-futures-options-chip", {"date": "2026-12-24", **value}, {},
                                 is_session_day=governed_chip_session_day)
         assert (error is None) is ok, (value, session, error)
+
+
+def test_replay_of_an_older_stored_batch_is_refused_beside_the_previous_anchor(tmp_path) -> None:
+    def day(pairs):
+        return [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}", "融資前日餘額": str(before + i),
+                 "融資今日餘額": str(after + i), "融券前日餘額": "5", "融券今日餘額": "5"}
+                for i, (before, after) in enumerate([pairs] * 20)]
+
+    older, previous = day((100, 120)), day((120, 100))
+    records, write, fetch = _stored_1223(tmp_path, previous)
+    stored = [r.metadata for r in records]
+    write("2026-12-23", stored)
+    write("2026-12-22", [{**m, "date": "2026-12-22", "raw_row": {}, "normalized_row": {
+        **m["normalized_row"], "date": "2026-12-22", "raw_row": {}, "session_chain": {},
+        "margin_previous_balance": int(row["融資前日餘額"]), "margin_balance": int(row["融資今日餘額"])}}
+        for m, row in zip(stored, older)])
+    with pytest.raises(SourceEvidenceError, match="replays the stored previous batch"):
+        fetch(older)
+
+
+@pytest.mark.parametrize("conflict", [
+    {"date": "2026-12-23junk"}, {"raw_row": {"Date": "1151222"}}, {"as_of_date": "2026-12-22"},
+    {"normalized": {"session_chain": {"session": "2026-12-22"}}},
+])
+def test_stored_anchor_with_a_contradicting_date_field_is_refused(tmp_path, conflict) -> None:
+    payload = _balances(20, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    extra = dict(conflict)
+    nested = extra.pop("normalized", {})
+    write("2026-12-23", [{**r.metadata, **extra, "normalized_row": {**r.metadata["normalized_row"], **nested}}
+                         for r in records])
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        fetch(payload)

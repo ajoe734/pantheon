@@ -9742,6 +9742,15 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
     p_mb_stale = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records_stale.json"), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label="r3-mb-stale")
     assert p_mb_stale.returncode != 0 and "2317" in p_mb_stale.stderr, p_mb_stale.stderr
 
+    # R5: each selected frontier is bound to its own run; borrowed or merely listed run ids are no evidence.
+    for label, second_run in (("shared", "ran-b1"), ("unbound", "ran-other")):
+        log = mb_dir / f"sched_{label}.log"
+        log.write_text(json.dumps({"ran_frontier_runs": [
+            {"connector_id": fm_cid, "frontier_id": fid, "run_date": "2026-12-24", "ingest_run_id": rid}
+            for fid, rid in (("fr-b1", "ran-b1"), ("fr-b2", second_run))], "ran_ingest_run_ids": ["ran-b1", "ran-b2"]}) + "\n")
+        proc = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(log)}, label=f"r5-{label}")
+        assert proc.returncode != 0, (label, proc.stdout)
+
     # R4: a selected frontier needs run evidence; a blank, corrupt or startup-only log is refused.
     stale_args = [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds]
     for label, text in (("empty", ""), ("corrupt", "{not json}\n"), ("startup", '{"status": "starting"}\n')):

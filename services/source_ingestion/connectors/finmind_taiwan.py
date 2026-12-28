@@ -284,12 +284,10 @@ def validate_broker_row_identity(
         bare = _bare_tw_symbol(raw)
         if bare:
             row_symbols.add(bare)
-    if len(row_symbols) > 1:
-        return None
+    if len(row_symbols) != 1:
+        return None  # the request scope is never evidence of which stock a row describes
     expected_bare = _bare_tw_symbol(expected_symbol) if expected_symbol else ""
-    row_symbol = next(iter(row_symbols), expected_bare)
-    if not row_symbol:
-        return None
+    row_symbol = next(iter(row_symbols))
     if expected_bare and row_symbol != expected_bare:
         return None
     return row_date, row_symbol

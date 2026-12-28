@@ -1108,12 +1108,22 @@ def _margin_store_root() -> Path:
 
 def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> bool:
     """True for a row dated ``session``, False for an undated legacy row; a contradicting date fails closed."""
-    days = {str(v)[:10] for v in (meta.get("date"), nrow.get("date")) if str(v or "").strip()}
-    if days - {session.isoformat()}:
+    from .connectors.taiwan_official import _CHIP_RAW_DATE_SQUASHED_KEYS, _parse_strict_tw_date, _squash_key
+
+    if not any(str(v or "").strip() for v in (meta.get("date"), nrow.get("date"))):
+        return False
+    keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate"}
+    chain = nrow.get("session_chain")
+    values = [chain.get("session")] if isinstance(chain, Mapping) else []
+    for source in (meta, nrow, meta.get("raw_row"), nrow.get("raw_row")):
+        if isinstance(source, Mapping):
+            values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
+    bad = sorted({str(v) for v in values if str(v or "").strip() and _parse_strict_tw_date(v) != session})
+    if bad:
         raise ChipSessionUndecidable(
-            f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {sorted(days)} (conflict)"
+            f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"
         )
-    return bool(days)
+    return True
 
 
 def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[str, date], dict[str, dict[str, Any]] | None]:
@@ -1348,7 +1358,8 @@ def verify_margin_session_chain(
             f"(matched {matched}, mismatched {mismatched}{uncomparable_note}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); "
             "refusing to store"
         )
-    _refuse_replayed_batch(connector_id, inferred_session, rows, stored_previous)
+    for anchor in (stored_previous, *(stored for _, stored in earlier_sessions)):
+        _refuse_replayed_batch(connector_id, inferred_session, rows, anchor)
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
             "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
             "mismatched_symbols": mismatched_symbols}

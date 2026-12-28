@@ -5753,8 +5753,10 @@ execute_bounded_source_refresh_entrypoint "{'true' if force else 'false'}" "{out
     try:
         if post_refresh_readback is not None:
             phase["mutated"] = True
+        script = tmp_path / "harness.sh"  # too large for one argv entry (E2BIG)
+        script.write_text(harness, encoding="utf-8")
         proc = subprocess.run(
-            ["bash", "-c", harness],
+            ["bash", str(script)],
             cwd=ROOT,
             capture_output=True,
             text=True,
