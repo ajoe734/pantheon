@@ -344,46 +344,9 @@
   "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified.",
   "Legacy delivery order was not retained. An order that rewrote a row more often than the bound is refused; where actual delivery rewrote it less often than event-time order would, one account-only write can fit inside the difference and is not detected by revision."
  ],
- "review_reopen_round_23": {
-  "pr": 9452,
-  "reopened_head": "72fb80f7aee05ed3c964d4e79212af489d478b44",
-  "reviewer": "Codex",
-  "rule": "A read refused for over-limit counters proves no amount and leaves stored account state; an adopted read without a ledger revision keeps [fill_count, null]; a read the ledger refused never becomes a pre-close record, on backfill or redelivery.",
-  "addressed": [
-   "1. Over-limit fill_count/ledger_revision: legacy account state isolated, ledger book with such counters ignored, rows refused until an adopted read recovers.",
-   "2. Replay no longer borrows an older revision for an adopted read without one.",
-   "3. Backfill skips refused reads when rebuilding pre-close records; a day with only refused reads shows the adopted source."
-  ],
-  "residual": "Existing runtime_summary ledger_book, ledger_fill_count and total_trades still retain over-limit numbers (outside this round; needs separate tracking)."
- },
- "review_reopen_round_24": {
-  "pr": 9452,
-  "reopened_head": "f1f792553e3fb213b5e816ff19ea1d45a76e3653",
-  "reviewer": "Codex",
-  "rule": "A read refused for over-limit counters is ordered like any read: rows measured no later than it are refused until a later proven reading, live and on backfill; an older redelivery changes nothing. An adopted read never borrows a revision, and a newer equal-value pre-close read carries its full ledger order.",
-  "addressed": [
-   "1. Live projection refuses an already written close row the same way backfill does, in both arrival orders.",
-   "2. Adopting a later proven reading clears the unverified account state on backfill; an older redelivered over-limit event no longer sets it again.",
-   "3. Equal-value revision-less reads and the ledger-book fallback keep [fill_count, null].",
-   "4. A newer equal-value pre-close read updates fill_count and ledger_revision (or removes the old revision). d1 then stays refused in both paths, because no read after its close was accepted."
-  ],
-  "new_persisted_state": "Per runtime, inside the existing summary: _pool_risk_unbounded_reads (at most 64 days, reset at binding rollover, never served) and a per-row _unbounded_refusal marker (bounded by the 400-row retention). Written only by the existing projection writer. manifest_sync_required=true.",
-  "residual": "The ledger_book, ledger_fill_count and total_trades over-limit retention noted in round 23 is unchanged."
- },
- "review_reopen_round_25": {
-  "pr": 9452,
-  "reopened_head": "d19b393e1d363e9d5915c1063b7aa7ab533abf3c",
-  "reviewer": "Codex",
-  "rule": "An event without an accepted reading never re-measures a day that has one. A refused over-limit read covers only rows of its day and later that were measured no later than it, and only a later reading lifts it, whether or not the noted reads still hold it. A revision read after a higher one at the same fill count is refused even when an unrevisioned read came between.",
-  "addressed": [
-   "1. Redelivered heartbeat, over-limit and behind reads leave the confirmed close unchanged.",
-   "2. An earlier day's later-arriving read is no longer doubted by a later day's refused read, live, upgraded and redelivered.",
-   "3. Mixed revisioned and unrevisioned orders give the same amounts live, upgraded and redelivered.",
-   "4. The row records the refused read's time, so eviction from the 64-day list lifts nothing (64 and 65 days).",
-   "5. Manifest suggestions added for the refused-read list, the row marker and the revision floor."
-  ],
-  "behaviour_note": "A lower revision read after a higher one (same fill count) is now refused even across an unrevisioned read.",
-  "residual": "ledger_book, ledger_fill_count and total_trades still store over-limit counters (parent card). A day's row keeps only its close, so an unrevisioned row carries no revision of its own; the stored floor covers it until the floor advances."
+ "review_reopen_rounds_23_25": {
+  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_23..25, including their new_persisted_state entries.",
+  "blob": "93d23a1ca8ef08ab86894e583e7dfca44b2c64ec"
  },
  "review_reopen_round_26": {
   "pr": 9452,
