@@ -315,5 +315,48 @@
       "acceptance intraday_hosted* and services intraday_reconcil*: 639 passed"
     ],
     "hosted": "Not run."
+  },
+  "review_findings_671ae8c9bf": [
+    {
+      "finding": "1 a tick replayed for an earlier day replaced the later day's request quota, so the later day could send past 24",
+      "fix": "a day earlier than the counted day cannot reserve a request; a turn of midnight still moves forward",
+      "proof": [
+        "a_tick_replayed_for_an_earlier_day_cannot_reset_a_later_days_quota"
+      ]
+    },
+    {
+      "finding": "2 an earlier day's tick replaced the later day's close-capture snapshot and reset its attempts",
+      "fix": "the store refuses a snapshot older than the stored one and nothing is republished; an uncaptured older day sends no component or post-close suspension request",
+      "proof": [
+        "a_tick_replayed_for_an_earlier_day_cannot_overwrite_a_later_days_snapshot",
+        "a_stale_tick_for_an_uncaptured_day_sends_nothing_once_a_later_day_is_stored",
+        "the_state_store_never_replaces_a_later_days_snapshot"
+      ]
+    },
+    {
+      "finding": "3 a price pause recorded after admission did not stop component requests",
+      "fix": "under the host gate, before every send, the price pause is read without writing, in one state transaction with the quota reservation; the attempt is counted only when a first request is about to be sent",
+      "proof": [
+        "a_price_pause_recorded_mid_run_stops_every_later_request"
+      ]
+    }
+  ],
+  "deployment_risk_403_then_429_state": {
+    "for": "parent card INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225, before the collector install",
+    "cause": "the collector on the frozen base writes paused with retry_at null for a 403 followed by a 429; this candidate refuses that entry (CollectorStateError), also after a policy change",
+    "identify": "in collector-state.json, sources.<id> with paused true, a block_history entry starting http_429: and retry_at null",
+    "handle": "with the source's timers stopped and the file backed up, set only that entry's retry_at to a UTC deadline no earlier than the provider's Retry-After if the logs hold it, else one chosen by the operator no earlier than the collector's default 429 wait from last_run_at; keep paused, paused_policy_hash and block_history. The 403 still needs a policy change. Do not delete the state file or the entry. This needs the parent card's install authority; nothing was changed on hosted",
+    "proof": [
+      "a_403_then_429_pause_without_a_deadline_refuses_until_one_is_set"
+    ]
+  },
+  "verification_671ae8c9bf_fixes": {
+    "results": [
+      "deploy/collector/tests: 848 passed, 8 skipped",
+      "services intraday_volume* and acceptance/test_retention_dry_run.py: 589 passed",
+      "6 of the 7 new cases fail with runner.py and state.py of 671ae8c9bf; the 403/429 case describes the kept protection",
+      "services code unchanged; reconciliation and hosted-probe suites not rerun locally"
+    ],
+    "hosted": "Not run."
   }
 }
