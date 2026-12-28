@@ -372,5 +372,38 @@
       "note": "The first three batches ran before the dev sync; the sync changed no telemetry, persona or acceptance file."
     },
     "runtime_budget_change": "no new writer, table or schedule; three new persisted keys, listed in runtime_budget.manifest_suggested_entries; manifest_sync_required stays true"
+  },
+  "review_reopen_round_16": {
+    "reviewed_head": "dc8d324e143396eed048e98c6979b733126e53c9",
+    "owner": "Claude2",
+    "fixes": [
+      "1. A stored value is replaced on its own day only by a read after that close, with a revision no higher than the distinct values and policy changes of closing events. A carried day accepts only a closing read of its source day.",
+      "2. An unproven reading is dated no earlier than the newest event the legacy summary had seen, so a late event cannot clear the refusal or the peak.",
+      "3. ACCOUNT_KEY is judged on its own date against the ledger book, not on the last row's date.",
+      "4. New bounded key _pool_risk_preclose_reads keeps the newest account read of a day that wrote no close row; later closes and derived rows use it.",
+      "5. The verified upgrade restores a missing flat row that has an inventoried closing event, within 400-day retention."
+    ],
+    "new_persisted_key": {
+      "key": "_pool_risk_preclose_reads",
+      "writer": "existing runtime summary projection",
+      "cap_entries_per_summary": 64,
+      "compact_bytes_1_entry": 119,
+      "compact_bytes_64_entries": 7553,
+      "daily_increment_entries": 1,
+      "cleanup": "oldest beyond 64 dropped; cleared on binding rollover; not served once rows exist",
+      "manifest_sync_required": true
+    },
+    "residual": [
+      "Live order in which the d1 close arrives before any account at or before d1 writes no d1 row (CH.. and H... of the 24); the upgrade restores it from the inventory, so upgrade and fresh differ there.",
+      "Where the close H is a plain heartbeat outside the inventory and the legacy store wrote no row, the row stays absent.",
+      "Arrival orders ACHB, AHBC, AHCB, BACH, BAHC, BCAH, CAHB, CBAH show the fresh value but refuse drawdown.",
+      "A restored row is reported known: an account-only read between the pre-close read and the close would be invisible to the inventory.",
+      "A preclose key is visible in a served summary that has no snapshot rows."
+    ],
+    "verification": {
+      "telemetry pool_risk_snapshot, main_routes, ledger_book, ladder reader (10 parallel shards)": "all exit 0; 508 passed, 2 skipped",
+      "projection, facts_without_recompute, persona/test_pool_policy, acceptance/test_pool_risk_snapshot_day": "259 passed, 115 subtests passed",
+      "check_storage_manifest.py": "passed, 0 failures, 4 waivers"
+    }
   }
 }
