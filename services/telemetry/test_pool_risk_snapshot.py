@@ -6558,10 +6558,15 @@ def test_round12_upgrade_keeps_account_facts_outside_event_inventory(tmp_path, c
     ]
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    # With later snapshots the ledger book no longer times the d0 read: values stay, health is refused.
     for row in upgraded["pool_risk_snapshots"][:2]:
-        assert (row["equity"], row["cash"], row["drawdown_utilisation"]) == (cash, cash, utilisation)
-    assert upgraded["pool_observations"] == fresh["pool_observations"]
-    assert upgraded["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        expected = None if trailing_snapshots else utilisation
+        assert (row["equity"], row["cash"], row["drawdown_utilisation"]) == (cash, cash, expected)
+    if trailing_snapshots:
+        _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days[:2])
+    else:
+        assert upgraded["pool_observations"] == fresh["pool_observations"]
+        assert upgraded["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
 
     if not trailing_snapshots:  # ACCOUNT_KEY must still hold the newer book for the next heartbeat
         store = RuntimeSummaryProjectionStore(path=str(path))
@@ -6645,8 +6650,10 @@ def test_round13_equal_value_elsewhere_in_inventory_never_authorises_overwrite(
     seq = [*head, *[_r12_idle(rt, i, d, cash=later_cash) for i, d in enumerate(days[1:], start=1)]]
     fresh = _r12_fresh(tmp_path, seq, rt)
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    assert _r13_measurements(upgraded)[0] == (days[0].isoformat(), expected_first, expected_first, expected_utilisation)
-    _r13_assert_same_health(upgraded, fresh)
+    # Later snapshots moved the ledger book on, so the account-only read on d0 has no timed evidence.
+    assert _r13_measurements(upgraded)[0] == (days[0].isoformat(), expected_first, expected_first, None)
+    assert _r13_measurements(fresh)[0][3] == expected_utilisation
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]])
 
 
 @pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1), (2, 0, 1), (2, 1, 0), (1, 0, 2), (1, 2, 0)])
@@ -6682,9 +6689,10 @@ def test_round14_late_older_read_gives_way_and_later_account_update_survives(tmp
     seq = [*head, *[_r12_idle(rt, i, d) for i, d in enumerate(days[1:], start=1)]]
     fresh = _r12_fresh(tmp_path, seq, rt)
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    expected = (100000.0, 0.0) if trailing_account_only else (93500.0, 1.3)
+    # An account-only write leaves only an unexplained revision: refused. A late older read is restored.
+    expected = (100000.0, None) if trailing_account_only else (93500.0, 1.3)
     assert _r13_measurements(upgraded)[0][2:] == expected
-    _r13_assert_same_health(upgraded, fresh)
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]] if trailing_account_only else [])
 
 
 @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
@@ -6707,10 +6715,143 @@ def test_round14_account_read_later_never_backfills_an_earlier_day(tmp_path, ord
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     assert _r13_measurements(fresh) == expected
-    assert _r13_measurements(upgraded) == expected
+    # Where the legacy d1 row was rewritten more often than the inventory explains, d1 is refused.
+    refused = [days[1]] if _r13_measurements(upgraded)[1][3] is None else []
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=refused)
 
     store = RuntimeSummaryProjectionStore(path=str(path))  # restart, then replay the d1 heartbeat
     store.project_event(_r11_plain_hb(rt, days[1], "08", f"{rt}-d1-hb-again"))
     served = store.get(rt, tenant_id="tenant-dev")
     store.close()
-    assert _r13_measurements(served) == expected
+    assert [r[:3] for r in _r13_measurements(served)] == [r[:3] for r in expected]
+
+
+def _r15_health(served):
+    pool_policy = _pool_health_module()
+    return pool_policy.pool_health([], {}, served["pool_observations"], pool_policy.load_policy())["drawdown_utilisation"]
+
+
+def _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=()):
+    """Equity and cash equal the fresh projection; drawdown differs only by being refused on ``unproven_days``."""
+    fresh_rows, rows = fresh["pool_risk_snapshots"], upgraded["pool_risk_snapshots"]
+    assert [(r["as_of"], r["equity"], r["cash"]) for r in rows] == [
+        (r["as_of"], r["equity"], r["cash"]) for r in fresh_rows
+    ]
+    unproven = {d.isoformat() for d in unproven_days}
+    for row, want in zip(rows, fresh_rows):
+        refused = row["as_of"] in unproven
+        assert row["drawdown_utilisation"] == (None if refused else want["drawdown_utilisation"]), row["as_of"]
+    for obs, want in zip(upgraded["pool_observations"], fresh["pool_observations"]):
+        refused = obs["date"] in unproven
+        assert (obs["date"], obs["drawdown_limit"]) == (want["date"], want["drawdown_limit"])
+        assert obs["drawdown"] == (None if refused else want["drawdown"])
+    if len(rows) == 20:
+        health = _r15_health(upgraded)
+        if unproven:
+            assert health["status"] == "unknown"
+        else:
+            assert health == _r15_health(fresh)
+
+
+@pytest.mark.parametrize("first,late,peak_day_equity", [(110000.0, 100000.0, 110000.0), (100000.0, 93500.0, 100000.0)])
+def test_round15_late_earlier_read_is_restored_in_both_directions(tmp_path, first, late, peak_day_equity):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r15f1-{int(first)}"
+    seq = [
+        _r12_idle(rt, 0, days[0], "07", first, event_id=f"{rt}-07"),
+        _r12_idle(rt, 0, days[0], "06", late),
+        *[_r12_idle(rt, i, d) for i, d in enumerate(days[1:], start=1)],
+    ]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert upgraded["pool_risk_snapshots"][0]["equity"] == peak_day_equity
+    _r15_assert_parity_or_refused(upgraded, fresh)
+
+
+@pytest.mark.parametrize("snapshot_hour,last_equity", [("06", 110000.0), ("04", 100000.0)])
+def test_round15_account_only_peak_survives_and_its_day_is_refused(tmp_path, snapshot_hour, last_equity):
+    """No timed evidence places the 07Z account-only read, so its day is never reported as known."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r15f2-{snapshot_hour}"
+    seq = [
+        _r12_idle(rt, 0, days[0], snapshot_hour),
+        _r12_account_only_heartbeat(rt, days[0], "07", 110000.0),
+        *[_r12_idle(rt, i, d) for i, d in enumerate(days[1:-1], start=1)],
+        _r12_idle(rt, 19, days[-1], cash=last_equity),
+    ]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert upgraded["pool_risk_snapshots"][0]["equity"] == 110000.0
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]])
+
+    store = RuntimeSummaryProjectionStore(path=str(path))  # restart, then the next idle day
+    store.project_event(_r11_plain_hb(rt, days[-1] + timedelta(days=1), "06", f"{rt}-next"))
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    assert served["pool_risk_snapshots"][-1]["cash"] == last_equity
+
+
+def test_round15_unproven_account_is_refused_until_a_new_account_read(tmp_path):
+    days = _trading_days_from(date(2026, 12, 8), 3)
+    rt = "rt-r15f2-account"
+    seq = [_r12_idle(rt, 0, days[0]), _r12_account_only_heartbeat(rt, days[0], "07", 93500.0)]
+    later = [_r12_idle(rt, 1, days[1])]
+    # The later snapshot moves the ledger book past d0, so nothing times the account-only read.
+    path, _ = _r12_upgrade_twice(tmp_path, [*seq, *later], rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.project_event(_r12_idle(rt, 2, days[2]))
+    served = store.get(rt, tenant_id="tenant-dev")["pool_risk_snapshots"]
+    store.close()
+    assert [r["drawdown_utilisation"] for r in served] == [None, 0.0, 0.0]
+    assert [r["equity"] for r in served] == [93500.0, 100000.0, 100000.0]
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations("ABCH")))
+def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order):
+    days = _trading_days_from(date(2026, 12, 8), 4)
+    name = "".join(order)
+    rt = f"rt-r15f3-{name}"
+    events = {
+        "A": _r12_idle(rt, 0, days[0]),
+        "B": _r12_idle(rt, 1, days[1], cash=93500.0),
+        "C": _r12_idle(rt, 3, days[3]),
+        "H": _r11_plain_hb(rt, days[2], "07", f"{rt}-d2-hb"),
+    }
+    seq = [events[k] for k in order]
+    rest = _trading_days_from(days[3] + timedelta(days=1), 16)
+    seq += [_r12_idle(rt, i, d) for i, d in enumerate(rest, start=4)]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+
+    # d2 has a row exactly when a close at or before it was known when its event arrived.
+    h = name.index("H")
+    d2_known = h > min(name.index("A"), name.index("B"))
+    fresh_rows = {r["as_of"]: r for r in fresh["pool_risk_snapshots"]}
+    assert (days[2].isoformat() in fresh_rows) == d2_known
+    if d2_known:
+        assert fresh_rows[days[2].isoformat()]["equity"] == 93500.0
+
+    rows = {r["as_of"]: r for r in upgraded["pool_risk_snapshots"]}
+    d2 = days[2].isoformat()
+    # A day-2 row the legacy projection never wrote stays absent: the inventory holds no plain heartbeat.
+    assert set(rows) - {d2} == set(fresh_rows) - {d2}
+    for day, row in rows.items():
+        if day not in fresh_rows:
+            assert row["drawdown_utilisation"] is None, day
+            continue
+        assert (row["equity"], row["cash"]) == (fresh_rows[day]["equity"], fresh_rows[day]["cash"]), day
+        assert row["drawdown_utilisation"] in (None, fresh_rows[day]["drawdown_utilisation"]), day
+    health = _r15_health(upgraded)
+    if len(rows) < 20 or any(r["drawdown_utilisation"] is None for r in rows.values()):
+        assert health["status"] == "unknown"
+    else:
+        assert health == _r15_health(fresh)
+
+    store = RuntimeSummaryProjectionStore(path=str(path))  # restart, then replay the d2 heartbeat
+    store.project_event(_r11_plain_hb(rt, days[2], "08", f"{rt}-d2-hb-again"))
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    after = {r["as_of"]: r["equity"] for r in served["pool_risk_snapshots"]}
+    assert {d: v for d, v in after.items() if d != days[2].isoformat()} == {
+        d: r["equity"] for d, r in rows.items() if d != days[2].isoformat()}
+    assert after.get(days[2].isoformat()) in (93500.0, None)

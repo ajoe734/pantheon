@@ -1677,6 +1677,7 @@ class RuntimeSummaryProjectionStore:
                     "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
                     _pool_risk_snapshot.ACCOUNT_KEY,
                     _pool_risk_snapshot.ACCOUNT_OBSERVED_AT_KEY,
+                    _pool_risk_snapshot.ACCOUNT_UNVERIFIED_KEY,
                     _pool_risk_snapshot.POLICY_KEY,
                     _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
                     _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
@@ -2916,6 +2917,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.LADDER_EVIDENCE_KEY,
             _pool_risk_snapshot.ACCOUNT_KEY,
             _pool_risk_snapshot.ACCOUNT_OBSERVED_AT_KEY,
+            _pool_risk_snapshot.ACCOUNT_UNVERIFIED_KEY,
         )
         return {k: summary.get(k) for k in keys if k in summary}
 

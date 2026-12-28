@@ -295,6 +295,10 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
             warn, risk_off = row.get("drawdown_warn_limit"), row.get("drawdown_limit")
             thresholds = (warn, risk_off) if (warn and risk_off and 0.0 < warn < risk_off < 1.0) else None
             seed = row.get("initial_cash") if row.get("initial_cash") else None
+            high = _finite(row.get("_peak_equity_candidate"))
+            if high is not None and high > equity:  # an unproven higher reading still bounds later drawdown
+                ladder, _ = drawdown_ladder_step(ladder, equity=high, thresholds=thresholds, policy_key=policy_key,
+                                                 as_of=row["as_of"], seed_peak=seed)
             ladder, _ = drawdown_ladder_step(ladder, equity=equity, thresholds=thresholds, policy_key=policy_key,
                                              as_of=row["as_of"], seed_peak=seed)
             ladder_known = thresholds is not None
@@ -303,6 +307,10 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
         if equity is None or peak is None:
             row["drawdown_pct"] = None
             nulls["drawdown_pct"] = nulls.get("equity", "equity_missing")
+        elif row.get("measurement_unverified"):
+            row["drawdown_pct"] = None
+            nulls["drawdown_pct"] = row["measurement_unverified"]
+            ladder_known = False
         else:
             row["drawdown_pct"] = round(max(0.0, (peak - equity) / peak), 10)
         for key, field in (("gross_exposure", "gross_notional"), ("net_exposure", "net_notional"),
@@ -1056,6 +1064,8 @@ _MAX_POLICY_OBSERVED_AT_BYTES = 40
 ACCOUNT_KEY = "_pool_risk_account_facts"       # last account facts (initial_cash, cash, fill_count)
 ACCOUNT_OBSERVED_AT_KEY = "_pool_risk_account_observed_at"  # ISO timestamp of latest read in ACCOUNT_KEY (<=40 B)
 LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
+ACCOUNT_UNVERIFIED_KEY = "_pool_risk_account_unverified"  # ACCOUNT_KEY came from an unordered legacy write
+MEASUREMENT_UNVERIFIED = "pre_upgrade_measurement_order_unproven"
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
     "gross_limit", "max_leverage", "drawdown_risk_off", "drawdown_warn",
@@ -2151,6 +2161,8 @@ def _build_verified_replay_plan(
     b_account_rev: dict[str, int] = {}
     binding_account_by_day: dict[str, dict[str, dict[str, Any]]] = {}
     account_reads: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    account_obs_by_day: dict[tuple[str, str], Any] = {}
+    day_event_counts: dict[str, int] = {}
     b_lfc: dict[str, int] = {}
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
@@ -2199,6 +2211,7 @@ def _build_verified_replay_plan(
         ev_type = str(ev.get("event_type") or "")
         if not bid or obs_iso is None:
             continue
+        day_event_counts[obs_iso] = day_event_counts.get(obs_iso, 0) + 1
         if sim_active_bid is None:
             sim_active_bid = bid
         elif bid != sim_active_bid:
@@ -2292,6 +2305,9 @@ def _build_verified_replay_plan(
                         b_account_rev[bid] = new_rev
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
                     account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
+                    prior_at = account_obs_by_day.get((bid, obs_iso))
+                    if prior_at is None or _ts_compare(created_at, prior_at) == 1:
+                        account_obs_by_day[(bid, obs_iso)] = created_at
             basis_name = "runtime_state_snapshot"
         elif ev_type == "heartbeat":
             raw_meta_lfc = meta.get("ledger_fill_count")
@@ -2342,6 +2358,9 @@ def _build_verified_replay_plan(
                         b_account_rev[bid] = new_rev
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
                     account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
+                    prior_at = account_obs_by_day.get((bid, obs_iso))
+                    if prior_at is None or _ts_compare(created_at, prior_at) == 1:
+                        account_obs_by_day[(bid, obs_iso)] = created_at
             basis_name = "last_valuation_event"
         else:
             continue
@@ -2734,6 +2753,8 @@ def _build_verified_replay_plan(
         "b_account_obs": b_account_obs,
         "binding_account_by_day": binding_account_by_day,
         "account_reads": account_reads,
+        "account_obs_by_day": account_obs_by_day,
+        "day_event_counts": day_event_counts,
     }
 
 
@@ -2830,29 +2851,84 @@ def _account_from_rows(
         return None, None
     row = max(prior, key=lambda r: r["as_of"])
     facts = {"initial_cash": row["initial_cash"], "cash": row["cash"], "fill_count": fill_count}
+    if row.get("measurement_unverified"):
+        facts["measurement_unverified"] = row["measurement_unverified"]
+        facts["_peak_equity_candidate"] = row.get("_peak_equity_candidate")
     # A row stored before observation times were kept is dated by its own day.
     return facts, row.get("_measurement_observed_at") or f"{row['as_of']}T00:00:00+08:00"
 
 
-def _stored_measurement_is_stale(
-    row: Mapping[str, Any], replayed: Any, day_reads: Sequence[tuple[float, float]],
-    later_reads: Sequence[tuple[float, float]],
-) -> bool:
-    """True when a stored reading that looks healthier than the replayed one cannot be trusted.
+def _judge_stored_measurement(
+    row: Mapping[str, Any], day_iso: str, bid: str, ledger_book: Any, plan: Mapping[str, Any],
+    doubted_days: set[tuple[str, str]],
+) -> Optional[tuple[tuple[float, float], bool, Any, float]]:
+    """Judge a legacy flat ledger reading: ``(pair to show, proven, its observation time, peak bound)``.
 
-    Legacy persistence kept whichever read arrived last, and could copy a later day's account back.
-    A stored value survives only when the row's lineage shows an account-only write the inventory
-    cannot account for: a value the day itself read, rewritten more often than the day has reads, or
-    a rewrite to a value neither this day nor a later one carries. Anything else is unprovable and
-    takes the lower inventoried reading rather than passing as known normal.
+    Legacy rows carry no observation time and account-only reads are outside the event inventory.
+    What the inventory can prove is that one of its own reads was superseded by a later-timed one,
+    in either direction. A value it never read, or a day rewritten more often than the day has
+    events, is proven only by the timed ledger book; amount direction chooses nothing.
+    ``None`` when the inventory holds no read at or before the row.
     """
-    old, new = _account_pair(row), _account_pair(replayed)
-    if old is None or new is None or old[0] != new[0] or new[1] >= old[1] or not day_reads:
-        return False
-    revision = int(row.get("revision") or 1)
-    if old in day_reads:
-        return revision <= len(day_reads)
-    return revision < 2 or old in later_reads
+    stored = _account_pair(row)
+    acc_days = plan["binding_account_by_day"].get(bid) or {}
+    source = max((d for d in acc_days if d <= day_iso), default=None)
+    if stored is None or source is None:
+        return None
+    latest = _account_pair(acc_days[source])
+    latest_at = plan["account_obs_by_day"].get((bid, source))
+    if isinstance(ledger_book, Mapping) and ledger_book.get("binding_id") == bid:
+        book = _account_pair(ledger_book.get("account_facts"))
+        book_at = ledger_book.get("event_time")
+        book_day = _taipei_date(book_at)
+        if (
+            book in (stored, latest)
+            and book_day is not None
+            and book_day.isoformat() <= day_iso
+            and _ts_compare(book_at, latest_at) in (0, 1)
+        ):
+            return book, True, book_at, book[1]
+    reads = plan["account_reads"]
+    if source == day_iso:
+        # An account-only write, which the inventory cannot see, leaves only an extra revision.
+        explained = int(row.get("revision") or 1) <= max(1, plan["day_event_counts"].get(day_iso, 0))
+        superseded = stored in (reads.get((bid, day_iso)) or ())
+    else:  # carried forward onto a day without a read of its own
+        explained = (bid, source) not in doubted_days
+        superseded = any(stored in pairs for (b, d), pairs in reads.items() if b == bid and d <= source)
+    if explained and (stored == latest or superseded):
+        return latest, True, latest_at, latest[1]
+    doubted_days.add((bid, day_iso))
+    # An earlier day's value on a day that read something else is the legacy backfill shape: show the
+    # day's own read. It stays unproven, since an account-only read could have written the same value.
+    own = reads.get((bid, day_iso)) or ()
+    backfilled = bool(own) and stored not in own and any(
+        stored in pairs for (b, d), pairs in reads.items() if b == bid and d < day_iso
+    )
+    return (latest if backfilled else stored), False, latest_at, max(stored[1], latest[1])
+
+
+def _apply_measurement(row: dict[str, Any], judged: tuple[tuple[float, float], bool, Any, float]) -> bool:
+    pair, proven, observed_at, high = judged
+    updates: dict[str, Any] = {"initial_cash": pair[0], "cash": pair[1], "equity": pair[1]}
+    if _account_pair(row) != pair:
+        updates["valuation_as_of"] = None
+    if not proven:
+        updates["measurement_unverified"] = MEASUREMENT_UNVERIFIED
+        updates["_peak_equity_candidate"] = high
+    obs = _bounded_ladder_text(observed_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+    if obs is not None:
+        updates["_measurement_observed_at"] = obs
+    changed = False
+    for key, value in updates.items():
+        if key not in row or row[key] != value:
+            row[key] = value
+            changed = True
+    if proven:
+        for key in ("measurement_unverified", "_peak_equity_candidate"):
+            if row.pop(key, None) is not None:
+                changed = True
+    return changed
 
 
 def _measurement_superseded(
@@ -3045,40 +3121,7 @@ def _reconcile_rows_from_events(
     b_account_obs = plan.get("b_account_obs") or {}
     ledger_book = current.get("ledger_book")
     binding_account_by_day = plan.get("binding_account_by_day") or {}
-    account_reads = plan.get("account_reads") or {}
-    # (binding, source day) -> (stale pair, replayed pair) proven while walking rows in day order.
-    stale_reads: dict[tuple[str, str], tuple[Any, Any]] = {}
-
-    stored_pairs = {
-        _iso_day_str(r.get("as_of")): _account_pair(r)
-        for r in current.get(ROWS_KEY) or []
-        if str(r.get("pool_id") or "").strip() == pool_str
-    }
-
-    def _take_replayed(row: Mapping[str, Any], bid: str, day_iso: str) -> bool:
-        """Whether a stored rank=1 reading that contradicts the inventory must give way to it."""
-        acc_days = binding_account_by_day.get(bid) or {}
-        source = max((d for d in acc_days if d <= day_iso), default=None)
-        if source is None:
-            return False
-        if source < day_iso:  # carried forward: stale only if it repeats its source day's stale value
-            old, final = _account_pair(row), _account_pair(acc_days[source])
-            proven = stale_reads.get((bid, source))
-            if proven is not None and old == proven[0]:
-                return True
-            # Or it repeats a read its source day has since superseded, which that day's row no longer holds.
-            return (
-                old is not None and final is not None and old[0] == final[0] and final[1] < old[1]
-                and int(row.get("revision") or 1) == 1
-                and old in (account_reads.get((bid, source)) or ())
-                and stored_pairs.get(source) not in (None, old)
-            )
-        later = [pair for (b, d), pairs in account_reads.items() if b == bid and d > source for pair in pairs]
-        if not _stored_measurement_is_stale(row, acc_days[source], account_reads.get((bid, source)) or (), later):
-            return False
-        stale_reads[(bid, source)] = (_account_pair(row), _account_pair(acc_days[source]))
-        return True
-
+    doubted_days: set[tuple[str, str]] = set()  # (binding, day) whose legacy reading is unproven
     def _latest_resolved_before(bid: str, day_iso: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         days_map = binding_resolved_days.get(bid)
         if not days_map:
@@ -3154,9 +3197,19 @@ def _reconcile_rows_from_events(
 
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
                 sim_bid = str(sim_row.get("_runtime_binding_id") or row_proven_bindings.get(day_iso) or "")
-                take = row.get("equity_basis") == "flat_cash_ledger" and _take_replayed(row, sim_bid, day_iso)
-                keep = not take and not _measurement_superseded(row, sim_row, sim_bid, ledger_book, day_iso)
+                judged = (
+                    _judge_stored_measurement(row, day_iso, sim_bid, ledger_book, plan, doubted_days)
+                    if row.get("equity_basis") == "flat_cash_ledger"
+                    else None
+                )
+                keep = (
+                    not (judged[1] and judged[0] == _account_pair(sim_row))
+                    if judged is not None
+                    else not _measurement_superseded(row, sim_row, sim_bid, ledger_book, day_iso)
+                )
                 if _reconcile_rank1_row_from_sim_row(row, sim_row, keep_measurement=keep):
+                    rows_changed = True
+                if judged is not None and _apply_measurement(row, judged):
                     rows_changed = True
                 continue
 
@@ -3197,44 +3250,9 @@ def _reconcile_rows_from_events(
                                     target_pobs = _bounded_ladder_text(u_at, _MAX_POLICY_OBSERVED_AT_BYTES)
 
             if row_binding and row.get("equity_basis") == "flat_cash_ledger":
-                acc_days_map = binding_account_by_day.get(row_binding) or {}
-                prior_acc_days = [d for d in acc_days_map if d <= day_iso]
-                if prior_acc_days:
-                    cur_acc = current.get(ACCOUNT_KEY) if isinstance(current.get(ACCOUNT_KEY), Mapping) else None
-                    rep_final_acc = b_account.get(row_binding)
-                    rep_final_obs = b_account_obs.get(row_binding)
-                    cur_fc = cur_acc.get("fill_count") if cur_acc is not None else None
-                    rep_fc = rep_final_acc.get("fill_count") if isinstance(rep_final_acc, Mapping) else None
-                    cur_obs = current.get(ACCOUNT_OBSERVED_AT_KEY)
-                    cur_is_newer = (
-                        cur_acc is not None
-                        and rep_fc is not None
-                        and isinstance(cur_fc, int)
-                        and not isinstance(cur_fc, bool)
-                        and (
-                            cur_fc > rep_fc
-                            or (
-                                cur_fc == rep_fc
-                                and cur_obs is not None
-                                and rep_final_obs is not None
-                                and _ts_compare(cur_obs, rep_final_obs) == 1
-                            )
-                        )
-                    )
-                    day_acc = acc_days_map[max(prior_acc_days)]
-                    if _take_replayed(row, row_binding, day_iso) or (
-                        not cur_is_newer
-                        and _measurement_superseded(row, day_acc, row_binding, ledger_book, day_iso)
-                    ):
-                        for mk, mv in (
-                            ("initial_cash", day_acc.get("initial_cash")),
-                            ("cash", day_acc.get("cash")),
-                            ("equity", day_acc.get("cash")),
-                            ("valuation_as_of", None),
-                        ):
-                            if row.get(mk) != mv:
-                                row[mk] = mv
-                                rows_changed = True
+                judged = _judge_stored_measurement(row, day_iso, row_binding, ledger_book, plan, doubted_days)
+                if judged is not None and _apply_measurement(row, judged):
+                    rows_changed = True
 
             if _apply_policy_to_row(row, target_pol):
                 rows_changed = True
@@ -3292,19 +3310,40 @@ def _reconcile_rows_from_events(
             )
         )
         more_fills = isinstance(cur_fc, int) and isinstance(rep_fc, int) and rep_fc > cur_fc
-        # ACCOUNT_KEY holding the stale value of the newest inventoried day gives way with its row.
-        last_read_day = max(binding_account_by_day.get(cur_binding) or {}, default="")
-        stale_account = cur_fc == rep_fc and stale_reads.get((cur_binding, last_read_day)) == (
-            _account_pair(cur_acc), _account_pair(replay_acc))
-        if stale_account or not skip_account_sync and (
-            more_fills or _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
-        ):
+        proven = True
+        take = cur_acc is None or more_fills
+        if not take and not skip_account_sync and _account_pair(cur_acc) is not None:
+            # ACCOUNT_KEY is judged as the reading of the newest day it could have been taken on.
+            last_row = max(
+                (
+                    r for r in current.get(ROWS_KEY) or []
+                    if str(r.get("pool_id") or "").strip() == pool_str
+                    and r.get("equity_basis") == "flat_cash_ledger"
+                    and r.get("_runtime_binding_id") == cur_binding
+                ),
+                key=lambda r: str(r.get("as_of") or ""),
+                default=None,
+            )
+            last_day = max(binding_account_by_day.get(cur_binding) or {}, default="")
+            probe = {**(last_row or {}), **{k: cur_acc.get(k) for k in ("initial_cash", "cash")}}
+            judged = _judge_stored_measurement(
+                probe, str(probe.get("as_of") or last_day), cur_binding, ledger_book, plan, doubted_days
+            )
+            if judged is not None:
+                proven = judged[1] and not probe.get("measurement_unverified")
+                take = judged[0] == _account_pair(replay_acc)
+        elif not take and not skip_account_sync:
+            take = _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
+        if take:
             if cur_acc != replay_acc:
                 current[ACCOUNT_KEY] = replay_acc
                 changed = True
             if replay_acc_obs is not None and current.get(ACCOUNT_OBSERVED_AT_KEY) != replay_acc_obs:
                 current[ACCOUNT_OBSERVED_AT_KEY] = replay_acc_obs
                 changed = True
+        if not proven and not current.get(ACCOUNT_UNVERIFIED_KEY):
+            current[ACCOUNT_UNVERIFIED_KEY] = True
+            changed = True
 
     if cur_binding and cur_binding in binding_latest_policy:
         lat = binding_latest_policy[cur_binding]
@@ -4803,7 +4842,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
-                new_acc, new_obs, _, _ = _merge_account_facts_state(
+                new_acc, new_obs, _, accepted = _merge_account_facts_state(
                     prev_acc,
                     prev_obs_at,
                     prev_rev,
@@ -4817,6 +4856,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 current[ACCOUNT_KEY] = new_acc
                 if new_obs is not None:
                     current[ACCOUNT_OBSERVED_AT_KEY] = new_obs
+                if accepted and new_obs == _bounded_ladder_text(event.get("created_at"), _MAX_POLICY_OBSERVED_AT_BYTES):
+                    current.pop(ACCOUNT_UNVERIFIED_KEY, None)
         raw_policy = metadata.get("risk_policy_facts")
         if isinstance(raw_policy, Mapping) and (
             raw_policy.get("risk_policy_digest") or raw_policy.get("unavailable_reason")
@@ -5005,6 +5046,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
 
         idle_valuation: Optional[dict[str, Any]] = None
         idle_meas_obs_at: Any = None
+        idle_unverified: Optional[Mapping[str, Any]] = None
         if flat:
             if never_filled:
                 init_cash = _finite((account or {}).get("initial_cash"))
@@ -5041,6 +5083,12 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     and event_acc["fill_count"] >= account.get("fill_count", 0)
                 ):
                     usable_acc = None
+                if usable_val is None and usable_acc is None and event_acc is None and account is not None:
+                    # The account in hand was read after this day; this day's event still closes on the
+                    # newest reading measured at or before it.
+                    usable_acc, acc_meas_obs = _account_from_rows(
+                        rows, str(pool_id), day.isoformat(), bounded_binding_id, account["fill_count"]
+                    )
                 if usable_acc is not None and event_acc is None and observed_day is not None and observed_day > day:
                     # Observed after this day: date the value by when it was first seen, and prefer what an
                     # earlier closing row measured over a value only seen before this day.
@@ -5067,6 +5115,10 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             cand["cash"] = usable_acc["cash"]
                             cand["equity"] = usable_acc["cash"]
                             idle_meas_obs_at = acc_meas_obs
+                            if usable_acc.get("measurement_unverified"):
+                                idle_unverified = usable_acc
+                            elif usable_acc is account and current.get(ACCOUNT_UNVERIFIED_KEY):
+                                idle_unverified = {}
                         elif usable_val is not None:
                             idle_meas_obs_at = usable_val.get("as_of") or event.get("created_at")
                     elif usable_val is not None:
@@ -5172,6 +5224,11 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 idle_mobs_str = _bounded_ladder_text(idle_meas_obs_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                 if idle_mobs_str is not None:
                     base["_measurement_observed_at"] = idle_mobs_str
+                if idle_unverified is not None and base.get("equity_basis") == "flat_cash_ledger":
+                    base["measurement_unverified"] = MEASUREMENT_UNVERIFIED
+                    high = idle_unverified.get("_peak_equity_candidate")
+                    if high is not None:
+                        base["_peak_equity_candidate"] = high
             idle_obs_at = idle_unavail_at if rank == 1 and idle_unavail_at is not None else event.get("created_at")
             rows, outcome = upsert(
                 rows,
@@ -5221,6 +5278,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     ):
                         if r.get(mk) != mv:
                             r[mk] = mv
+                            row_acc_changed = True
+                    for mk in ("measurement_unverified", "_peak_equity_candidate"):
+                        if r.pop(mk, None) is not None:
                             row_acc_changed = True
                     if row_acc_changed:
                         outcomes.append((r_day, "replaced"))
@@ -5587,6 +5647,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         POLICY_HISTORY_KEY,
         POLICY_HISTORY_TRUNCATED_KEY,
         LADDER_EVIDENCE_KEY,
+        ACCOUNT_UNVERIFIED_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
