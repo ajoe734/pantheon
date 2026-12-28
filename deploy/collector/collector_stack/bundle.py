@@ -1067,6 +1067,150 @@ def _drop_pruned_component_entries(root: Path) -> list[Path]:
     return damaged
 
 
+def _verify_component_report_proof(item_id: str, record: Mapping[str, Any]) -> None:
+    """The report columns a raw record keeps must yield the volume and unit it states."""
+    from .spiders import TWSE_VOLUME_COMPONENT_REPORTS, _component_amount  # spiders imports this module
+
+    category = record["category"]
+    _report, _url, fields, volume_field, unit = TWSE_VOLUME_COMPONENT_REPORTS[category]
+    rows, total_row, column = record["source_rows"], record["report_total_row"], fields.index(volume_field)
+    if record["fields"] != list(fields):
+        raise BundleIntegrityError(f"raw record has other report fields: {item_id}")
+    if not all(isinstance(row, list) and len(row) == len(fields)
+               and str(row[0]).strip().upper() == record["symbol"] for row in rows):
+        raise BundleIntegrityError(f"raw record source rows are not this symbol's report rows: {item_id}")
+    # Only the complete block report may state no row, and then only for no volume.
+    if (category != "block" and len(rows) != 1) or (not rows and record["volume"] != 0):
+        raise BundleIntegrityError(f"raw record has the wrong number of source rows: {item_id}")
+    if (len(total_row) != len(fields) or "".join(str(c).strip() for c in total_row[:2]) not in {"合計", "總計"}
+            or _component_amount(total_row[column], f"{item_id} total") < record["volume"]):
+        raise BundleIntegrityError(f"raw record report total row is invalid: {item_id}")
+    volumes = [_component_amount(row[column], item_id) for row in rows]
+    if any(v != int(v) for v in volumes) or sum(volumes) != record["volume"]:
+        raise BundleIntegrityError(f"raw record volume differs from its source rows: {item_id}")
+    if unit == "lots" and record["volume"]:
+        price = _component_amount(rows[0][fields.index("成交價")], item_id)
+        if record["volume"] * 1000 * price != _component_amount(rows[0][fields.index("成交金額")], item_id):
+            unit = "unknown"
+    if record["unit"] != unit:
+        raise BundleIntegrityError(f"raw record unit differs from its source rows: {item_id}")
+
+
+def _verify_component_item(
+    item: Mapping[str, Any],
+    row: Mapping[str, Any],
+    read_raw: Callable[[], bytes],
+    *,
+    started_dt: datetime,
+    finished_dt: datetime,
+    expected_date: str | None,
+) -> None:
+    """One row, its manifest entry and its raw record."""
+    item_id = item["item_id"]
+    if type(item.get("bytes")) is not int or item["bytes"] <= 0:
+        raise BundleIntegrityError(f"component manifest item bytes must be positive: {item_id}")
+    if type(item.get("http_status")) is not int or item["http_status"] != 200:
+        raise BundleIntegrityError(f"component manifest item http_status must be 200: {item_id}")
+    item_url = item.get("url")
+    if not isinstance(item_url, str) or not item_url.strip() or row.get("url") != item_url:
+        raise BundleIntegrityError(f"row url differs from manifest item: {item_id}")
+    fetched_dt = _parse_manifest_utc(row.get("fetched_at"), f"item {item_id} fetched_at")
+    _require_taipei_convertible(fetched_dt, f"item {item_id} fetched_at")
+    if not started_dt <= fetched_dt <= finished_dt:
+        raise BundleIntegrityError(f"item {item_id} fetched_at is outside the run's started_at..finished_at")
+    if row.get("published_at") is not None:
+        published_dt = _parse_manifest_utc(row.get("published_at"), f"item {item_id} published_at")
+        _require_taipei_convertible(published_dt, f"item {item_id} published_at")
+        if published_dt > fetched_dt:
+            raise BundleIntegrityError(f"item {item_id} published_at is after fetched_at")
+    record = json.loads(read_raw())
+    if not isinstance(record, dict):
+        raise BundleIntegrityError(f"raw record must be an object: {item_id}")
+    if row.get("metrics") and not isinstance(row["metrics"], dict):  # the consumer refuses it too
+        raise BundleIntegrityError(f"component metrics must be an object: {item_id}")
+    if row.get("dataset") != "tw_price_daily_volume_components":
+        raise BundleIntegrityError(f"unexpected dataset for {item_id}: {row.get('dataset')!r}")
+    trade_date = row.get("trade_date")
+    if not isinstance(trade_date, str) or date.fromisoformat(trade_date).isoformat() != trade_date:
+        raise BundleIntegrityError(f"invalid trade_date for {item_id}: {trade_date!r}")
+    if row.get("date") != trade_date:
+        raise BundleIntegrityError(f"row date differs from trade_date for {item_id}")
+    if expected_date is not None and trade_date != expected_date:
+        raise BundleIntegrityError(
+            f"row trade_date mismatch for {item_id}: got={trade_date!r} expected={expected_date!r}"
+        )
+    category = row.get("category")
+    spec = _VOLUME_COMPONENT_REPORT_SPECS.get(category) if isinstance(category, str) else None
+    if spec is None:
+        raise BundleIntegrityError(f"unknown component category for {item_id}: {category!r}")
+    report, path_expected, unit_expected, select_expected = spec
+    symbol = row.get("symbol")
+    if not isinstance(symbol, str) or _COMPONENT_SYMBOL_RE.fullmatch(symbol) is None:
+        raise BundleIntegrityError(f"invalid component symbol for {item_id}: {symbol!r}")
+    expected_item_id = f"twse-volume-component-{trade_date}-{symbol}-{category}"
+    if item_id != expected_item_id:
+        raise BundleIntegrityError(
+            f"component item_id mismatch: got={item_id!r} expected={expected_item_id!r}"
+        )
+    parsed_url = urlsplit(item_url)
+    query = parse_qs(parsed_url.query)
+    if (
+        parsed_url.scheme != "https"
+        or parsed_url.netloc != "www.twse.com.tw"
+        or parsed_url.path != path_expected
+        or query.get("date") != [trade_date.replace("-", "")]
+        or query.get("selectType") != ([select_expected] if select_expected else None)
+    ):
+        raise BundleIntegrityError(f"invalid TWSE provenance URL for {item_id}: {item_url!r}")
+    if (
+        row.get("api_endpoint") != item_url
+        or row.get("upstream_endpoint") != report
+        or row.get("exchange") != "TWSE"
+        or row.get("market") != "TWSE"
+        or type(row.get("volume")) is not int
+        or row["volume"] < 0
+        or row.get("unit") not in (unit_expected, "unknown")
+        or not isinstance(row.get("response_sha256"), str)
+        or _COMPONENT_SHA256_RE.fullmatch(row["response_sha256"]) is None
+    ):
+        raise BundleIntegrityError(f"invalid volume component provenance for {item_id}")
+    if not (_COMPONENT_RECORD_KEYS <= record.keys()
+            and all(isinstance(record.get(key), list) for key in _RAW_ONLY_KEYS)):
+        raise BundleIntegrityError(f"raw record lacks required fields: {item_id}")
+    if any(
+        key not in row or type(row[key]) is not type(value) or row[key] != value
+        for key, value in record.items()
+        if key not in _RAW_ONLY_KEYS
+    ):
+        raise BundleIntegrityError(f"row differs from its raw response: {item_id}")
+    _verify_component_report_proof(item_id, record)
+
+
+def verify_component_items(
+    items: Sequence[CollectedItem], *, run_id: str, started_at: str, finished_at: str
+) -> None:
+    """The stored-bundle row checks, made on collected items before anything is written."""
+    started_dt = _parse_manifest_utc(started_at, "started_at")
+    finished_dt = _parse_manifest_utc(finished_at, "finished_at")
+    daily = _COMPONENT_DAILY_RUN_ID_RE.fullmatch(run_id)
+    expected_date = daily.group(1) if daily else None
+    try:
+        if expected_date is not None and finished_dt.date().isoformat() != expected_date:
+            raise BundleIntegrityError(f"component run finished_at is not on {expected_date}")
+        if not items or len({item.item_id for item in items}) != len(items):
+            raise BundleIntegrityError("component items are empty or repeat an item id")
+        for item in items:
+            row = json.loads(json.dumps(item.to_jsonl_dict()))  # as items.jsonl would hold it
+            entry = {"item_id": item.item_id, "url": item.url, "http_status": item.http_status,
+                     "bytes": len(item.raw_bytes)}
+            _verify_component_item(entry, row, lambda item=item: item.raw_bytes,
+                                   started_dt=started_dt, finished_dt=finished_dt, expected_date=expected_date)
+    except BundleIntegrityError:
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise BundleIntegrityError(f"invalid volume component items of {run_id}: {exc}") from exc
+
+
 def verify_component_bundle_directory(
     bundle_dir: Path | str,
     *,
@@ -1189,84 +1333,9 @@ def verify_component_bundle_directory(
 
         with BundleRawReader(bdir) as raw:
             for item in manifest["items"]:
-                item_id = item["item_id"]
-                row = rows_by_id[item_id]
-                if type(item.get("bytes")) is not int or item["bytes"] <= 0:
-                    raise BundleIntegrityError(f"component manifest item bytes must be positive: {item_id}")
-                if type(item.get("http_status")) is not int or item["http_status"] != 200:
-                    raise BundleIntegrityError(f"component manifest item http_status must be 200: {item_id}")
-                item_url = item.get("url")
-                if not isinstance(item_url, str) or not item_url.strip() or row.get("url") != item_url:
-                    raise BundleIntegrityError(f"row url differs from manifest item: {item_id}")
-                fetched_dt = _parse_manifest_utc(row.get("fetched_at"), f"item {item_id} fetched_at")
-                _require_taipei_convertible(fetched_dt, f"item {item_id} fetched_at")
-                if fetched_dt > finished_dt:
-                    raise BundleIntegrityError(f"item {item_id} fetched_at is after manifest finished_at")
-                if row.get("published_at") is not None:
-                    published_dt = _parse_manifest_utc(row.get("published_at"), f"item {item_id} published_at")
-                    _require_taipei_convertible(published_dt, f"item {item_id} published_at")
-                    if published_dt > fetched_dt:
-                        raise BundleIntegrityError(f"item {item_id} published_at is after fetched_at")
-                record = json.loads(raw.read(item["raw_path"]))
-                if not isinstance(record, dict):
-                    raise BundleIntegrityError(f"raw record must be an object: {item_id}")
-                if row.get("metrics") and not isinstance(row["metrics"], dict):  # the consumer refuses it too
-                    raise BundleIntegrityError(f"component metrics must be an object: {item_id}")
-                if row.get("dataset") != "tw_price_daily_volume_components":
-                    raise BundleIntegrityError(f"unexpected dataset for {item_id}: {row.get('dataset')!r}")
-                trade_date = row.get("trade_date")
-                if not isinstance(trade_date, str) or date.fromisoformat(trade_date).isoformat() != trade_date:
-                    raise BundleIntegrityError(f"invalid trade_date for {item_id}: {trade_date!r}")
-                if row.get("date") != trade_date:
-                    raise BundleIntegrityError(f"row date differs from trade_date for {item_id}")
-                if effective_expected_date is not None and trade_date != effective_expected_date:
-                    raise BundleIntegrityError(
-                        f"row trade_date mismatch for {item_id}: got={trade_date!r} expected={effective_expected_date!r}"
-                    )
-                category = row.get("category")
-                spec = _VOLUME_COMPONENT_REPORT_SPECS.get(category) if isinstance(category, str) else None
-                if spec is None:
-                    raise BundleIntegrityError(f"unknown component category for {item_id}: {category!r}")
-                report, path_expected, unit_expected, select_expected = spec
-                symbol = row.get("symbol")
-                if not isinstance(symbol, str) or _COMPONENT_SYMBOL_RE.fullmatch(symbol) is None:
-                    raise BundleIntegrityError(f"invalid component symbol for {item_id}: {symbol!r}")
-                expected_item_id = f"twse-volume-component-{trade_date}-{symbol}-{category}"
-                if item_id != expected_item_id:
-                    raise BundleIntegrityError(
-                        f"component item_id mismatch: got={item_id!r} expected={expected_item_id!r}"
-                    )
-                parsed_url = urlsplit(item_url)
-                query = parse_qs(parsed_url.query)
-                if (
-                    parsed_url.scheme != "https"
-                    or parsed_url.netloc != "www.twse.com.tw"
-                    or parsed_url.path != path_expected
-                    or query.get("date") != [trade_date.replace("-", "")]
-                    or query.get("selectType") != ([select_expected] if select_expected else None)
-                ):
-                    raise BundleIntegrityError(f"invalid TWSE provenance URL for {item_id}: {item_url!r}")
-                if (
-                    row.get("api_endpoint") != item_url
-                    or row.get("upstream_endpoint") != report
-                    or row.get("exchange") != "TWSE"
-                    or row.get("market") != "TWSE"
-                    or type(row.get("volume")) is not int
-                    or row["volume"] < 0
-                    or row.get("unit") not in (unit_expected, "unknown")
-                    or not isinstance(row.get("response_sha256"), str)
-                    or _COMPONENT_SHA256_RE.fullmatch(row["response_sha256"]) is None
-                ):
-                    raise BundleIntegrityError(f"invalid volume component provenance for {item_id}")
-                if not (_COMPONENT_RECORD_KEYS <= record.keys()
-                        and all(isinstance(record.get(key), list) for key in _RAW_ONLY_KEYS)):
-                    raise BundleIntegrityError(f"raw record lacks required fields: {item_id}")
-                if any(
-                    key not in row or type(row[key]) is not type(value) or row[key] != value
-                    for key, value in record.items()
-                    if key not in _RAW_ONLY_KEYS
-                ):
-                    raise BundleIntegrityError(f"row differs from its raw response: {item_id}")
+                _verify_component_item(
+                    item, rows_by_id[item["item_id"]], lambda item=item: raw.read(item["raw_path"]),
+                    started_dt=started_dt, finished_dt=finished_dt, expected_date=effective_expected_date)
     except BundleIntegrityError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

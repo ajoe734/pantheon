@@ -46,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path, PurePosixPath
@@ -271,6 +272,52 @@ _COMPONENT_CONSISTENCY_KEYS = (
     "dataset", "symbol", "date", "trade_date", "exchange", "market", "category",
     "volume", "unit", "upstream_endpoint", "api_endpoint", "response_sha256",
 )
+
+
+# The published columns and volume column of each component report; the collector keeps the same table.
+_COMPONENT_REPORT_COLUMNS = {
+    "intraday_odd": (("證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "當日第一次成交價", "當日最後一次成交價",
+                      "當日最高價", "當日最低價", "最後揭示買價", "最後揭示買量", "最後揭示賣價", "最後揭示賣量"), "成交股數"),
+    "afterhours_odd": (("證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "成交價", "最後揭示買價", "最後揭示買量",
+                        "最後揭示賣價", "最後揭示賣量"), "成交股數"),
+    "afterhours_fixed": (("證券代號", "證券名稱", "成交數量", "成交筆數", "成交金額", "成交價", "最後揭示買量",
+                          "最後揭示賣量"), "成交數量"),
+    "block": (("證券代號", "證券名稱", "交易別", "成交價", "成交股數", "成交金額"), "成交股數"),
+}
+
+
+def _component_report_proven(record: Mapping[str, Any]) -> bool:
+    """Whether the report columns a raw record keeps yield the volume and unit it states."""
+    def amount(raw: Any) -> Decimal | None:
+        text = str(raw).strip().replace(",", "")
+        return Decimal(text) if re.fullmatch(r"\d+(\.\d+)?", text) else None
+
+    category, symbol, volume = record["category"], record["symbol"], record["volume"]
+    spec = _COMPONENT_REPORT_COLUMNS.get(category)
+    if spec is None:
+        return False
+    fields, volume_field = spec
+    rows, total_row, column = record["source_rows"], record["report_total_row"], fields.index(volume_field)
+    if (record["fields"] != list(fields)
+            or not all(isinstance(row, list) and len(row) == len(fields)
+                       and str(row[0]).strip().upper() == symbol for row in rows)
+            # Only the complete block report may state no row, and then only for no volume.
+            or (category != "block" and len(rows) != 1) or (not rows and volume != 0)
+            or len(total_row) != len(fields)
+            or "".join(str(c).strip() for c in total_row[:2]) not in {"合計", "總計"}):
+        return False
+    total, volumes = amount(total_row[column]), [amount(row[column]) for row in rows]
+    if total is None or total < volume or any(v is None or v != int(v) for v in volumes) or sum(volumes) != volume:
+        return False
+    unit = "shares"
+    if category == "afterhours_fixed":  # stated in trading units; another unit size is never converted
+        unit = "lots"
+        if volume:
+            price, value = (amount(rows[0][fields.index(name)]) for name in ("成交價", "成交金額"))
+            if price is None or value is None:
+                return False
+            unit = "lots" if volume * 1000 * price == value else "unknown"
+    return record["unit"] == unit
 
 
 def compute_bundle_sha256(content_hashes: Sequence[str]) -> str:
@@ -2491,9 +2538,9 @@ def verify_bundle(
             if row.get("url") != manifest_items[item_id].get("url"):
                 raise SourceEvidenceError(f"collector bundle item {item_id} url differs from manifest item")
             row_fetched = _component_utc(row.get("fetched_at"), f"item {item_id} fetched_at")
-            if row_fetched > finished_at:
+            if not started_at <= row_fetched <= finished_at:
                 raise SourceEvidenceError(
-                    f"collector bundle item {item_id} fetched_at is after manifest finished_at"
+                    f"collector bundle item {item_id} fetched_at is outside the run's started_at..finished_at"
                 )
             if row.get("published_at") is not None:
                 row_pub = _component_utc(row.get("published_at"), f"item {item_id} published_at")
@@ -2553,6 +2600,8 @@ def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
                     or any(type(row.get(key, absent)) is not type(value) or row.get(key, absent) != value
                            for key, value in record.items() if key not in _COMPONENT_RAW_ONLY_KEYS)):
                 raise SourceEvidenceError(f"collector bundle row differs from its raw response: {item_id}")
+            if not _component_report_proven(record):
+                raise SourceEvidenceError(f"collector bundle raw response does not prove its volume: {item_id}")
         return actual, data
 
     width = max(1, min(raw_read_concurrency, HISTORY_RAW_READ_CONCURRENCY))
@@ -4596,11 +4645,22 @@ class CollectorBundleAdapter:
                         host_run = price_run
                     except MarketTimeEvidenceError:
                         pass  # a rejected price run cannot vouch for status.json
+        # The components store is busy and the cursor already stands on a component: the newest price run
+        # is judged by its own persisted boundary, and the component progress stays as it is.
+        price_boundary_held = bool(
+            store_busy and not verified and not records and at_latest and cursor != latest_key
+            and boundary is not None and boundary.cursor == latest_key
+            and _is_component_run_id_candidate(str(base_cursor).partition("#")[2])
+            and self._has_verified_boundary(boundary, persisted_only=_DEFER_ACK.get())
+        )
         observed = observed_from_collector_status(
-            self.read_status(), source_id=self.source_id, cursor=next_cursor,
+            self.read_status(), source_id=self.source_id,
+            cursor=boundary.cursor if price_boundary_held else next_cursor,
             cadence_seconds=self._health_cadence_seconds(), verified_bundle=boundary,
             delivery_complete=complete and not feature_rejected, host_run_bundle=host_run,
         )
+        if price_boundary_held:
+            observed = {**observed, "freshness": {**observed["freshness"], "cursor": next_cursor}}
         if rejected:
             observed = {**observed, "rejected_bundles": rejected}
         resolved = [{"run_id": b.run_id, "resolution": b.resolution} for b in verified if b.resolution]
@@ -4762,6 +4822,8 @@ class CollectorBundleAdapter:
             # Resolved empty partials acknowledged by _resolve_partial_bundle count as
             # traversed; unresolved partial/paused bundles still wait for cadence.
             observed = {**observed, "continuation_pending": True}
+        if store_busy and next_cursor and _PARTIAL_CURSOR_MARK in next_cursor:
+            complete = False  # a capped pull keeps its place inside the components bundle it cannot read yet
         result = CollectorPullResult(
             records=(*derived_records, *records),
             next_cursor=next_cursor,
@@ -4772,6 +4834,8 @@ class CollectorBundleAdapter:
             complete=complete,
             no_new_data=no_new_data,
         )
+        latest_price = max((key for key, entry in source_entries
+                            if not _is_component_run_id_candidate(_raw_run_id(entry))), default=None)
         if _DEFER_ACK.get():
             def acknowledge() -> None:
                 try:
@@ -4796,6 +4860,15 @@ class CollectorBundleAdapter:
                         )
                     ):
                         self._acknowledge_boundary(boundary)
+                    # A price run this delivery moved past on its way into the components keeps its own
+                    # receipt, which proves it later while the components store is busy.
+                    if not feature_rejected and latest_price is not None and reached is not None:
+                        for bundle in verified:
+                            if (bundle.cursor == latest_price and bundle.status == "complete"
+                                    and bundle.cursor != next_cursor and bundle.cursor not in identical_skipped_keys
+                                    and (reached > bundle.cursor or not reached_skip)
+                                    and self._raw_bundle_path(bundle).is_dir()):
+                                self._acknowledge_boundary(bundle)
                     unstored: set[str] = set()
                     for bundle in stored_bundles:
                         self._acknowledge_boundary(bundle)

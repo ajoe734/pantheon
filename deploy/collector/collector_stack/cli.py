@@ -363,11 +363,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         tick_start = time.monotonic()  # ``now_dt`` names this moment
         runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
         with _close_capture_running(args.root_dir):
-            result = capture_same_day_close(runner, now=now_dt)
+            result = capture_same_day_close(runner, now=now_dt, clock_start=tick_start)
             # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: same tick, same process, after the price close.
             try:
                 suspension = capture_post_close_suspension(
-                    runner, now=now_dt,
+                    runner, now=now_dt, clock_start=tick_start,
                     after_requests=any(v == "captured" or v.startswith(("retry:", "failed:")) for v in result.sources.values()),
                 )
                 suspension_payload = suspension.to_dict()

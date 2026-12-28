@@ -30,6 +30,7 @@ from .bundle import (
     measure_component_bundle_bytes,
     utc_iso,
     verify_component_bundle_directory,
+    verify_component_items,
 )
 from .config import CollectorConfig, CollectorConfigError, SourceFetchPolicy
 from .fetchers import FetchAccessBlockedError, FetchBackendUnavailableError, FetchTransport, LiveScraplingTransport
@@ -880,6 +881,8 @@ class CollectorRunner:
             raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {days}")
         # The run is finished once its last response is in, however late after the tick that is.
         finished_iso = utc_iso(clock_now())
+        # A bundle that would not verify is never written, indexed or counted as the day's success.
+        verify_component_items(items, run_id=run_id, started_at=started_iso, finished_at=finished_iso)
         raw_by_date, shared, loose_raw_sizes = measure_component_bundle_bytes(
             policy=policy,
             collector_version=self.config.collector_version,
@@ -917,7 +920,9 @@ class CollectorRunner:
         finished_at: datetime | str | None = None,
         allow_disabled: bool = False,
         collect_kwargs: Mapping[str, Any] | None = None,
+        clock_start: float | None = None,
     ) -> RunOutcome:
+        """``clock_start`` is the monotonic reading at the moment ``finished_at`` names."""
         if run_id.startswith(VOLUME_COMPONENTS_RUN_PREFIX):  # before any request, on success and failure alike
             raise CollectorConfigError(
                 f"run_id {run_id!r} is reserved: {VOLUME_COMPONENTS_RUN_PREFIX!r} runs are volume components only")
@@ -961,10 +966,17 @@ class CollectorRunner:
             )
             raise
         except FetchAccessBlockedError as blocked:
+            # Retry-After counts from the refusal itself, however long after the run was started.
+            refused = finished_iso
+            if clock_start is not None:
+                refused = (_run_instant(finished_at, "finished_at")
+                           + timedelta(seconds=time.monotonic() - clock_start)).isoformat().replace("+00:00", "Z")
+            elif finished_at is None:
+                refused = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             updated_state = self.state_store.record_run_outcome(
                 source_id=source_id,
                 run_id=run_id,
-                finished_at=finished_iso,
+                finished_at=refused,
                 policy_hash=policy.policy_hash,
                 block_reason=blocked.block_reason,
                 http_status=blocked.response.http_status,
@@ -1248,7 +1260,9 @@ def capture_same_day_close(
     sources: Iterable[str] = CLOSE_CAPTURE_SOURCES,
     holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
     sleep_fn: Callable[[float], None] = time.sleep,
+    clock_start: float | None = None,
 ) -> CloseCaptureResult:
+    clock_start = time.monotonic() if clock_start is None else clock_start  # the moment ``now`` names
     local = now.astimezone(TAIPEI)
     trade_date = local.date().isoformat()
     clock = dtime(local.hour, local.minute)
@@ -1308,7 +1322,7 @@ def capture_same_day_close(
                 requested = True
             outcome = runner.run_source(
                 source_id, run_id=run_id, started_at=now, finished_at=now,
-                collect_kwargs={"dates": [trade_date]},
+                collect_kwargs={"dates": [trade_date]}, clock_start=clock_start,
             )
         except SourceDisabledError:
             result.sources[source_id] = "disabled"
@@ -1377,8 +1391,10 @@ def capture_post_close_suspension(
     holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
     sleep_fn: Callable[[float], None] = time.sleep,
     after_requests: bool = False,
+    clock_start: float | None = None,
 ) -> CloseCaptureResult:
     """Fetch session D's official suspension lists once after the 15:00 Taipei publish rule."""
+    clock_start = time.monotonic() if clock_start is None else clock_start
     local = now.astimezone(TAIPEI)
     trade_date = local.date().isoformat()
     clock = dtime(local.hour, local.minute)
@@ -1434,6 +1450,7 @@ def capture_post_close_suspension(
             outcome = runner.run_source(
                 POST_CLOSE_SUSPENSION_SOURCE, run_id=run_id, started_at=now, finished_at=now,
                 collect_kwargs=post_close_suspension_collect_kwargs(venue, trade_date),
+                clock_start=clock_start,
             )
         except SourceDisabledError:
             result.sources[key] = "disabled"
