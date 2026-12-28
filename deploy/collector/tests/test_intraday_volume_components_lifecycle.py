@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -1892,3 +1893,71 @@ def test_escaped_attribution_enforced_against_per_date_byte_cap(tmp_path, test_h
     assert [p.name for p in (host / "bundles" / SOURCE / DAY).iterdir()] == ["volume-components-filler"]
     stored_after, peaks_after = _volume_components_date_usage(host)
     assert stored_after[DAY] + peaks_after.get(DAY, 0) <= VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
+
+
+def _two_day_transport():
+    transport = transport_with()
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-23")
+        transport.register(component_url(category, "2026-12-23"), json.dumps(payload, ensure_ascii=False))
+    return transport
+
+
+@pytest.mark.parametrize("mode", [0o111, 0o000])
+def test_a_store_that_cannot_be_listed_is_refused_before_any_request(tmp_path, test_hasher, monkeypatch, mode):
+    if os.geteuid() == 0:
+        pytest.skip("root reads every directory")
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BUNDLES", 1)
+    transport = _two_day_transport()
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    assert capture(runner, "18:00") == "captured"
+    (first,) = bundle_dirs(host)
+    first.parent.chmod(mode)
+    try:
+        assert capture(runner, "18:00", "2026-12-23") == "failed:VolumeComponentsCapacityError"
+        with pytest.raises(runner_module.VolumeComponentsCapacityError, match="cannot be listed"):
+            run(runner, SYMBOLS)
+    finally:
+        first.parent.chmod(0o755)
+    assert len(transport.calls) == 4 and bundle_dirs(host) == [first] and index(host) == [RUN_ID]
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_a_429_with_a_login_redirect_keeps_both_limits(tmp_path, test_hasher, manual):
+    transport = _two_day_transport()
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Location": "https://www.twse.com.tw/login", "Retry-After": "259200"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    if manual:
+        with pytest.raises(FetchAccessBlockedError):
+            runner.run_volume_components(
+                run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"))
+    else:
+        assert capture(runner, "18:00") == "gave_up"
+
+    blocked = runner.state_store.effective_source_state(KEY, now=at("18:00", "2026-12-23"))
+    assert blocked.paused and blocked.retry_at and blocked.block_history[0].startswith("login_redirect:")
+    assert capture(runner, "18:00", "2026-12-23") == "failed:SourcePausedError"
+    assert len(transport.calls) == 1
+    # The deadline passing does not lift the login limit; only a policy change does that.
+    assert runner.state_store.effective_source_state(KEY, now=at("18:00", "2026-12-31")).paused
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_components_judge_the_price_pause_without_rewriting_it(tmp_path, test_hasher, manual):
+    host, _, runner = setup(tmp_path, test_hasher, _two_day_transport())
+    policy = runner.config.get_source(SOURCE)
+    runner.state_store.record_run_outcome(
+        source_id=SOURCE, run_id="price", finished_at="2026-12-22T06:40:00Z",
+        policy_hash=policy.policy_hash, block_reason="http_429:price")
+    before = runner.state_store.peek_source_state(SOURCE).to_dict()
+    assert before["paused"]
+
+    if manual:
+        runner.run_volume_components(
+            run_id="volume-components-manual", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    else:
+        assert capture(runner, "18:00", "2026-12-23") == "captured"
+    assert runner.state_store.peek_source_state(SOURCE).to_dict() == before

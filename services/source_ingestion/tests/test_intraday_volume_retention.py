@@ -8,6 +8,7 @@ import gc
 import gzip
 import hashlib
 import json
+import os
 import shutil
 from datetime import date, timedelta
 from pathlib import Path
@@ -1672,3 +1673,91 @@ def test_deferred_queue_bounds_reject_over_count_and_over_bytes_preserving_file(
     assert flowed.observed["health_state"] == "degraded"
     assert "collector_volume_components_queue_damaged:1" in flowed.observed["reasons"]
     assert queue_file.read_bytes() == raw_payload
+
+
+# ---- a directory that cannot be listed is not an empty one ----------------------------------------
+
+
+def _hide(directory: Path, how: str):
+    """Make ``directory`` unlistable; the returned call puts it back."""
+    if how == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads every directory")
+        directory.chmod(0)
+        return lambda: directory.chmod(0o755)
+    moved = directory.with_name(directory.name + ".moved")
+    directory.rename(moved)
+    directory.symlink_to(directory.parent / "nowhere")
+
+    def back() -> None:
+        directory.unlink()
+        moved.rename(directory)
+
+    return back
+
+
+def _partition_dirs(root: Path) -> list[Path]:
+    return [root / "raw" / CONNECTOR / DATASET, root / "normalized" / DATASET]
+
+
+@pytest.mark.parametrize("how", ["unreadable", "broken_link"])
+@pytest.mark.parametrize("mode", ["dry_run", "delete"])
+def test_an_unlistable_partition_tree_deletes_nothing(env, monkeypatch, mode, how):
+    root, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    newer = [_bundle(root, day) for day in ("2028-06-06", "2028-06-07")]
+    restore = [_hide(directory, how) for directory in _partition_dirs(root)]
+    try:
+        out = sweeper(mode).run()["stores"]["volume_components"]
+    finally:
+        for back in restore:
+            back()
+    assert out["blocked"].startswith("protection_unavailable")
+    assert out["would_delete_partitions"] == 0 and out.get("deleted_bytes", 0) == 0
+    assert "total_bytes" not in out
+    assert all(path.is_file() for path in cited) and all(path.is_dir() for path in newer)
+
+
+@pytest.mark.parametrize("how", ["unreadable", "broken_link"])
+def test_a_tree_lost_between_the_plan_and_the_delete_keeps_everything(env, monkeypatch, how):
+    expired = _bundle(env.root, OLD)
+    _bundle(env.root, CUTOFF)
+    partition = env.root / "normalized" / DATASET / f"date={CUTOFF}"
+    partition.mkdir(parents=True)
+    plan = RetentionSweeper._plan_components
+    restore = []
+
+    def then_lost(self, out, *args):
+        doomed = plan(self, out, *args)
+        assert doomed == [expired]
+        restore.append(_hide(partition.parent, how))
+        return doomed
+
+    monkeypatch.setattr(RetentionSweeper, "_plan_components", then_lost)
+    try:
+        out = env.run()
+    finally:
+        restore[0]()
+    assert expired.is_dir() and out["kept_at_delete"] == 1 and out["deleted_bytes"] == 0
+    assert out["blocked"].startswith("protection_unavailable")
+
+
+def test_a_renamed_cache_is_named_back_while_the_rows_cannot_be_listed(env, monkeypatch):
+    root, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    cache = cited[0].parent
+    cache.rename(cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name))
+    restore = _hide(root / "normalized" / DATASET, "unreadable")
+    try:
+        sweeper().run()
+    finally:
+        restore()
+    assert all(path.is_file() for path in cited)
+
+
+def test_usage_refuses_to_count_a_store_it_cannot_list(env):
+    _bundle(env.root, CUTOFF)
+    restore = _hide(env.root / "raw" / CONNECTOR / "tw_price_daily" / f"date={CUTOFF}", "unreadable")
+    try:
+        with pytest.raises(OSError):
+            volume_components_usage(env.root)
+    finally:
+        restore()

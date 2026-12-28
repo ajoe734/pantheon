@@ -3258,3 +3258,59 @@ def test_normal_price_and_manual_multiday_component_bundle_still_pass(tmp_path, 
     assert len(res.records) == 16
     assert res.observed["health_state"] == "healthy", res.observed["reasons"]
     assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+
+
+# ---- a refused or repaired components bundle ------------------------------------------------------
+
+
+def _rewrite_items(host: Path, change) -> tuple[bytes, bytes, Path]:
+    """Apply ``change`` to every published component row and rebind items_sha256; returns the originals."""
+    (manifest_path,) = [p for p in (host / "bundles").rglob("manifest.json") if "volume-components" in p.parent.name]
+    items_path = manifest_path.with_name("items.jsonl")
+    original = items_path.read_bytes(), manifest_path.read_bytes(), manifest_path.parent
+    rows = [json.loads(line) for line in original[0].splitlines()]
+    for row in rows:
+        change(row)
+    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    items_path.write_bytes(data)
+    manifest = json.loads(original[1])
+    manifest["items_sha256"] = hashlib.sha256(data).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return original
+
+
+def test_metrics_that_are_not_an_object_are_refused_by_both_sides_and_prices_advance(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    _, _, directory = _rewrite_items(host, lambda row: row.update(metrics=[["x", "a" * 50000]]))
+    bundle_mod = _collector_modules()[0]
+    with pytest.raises(bundle_mod.BundleIntegrityError, match="metrics"):
+        bundle_mod.verify_component_bundle_directory(directory)
+    _publish_price_again(host)
+
+    result = _deliver(adapter, root, cursor=cursor, run="list-metrics")
+    assert result.records and result.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert not _stored(root) and not _cache_dirs(root)
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("field, value", [
+    ("published_at", "2026-12-21T06:30:00Z"), ("volume", 42), ("metrics", "invalid")])
+def test_a_repaired_bundle_is_verified_afresh_and_replayed_once(tmp_path, monkeypatch, cadence, field, value):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
+
+    def damage(row):
+        if row["category"] == "intraday_odd" and row["symbol"] == "2330":
+            row[field] = value
+
+    items, manifest, directory = _rewrite_items(host, damage)
+    _publish_price_again(host)
+    for attempt in range(2):
+        cursor = _deliver(adapter, root, cursor=cursor, run=f"damaged-{attempt}").next_cursor
+    assert cursor.endswith(f"{PRICE_RUN}-later") and not _stored(root)
+
+    (directory / "items.jsonl").write_bytes(items)
+    (directory / "manifest.json").write_bytes(manifest)
+    replayed = _deliver(adapter, root, cursor=cursor, run="repaired")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert not _deliver(adapter, root, cursor=replayed.next_cursor, run="settled").records
