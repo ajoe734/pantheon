@@ -57,34 +57,9 @@
  },
  "verification": [
   {
-   "name": "telemetry_policy_acceptance",
-   "command": "python -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_runtime_summary*.py services/telemetry/test_pool*.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-   "result": "exit 0: 857 passed, 3 skipped, 246 subtests passed in 280.10s (local, offline, round 19 tree)"
-  },
-  {
-   "name": "round20_offline",
-   "command": "pytest test_pool_risk_snapshot.py test_main_routes.py test_runtime_summary_{ledger_book,projection,facts_without_recompute}.py; acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py persona/test_pool_policy.py capital/test_risk_policy.py",
-   "result": "exit 0: 847 passed, 2 skipped, 238 subtests (telemetry); 123 passed (acceptance, pool_policy, risk_policy)"
-  },
-  {
-   "name": "round21_offline",
-   "command": "pytest services/telemetry/test_pool_risk_snapshot.py; services/telemetry/test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py services/capital/test_risk_policy.py",
-   "result": "exit 0: 564 passed, 4 skipped (pool_risk_snapshot); 490 passed, 1 skipped, 246 subtests passed (remaining telemetry, pool_policy, acceptance, risk_policy); local, offline"
-  },
-  {
-   "name": "round23_offline",
-   "command": "pytest services/telemetry/test_pool_risk_snapshot.py test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py services/capital/test_risk_policy.py",
-   "result": "exit 0: 1140 passed, 5 skipped, 246 subtests passed in 315.75s (local, offline)"
-  },
-  {
-   "name": "round24_offline",
-   "command": "pytest services/telemetry/test_pool_risk_snapshot.py; services/telemetry/test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py services/capital/test_risk_policy.py",
-   "result": "exit 0: 666 passed, 4 skipped (pool_risk_snapshot); 490 passed, 1 skipped, 246 subtests passed (rest); local, offline. Before the fix, 9 of the first 10 R24 cases failed on parity or recovery."
-  },
-  {
-   "name": "round25_offline",
-   "command": "pytest -n 8 services/telemetry/test_main_routes.py services/telemetry/test_runtime_summary*.py services/telemetry/test_pool*.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py; then services/telemetry/test_{heartbeat_retention,infrastructure_health_ingest,l12_tel_001_durable_ingest,paper_runtime_ingest_contract,replay_authorization_boundary}.py",
-   "result": "exit 0: 1086 passed, 5 skipped, 246 subtests passed; then 132 passed, 1 skipped (local, offline, temporary venv, round 25 tree)"
+   "name": "rounds_19_25_offline",
+   "result": "Kept verbatim under verification in the referenced blob (git cat-file -p <blob>).",
+   "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0"
   },
   {
    "name": "round28_offline",
@@ -354,15 +329,8 @@
   "blob": "93d23a1ca8ef08ab86894e583e7dfca44b2c64ec"
  },
  "review_reopen_round_27": {
-  "pr": 9452,
-  "reopened_head": "e49a31c356e6a9582a213b56863a12107c9f731d",
-  "reviewer": "Codex",
-  "addressed": [
-   "1-2. A read with held or unlisted positions, or non-positive cash, orders the ledger but measures no day: the day is refused and shows the last equity reading; finalize takes no ratio from non-positive equity; a replay that raises for one pool no longer stops the others.",
-   "3. The journal verdict also replaces the source time and ledger order when the amount is equal.",
-   "4. A day whose only reads the ledger refused keeps the earlier proven reading on backfill, as live does.",
-   "5. Journal byte bounds corrected and pinned by test_round27_account_journal_byte_bound."
-  ],
+  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_27, including its order_sweep; journal_budget below stays in force.",
+  "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0",
   "journal_budget": {
    "key": "_pool_risk_account_journal",
    "measured_compact_bytes": "32-char timestamps: 122/read, 63284/summary; 38-char: 130/read, 67380/summary, 202140/three pools, 97640/summary at indent=2",
@@ -384,15 +352,6 @@
     }
    },
    "manifest_sync_required": true
-  },
-  "residual": "Unchanged: ledger_book, ledger_fill_count and total_trades over-limit retention (parent card); account-only reads outside the event inventory cannot be ordered on backfill.",
-  "verification": "telemetry main routes, runtime_summary*, pool risk snapshot and event reader, persona pool_policy, capital risk_policy, pool_risk_snapshot_day and drawdown ladder acceptance: 1245 passed, 5 skipped, 246 subtests passed (local, offline).",
-  "order_sweep": {
-   "shape": "400 seeded sequences of 2-3 extra same-window reads (amounts incl. held-position 50000 and flat 0, fill counts 1-2, revisions none/9/11/12), fresh vs upgrade vs redelivery; scratch probe, not committed",
-   "parity_failures": "94 of 400 (reopened head: 95)",
-   "served_non_equity_cash_with_utilisation": "0 (reopened head: 50)",
-   "health_status": "399 of 400 agree; the other is unknown on upgrade and known on fresh",
-   "not_closed": "Full parity is not reached for these mixed sequences: 47 previously failing now pass, 46 previously passing now differ. The differing set is mostly non-equity mixes where one path keeps a refused row the other never wrote. Two sequences without any non-equity read differ at both heads: (8,06,96000,f2,r11)(9,04,100000,f2,r9)(10,08,93500,f1,r12), upgrade refuses d10 while fresh does not; (8,06,93500,f1,r9)(8,04,96000,f2,r9), both refuse d08 with different amounts."
   }
  },
  "review_reopen_round_26": {
