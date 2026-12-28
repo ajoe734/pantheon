@@ -4019,7 +4019,11 @@ def test_profile_get_reports_broker_contract_independently_of_the_grant(monkeypa
 
 
 def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_values(tmp_path, monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
     from fastapi.testclient import TestClient
+    from acceptance.persona_mcp_registration_check import verify_mcp_registration
     from integrations.openclaw.persona_agent_sync import GOVERNED_MCP_SERVERS, build_governed_mcp_server_entry
 
     on = {
@@ -4040,10 +4044,22 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     url = "/api/openclaw-adapter/agents/mcp/governed-servers"
     headers = {"X-Pantheon-Service-Token": "svc-token"}
 
+    def probe(response):
+        # Replay the adapter's actual bytes with the same error boundary as urllib.
+        def get(path):
+            assert path == response.request.url.path
+            if response.is_error:
+                raise HTTPError(path, response.status_code, response.reason_phrase,
+                                response.headers, BytesIO(response.content))
+            return response.json()
+
+        return verify_mcp_registration(get)
+
     for invalid in ({}, {"X-Pantheon-Service-Token": "wrong"}):
         denied = client.get(url, headers=invalid)
         assert denied.status_code == 401 and denied.json()["error_code"] == "AGENT_SERVICE_AUTH_DENIED"
         assert "registered" not in denied.json()
+        assert probe(denied)["failures"] == ["gateway_registration_read_failed:HTTPError:401"]
 
     # Missing openclaw.json -> safe reason gateway_mcp_raw_config_unavailable.
     missing = client.get(url, headers=headers)
@@ -4060,6 +4076,9 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     body = ok.json()
     assert set(body["desired_active"]) == set(GOVERNED_MCP_SERVERS)
     assert set(body["registered"]) == set(GOVERNED_MCP_SERVERS)
+    report = probe(ok)
+    assert report["passed"] and report["registered"] == sorted(servers)
+    assert "PERSONA_TOOL_BROKER" not in json.dumps(report)
 
     # Expanded secret token -> 503 with safe reason and no value leak.
     bad_servers = json.loads(json.dumps(servers))
@@ -4071,6 +4090,9 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     assert expanded.json()["reason"] == "invalid_governed_mcp_server"
     assert "RuntimeError" not in expanded.text
     assert "fixture-secret-value" not in expanded.text
+    assert probe(expanded)["failures"] == [
+        "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server"
+    ]
 
     # Foreign server colliding on 30-char prefix -> 503 with ambiguous_governed_mcp_prefix.
     colliding = {**servers, "pantheon-research-authority-mc-other": {"command": "node", "args": []}}
@@ -4098,6 +4120,9 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
         assert unexpected.status_code == 503
         assert unexpected.json()["reason"] == "readback_unavailable"
         assert "private" not in unexpected.text.lower()
+        assert probe(unexpected)["failures"] == [
+            "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:readback_unavailable"
+        ]
 
 
 @_pytest_chain.mark.parametrize("server_exit,server_body,agent_exit,agent_body,reason", [
