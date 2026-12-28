@@ -243,6 +243,7 @@ CLAUDE_AUTHORS = ("Claude2", "Claude", "Claude", "Claude")
     (CLAUDE_AUTHORS, []),
     (CLAUDE_AUTHORS + ("Antigravity",), ["unverified independent reviewer family"]),
     (CLAUDE_AUTHORS + ("import",), ["unverified independent reviewer family"]),
+    (("git-only",), ["unverified independent reviewer family"]),
 ])
 def test_real_recovery_and_trailers_decide_the_replacement(
         sandbox, monkeypatch, tmp_path, authors, refused):
@@ -262,6 +263,10 @@ def test_real_recovery_and_trailers_decide_the_replacement(
 
     base = git("rev-parse", "HEAD")
     for agent in authors:
+        if agent == "git-only":
+            git("commit", "-q", "--allow-empty", "--author", "Claude <claude-agent@pantheon.local>",
+                "-m", "prior: work\n\nTask-ID: prior\nReviewer: Antigravity2")
+            continue
         attribution = []
         if agent == "import":
             agent = "Claude"

@@ -8493,8 +8493,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertEqual((current["generation"], current["reviewer"]), (5, "Claude2"))
         self.assertEqual(current["delivery_binding"], binding)
 
-    def test_imported_source_rejected_and_unfinished_owner_pair(self):
-        task, state = self._imported_review()
+    def _reopen_import(self, task):
         source = self.root.parent / "source"
         binding = task["delivery_binding"]
         for ref, sha in (("refs/remotes/origin/dev", binding["base_sha"]),
@@ -8509,12 +8508,73 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
                                 return_value={"github_review_bridge": bridge})):
             ai_status.command_reopen(self.status, [task["id"], "Fix imported source"])
         self.assertTrue(supervisor._pending_source_rejection(self.status, task))
+        return bridge
+
+    def test_imported_source_rejected_and_unfinished_owner_pair(self):
+        task, _ = self._imported_review()
+        bridge = self._reopen_import(task)
         for bound in (bridge, None):
             authors = supervisor._task_source_authors(self.config, task, bound)
             self.assertEqual(authors, {"Codex2", "Antigravity"})
             self.assertEqual(supervisor._source_owner_pair(
                 self.config, self._state(), task, "Claude2", excluded_reviewers=authors,
                 ready_pairs_tried=bound is None), ("Claude2", "Copilot"))
+
+    def test_unfinished_resolution_keeps_independent_pair(self):
+        self._assert_unfinished_pair(conflict=True)
+
+    def test_unfinished_foreign_commit_keeps_independent_pair(self):
+        self._assert_unfinished_pair(conflict=False)
+
+    def _assert_unfinished_pair(self, *, conflict):
+        task, _ = self._imported_review()
+        source = self.root.parent / "source"
+        binding = task["delivery_binding"]
+
+        def git(*args):
+            return LostLeaseWorkspaceRecoveryTests._git(
+                source, "-c", "user.name=test", "-c", "user.email=test@example.org", *args)
+
+        git("checkout", "-b", binding["head_branch"], binding["head_sha"])
+        if conflict:
+            git("checkout", "-b", "dev", binding["base_sha"])
+            path = source / "source.txt"
+            path.write_text("upstream")
+            git("add", path.name)
+            git("commit", "-m", "advance dev")
+            binding["base_sha"] = git("rev-parse", "HEAD")
+            git("checkout", binding["head_branch"])
+            path.write_text("work")
+            git("add", path.name)
+            git("commit", "-m", f"edit\n\nTask-ID: {task['id']}\nLLM-Agent: Codex2\nReviewer: Claude2")
+            with self.assertRaises(subprocess.CalledProcessError):
+                git("merge", "--no-edit", "dev")
+            path.write_text("resolved")
+            git("commit", "-a", "--no-edit")
+        else:
+            git("commit", "--allow-empty", "-m", "other\n\nTask-ID: OTHER\nLLM-Agent: Claude")
+        binding["head_sha"] = git("rev-parse", "HEAD")
+        bridge = self._reopen_import(task)
+        self.assertIsNone(supervisor._task_source_authors(self.config, task, bridge))
+        self.assertIsNone(supervisor._task_source_authors(self.config, task, None))
+        state = self._state()
+        receipt = dict(recovery_role="owner", reason_kind="worker_process_missing",
+                       worker={"agent": "Codex2"})
+        for status in ("in_progress", "blocked", "in_progress"):
+            task["status"] = status
+            with self.subTest(status=status, reopened="github_review_bridge" in task):
+                self.assertEqual(supervisor.plan_task_assignment_pair(
+                    self.config, task, state=state), ("Codex2", "Claude2"))
+                self.assertEqual(supervisor.worker_recovery_assignment_pair(
+                    self.config, state, self.status, task, receipt), ("Codex2", "Claude2"))
+            task.pop("github_review_bridge", None)
+            task.pop(supervisor.REVIEW_REQUEUE_INTENT_KEY, None)
+        supervisor.write_status(self.config, self.status, source="unfinished")
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            for reviewer, allowed in (("Antigravity2", False), ("Copilot", True)):
+                self.assertEqual(supervisor.persist_task_reassignment(
+                    self.config, task_id=task["id"], new_owner="Codex2", new_reviewer=reviewer,
+                    message="rotate reviewer"), allowed)
 
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()

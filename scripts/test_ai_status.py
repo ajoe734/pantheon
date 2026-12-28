@@ -13745,6 +13745,34 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             commit(message)
         return repo, base, git("rev-parse", "HEAD")
 
+    def test_owner_audit_uses_last_trailers_and_skips_range_merges(self):
+        repo, base, mine = self._owner_trailer_repo(str(self._test_root), [
+            "work\n\nTask-ID: OTHER\nTask-ID: REG-002\nLLM-Agent: Claude\nLLM-Agent: Codex2",
+        ])
+
+        def git(*args):
+            return ai_status.run_git_command(
+                ["-c", "user.name=test", "-c", "user.email=test@example.org", *args], cwd=repo)
+
+        git("checkout", "-b", "other", base)
+        git("commit", "--allow-empty", "-m", "other\n\nTask-ID: REG-002\nTask-ID: OTHER\nLLM-Agent: Claude")
+        git("checkout", "--detach", mine)
+        git("merge", "--no-ff", "other", "-m", "merge\n\nTask-ID: REG-002\nLLM-Agent: Antigravity")
+        head = git("rev-parse", "HEAD")
+        binding = dict(head_sha=head, base_sha=base)
+
+        def authors(**kwargs):
+            return [(sha, name) for sha, name, _ in ai_status._task_commit_agents(
+                "REG-002", binding, repository_root=repo, **kwargs)]
+
+        self.assertEqual(authors(trailers_only=True), [(mine, "Codex2")])
+        with mock.patch.object(ai_status.Path, "cwd", return_value=repo):
+            ai_status.reject_owner_trailer_mismatch_at_handoff(dict(id="REG-002", owner="Codex2"), binding)
+        self.assertIn((head, "Antigravity"), authors())
+        self.assertIn((mine, "Claude"), authors())
+        del binding["base_sha"]
+        self.assertEqual(authors(trailers_only=True), [(head, "Antigravity")])
+
     def test_imported_worker_excludes_family_without_granting_owner_authority(self):
         task_id = "REG-002"
         repo, base, _ = self._owner_trailer_repo(str(self._test_root), [])
