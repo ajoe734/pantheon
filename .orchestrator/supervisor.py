@@ -12146,7 +12146,7 @@ def _task_source_authors(
     config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
     *, allow_unattributed_wip: bool = False,
 ) -> set[str] | None:
-    """Identify task authors at a bound head or on an unfinished owner branch."""
+    """Prove the full range for takeover, or collect exclusions on unfinished work."""
     task_id = task["id"]
     branch = worker_task_branch(config, task_id)
 
@@ -12186,6 +12186,7 @@ def _task_source_authors(
         base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
         authors = set()
         trailer_owners = set()
+        unfinished = allow_unattributed_wip and binding is None
         for entry in _ai_status_module().task_source_history(source, heads, base):
             parents, trailers = entry.parents, entry.trailers
             if len(parents) > 1 and not trailers:
@@ -12193,18 +12194,17 @@ def _task_source_authors(
                 # automatic two-parent base refresh can omit trailers. Compare
                 # against Git's automatic merge, not a combined diff (which
                 # hides resolutions matching either parent's version).
-                if len(parents) != 2:
-                    return None
-                git("merge-base", "--is-ancestor", parents[1], base)
-                if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
-                       "--no-textconv", "--ignore-submodules=none", entry.sha, "--"):
-                    return None
-                continue
-            # Ordinary recovery may have to preserve an unfinished workspace
-            # before the first task trailer exists. Never relax a bound range
-            # or the proof required to defer an unavailable reviewer.
-            if allow_unattributed_wip and binding is None and not trailers:
-                authors.update(entry.agents())
+                if (len(parents) == 2
+                        and not git("rev-list", "-1", parents[1], f"^{base}", "--")
+                        and not git("show", "--remerge-diff", "--format=", "--no-ext-diff",
+                                    "--no-textconv", "--ignore-submodules=none", entry.sha, "--")):
+                    continue
+            if unfinished:
+                # A foreign commit is not evidence about this task. An
+                # unlabelled edit or resolution can still identify a worker.
+                ids = entry.values("Task-ID")
+                if not ids or task_id in ids:
+                    authors.update(canonical_agent_name(config, name) for name in entry.agents())
                 continue
             agents = entry.values("LLM-Agent")
             if entry.values("Task-ID") != [task_id] or len(agents) != 1:
@@ -12220,18 +12220,14 @@ def _task_source_authors(
 
 
 def _assignment_source_authors(config: dict[str, Any], task: dict[str, Any]) -> set[str] | None:
-    """Use frozen review evidence first, then rejected or unfinished source.
+    """Use frozen review evidence or the current unfinished branch.
 
-    Missing local objects remain best effort for ordinary review dispatch.
-    Source takeover and re-review after reassignment require a verified range.
+    Reopened work can advance beyond the rejection. Only the special
+    rejecting-reviewer takeover needs proof at the exact rejected head.
     """
     status = task.get("status")
     if status not in {"review", "in_progress", "blocked"}:
         return set()
-    bridge = task.get("github_review_bridge")
-    if (status == "in_progress" and isinstance(bridge, Mapping)
-            and bridge.get("decision") == "reopen" and task_review_requeue_intent(task)):
-        return _task_source_authors(config, task, bridge)
     try:
         repo = validate_task_repository_scope(config, task)
         root = worker_worktree_source_root(config, repository_id=repo)

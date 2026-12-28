@@ -7066,7 +7066,7 @@ def task_source_history(root: Path, heads: list[str], base: str) -> list[TaskSou
         if not record:
             continue
         sha, parents, timestamp, name, email, body = record.split("\n", 5)
-        trailers = tuple((k, v) for k, v in checker.extract_trailer_lines(body)
+        trailers = tuple((k, v) for k, v in checker.extract_trailer_lines(body.strip())
                          if k in {"Task-ID", "LLM-Agent", "Reviewer"})
         result.append(TaskSourceCommit(sha, tuple(parents.split()), timestamp, trailers,
                                        _worker_git_author(name, email)))
@@ -7075,29 +7075,36 @@ def task_source_history(root: Path, heads: list[str], base: str) -> list[TaskSou
 
 def _task_commit_agents(
     task_id: str, binding: Mapping[str, Any], *, repository_root: Path | None = None,
-    trailers_only: bool = False,
+    trailers_only: bool = False, require_trailer: bool = False,
 ) -> list[tuple[str, str, str]]:
-    """Read review exclusions, or just the raw ownership trailers for audit."""
+    """Read exclusions or raw ownership trailers. Closeout needs both forms of evidence."""
     head = str(binding.get("head_sha") or "").strip().lower()
     if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not task_id:
         return []
     base = str(binding.get("base_sha") or "").strip().lower()
+    if not APPROVAL_HEAD_SHA_RE.fullmatch(base):
+        base = ""
     try:
-        history = task_source_history(
-            repository_root or Path.cwd(), [head], base if APPROVAL_HEAD_SHA_RE.fullmatch(base) else "",
-        )
+        history = task_source_history(repository_root or Path.cwd(), [head], base)
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     result = []
+    has_trailer = False
     for commit in history:
         if task_id not in commit.values("Task-ID"):
             continue
-        if trailers_only:
-            names = [value for value in commit.values("LLM-Agent") if value]
-        else:
-            names = sorted(commit.agents())
-        result.extend((commit.sha, name, commit.timestamp) for name in names)
-    return result
+        # Ownership historically uses the final value per key and excludes
+        # merges only for base..head. A head-only audit inspects HEAD itself.
+        trailers = dict(commit.trailers)
+        owner = trailers.get("LLM-Agent")
+        if (owner and trailers.get("Task-ID") == task_id
+                and (not base or len(commit.parents) < 2)):
+            has_trailer = True
+            if trailers_only:
+                result.append((commit.sha, owner, commit.timestamp))
+        if not trailers_only:
+            result.extend((commit.sha, name, commit.timestamp) for name in sorted(commit.agents()))
+    return result if has_trailer or not require_trailer else []
 
 
 def reviewer_conflicts_with_author(reviewer: str, author: str) -> bool:

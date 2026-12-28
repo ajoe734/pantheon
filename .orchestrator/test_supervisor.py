@@ -8565,8 +8565,10 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             with self.subTest(status=status, reopened="github_review_bridge" in task):
                 self.assertEqual(supervisor.plan_task_assignment_pair(
                     self.config, task, state=state), ("Codex2", "Claude2"))
+                # A blocked task can be planned but cannot dispatch a worker.
                 self.assertEqual(supervisor.worker_recovery_assignment_pair(
-                    self.config, state, self.status, task, receipt), ("Codex2", "Claude2"))
+                    self.config, state, self.status, task, receipt),
+                    None if status == "blocked" else ("Codex2", "Claude2"))
             task.pop("github_review_bridge", None)
             task.pop(supervisor.REVIEW_REQUEUE_INTENT_KEY, None)
         supervisor.write_status(self.config, self.status, source="unfinished")
