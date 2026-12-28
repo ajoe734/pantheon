@@ -740,6 +740,16 @@ class ReviewIndexLockTests(unittest.TestCase):
         }
         self.leases = self.state["worker_worktrees"]["leases"]
 
+        # CI runners may have unrelated same-uid processes with unreadable cwd.
+        # Isolate enumeration only. Inspect real cmdline, cwd and fd entries.
+        self.processes = [Path("/proc") / str(os.getpid())]
+        iterdir = Path.iterdir
+
+        def fixture_iterdir(path):
+            return iter(self.processes) if path == Path("/proc") else iterdir(path)
+
+        self.enterContext(mock.patch.object(Path, "iterdir", fixture_iterdir))
+
     def git(self, *args):
         return self.fixture._git(self.workspace, *args)
 
@@ -850,13 +860,25 @@ class ReviewIndexLockTests(unittest.TestCase):
         ):
             with self.subTest(cwd=cwd), subprocess.Popen(
                 [sys.executable, "-c", f"import sys; {code}; print('ready', flush=True); sys.stdin.read()",
-                 *([str(self.lock)] if cwd == self.root else [])],
+                 *([str(self.lock.relative_to(cwd))] if cwd == self.root else [])],
                 cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             ) as child:
+                process = Path("/proc") / str(child.pid)
+                self.processes.append(process)
                 try:
                     self.assertEqual(child.stdout.readline().strip(), "ready")
                     self.refused("index_lock_in_use")
+                    readlink = os.readlink
+
+                    def deny_cwd(path, *args, **kwargs):
+                        if path == process / "cwd":
+                            raise PermissionError(13, "Permission denied", str(path))
+                        return readlink(path, *args, **kwargs)
+
+                    with mock.patch.object(os, "readlink", deny_cwd):
+                        self.refused("index_lock_process_view_unknown: [Errno 13]")
                 finally:
+                    self.processes.remove(process)
                     child.communicate(timeout=5)
 
     def test_unknown_process_visibility_is_not_absence(self):
