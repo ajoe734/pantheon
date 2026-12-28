@@ -1,8 +1,8 @@
 {
   "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
   "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
-  "owner": "Antigravity",
-  "prior_anchors": "Claude2 (ab2ab795f7 collector), Claude (aa8b4112b4 copies, d45e42fd80 merge, 56a6cb7836 initial 6d56585021 fixes)",
+  "owner": "Claude",
+  "prior_anchors": "Claude2 (ab2ab795f7 collector), Claude (aa8b4112b4 copies, d45e42fd80 merge, 56a6cb7836 initial 6d56585021 fixes), Antigravity (earlier owner before this dispatch)",
   "reviewer": "Codex2",
   "resume_at": "After merge, Claude reconnects the parent branch, resolves the SD conflict (parent anchor 82e441da69 adds the same SD paragraph that #9291 already carries), hardens the out-of-scope OfficialDaily._load_components reader residual (services/source_ingestion/intraday_reconcile.py:3716, owned by parent INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225), and checks the manifest registration. The parent keeps the download condition check, collector install approval and the nine hosted read-only readings.",
   "manifest_sync_required": true,
@@ -57,7 +57,8 @@
     "Run file temporaries of MarketDataStorageWriter are counted in the partition size; this task does not change that writer.",
     "Non-blocking Build-input reader inventory guard reported 36 findings including out-of-scope scripts/measure_github_api_usage.py:494 (tracked for coordinator).",
     "Out-of-scope services/source_ingestion/snapshot_universe.py:426 uses path.name.split('.jsonl')[0] instead of stripping only the trailing .jsonl[.gz] suffix.",
-    "Out-of-scope services/source_ingestion/intraday_reconcile.py:3716 (OfficialDaily._load_components) reads metadata.body directly without cross-checking metadata.normalized_row or metadata.raw_uri/item_content_sha256; owned by parent INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225 and must be hardened there upon reconnect so a tampered committed run file preserved on disk cannot pass reconciliation."
+    "Out-of-scope services/source_ingestion/intraday_reconcile.py:3716 (OfficialDaily._load_components) reads metadata.body directly without cross-checking metadata.normalized_row or metadata.raw_uri/item_content_sha256; owned by parent INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225 and must be hardened there upon reconnect so a tampered committed run file preserved on disk cannot pass reconciliation.",
+    "While a components bundle with an unprovable trade date stays on the collector, its bytes count against every date; a large one can make the per date cap refuse daily component runs until it is repaired or removed. Price collection is not affected."
   ],
   "review_findings_2c2ef4e0": [
     {"finding": "1 prune forgot a published bundle without manifest, next run removed it", "proof": ["a_published_bundle_without_its_manifest_is_kept_as_evidence"]},
@@ -237,5 +238,41 @@
   {"finding": "5 429 with a login redirect lost Retry-After", "fix": "HTTP 429 sets the deadline and pauses whatever the block reason; the login reason still needs a policy change", "proof": ["a_429_with_a_login_redirect_keeps_both_limits"]},
   {"finding": "6 a components run unpaused and rewrote the price state", "fix": "components judge the price pause read-only", "proof": ["components_judge_the_price_pause_without_rewriting_it"]}
  ],
- "verification_47df231e36_fixes": {"results": ["deploy/collector/tests: 803 passed, 8 skipped", "test_intraday_volume*.py: 439 passed", "test_collector_bundle*, outcome, partial, priority, demand_priority: 407 passed, 1 skipped", "test_intraday_reconcil*, pin_source, retention, retention_sessions: 199 passed, 1 skipped", "acceptance/test_retention_dry_run.py and test_intraday_hosted*.py: 522 passed", "new cases run against 47df231e36: 20 fail and pass here; the renamed-cache case already held there", "two combined runs hit their time bound (exit 143) and are not counted; rerun split above"], "hosted": "Not run."}
+ "verification_47df231e36_fixes": {"results": ["deploy/collector/tests: 803 passed, 8 skipped", "test_intraday_volume*.py: 439 passed", "test_collector_bundle*, outcome, partial, priority, demand_priority: 407 passed, 1 skipped", "test_intraday_reconcil*, pin_source, retention, retention_sessions: 199 passed, 1 skipped", "acceptance/test_retention_dry_run.py and test_intraday_hosted*.py: 522 passed", "new cases run against 47df231e36: 20 fail and pass here; the renamed-cache case already held there", "two combined runs hit their time bound (exit 143) and are not counted; rerun split above"], "hosted": "Not run."},
+  "review_findings_c3a49f864b": [
+    {
+      "finding": "1 an unreadable, truncated or missing manifest moved a bundle's bytes to its fetch date, so a trade date passed its cap",
+      "fix": "bytes and packing peak of a bundle whose dates cannot be proven count against every requested and known date; the bundle is kept",
+      "proof": [
+        "an_unprovable_bundle_date_never_opens_room_on_a_trade_date"
+      ]
+    },
+    {
+      "finding": "2 deferred queue files were listed with glob, so an unlistable root counted them as zero",
+      "fix": "both patterns use the strict listing; an uncountable store refuses the queue write and keeps the old queue",
+      "proof": [
+        "an_unlistable_root_admits_no_queue_write_and_keeps_the_queue",
+        "price_rows_flow_while_the_market_data_root_cannot_be_listed"
+      ]
+    },
+    {
+      "finding": "3 a 429 with a login redirect persisted only the redirect, so a null retry_at plus a policy change unlocked early",
+      "fix": "rate_limited is persisted with the pause; without pause or retry_at the state entry is corrupt and refuses requests",
+      "proof": [
+        "a_429_login_redirect_keeps_its_deadline_across_restart_and_policy_change"
+      ]
+    }
+  ],
+  "verification_c3a49f864b_fixes": {
+    "results": [
+      "deploy/collector/tests: 813 passed, 8 skipped",
+      "test_intraday_volume*.py: 442 passed",
+      "test_collector_bundle*, outcome, partial, priority: 407 passed, 1 skipped",
+      "test_intraday_reconcil*, pin_source, retention*: 199 passed, 1 skipped",
+      "acceptance/test_retention_dry_run.py and test_intraday_hosted*.py: 652 passed",
+      "new cases run against c3a49f864b with these tests: they fail there and pass here",
+      "one combined run hit its time bound (exit 124) and is not counted; rerun split above"
+    ],
+    "hosted": "Not run."
+  }
 }
