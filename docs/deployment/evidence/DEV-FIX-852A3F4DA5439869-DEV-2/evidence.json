@@ -37,20 +37,20 @@
     "historical_check": "The original 90060b4cac excludes Antigravity. Import e7c40b8975 excludes Antigravity and Codex2 while retaining only Codex2 for the ownership audit."
   },
   "validation": {
-    "source_and_test_commit": "7829583f960d22d1bb76bbff7721ca06c75a107f",
+    "source_and_test_commit": "093b18cdb58d3574317562bfc1a3c0fe8e5f39ee",
     "environment": "Python 3.12.3, pytest 9.2.0. Provisioned venv under worker TMPDIR. Each final suite uses its own mktemp -d directory mounted as /var/tmp in a private bwrap namespace with TMPDIR=/var/tmp.",
-    "sandbox": "timeout 480 bwrap --bind / / --dev /dev --proc /proc --bind \"$(mktemp -d)\" /var/tmp --setenv TMPDIR /var/tmp \"$PANTHEON_PY\" -m pytest -q --tb=short <suite arguments>",
+    "sandbox": "timeout 540 bwrap --bind / / --dev /dev --proc /proc --bind \"$(mktemp -d)\" /var/tmp --setenv TMPDIR /var/tmp \"$PANTHEON_PY\" -m pytest -q --tb=short <suite arguments>",
     "fixture_notes": "An invalid ancestor .git affected archive probes and the nested sandbox mounted its outer scratch root read-only. The private test mount avoids both without changing host files. The sanitized_tool_gap_receipt case passed in this environment.",
     "batches": [
       {
         "command": "python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py .orchestrator/test_supervisor.py",
         "exit_code": 0,
-        "result": "549 passed, 273 subtests passed in 340.76s (0:05:40)"
+        "result": "549 passed, 273 subtests passed in 340.56s (0:05:40)"
       },
       {
         "command": "python -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py",
         "exit_code": 0,
-        "result": "611 passed, 565 subtests passed in 240.34s (0:04:00)"
+        "result": "615 passed, 565 subtests passed in 269.42s (0:04:29)"
       }
     ],
     "supplemental": "python -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'closeout or unavailable_owner' exited 0. 72 passed, 3 installed-adapter cases skipped, 728 deselected."
@@ -69,5 +69,14 @@
     ],
     "receipt_source": "The canonical handoff binds this manifest to the PR and exact candidate. Review, CI and merge evidence must be taken from that delivery."
   },
-  "parent_rejoin": "After independent review, successful required checks and integration, return the PR, reviewed head, merge SHA and test receipts to DEV-FIX-852A3F4DA5439869. The parent retains its existing hold and owns verification of the loaded runtime and actual reviewer eligibility. No service, parent, MCP candidate or prior sign-off was changed."
+  "parent_rejoin": "After independent review, successful required checks and integration, return the PR, reviewed head, merge SHA and test receipts to DEV-FIX-852A3F4DA5439869. The parent retains its existing hold and owns verification of the loaded runtime and actual reviewer eligibility. No service, parent, MCP candidate or prior sign-off was changed.",
+  "unlabelled_merge_review": {
+    "reopened_head": "118d8641ec36dfb6645df45324eaf049b3c1b339",
+    "regression_commit": "f8e37ae8db525469cfe9809bb09dd839a7fd5a72",
+    "command": "python -m pytest -q --tb=short .orchestrator/test_supervisor.py scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py -k 'unfinished_resolution or unfinished_foreign or unlabelled_resolution or owner_audit_uses or real_recovery_and_trailers or imported_source or imported_worker or non_author_and_missing_objects'",
+    "before": "Exit 1 with 3 failures and 14 passes before fixture refinements. Review dropped the only Antigravity contribution, handoff allowed Antigravity2 and dev closeout accepted the manual merge.",
+    "after": "Exit 0 at 093b18cdb5 with 17 passes and 6 passing subtests. The same frozen head excludes Antigravity and Codex2 during development and review, including a conflict resolved to the first parent's content. The planner selects Copilot and the locked reassignment rejects Antigravity2.",
+    "admission": "Handoff, approval, done, merged reconciliation and dev closeout reject the conflicting family. A proven clean base refresh adds no author. A manual merge alone cannot satisfy require_trailer. The handoff owner audit still ignores range merges.",
+    "git_availability": "The existing test_reviewer_authored_head_non_author_and_missing_objects_dispatch permits ordinary review dispatch when the log is unavailable. Unfinished branch inspection errors still withhold automatic reassignment. A failed remerge probe after a successful log preserves the author. Strict takeover and dev closeout still require their own positive evidence."
+  }
 }
