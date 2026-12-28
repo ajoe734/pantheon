@@ -9402,31 +9402,27 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
 
     def test_task_branch_incumbent_pair_parses_trailers(self) -> None:
         self.task["id"] = "T-TRAILER"
-        log = (
-            "newer\n\nTask-ID: OTHER\nLLM-Agent: Claude\nReviewer: Codex\n\x00"
-            "mine\n\nTask-ID: T-TRAILER\nLLM-Agent: Codex\nReviewer: Antigravity\n\x00"
-        )
-        proc = mock.Mock(returncode=0, stdout=log)
-        with (
-            mock.patch.object(supervisor, "validate_task_repository_scope", return_value="r"),
-            mock.patch.object(supervisor, "worker_worktree_source_root", return_value="."),
-            mock.patch.object(supervisor, "worker_repository_base_ref", return_value="dev"),
-            mock.patch.object(supervisor, "worker_task_branch", return_value="task/x"),
-            mock.patch.object(supervisor.subprocess, "run", return_value=proc),
-        ):
-            self.assertEqual(
-                supervisor.task_branch_incumbent_pair(self.config, self.task),
-                ("Codex", "Antigravity"),
-            )
-        proc.stdout = "no trailers\x00"
-        with (
-            mock.patch.object(supervisor, "validate_task_repository_scope", return_value="r"),
-            mock.patch.object(supervisor, "worker_worktree_source_root", return_value="."),
-            mock.patch.object(supervisor, "worker_repository_base_ref", return_value="dev"),
-            mock.patch.object(supervisor, "worker_task_branch", return_value="task/x"),
-            mock.patch.object(supervisor.subprocess, "run", return_value=proc),
-        ):
-            self.assertIsNone(supervisor.task_branch_incumbent_pair(self.config, self.task))
+        source = self.root.parent / "roles"
+        source.mkdir()
+        self.config["coordination"] = {"repositories": {"pantheon": {
+            "local_path": str(source), "default_branch": "dev"}}}
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Claude", "-c",
+                            "user.email=claude-agent@pantheon.local", *args],
+                           cwd=source, capture_output=True, check=True)
+
+        git("init", "-q", "-b", "task/T-TRAILER")
+        git("commit", "--allow-empty", "-qm", "base")
+        git("update-ref", "refs/remotes/origin/dev", "HEAD")
+        git("commit", "--allow-empty", "-qm", "no trailers")
+        self.assertIsNone(supervisor.task_branch_incumbent_pair(self.config, self.task))
+        git("commit", "--allow-empty", "-qm",
+            "mine\n\nTask-ID: T-TRAILER\nLLM-Agent: Codex\nReviewer: Antigravity")
+        git("commit", "--allow-empty", "-qm",
+            "newer\n\nTask-ID: OTHER\nLLM-Agent: Claude\nReviewer: Codex")
+        self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, self.task),
+                         ("Codex", "Antigravity"))
 
     def test_lost_owner_retries_healthy_incumbent_only_for_process_missing(self) -> None:
         self._add_agent("antigravity", "Antigravity")
