@@ -1896,6 +1896,10 @@ def test_taifex_ssf_empty_scoped_snapshot_emits_dated_tombstone_record() -> None
     assert rows[0]["tombstone"] is True
     assert rows[0]["snapshot_scope_mode"] == "scoped"
     assert rows[0]["snapshot_scope"] == ["2317"]
+    assert rows[0]["snapshot_observed_underlyings"] == []
+    assert rows[0]["snapshot_empty_underlyings"] == ["2317"]
+    assert rows[0]["snapshot_record_count"] == 1
+    assert rows[0]["snapshot_market_date"] == "2026-11-06"
     assert rows[0]["date"] == "2026-11-06"
     records = adapter.records_from_payload(
         trimmed,
@@ -1906,6 +1910,34 @@ def test_taifex_ssf_empty_scoped_snapshot_emits_dated_tombstone_record() -> None
     assert len(records) == 1
     assert records[0].metadata["date"] == "2026-11-06"
     assert records[0].metadata["normalized_row"]["tombstone"] is True
+
+
+def test_taifex_ssf_completeness_fields_and_tombstone_requires_market_date() -> None:
+    adapter = _tw_official.TaifexDerivativesChipAdapter()
+    payload = _ssf_payload()
+    # Mixed coverage: 2330 has contracts, 9999 is legitimately empty.
+    mixed = adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=["2330", "9999"])
+    assert mixed
+    assert all(r["snapshot_scope"] == ["2330", "9999"] for r in mixed)
+    assert all(r["snapshot_observed_underlyings"] == ["2330"] for r in mixed)
+    assert all(r["snapshot_empty_underlyings"] == ["9999"] for r in mixed)
+    assert all(r["snapshot_record_count"] == len(mixed) for r in mixed)
+    assert all(r["snapshot_market_date"] == "2026-11-06" for r in mixed)
+
+    # Full-scope tombstone without market date fails closed instead of falling back to trade_date/available_time/ingest_time.
+    bad_market = {
+        **payload,
+        "SingleStockFuturesMargining": [],
+        "SingleStockFuturesETFMargining": [],
+        "DailyMarketReportFut": [
+            {**r, "Date": ""} for r in payload["DailyMarketReportFut"]
+        ],
+    }
+    with pytest.raises(SourceEvidenceError, match="no single-stock futures regular-session row|missing authoritative market date"):
+        adapter.normalized_rows_from_payload(
+            bad_market, dataset="taifex_ssf_contracts", contracts=["2317"],
+            trade_date="2026-11-06", available_time="2026-11-06T17:00:00Z",
+        )
 
 
 def test_taifex_ssf_rejects_a_non_mapping_payload() -> None:

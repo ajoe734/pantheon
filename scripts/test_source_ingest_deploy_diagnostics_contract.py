@@ -1085,12 +1085,25 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
     def ssf_connector(session: str) -> dict:
         return {
             "connector_id": "tw-taifex-futures-options-chip",
-            "freshness": {"last_success_at": f"{session}T07:30:00Z"},
+            "freshness": {
+                "last_success_at": f"{session}T07:30:00Z",
+                "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+            },
             "latest_source_record": {
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
                 "status": "normalized",
-                "metadata": {"underlying_code": "2330", "date": session, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-                "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+                "metadata": {
+                    "underlying_code": "2330", "date": session,
+                    "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1",
+                    "normalized_row": {
+                        "date": session, "underlying_code": "2330",
+                        "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                        "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                        "snapshot_contract_ids": ["ssf:QFF:202611"], "snapshot_record_count": 1,
+                        "snapshot_market_date": session,
+                    },
+                },
+                "provenance": {"source_ingest_run_id": "run-ssf-diag", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
             },
         }
 
@@ -1126,12 +1139,25 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
     # 4. Fresh TAIFEX SSF readback for closed session -> noop/already_fresh
     fresh_ssf_connector = {
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {"last_success_at": "2026-11-06T07:30:00Z"},
+        "freshness": {
+            "last_success_at": "2026-11-06T07:30:00Z",
+            "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+        },
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
             "status": "normalized",
-            "metadata": {"underlying_code": "2330", "date": "2026-11-06", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-            "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            "metadata": {
+                "underlying_code": "2330", "date": "2026-11-06",
+                "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1",
+                "normalized_row": {
+                    "date": "2026-11-06", "underlying_code": "2330",
+                    "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                    "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                    "snapshot_contract_ids": ["ssf:QFF:202611"], "snapshot_record_count": 1,
+                    "snapshot_market_date": "2026-11-06",
+                },
+            },
+            "provenance": {"source_ingest_run_id": "run-ssf-diag", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }
     res_fresh, _ = _run_embedded_preflight(
@@ -1150,7 +1176,10 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
     def _complete_ssf_connector(session_date: str, last_success_at: str) -> dict:
         return {
             "connector_id": "tw-taifex-futures-options-chip",
-            "freshness": {"last_success_at": last_success_at},
+            "freshness": {
+                "last_success_at": last_success_at,
+                "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+            },
             "latest_source_record": {
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
                 "status": "normalized",
@@ -1159,8 +1188,20 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
                     "underlying_code": "2330",
                     "dataset": "taifex_ssf_contracts",
                     "schema_hash": "tw_taifex_ssf_contracts.v1",
+                    "normalized_row": {
+                        "date": session_date,
+                        "underlying_code": "2330",
+                        "snapshot_scope_mode": "scoped",
+                        "snapshot_scope": ["2330"],
+                        "snapshot_observed_underlyings": ["2330"],
+                        "snapshot_empty_underlyings": [],
+                        "snapshot_contract_ids": ["ssf:QFF:202611"],
+                        "snapshot_record_count": 1,
+                        "snapshot_market_date": session_date,
+                    },
                 },
                 "provenance": {
+                    "source_ingest_run_id": "run-ssf-diag",
                     "dataset": "taifex_ssf_contracts",
                     "schema_hash": "tw_taifex_ssf_contracts.v1",
                 },

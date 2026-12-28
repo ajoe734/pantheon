@@ -2561,12 +2561,25 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
     # preflight returns noop/already_fresh
     fresh_ssf = {
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {"last_success_at": "2026-11-06T00:10:00Z"},
+        "freshness": {
+            "last_success_at": "2026-11-06T00:10:00Z",
+            "latest_receipt": {"ingest_run_id": "run-ssf-fresh", "normalized_count": 1},
+        },
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
             "status": "normalized",
-            "metadata": {"underlying_code": "2330", "date": "2026-11-05", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-            "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            "metadata": {
+                "underlying_code": "2330", "date": "2026-11-05",
+                "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1",
+                "normalized_row": {
+                    "date": "2026-11-05", "underlying_code": "2330",
+                    "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                    "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                    "snapshot_contract_ids": ["ssf:QFF:202611"], "snapshot_record_count": 1,
+                    "snapshot_market_date": "2026-11-05",
+                },
+            },
+            "provenance": {"source_ingest_run_id": "run-ssf-fresh", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }
     fresh_res = _run_pinned_taiwan_preflight(
@@ -5477,6 +5490,17 @@ def _chip_readback_entry(
     dataset = profile["dataset"]
     prefix = "tw-taifex" if profile["base"] == "tw-taifex-futures-options-chip" else "tw-official"
     venue = (profile.get("venues") or ["TAIFEX"])[0]
+    norm_row: dict[str, Any] = {"date": session_date, "venue": venue, "underlying_code": underlying_code}
+    if connector_id == "tw-taifex-futures-options-chip":
+        norm_row.update({
+            "snapshot_scope_mode": "scoped",
+            "snapshot_scope": [underlying_code],
+            "snapshot_observed_underlyings": [underlying_code],
+            "snapshot_empty_underlyings": [],
+            "snapshot_contract_ids": ["ssf:QFF:202611"],
+            "snapshot_record_count": 1,
+            "snapshot_market_date": session_date,
+        })
     metadata: dict[str, Any] = {
         "dataset": dataset,
         "schema_hash": profile["schema_hash"],
@@ -5485,7 +5509,7 @@ def _chip_readback_entry(
         "underlying_code": underlying_code,
         "available_time": event_time or last_success_at,
         "provider_listed_count": 1,
-        "normalized_row": {"date": session_date, "venue": venue, "underlying_code": underlying_code},
+        "normalized_row": norm_row,
     }
     provenance: dict[str, Any] = {
         "dataset": dataset,
@@ -5886,6 +5910,7 @@ def test_taifex_ssf_contract_entrypoint_published_session_completes_and_enforces
             "source_timestamp_status": "valid",
             "finished_at": "2026-11-18T23:31:00Z",
             "ingest_run_id": "run-ssf-ok",
+            "normalized_count": 1,
         }
     ]
     ok_dir = tmp_path / "ok"
