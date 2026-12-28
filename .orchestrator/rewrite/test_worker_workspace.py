@@ -787,6 +787,7 @@ class ReviewIndexLockTests(unittest.TestCase):
 
     def test_archive_is_bounded_deduplicated_and_swept(self):
         archive = self.module._archive_review_index
+
         def fail_after_archive(*args):
             archive(*args)
             raise OSError("injected archive interruption")
@@ -804,6 +805,30 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertFalse(snapshot.exists())
         self.assertEqual(self.lock.read_bytes(), b"")
 
+    def test_mode_change_and_index_flags_fail_closed(self):
+        self.git("config", "core.filemode", "false")
+        self.source.chmod(0o755)
+        self.refused("index_lock_worktree_changed")
+        self.source.chmod(0o644)
+        self.lock.unlink()
+        self.git("update-index", "--assume-unchanged", ".gitignore")
+        self.lock.touch()
+        self.refused("index_lock_not_parent_split")
+
+    def test_branch_changed_to_same_head_after_archive(self):
+        alternate = "refs/heads/task/TASK-1-v2"
+        self.git("update-ref", alternate, self.head)
+        original = self.module._archive_review_index
+
+        def race(*args):
+            archive = original(*args)
+            self.git("symbolic-ref", "HEAD", alternate)
+            return archive
+
+        with mock.patch.object(self.module, "_archive_review_index", race):
+            self.refused("index_lock_review_binding_mismatch")
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), alternate)
+
     def test_clean_locked_index_is_not_a_split(self):
         self.lock.unlink()
         self.git("read-tree", "HEAD")
@@ -817,7 +842,6 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.assertTrue(ok, error)
             self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse((self.root / "archive").exists())
-
 
     def test_process_outside_worktree_holding_lock_or_inside_checkout(self):
         for cwd, code in (
@@ -899,7 +923,7 @@ class ReviewIndexLockTests(unittest.TestCase):
         for path in (self.workspace / ".gitignore", self.workspace / "draft"):
             before = path.read_bytes() if path.exists() else None
             path.write_bytes(b"real WIP\n")
-            self.refused("index_lock_worktree_changed")
+            self.refused("index_split_unrelated_wip")
             self.assertEqual(path.read_bytes(), b"real WIP\n")
             if before is None:
                 path.unlink()

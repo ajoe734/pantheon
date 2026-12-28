@@ -1,0 +1,59 @@
+{
+  "task_id": "DEV-FIX-EE94F995ACA5847D",
+  "problem_class": "worker-worktree-index-lock-recovery",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "baseline": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+  "scope": "Development tooling only. Isolated linked Git worktrees and a temporary TaskStore. No live workspace, source task, service or queue manipulation.",
+  "reproduction": {
+    "entry": "prepare_worker_workspace via LostLeaseWorkspaceRecoveryTests._prepare",
+    "setup": "Commit the candidate with a changed file and an addition, leave those bytes in place, read-tree HEAD^ into the linked index and create a zero-byte index.lock.",
+    "before": "Two consecutive refusals reported skipped_dirty_worktree. Direct git restore --staged in the same isolated checkout returned 128 with index.lock: File exists. Neither attempt published a review lease.",
+    "after": "Two attempts while an fd is open preserve the lock, parent index and prior lease. Closing it allows one lease on the original queue event. Replaying the started event refuses before context materialization. HEAD stays pinned, git status is clean and the original index and lock bytes are archived."
+  },
+  "acceptance": [
+    "ReviewIndexLockTests runs the real preparation entry, checks clean reuse and lock-free repair, and exercises a linked Git directory, a Unicode parent path and a new path with a space.",
+    "Match canonical review delivery, dispatch generation, queue, expected reviewer, prior owner lease and registered branch. Compare the entire stage-zero index including modes and flags to the single parent. Validate raw changed blobs and verify all tracked and untracked status against the privately restored index.",
+    "Refuse active worker or lease, conflicting paths, live fd or cwd, failed process inspection, nonempty or linked locks, ongoing Git operations, unknown delivery, changed modes, staged WIP, unrelated edits, corrupt evidence and late changes to authority, branch, HEAD, worktree, index or lock. Keep Git exit status and diagnostics.",
+    "No age-based deletion, checkout, clean, reset or branch update in lock recovery. A successful repair publishes only the index while the original lock still excludes Git writers.",
+    "Archive retention, duplicate incident suppression and the per-incident byte budget are described below. Registration belongs to the serialized storage manifest sync."
+  ],
+  "validation": {
+    "command": "timeout 240 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::LostLeaseWorkspaceRecoveryTests .orchestrator/test_supervisor.py::LostLeaseWorktreeRecoveryEligibilityTests .orchestrator/test_supervisor.py::CrossRepositoryWorkerWorkspaceTests --tb=short",
+    "interpreter": "Checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory",
+    "result": "171 passed, 171 subtests passed in 55.21s, exit 0",
+    "path_check": "Compared ls-tree -rz with ls-files -v --stage -z on the task checkout, all 19646 entries matched before adding this evidence.",
+    "scope_check": "git diff --check origin/dev"
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Event-driven during eligible review lease preparation only. No new timer. One archive per distinct lock identity, checkout, head and original index digest. Identical retries verify and reuse the same directory.",
+    "count_at_hosted_scale": "Zero hosted product files. Development host only, one directory containing three files per incident. Ordinary reuse and early refusals create zero archives.",
+    "size": "Original index up to 20971520 bytes, zero-byte lock and at most 16384 bytes of manifest, total at most 20987904 bytes per incident excluding filesystem overhead.",
+    "growth_per_day": "0 bytes without an incident. N distinct archived incidents add at most N x 20987904 bytes before sweeping. One incident per day would add at most 20.016 MiB/day.",
+    "cap": "Per-incident admission limits above. Shared disposal pool configured for 14 days and 20 GiB, oldest first. Entries younger than one hour are protected, so temporary overshoot is possible.",
+    "cleanup": "Existing sweep_host_storage / host_storage.sweep_worktree_archives in orphan maintenance every 600 seconds, up to 2000 removals per pass. No protected recovery receipt is attached.",
+    "temporary_storage": "One private review-* directory in the linked Git metadata directory per attempt for same-filesystem publication. One index copy plus Git's transient lock during restore. TemporaryDirectory removes it on ordinary success and exceptions. Abrupt process death can leave scratch until the linked worktree metadata is removed."
+  },
+  "proposed_manifest_entry": {
+    "name": "Review index snapshots within worker worktree disposal archives",
+    "kind": "development_host_archive_dir",
+    "owner": "development-tooling",
+    "writer": ".orchestrator/rewrite/worker_workspace.py::_archive_review_index",
+    "pattern": "worker_worktree_cleanup.archive_root/review-index-<sha256>/{index,index.lock,manifest.json}",
+    "register_class": "RC3",
+    "bound_status": "bounded",
+    "bound_proof": {
+      "file": ".orchestrator/rewrite/host_storage.py",
+      "contains": "def sweep_worktree_archives("
+    }
+  },
+  "qualification_handoff": {
+    "source_task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+    "source_owner": "DEV-6",
+    "source_reviewer": "Codex2",
+    "next": "Antigravity to review this exact PR including all negative cases. After required checks and canonical integration, use the native Supervisor promotion procedure. At the source task's existing review queue event, verify one reviewer lease on the unchanged candidate and record the actual Codex2 verdict there. Preserve its delivery and external acceptance.",
+    "limits": "Local verification covers the Supervisor lease boundary. No claim of live promotion or original review outcome. Process checks rely on Linux /proc visibility for the Supervisor user and cooperative Git index locking."
+  },
+  "residual_findings": []
+}

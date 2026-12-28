@@ -753,7 +753,8 @@ def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
     )
     if proc.returncode:
         detail = (proc.stderr.strip() or "no diagnostic").splitlines()[0][:240]
-        raise RuntimeError(f"index_git_{args[0]}_failed ({proc.returncode}): {detail}")
+        command = args[2] if args[0] == "-c" else args[0]
+        raise RuntimeError(f"index_git_{command}_failed ({proc.returncode}): {detail}")
     return proc.stdout
 
 
@@ -782,7 +783,7 @@ def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
     paths = changes[1::2]
     changed = _index_git(worktree_path, "ls-files", "-mz", "--others", "--exclude-standard")
     if set(changed.split("\0")[:-1]) - set(paths):
-        raise RuntimeError("index_lock_worktree_changed")
+        raise RuntimeError("index_split_unrelated_wip")
     for path in paths:
         candidate = worktree_path / path
         if first_symlink_component(candidate) is not None or not candidate.is_file():
@@ -853,13 +854,15 @@ def _review_index_authority(
     actor = supervisor.canonical_agent_name(config, str(target_agent or ""))
     digest = delivery_binding_digest(task or {})
     if (
-        not digest or request.reason != REASON_REVIEW_READY or request.task_id != task_id
+        not task or not digest or request.reason != REASON_REVIEW_READY or request.task_id != task_id
         or task.get("status") != "review" or task.get("waiting_for")
-        or task.get("review_decision_intent") or task.get("owner") == task.get("reviewer")
+        or task.get("review_decision_intent")
         or task["delivery_binding"].get("head_sha") != head
         or task["delivery_binding"].get("head_branch") != branch
+        or _index_git(worktree, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}"
         or validate_task_repository_scope(config, task) != repository_id
         or not actor or supervisor.canonical_agent_name(config, task["reviewer"]) != actor
+        or supervisor.canonical_agent_name(config, task["owner"]) == actor
         or not queue_event_id or event.get("status") not in {"queued", "pending"}
         or intent.get("task_id") != task_id or intent.get("reason") != request.reason
         or supervisor.canonical_agent_name(config, intent.get("target_agent")) != actor
@@ -967,6 +970,8 @@ def _restore_reused_index_split(
     if index_id[2] > 20 * 1024 * 1024:
         raise RuntimeError("index_lock_archive_too_large")
     original = read_regular_file_bytes(index, source="review index")
+    if _index_identity(index) != index_id or len(original) != index_id[2]:
+        raise RuntimeError("index_lock_identity_changed")
     with tempfile.TemporaryDirectory(prefix="review-", dir=index.parent) as directory:
         private = Path(directory) / "index"
         durable_write_bytes(private, original, mode=stat.S_IMODE(index_id[-1]))
@@ -974,8 +979,11 @@ def _restore_reused_index_split(
 
         private_id = _index_identity(private)
 
-        def check_candidate() -> None:
-            if _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all", index=private):
+        def check_candidate(*, publishing: bool = False) -> None:
+            if _index_git(
+                worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
+                "--ignore-submodules=none", "--untracked-files=all", index=private,
+            ):
                 raise RuntimeError("index_lock_worktree_changed")
             if (
                 _staged_index_split_paths_matching_head(worktree_path) != paths
@@ -983,6 +991,8 @@ def _restore_reused_index_split(
                 or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
             ):
                 raise RuntimeError("index_lock_candidate_changed")
+            if publishing:
+                _check_index_users(worktree_path, index)
             _check_index_operation(index.parent)
             if (
                 _index_identity(index) != index_id or _index_identity(lock) != lock_id
@@ -994,12 +1004,11 @@ def _restore_reused_index_split(
         archive = _archive_review_index(archive_root, worktree_path, head, original, lock_id)
         if authorize(head) != authority:
             raise RuntimeError("index_lock_authority_changed")
-        check_candidate()
-        _check_index_users(worktree_path, index)
-        if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
-            raise RuntimeError("index_lock_identity_changed")
+        check_candidate(publishing=True)
         os.replace(private, index)
         _fsync_directory(index.parent)
+        # Git writers are still excluded by the original lock. Never release
+        # a replacement, even after the private index has been published.
         if _index_identity(lock) != lock_id:
             raise RuntimeError("index_lock_identity_changed")
         lock.unlink()
