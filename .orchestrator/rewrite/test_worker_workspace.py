@@ -8,6 +8,7 @@ still owns.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import sys
 import json
@@ -17,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -783,16 +785,6 @@ class ReviewIndexLockTests(unittest.TestCase):
         }
         self.leases = self.state["worker_worktrees"]["leases"]
 
-        # CI runners may have unrelated same-uid processes with unreadable cwd.
-        # Isolate enumeration only. Inspect real cmdline, cwd and fd entries.
-        self.processes = [Path("/proc") / str(os.getpid())]
-        iterdir = Path.iterdir
-
-        def fixture_iterdir(path):
-            return iter(self.processes) if path == Path("/proc") else iterdir(path)
-
-        self.enterContext(mock.patch.object(Path, "iterdir", fixture_iterdir))
-
     def git(self, *args):
         return self.fixture._git(self.workspace, *args)
 
@@ -950,7 +942,6 @@ class ReviewIndexLockTests(unittest.TestCase):
                 cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             ) as child:
                 process = Path("/proc") / str(child.pid)
-                self.processes.append(process)
                 try:
                     self.assertEqual(child.stdout.readline().strip(), "ready")
                     self.refused("index_lock_in_use")
@@ -964,8 +955,59 @@ class ReviewIndexLockTests(unittest.TestCase):
                     with mock.patch.object(os, "readlink", deny_cwd):
                         self.refused("index_lock_process_view_unknown: [Errno 13]")
                 finally:
-                    self.processes.remove(process)
                     child.communicate(timeout=5)
+
+    @contextmanager
+    def nondumpable(self, *fds, name=sys.executable):
+        # Inherit descriptors without leaking the target path via argv or cwd.
+        code = (
+            "import ctypes, sys; "
+            "assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0; "  # PR_SET_DUMPABLE
+            "print('ready', flush=True); sys.stdin.read()"
+        )
+        with subprocess.Popen(
+            [name, "-c", code], executable=sys.executable, pass_fds=fds, cwd="/",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                process = Path("/proc") / str(child.pid)
+                self.assertEqual(process.stat().st_uid, os.geteuid())
+                with self.assertRaises(PermissionError):
+                    os.readlink(process / "cwd")
+                yield
+            finally:
+                child.communicate(timeout=5)
+
+    def test_nondumpable_bystander_does_not_prevent_review(self):
+        with self.nondumpable():
+            ok, error, _ = self.prepare()
+            self.assertTrue(ok, error)
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+            self.assertFalse(self.lock.exists())
+
+    def test_nondumpable_holder_preserves_checkout(self):
+        for path in (self.lock, self.index):
+            with self.subTest(path=path), path.open("rb") as held:
+                with self.nondumpable(held.fileno()):
+                    held.close()
+                    for _ in range(2):
+                        self.refused("index_lock_in_use")
+        self.assertFalse((self.root / "archive").exists())
+
+    def test_nondumpable_unknown_or_git_process_preserves_checkout(self):
+        with self.nondumpable(name="git"):
+            self.refused("index_lock_process_view_unknown")
+        real = fcntl.fcntl
+
+        def unsupported(fd, command, *args):
+            if command == fcntl.F_SETLEASE:
+                raise OSError("leases unavailable")
+            return real(fd, command, *args)
+
+        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", unsupported):
+            self.refused("index_lock_process_view_unknown: leases unavailable")
 
     def test_unknown_process_visibility_is_not_absence(self):
         real = Path.iterdir
