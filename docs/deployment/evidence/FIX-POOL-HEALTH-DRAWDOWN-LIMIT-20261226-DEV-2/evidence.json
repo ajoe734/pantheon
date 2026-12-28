@@ -2,7 +2,7 @@
   "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
   "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
   "root_cause_class": "RC2",
-  "base": "2403ace7512a1364a688fd90afa7ddedc10c75e8",
+  "base": "9365502d7bde709737487269ea652c3ea570ae87",
   "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "prerequisite_pr": {
     "pr": 9448,
@@ -114,6 +114,19 @@
       "4. Added _policy_carried_from_prior_day() so upsert() only preserves resolved policy against a same-day failed read when resolved on that day (heartbeat carry-forward + failed read now fails closed matching #9448 replay). Cleared stale earlier _unavailable timestamps when a newer same-day resolved policy arrives in _reconcile_rows_from_events(), _effective_policy_for_day(), _record_policy_history_entry(), and upsert() while preserving reverse 07Z _unavail -> 06Z resolved convergence in _store_policy()."
     ]
   },
+  "review_reopen_round_6": {
+    "pr": 9452,
+    "reopened_head": "e3ae23783f1bea736fbc9b6a654b9abe3f69f050",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. Tracked per-event chronological sim_active_bid / sim_retired_bids inside _reconcile_rows_from_events() instead of applying the final end-of-history retired_bindings set to every historical upsert(). In A(12/08 00Z, 06Z .05) -> B(12/08 07Z, 08Z missing) -> C(12/09 00Z), B legally replaces A on 12/08 (B / None, failed/1) while genuine retired-binding reclaims (e.g. A at 09Z) remain rejected.",
+      "2. Removed catalog effective_at fallback from cand_eff_at in _prepare_verified_replay_events() so catalog metadata only validates and never substitutes for missing per-event rollover proof. Aligned account_facts.binding_lineage verified_forward rollover with runtime_summary.py (_facts_kind == 'book': requires non-bool int ledger_revision). Unproven rollover events are rejected without entering LADDER_EVIDENCE_KEY or sim_rows, keeping history_complete=False (failed/1) when no binding event proves rollover.",
+      "3. Preserved POLICY_RESOLVED_DAY_KEY = q_day in _quarantine_pre_upgrade_policy_key() (using include_latest_event_at=False from _apply_event() so advancing _binding_latest_event_at never blocks later valid days). Refused ladder-bearing reads on quarantined days (obs_iso <= q_day or quarantined same_day_row) in _store_policy() while allowing strictly fail-closed missing-threshold reads to record POLICY_OBSERVED_AT_KEY. Guarded _snapshot_outgoing_policy_to_history(), _record_policy_history_entry(), upsert() (reject new_key <= old_key, keep quarantine on new_key > old_key), and _apply_event() so resent/delayed 06Z .05 never resurrects quarantined rows.",
+      "4. Defined _QUARANTINE_UNAVAILABLE_REASON = 'pre_upgrade_row_policy_unverified' and ignored it in preserve_stored_policy_evidence() and _record_ladder_evidence_fact() so transient quarantine never pollutes error_without_day / first_error_day. Rebuilt LADDER_EVIDENCE_KEY entry cleanly from replay_events on verified_complete=True (preserving only history_truncated), eliminating transient quarantine pollution on retained_only -> restart -> verified=1 while retaining genuine errors such as CapitalPoolReadError.",
+      "5. Separated resolved vs failed read timestamp ordering across _record_policy_history_entry(), _pick_day_policy_candidate(), _idle_policy_facts(), and _recompute_affected_derived_rows(..., event_is_unavail=...) so a later failure (12/09 07Z CapitalPoolReadError) never blocks a late-arriving earlier resolved read (12/09 04Z missing limits) from recomputing gap days (12/10 = None) while preserving 12/09 policy_unavailable.",
+      "6. Updated _newer_unavailable() to compare via _ts_compare(), rejected same-day failures <= prev_obs in _store_policy(), and unified same-digest, unavailable-on-resolved, resolved-on-unavailable (including new_key == old_key valuation 07Z fail -> 06Z .05), and resolved-on-resolved policy_unavailable side-car handling in upsert(). Verified 06Z .05 -> 07Z fail -> 08Z .05 clears stale failure, reverse 08Z .05 -> 07Z fail ignores stale failure, and reverse 07Z fail -> 06Z .05 preserves the newer 07Z failure."
+    ]
+  },
   "parent_handback": {
     "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
     "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -139,12 +152,12 @@
     {
       "name": "final_pytest_batch_1_telemetry_core_and_reader",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
-      "result": "PASSED (exit 0): 213 passed, 55 subtests passed in 181.38s (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4/R5 regressions) + rerun of test_round5_startup_backfill_findings_1_2_4 after test import/attribute fix: 1 passed, 5 subtests passed in 6.95s (combined 214 passed, 60 subtests passed)."
+      "result": "PASSED (exit 0): 226 passed, 67 subtests passed in 252.02s (0:04:12) (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4/R5/R6 regressions)."
     },
     {
       "name": "final_pytest_batch_2_projection_policy_and_acceptance",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 55.04s + 39 passed, 3 warnings in 24.23s (total 259 passed, 115 subtests passed, 3 warnings)."
+      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 55.68s + 39 passed, 3 warnings in 26.82s (total 259 passed, 115 subtests passed, 3 warnings)."
     },
     {
       "name": "runtime_budget_row_binding_id_measurement",
