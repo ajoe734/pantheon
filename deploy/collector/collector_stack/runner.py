@@ -406,6 +406,8 @@ def load_security_listing_module() -> Any:
 class CollectorRunner:
     """Executes one collector source run with policy enforcement, auto-pause, and bundle output."""
 
+    tick_clock_start: float | None = None  # monotonic reading at the moment a tick's ``now`` names
+
     def __init__(
         self,
         config: CollectorConfig,
@@ -1260,9 +1262,8 @@ def capture_same_day_close(
     sources: Iterable[str] = CLOSE_CAPTURE_SOURCES,
     holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
     sleep_fn: Callable[[float], None] = time.sleep,
-    clock_start: float | None = None,
 ) -> CloseCaptureResult:
-    clock_start = time.monotonic() if clock_start is None else clock_start  # the moment ``now`` names
+    clock_start = time.monotonic() if runner.tick_clock_start is None else runner.tick_clock_start
     local = now.astimezone(TAIPEI)
     trade_date = local.date().isoformat()
     clock = dtime(local.hour, local.minute)
@@ -1391,10 +1392,9 @@ def capture_post_close_suspension(
     holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
     sleep_fn: Callable[[float], None] = time.sleep,
     after_requests: bool = False,
-    clock_start: float | None = None,
 ) -> CloseCaptureResult:
     """Fetch session D's official suspension lists once after the 15:00 Taipei publish rule."""
-    clock_start = time.monotonic() if clock_start is None else clock_start
+    clock_start = time.monotonic() if runner.tick_clock_start is None else runner.tick_clock_start
     local = now.astimezone(TAIPEI)
     trade_date = local.date().isoformat()
     clock = dtime(local.hour, local.minute)

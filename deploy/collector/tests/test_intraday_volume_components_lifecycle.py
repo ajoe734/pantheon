@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 from itertools import chain, repeat
 from pathlib import Path
 
@@ -2656,3 +2657,71 @@ def test_rows_are_dated_when_their_response_arrived(tmp_path, test_hasher, monke
     assert manifest["finished_at"] == "2026-12-22T10:00:28Z"
     assert manifest["started_at"] == "2026-12-22T10:00:00Z"
     runner_module.verify_component_bundle_directory(bundle)
+
+
+# ---- nothing unverified is published, and a price refusal is dated when it arrives -------------------
+
+
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("damage", ["volume", "source_rows", "fetched_at"])
+def test_an_unverifiable_collection_is_not_published_and_a_later_run_publishes_once(
+        tmp_path, test_hasher, monkeypatch, manual, damage):
+    host, _, runner = setup(tmp_path, test_hasher)
+    spider = runner_module.TwseDailyPriceHistorySpider
+    collect = spider.collect_volume_components
+
+    def broken(self, **kwargs):
+        first, *rest = collect(self, **kwargs)
+        if damage == "fetched_at":
+            return [replace(first, fetched_at="2026-12-22T09:00:00Z", published_at=None), *rest]
+        record = json.loads(first.raw_bytes)
+        record.pop(damage)
+        return [replace(first, raw_bytes=json.dumps(record).encode("utf-8")), *rest]
+
+    def collect_once(run_id: str) -> None:
+        runner.run_volume_components(run_id=run_id, dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=at("18:00"), finished_at=at("18:00"))
+
+    monkeypatch.setattr(spider, "collect_volume_components", broken)
+    if manual:
+        with pytest.raises(runner_module.BundleIntegrityError):
+            collect_once("volume-components-manual")
+    else:
+        assert capture(runner, "18:00") == "failed:BundleIntegrityError"
+    assert not bundle_dirs(host) and not (host / "bundles" / "index.json").exists()
+
+    monkeypatch.setattr(spider, "collect_volume_components", collect)
+    if manual:
+        collect_once("volume-components-manual")
+        assert index(host) == ["volume-components-manual"]
+    else:
+        assert capture(runner, "18:20") == "captured"
+        assert capture(runner, "18:40") == "already_captured"
+        assert index(host) == [RUN_ID]
+    (bundle,) = bundle_dirs(host)
+    runner_module.verify_component_bundle_directory(bundle)
+
+
+def test_a_late_price_refusal_is_dated_when_it_arrived(tmp_path, test_hasher, monkeypatch):
+    transport = _two_day_transport()
+    spider = runner_module.TwseDailyPriceHistorySpider
+    transport.register(spider.build_date_url(DAY), "slow down", http_status=429,
+                       headers={"Retry-After": "86400"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    passed = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: passed[0])
+    send = transport.request
+
+    def slow_send(*args, **kwargs):
+        passed[0] += 20.0
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(transport, "request", slow_send)
+    capture_same_day_close(runner, now=at("18:00"), sources=(SOURCE,))
+    before = runner.state_store.peek_source_state(SOURCE).to_dict()
+    assert before["retry_at"] == "2026-12-23T10:00:20Z" and len(transport.calls) == 1
+
+    restarted = make_runner(host, transport, test_hasher)
+    assert capture(restarted, "18:00", "2026-12-23") == "failed:SourcePausedError"
+    assert len(transport.calls) == 1 and status(host)["attempt_count"] == 0
+    assert restarted.state_store.peek_source_state(SOURCE).to_dict() == before

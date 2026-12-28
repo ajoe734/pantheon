@@ -3405,3 +3405,102 @@ def test_price_rows_flow_while_the_market_data_root_cannot_be_listed(tmp_path, m
     assert not _stored(root)
     later = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
     assert _stored(root) == _expected("0050", "2330")
+
+
+# ---- the raw report columns have to prove the row, and its time has to fall inside the run ----------
+
+
+def _altered(category: str, change: dict, *, fetched_at: str | None = None):
+    """The fixture items with one 2330 raw record changed; the row repeats every changed row field."""
+    def alter(item):
+        if fetched_at:
+            return replace(item, fetched_at=fetched_at, published_at=fetched_at)
+        record = json.loads(item.raw_bytes)
+        if (record["symbol"], record["category"]) != ("2330", category):
+            return item
+        changed = {k: v(record[k]) if callable(v) else v for k, v in change.items()}
+        record.update(changed)
+        return replace(item, raw_bytes=json.dumps(record, ensure_ascii=False).encode("utf-8"),
+                       extra_fields={**item.extra_fields,
+                                     **{k: v for k, v in changed.items() if k in item.extra_fields}})
+    return [alter(item) for item in _items()]
+
+
+@pytest.mark.parametrize("category, change, fetched_at", [
+    ("block", {"volume": 1721000}, None),
+    ("block", {"fields": []}, None),
+    ("block", {"report_total_row": []}, None),
+    ("block", {"report_total_row": lambda row: ["總計", "", "", "", "1", ""]}, None),
+    ("block", {"source_rows": []}, None),
+    ("block", {"source_rows": lambda rows: [["0050", *row[1:]] for row in rows]}, None),
+    ("block", {"unit": "unknown"}, None),
+    ("intraday_odd", {"source_rows": []}, None),
+    ("afterhours_fixed", {"unit": "shares"}, None),
+    ("block", {}, "2026-12-22T09:00:00Z"),
+], ids=["sum", "fields", "no-total", "small-total", "no-rows", "other-symbol", "unit", "no-odd-rows",
+        "lot-unit", "fetched-before-start"])
+def test_an_unproven_component_row_is_refused_by_both_ends(tmp_path, monkeypatch, category, change, fetched_at):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    _publish_components(host, _altered(category, change, fetched_at=fetched_at))
+    (stored,) = (host / "bundles").rglob("volume-components-*")
+
+    with pytest.raises(_collector_modules()[0].BundleIntegrityError):
+        _collector_modules()[0].verify_component_bundle_directory(stored)
+    with pytest.raises(SourceEvidenceError):
+        _ingest(_adapter(host, root), root)
+    assert not _stored(root)
+
+
+def test_both_ends_read_the_same_report_columns():
+    _collector_modules()
+    spiders = __import__("collector_stack.spiders").spiders
+    assert collector_bundle._COMPONENT_REPORT_COLUMNS == {
+        category: (spec[2], spec[3]) for category, spec in spiders.TWSE_VOLUME_COMPONENT_REPORTS.items()}
+
+
+# ---- a busy store is no reason to fail the price run, wherever the cursor stands --------------------
+
+
+@pytest.mark.parametrize("price_first, max_records, later", [
+    (True, 3, False), (True, 500, True), (False, 500, True), (False, 3, False),
+], ids=["partial", "later-components", "same-pull-later", "same-pull-partial"])
+def test_a_busy_store_passes_a_cursor_that_stands_on_components(
+        tmp_path, monkeypatch, price_first, max_records, later):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    _, _, reports = _collector_modules()
+    host = tmp_path / "host"
+    world = _PriceWorld(tmp_path, monkeypatch, reports.SOURCE, cadence_seconds=1800, max_records=max_records)
+    world.transport = LocalDirectoryBundleTransport(host)
+    object.__setattr__(world.transport, "reads", [])  # frozen; the world clears it each tick
+    world.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+
+    def tick():
+        done = world.run_tick()
+        assert done.run.status.value == "completed" and not world.dlq_entries(), (
+            world.fetch_state()["collector_outcome"]["observed"]["reasons"], done.watermark.value)
+        return done, world.fetch_state()["collector_outcome"]["observed"]
+
+    _publish_price(host)
+    if price_first:
+        tick()
+    _publish_components_after_price(host)
+    held = tick()[0].watermark.value
+    if later:
+        _publish_components(host, _items(), run_id=LATER)
+        _host_status(host)
+
+    with collector_bundle.lock_volume_components(world.raw_root):
+        for _ in range(2):
+            done, observed = tick()
+            assert done.run.raw_count == 0 and done.watermark.value == held
+            busy = {r for r in observed["reasons"] if "store_busy" in r}
+            # This harness stores no rows, so a sealed-to-be copy may also read as not stored yet.
+            assert busy and set(observed["reasons"]) - busy <= {"collector_volume_components_rows_unstored:1"}
+    done, observed = tick()  # free again: the scheduled path completes and reads the components
+    assert not any("store_busy" in r for r in observed["reasons"])
+    adapter = replace(world.make_adapter(), transport=world.transport)
+    cursor = done.watermark.value
+    for n in range(4):
+        cursor = _deliver(adapter, world.raw_root, cursor=cursor, run=f"caught-up-{n}").next_cursor
+    assert _stored(world.raw_root) == _expected("0050", "2330")

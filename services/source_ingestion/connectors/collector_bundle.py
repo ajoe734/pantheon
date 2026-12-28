@@ -4682,7 +4682,10 @@ class CollectorBundleAdapter:
         # Judged before rows held back for capacity or a damaged copy are added: those stay degraded,
         # yet the verified traversal past them must still be acknowledged.
         base_healthy = observed["health_state"] == "healthy"
-        stuck = waiting - hold.refused  # waiting for a reason other than this pull's capacity check
+        # Waiting for a reason other than this pull's capacity check. A busy store is its own reason:
+        # nothing queued can be judged until it is free, and it holds back no price acknowledgement.
+        queued_behind_busy = set(waiting) if store_busy else set()
+        stuck = waiting - hold.refused - queued_behind_busy
         waiting |= hold.refused
         unqueued: set[str] = set()
         if owns_components:
@@ -4750,7 +4753,7 @@ class CollectorBundleAdapter:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], "collector_volume_components_queue_damaged:1")}
         # Official rows exist that are not stored, or not yet judged: never reported as healthy.
-        for reason, keys in (("capacity_full", waiting - unreadable - unjudged - symbol_list_waiting),
+        for reason, keys in (("capacity_full", waiting - unreadable - unjudged - symbol_list_waiting - queued_behind_busy),
                              ("unjudged", unjudged),
                              ("unreadable", unreadable)):
             if keys:
@@ -4800,7 +4803,7 @@ class CollectorBundleAdapter:
                     and not feature_rejected
                     and self._has_verified_boundary(boundary, persisted_only=_DEFER_ACK.get())
                 )
-                if not no_new_data and not waiting and not queue_damaged and not symbol_list_waiting and not unreadable:
+                if not no_new_data and not waiting - queued_behind_busy and not queue_damaged and not symbol_list_waiting and not unreadable:
                     observed = {**observed, "health_state": "degraded",
                                 "reasons": (*observed["reasons"], "collector_consumed_boundary_unverified")}
         if paused:
