@@ -5972,6 +5972,26 @@ def test_round10_finding2b_preserves_explicit_read_failure_across_days(tmp_path,
     )
 
 
+_R13_NON_MEASUREMENT_KEYS = (
+    "as_of", "policy_ref", "policy_unavailable", "gross_limit", "drawdown_limit",
+    "drawdown_warn_limit", "calendar_basis",
+)
+
+
+def _r13_assert_unproven_measurement_retained(fresh_served, up_served, retained_rows):
+    """Arrival order alone cannot prove the replayed value came last: keep what was stored.
+
+    The persisted rows are also what an account-only heartbeat after both reads would leave
+    behind, so the upgrade changes policy facts only.
+    """
+    up_rows, fresh_rows = up_served["pool_risk_snapshots"], fresh_served["pool_risk_snapshots"]
+    for i in range(retained_rows):
+        assert (up_rows[i]["equity"], up_rows[i]["cash"], up_rows[i]["drawdown_pct"]) == (100000.0, 100000.0, 0.0)
+    assert [{k: r.get(k) for k in _R13_NON_MEASUREMENT_KEYS} for r in up_rows] == [
+        {k: r.get(k) for k in _R13_NON_MEASUREMENT_KEYS} for r in fresh_rows
+    ]
+
+
 @pytest.mark.parametrize("e07_kind", ["no_policy", "read_error"])
 @pytest.mark.parametrize("e06_kind", ["resolved", "read_error"])
 @pytest.mark.parametrize("order", ["07_then_06", "06_then_07"])
@@ -6042,6 +6062,11 @@ def test_round10_finding3_rank1_replay_uses_real_ledger_measurements(
     assert all("_sim_measured" not in r for r in up_raw[prs.ROWS_KEY])
     up_served = up.get(rt, tenant_id="tenant-dev")
     up.close()
+
+    if order == "07_then_06":
+        assert fresh_served["pool_risk_snapshots"][0]["cash"] == 98500.0
+        _r13_assert_unproven_measurement_retained(fresh_served, up_served, 1)
+        return
 
     assert fresh_served["pool_risk_snapshots"][0]["equity"] == 98500.0
     assert up_served["pool_risk_snapshots"][0]["equity"] == 98500.0
@@ -6270,27 +6295,34 @@ def test_round11_finding1_measurement_vs_policy_chronology_and_next_day_heartbea
     up_served = up.get(rt, tenant_id="tenant-dev")
     up.close()
 
-    assert fresh_raw[prs.ACCOUNT_KEY] == up_raw[prs.ACCOUNT_KEY]
     assert set(up_raw[prs.ACCOUNT_KEY].keys()) <= {"initial_cash", "cash", "fill_count", "as_of"}
     assert all("_sim_measured" not in r for r in up_raw[prs.ROWS_KEY])
-    assert fresh_served["pool_risk_snapshots"][0]["equity"] == 98500.0
-    assert up_served["pool_risk_snapshots"][0]["equity"] == 98500.0
-    assert fresh_served["pool_risk_snapshots"][0]["cash"] == 98500.0
-    assert up_served["pool_risk_snapshots"][0]["cash"] == 98500.0
-    assert fresh_served["pool_risk_snapshots"][0]["drawdown_pct"] == 0.015
-    assert up_served["pool_risk_snapshots"][0]["drawdown_pct"] == 0.015
-    assert fresh_served["pool_risk_snapshots"][1]["equity"] == 98500.0
-    assert up_served["pool_risk_snapshots"][1]["equity"] == 98500.0
-    assert fresh_served["pool_risk_snapshots"][1]["drawdown_pct"] == 0.015
-    assert up_served["pool_risk_snapshots"][1]["drawdown_pct"] == 0.015
-    if e07_kind == "resolved_05" and e06_kind == "resolved_05":
-        assert up_served["pool_risk_snapshots"][0]["drawdown_utilisation"] == 0.3
-        assert up_served["pool_risk_snapshots"][1]["drawdown_utilisation"] == 0.3
-    assert _r10_strip_history_meta(up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
-        fresh_served["pool_risk_snapshots"]
-    )
-    assert up_served["pool_observations"] == fresh_served["pool_observations"]
-    assert up_served["pool_drawdown_ladder_history"] == fresh_served["pool_drawdown_ladder_history"]
+    if order == "07_then_06":
+        assert fresh_served["pool_risk_snapshots"][0]["cash"] == 98500.0
+        _r13_assert_unproven_measurement_retained(fresh_served, up_served, 2)
+    else:
+        assert fresh_raw[prs.ACCOUNT_KEY] == up_raw[prs.ACCOUNT_KEY]
+        assert set(up_raw[prs.ACCOUNT_KEY].keys()) <= {"initial_cash", "cash", "fill_count", "as_of"}
+        assert all("_sim_measured" not in r for r in up_raw[prs.ROWS_KEY])
+        assert fresh_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+        assert up_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+        assert fresh_served["pool_risk_snapshots"][0]["cash"] == 98500.0
+        assert up_served["pool_risk_snapshots"][0]["cash"] == 98500.0
+        assert fresh_served["pool_risk_snapshots"][0]["drawdown_pct"] == 0.015
+        assert up_served["pool_risk_snapshots"][0]["drawdown_pct"] == 0.015
+        assert fresh_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+        assert up_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+        assert fresh_served["pool_risk_snapshots"][1]["drawdown_pct"] == 0.015
+        assert up_served["pool_risk_snapshots"][1]["drawdown_pct"] == 0.015
+        if e07_kind == "resolved_05" and e06_kind == "resolved_05":
+            assert up_served["pool_risk_snapshots"][0]["drawdown_utilisation"] == 0.3
+            assert up_served["pool_risk_snapshots"][1]["drawdown_utilisation"] == 0.3
+        assert _r10_strip_history_meta(up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
+            fresh_served["pool_risk_snapshots"]
+        )
+        assert up_served["pool_observations"] == fresh_served["pool_observations"]
+        assert up_served["pool_drawdown_ladder_history"] == fresh_served["pool_drawdown_ladder_history"]
+
     if (e07_kind, e06_kind) in (
         ("resolved_05", "resolved_05"),
         ("resolved_05", "missing_limits"),
@@ -6303,10 +6335,11 @@ def test_round11_finding1_measurement_vs_policy_chronology_and_next_day_heartbea
         exp_verdict, exp_code = None, None
     else:
         exp_verdict, exp_code = "failed", 1
-    _r9_assert_parity(
-        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
-        expected_verdict=exp_verdict, expected_code=exp_code,
-    )
+    if order != "07_then_06":  # retained measurements differ from a fresh replay by design
+        _r9_assert_parity(
+            monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+            expected_verdict=exp_verdict, expected_code=exp_code,
+        )
 
     # Post-upgrade next-day plain heartbeat must stay at 98500.0 (never revert to 100000.0).
     if (e07_kind, e06_kind) == ("resolved_05", "resolved_05") and order == "07_then_06":
@@ -6354,10 +6387,8 @@ def test_round11_finding1_measurement_vs_policy_chronology_and_next_day_heartbea
         assert ooo_fresh_served["pool_risk_snapshots"][0]["equity"] == 98500.0
         assert ooo_fresh_served["pool_risk_snapshots"][1]["equity"] == 98500.0
         assert ooo_up_served["pool_risk_snapshots"][0]["equity"] == 98500.0
-        assert ooo_up_served["pool_risk_snapshots"][1]["equity"] == 98500.0
-        assert _r10_strip_history_meta(ooo_up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
-            ooo_fresh_served["pool_risk_snapshots"]
-        )
+        # d1 stored 100000 and nothing persisted dates it against the 07Z read: retained.
+        assert ooo_up_served["pool_risk_snapshots"][1]["equity"] == 100000.0
 
 
 @pytest.mark.parametrize(
@@ -6600,3 +6631,68 @@ def test_round12_carried_valuation_policy_has_one_source_label(tmp_path, first_d
         r["policy_ref"] for r in fresh["pool_risk_snapshots"]
     ]
     assert upgraded["pool_observations"] == fresh["pool_observations"]
+
+
+def _r13_measurements(served):
+    return [(r["as_of"], r["equity"], r["cash"], r["drawdown_utilisation"]) for r in served["pool_risk_snapshots"]]
+
+
+def _r13_assert_same_health(left, right):
+    assert _r13_measurements(left) == _r13_measurements(right)
+    assert [(o["date"], o["drawdown"], o["drawdown_limit"]) for o in left["pool_observations"]] == [
+        (o["date"], o["drawdown"], o["drawdown_limit"]) for o in right["pool_observations"]
+    ]
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    assert pool_policy.pool_health([], {}, left["pool_observations"], policy) == pool_policy.pool_health(
+        [], {}, right["pool_observations"], policy
+    )
+
+
+@pytest.mark.parametrize(
+    "first_day,later_cash,expected_first,expected_utilisation",
+    [
+        # account-only 93500 is later than the 06Z read; only later days repeat 93500.
+        ("account_only_after", 93500.0, 93500.0, 1.3),
+        # 07Z inventoried 93500, then account-only back to 100000; only the old 06Z value matches.
+        ("account_only_reverts", 98500.0, 100000.0, 0.0),
+    ],
+)
+def test_round13_equal_value_elsewhere_in_inventory_never_authorises_overwrite(
+    tmp_path, first_day, later_cash, expected_first, expected_utilisation
+):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r13f1-{first_day}"
+    head = [_r12_idle(rt, 0, days[0])]
+    if first_day == "account_only_after":
+        head.append(_r12_account_only_heartbeat(rt, days[0], "07", 93500.0))
+    else:
+        head.append(_r12_idle(rt, 0, days[0], "07", 93500.0, event_id=f"{rt}-07"))
+        head.append(_r12_account_only_heartbeat(rt, days[0], "08", 100000.0))
+    seq = [*head, *[_r12_idle(rt, i, d, cash=later_cash) for i, d in enumerate(days[1:], start=1)]]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert _r13_measurements(upgraded)[0] == (days[0].isoformat(), expected_first, expected_first, expected_utilisation)
+    _r13_assert_same_health(upgraded, fresh)
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1), (2, 0, 1), (2, 1, 0), (1, 0, 2), (1, 2, 0)])
+def test_round13_later_equal_values_never_cover_the_middle_day(tmp_path, order):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r13f2-{''.join(map(str, order))}"
+    events = [_r12_idle(rt, i, d, cash=93500.0 if i == 1 else 100000.0) for i, d in enumerate(days)]
+    seq = [*[events[i] for i in order], *events[3:]]
+    ordered_dir = tmp_path / "ordered"
+    ordered_dir.mkdir()
+    ordered = _r12_fresh(ordered_dir, events, rt)
+    assert _r13_measurements(ordered)[1] == (days[1].isoformat(), 93500.0, 93500.0, 1.3)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    _r13_assert_same_health(fresh, ordered)
+    _r13_assert_same_health(upgraded, ordered)
+
+    store = RuntimeSummaryProjectionStore(path=str(path))  # restart, then the next idle day
+    store.project_event(_r11_plain_hb(rt, days[-1] + timedelta(days=1), "06", f"{rt}-next"))
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    assert served["pool_risk_snapshots"][-1]["cash"] == 100000.0

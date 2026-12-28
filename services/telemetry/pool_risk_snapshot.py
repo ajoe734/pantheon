@@ -2810,66 +2810,32 @@ def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
     return None if init_cash is None or cash is None else (init_cash, cash)
 
 
-def _replayed_account_coverage(
-    events: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, set[tuple[float, float]]], set[int]]:
-    """Account values (per binding) and ledger revisions that the replayed events actually carry.
-
-    The event inventory proves policy history only: account-only heartbeats are not part of it.
-    """
-    pairs: dict[str, set[tuple[float, float]]] = {}
-    revisions: set[int] = set()
-    for ev in events:
-        if not isinstance(ev, Mapping):
-            continue
-        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-        bid = str(
-            ev.get("binding_id") or ev.get("runtime_binding_id")
-            or meta.get("binding_id") or meta.get("runtime_binding_id") or ""
-        ).strip()
-        facts = meta.get("account_facts")
-        obs = _pnl_snapshot_observation(ev, meta) if ev.get("event_type") == "pnl_snapshot" else None
-        for source in (facts, obs):
-            pair = _account_pair(source)
-            if pair is None:
-                continue
-            seen = pairs.setdefault(bid, set())
-            seen.add(pair)
-            if source.get("fill_count") == 0:
-                seen.add((pair[0], pair[0]))  # a never-filled book is projected at its initial cash
-        rev = facts.get("ledger_revision") if isinstance(facts, Mapping) else None
-        if isinstance(rev, int) and not isinstance(rev, bool):
-            revisions.add(rev)
-    return pairs, revisions
-
-
-def _measurement_outside_coverage(
+def _measurement_superseded(
     stored: Any,
+    replayed: Any,
     bid: str,
-    coverage: tuple[dict[str, set[tuple[float, float]]], set[int]],
     ledger_book: Any,
-    replay_observed_at: Any,
     row_day: Optional[str] = None,
 ) -> bool:
-    """True when a persisted measurement cannot be shown to be superseded by the replayed events.
+    """True only when persisted evidence shows the replayed measurement replaced the stored one.
 
-    Either no replayed event carries that value, or the retained ledger book published it
-    outside the replayed events and later than the replayed measurement.
+    The event inventory proves policy history, not measurement order: account-only heartbeats are
+    not part of it, so an inventoried value equal to the stored one says nothing about which came
+    last. The retained ledger book is the only persisted measurement with an event time. It proves a
+    day only when it publishes the replayed value no later than that day. Without that proof the
+    stored measurement is kept.
     """
-    pair = _account_pair(stored)
-    if pair is None:
-        return False
-    pairs, revisions = coverage
-    if pair not in pairs.get(bid, set()):
+    old, new = _account_pair(stored), _account_pair(replayed)
+    if old is None or old == new:
         return True
     if not isinstance(ledger_book, Mapping) or ledger_book.get("binding_id") != bid:
         return False
-    if ledger_book.get("revision") in revisions or _account_pair(ledger_book.get("account_facts")) != pair:
+    if new is None or _account_pair(ledger_book.get("account_facts")) != new:
         return False
+    if row_day is None:
+        return True
     book_day = _taipei_date(ledger_book.get("event_time"))
-    if row_day is not None and (book_day is None or book_day.isoformat() > row_day):
-        return False
-    return replay_observed_at is None or _ts_compare(ledger_book.get("event_time"), replay_observed_at) == 1
+    return book_day is not None and book_day.isoformat() <= row_day
 
 
 def _reconcile_rank1_row_from_sim_row(
@@ -3032,7 +2998,6 @@ def _reconcile_rows_from_events(
     cur_binding = plan["cur_binding"]
     b_account = plan.get("b_account") or {}
     b_account_obs = plan.get("b_account_obs") or {}
-    coverage = _replayed_account_coverage(events)
     ledger_book = current.get("ledger_book")
     binding_account_by_day = plan.get("binding_account_by_day") or {}
 
@@ -3110,12 +3075,11 @@ def _reconcile_rows_from_events(
                 continue
 
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
-                keep = _measurement_outside_coverage(
+                keep = not _measurement_superseded(
                     row,
+                    sim_row,
                     str(sim_row.get("_runtime_binding_id") or row_proven_bindings.get(day_iso) or ""),
-                    coverage,
                     ledger_book,
-                    sim_row.get("_measurement_observed_at"),
                     day_iso,
                 )
                 if _reconcile_rank1_row_from_sim_row(row, sim_row, keep_measurement=keep):
@@ -3183,10 +3147,10 @@ def _reconcile_rows_from_events(
                             )
                         )
                     )
-                    if not cur_is_newer and not _measurement_outside_coverage(
-                        row, row_binding, coverage, ledger_book, rep_final_obs, day_iso
+                    day_acc = acc_days_map[max(prior_acc_days)]
+                    if not cur_is_newer and _measurement_superseded(
+                        row, day_acc, row_binding, ledger_book, day_iso
                     ):
-                        day_acc = acc_days_map[max(prior_acc_days)]
                         for mk, mv in (
                             ("initial_cash", day_acc.get("initial_cash")),
                             ("cash", day_acc.get("cash")),
@@ -3252,8 +3216,9 @@ def _reconcile_rows_from_events(
                 )
             )
         )
-        if not skip_account_sync and not _measurement_outside_coverage(
-            cur_acc, cur_binding, coverage, ledger_book, replay_acc_obs
+        more_fills = isinstance(cur_fc, int) and isinstance(rep_fc, int) and rep_fc > cur_fc
+        if not skip_account_sync and (
+            more_fills or _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
         ):
             if cur_acc != replay_acc:
                 current[ACCOUNT_KEY] = replay_acc
@@ -4985,6 +4950,18 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 )
                 usable_acc = account if (account is not None and (acc_day is None or acc_day <= day)) else None
                 acc_meas_obs: Any = None
+                # An equal value seen on both sides of this day dates ACCOUNT_KEY back to the earlier
+                # one; its observation time still says it was read after this day.
+                observed_day = _taipei_date(current.get(ACCOUNT_OBSERVED_AT_KEY))
+                if (
+                    event_acc is not None
+                    and event_acc.get("as_of") == day.isoformat()
+                    and observed_day is not None
+                    and observed_day > day
+                    and account is not None
+                    and event_acc["fill_count"] >= account.get("fill_count", 0)
+                ):
+                    usable_acc = None
                 if usable_acc is None and event_acc is not None and event_acc.get("as_of") == day.isoformat():
                     usable_acc = event_acc
                     acc_meas_obs = event.get("created_at")
