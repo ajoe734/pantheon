@@ -72,7 +72,7 @@ def serve(monkeypatch):
                 return
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         servers.append(server)
         monkeypatch.setenv("ACCEPTANCE_SOURCE_INGEST_URL", f"http://127.0.0.1:{server.server_port}")
         return requests
@@ -94,6 +94,47 @@ def test_passes_on_a_real_dry_run_report_with_dual_snapshots(sweep, snapshots, s
 
 def test_store_names_match_the_sweeper():
     assert probe.STORES == ret.STORES
+
+
+def test_unknown_mode_falls_back_but_must_fail_readback(sweep, snapshots, serve, capsys):
+    raw = "invalid-setting-" + "x" * 3000
+    mode, problem = ret.sweep_mode({ret.MODE_ENV: raw})
+    report = sweep(mode=raw)
+    assert report["mode"] == report["last_run_mode"] == mode == "dry_run"
+    assert problem and report["mode_problem"] == problem
+    requests = serve(report, _health(snapshots))
+    assert probe.main() == 1
+    out = capsys.readouterr().out
+    assert "mode_problem" in out and "invalid-setting" not in out
+    assert len(out) < 2000
+    assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")]
+
+
+@pytest.mark.parametrize("day", [
+    "2026-12-32", "2026-02-29", "", "not-a-date", "20261228", "2026-W52-5",
+    "2026-12-25T00:00:00Z", "2026-12-25 ", "2026-1-2", None, 20261228,
+])
+def test_invalid_date_neither_passes_nor_skips(sweep, snapshots, serve, capsys, day):
+    report = sweep()
+    report["last_run_date"] = day
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+    assert "last_run_date" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ret.STORES)
+@pytest.mark.parametrize("field", ["would_delete_rows", "would_delete_partitions", "would_delete_bytes"])
+@pytest.mark.parametrize("value", [-1, True, False, 1.0, "1", None, pytest.param(..., id="missing")])
+def test_invalid_store_count_fails_readback(sweep, snapshots, serve, capsys, name, field, value):
+    report = sweep()
+    store = report["stores"][name]
+    if value is ...:
+        del store[field]
+    else:
+        store[field] = value
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+    assert f"stores.{name}.{field}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("kwargs, expected", [
