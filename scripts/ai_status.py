@@ -7031,11 +7031,36 @@ class TaskSourceCommit:
     def values(self, key: str) -> list[str]:
         return [value for field, value in self.trailers if field == key]
 
-    def agents(self) -> set[str]:
+    def agents(self, task_id: str) -> set[str]:
+        # An unlabelled edit or resolution can still identify a worker.
+        # An explicitly foreign task is not evidence about this one.
+        ids = self.values("Task-ID")
+        if ids and task_id not in ids:
+            return set()
         names = {canonical_agent_name(value) for value in self.values("LLM-Agent")}
         if self.git_agent:
             names.add(self.git_agent)
         return names - {""}
+
+    def is_automatic_base_merge(self, root: Path, base: str) -> bool:
+        """Exempt only a proven, unlabelled two-parent base refresh."""
+        if self.trailers or len(self.parents) != 2 or not base:
+            return False
+
+        def git(*args: str) -> bytes:
+            return subprocess.run(
+                ["git", "--no-replace-objects", *args], cwd=root, capture_output=True,
+                check=True, timeout=10, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+            ).stdout
+
+        # A combined diff hides resolutions matching either parent's version.
+        # On probe failure retain the author and require strict takeover proof.
+        try:
+            return not git("rev-list", "-1", self.parents[1], f"^{base}", "--") and not git(
+                "show", "--remerge-diff", "--format=", "--no-ext-diff", "--no-textconv",
+                "--ignore-submodules=none", self.sha, "--")
+        except (OSError, subprocess.SubprocessError):
+            return False
 
 
 def _worker_git_author(name: str, email: str) -> str:
@@ -7085,14 +7110,13 @@ def _task_commit_agents(
     if not APPROVAL_HEAD_SHA_RE.fullmatch(base):
         base = ""
     try:
-        history = task_source_history(repository_root or Path.cwd(), [head], base)
+        root = repository_root or Path.cwd()
+        history = task_source_history(root, [head], base)
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     result = []
     has_trailer = False
     for commit in history:
-        if task_id not in commit.values("Task-ID"):
-            continue
         # Ownership historically uses the final value per key and excludes
         # merges only for base..head. A head-only audit inspects HEAD itself.
         trailers = dict(commit.trailers)
@@ -7102,8 +7126,8 @@ def _task_commit_agents(
             has_trailer = True
             if trailers_only:
                 result.append((commit.sha, owner, commit.timestamp))
-        if not trailers_only:
-            result.extend((commit.sha, name, commit.timestamp) for name in sorted(commit.agents()))
+        if not trailers_only and not commit.is_automatic_base_merge(root, base):
+            result.extend((commit.sha, name, commit.timestamp) for name in sorted(commit.agents(task_id)))
     return result if has_trailer or not require_trailer else []
 
 

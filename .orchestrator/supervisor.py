@@ -12188,23 +12188,10 @@ def _task_source_authors(
         trailer_owners = set()
         unfinished = allow_unattributed_wip and binding is None
         for entry in _ai_status_module().task_source_history(source, heads, base):
-            parents, trailers = entry.parents, entry.trailers
-            if len(parents) > 1 and not trailers:
-                # Attributed resolutions count as source below. Only an
-                # automatic two-parent base refresh can omit trailers. Compare
-                # against Git's automatic merge, not a combined diff (which
-                # hides resolutions matching either parent's version).
-                if (len(parents) == 2
-                        and not git("rev-list", "-1", parents[1], f"^{base}", "--")
-                        and not git("show", "--remerge-diff", "--format=", "--no-ext-diff",
-                                    "--no-textconv", "--ignore-submodules=none", entry.sha, "--")):
-                    continue
+            if entry.is_automatic_base_merge(source, base):
+                continue
+            authors.update(canonical_agent_name(config, name) for name in entry.agents(task_id))
             if unfinished:
-                # A foreign commit is not evidence about this task. An
-                # unlabelled edit or resolution can still identify a worker.
-                ids = entry.values("Task-ID")
-                if not ids or task_id in ids:
-                    authors.update(canonical_agent_name(config, name) for name in entry.agents())
                 continue
             agents = entry.values("LLM-Agent")
             if entry.values("Task-ID") != [task_id] or len(agents) != 1:
@@ -12213,7 +12200,6 @@ def _task_source_authors(
             if not agent_is_known(config, author):
                 return None
             trailer_owners.add(author)
-            authors.update(canonical_agent_name(config, name) for name in entry.agents())
         return authors if binding is None or task["owner"] in trailer_owners else None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None

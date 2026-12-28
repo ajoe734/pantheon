@@ -8565,6 +8565,10 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
                 self.config, candidate, state=review_state, fixed_owner="Codex2",
                 allowed_reviewers=["Antigravity2", "Copilot"],
                 preferred_reviewers=["Antigravity2", "Copilot"]), ("Codex2", "Copilot"))
+        supervisor.write_status(self.config, self.status, source="frozen-review")
+        self.assertFalse(supervisor.persist_task_reassignment(
+            self.config, task_id=task["id"], new_owner="Codex2", new_reviewer="Antigravity2",
+            message="rotate reviewer"))
         bridge = self._reopen_import(task)
         self.assertIsNone(supervisor._task_source_authors(self.config, task, bridge))
         self.assertIsNone(supervisor._task_source_authors(self.config, task, None))
