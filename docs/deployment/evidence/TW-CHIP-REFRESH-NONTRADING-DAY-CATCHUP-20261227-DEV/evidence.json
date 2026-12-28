@@ -1,0 +1,50 @@
+{
+  "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV",
+  "development_for": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "domain": "RC2 market data, Taiwan chip published session and coverage",
+  "base": "683b8e61733abd977bc06fa86efe31bb0d5cbf5c",
+  "comparison_only": "PR #9427 e95ded2cbca8e9fde733e78835d723c86cde2b6f",
+  "scope": "Provider dispatch and direct offline tests only. No changes to the parent candidate, provider implementations, schedules, writers, preflight, terminal readback or historical data.",
+  "baseline": {
+    "replay_commit": "2007025d3e",
+    "result": "5 failed, 2 passed before the fix. Delayed flow and SSF rows were filed under the requested session. A 105-row SSF response at fetch=100 and adapter=5000 returned without error."
+  },
+  "coverage": [
+    "ActiveUniverseScheduleRequest -> build_active_universe_job_fanout -> complete job_parameters -> execute_provider_owned_adapter -> isolated MarketDataStorageWriter in dual mode. Read the actual raw and normalized files and keyed partitions for declared datasets.",
+    "Taipei 2026-12-25 06:49 and 2026-12-26 08:25, requested 12/24, provider 12/23 or 12/24. Job date remains in ingest_job. TAIFEX publication boundary at 06:50. PutCallRatio rows for multiple sessions keep separate partitions.",
+    "TPEx institutional flow, both margin profiles, lending, day trading, TAIFEX positions, PutCallRatio, TX/MTX, SSF and weekly TDCC. Missing, invalid, mixed and conflicting dates, header evidence, missing balances, no overlap, governed calendar, validated margin chain and existing first-load policy.",
+    "The smallest explicit cap from fetch, adapter_config, request and job wins. Absent limits retain the 100-row dispatch default. Invalid limits fail before fetch. The dispatcher rejects overflow instead of returning a slice. One local lookahead row detects legacy normalizers stopping at the bound.",
+    "SSF 21 x 5 at fetch=100 and adapter=5000 rejected before storage. Exact 100 and 105 verified on disk including all contract IDs. Absence after row 100 and a dated scoped tombstone retained. No additional provider query for overflow detection."
+  ],
+  "verification": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_provider_adapter_chip_session_and_bounds.py",
+      "result": "71 passed"
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_{provider_adapter_chip_session_and_bounds,active_universe,taiwan_official_connectors,tw_official_chip_full_market,provider_management_coverage,chip_publication_schedule,datasets_keyed_write,finmind_fundamentals_history_page,finmind_kbar,collector_bundle_connector}.py -k 'not live_read_only_smoke'",
+      "result": "635 passed, 1 skipped (private native RSS pack unavailable), 1 live smoke deselected, one Starlette deprecation warning in 285.32 s. Earlier run with a suite-wide storage root override misplaced the Collector fixture. Reproduced in isolation, removed that override, and reran the entire suite."
+    },
+    {
+      "method": "Isolated git archive of #9427 services/source_ingestion with the two task files overlaid. Verified module origins. Ran the direct suite and parent tests test_margin_chain_replay_rejects_missing_balances_and_zero_overlap_gap_bridge and test_taifex_ssf_defaults_to_full_cap_and_refuses_silent_truncation.",
+      "result": "73 passed. Offline compatibility replay only."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing published-session jobs only, no additional schedule, emitter, endpoint, retry, storage target or persistent writer.",
+    "incremental_objects_per_day": 0,
+    "new_writer_bytes_per_day": 0,
+    "count_and_size": "Existing full-market cap 3000 per profile, TAIFEX profile 500, SSF at most 5000 under its effective cap. One keyed partition per dataset and trading day. Existing storage manifest estimates for the combined venues are 2200 flow rows / 500000 compressed bytes and 2250 margin rows / 440000 compressed bytes per trading day. No hosted measurements taken.",
+    "cap_and_cleanup": "Unchanged daily_bars_store.py keyed gzip day budgets and retention.py cleanup. Flow and margin each 1000000 B / 2555 days, TX daily 10000 B / 2555 days, SSF 100000 B / 750 days. Existing manifest swap removes superseded parts. Raw and normalized files retain existing run-file retention. Test stores only under worker TMPDIR.",
+    "requests": "One scheduled frontier job with default two attempts. OFFICIAL_FETCH_ATTEMPTS=3 per endpoint. Single venue or single TAIFEX endpoint <=3 per adapter invocation and <=6 per job. SSF four OpenAPI tables plus stockLists <=15 per invocation and <=30 per job. No change to frequency or caps.",
+    "offline_retries": "JsonlIngestScheduleStore queued -> retry -> failed. Two timeout simulations counted 6 PutCallRatio attempts and 30 SSF attempts. Separate FinMind broker replay with 25 symbols per job and empty mocked fetch_broker_report responses counted 25 x 2 = 50 calls. These bounds are per job, not a whole refresh round."
+  },
+  "manifest_sync_required": false,
+  "handoff": "Merge this PR through independent review and CI. Parent must sync the merge SHA from dev once, without reapplying provider_adapters.py. Recheck the complete scheduler, holiday and make-up-day matrix, same-run stored coverage before skipping, preflight, terminal verification, historical recovery, aggregate request budget and separate hosted acceptance on the parent.",
+  "residual_findings": [
+    "Direct connector calls on the base can stop SSF normalization at the configured limit. The parent owns the connector fix, default SSF cap, margin numeric comparison and zero-overlap gap handling. This PR protects provider dispatch on the base and was replayed with those parent changes.",
+    "Parent must count frontier retries in its per-round limits. At two attempts the 3 and 15 per-invocation counts alone understate PutCallRatio and SSF, as does counting one 25-symbol FinMind attempt."
+  ]
+}
