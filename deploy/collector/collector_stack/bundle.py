@@ -537,6 +537,18 @@ def _load_manifest(bdir: Path) -> dict[str, Any]:
     return json.loads(manifest_path.read_text(encoding="utf-8"))
 
 
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+
+
+def _require_taipei_convertible(dt: datetime, field_name: str) -> datetime:
+    try:
+        return dt.astimezone(_TAIPEI_TZ)
+    except (ValueError, OverflowError) as exc:
+        raise BundleIntegrityError(
+            f"{field_name} is out of Asia/Taipei range: {dt.isoformat()!r}"
+        ) from exc
+
+
 def _parse_manifest_utc(value: Any, field_name: str) -> datetime:
     if not isinstance(value, str):
         raise BundleIntegrityError(f"manifest {field_name} must be an ISO-8601 string, got {value!r}")
@@ -982,10 +994,15 @@ def verify_component_bundle_directory(
     expected_run_id: str | None = None,
     expected_trade_date: str | None = None,
     index_path: Path | None = None,
+    allow_publishing: bool = False,
 ) -> dict[str, Any]:
     """Validate identity, status, schema, timestamps, index consistency, items.jsonl, provenance and raw records."""
     bdir = Path(bundle_dir)
     try:
+        if not allow_publishing and (bdir / PUBLISHING_MARKER).is_file():
+            raise BundleIntegrityError(
+                f"component bundle publish is unfinished ({PUBLISHING_MARKER} present): {bdir.name}"
+            )
         manifest = verify_bundle_directory(bdir)
         dir_source_id = bdir.parent.parent.name
         dir_date = bdir.parent.name
@@ -1011,7 +1028,10 @@ def verify_component_bundle_directory(
             raise BundleIntegrityError(f"invalid component bundle run_id: {target_run_id!r}")
         if manifest["status"] != "complete":
             raise BundleIntegrityError(f"component bundle is not complete: status={manifest['status']!r}")
+        started_dt = _parse_manifest_utc(manifest["started_at"], "started_at")
+        _require_taipei_convertible(started_dt, "started_at")
         finished_dt = _parse_manifest_utc(manifest["finished_at"], "finished_at")
+        _require_taipei_convertible(finished_dt, "finished_at")
         if finished_dt.date().isoformat() != dir_date:
             raise BundleIntegrityError(
                 f"component bundle finished_at UTC date ({finished_dt.date().isoformat()}) != directory date ({dir_date})"
@@ -1098,9 +1118,15 @@ def verify_component_bundle_directory(
                 item_url = item.get("url")
                 if not isinstance(item_url, str) or not item_url.strip() or row.get("url") != item_url:
                     raise BundleIntegrityError(f"row url differs from manifest item: {item_id}")
-                _parse_manifest_utc(row.get("fetched_at"), f"item {item_id} fetched_at")
+                fetched_dt = _parse_manifest_utc(row.get("fetched_at"), f"item {item_id} fetched_at")
+                _require_taipei_convertible(fetched_dt, f"item {item_id} fetched_at")
+                if fetched_dt > finished_dt:
+                    raise BundleIntegrityError(f"item {item_id} fetched_at is after manifest finished_at")
                 if row.get("published_at") is not None:
-                    _parse_manifest_utc(row.get("published_at"), f"item {item_id} published_at")
+                    published_dt = _parse_manifest_utc(row.get("published_at"), f"item {item_id} published_at")
+                    _require_taipei_convertible(published_dt, f"item {item_id} published_at")
+                    if published_dt > fetched_dt:
+                        raise BundleIntegrityError(f"item {item_id} published_at is after fetched_at")
                 record = json.loads(raw.read(item["raw_path"]))
                 if not isinstance(record, dict):
                     raise BundleIntegrityError(f"raw record must be an object: {item_id}")

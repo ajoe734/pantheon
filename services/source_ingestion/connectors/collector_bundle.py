@@ -331,6 +331,15 @@ def _utc(value: Any, field_name: str, *, allow_rfc2822: bool = False) -> datetim
         raise SourceEvidenceError(f"collector bundle {field_name} is out of UTC range: {text!r}") from exc
 
 
+def _taipei_date(value: datetime, field_name: str) -> date:
+    try:
+        return value.astimezone(_TAIPEI_TZ).date()
+    except (ValueError, OverflowError) as exc:
+        raise SourceEvidenceError(
+            f"collector bundle {field_name} is out of Asia/Taipei range: {value.isoformat()!r}"
+        ) from exc
+
+
 def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -2276,7 +2285,7 @@ def verify_bundle(
     finished_at = _utc(manifest.get("finished_at"), "finished_at")
     if finished_at != _utc(entry.get("finished_at"), "index finished_at"):
         raise SourceEvidenceError("collector bundle finished_at does not match its index entry")
-    _utc(manifest.get("started_at"), "started_at")
+    started_at = _utc(manifest.get("started_at"), "started_at")
     for required in ("terms_ref", "robots_decision", "collector_version", "fetch_policy_hash"):
         if not str(manifest.get(required) or "").strip():
             raise SourceEvidenceError(f"collector bundle manifest.{required} is required")
@@ -2293,6 +2302,17 @@ def verify_bundle(
     if run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
         if not _is_valid_component_run_id(run_id):
             raise SourceEvidenceError(f"collector bundle component run_id is invalid: {run_id!r}")
+        if status != "complete":
+            raise SourceEvidenceError(
+                f"collector bundle volume components must have status 'complete', got {status!r}"
+            )
+        if finished_at < started_at:
+            raise SourceEvidenceError(
+                f"collector bundle finished_at ({manifest.get('finished_at')!r}) is earlier than "
+                f"started_at ({manifest.get('started_at')!r})"
+            )
+        _taipei_date(started_at, "started_at")
+        _taipei_date(finished_at, "finished_at")
         # These fields are also used without reading the raw file (capacity, cache completion).
         for item_id, item in manifest_items.items():
             size = item.get("bytes")  # required: room for a missing size must not be reserved as zero
@@ -2330,6 +2350,15 @@ def verify_bundle(
             if str(row["id"]) != (
                     f"twse-volume-component-{row.get('trade_date')}-{row.get('symbol')}-{row.get('category')}"):
                 raise SourceEvidenceError(f"collector bundle row differs from its item id: {row['id']}")
+            row_fetched = _utc(row.get("fetched_at"), f"item {row['id']} fetched_at")
+            _taipei_date(row_fetched, f"item {row['id']} fetched_at")
+            if row_fetched > finished_at:
+                raise SourceEvidenceError(
+                    f"collector bundle item {row['id']} fetched_at is after manifest finished_at"
+                )
+            if row.get("published_at"):
+                row_pub = _utc(row.get("published_at"), f"item {row['id']} published_at", allow_rfc2822=True)
+                _taipei_date(row_pub, f"item {row['id']} published_at")
 
     if priority_codes:
         codes = {str(c).strip().upper() for c in priority_codes if str(c).strip()}
@@ -4020,6 +4049,8 @@ class CollectorBundleAdapter:
                                 published = _utc(stated, "published_at", allow_rfc2822=True) if stated else fetched
                                 self._market_event_time(str(row["id"]), row, stated, published, fetched)
                         except MarketTimeEvidenceError as exc:
+                            if is_component_entry:
+                                raise
                             rejection = self._record_market_rejection(metadata_bundle, exc)
                             rejected.append(rejection)
                             rejected_keys.add(key)
@@ -5358,7 +5389,7 @@ class CollectorBundleAdapter:
             raise MarketTimeEvidenceError("market_price_fetched_before_session_close", item_id,
                                           f"was fetched before {_iso(session_close)}")
         if published_raw:
-            if published_at.astimezone(_TAIPEI_TZ).date() != trade_date:
+            if _taipei_date(published_at, f"item {item_id} published_at") != trade_date:
                 raise SourceEvidenceError(
                     f"collector item {item_id} published_at is not on its trade_date {trade_date.isoformat()}"
                 )
@@ -5370,7 +5401,7 @@ class CollectorBundleAdapter:
             if event_time < session_close:
                 raise MarketTimeEvidenceError("market_price_published_before_session_close", item_id,
                                               "has a publish time before the session close")
-            if event_time > fetched_at and fetched_at.astimezone(_TAIPEI_TZ).date() == trade_date:
+            if event_time > fetched_at and _taipei_date(fetched_at, f"item {item_id} fetched_at") == trade_date:
                 # The collector uses a conventional 14:30 publication label even when
                 # the exchange supplied the close earlier. Observation is the conservative
                 # event bound; availability remains the original fetch timestamp.
@@ -5379,7 +5410,7 @@ class CollectorBundleAdapter:
             # Index / breadth / flow rows: same principle as prices. A row fetched on its own
             # trade date at or after the session close is bounded by the fetch time; one
             # fetched earlier is not final and is refused as that single item.
-            if fetched_at.astimezone(_TAIPEI_TZ).date() == trade_date and fetched_at >= session_close:
+            if _taipei_date(fetched_at, f"item {item_id} fetched_at") == trade_date and fetched_at >= session_close:
                 return fetched_at
             raise MarketTimeEvidenceError(
                 "market_row_not_final", item_id,
@@ -6324,6 +6355,10 @@ class CollectorBundleAdapter:
         A replayed bundle does not move the cursor, so it is recorded before its first page too: the
         acknowledgement of the page that stores its last row removes it.
         """
+        if bundle.status != "complete":
+            raise SourceEvidenceError(
+                f"collector bundle volume components must have status 'complete', got {bundle.status!r}"
+            )
         _, sym_status = _parse_intraday_symbol_list()
         if sym_status == "invalid" or (sym_status == "unavailable" and defer_unavailable):
             deferred_now = self._deferred_components()
@@ -6411,15 +6446,23 @@ class CollectorBundleAdapter:
         if hold.claimed:
             return None  # one bundle's rows per pull, so the next one is judged against what is stored
         usage = volume_components_usage(self._raw_root())
-        needed_bytes = sum(
-            max(
-                VOLUME_COMPONENTS_ROW_RESERVE_BYTES,
-                4 * int((view.manifest_items.get(str(row["id"]).strip()) or {}).get("bytes") or 0) + 4096,
-            )
-            for row in rows
+        manifest_envelope_bytes = sum(
+            len(str(view.manifest.get(k) or "").encode("utf-8"))
+            for k in ("attribution", "terms_ref", "robots_decision", "collector_version", "fetch_policy_hash")
         )
+        needed_bytes = 0
+        for row in rows:
+            item_raw_bytes = int((view.manifest_items.get(str(row["id"]).strip()) or {}).get("bytes") or 0)
+            row_json_bytes = len(
+                json.dumps(dict(row), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+            needed_bytes += max(
+                VOLUME_COMPONENTS_ROW_RESERVE_BYTES,
+                4 * item_raw_bytes + 4096,
+                4 * row_json_bytes + 2 * manifest_envelope_bytes + item_raw_bytes + 8192,
+            )
         # The cache manifest is rewritten whole beside the old one, whatever the number of new rows.
-        needed_bytes += len(self._cache_manifest_text(view, rows).encode()) + VOLUME_COMPONENTS_TEMP_RESERVE_BYTES
+        needed_bytes += len(self._cache_manifest_text(view, rows).encode("utf-8")) + VOLUME_COMPONENTS_TEMP_RESERVE_BYTES
         if page_cap and page_cap > 0:
             first = max(first_page_cap or page_cap, 1)
             chunks = [rows[:first], *(rows[i:i + page_cap] for i in range(first, len(rows), page_cap))]
@@ -6789,6 +6832,10 @@ class CollectorBundleAdapter:
 
     def _write_raw(self, plan: Sequence[tuple[VerifiedBundle, Mapping[str, Any]]], records: Sequence[SourceRecord]) -> None:
         for bundle, _ in plan:
+            if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX) and bundle.status != "complete":
+                raise SourceEvidenceError(
+                    f"collector bundle volume components must have status 'complete', got {bundle.status!r}"
+                )
             if self._is_empty_component_bundle(bundle):
                 continue  # nothing to store: no empty receipt directory to accumulate
             target = self._raw_bundle_path(bundle)

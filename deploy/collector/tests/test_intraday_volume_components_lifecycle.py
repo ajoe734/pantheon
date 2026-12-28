@@ -1456,3 +1456,172 @@ def test_manual_multiday_component_bundle_packs_verifies_and_prunes_cleanly(tmp_
     result = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
     assert result.removed == [bundle] and result.damaged == []
     assert not bundle.exists()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("published_at", "9999-12-31T20:00:00Z"),
+    ("fetched_at", "9999-12-31T20:00:00Z"),
+    ("published_at", "2026-12-22T10:05:00Z"),  # after fetched_at
+    ("fetched_at", "2026-12-22T10:05:00Z"),    # after finished_at
+])
+def test_collector_rejects_taipei_overflow_and_inverted_item_timestamps(tmp_path, test_hasher, field, value):
+    from collector_stack.bundle import BundleIntegrityError, sha256_hex, verify_component_bundle_directory
+
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    index_path = host / "bundles" / "index.json"
+    index_before = index_path.read_bytes()
+    ledger_path = host / "state" / "same-day-close" / "volume-components.json"
+    ledger_path.unlink()
+
+    items_path = bundle / "items.jsonl"
+    rows = [json.loads(line) for line in items_path.read_text(encoding="utf-8").splitlines()]
+    rows[0][field] = value
+    new_items_text = "\n".join(json.dumps(r, sort_keys=True, ensure_ascii=False) for r in rows) + "\n"
+    items_path.write_text(new_items_text, encoding="utf-8")
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["items_sha256"] = sha256_hex(new_items_text.encode("utf-8"))
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(BundleIntegrityError):
+        verify_component_bundle_directory(bundle)
+    assert capture(runner, "18:20") == "failed:BundleIntegrityError"
+    assert index_path.read_bytes() == index_before
+    assert not ledger_path.exists()
+    pack_res = pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                            now=at("18:00", "2027-02-01"))
+    assert pack_res.packed_count == 0 and pack_res.failed_count == 1
+    assert "BundleIntegrityError" in pack_res.failures[0]["error"]
+    prune_res = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
+    assert prune_res.removed == [] and bundle.is_dir()
+
+
+def test_unfinished_manual_publish_recovers_on_same_id_and_scheduled_ticks_without_refetch_or_clearing_refusal(
+    tmp_path, test_hasher, monkeypatch
+):
+    from collector_stack.bundle import PUBLISHING_MARKER
+
+    day2 = "2026-12-23"
+    manual_id = "volume-components-20261222T100000Z"
+
+    # Case A: same-ID restart recovery on multi-day manual bundle (default timestamp format).
+    transport_a = transport_with()
+    for category in CATEGORIES:
+        transport_a.register(component_url(category, day2),
+                             json.dumps(report_payload(category, day=day2), ensure_ascii=False))
+    host_a, _, runner_a = setup(tmp_path / "case_a", test_hasher, transport_a)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            runner_a.run_volume_components(
+                run_id=manual_id, dates=[DAY, day2], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"),
+            )
+    (bundle_a,) = bundle_dirs(host_a)
+    assert (bundle_a / "manifest.json").is_file() and (bundle_a / PUBLISHING_MARKER).is_file()
+    assert not (host_a / "bundles" / "index.json").exists()
+    calls_a = len(transport_a.calls)
+    files_a = {p: p.read_bytes() for p in bundle_a.rglob("*") if p.is_file() and p.name != PUBLISHING_MARKER}
+
+    # Unfinished .publishing bundle must not be packed or pruned.
+    pack_unfin = pack_bundles(host_a, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                              now=at("18:00", "2027-02-01"))
+    assert pack_unfin.packed_count == 0 and pack_unfin.failed_count == 1
+    assert prune_bundles(host_a, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02")).removed == []
+    assert bundle_a.is_dir() and (bundle_a / PUBLISHING_MARKER).is_file()
+
+    restarted_a = make_runner(host_a, transport_a, test_hasher)
+    recovered_a = restarted_a.run_volume_components(
+        run_id=manual_id, dates=[DAY, day2], symbols_filter=SYMBOLS,
+        started_at=at("18:10"), finished_at=at("18:10"),
+    )
+    assert recovered_a.status == "complete" and recovered_a.run_id == manual_id
+    assert len(transport_a.calls) == calls_a
+    assert index(host_a) == [manual_id]
+    assert not (bundle_a / PUBLISHING_MARKER).exists()
+    assert {p: p.read_bytes() for p in bundle_a.rglob("*") if p.is_file()} == files_a
+    ledger_a = host_a / "state" / "same-day-close" / "volume-components.json"
+    assert not ledger_a.exists()
+
+    with pytest.raises(CollectorConfigError, match="not overwritten"):
+        restarted_a.run_volume_components(
+            run_id=manual_id, dates=[DAY, day2], symbols_filter=SYMBOLS,
+            started_at=at("18:20"), finished_at=at("18:20"),
+        )
+    pack_ok = pack_bundles(host_a, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                           now=at("18:00", "2027-02-01"))
+    assert pack_ok.packed_count == 1 and pack_ok.failed_count == 0
+    prune_ok = prune_bundles(host_a, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
+    assert prune_ok.removed == [bundle_a] and prune_ok.damaged == []
+
+    # Case B: same-day and next-day scheduled capture recover manual index without marking daily ledger.
+    transport_b = transport_with()
+    for category in CATEGORIES:
+        transport_b.register(component_url(category, day2),
+                             json.dumps(report_payload(category, day=day2), ensure_ascii=False))
+    host_b, _, runner_b = setup(tmp_path / "case_b", test_hasher, transport_b)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            runner_b.run_volume_components(
+                run_id=manual_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"),
+            )
+    (bundle_b,) = bundle_dirs(host_b)
+    files_b = {p: p.read_bytes() for p in bundle_b.rglob("*") if p.is_file() and p.name != PUBLISHING_MARKER}
+    restarted_b = make_runner(host_b, transport_b, test_hasher)
+    assert capture(restarted_b, "18:20", DAY) == "captured"
+    assert capture(restarted_b, "18:00", day2) == "captured"
+    assert index(host_b) == [manual_id, f"volume-components-{DAY}", f"volume-components-{day2}"]
+    assert not (bundle_b / PUBLISHING_MARKER).exists()
+    assert {p: p.read_bytes() for p in bundle_b.rglob("*") if p.is_file()} == files_b
+    assert len(transport_b.calls) == 12  # 4 initial manual + 4 daily DAY + 4 daily day2 (no refetch)
+
+    # Case C: newer 429 refusal stays intact when recovering manual bundle; corrupt manual bundle kept.
+    transport_c = transport_with()
+    host_c, _, runner_c = setup(tmp_path / "case_c", test_hasher, transport_c)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            runner_c.run_volume_components(
+                run_id=manual_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"),
+            )
+    transport_c.register(component_url("intraday_odd"), "slow down", http_status=429,
+                         headers={"Retry-After": "259200"})
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(FetchAccessBlockedError):
+            runner_c.run_volume_components(
+                run_id="volume-components-refusal", dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:05"), finished_at=at("18:05"),
+            )
+    refused = runner_c.state_store.get_source_state(KEY, now=at("18:06")).to_dict()
+    assert refused["paused"] is True and refused["last_blocked_at"] == "2026-12-22T10:05:00Z"
+
+    calls_c = len(transport_c.calls)
+    recovered_c = make_runner(host_c, transport_c, test_hasher).run_volume_components(
+        run_id=manual_id, dates=[DAY], symbols_filter=SYMBOLS,
+        started_at=at("18:20"), finished_at=at("18:20"),
+    )
+    assert recovered_c.status == "complete" and index(host_c) == [manual_id]
+    assert len(transport_c.calls) == calls_c
+    assert runner_c.state_store.get_source_state(KEY, now=at("18:21")).to_dict() == refused
+    assert not (host_c / "state" / "same-day-close" / "volume-components.json").exists()
+
+    # Case D: damaged unfinished manual bundle is kept unindexed while daily capture still succeeds.
+    host_d, transport_d, runner_d = setup(tmp_path / "case_d", test_hasher)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            runner_d.run_volume_components(
+                run_id=manual_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"),
+            )
+    (bundle_d,) = bundle_dirs(host_d)
+    (bundle_d / "manifest.json").write_text("{", encoding="utf-8")
+    assert capture(make_runner(host_d, transport_d, test_hasher), "18:20", DAY) == "captured"
+    assert index(host_d) == [f"volume-components-{DAY}"]
+    assert bundle_d.is_dir() and (bundle_d / PUBLISHING_MARKER).is_file()

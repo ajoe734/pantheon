@@ -106,6 +106,9 @@ VOLUME_COMPONENTS_SOURCE = "collector-tw-twse-price-history"
 VOLUME_COMPONENTS_RUN_PREFIX = "volume-components-"
 VOLUME_COMPONENTS_RUN_ID_MAX_LEN = 44  # 600 compact cursors <= 40,814 B <= 40 KiB deferred queue cap
 _VOLUME_COMPONENTS_RUN_ID_RE = re.compile(r"^volume-components-[A-Za-z0-9._-]+$")
+_DAILY_VOLUME_COMPONENTS_RUN_ID_RE = re.compile(
+    rf"^{re.escape(VOLUME_COMPONENTS_RUN_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}$"
+)
 
 
 def validate_volume_component_run_id(run_id: Any) -> str:
@@ -612,7 +615,7 @@ class CollectorRunner:
         host status are not updated.
         """
         validate_volume_component_run_id(run_id)
-        if re.fullmatch(rf"{VOLUME_COMPONENTS_RUN_PREFIX}\d{{4}}-\d{{2}}-\d{{2}}", run_id):
+        if _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id):
             raise CollectorConfigError(f"run_id {run_id!r} is reserved for the scheduled daily run")
         entered = time.monotonic()  # ``finished_at`` is stamped now; scans and requests come after it
         with _volume_components_lock(self.root_dir):
@@ -648,8 +651,29 @@ class CollectorRunner:
         validate_volume_component_run_id(run_id)
         started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
-        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso)
+        policy = self.config.get_source(VOLUME_COMPONENTS_SOURCE)
         now = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
+        # Read state first so corrupt collector-state.json fails closed before any disk or index write.
+        state = self.state_store.get_source_state(
+            VOLUME_COMPONENTS_SOURCE, current_policy_hash=policy.policy_hash, now=now)
+        self.state_store.get_source_state(
+            VOLUME_COMPONENTS_STATE_KEY, current_policy_hash=policy.policy_hash, now=now)
+        _remove_unpublished_component_bundles(self.root_dir)
+        source_dir = self.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
+        if _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id) is None:
+            indexed = _indexed_component_runs(self.root_dir) or set()
+            matching = [p for p in sorted(source_dir.glob(f"*/{glob.escape(run_id)}")) if p.is_dir()]
+            if len(matching) > 1:
+                raise BundleIntegrityError(f"multiple volume component bundle directories for {run_id}")
+            if len(matching) == 1 and _is_unfinished_manual_bundle(matching[0], indexed):
+                written = _finish_verified_volume_bundle(self, run_id, expected_trade_date=None)
+                _recover_unfinished_manual_volume_bundles(self)
+                assert written is not None
+                return RunOutcome(
+                    source_id=policy.source_id, run_id=run_id, status="complete", bundle=written, state=state,
+                )
+            _recover_unfinished_manual_volume_bundles(self)
+        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso)
         refusals = self.state_store.get_source_state(
             VOLUME_COMPONENTS_STATE_KEY, current_policy_hash=policy.policy_hash, now=now)
         if refusals.paused:
@@ -661,8 +685,6 @@ class CollectorRunner:
         if refused_at and datetime.fromisoformat(
                 refused_at.replace("Z", "+00:00")).astimezone(TAIPEI).date() == now.astimezone(TAIPEI).date():
             raise SourcePausedError("volume components were refused today; no further request until tomorrow")
-        _remove_unpublished_component_bundles(self.root_dir)
-        source_dir = self.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
         if any(source_dir.glob(f"*/{glob.escape(run_id)}")):
             raise CollectorConfigError(f"volume components run_id {run_id!r} is already stored; not overwritten")
         days = list(dict.fromkeys(dates))
@@ -1358,38 +1380,99 @@ def _verify_daily_component_bundle(
     )
 
 
+def _is_unfinished_manual_bundle(bundle_dir: Path, indexed: set[tuple[str, str]]) -> bool:
+    return (
+        bundle_dir.is_dir()
+        and _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(bundle_dir.name) is None
+        and (bundle_dir / "manifest.json").is_file()
+        and ((bundle_dir / PUBLISHING_MARKER).is_file() or (bundle_dir.parent.name, bundle_dir.name) not in indexed)
+    )
+
+
+def _finish_verified_volume_bundle(
+    runner: CollectorRunner, run_id: str, *, expected_trade_date: str | None
+) -> WrittenBundle | None:
+    """Verify and finish indexing an existing component bundle without a request.
+
+    The caller holds the publish lock. A damaged bundle raises and is left as evidence.
+    """
+    index_path = runner.bundle_writer.bundles_dir / "index.json"
+    candidates = [
+        p for p in sorted((runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE).glob(f"*/{glob.escape(run_id)}"))
+        if p.is_dir()
+    ]
+    if len(candidates) > 1:
+        raise BundleIntegrityError(f"multiple volume component bundle directories for {run_id}")
+    if not candidates:
+        return None
+    bundle_dir = candidates[0]
+    manifest = verify_component_bundle_directory(
+        bundle_dir,
+        expected_source_id=VOLUME_COMPONENTS_SOURCE,
+        expected_run_id=run_id,
+        expected_trade_date=expected_trade_date,
+        index_path=index_path,
+        allow_publishing=True,
+    )
+    finished_dt = _parse_manifest_utc(manifest["finished_at"], "finished_at")
+    runner.bundle_writer._update_index(
+        source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
+        finished_at=manifest["finished_at"], status=manifest["status"],
+        bundle_sha256=manifest["bundle_sha256"],
+    )
+    (bundle_dir / PUBLISHING_MARKER).unlink(missing_ok=True)
+    with runner.state_store.transaction():
+        state = runner.state_store.get_source_state(
+            VOLUME_COMPONENTS_STATE_KEY,
+            current_policy_hash=manifest["fetch_policy_hash"],
+            now=finished_dt,
+        )
+        # Never clear a newer refusal, pause, or outcome recorded at/after this publish.
+        if (
+            not state.paused
+            and (not state.last_run_at or _utc(state.last_run_at) < finished_dt)
+            and (not state.last_blocked_at or _utc(state.last_blocked_at) < finished_dt)
+        ):
+            runner.state_store.record_run_outcome(
+                source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=manifest["finished_at"],
+                policy_hash=manifest["fetch_policy_hash"], block_reason=None)
+    return WrittenBundle(
+        source_id=VOLUME_COMPONENTS_SOURCE,
+        date=bundle_dir.parent.name,
+        run_id=run_id,
+        bundle_dir=bundle_dir,
+        manifest_path=bundle_dir / "manifest.json",
+        items_path=bundle_dir / "items.jsonl",
+        manifest=manifest,
+    )
+
+
 def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str) -> bool:
     """Finish an interrupted publish without a request. True when a verified bundle of this run exists.
 
     The caller holds the publish lock. A damaged published bundle raises and is left as evidence.
     """
     _remove_unpublished_component_bundles(runner.root_dir)
-    index_path = runner.bundle_writer.bundles_dir / "index.json"
-    candidates = sorted((runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE).glob(f"*/{run_id}"))
-    if len(candidates) > 1:
-        raise BundleIntegrityError(f"multiple volume component bundle directories for {run_id}")
-    validated: list[tuple[Path, dict[str, Any], datetime]] = []
-    for bundle_dir in candidates:
-        manifest = _verify_daily_component_bundle(bundle_dir, run_id, trade_date, index_path=index_path)
-        finished_dt = _parse_manifest_utc(manifest["finished_at"], "finished_at")
-        validated.append((bundle_dir, manifest, finished_dt))
-    for bundle_dir, manifest, finished_dt in validated:
-        runner.bundle_writer._update_index(
-            source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
-            finished_at=manifest["finished_at"], status=manifest["status"],
-            bundle_sha256=manifest["bundle_sha256"],
-        )
-        (bundle_dir / PUBLISHING_MARKER).unlink(missing_ok=True)
-        with runner.state_store.transaction():
-            state = runner.state_store.get_source_state(
-                VOLUME_COMPONENTS_STATE_KEY, now=finished_dt)
-            # A refusal or pause recorded after this publish stays: finishing old work is not a new success.
-            if (not state.last_run_at or _utc(state.last_run_at) <= finished_dt) and (
-                    not state.last_blocked_at or _utc(state.last_blocked_at) <= finished_dt):
-                runner.state_store.record_run_outcome(
-                    source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=manifest["finished_at"],
-                    policy_hash=manifest["fetch_policy_hash"], block_reason=None)
-    return bool(validated)
+    return _finish_verified_volume_bundle(runner, run_id, expected_trade_date=trade_date) is not None
+
+
+def _recover_unfinished_manual_volume_bundles(runner: CollectorRunner) -> list[WrittenBundle]:
+    """Index verified unfinished manual component bundles without refetching or marking the daily ledger."""
+    _remove_unpublished_component_bundles(runner.root_dir)
+    indexed = _indexed_component_runs(runner.root_dir) or set()
+    recovered: list[WrittenBundle] = []
+    source_dir = runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
+    for bundle_dir in sorted(source_dir.glob(f"*/{VOLUME_COMPONENTS_RUN_PREFIX}*")):
+        if not _is_unfinished_manual_bundle(bundle_dir, indexed):
+            continue
+        try:
+            finished = _finish_verified_volume_bundle(runner, bundle_dir.name, expected_trade_date=None)
+            if finished is not None:
+                recovered.append(finished)
+                indexed.add((finished.date, finished.run_id))
+        except (OSError, BundleIntegrityError) as exc:
+            logger.error("unfinished manual volume components bundle not recovered: %s: %s", bundle_dir, exc)
+    return recovered
 
 
 def _recover_earlier_volume_bundles(runner: CollectorRunner, trade_date: str) -> None:
@@ -1467,6 +1550,7 @@ def _capture_volume_components_locked(
         snapshot["last_attempt_at"] = utc_iso(now)
         runner.state_store.record_close_capture(key, snapshot)
 
+    _recover_unfinished_manual_volume_bundles(runner)
     if trade_date in _load(ledger):
         return done("already_captured", "captured", None)
 

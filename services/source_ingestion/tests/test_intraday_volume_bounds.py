@@ -2867,3 +2867,210 @@ def test_component_manifest_timeout_over_budget_isolates_across_turns_advances_p
     assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
     settled = _deliver(adapter, root, cursor=cur, run="settled-slow-fixed")
     assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+# ---- 8410bcbd9d regressions: non-complete status, metadata bloat, Taipei overflow / started_at ----
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("case", ["partial_with_items", "partial_empty_zero_cap", "paused"])
+def test_non_complete_component_bundles_are_rejected_isolated_and_replay_once_when_fixed(
+    tmp_path, monkeypatch, cadence, case
+):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    price = _deliver(adapter, root, run="price-1")
+    cursor = price.next_cursor
+
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+    run_id = "volume-components-2026-12-22"
+    bad_status = "paused" if case == "paused" else "partial"
+    bad_items = [] if case == "partial_empty_zero_cap" else _items()
+    if case == "partial_empty_zero_cap":
+        monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+    written = writer.write_bundle(
+        policy=policy, run_id=run_id, items=bad_items, status=bad_status,
+        paused_reason="http_429" if bad_status == "paused" else None,
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    _host_status(host)
+
+    # Direct verification, admission and raw write all reject non-complete component bundles.
+    bad_entry = {
+        "source_id": source, "date": written.date, "run_id": run_id,
+        "finished_at": "2026-12-22T10:01:00Z", "status": bad_status,
+        "bundle_sha256": written.manifest["bundle_sha256"],
+    }
+    with pytest.raises(SourceEvidenceError, match="complete"):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host), expected_source_id=source, entry=bad_entry,
+        )
+    fake_bundle = collector_bundle.VerifiedBundle(
+        source_id=source, date=written.date, run_id=run_id,
+        finished_at=datetime(2026, 12, 22, 10, 1, tzinfo=timezone.utc),
+        manifest=written.manifest, items=(), manifest_items={}, raw_bytes={},
+        cursor=f"2026-12-22T10:01:00Z#{run_id}",
+    )
+    hold = collector_bundle._ComponentsHold()
+    try:
+        with pytest.raises(SourceEvidenceError, match="complete"):
+            adapter._components_to_store(fake_bundle, hold, transport=LocalDirectoryBundleTransport(host))
+        with pytest.raises(SourceEvidenceError, match="complete"):
+            adapter._write_raw([(fake_bundle, {})], ())
+    finally:
+        hold.close()
+
+    _publish_price_again(host)
+    cur = cursor
+    results = []
+    for i in range(3):
+        res = _deliver(adapter, root, cursor=cur, run=f"bad-status-{i}")
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith(f"{PRICE_RUN}-later"), [r.next_cursor for r in results]
+    assert not _stored(root) and not _cache_dirs(root)
+    assert any(r.records for r in results)
+    for res in results:
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+        assert not res.no_new_data
+
+    # Replace with a valid complete bundle on host and restore normal bundle cap; replays once.
+    import shutil
+    shutil.rmtree(written.bundle_dir)
+    if case == "partial_empty_zero_cap":
+        monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BUNDLES", 1500)
+    writer.write_bundle(
+        policy=policy, run_id=run_id, items=_items(), status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+    replayed = _deliver(adapter, root, cursor=cur, run="replay-complete")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert _basis(root, "2330")[0] == "pass"
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=cur, run="settled-complete")
+    assert not settled.records and settled.no_new_data
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("bloat", ["metrics", "title"])
+def test_bloated_component_metadata_is_refused_before_write_while_prices_flow(
+    tmp_path, monkeypatch, cadence, bloat
+):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-1").next_cursor
+
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+    bloated_items = []
+    for item in _items():
+        if bloat == "metrics":
+            bloated_items.append(replace(item, metrics={"note": "a" * 32000}))
+        else:
+            bloated_items.append(replace(item, extra_fields={**item.extra_fields, "title": "x" * 32000}))
+    written = writer.write_bundle(
+        policy=policy, run_id="volume-components-2026-12-22", items=bloated_items, status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    bundle_mod.verify_component_bundle_directory(written.bundle_dir)
+    _host_status(host)
+    _publish_price_again(host)
+
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 300_000)
+    res = _deliver(adapter, root, cursor=cursor, run="bloat-refused")
+    assert res.records
+    assert res.next_cursor and res.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert not _stored(root) and not _cache_dirs(root)
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= 300_000
+    assert res.observed["health_state"] == "degraded", res.observed
+    assert "collector_volume_components_capacity_full:1" in res.observed["reasons"], res.observed
+
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 2_000_000)
+    replayed = _deliver(adapter, root, cursor=res.next_cursor, run="bloat-replay")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert (_cache_dirs(root)[0] / "persisted_boundary.json").is_file()
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= 2_000_000
+    settled = _deliver(adapter, root, cursor=res.next_cursor, run="bloat-settled")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("case", ["published_at_taipei_overflow", "started_after_finished"])
+def test_component_taipei_overflow_and_started_after_finished_isolate_and_recover(
+    tmp_path, monkeypatch, cadence, case
+):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-1").next_cursor
+
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+    run_id = "volume-components-2026-12-22"
+    if case == "published_at_taipei_overflow":
+        bad_items = [replace(item, published_at="9999-12-31T20:00:00Z") for item in _items()]
+        written = writer.write_bundle(
+            policy=policy, run_id=run_id, items=bad_items, status="complete",
+            started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+        )
+        with pytest.raises(SourceEvidenceError, match="Asia/Taipei"):
+            adapter._market_event_time(
+                "twse-volume-component-2026-12-22-2330-intraday_odd",
+                {"trade_date": DEC22, "dataset": "tw_price_daily_volume_components"},
+                "9999-12-31T20:00:00Z",
+                datetime(9999, 12, 31, 20, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc),
+            )
+    else:
+        written = writer.write_bundle(
+            policy=policy, run_id=run_id, items=_items(), status="complete",
+            started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+        )
+        manifest = json.loads(written.manifest_path.read_text(encoding="utf-8"))
+        manifest["started_at"] = "2027-12-22T10:00:00Z"
+        written.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(bundle_mod.BundleIntegrityError):
+        bundle_mod.verify_component_bundle_directory(written.bundle_dir)
+
+    _host_status(host)
+    _publish_price_again(host)
+    res = _deliver(adapter, root, cursor=cursor, run="bad-time")
+    assert res.records
+    assert res.next_cursor and res.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert not _stored(root) and not _cache_dirs(root)
+    assert res.observed["health_state"] == "degraded", res.observed
+    assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+
+    import shutil
+    shutil.rmtree(written.bundle_dir)
+    writer.write_bundle(
+        policy=policy, run_id=run_id, items=_items(), status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+    replayed = _deliver(adapter, root, cursor=res.next_cursor, run="replay-time-fixed")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert _basis(root, "2330")[0] == "pass"
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=res.next_cursor, run="settled-time-fixed")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
