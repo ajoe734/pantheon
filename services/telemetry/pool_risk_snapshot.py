@@ -1067,6 +1067,7 @@ LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
 ACCOUNT_UNVERIFIED_KEY = "_pool_risk_account_unverified"  # ACCOUNT_KEY came from an unordered legacy write
 MEASUREMENT_UNVERIFIED = "pre_upgrade_measurement_order_unproven"
 PRECLOSE_READS_KEY = "_pool_risk_preclose_reads"  # latest account read per day that wrote no close row
+PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
 _MAX_PRECLOSE_READ_DAYS = 64
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
@@ -2164,7 +2165,6 @@ def _build_verified_replay_plan(
     binding_account_by_day: dict[str, dict[str, dict[str, Any]]] = {}
     account_reads: dict[tuple[str, str], list[tuple[float, float]]] = {}
     account_obs_by_day: dict[tuple[str, str], Any] = {}
-    day_event_counts: dict[str, int] = {}
     close_reads: dict[tuple[str, str], set[tuple[float, float]]] = {}
     close_event_days: set[tuple[str, str]] = set()
     close_policies: dict[tuple[str, str], set[str]] = {}
@@ -2216,7 +2216,6 @@ def _build_verified_replay_plan(
         ev_type = str(ev.get("event_type") or "")
         if not bid or obs_iso is None:
             continue
-        day_event_counts[obs_iso] = day_event_counts.get(obs_iso, 0) + 1
         closes_own_day = _taipei_day_after_close(created_at) == obs_day
         if closes_own_day and ev_type in ("runtime_state_snapshot", "heartbeat"):
             close_event_days.add((bid, obs_iso))
@@ -2226,6 +2225,8 @@ def _build_verified_replay_plan(
             close_policies.setdefault((bid, closed_day.isoformat()), set()).add(
                 json.dumps(closed_policy, sort_keys=True, default=str)
             )
+        elif closes_own_day:
+            close_policies.setdefault((bid, obs_iso), set()).add("")  # a close without policy facts
         if sim_active_bid is None:
             sim_active_bid = bid
         elif bid != sim_active_bid:
@@ -2772,7 +2773,6 @@ def _build_verified_replay_plan(
         "binding_account_by_day": binding_account_by_day,
         "account_reads": account_reads,
         "account_obs_by_day": account_obs_by_day,
-        "day_event_counts": day_event_counts,
         "close_reads": close_reads,
         "close_event_days": close_event_days,
         "close_policies": close_policies,
@@ -2872,11 +2872,15 @@ def _remember_preclose_read(
         return False
     reads = dict(current.get(PRECLOSE_READS_KEY) or {})
     held = reads.get(day.isoformat())
-    if held is not None and "cash" in held and (
-        (held["initial_cash"], held["cash"]) == pair  # a resend of the same value writes nothing
-        or _ts_compare(observed, held.get("observed_at")) != 1
-    ):
-        return False
+    confirmed = dict(current.get(PRECLOSE_CONFIRMED_KEY) or {})
+    if held is not None and "cash" in held:
+        if _ts_compare(observed, _preclose_read_at(current, day.isoformat())) != 1:
+            return False
+        if (held["initial_cash"], held["cash"]) == pair:
+            # A newer read of the same value: only its time moves, so an older read cannot pass it.
+            confirmed[day.isoformat()] = observed
+            current[PRECLOSE_CONFIRMED_KEY] = {d: confirmed[d] for d in sorted(confirmed)[-_MAX_PRECLOSE_READ_DAYS:]}
+            return True
     latest = current.get(ACCOUNT_OBSERVED_AT_KEY)
     if _taipei_date(latest) == day and _ts_compare(observed, latest) == -1:
         return False
@@ -2885,7 +2889,15 @@ def _remember_preclose_read(
         "initial_cash": pair[0], "cash": pair[1], "fill_count": fills, "observed_at": observed,
     }
     current[PRECLOSE_READS_KEY] = {d: reads[d] for d in sorted(reads)[-_MAX_PRECLOSE_READ_DAYS:]}
+    if confirmed.pop(day.isoformat(), None) is not None:
+        current[PRECLOSE_CONFIRMED_KEY] = confirmed
     return True
+
+
+def _preclose_read_at(current: Mapping[str, Any], day_iso: str) -> Any:
+    """When the held pre-close value of ``day_iso`` was last read."""
+    confirmed = (current.get(PRECLOSE_CONFIRMED_KEY) or {}).get(day_iso)
+    return confirmed or ((current.get(PRECLOSE_READS_KEY) or {}).get(day_iso) or {}).get("observed_at")
 
 
 def _note_close_without_account(current: dict[str, Any], day_iso: str, closed_at: Any) -> None:
@@ -2906,27 +2918,49 @@ def _refuse_row(row: dict[str, Any], other_cash: float) -> bool:
     return True
 
 
-def _refuse_preclose_closes(current: Mapping[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> bool:
-    """Refuse a day that was read before its close and by no read after it.
+def _refuse_preclose_closes(
+    current: Mapping[str, Any], rows: Sequence[dict[str, Any]], pool_str: str, holidays: set[date]
+) -> bool:
+    """Refuse a day that was read before its close and by no read after it, and every row carrying it.
 
     Account-only heartbeats are outside the event inventory, so such a day's close value cannot be
     proven. The verdict depends only on which reads the day had, never on their arrival order.
     """
     reads = current.get(PRECLOSE_READS_KEY) or {}
+    measured = sorted(
+        (
+            row for row in rows
+            if str(row.get("pool_id") or "").strip() == pool_str
+            and int(row.get("_rank", 0)) == 1
+            and row.get("equity_basis") == "flat_cash_ledger"
+        ),
+        key=lambda r: str(r.get("as_of") or ""),
+    )
+    by_day: dict[str, dict[str, Any]] = {}
     changed = False
-    for row in rows:
-        read = reads.get(row.get("as_of")) or {}
-        if (
-            "cash" not in read
-            or str(row.get("pool_id") or "").strip() != pool_str
-            or int(row.get("_rank", 0)) != 1
-            or row.get("equity_basis") != "flat_cash_ledger"
-        ):
+    for row in measured:
+        day_iso = str(row.get("as_of") or "")
+        by_day[day_iso] = row
+        observed = row.get("_measurement_observed_at")
+        read_day = _taipei_day_after_close(observed)
+        if read_day is not None and read_day.isoformat() == day_iso:
             continue
-        read_day = _taipei_day_after_close(row.get("_measurement_observed_at"))
-        if read_day is not None and read_day.isoformat() == row.get("as_of"):
-            continue
-        changed = _refuse_row(row, read["cash"]) or changed
+        read = reads.get(day_iso) or {}
+        source = _taipei_date(observed)
+        if "cash" in read:
+            changed = _refuse_row(row, read["cash"]) or changed
+        elif source is not None and source.isoformat() < day_iso:
+            source_row = by_day.get(source.isoformat())
+            if source_row is not None:
+                if source_row.get("measurement_unverified"):
+                    high = _finite(source_row.get("_peak_equity_candidate"))
+                    changed = _refuse_row(row, high or row["equity"]) or changed
+            elif (
+                "cash" in (reads.get(source.isoformat()) or {})
+                and read_day != source
+                and is_trading_day(source, holidays)
+            ):
+                changed = _refuse_row(row, reads[source.isoformat()]["cash"]) or changed
     return changed
 
 
@@ -2984,21 +3018,29 @@ def _judge_stored_measurement(
         ):
             return book, True, book_at, book[1]
     reads = plan["account_reads"]
+    # Legacy revisions count the rewrites of this row. Only the day's distinct closing values and
+    # policy changes (of any binding, as the row is per pool) explain them; repeats explain nothing.
+    values = {p for (_, d), found in plan["close_reads"].items() if d == day_iso for p in found}
+    policies = {p for (_, d), found in plan["close_policies"].items() if d == day_iso for p in found}
+    # A close without policy facts inherits the limits in force, so it is a policy change of its
+    # own only beside a read that did not resolve them.
+    if all(json.loads(p).get("drawdown_risk_off") is not None for p in policies - {""}):
+        policies.discard("")
+    rewrites_explained = int(row.get("revision") or 1) <= max(1, len(values)) + max(0, len(policies) - 1)
+    closing = plan["close_reads"].get((bid, day_iso)) or ()
     if account_probe:  # ACCOUNT_KEY is not a row: it has no close and no revision
         explained = (bid, source) not in doubted_days
         superseded = any(stored in pairs for (b, d), pairs in reads.items() if b == bid and d <= source)
     elif source == day_iso and stored == latest:  # nothing to replace; only the revision can raise doubt
-        explained = int(row.get("revision") or 1) <= max(1, plan["day_event_counts"].get(day_iso, 0))
+        explained = rewrites_explained
         superseded = False
     elif source == day_iso:
         # Replacing the stored value needs a read that could have written this row: one after its
         # close, with no more revisions than those reads and policy changes can account for.
-        closing = plan["close_reads"].get((bid, day_iso)) or ()
-        policy_changes = max(0, len(plan["close_policies"].get((bid, day_iso)) or ()) - 1)
-        explained = int(row.get("revision") or 1) <= max(1, len(closing)) + policy_changes
+        explained = rewrites_explained
         superseded = stored in closing
     else:  # carried forward: only a read that could have closed the source day can have been kept
-        explained = (bid, source) not in doubted_days
+        explained = rewrites_explained and (bid, source) not in doubted_days
         superseded = stored in (plan["close_reads"].get((bid, source)) or ())
     if explained and (stored == latest or superseded):
         return latest, True, latest_at, latest[1]
@@ -3499,7 +3541,7 @@ def _reconcile_rows_from_events(
 
     # The same verdict as live projection, for retired bindings too (their reads are not kept in state).
     judged_rows = [dict(r) for r in current.get(ROWS_KEY) or []]
-    refused = _refuse_preclose_closes(current, judged_rows, pool_str)
+    refused = _refuse_preclose_closes(current, judged_rows, pool_str, holidays)
     for row in judged_rows:
         key = (str(row.get("_runtime_binding_id") or ""), str(row.get("as_of") or ""))
         pairs = plan["account_reads"].get(key)
@@ -3511,6 +3553,7 @@ def _reconcile_rows_from_events(
             and row.get("equity_basis") == "flat_cash_ledger"
         ):
             refused = _refuse_row(row, max(cash for _, cash in pairs)) or refused
+    refused = _refuse_preclose_closes(current, judged_rows, pool_str, holidays) or refused
     if refused:
         pool_rows = [r for r in judged_rows if str(r.get("pool_id") or "").strip() == pool_str]
         others = [r for r in judged_rows if str(r.get("pool_id") or "").strip() != pool_str]
@@ -5290,10 +5333,10 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     read = held[held_day]
                     if usable_acc is None or (
                         read["fill_count"] >= usable_acc.get("fill_count", 0)
-                        and _ts_compare(read["observed_at"], acc_meas_obs) == 1
+                        and _ts_compare(_preclose_read_at(current, held_day), acc_meas_obs) == 1
                     ):
                         usable_acc = {k: read[k] for k in ("initial_cash", "cash", "fill_count")}
-                        acc_meas_obs = read["observed_at"]
+                        acc_meas_obs = _preclose_read_at(current, held_day)
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
                     if usable_acc is not None:
@@ -5573,7 +5616,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 if not outcomes:
                     outcomes.append((last_valued, "pruned_placeholder"))
 
-    if pool_id and _refuse_preclose_closes(current, rows, str(pool_id)):
+    if pool_id and _refuse_preclose_closes(current, rows, str(pool_id), holidays):
         outcomes.append((max(r["as_of"] for r in rows), "replaced"))
 
     if holidays != holidays_before:
@@ -5880,6 +5923,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         ACCOUNT_UNVERIFIED_KEY,
         ACCOUNT_OBSERVED_AT_KEY,
         PRECLOSE_READS_KEY,
+        PRECLOSE_CONFIRMED_KEY,
     )
     rows = served_rows(summary)
     if rows is None:

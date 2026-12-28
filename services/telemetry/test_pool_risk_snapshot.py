@@ -7051,3 +7051,102 @@ def test_round17_internal_read_history_is_not_served_without_rows(tmp_path):
     store.close()
     assert "pool_risk_snapshots" not in served
     assert not {prs.PRECLOSE_READS_KEY, prs.ACCOUNT_OBSERVED_AT_KEY} & set(served)
+
+
+def _r18_case(name, length, odd, base):
+    """R18 arrival orders: d0=A, d2=C, 06Z idle days from d3; H/J close d1/d2 without account facts."""
+    days = _trading_days_from(date(2026, 12, 8), length)
+    rt = f"rt-r18-{name}-{length}-{int(odd)}"
+
+    def read(i, hour, cash, key):
+        return _r12_idle(rt, i, days[i], hour, cash, event_id=f"{rt}-{key}")
+
+    def close(i):
+        hb = _r11_plain_hb(rt, days[i], "07", f"{rt}-d{i}-hb")
+        hb["metadata"]["risk_policy_facts"] = copy.deepcopy(read(i, "07", base, "p")["metadata"]["risk_policy_facts"])
+        return hb
+
+    events = {
+        "A": read(0, "06", base, "A"), "C": read(2, "06", base, "C"),
+        "E": read(1, "06", base, "E"), "F": read(1, "07", base, "F"), "D": read(1, "08", base, "D"),
+        "P": read(1, "03", base, "P"), "Q": read(1, "05", base, "Q"), "B": read(1, "04", odd, "B"),
+        "X": _r12_account_only_heartbeat(rt, days[1], "09", odd), "H": close(1), "J": close(2),
+    }
+    rest = [_r12_idle(rt, i, d, cash=base) for i, d in enumerate(days[3:], start=3)]
+    return rt, days, [*[events[k] for k in name], *rest], events
+
+
+def _r18_row(served, day):
+    return next(r for r in served["pool_risk_snapshots"] if r["as_of"] == day.isoformat())
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("name", ["AEXFDC", "AEXFPC"])
+def test_round18_repeated_events_never_explain_a_legacy_rewrite(tmp_path, name, odd, base):
+    """R18 finding 1: three equal closes do not account for three revisions of d1."""
+    rt, days, seq, events = _r18_case(name, 20, odd, base)
+    assert _r18_row(_r12_fresh(tmp_path, seq, rt), days[1])["equity"] == odd
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.project_event(copy.deepcopy(events["D"]))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    for served in (upgraded, redelivered):
+        assert _r18_row(served, days[1])["drawdown_utilisation"] is None
+        assert _r15_health(served)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("odd", [93500.0, 110000.0])
+@pytest.mark.parametrize("name", ["APQCHB", "APBCQH", "APHQCB"])
+def test_round18_newer_read_of_an_equal_value_outranks_a_late_older_read(tmp_path, monkeypatch, name, odd):
+    """R18 finding 2: 05Z repeats 03Z's value, so 04Z arriving later is stale, also past the window."""
+    rt, days, seq, events = _r18_case(name, 22, odd, 100000.0)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    pool_policy = _pool_health_module()
+    assert _r13_measurements(fresh) == _r13_measurements(upgraded)
+    for served in (fresh, upgraded):
+        health = _r15_health(served)
+        assert (health["status"], health["value"]) == ("known", pytest.approx(0.0))
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for key in "PBQ":  # true redeliveries
+        store.project_event(copy.deepcopy(events[key]))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    assert _r13_measurements(redelivered) == _r13_measurements(fresh)
+    assert pool_policy.pool_health([], {}, redelivered["pool_observations"], pool_policy.load_policy()) == (
+        pool_policy.pool_health([], {}, fresh["pool_observations"], pool_policy.load_policy())
+    )
+
+
+# d2 is carried from d1's pre-close read. It stays refused until it leaves the 20-day window.
+@pytest.mark.parametrize("length", [20, 22, 23])
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("name", ["AHJB", "AJHB", "ABHJ"])
+def test_round18_refusal_follows_the_read_to_the_day_that_carries_it(
+    tmp_path, monkeypatch, name, odd, base, length
+):
+    rt, days, seq, events = _r18_case(name, length, odd, base)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for key in "BJ":
+        store.project_event(copy.deepcopy(events[key]))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    pool_policy = _pool_health_module()
+    for served in (upgraded, redelivered):
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        for served_day, refused_day in zip(served["pool_observations"], fresh["pool_observations"]):
+            assert (served_day["date"], served_day["drawdown"]) == (refused_day["date"], refused_day["drawdown"])
+    for day in days[1:3]:
+        for served in (fresh, upgraded):
+            if day.isoformat() in {r["as_of"] for r in served["pool_risk_snapshots"]}:
+                assert _r18_row(served, day)["drawdown_utilisation"] is None
+    known = length >= 23
+    assert _r15_health(fresh)["status"] == ("known" if known else "unknown")
+    if length == 20:
+        _r9_assert_parity(
+            monkeypatch, pool_policy, pool_policy.load_policy(), _load_daily_check(), _load_parent_acceptance_check(),
+            fresh, upgraded, days[-1], expected_verdict="failed", expected_code=1,
+        )
