@@ -270,3 +270,91 @@ def test_retention_compares_instants_at_thirty_days(tmp_path, paired, reverse):
     if paired:
         _write_receipt(store, "new", "2026-12-27T00:00:00Z")
     _check_retention(store, {"one", "two", "new"} if paired else {"one", "two"})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retention_preserves_microseconds_with_an_offset_clock(tmp_path, reverse):
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl", retention_days=0)
+    now = datetime.fromisoformat("2026-12-28T08:00:00.500000+08:00")
+    rows = [
+        ("before", "2026-11-28T08:00:00.499999+08:00"),
+        ("equal", "2026-11-27T19:00:00.500000-05:00"),
+        ("after", "2026-11-28T00:00:00.500001Z"),
+    ]
+    for run_id, stamp in reversed(rows) if reverse else rows:
+        _write_receipt(store, run_id, stamp)
+    # Avoid the newest-run pin masking an early expiry.
+    _write_receipt(store, "new", "2026-12-27T00:00:00Z")
+    _check_retention(store, {"equal", "after", "new"}, now=now)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retention_pins_all_latest_starts_and_uncertain_runs(tmp_path, reverse):
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl", retention_days=0)
+    rows = [
+        ("earlier", "2026-10-01T07:59:59.999999+08:00"),
+        ("latest", "2026-09-30T19:00:00-05:00"),
+        ("tied", OLD),
+        ("invalid", "bad"),
+        ("naive", "2026-09-01T00:00:00"),
+    ]
+    for run_id, started in reversed(rows) if reverse else rows:
+        _write_receipt(store, run_id, OLD, started=started)
+    _write_receipt(store, "other", "2026-09-01T00:00:00Z", connector="other")
+    _check_retention(store, {"latest", "tied", "invalid", "naive", "other"})
+
+
+def test_retention_keeps_unknown_receipt_times_and_ignores_nested_dates(tmp_path):
+    path = tmp_path / "schedule.jsonl"
+    store = JsonlIngestScheduleStore(path, retention_days=0)
+    invalid = {
+        "empty": "", "naive": "2026-10-01T00:00:00", "date": "2026-10-01",
+        "bad": "2026-02-30T00:00:00Z", "bad-offset": "2026-10-01T00:00:00+00:60",
+        "overflow": "0001-01-01T00:00:00+08:00",
+    }
+    for run_id, stamp in invalid.items():
+        _write_receipt(store, run_id, stamp, started=OLD, paired=False)
+    _write_receipt(store, "expired", OLD, paired=False)
+    _write_receipt(store, "missing", OLD, paired=False)
+    rows = path.read_bytes().splitlines(keepends=True)
+    last = json.loads(rows.pop())
+    del last["payload"]["created_at"]
+    last["payload"]["evidence_refs"] = {"created_at": OLD}
+    path.write_bytes(b"".join(rows) + (json.dumps(last, sort_keys=True, separators=(",", ":")) + "\n").encode())
+    assert not sched.scan_journal(path, retention_days=30, now=RETENTION_NOW.replace(tzinfo=None)).drop_ids
+    _check_retention(JsonlIngestScheduleStore(path, retention_days=0), set(invalid) | {"missing"})
+
+
+def test_retention_keeps_each_pin_independently_of_newest_run(tmp_path):
+    pins = ("external",)
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl", retention_days=0, pinned_run_ids=lambda: pins)
+    for run_id in ("watermark", "frontier", "external", "expired"):
+        _write_receipt(store, run_id, OLD)
+    _write_receipt(store, "open", OLD, status="fetching")
+    _write_receipt(store, "newest", "2026-10-02T00:00:00Z")
+    store.update_watermark(sched.SourceWatermark("market", "market", "v", OLD, last_ingest_run_id="watermark"))
+    item = store.enqueue_frontier(connector_id="market", trace_id="trace")
+    store.claim_frontier(item.frontier_id)
+    store.complete_frontier(item.frontier_id, ingest_run_id="frontier")
+    _check_retention(store, {"watermark", "frontier", "external", "open", "newest"}, pins=pins)
+
+
+@pytest.mark.parametrize("case", ["zero", "missing", "malformed"])
+def test_retention_disabled_or_unresolved_drops_nothing(tmp_path, case):
+    from services.source_ingestion.pin_source import PinSource
+
+    evidence = tmp_path / "pins.json"
+    if case == "malformed":
+        evidence.write_text("{")
+    path = tmp_path / "schedule.jsonl"
+    store = JsonlIngestScheduleStore(path, retention_days=0,
+                                     pinned_run_ids=None if case == "zero" else PinSource([evidence]).run_ids)
+    _write_receipt(store, "old", OLD)
+    _write_receipt(store, "new", "2026-10-02T00:00:00Z")
+    before = path.read_bytes()
+    if case != "zero":
+        store.retention_days = 30
+    stats = store.enforce_retention(now=RETENTION_NOW)
+    if case != "zero":
+        assert stats["pin_source"]["retention_dropped_nothing"]
+    assert stats["expired_rows"] == 0 and path.read_bytes() == before
