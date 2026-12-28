@@ -4995,6 +4995,16 @@ def ensure_governed_mcp_servers_http() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
 
 
+_SAFE_GOVERNED_MCP_READBACK_REASONS = frozenset({
+    "gateway_mcp_raw_config_unavailable",
+    "gateway_mcp_servers_not_object",
+    "ambiguous_governed_mcp_prefix",
+    "invalid_governed_mcp_server",
+    "untrusted_persona_mcp_plugin_dist",
+    "agents_list_unreadable",
+})
+
+
 @app.get("/api/openclaw-adapter/agents/mcp/governed-servers")
 def readback_governed_mcp_servers_http() -> JSONResponse:
     """Live Gateway registration vs the owner activation policy (the DEV-B parity readback)."""
@@ -5009,32 +5019,42 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             if isinstance(direct, dict) and isinstance(direct.get("agents"), dict)
             else None
         )
-        direct_servers = (direct.get("mcp") or {}).get("servers") if isinstance(direct, dict) and isinstance(direct.get("mcp"), dict) else {}
         if (
             direct is not None
             and isinstance(direct_agents, list)
             and not _config_requires_openclaw_cli(direct_agents)
             and "$include" not in direct["agents"]
-            and not (isinstance(direct.get("mcp"), dict) and "$include" in direct["mcp"])
         ):
-            servers = direct_servers if direct_servers is not None else {}
+            mcp = direct.get("mcp", {})
+            if not isinstance(mcp, dict) or "$include" in mcp:
+                raise RuntimeError("gateway_mcp_raw_config_unavailable")
+            servers = mcp.get("servers", {})
             agents = direct_agents
         else:
             run = _gateway_state_agent_runner
             servers_proc = run(["openclaw", "config", "get", "mcp.servers", "--json"])
-            servers = json.loads((servers_proc.stdout or "").strip() or "{}") if servers_proc.returncode == 0 else {}
+            if servers_proc.returncode != 0:
+                raise RuntimeError("gateway_mcp_raw_config_unavailable")
+            servers = json.loads(servers_proc.stdout)
             agents_proc = run(["openclaw", "config", "get", "agents.list", "--json"])
             if agents_proc.returncode != 0:
                 raise RuntimeError("agents_list_unreadable")
-            agents = json.loads((agents_proc.stdout or "").strip() or "[]")
+            agents = json.loads(agents_proc.stdout)
+        if not isinstance(agents, list):
+            raise RuntimeError("agents_list_unreadable")
         checked_mcp_servers(servers)
+        if "$include" in servers:
+            raise RuntimeError("gateway_mcp_raw_config_unavailable")
     except Exception as exc:  # noqa: BLE001
+        reason = "readback_unavailable"
+        if (type(exc) in (RuntimeError, ValueError) and len(exc.args) == 1
+                and isinstance(exc.args[0], str) and exc.args[0] in _SAFE_GOVERNED_MCP_READBACK_REASONS):
+            reason = exc.args[0]
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
-                     "message": type(exc).__name__},
+                     "reason": reason, "message": "Governed MCP registration unavailable"},
         )
-    servers = servers if isinstance(servers, dict) else {}
     return JSONResponse(status_code=200, content={
         "status": "ok",
         "desired_active": governed_mcp_activation(),

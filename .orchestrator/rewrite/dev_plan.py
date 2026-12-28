@@ -326,7 +326,7 @@ def _editable(api, live, task, *, resolve_scope=False):
     if "dev_bridge" in task:
         _verify_bridge(api, task, live=live, repo_id=repo_id)
     api._dependency_contract_validate_worker_recovery(task["id"], task)
-    # The caller must still prove that a returned review bridge gains no files.
+    # A formal return has narrower scope than an unreviewed anchor PR.
     return returned_review
 
 
@@ -1107,9 +1107,6 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         # Files a merged child delivered stop here, so they reach neither the
         # card nor writer checks.
         candidate["artifacts"] = [p for p in paths if p not in delivered]
-    if returned_review:
-        _require(delivered and set(candidate["artifacts"]) == set(task["artifacts"]),
-                 "returned review bridge only settles delivered files")
     if "depends_on" in changes:
         _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
@@ -1141,7 +1138,15 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         _require(changes.keys() <= {"artifacts", "next"} and old <= new and (old < new or delivered), "add files only")
         # Match the request to the original assignment, including any verified
         # return. Only the audited candidate advances to the next generation.
-        _scope_request(api, live, state, task, new - old, delivered)
+        added = new - old
+        if returned_review and added:
+            # Only the reviewed assignment can add tests. Delivered files
+            # have already been removed and confer no write authority.
+            _require(record["task_generation"] == api.task_assignment_generation(task)
+                     and record["reopened_by"] == task["reviewer"]
+                     and all(Path(p).match("test_*.py") for p in added),
+                     "returned review requires same-generation reviewer and test files")
+        _scope_request(api, live, state, task, added, delivered)
         api.apply_task_lifecycle_transition(candidate, "reopen")
         candidate.pop("waiting_for")
         api.mark_blockers_resolved(prospective, task_id)

@@ -1,0 +1,74 @@
+{
+  "task_id": "DEV-FIX-FA292009802F8A82",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "shared_problem": "WP4.3 returned-review-existing-test-scope",
+  "origin_task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+  "resume_task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+  "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+  "tested_code_commit": "31f21ecfbd907158f0f6831353619f5b4a242eb7",
+  "dev_plan_sha256": "015aaf2a1899b3ebf8f7ffff9f808740d527355bb76aeb908a9dd2a3eced8da0",
+  "test_dev_plan_sha256": "f8fc39edbbbd0714f69fddc0d0a17b3925db50df4fda9a0a2c5a981cf6771a0c",
+  "ci_return": {
+    "pr": 9462,
+    "returned_head": "54b9986cbe71eee638427b02193453b2fc54ec9b",
+    "review": "Claude2 found no blocking issues on the returned head. The new evidence requires a fresh review and required checks. The editor and its tests are unchanged.",
+    "shard": "https://github.com/ajoe734/pantheon/actions/runs/52273354612/job/161671908979",
+    "failure": "Shard 1 reported 332 files passed and one timeout. scripts/test_dev_tw_market_refresh.py exceeded 600s. Service suites job 161680354771 reported the failed leg. Smoke acceptance passed. The PR changes neither the refresh test nor its CI runner or timeout.",
+    "comparison": "The identical test blob e4c03dd64b6f54b6c3c4d38327c0036cea651881 passed 297 cases in 578.1s including process overhead in job 161659832680 of run 52274562045. This comparison does not establish a pass for this PR.",
+    "verification": [
+      {
+        "command": "PYTHONPATH=.orchestrator timeout -k 10 500 python3 -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py",
+        "result": "765 passed, 38 optional adapter or historical cases skipped in 255.27s, exit 0."
+      },
+      {
+        "command": "PYTHONPATH=.orchestrator DEV_PLAN_BOARD_DIR=$adapter timeout -k 10 200 python3 -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'returned_scope or delivered_return or returned_review or external_board_refuses_unsafe_resume'",
+        "result": "81 passed in 35.58s, exit 0. The temporary copy of d0652cd2ebdc still rejects both complete bridge requests at check_dev_resume."
+      },
+      {
+        "command": "PYTHONPATH=.orchestrator timeout -k 10 600 python3 -m pytest -q -p no:cacheprovider -rfE --tb=short --durations=5 scripts/test_dev_tw_market_refresh.py",
+        "result": "Timed out locally after 600s, exit 124. Progress passed the 72% marker with no failure printed. No passing result claimed. The dev_plan batches ran concurrently for part of this interval."
+      }
+    ]
+  },
+  "change": "After removing verified child deliveries, require each new formal-return grant to be a test_*.py file of the same assignment and reviewer. Existing native checks still require one exact structured owner request, valid bridge, materialized return, current digest, registered repository, regular existing files, engineering authority, satisfied dependencies, settled handoffs and idle writers.",
+  "regression": {
+    "before": "At d60a391711, test_returned_scope_transaction[9453] and test_delivered_return_grants_only_requested_existing_test each failed at _prepare with returned review bridge only settles delivered files. The #9104 control passed.",
+    "after": "The native transaction resolves the blocker, adds both tests, archives the materialized intent in one revision, preserves the PR branch, reopen proof and handoffs, and advances generation 1 to 2. Direct done and stale replay fail. Persisted queue replay starts one isolated child. Delivered paths never appear as new grants or dispatch targets.",
+    "negative_cases": "Missing, partial, prose-only, additional or mismatched requests, wrong reviewer, stale generation, missing file, non-test, cross-repo, open handoff, second blocker, pending decision, lease, competing writer and operator pause are refused without committed changes.",
+    "readonly_replay": "Additional temporary test using the DEV-2 task returned by governed show, its original #9453 materialized record and 19 artifacts, a reconstructed single blocker and the checkout's two tracked tests. Isolated TaskStore only, 1 passed. The resulting 21 artifacts retained previous_delivery and github_review_bridge. Generation 2 launched once after stale replay."
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -q -rs --tb=short .orchestrator/rewrite/test_dev_plan.py",
+      "result": "765 passed, 38 skipped in 166.35s, exit 0. The two adapter batches below exercised all 38 optional cases."
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$adapter python -m pytest -q .orchestrator/rewrite/test_dev_plan.py -k 'returned_scope or delivered_return or returned_review or external_board_refuses_unsafe_resume'",
+      "result": "81 passed, exit 0. The bridge adapter tests assert the observed refusal. The no-bridge control resumes."
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$adapter python -m pytest -q .orchestrator/rewrite/test_dev_plan.py -k 'external_board or manager_resumes_owner_request or live_adapter_closeout or installed_adapter'",
+      "setup": "Disposable git archive of tested_code_commit scripts and .orchestrator with efb6269901^:.orchestrator/rewrite/dev_plan.py as rewrite/pre_9057.py. Adapter copied from development-supervisor/d0652cd2ebdc.",
+      "result": "31 passed, 4 failed, exit 1. All four failures were present on the base."
+    },
+    {
+      "command": "DEV_PLAN_LEGACY_BOARD_DIR=$legacy python -m pytest -q .orchestrator/rewrite/test_dev_plan.py -k legacy_board_reproduces_stalled_return",
+      "result": "3 passed with a2841d8cb1ce, exit 0."
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$adapter python -m pytest -q .orchestrator/rewrite/test_dev_plan.py on base",
+      "result": "766 passed, 7 skipped, 5 failed, exit 1. Besides the four residual failures, the scope denial expected the older rejection text. Its test now also recognizes missing original scope request while still checking unchanged files."
+    }
+  ],
+  "residual_findings": [
+    "Required check timing under CI load, market-data owner. The standalone refresh test hit the shard timeout on PR #9462. Track this separately from the WP4.3 change.",
+    "Claude2 observed two existing limits outside the same-generation Pantheon request. A second scope expansion after resumption has no active return receipt, and execute-plans *.test.ts(x) paths do not match test_*.py.",
+    "Adapter d0652cd2ebdc plan.py SHA256 79fdc14f46fea16545f764a418b699d8bdce9d723ffba0f7385a30a73e8a74f2. board.commit -> transaction -> apply -> plan.prepare:518 -> check_dev_resume:369-370 -> require raises missing original scope request. The condition requires an absent github_review_bridge even with a complete matching request. Both the #9453 replay and delivered-only case stop before apply_contract or apply_dev_plan. Snapshot and activity remain unchanged.",
+    "Existing adapter anchor PR path board.extend_returned_scope:261 calls _artifacts without state and expects a list instead of (paths, delivered). test_external_board_anchor_pr_scope_request fails with TypeError on base and candidate.",
+    "Three existing test_external_board_commit_with_signed_source resume cases expect new brief before resuming. The adapter rejects with a resume keeps owner, reviewer and brief on both revisions."
+  ],
+  "resume_point": "After independent review, required CI and merge, verify the native rollout loaded the merged dev_plan.py. The shared adapter owner must route the complete request through native admission. Recheck DEV-2 at its current digest on task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2, then resume through the governed transaction and submit the revised candidate for fresh independent review. No live task, product branch, manager or runtime was modified.",
+  "runtime_budget": "No new or changed persistent writer, emitter or schedule. Existing TaskStore revision and outbox paths only.",
+  "manifest_sync_required": false
+}
