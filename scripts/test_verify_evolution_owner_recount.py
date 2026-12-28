@@ -577,7 +577,7 @@ def test_scoped_owner_and_legacy_bff_draft_recount(tmp_path, monkeypatch):
     from services.incident.incident import IncidentStore
     from services.incident.test_postmortem_default_tenant_paging import _record
     from services.postmortems import main as pm
-    from services.postmortems.test_main_routes import _tenant_headers, _TENANT_SECRET
+    from services.postmortems.test_main_routes import _pg_page_store, _tenant_headers, _TENANT_SECRET
 
     dec_store, prog_service, qualifier = _qualified_owner_stores(tmp_path)
     monkeypatch.setattr(evo, "store", dec_store)
@@ -711,6 +711,24 @@ def test_scoped_owner_and_legacy_bff_draft_recount(tmp_path, monkeypatch):
     scoped = recount()
     assert scoped["passed"], scoped["failures"]
     assert scoped["journal_recount"] == report["journal_recount"]
+
+    # Repeat through the PostgreSQL projection with a stamped draft between
+    # two legacy drafts. A signed BFF and owner must exclude the newer foreign row.
+    rows = [
+        _record("foreign", "other", 5), _record("hidden", None, 4, infra=True),
+        _record("legacy", None, 3), _record("own", TENANT, 2), _record("older", None, 1),
+    ]
+    monkeypatch.setattr(pm, "store", _pg_page_store([row.to_dict() for row in rows], {}))
+    mixed = recount()
+    assert mixed["passed"], mixed["failures"]
+    assert mixed["journal_recount"]["recounted"]["postmortem_draft"] == 3
+    for path, key in (("/api/postmortems", "items"), ("/api/v1/postmortems", "data")):
+        assert [page[key][0]["postmortem_id"] for page in pages[path]] == ["legacy", "own", "older"]
+    items = probe_items()
+    assert items["AC3"]["counts"]["drafts"] == 3
+    assert {key: item["status"] for key, item in items.items()} == {
+        "AC3": "passed", "AC4": "passed", "AC6": "passed",
+    }
 
 
 def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None:
