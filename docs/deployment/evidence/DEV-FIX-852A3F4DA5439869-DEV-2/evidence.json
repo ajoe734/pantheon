@@ -25,20 +25,32 @@
     "Manual reassignment, handoff, dispatch_ready_tasks, process_queue, recover_lost_worker_lease and reconcile_pending_worker_recoveries check the frozen review range. The existing ordinary dispatch behavior for unavailable Git objects is preserved.",
     "Approval and terminal preflights check review conflicts. Dev closeout verifies the landed delivery, authors, owner, review proof and absence of reopen. Operator acceptance and frozen approval identities are unchanged."
   ],
+  "rereview": {
+    "reopened_head": "62d53c2cd7ebe01056645b89bf3fb9c0a562aa54",
+    "regression_commit": "25dad4f6cea2e6cef21b97a98d27ae96b67c7a28",
+    "before": "Focused pytest exited 1. Four cases and six subtests failed on ordinary planning, reassignment, the ownership audit and Git-only closeout.",
+    "after": "Focused pytest exited 0. 11 tests and 6 subtests passed. The blocked cases check planning separately from the existing dispatch hold.",
+    "command": "python -m pytest -q --tb=short .orchestrator/test_supervisor.py scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py -k 'unfinished_resolution or unfinished_foreign or owner_audit_uses or real_recovery_and_trailers or imported_source'",
+    "P1": "A manual merge resolution without trailers and a commit for another task both preserve Codex2 and Claude2 in planning and lost-owner recovery, including after reopen. Reassignment refuses Antigravity2 and permits Copilot. Strict takeover and deferred review still refuse incomplete history.",
+    "P2": "The ownership audit skips merges in a base-to-head range, keeps the last Task-ID and LLM-Agent, and checks the exact head when no base exists. Reviewer exclusions still include attributed merges and all matching contributors.",
+    "closeout": "A recognized Git author without any qualifying ownership trailer cannot satisfy dev closeout. Both checks use the same Git read.",
+    "historical_check": "The original 90060b4cac excludes Antigravity. Import e7c40b8975 excludes Antigravity and Codex2 while retaining only Codex2 for the ownership audit."
+  },
   "validation": {
-    "source_and_test_commit": "9f9aee8c13010f6b598eea45a2a62ab631fba42f",
+    "source_and_test_commit": "7829583f960d22d1bb76bbff7721ca06c75a107f",
     "environment": "Python 3.12.3, pytest 9.2.0. Provisioned venv under worker TMPDIR. Each final suite uses its own mktemp -d directory mounted as /var/tmp in a private bwrap namespace with TMPDIR=/var/tmp.",
-    "fixture_notes": "An invalid ancestor .git affected archive probes and the nested sandbox mounted its outer scratch root read-only. The private test mount avoids both without changing host files. The initial recovery failures were addressed by preserving unbound WIP and replacing an obsolete Git output mock with real commits.",
+    "sandbox": "timeout 480 bwrap --bind / / --dev /dev --proc /proc --bind \"$(mktemp -d)\" /var/tmp --setenv TMPDIR /var/tmp \"$PANTHEON_PY\" -m pytest -q --tb=short <suite arguments>",
+    "fixture_notes": "An invalid ancestor .git affected archive probes and the nested sandbox mounted its outer scratch root read-only. The private test mount avoids both without changing host files. The sanitized_tool_gap_receipt case passed in this environment.",
     "batches": [
       {
         "command": "python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py .orchestrator/test_supervisor.py",
         "exit_code": 0,
-        "result": "547 passed, 267 subtests passed in 186.58s (0:03:06)"
+        "result": "549 passed, 273 subtests passed in 340.76s (0:05:40)"
       },
       {
         "command": "python -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py",
         "exit_code": 0,
-        "result": "609 passed, 565 subtests passed in 115.57s (0:01:55)"
+        "result": "611 passed, 565 subtests passed in 240.34s (0:04:00)"
       }
     ],
     "supplemental": "python -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'closeout or unavailable_owner' exited 0. 72 passed, 3 installed-adapter cases skipped, 728 deselected."
