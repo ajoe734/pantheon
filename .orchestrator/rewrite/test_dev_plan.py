@@ -1450,7 +1450,7 @@ def test_external_board_resumes_once(sandbox, monkeypatch, tmp_path, case):
     ("missing_proof", "active or unverified return"),
     ("stale_proof", "each current blocker"),
     ("pending", "active or unverified return"),
-    ("scope", "active or unverified return"),
+    ("scope", "active or unverified return|missing original scope request"),
     ("generation", "active or unverified return"),
     ("late_receipt", "active or unverified return"),
 ])
@@ -1666,24 +1666,24 @@ def manager(monkeypatch):
 @pytest.fixture(params=[9104, 9453])
 def returned_scope(sandbox, monkeypatch, request):
     """A consumed return and one later owner request, with or without a formal PR review."""
-    key = "AGORA-PLATFORM-SOURCES-LOADER-20261221"
-    files = ["services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
-             "services/source_ingestion/tests/test_steady_tick_overhead.py"]
-    task = row(key, generation=1, status="in_progress", target_repo="pantheon",
-               artifacts=["pantheon:services/source_ingestion/controller_worker.py",
-                          f"docs/deployment/evidence/{key}/evidence.json"],
-               review_notes_zh=["Retain earlier review findings"])
-    reopened_by = "Human/Ops"
     if request.param == 9453:
         key = "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2"
         files = ["services/source_ingestion/tests/test_finmind_broker_backfill.py",
                  "services/source_ingestion/tests/test_taifex_openapi_response_forms.py"]
         reopened_by = "Codex2"
-        task.update(id=key, owner="Antigravity", reviewer=reopened_by,
-                    artifacts=["pantheon:services/source_ingestion/finmind_broker_backfill.py",
-                               "pantheon:services/source_ingestion/connectors/taiwan_official.py",
-                               f"docs/deployment/evidence/{key}/evidence.json"],
-                    github_review_bridge=return_bridge(pr=9453, actor=reopened_by, head_branch=f"task/{key}"))
+        task = row(key, owner="Antigravity", reviewer=reopened_by,
+                   artifacts=["pantheon:services/source_ingestion/finmind_broker_backfill.py",
+                              "pantheon:services/source_ingestion/connectors/taiwan_official.py"],
+                   github_review_bridge=return_bridge(pr=9453, actor=reopened_by, head_branch=f"task/{key}"))
+    else:
+        key = "AGORA-PLATFORM-SOURCES-LOADER-20261221"
+        files = ["services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
+                 "services/source_ingestion/tests/test_steady_tick_overhead.py"]
+        reopened_by = "Human/Ops"
+        task = row(key, artifacts=["pantheon:services/source_ingestion/controller_worker.py"])
+    task["artifacts"].append(f"docs/deployment/evidence/{key}/evidence.json")
+    task.update(generation=1, status="in_progress", target_repo="pantheon",
+                review_notes_zh=["Retain earlier review findings"])
     task["review_requeue_intent"] = api.new_review_requeue_intent(
         key, 1, task["owner"], task["reviewer"], reopened_by, "CI failed", "2026-12-17T07:58:00Z")
     handoffs = [{"task_id": key, "from": actor, "to": recipient, "status": "done"}
@@ -3249,6 +3249,12 @@ def test_delivered_return_grants_only_requested_existing_test(sandbox, monkeypat
 
 def test_returned_review_cannot_expand_to_non_test(sandbox, monkeypatch):
     journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=["docs/operations/storage-manifest.json"])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_returned_review_requires_assigned_reviewer_for_new_tests(sandbox, monkeypatch):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=["tests/test_extra.py"],
+                                            bridge={"actor": "Claude"}, record={"reopened_by": "Claude"})
     refused(journal, changes, resolve_scope=True)
 
 
