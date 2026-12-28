@@ -3074,3 +3074,187 @@ def test_component_taipei_overflow_and_started_after_finished_isolate_and_recove
     assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
     settled = _deliver(adapter, root, cursor=res.next_cursor, run="settled-time-fixed")
     assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_escaped_attribution_is_refused_before_write_within_headroom(tmp_path, monkeypatch, cadence):
+    """Finding 5 (Pantheon): JSON-escaped attribution must be reserved conservatively before writing."""
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-1").next_cursor
+
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    raw_cfg = json.loads(config_mod.DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    escaped_attr = "aa" + "\n" * 32000 + "zz"
+    raw_cfg["sources"][source]["attribution"] = escaped_attr
+    policy = config_mod.validate_collector_config(raw_cfg, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+    written = writer.write_bundle(
+        policy=policy, run_id="volume-components-2026-12-22", items=_items(), status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    bundle_mod.verify_component_bundle_directory(written.bundle_dir)
+    _host_status(host)
+    _publish_price_again(host)
+
+    # Pre-fill to leave exactly 850,000 bytes under VOLUME_COMPONENTS_MAX_BYTES (4 GiB).
+    cap = collector_bundle.VOLUME_COMPONENTS_MAX_BYTES
+    headroom = 850_000
+    filler_dir = root / "raw" / source / collector_bundle.VOLUME_COMPONENT_DATASET / "date=2026-12-21"
+    filler_dir.mkdir(parents=True, exist_ok=True)
+    # Match exact usage via a real-sized mock of volume_components_usage (avoids creating a 4 GiB file).
+    existing_usage = collector_bundle.volume_components_usage(root)
+    base_used = cap - headroom
+    real_usage = collector_bundle.volume_components_usage
+    monkeypatch.setattr(
+        collector_bundle,
+        "volume_components_usage",
+        lambda r: {**real_usage(r), "total_bytes": base_used + (real_usage(r)["total_bytes"] - existing_usage["total_bytes"])},
+    )
+
+    res = _deliver(adapter, root, cursor=cursor, run="escaped-attr-refused")
+    assert res.records
+    assert res.next_cursor and res.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert not _stored(root) and not _cache_dirs(root)
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= cap
+    assert res.observed["health_state"] == "degraded", res.observed
+    assert "collector_volume_components_capacity_full:1" in res.observed["reasons"], res.observed
+
+    # Raise headroom above escaped reservation; replays once and reconciles cleanly.
+    monkeypatch.setattr(collector_bundle, "volume_components_usage", real_usage)
+    replayed = _deliver(adapter, root, cursor=res.next_cursor, run="escaped-attr-replay")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert _basis(root, "2330")[0] == "pass"
+    settled = _deliver(adapter, root, cursor=res.next_cursor, run="escaped-attr-settled")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("case", [
+    "published_after_fetched",
+    "daily_run_id_date_mismatch",
+    "naive_published_at",
+    "complete_empty_manifest",
+    "unlisted_symbol_published_after_fetched",
+])
+def test_component_validation_matches_collector_before_filter_and_replays_once(
+    tmp_path, monkeypatch, cadence, case
+):
+    """Finding 6: align date, timezone, timestamp order, and non-empty manifest rules before filtering."""
+    import shutil
+
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-1").next_cursor
+
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+
+    run_id = "volume-components-2026-12-21" if case == "daily_run_id_date_mismatch" else "volume-components-2026-12-22"
+    if case == "published_after_fetched":
+        bad_items = [replace(item, published_at="2026-12-22T11:00:00Z") for item in _items()]
+    elif case == "naive_published_at":
+        bad_items = [replace(item, published_at="2026-12-22T06:30:00") for item in _items()]
+    elif case == "complete_empty_manifest":
+        bad_items = []
+    elif case == "unlisted_symbol_published_after_fetched":
+        bad_items = [
+            replace(item, published_at="2026-12-22T11:00:00Z") if item.extra_fields.get("symbol") == "1101" else item
+            for item in _items()
+        ]
+    else:
+        bad_items = _items()
+
+    written = writer.write_bundle(
+        policy=policy, run_id=run_id, items=bad_items, status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    with pytest.raises(bundle_mod.BundleIntegrityError):
+        bundle_mod.verify_component_bundle_directory(written.bundle_dir)
+
+    bad_entry = {
+        "source_id": source, "date": written.date, "run_id": run_id,
+        "finished_at": "2026-12-22T10:01:00Z", "status": "complete",
+        "bundle_sha256": written.manifest["bundle_sha256"],
+    }
+    with pytest.raises(SourceEvidenceError):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host), expected_source_id=source, entry=bad_entry,
+        )
+
+    _host_status(host)
+    _publish_price_again(host)
+    res = _deliver(adapter, root, cursor=cursor, run="bad-component")
+    assert res.records
+    assert res.next_cursor and res.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert not _stored(root) and not _cache_dirs(root)
+    assert res.observed["health_state"] == "degraded", res.observed
+    assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+
+    # Replace with a valid complete 2026-12-22 bundle; replays once and reconciles 2330 pass.
+    shutil.rmtree(written.bundle_dir)
+    # Remove stale index entry if run_id changed from 12-21 to 12-22.
+    index_path = host / "bundles" / "index.json"
+    idx_data = json.loads(index_path.read_text(encoding="utf-8"))
+    idx_data["bundles"] = [e for e in idx_data["bundles"] if e["run_id"] != run_id]
+    index_path.write_text(json.dumps(idx_data), encoding="utf-8")
+    fixed_run_id = "volume-components-2026-12-22"
+    writer.write_bundle(
+        policy=policy, run_id=fixed_run_id, items=_items(), status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+    replayed = _deliver(adapter, root, cursor=res.next_cursor, run="replay-fixed")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert _basis(root, "2330")[0] == "pass"
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=replayed.next_cursor, run="settled-fixed")
+    assert not settled.records and settled.no_new_data
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+def test_normal_price_and_manual_multiday_component_bundle_still_pass(tmp_path, monkeypatch):
+    """Finding 6 control: normal price conventional published_at > fetched_at and manual multi-day bundles pass."""
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = _adapter(host, root)
+    # Normal price fetched at 06:00Z (14:00 Taipei) with conventional 06:30Z (14:30 Taipei) publish label.
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+    _publish_price(host, fetched_at="2026-12-22T06:00:00Z")
+    price = _deliver(adapter, root, run="price-early")
+    assert price.records
+
+    # Manual multi-day component bundle covering 2026-12-21 and 2026-12-22.
+    day1_items = []
+    from collector_stack.fetchers import FixtureTransport
+    from collector_stack.spiders import TwseDailyPriceHistorySpider
+    transport = FixtureTransport()
+    for category in COMPONENT_CATEGORIES:
+        transport.register(
+            reports.component_url(category, "2026-12-21"),
+            json.dumps(reports.report_payload(category, day="2026-12-21"), ensure_ascii=False),
+        )
+    spider = TwseDailyPriceHistorySpider(policy, transport=transport, contact_user_agent="test")
+    day1_items = spider.collect_volume_components(dates=("2026-12-21",), fetched_at="2026-12-22T10:00:00Z")
+    manual_id = "volume-components-20261222T100000Z"
+    written = writer.write_bundle(
+        policy=policy, run_id=manual_id, items=[*day1_items, *_items()], status="complete",
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z",
+    )
+    bundle_mod.verify_component_bundle_directory(written.bundle_dir)
+    _host_status(host, last_run_id=PRICE_RUN, last_run_at=PRICE_AT)
+    res = _deliver(adapter, root, cursor=price.next_cursor, run="multiday-manual")
+    assert len(res.records) == 16
+    assert res.observed["health_state"] == "healthy", res.observed["reasons"]
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])

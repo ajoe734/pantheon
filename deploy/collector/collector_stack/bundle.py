@@ -146,6 +146,78 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.unlink(tmp_name)
 
 
+def measure_component_bundle_bytes(
+    *,
+    policy: SourceFetchPolicy,
+    collector_version: str,
+    run_id: str,
+    items: Sequence[CollectedItem],
+    started_at: str,
+    finished_at: str,
+    status: str = "complete",
+    request_scope: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, int], int, list[tuple[str, int]]]:
+    """Measure exact serialized items/manifest bytes and raw file sizes before writing a component bundle.
+
+    Returns ``(raw_by_date, shared_bytes, loose_raw_sizes)``.
+    """
+    manifest_items: list[dict[str, Any]] = []
+    jsonl_lines: list[str] = []
+    raw_by_date: dict[str, int] = {}
+    unique_raw_sizes: dict[str, int] = {}
+    seen_ids: set[str] = set()
+
+    for item in items:
+        item_id = str(item.item_id).strip()
+        if not item_id or item_id in seen_ids:
+            raise ValueError(f"duplicate or empty item_id in bundle: {item_id!r}")
+        seen_ids.add(item_id)
+
+        row_dict = item.to_jsonl_dict()
+        ext = str(item.raw_extension or "bin").lstrip(".").lower()
+        content_hash = sha256_hex(item.raw_bytes)
+        raw_rel_path = f"raw/{content_hash}.{ext}"
+        raw_size = len(item.raw_bytes)
+        unique_raw_sizes.setdefault(raw_rel_path, raw_size)
+        day = str(item.extra_fields.get("trade_date"))
+        raw_by_date[day] = raw_by_date.get(day, 0) + raw_size
+
+        manifest_items.append(
+            {
+                "item_id": item_id,
+                "url": item.url,
+                "http_status": int(item.http_status),
+                "content_sha256": content_hash,
+                "raw_path": raw_rel_path,
+                "bytes": raw_size,
+            }
+        )
+        jsonl_lines.append(json.dumps(row_dict, sort_keys=True, ensure_ascii=False))
+
+    items_bytes = (("\n".join(jsonl_lines) + "\n") if jsonl_lines else "").encode("utf-8")
+    bundle_hash = compute_bundle_sha256([m["content_sha256"] for m in manifest_items])
+    manifest: dict[str, Any] = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "source_id": policy.source_id,
+        "run_id": run_id,
+        "collector_version": collector_version,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "fetch_policy_hash": policy.policy_hash,
+        "robots_decision": policy.robots_decision,
+        "terms_ref": policy.terms_ref,
+        "attribution": policy.attribution,
+        "items": manifest_items,
+        "status": status,
+        "bundle_sha256": bundle_hash,
+        "items_sha256": sha256_hex(items_bytes),
+    }
+    if request_scope is not None:
+        manifest["request_scope"] = dict(request_scope)
+    manifest_bytes = len((json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+    return raw_by_date, len(items_bytes) + manifest_bytes, list(unique_raw_sizes.items())
+
+
 class BundleWriter:
     """Writes collector bundles and maintains bundles/index.json and status.json."""
 
@@ -174,6 +246,7 @@ class BundleWriter:
         skipped_count: int = 0,
         reason: str | None = None,
         source_url: str | None = None,
+        request_scope: Mapping[str, Any] | None = None,
     ) -> WrittenBundle:
         if status not in VALID_BUNDLE_STATUSES:
             raise ValueError(f"bundle status must be one of {sorted(VALID_BUNDLE_STATUSES)}, got {status!r}")
@@ -247,6 +320,8 @@ class BundleWriter:
             manifest["reason"] = reason
         if source_url:
             manifest["source_url"] = source_url
+        if request_scope is not None:
+            manifest["request_scope"] = dict(request_scope)
 
         items_path = bundle_dir / "items.jsonl"
         items_text = ("\n".join(jsonl_lines) + "\n") if jsonl_lines else ""

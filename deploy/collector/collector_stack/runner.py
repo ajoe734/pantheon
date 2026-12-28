@@ -26,6 +26,7 @@ from .bundle import (
     WrittenBundle,
     _atomic_write_json,
     _parse_manifest_utc,
+    measure_component_bundle_bytes,
     utc_iso,
     verify_component_bundle_directory,
 )
@@ -653,22 +654,41 @@ class CollectorRunner:
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
         policy = self.config.get_source(VOLUME_COMPONENTS_SOURCE)
         now = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
-        # Read state first so corrupt collector-state.json fails closed before any disk or index write.
-        state = self.state_store.get_source_state(
-            VOLUME_COMPONENTS_SOURCE, current_policy_hash=policy.policy_hash, now=now)
-        self.state_store.get_source_state(
-            VOLUME_COMPONENTS_STATE_KEY, current_policy_hash=policy.policy_hash, now=now)
+        # Read/validate state first (read-only) so corrupt collector-state.json fails closed before any disk or index write.
+        _validate_volume_components_state(self)
         _remove_unpublished_component_bundles(self.root_dir)
+        days = list(dict.fromkeys(dates))
+        is_manual = _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id) is None
+        manual_scope = {"dates": sorted(days), "symbols": sorted(symbols)} if is_manual else None
         source_dir = self.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
-        if _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id) is None:
+        if is_manual:
             indexed = _indexed_component_runs(self.root_dir) or set()
             matching = [p for p in sorted(source_dir.glob(f"*/{glob.escape(run_id)}")) if p.is_dir()]
             if len(matching) > 1:
                 raise BundleIntegrityError(f"multiple volume component bundle directories for {run_id}")
             if len(matching) == 1 and _is_unfinished_manual_bundle(matching[0], indexed):
+                verified_manifest = verify_component_bundle_directory(
+                    matching[0],
+                    expected_source_id=VOLUME_COMPONENTS_SOURCE,
+                    expected_run_id=run_id,
+                    expected_trade_date=None,
+                    index_path=self.bundle_writer.bundles_dir / "index.json",
+                    allow_publishing=True,
+                )
+                if not _manual_bundle_matches_request_scope(
+                    matching[0],
+                    verified_manifest,
+                    expected_dates=sorted(days),
+                    expected_symbols=sorted(symbols),
+                ):
+                    raise CollectorConfigError(
+                        f"volume components run_id {run_id!r} already exists for a different or unproven "
+                        "request scope; not overwritten"
+                    )
                 written = _finish_verified_volume_bundle(self, run_id, expected_trade_date=None)
                 _recover_unfinished_manual_volume_bundles(self)
                 assert written is not None
+                state = self.state_store.peek_source_state(VOLUME_COMPONENTS_SOURCE)
                 return RunOutcome(
                     source_id=policy.source_id, run_id=run_id, status="complete", bundle=written, state=state,
                 )
@@ -687,7 +707,6 @@ class CollectorRunner:
             raise SourcePausedError("volume components were refused today; no further request until tomorrow")
         if any(source_dir.glob(f"*/{glob.escape(run_id)}")):
             raise CollectorConfigError(f"volume components run_id {run_id!r} is already stored; not overwritten")
-        days = list(dict.fromkeys(dates))
         count, used, largest = _volume_components_usage(self.root_dir)
         full = f"volume components store is full: bundles={count}/{VOLUME_COMPONENTS_MAX_BUNDLES} " \
                f"bytes={used}/{VOLUME_COMPONENTS_MAX_BYTES}"
@@ -721,28 +740,27 @@ class CollectorRunner:
             raise
         if not items:
             raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
-        # raw file + items.jsonl row + manifest entry per item, plus manifest envelope.
-        raw_by_date: dict[str, int] = {}
-        shared = 1024  # manifest envelope; rows and manifest entries count for every date of the bundle
-        for item in items:
-            day = str(item.extra_fields.get("trade_date"))
-            shared += len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
-            shared += len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
-            raw_by_date[day] = raw_by_date.get(day, 0) + len(item.raw_bytes)
+        raw_by_date, shared, loose_raw_sizes = measure_component_bundle_bytes(
+            policy=policy,
+            collector_version=self.config.collector_version,
+            run_id=run_id,
+            items=items,
+            started_at=started_iso,
+            finished_at=finished_iso,
+            request_scope=manual_scope,
+        )
         incoming = sum(raw_by_date.values()) + shared
-        incoming_pack_peak = _pack_archive_peak_bytes([
-            (f"raw/{'0' * 64}.{item.raw_extension}", len(item.raw_bytes))
-            for item in items
-        ])
+        incoming_pack_peak = _pack_archive_peak_bytes(loose_raw_sizes)
         if (any(stored.get(day, 0) + size + shared + max(pack_peaks.get(day, 0), incoming_pack_peak)
                 > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
                 for day, size in raw_by_date.items())
-                or used + incoming + max(largest, incoming) > VOLUME_COMPONENTS_MAX_BYTES):
+                or used + incoming + max(largest, incoming, incoming_pack_peak) > VOLUME_COMPONENTS_MAX_BYTES):
             raise VolumeComponentsCapacityError(f"{full} incoming={incoming}")
         writer = _ComponentsBundleWriter(
             self.root_dir, collector_version=self.config.collector_version, state_store=self.state_store)
         written = writer.write_bundle(
-            policy=policy, run_id=run_id, items=items, started_at=started_iso, finished_at=finished_iso)
+            policy=policy, run_id=run_id, items=items, started_at=started_iso, finished_at=finished_iso,
+            request_scope=manual_scope)
         self.state_store.record_run_outcome(
             source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=finished_iso,
             policy_hash=policy.policy_hash, block_reason=None)
@@ -1389,6 +1407,64 @@ def _is_unfinished_manual_bundle(bundle_dir: Path, indexed: set[tuple[str, str]]
     )
 
 
+def _validate_volume_components_state(runner: CollectorRunner) -> None:
+    """Validate collector-state.json entries read-only before any recovery, index, or disk mutation."""
+    with runner.state_store.transaction():
+        runner.state_store.peek_source_state(VOLUME_COMPONENTS_SOURCE)
+        runner.state_store.peek_source_state(VOLUME_COMPONENTS_STATE_KEY)
+        runner.state_store.validate_quota_state(VOLUME_COMPONENTS_STATE_KEY)
+
+
+def _manual_bundle_matches_request_scope(
+    bundle_dir: Path,
+    manifest: Mapping[str, Any],
+    *,
+    expected_dates: Sequence[str],
+    expected_symbols: Sequence[str],
+) -> bool:
+    """True only when a stored manual bundle proves it matches the retried dates and symbols."""
+    scope = manifest.get("request_scope")
+    if not isinstance(scope, Mapping):
+        return False
+    raw_dates = scope.get("dates")
+    raw_symbols = scope.get("symbols")
+    if not isinstance(raw_dates, list) or not isinstance(raw_symbols, list):
+        return False
+    if not all(isinstance(d, str) and bool(d) for d in raw_dates):
+        return False
+    if not all(isinstance(s, str) and bool(s) for s in raw_symbols):
+        return False
+    try:
+        from datetime import date as _date
+
+        if not all(_date.fromisoformat(d).isoformat() == d for d in raw_dates):
+            return False
+    except ValueError:
+        return False
+    expected_dates_sorted = sorted(set(expected_dates))
+    expected_symbols_sorted = sorted(set(expected_symbols))
+    if sorted(set(raw_dates)) != expected_dates_sorted or sorted(set(raw_symbols)) != expected_symbols_sorted:
+        return False
+    allowed_dates = set(expected_dates_sorted)
+    allowed_symbols = set(expected_symbols_sorted)
+    try:
+        lines = (bundle_dir / "items.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(row, Mapping):
+            return False
+        if row.get("trade_date") not in allowed_dates or row.get("symbol") not in allowed_symbols:
+            return False
+    return True
+
+
 def _finish_verified_volume_bundle(
     runner: CollectorRunner, run_id: str, *, expected_trade_date: str | None
 ) -> WrittenBundle | None:
@@ -1415,23 +1491,23 @@ def _finish_verified_volume_bundle(
         allow_publishing=True,
     )
     finished_dt = _parse_manifest_utc(manifest["finished_at"], "finished_at")
-    runner.bundle_writer._update_index(
-        source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
-        finished_at=manifest["finished_at"], status=manifest["status"],
-        bundle_sha256=manifest["bundle_sha256"],
-    )
-    (bundle_dir / PUBLISHING_MARKER).unlink(missing_ok=True)
     with runner.state_store.transaction():
-        state = runner.state_store.get_source_state(
-            VOLUME_COMPONENTS_STATE_KEY,
-            current_policy_hash=manifest["fetch_policy_hash"],
-            now=finished_dt,
+        # Validate state read-only BEFORE updating index.json or removing .publishing.
+        runner.state_store.peek_source_state(VOLUME_COMPONENTS_SOURCE)
+        state = runner.state_store.peek_source_state(VOLUME_COMPONENTS_STATE_KEY)
+        runner.state_store.validate_quota_state(VOLUME_COMPONENTS_STATE_KEY)
+        runner.bundle_writer._update_index(
+            source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
+            finished_at=manifest["finished_at"], status=manifest["status"],
+            bundle_sha256=manifest["bundle_sha256"],
         )
+        (bundle_dir / PUBLISHING_MARKER).unlink(missing_ok=True)
         # Never clear a newer refusal, pause, or outcome recorded at/after this publish.
         if (
             not state.paused
             and (not state.last_run_at or _utc(state.last_run_at) < finished_dt)
             and (not state.last_blocked_at or _utc(state.last_blocked_at) < finished_dt)
+            and (state.consecutive_blocks == 0 or bool(state.last_blocked_at or state.last_run_at))
         ):
             runner.state_store.record_run_outcome(
                 source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=manifest["finished_at"],
@@ -1452,12 +1528,14 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
 
     The caller holds the publish lock. A damaged published bundle raises and is left as evidence.
     """
+    _validate_volume_components_state(runner)
     _remove_unpublished_component_bundles(runner.root_dir)
     return _finish_verified_volume_bundle(runner, run_id, expected_trade_date=trade_date) is not None
 
 
 def _recover_unfinished_manual_volume_bundles(runner: CollectorRunner) -> list[WrittenBundle]:
     """Index verified unfinished manual component bundles without refetching or marking the daily ledger."""
+    _validate_volume_components_state(runner)
     _remove_unpublished_component_bundles(runner.root_dir)
     indexed = _indexed_component_runs(runner.root_dir) or set()
     recovered: list[WrittenBundle] = []
@@ -1477,11 +1555,13 @@ def _recover_unfinished_manual_volume_bundles(runner: CollectorRunner) -> list[W
 
 def _recover_earlier_volume_bundles(runner: CollectorRunner, trade_date: str) -> None:
     """Index earlier days' complete bundles whose publish was cut off with no later tick that day."""
+    _validate_volume_components_state(runner)
     indexed = _indexed_component_runs(runner.root_dir) or set()
     source_dir = runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
     for bundle_dir in sorted(source_dir.glob(f"*/{VOLUME_COMPONENTS_RUN_PREFIX}????-??-??")):
         day = bundle_dir.name.removeprefix(VOLUME_COMPONENTS_RUN_PREFIX)
-        if day >= trade_date or (bundle_dir.parent.name, bundle_dir.name) in indexed:
+        has_publishing = (bundle_dir / PUBLISHING_MARKER).is_file()
+        if day >= trade_date or (not has_publishing and (bundle_dir.parent.name, bundle_dir.name) in indexed):
             continue
         try:
             if (bundle_dir / "manifest.json").is_file() and _recover_volume_bundle(runner, bundle_dir.name, day):
@@ -1550,14 +1630,15 @@ def _capture_volume_components_locked(
         snapshot["last_attempt_at"] = utc_iso(now)
         runner.state_store.record_close_capture(key, snapshot)
 
+    _validate_volume_components_state(runner)
     _recover_unfinished_manual_volume_bundles(runner)
+    _recover_earlier_volume_bundles(runner, trade_date)
     if trade_date in _load(ledger):
         return done("already_captured", "captured", None)
 
     final_tick = clock >= WINDOW_END
     run_id = f"{VOLUME_COMPONENTS_RUN_PREFIX}{trade_date}"
     try:
-        _recover_earlier_volume_bundles(runner, trade_date)
         # Recovery needs no request, so it runs before a day that gave up (or used every attempt) stops.
         if _recover_volume_bundle(runner, run_id, trade_date):
             _mark(ledger, trade_date, run_id)

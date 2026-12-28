@@ -135,6 +135,7 @@ def _run_volume_components(parser: argparse.ArgumentParser, args: argparse.Names
         "run_id": outcome.run_id,
         "status": outcome.status,
         "dates": dates,
+        "bundle_dates": sorted({str(row["trade_date"]) for row in rows if row.get("trade_date")}),
         "items": len(rows),
         "missing_symbols": sorted(set(symbols) - {row["symbol"] for row in rows}),
         "bundle_dir": str(outcome.bundle.bundle_dir),

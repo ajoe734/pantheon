@@ -863,18 +863,20 @@ def test_multiday_per_date_cap_reserves_whole_bundle_packing_peak(tmp_path, test
     host, _, runner = setup(tmp_path, test_hasher, transport)
 
     policy = runner.config.get_source(SOURCE)
+    symbols_all = [str(n) for n in range(1200, 1280)] + ["2330"]
     sample = runner.build_collector(policy).collect_volume_components(
-        dates=[DAY, day2], symbols_filter=[str(n) for n in range(1200, 1280)] + ["2330"],
+        dates=[DAY, day2], symbols_filter=symbols_all,
         fetched_at=runner_module.utc_iso(at("18:00")))
-    raw_by_date: dict[str, int] = {}
-    shared = 1024
-    for item in sample:
-        d = str(item.extra_fields.get("trade_date"))
-        shared += len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
-        shared += len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
-        raw_by_date[d] = raw_by_date.get(d, 0) + len(item.raw_bytes)
-    whole_peak = runner_module._pack_archive_peak_bytes([
-        (f"raw/{'0' * 64}.{item.raw_extension}", len(item.raw_bytes)) for item in sample])
+    raw_by_date, shared, loose_raw_sizes = bundle_module.measure_component_bundle_bytes(
+        policy=policy,
+        collector_version=runner.config.collector_version,
+        run_id="volume-components-multiday",
+        items=sample,
+        started_at=runner_module.utc_iso(at("18:00")),
+        finished_at=runner_module.utc_iso(at("18:00")),
+        request_scope={"dates": sorted([DAY, day2]), "symbols": sorted(symbols_all)},
+    )
+    whole_peak = runner_module._pack_archive_peak_bytes(loose_raw_sizes)
     day1_only = raw_by_date[DAY] + shared
     day2_only = raw_by_date[day2] + shared
     assert day1_only < day1_only + whole_peak and whole_peak > 4096
@@ -1625,3 +1627,268 @@ def test_unfinished_manual_publish_recovers_on_same_id_and_scheduled_ticks_witho
     assert capture(make_runner(host_d, transport_d, test_hasher), "18:20", DAY) == "captured"
     assert index(host_d) == [f"volume-components-{DAY}"]
     assert bundle_d.is_dir() and (bundle_d / PUBLISHING_MARKER).is_file()
+
+
+def _config_with_source_patch(patch_source: dict):
+    from collector_stack.config import DEFAULT_POLICY_PATH, validate_collector_config
+
+    raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw["sources"][SOURCE].update(patch_source)
+    return validate_collector_config(raw, env={})
+
+
+def test_unfinished_manual_recovery_keeps_newer_policy_403_pause_without_unpausing(
+    tmp_path, test_hasher, monkeypatch
+):
+    """Finding 1: recovering an old manual bundle must not pass its historical policy hash to get_source_state."""
+    from collector_stack.bundle import PUBLISHING_MARKER
+    from collector_stack.runner import CollectorRunner
+
+    manual_id = "volume-components-20261222T100000Z"
+    host = tmp_path / "host"
+    list_symbols(host)
+
+    # 12/22: manual bundle interrupted before _update_index under old policy.
+    old_transport = transport_with()
+    old_cfg = _config_with_source_patch({})
+    old_runner = CollectorRunner(old_cfg, root_dir=host, transport=old_transport, hasher=test_hasher)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            old_runner.run_volume_components(
+                run_id=manual_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00", DAY), finished_at=at("18:00", DAY),
+            )
+    (bundle,) = bundle_dirs(host)
+    assert (bundle / PUBLISHING_MARKER).is_file()
+    old_hash = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["fetch_policy_hash"]
+
+    # Policy changes; 12/23 and 12/24 fail _update_index and each hit HTTP 403 -> paused on new_hash.
+    new_cfg = _config_with_source_patch({"attribution": "updated TWSE attribution policy"})
+    new_hash = new_cfg.get_source(SOURCE).policy_hash
+    assert new_hash != old_hash
+    t_new = FixtureTransport()
+    for d in ("2026-12-23", "2026-12-24", "2026-12-28"):
+        t_new.register(component_url("intraday_odd", d), "denied", http_status=403)
+    new_runner = CollectorRunner(new_cfg, root_dir=host, transport=t_new, hasher=test_hasher)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        assert capture(new_runner, "18:00", "2026-12-23") == "gave_up"
+        assert capture(new_runner, "18:00", "2026-12-24") == "gave_up"
+    paused = new_runner.state_store.peek_source_state(KEY)
+    assert paused.paused is True and paused.paused_policy_hash == new_hash
+    assert len(t_new.calls) == 2
+
+    # 12/28: index recovers. Scheduled tick indexes the old manual bundle, sends 0 HTTP requests, stays paused.
+    restarted = CollectorRunner(new_cfg, root_dir=host, transport=t_new, hasher=test_hasher)
+    outcome = capture(restarted, "18:00", "2026-12-28")
+    assert outcome == "failed:SourcePausedError"
+    assert len(t_new.calls) == 2
+    assert index(host) == [manual_id]
+    assert not (bundle / PUBLISHING_MARKER).exists()
+    after = restarted.state_store.peek_source_state(KEY)
+    assert after.paused is True and after.paused_policy_hash == new_hash
+
+
+def test_last_tick_interrupted_after_index_write_recovers_marker_and_ledger_next_day(
+    tmp_path, test_hasher, monkeypatch
+):
+    """Finding 2: a 23:00 daily run interrupted after _update_index and before unlink(.publishing) finishes next day."""
+    from collector_stack.bundle import PUBLISHING_MARKER
+
+    day2 = "2026-12-23"
+    transport = transport_with()
+    for category in CATEGORIES:
+        transport.register(component_url(category, day2),
+                           json.dumps(report_payload(category, day=day2), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+
+    # Real _update_index writes index.json, then crash before unlinking .publishing and marking ledger.
+    real_update_index = BundleWriter._update_index
+    orig_unlink = Path.unlink
+
+    def crash_on_publishing_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == PUBLISHING_MARKER and self.parent.name == RUN_ID:
+            raise OSError("simulated crash before unlink")
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", real_update_index)
+        patch.setattr(Path, "unlink", crash_on_publishing_unlink)
+        res = capture(runner, "23:00", DAY)
+    assert res == "failed:OSError"
+    bundle = next(p for p in bundle_dirs(host) if p.name == RUN_ID)
+    assert index(host) == [RUN_ID] and (bundle / PUBLISHING_MARKER).is_file()
+    calls_before = len(transport.calls)
+    assert calls_before == 4
+
+    # Next day restart completes recovery (removes .publishing, marks 12/22 ledger) without refetching 12/22.
+    restarted = make_runner(host, transport, test_hasher)
+    assert capture(restarted, "18:00", day2) == "captured"
+    assert not (bundle / PUBLISHING_MARKER).exists()
+    ledger = json.loads((host / "state" / "same-day-close" / "volume-components.json").read_text(encoding="utf-8"))
+    assert DAY in ledger["completed"] and day2 in ledger["completed"]
+    assert len(transport.calls) == 8  # 4 for 12/22 + 4 for 12/23; zero refetch
+    assert index(host) == [RUN_ID, f"volume-components-{day2}"]
+
+    pack_res = pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                            now=at("18:00", "2027-02-01"))
+    assert pack_res.packed_count == 2 and pack_res.failed_count == 0
+    prune_res = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
+    assert set(prune_res.removed) == {p for p in bundle_dirs(host)} or len(prune_res.removed) == 2
+    assert prune_res.damaged == []
+
+
+@pytest.mark.parametrize("kind", ["manual", "daily"])
+@pytest.mark.parametrize("bad_key", [KEY, SOURCE])
+def test_corrupt_state_refuses_recovery_before_index_write_or_unlink(
+    tmp_path, test_hasher, monkeypatch, kind, bad_key
+):
+    """Finding 3: corrupt collector-state.json must fail closed before writing index.json or removing .publishing."""
+    from collector_stack.bundle import PUBLISHING_MARKER
+
+    host, transport, runner = setup(tmp_path, test_hasher)
+    run_id = "volume-components-20261222T100000Z" if kind == "manual" else RUN_ID
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        if kind == "manual":
+            with pytest.raises(OSError):
+                runner.run_volume_components(
+                    run_id=run_id, dates=[DAY], symbols_filter=SYMBOLS,
+                    started_at=at("18:00"), finished_at=at("18:00"),
+                )
+        else:
+            assert capture(runner, "18:00", DAY) == "failed:OSError"
+
+    (bundle,) = bundle_dirs(host)
+    assert (bundle / PUBLISHING_MARKER).is_file()
+    index_path = host / "bundles" / "index.json"
+    assert not index_path.exists()
+
+    state_path = host / "state" / "collector-state.json"
+    raw_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"sources": {}, "quotas": {}}
+    raw_state.setdefault("sources", {})[bad_key] = None
+    corrupt_text = json.dumps(raw_state)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(corrupt_text, encoding="utf-8")
+
+    restarted = make_runner(host, transport, test_hasher)
+    assert capture(restarted, "18:20", DAY) == "failed:CollectorStateError"
+    assert not index_path.exists()
+    assert (bundle / PUBLISHING_MARKER).is_file()
+    assert state_path.read_text(encoding="utf-8") == corrupt_text
+    if kind == "manual":
+        with pytest.raises(runner_module.CollectorStateError):
+            restarted.run_volume_components(
+                run_id=run_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:20"), finished_at=at("18:20"),
+            )
+        assert not index_path.exists()
+        assert (bundle / PUBLISHING_MARKER).is_file()
+        assert state_path.read_text(encoding="utf-8") == corrupt_text
+
+
+def test_same_id_manual_recovery_verifies_request_scope_and_rejects_mismatch(
+    tmp_path, test_hasher, monkeypatch, capsys
+):
+    """Finding 4: same-ID manual retry must match requested dates and symbols (and prove scope in manifest)."""
+    from collector_stack.bundle import PUBLISHING_MARKER
+
+    manual_id = "volume-components-20261222T100000Z"
+    day2 = "2026-12-23"
+    transport = transport_with()
+    for category in CATEGORIES:
+        transport.register(component_url(category, day2),
+                           json.dumps(report_payload(category, day=day2), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    monkeypatch.setattr(runner_module, "LiveScraplingTransport", lambda: transport)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            runner.run_volume_components(
+                run_id=manual_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"),
+            )
+    (bundle,) = bundle_dirs(host)
+    calls_before = len(transport.calls)
+    index_path = host / "bundles" / "index.json"
+    assert not index_path.exists() and (bundle / PUBLISHING_MARKER).is_file()
+
+    # Different date (12/23) and different symbol (2317) via CLI and runner must both fail closed.
+    salt_file = tmp_path / "salt"
+    salt_file.write_bytes(b"host-local-test-salt-9f8e7d6c5b4a3210-never-committed")
+    cli_base = [
+        "--root-dir", str(host), "--salt-file", str(salt_file),
+        "run", "--source", SOURCE, "--volume-components", "--run-id", manual_id,
+    ]
+    for bad_args, bad_dates, bad_syms in (
+        (["--symbols", "2330,0050", "--start-date", day2, "--end-date", day2], [day2], ["2330", "0050"]),
+        (["--symbols", "2317", "--start-date", DAY, "--end-date", DAY], [DAY], ["2317"]),
+    ):
+        with pytest.raises(CollectorConfigError, match="request scope"):
+            cli.main([*cli_base, *bad_args])
+        assert capsys.readouterr().out == ""
+        with pytest.raises(CollectorConfigError, match="request scope"):
+            runner.run_volume_components(
+                run_id=manual_id, dates=bad_dates, symbols_filter=bad_syms,
+                started_at=at("18:10"), finished_at=at("18:10"),
+            )
+    assert len(transport.calls) == calls_before
+    assert not index_path.exists() and (bundle / PUBLISHING_MARKER).is_file()
+
+    # Unproven legacy unfinished manual bundle (missing request_scope) also fails closed.
+    legacy_host = tmp_path / "legacy"
+    legacy_id = "volume-components-legacy"
+    legacy_runner = make_runner(legacy_host, transport_with(), test_hasher)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        with pytest.raises(OSError):
+            legacy_runner.run_volume_components(
+                run_id=legacy_id, dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"),
+            )
+    (legacy_bundle,) = bundle_dirs(legacy_host)
+    legacy_manifest = json.loads((legacy_bundle / "manifest.json").read_text(encoding="utf-8"))
+    legacy_manifest.pop("request_scope", None)
+    (legacy_bundle / "manifest.json").write_text(json.dumps(legacy_manifest), encoding="utf-8")
+    with pytest.raises(CollectorConfigError, match="request scope"):
+        legacy_runner.run_volume_components(
+            run_id=legacy_id, dates=[DAY], symbols_filter=SYMBOLS,
+            started_at=at("18:10"), finished_at=at("18:10"),
+        )
+    assert not (legacy_host / "bundles" / "index.json").exists()
+
+    # Exact matching retry via CLI recovers cleanly with 0 requests and reports bundle_dates.
+    assert cli.main([*cli_base, "--symbols", "2330,0050", "--start-date", DAY, "--end-date", DAY]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "complete"
+    assert report["dates"] == [DAY] and report["bundle_dates"] == [DAY]
+    assert report["missing_symbols"] == []
+    assert len(transport.calls) == calls_before
+    assert index(host) == [manual_id] and not (bundle / PUBLISHING_MARKER).exists()
+
+
+def test_escaped_attribution_enforced_against_per_date_byte_cap(tmp_path, test_hasher):
+    """Finding 5 (collector): JSON-escaped attribution length must be counted against the 4 MiB per-date cap."""
+    from collector_stack.runner import VOLUME_COMPONENTS_MAX_BYTES_PER_DATE, CollectorRunner, _volume_components_date_usage
+
+    escaped_attr = "aa" + "\n" * 32000 + "zz"
+    cfg = _config_with_source_patch({"attribution": escaped_attr})
+    host = tmp_path / "host"
+    list_symbols(host)
+    transport = transport_with()
+    runner = CollectorRunner(cfg, root_dir=host, transport=transport, hasher=test_hasher)
+
+    # Pre-fill 12/22 with an existing packed component bundle leaving exactly 40,000 bytes headroom.
+    headroom = 40_000
+    filler_dir = host / "bundles" / SOURCE / DAY / "volume-components-filler"
+    filler_dir.mkdir(parents=True)
+    (filler_dir / "raw.zip").write_bytes(b"x" * (VOLUME_COMPONENTS_MAX_BYTES_PER_DATE - headroom))
+    stored, peaks = _volume_components_date_usage(host)
+    assert stored[DAY] + peaks.get(DAY, 0) == VOLUME_COMPONENTS_MAX_BYTES_PER_DATE - headroom
+
+    assert capture(runner, "18:00", DAY) == "failed:VolumeComponentsCapacityError"
+    assert [p.name for p in (host / "bundles" / SOURCE / DAY).iterdir()] == ["volume-components-filler"]
+    stored_after, peaks_after = _volume_components_date_usage(host)
+    assert stored_after[DAY] + peaks_after.get(DAY, 0) <= VOLUME_COMPONENTS_MAX_BYTES_PER_DATE

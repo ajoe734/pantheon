@@ -271,6 +271,41 @@ class CollectorStateStore:
                 os.unlink(tmp_name)
 
     @_transaction
+    def peek_source_state(self, source_id: str) -> SourceRuntimeState:
+        """Read and validate one source's state without unpausing, migrating, or writing."""
+        data = self._load_all()
+        if source_id not in data["sources"]:
+            raw: Mapping[str, Any] = {}
+        else:
+            raw = data["sources"][source_id]
+            if not isinstance(raw, Mapping):
+                raise CollectorStateError(f"collector state entry for source {source_id!r} must be a JSON object")
+        try:
+            state = SourceRuntimeState.from_dict(source_id, raw)
+            if state.retry_at:
+                _utc(state.retry_at)
+            if state.last_run_at:
+                _utc(state.last_run_at)
+            if state.last_blocked_at:
+                _utc(state.last_blocked_at)
+        except (ValueError, TypeError) as exc:
+            raise CollectorStateError(f"collector state entry for source {source_id!r} is corrupt: {exc}") from exc
+        return state
+
+    @_transaction
+    def validate_quota_state(self, quota_key: str) -> None:
+        """Validate every persisted date count under ``quota_key`` without mutating state."""
+        data = self._load_all()
+        quotas = data["quotas"]
+        if quota_key not in quotas:
+            return
+        by_date = quotas[quota_key]
+        if not isinstance(by_date, Mapping):
+            raise CollectorStateError(f"collector quota entry for {quota_key!r} must be a JSON object")
+        for date_str in by_date:
+            self._quota_count(quotas, quota_key, str(date_str))
+
+    @_transaction
     def get_source_state(
         self, source_id: str, *, current_policy_hash: str | None = None,
         now: datetime | None = None,

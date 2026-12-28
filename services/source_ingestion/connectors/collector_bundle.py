@@ -331,6 +331,39 @@ def _utc(value: Any, field_name: str, *, allow_rfc2822: bool = False) -> datetim
         raise SourceEvidenceError(f"collector bundle {field_name} is out of UTC range: {text!r}") from exc
 
 
+def _component_utc(value: Any, field_name: str) -> datetime:
+    """Strictly parse a component ISO-8601 timestamp with explicit timezone and Asia/Taipei range."""
+    if not isinstance(value, str):
+        raise SourceEvidenceError(f"collector bundle {field_name} must be an ISO-8601 string: {value!r}")
+    if not value or value != value.strip() or "T" not in value:
+        raise SourceEvidenceError(
+            f"collector bundle {field_name} must be an ISO-8601 timestamp without surrounding whitespace: {value!r}"
+        )
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise SourceEvidenceError(f"collector bundle {field_name} must be ISO-8601: {value!r}") from exc
+    if parsed.tzinfo is None:
+        raise SourceEvidenceError(f"collector bundle {field_name} must include timezone offset: {value!r}")
+    try:
+        utc_dt = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise SourceEvidenceError(f"collector bundle {field_name} is out of UTC range: {value!r}") from exc
+    _taipei_date(utc_dt, field_name)
+    return utc_dt
+
+
+def _canonical_iso_date(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise SourceEvidenceError(f"collector bundle {field_name} must be a canonical ISO date: {value!r}")
+    try:
+        if date.fromisoformat(value).isoformat() != value:
+            raise ValueError("non-canonical date")
+    except ValueError as exc:
+        raise SourceEvidenceError(f"collector bundle {field_name} must be a canonical ISO date: {value!r}") from exc
+    return value
+
+
 def _taipei_date(value: datetime, field_name: str) -> date:
     try:
         return value.astimezone(_TAIPEI_TZ).date()
@@ -2124,6 +2157,7 @@ def _bundle_trade_date(entry: Mapping[str, Any], items: Sequence[Mapping[str, An
 
 
 _SAFE_COMPONENT_RUN_ID_RE = re.compile(r"\Avolume-components-[A-Za-z0-9._-]+\Z")
+_COMPONENT_DAILY_RUN_ID_RE = re.compile(r"\Avolume-components-(\d{4}-\d{2}-\d{2})\Z")
 
 
 def _is_valid_component_run_id(run_id: Any) -> bool:
@@ -2306,19 +2340,41 @@ def verify_bundle(
             raise SourceEvidenceError(
                 f"collector bundle volume components must have status 'complete', got {status!r}"
             )
+        bundle_date = _canonical_iso_date(entry.get("date"), "index date")
+        finished_at = _component_utc(manifest.get("finished_at"), "finished_at")
+        index_finished_at = _component_utc(entry.get("finished_at"), "index finished_at")
+        if finished_at != index_finished_at:
+            raise SourceEvidenceError("collector bundle finished_at does not match its index entry")
+        started_at = _component_utc(manifest.get("started_at"), "started_at")
         if finished_at < started_at:
             raise SourceEvidenceError(
                 f"collector bundle finished_at ({manifest.get('finished_at')!r}) is earlier than "
                 f"started_at ({manifest.get('started_at')!r})"
             )
-        _taipei_date(started_at, "started_at")
-        _taipei_date(finished_at, "finished_at")
+        if finished_at.date().isoformat() != bundle_date:
+            raise SourceEvidenceError(
+                f"collector bundle finished_at UTC date ({finished_at.date().isoformat()}) != "
+                f"directory date ({bundle_date})"
+            )
+        daily_match = _COMPONENT_DAILY_RUN_ID_RE.fullmatch(run_id)
+        expected_daily_date = daily_match.group(1) if daily_match is not None else None
+        if expected_daily_date is not None and bundle_date != expected_daily_date:
+            raise SourceEvidenceError(
+                f"collector bundle daily run_id date ({expected_daily_date}) != directory date ({bundle_date})"
+            )
+        if not manifest_items:
+            raise SourceEvidenceError("collector bundle volume components manifest.items must not be empty")
         # These fields are also used without reading the raw file (capacity, cache completion).
         for item_id, item in manifest_items.items():
             size = item.get("bytes")  # required: room for a missing size must not be reserved as zero
             if not (isinstance(item.get("content_sha256"), str) and isinstance(item.get("raw_path"), str)
                     and type(size) is int and size > 0):
                 raise SourceEvidenceError(f"collector bundle manifest item is malformed: {item_id}")
+            if type(item.get("http_status")) is not int or item.get("http_status") != 200:
+                raise SourceEvidenceError(f"collector bundle manifest item http_status must be 200: {item_id}")
+            item_url = item.get("url")
+            if not isinstance(item_url, str) or not item_url.strip():
+                raise SourceEvidenceError(f"collector bundle manifest item url must be non-empty: {item_id}")
             _safe_raw_path(item["raw_path"])
 
     if compute_bundle_sha256([str(i["content_sha256"]).lower() for i in manifest_items.values()]) != str(
@@ -2343,22 +2399,35 @@ def verify_bundle(
     if sorted(item_ids) != sorted(manifest_items) or len(set(item_ids)) != len(item_ids):
         raise SourceEvidenceError("collector bundle items.jsonl ids do not match manifest.items")
     if run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+        daily_match = _COMPONENT_DAILY_RUN_ID_RE.fullmatch(run_id)
+        expected_daily_date = daily_match.group(1) if daily_match is not None else None
         # The id names the report row, so an altered row cannot drop out of the symbol filter unseen.
         for row in items:
+            item_id = str(row["id"])
             if row.get("dataset") != VOLUME_COMPONENT_DATASET:
-                raise SourceEvidenceError(f"collector bundle row of a volume components run has another dataset: {row['id']}")
-            if str(row["id"]) != (
-                    f"twse-volume-component-{row.get('trade_date')}-{row.get('symbol')}-{row.get('category')}"):
-                raise SourceEvidenceError(f"collector bundle row differs from its item id: {row['id']}")
-            row_fetched = _utc(row.get("fetched_at"), f"item {row['id']} fetched_at")
-            _taipei_date(row_fetched, f"item {row['id']} fetched_at")
+                raise SourceEvidenceError(f"collector bundle row of a volume components run has another dataset: {item_id}")
+            trade_date = _canonical_iso_date(row.get("trade_date"), f"item {item_id} trade_date")
+            if row.get("date") != trade_date:
+                raise SourceEvidenceError(f"collector bundle item {item_id} date differs from trade_date")
+            if expected_daily_date is not None and trade_date != expected_daily_date:
+                raise SourceEvidenceError(
+                    f"collector bundle item {item_id} trade_date ({trade_date}) != daily run_id date ({expected_daily_date})"
+                )
+            if item_id != f"twse-volume-component-{trade_date}-{row.get('symbol')}-{row.get('category')}":
+                raise SourceEvidenceError(f"collector bundle row differs from its item id: {item_id}")
+            if row.get("url") != manifest_items[item_id].get("url"):
+                raise SourceEvidenceError(f"collector bundle item {item_id} url differs from manifest item")
+            row_fetched = _component_utc(row.get("fetched_at"), f"item {item_id} fetched_at")
             if row_fetched > finished_at:
                 raise SourceEvidenceError(
-                    f"collector bundle item {row['id']} fetched_at is after manifest finished_at"
+                    f"collector bundle item {item_id} fetched_at is after manifest finished_at"
                 )
-            if row.get("published_at"):
-                row_pub = _utc(row.get("published_at"), f"item {row['id']} published_at", allow_rfc2822=True)
-                _taipei_date(row_pub, f"item {row['id']} published_at")
+            if row.get("published_at") is not None:
+                row_pub = _component_utc(row.get("published_at"), f"item {item_id} published_at")
+                if row_pub > row_fetched:
+                    raise SourceEvidenceError(
+                        f"collector bundle item {item_id} published_at is after fetched_at"
+                    )
 
     if priority_codes:
         codes = {str(c).strip().upper() for c in priority_codes if str(c).strip()}
@@ -3338,10 +3407,15 @@ class CollectorBundleAdapter:
         for entry in entries:
             if not isinstance(entry, dict) or str(entry.get("source_id") or "") != self.source_id:
                 continue
+            is_comp_candidate = self._owns_components() and _is_component_run_id_candidate(_raw_run_id(entry))
             try:
-                finished = _utc(entry.get("finished_at"), "index finished_at")
+                finished = (
+                    _component_utc(entry.get("finished_at"), "index finished_at")
+                    if is_comp_candidate
+                    else _utc(entry.get("finished_at"), "index finished_at")
+                )
             except SourceEvidenceError as exc:
-                if self._owns_components() and _is_component_run_id_candidate(_raw_run_id(entry)):
+                if is_comp_candidate:
                     logger.error(
                         "volume components %r has invalid index finished_at; isolating: %s",
                         _raw_run_id(entry),
@@ -5383,6 +5457,36 @@ class CollectorBundleAdapter:
             if published_at > fetched_at:
                 raise SourceEvidenceError(f"collector item {item_id} published_at is after its fetch time")
             return published_at
+        if row.get("dataset") == VOLUME_COMPONENT_DATASET:
+            session_close = datetime(trade_date.year, trade_date.month, trade_date.day, 5, 30, tzinfo=timezone.utc)
+            if published_raw is not None:
+                strict_pub = _component_utc(published_raw, f"item {item_id} published_at")
+                if strict_pub > fetched_at:
+                    raise SourceEvidenceError(f"collector item {item_id} published_at is after fetched_at")
+                if _taipei_date(strict_pub, f"item {item_id} published_at") != trade_date:
+                    raise SourceEvidenceError(
+                        f"collector item {item_id} published_at is not on its trade_date {trade_date.isoformat()}"
+                    )
+                if fetched_at < session_close:
+                    raise MarketTimeEvidenceError("market_price_fetched_before_session_close", item_id,
+                                                  f"was fetched before {_iso(session_close)}")
+                if strict_pub < session_close:
+                    raise MarketTimeEvidenceError("market_price_published_before_session_close", item_id,
+                                                  "has a publish time before the session close")
+                return strict_pub
+            if fetched_at < session_close:
+                raise MarketTimeEvidenceError("market_price_fetched_before_session_close", item_id,
+                                              f"was fetched before {_iso(session_close)}")
+            close_utc = _MARKET_EVENT_CLOSE_UTC.get(VOLUME_COMPONENT_DATASET, (6, 30))
+            event_time = datetime(trade_date.year, trade_date.month, trade_date.day, *close_utc, tzinfo=timezone.utc)
+            if event_time > fetched_at:
+                if _taipei_date(fetched_at, f"item {item_id} fetched_at") == trade_date:
+                    return fetched_at
+                raise MarketTimeEvidenceError(
+                    "market_row_not_final", item_id,
+                    f"trade_date {trade_date.isoformat()} event_time {_iso(event_time)} is after "
+                    f"fetched_at {_iso(fetched_at)}")
+            return event_time
         is_price = self.dataset in PRIORITY_LATEST_DATASETS
         session_close = datetime(trade_date.year, trade_date.month, trade_date.day, 5, 30, tzinfo=timezone.utc)
         if is_price and fetched_at < session_close:
@@ -6446,29 +6550,51 @@ class CollectorBundleAdapter:
         if hold.claimed:
             return None  # one bundle's rows per pull, so the next one is judged against what is stored
         usage = volume_components_usage(self._raw_root())
-        manifest_envelope_bytes = sum(
-            len(str(view.manifest.get(k) or "").encode("utf-8"))
+        manifest_fields_escaped = sum(
+            len(json.dumps(str(view.manifest.get(k) or ""), ensure_ascii=False).encode("utf-8"))
             for k in ("attribution", "terms_ref", "robots_decision", "collector_version", "fetch_policy_hash")
         )
         needed_bytes = 0
+        max_item_raw_bytes = 0
         for row in rows:
             item_raw_bytes = int((view.manifest_items.get(str(row["id"]).strip()) or {}).get("bytes") or 0)
-            row_json_bytes = len(
-                json.dumps(dict(row), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            max_item_raw_bytes = max(max_item_raw_bytes, item_raw_bytes)
+            metrics_raw = row.get("metrics")
+            metrics_json_bytes = (
+                len(json.dumps(dict(metrics_raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                if isinstance(metrics_raw, Mapping)
+                else 0
+            )
+            title_json_bytes = len(json.dumps(str(row.get("title") or ""), ensure_ascii=False).encode("utf-8"))
+            core_row_json_bytes = len(
+                json.dumps(
+                    {k: v for k, v in row.items() if k not in ("metrics", "title")},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
             )
             needed_bytes += max(
                 VOLUME_COMPONENTS_ROW_RESERVE_BYTES,
                 4 * item_raw_bytes + 4096,
-                4 * row_json_bytes + 2 * manifest_envelope_bytes + item_raw_bytes + 8192,
+                2 * manifest_fields_escaped
+                + 4 * metrics_json_bytes
+                + title_json_bytes
+                + 6 * core_row_json_bytes
+                + item_raw_bytes
+                + 4096,
             )
-        # The cache manifest is rewritten whole beside the old one, whatever the number of new rows.
-        needed_bytes += len(self._cache_manifest_text(view, rows).encode("utf-8")) + VOLUME_COMPONENTS_TEMP_RESERVE_BYTES
         if page_cap and page_cap > 0:
             first = max(first_page_cap or page_cap, 1)
             chunks = [rows[:first], *(rows[i:i + page_cap] for i in range(first, len(rows), page_cap))]
             needed_run_files = sum(2 * len({str(r.get("trade_date") or "") for r in c}) for c in chunks if c)
+            manifest_peak_multiplier = 2 if len(chunks) > 1 else 1
         else:
             needed_run_files = 2 * len({str(r.get("trade_date") or "") for r in rows})
+            manifest_peak_multiplier = 1
+        # The cache manifest is rewritten whole beside the old one (and per page on paged pulls).
+        cache_manifest_bytes = len(self._cache_manifest_text(view, rows).encode("utf-8"))
+        needed_bytes += manifest_peak_multiplier * cache_manifest_bytes + max_item_raw_bytes + VOLUME_COMPONENTS_TEMP_RESERVE_BYTES
         if (usage["total_bytes"] + hold.reserved_bytes + needed_bytes > VOLUME_COMPONENTS_MAX_BYTES
                 or usage["run_files"] + needed_run_files > VOLUME_COMPONENTS_MAX_RUN_FILES
                 or usage["bundles"] + (not self._raw_bundle_path(bundle).is_dir()) > VOLUME_COMPONENTS_MAX_BUNDLES):
