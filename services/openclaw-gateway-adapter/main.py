@@ -4995,6 +4995,16 @@ def ensure_governed_mcp_servers_http() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
 
 
+_SAFE_GOVERNED_MCP_READBACK_REASONS = frozenset({
+    "gateway_mcp_raw_config_unavailable",
+    "gateway_mcp_servers_not_object",
+    "ambiguous_governed_mcp_prefix",
+    "invalid_governed_mcp_server",
+    "untrusted_persona_mcp_plugin_dist",
+    "agents_list_unreadable",
+})
+
+
 @app.get("/api/openclaw-adapter/agents/mcp/governed-servers")
 def readback_governed_mcp_servers_http() -> JSONResponse:
     """Live Gateway registration vs the owner activation policy (the DEV-B parity readback)."""
@@ -5029,10 +5039,12 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             agents = json.loads((agents_proc.stdout or "").strip() or "[]")
         checked_mcp_servers(servers)
     except Exception as exc:  # noqa: BLE001
+        raw_reason = str(exc).strip()
+        safe_reason = raw_reason if raw_reason in _SAFE_GOVERNED_MCP_READBACK_REASONS else type(exc).__name__
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
-                     "message": type(exc).__name__},
+                     "reason": safe_reason, "message": type(exc).__name__},
         )
     servers = servers if isinstance(servers, dict) else {}
     return JSONResponse(status_code=200, content={

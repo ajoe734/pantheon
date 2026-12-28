@@ -345,11 +345,15 @@ def _devb(body):
 
 
 def test_devb_requires_live_registration_to_match_owner_activation():
-    ok = _devb({"desired_active": {"pantheon-market-data-mcp": True, "pantheon-research-authority-mcp": False},
+    desired = {
+        "pantheon-market-data-mcp": True,
+        "pantheon-research-worker-gateway-mcp": False,
+        "pantheon-research-authority-mcp": False,
+    }
+    ok = _devb({"desired_active": desired,
                 "registered": {"pantheon-market-data-mcp": GOOD}, "deny_all_violations": []})
     assert ok["passed"] is True
-    base = {"desired_active": {"pantheon-market-data-mcp": True, "pantheon-research-authority-mcp": False},
-            "deny_all_violations": []}
+    base = {"desired_active": desired, "deny_all_violations": []}
     miss = _devb({**base, "registered": {}})
     assert miss["passed"] is False and "pantheon-market-data-mcp:active_but_not_registered_with_gateway" in miss["failures"]
     stray = _devb({**base, "registered": {"pantheon-market-data-mcp": GOOD,
@@ -364,12 +368,117 @@ def test_devb_requires_live_registration_to_match_owner_activation():
 
 
 def test_devb_nothing_activated_is_not_applicable_and_empty_env_skips():
-    report = _devb({"desired_active": {"pantheon-market-data-mcp": False, "pantheon-research-authority-mcp": False},
+    report = _devb({"desired_active": {"pantheon-market-data-mcp": False,
+                                       "pantheon-research-worker-gateway-mcp": False,
+                                       "pantheon-research-authority-mcp": False},
                     "registered": {}, "deny_all_violations": []})
     assert report.get("not_applicable") is True and report["passed"] is False
     assert _devb({"desired_active": None})["passed"] is False  # malformed readback is a failure
     probe = _load("persona-tool-mcp-registration-readback")
     assert probe.main() == 77  # empty environment is a skip, never the old pass
+
+
+def test_devb_accepts_three_governed_servers_and_exact_broker_refs_only():
+    import io
+    from urllib.error import HTTPError
+    from integrations.openclaw.persona_agent_sync import GOVERNED_MCP_SERVERS, MCP_BROKER_REFS
+
+    desired_all = {sid: True for sid in GOVERNED_MCP_SERVERS}
+    registered_all = {
+        "pantheon-market-data-mcp": {
+            "command": "node",
+            "args": ["/app/dist/extensions/pantheon-persona-tools/dist/src/market_data_mcp.js", "--stdio"],
+            "env": {"PERSONA_MARKET_DATA_MCP_ENABLED": "true", "PERSONA_MARKET_DATA_OWNER_APPROVED": "true",
+                    **MCP_BROKER_REFS},
+        },
+        "pantheon-research-worker-gateway-mcp": {
+            "command": "node",
+            "args": ["/app/dist/extensions/pantheon-persona-tools/dist/src/research_authority_mcp.js", "--worker-stdio"],
+            "env": {"PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true",
+                    "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", **MCP_BROKER_REFS},
+        },
+        "pantheon-research-authority-mcp": {
+            "command": "node",
+            "args": ["/app/dist/extensions/pantheon-persona-tools/dist/src/research_authority_mcp.js", "--stdio"],
+            "env": {"PERSONA_RESEARCH_BACKTEST_ENABLED": "true", "PERSONA_QUANTLIB_PRICING_ENABLED": "true",
+                    "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", **MCP_BROKER_REFS},
+        },
+    }
+    ok = _devb({"desired_active": desired_all, "registered": registered_all, "deny_all_violations": []})
+    assert ok["passed"] is True, ok["failures"]
+
+    # Missing 3rd server in desired_active fails closed.
+    two_only = {k: v for k, v in desired_all.items() if k != "pantheon-research-worker-gateway-mcp"}
+    malformed = _devb({"desired_active": two_only, "registered": registered_all, "deny_all_violations": []})
+    assert malformed["passed"] is False and "registration_readback_malformed" in malformed["failures"]
+
+    # Wrong stdio mode fails closed.
+    wrong_worker_mode = {**registered_all, "pantheon-research-worker-gateway-mcp": {
+        **registered_all["pantheon-research-worker-gateway-mcp"],
+        "args": ["/app/dist/extensions/pantheon-persona-tools/dist/src/research_authority_mcp.js", "--stdio"],
+    }}
+    assert "pantheon-research-worker-gateway-mcp:args_not_governed_stdio_entrypoint" in _devb(
+        {"desired_active": desired_all, "registered": wrong_worker_mode, "deny_all_violations": []}
+    )["failures"]
+    wrong_market_mode = {**registered_all, "pantheon-market-data-mcp": {
+        **registered_all["pantheon-market-data-mcp"],
+        "args": ["/app/dist/extensions/pantheon-persona-tools/dist/src/market_data_mcp.js", "--worker-stdio"],
+    }}
+    assert "pantheon-market-data-mcp:args_not_governed_stdio_entrypoint" in _devb(
+        {"desired_active": desired_all, "registered": wrong_market_mode, "deny_all_violations": []}
+    )["failures"]
+
+    # Non-object env fails closed.
+    bad_env = {**registered_all, "pantheon-market-data-mcp": {
+        **registered_all["pantheon-market-data-mcp"], "env": ["bad"],
+    }}
+    assert "pantheon-market-data-mcp:env_not_object" in _devb(
+        {"desired_active": desired_all, "registered": bad_env, "deny_all_violations": []}
+    )["failures"]
+
+    # Expanded, literal, or redacted broker refs are rejected.
+    for key, bad_val in (
+        ("PERSONA_TOOL_BROKER_URL_SECRET", "http://expanded.invalid"),
+        ("PERSONA_TOOL_BROKER_URL_SECRET", "__OPENCLAW_REDACTED__"),
+        ("PERSONA_TOOL_BROKER_TOKEN", "literal-secret"),
+        ("PERSONA_TOOL_BROKER_TOKEN", "__OPENCLAW_REDACTED__"),
+    ):
+        mutated = {**registered_all, "pantheon-market-data-mcp": {
+            **registered_all["pantheon-market-data-mcp"],
+            "env": {**registered_all["pantheon-market-data-mcp"]["env"], key: bad_val},
+        }}
+        res = _devb({"desired_active": desired_all, "registered": mutated, "deny_all_violations": []})
+        assert res["passed"] is False and f"pantheon-market-data-mcp:env_key_not_activation_flag:{key}" in res["failures"]
+
+    # Safe HTTPError diagnostics include code + allowlisted tokens without leaking body secrets.
+    def raise_safe_http(_path):
+        body = json.dumps({
+            "error_code": "GOVERNED_MCP_READBACK_FAILED",
+            "reason": "invalid_governed_mcp_server",
+            "message": "RuntimeError",
+            "secret": "never-echo-token",
+        }).encode("utf-8")
+        raise HTTPError("http://adapter.invalid", 503, "Service Unavailable", {}, io.BytesIO(body))
+
+    err_report = mcp_check.verify_mcp_registration(raise_safe_http)
+    assert err_report["passed"] is False
+    assert err_report["failures"] == [
+        "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server"
+    ]
+    assert "never-echo-token" not in json.dumps(err_report)
+
+    def raise_unsafe_reason(_path):
+        body = json.dumps({
+            "error_code": "GOVERNED_MCP_READBACK_FAILED",
+            "reason": "secret leaked with spaces",
+        }).encode("utf-8")
+        raise HTTPError("http://adapter.invalid", 503, "Service Unavailable", {}, io.BytesIO(body))
+
+    unsafe_report = mcp_check.verify_mcp_registration(raise_unsafe_reason)
+    assert unsafe_report["failures"] == [
+        "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED"
+    ]
+    assert "secret leaked" not in json.dumps(unsafe_report)
 
 
 # ---------------------------------------------------------------- P2-C

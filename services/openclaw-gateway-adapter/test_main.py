@@ -4016,3 +4016,69 @@ def test_profile_get_reports_broker_contract_independently_of_the_grant(monkeypa
     assert contract["connector_enabled"]
     assert contract["schema_digest"] == broker.MARKET_DATA_SCHEMA_DIGEST
     assert "governed_market_bars" not in contract["required_any_scope"]
+
+
+def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_values(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from integrations.openclaw.persona_agent_sync import GOVERNED_MCP_SERVERS, build_governed_mcp_server_entry
+
+    on = {
+        "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED": "true",
+        "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+        "PERSONA_MARKET_DATA_OWNER_APPROVED": "true",
+        "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true",
+        "PERSONA_RESEARCH_BACKTEST_ENABLED": "true",
+        "PERSONA_QUANTLIB_PRICING_ENABLED": "true",
+        "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true",
+    }
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+    for k, v in on.items():
+        monkeypatch.setenv(k, v)
+    client = TestClient(adapter_main.app)
+    url = "/api/openclaw-adapter/agents/mcp/governed-servers"
+    headers = {"X-Pantheon-Service-Token": "svc-token"}
+
+    # Missing openclaw.json -> safe reason gateway_mcp_raw_config_unavailable.
+    missing = client.get(url, headers=headers)
+    assert missing.status_code == 503
+    assert missing.json()["error_code"] == "GOVERNED_MCP_READBACK_FAILED"
+    assert missing.json()["reason"] == "gateway_mcp_raw_config_unavailable"
+
+    # Valid 3-server openclaw.json with unresolved MCP_BROKER_REFS -> 200.
+    servers = {sid: build_governed_mcp_server_entry(sid, on) for sid in GOVERNED_MCP_SERVERS}
+    cfg_path = tmp_path / "openclaw.json"
+    cfg_path.write_text(json.dumps({"agents": {"list": [{"id": "main"}]}, "mcp": {"servers": servers}}))
+    ok = client.get(url, headers=headers)
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert set(body["desired_active"]) == set(GOVERNED_MCP_SERVERS)
+    assert set(body["registered"]) == set(GOVERNED_MCP_SERVERS)
+
+    # Expanded secret token -> 503 with safe reason and no value leak.
+    bad_servers = json.loads(json.dumps(servers))
+    bad_servers["pantheon-market-data-mcp"]["env"]["PERSONA_TOOL_BROKER_TOKEN"] = "fixture-secret-value"
+    cfg_path.write_text(json.dumps({"agents": {"list": [{"id": "main"}]}, "mcp": {"servers": bad_servers}}))
+    expanded = client.get(url, headers=headers)
+    assert expanded.status_code == 503
+    assert expanded.json()["error_code"] == "GOVERNED_MCP_READBACK_FAILED"
+    assert expanded.json()["reason"] == "invalid_governed_mcp_server"
+    assert expanded.json()["message"] == "RuntimeError"
+    assert "fixture-secret-value" not in expanded.text
+
+    # Foreign server colliding on 30-char prefix -> 503 with ambiguous_governed_mcp_prefix.
+    colliding = {**servers, "pantheon-research-authority-mc-other": {"command": "node", "args": []}}
+    cfg_path.write_text(json.dumps({"agents": {"list": [{"id": "main"}]}, "mcp": {"servers": colliding}}))
+    collision = client.get(url, headers=headers)
+    assert collision.status_code == 503
+    assert collision.json()["reason"] == "ambiguous_governed_mcp_prefix"
+
+    # Unexpected exception message containing a secret -> falls back to exception class name.
+    cfg_path.write_text(json.dumps({"agents": {"list": [{"id": "main"}]}, "mcp": {"servers": servers}}))
+    monkeypatch.setattr(adapter_main, "checked_mcp_servers",
+                        lambda _s: (_ for _ in ()).throw(RuntimeError("boom-secret-xyz")))
+    unexpected = client.get(url, headers=headers)
+    assert unexpected.status_code == 503
+    assert unexpected.json()["reason"] == "RuntimeError"
+    assert "boom-secret-xyz" not in unexpected.text
