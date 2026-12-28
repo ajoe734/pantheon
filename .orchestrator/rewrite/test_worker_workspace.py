@@ -774,10 +774,41 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertEqual(self.source.read_bytes(), b"candidate\n")
         self.assertFalse(self.lock.exists())
+        self.state["queue"]["events"][self.event].update(status="started", lease_owner="review-worker")
+        with mock.patch.object(self.module, "materialize_worker_context_files") as materialize:
+            ok, error, _ = self.prepare()
+            self.assertFalse(ok)
+            self.assertIn("review_workspace_already_leased", error)
+            materialize.assert_not_called()
         archive, = (self.root / "archive").iterdir()
         self.assertEqual((archive / "index").read_bytes(), self.original)
         self.assertEqual((archive / "index.lock").read_bytes(), b"")
         self.assertEqual(json.loads((archive / "manifest.json").read_text())["source_head"], self.head)
+
+    def test_archive_is_bounded_deduplicated_and_swept(self):
+        archive = self.module._archive_review_index
+        def fail_after_archive(*args):
+            archive(*args)
+            raise OSError("injected archive interruption")
+
+        with mock.patch.object(self.module, "_archive_review_index", fail_after_archive):
+            for _ in range(2):
+                self.refused("injected archive interruption")
+        snapshot, = (self.root / "archive").iterdir()
+        (snapshot / "index").write_bytes(b"corrupt archive")
+        self.refused("index_lock_archive_mismatch")
+        self.module.host_storage.sweep_worktree_archives(
+            snapshot.parent, retention_seconds=14 * 86400, max_total_bytes=20 * 1024**3,
+            now=time.time() + 15 * 86400,
+        )
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(self.lock.read_bytes(), b"")
+
+    def test_clean_locked_index_is_not_a_split(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        self.lock.touch()
+        self.refused("index_lock_no_parent_split")
 
     def test_lock_free_split_and_clean_reuse(self):
         self.lock.unlink()

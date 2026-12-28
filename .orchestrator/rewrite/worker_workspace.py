@@ -745,7 +745,7 @@ def _restore_reusable_scratch(worktree_path: Path, paths: list[str]) -> None:
 
 def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
     """Keep git failures distinct from a successful probe that found WIP."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_LITERAL_PATHSPECS="1")
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
     proc = subprocess.run(
@@ -780,6 +780,9 @@ def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
     if _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") != "".join(expected):
         return []
     paths = changes[1::2]
+    changed = _index_git(worktree_path, "ls-files", "-mz", "--others", "--exclude-standard")
+    if set(changed.split("\0")[:-1]) - set(paths):
+        raise RuntimeError("index_lock_worktree_changed")
     for path in paths:
         candidate = worktree_path / path
         if first_symlink_component(candidate) is not None or not candidate.is_file():
@@ -792,8 +795,10 @@ def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
 
 def _index_identity(path: Path) -> tuple[int, ...]:
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or info.st_uid != os.geteuid() or first_symlink_component(path) is not None):
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or info.st_uid != os.geteuid() or first_symlink_component(path) is not None
+    ):
         raise RuntimeError(f"index_unsafe_file: {path.name}")
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
@@ -806,6 +811,7 @@ def _check_index_users(worktree: Path, index: Path) -> None:
         return any(value == root or value.startswith(root + "/") for root in roots)
 
     proc = Path("/proc")
+    lock_stat = index.with_name("index.lock").lstat()
     try:
         if (proc / "self").resolve(strict=True).name != str(os.getpid()):
             raise RuntimeError("index_lock_process_view_unknown")
@@ -821,7 +827,7 @@ def _check_index_users(worktree: Path, index: Path) -> None:
                         raise RuntimeError(f"index_lock_in_use: pid {process.name}")
                 for fd in (process / "fd").iterdir():
                     try:
-                        if refers(os.readlink(fd)):
+                        if refers(os.readlink(fd)) or os.path.samestat(fd.stat(), lock_stat):
                             raise RuntimeError(f"index_lock_in_use: pid {process.name}")
                     except FileNotFoundError:
                         continue  # descriptor closed
@@ -849,11 +855,12 @@ def _review_index_authority(
     if (
         not digest or request.reason != REASON_REVIEW_READY or request.task_id != task_id
         or task.get("status") != "review" or task.get("waiting_for")
+        or task.get("review_decision_intent") or task.get("owner") == task.get("reviewer")
         or task["delivery_binding"].get("head_sha") != head
         or task["delivery_binding"].get("head_branch") != branch
         or validate_task_repository_scope(config, task) != repository_id
         or not actor or supervisor.canonical_agent_name(config, task["reviewer"]) != actor
-        or not queue_event_id or event.get("status") not in {"queued", "pending", "retry_backoff"}
+        or not queue_event_id or event.get("status") not in {"queued", "pending"}
         or intent.get("task_id") != task_id or intent.get("reason") != request.reason
         or supervisor.canonical_agent_name(config, intent.get("target_agent")) != actor
         or not task_generation(task) or task_generation(task) != request.metadata.get("task_generation")
@@ -881,18 +888,21 @@ def _review_index_authority(
     ):
         raise RuntimeError("index_lock_conflicting_lease")
 
+    active_statuses = set(ready_dispatch_settings(config).get("active_worker_statuses", []))
+    active_statuses.update({"started", "running", "waiting_approval", "suspended_approval",
+                            "retry_backoff", "stalled"})
+
     def active(record: Mapping[str, Any]) -> bool:
         expiry = record.get("lease_expires_at")
         expires = _parse_iso_utc(expiry)
         return bool(
-            record.get("status") in {"started", "running", "waiting_approval", "suspended_approval",
-                                     "retry_backoff", "stalled"}
+            record.get("status") in active_statuses
             or pid_is_alive(record.get("pid"))
             or (expiry and (not expires or expires >= datetime.now(timezone.utc)))
         )
 
     if (
-        active(lease)
+        active(lease) or active(event)
         or any(_paths_overlap(worktree, path) for path in active_worker_workspace_roots(config, state))
         or any(active(worker) for worker in state["workers"].values()
                if worker.get("task_id") == task_id or worker.get("workspace_path") == str(worktree))
@@ -901,7 +911,7 @@ def _review_index_authority(
                     or (record.get("intent") or {}).get("task_id") == task_id))
     ):
         raise RuntimeError("index_lock_active_lease")
-    return json.dumps([digest, lease], sort_keys=True)
+    return json.dumps([digest, lease, task_generation(task), task["reviewer"], queue_event_id], sort_keys=True)
 
 
 def _archive_review_index(
@@ -928,6 +938,18 @@ def _archive_review_index(
     return archive
 
 
+def _check_index_operation(gitdir: Path) -> None:
+    for marker in (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+        "sequencer", "BISECT_START", "index.lock.pid",
+    ):
+        try:
+            (gitdir / marker).lstat()
+        except FileNotFoundError:
+            continue
+        raise RuntimeError(f"index_lock_git_operation_in_progress: {marker}")
+
+
 def _restore_reused_index_split(
     worktree_path: Path, paths: list[str], *, index: Path, head: str,
     authorize: Callable[[str], str] | None, archive_root: Path | None,
@@ -950,21 +972,32 @@ def _restore_reused_index_split(
         durable_write_bytes(private, original, mode=stat.S_IMODE(index_id[-1]))
         _index_git(worktree_path, "restore", "--staged", "--source=" + head, "--", *paths, index=private)
 
+        private_id = _index_identity(private)
+
         def check_candidate() -> None:
             if _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all", index=private):
                 raise RuntimeError("index_lock_worktree_changed")
-            if (_index_git(worktree_path, "rev-parse", "HEAD").strip() != head
-                    or _staged_index_split_paths_matching_head(worktree_path) != paths):
+            if (
+                _staged_index_split_paths_matching_head(worktree_path) != paths
+                or Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
+                or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
+            ):
                 raise RuntimeError("index_lock_candidate_changed")
-            if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
+            _check_index_operation(index.parent)
+            if (
+                _index_identity(index) != index_id or _index_identity(lock) != lock_id
+                or _index_identity(private) != private_id
+            ):
                 raise RuntimeError("index_lock_identity_changed")
 
         check_candidate()
         archive = _archive_review_index(archive_root, worktree_path, head, original, lock_id)
         if authorize(head) != authority:
             raise RuntimeError("index_lock_authority_changed")
-        _check_index_users(worktree_path, index)
         check_candidate()
+        _check_index_users(worktree_path, index)
+        if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
+            raise RuntimeError("index_lock_identity_changed")
         os.replace(private, index)
         _fsync_directory(index.parent)
         if _index_identity(lock) != lock_id:
@@ -1169,10 +1202,9 @@ def _refresh_reused_worker_worktree(
         if lock_id:
             if lock_id[2]:
                 raise RuntimeError("index_lock_nonempty")
-            if any(os.path.lexists(gitdir / marker) for marker in (
-                "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer",
-            )):
-                raise RuntimeError("index_lock_git_operation_in_progress")
+            _check_index_operation(gitdir)
+            if worker_worktree_base_relation(worktree_path, base_sha) not in {"contains_base", "diverged"}:
+                raise RuntimeError("index_lock_unsafe_base_relation")
 
         def status() -> tuple[str, list[str]]:
             return _classify_worktree_dirt(_index_git(
@@ -1195,7 +1227,12 @@ def _refresh_reused_worker_worktree(
                 archive_root=archive_root, lock_id=lock_id, index_id=index_id,
             )
             classification, scratch_paths = status()
-            if classification == "real" or (lock_id and classification != "clean"):
+            if lock_id:
+                # A review is pinned to this exact delivery, even if dev advanced.
+                if classification != "clean" or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head:
+                    return False, "index_lock_postcondition_failed"
+                return True, index_restored
+            if classification == "real":
                 return False, "skipped_dirty_worktree"
         if scratch_paths:
             _restore_reusable_scratch(worktree_path, scratch_paths)
@@ -2013,6 +2050,10 @@ def prepare_worker_workspace(
     if existing:
         worktree_path = existing
         reused = True
+        if request.reason == REASON_REVIEW_READY:
+            record = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
+            if record.get("status") in {"started", "waiting_approval"}:
+                return False, "review_workspace_already_leased"
         recovery_eligible = _lost_lease_replacement_may_recover_worktree(
             config, state, request,
             task_id=workspace_task_id,
@@ -2024,6 +2065,17 @@ def prepare_worker_workspace(
             queue_event_id=queue_event_id,
             target_agent=target_agent,
         )
+        # A locked index cannot be quarantined or resumed as owner WIP.
+        if recovery_eligible or request.reason == REASON_OWNED_IN_PROGRESS:
+            try:
+                gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
+                (gitdir / "index.lock").lstat()
+            except FileNotFoundError:
+                pass
+            except (OSError, RuntimeError) as exc:
+                return False, f"index_lock_probe_failed: {exc}"
+            else:
+                return False, "index_lock_wip_recovery_refused"
         if recovery_eligible:
             supervisor = _supervisor_module()
             status = load_status(config)
