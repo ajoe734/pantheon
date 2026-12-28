@@ -7931,3 +7931,65 @@ def test_round25_evicting_a_noted_read_lifts_no_refusal(tmp_path, refused_days):
     assert refused(path) == [None] * refused_days
     _r21_redeliver(path, rt, seq[1:3])
     assert refused(path) == [None] * refused_days
+
+
+def _r26_case(rt, days, name):
+    """R26 reproductions: ``(reads by name, lead-in, tail start, tail fills, checked day, expected)``."""
+    def read(i, hour, cash, key, revision, fills=1):
+        return _r23_read(rt, days[i], hour, cash, key, fills, revision)
+
+    lead = [read(0, "06", 100000.0, "d0", 10)]
+    if name.startswith("f1"):
+        a_at = {"f1": (1, "06"), "f1_early": (1, "04"), "f1_split": (1, "06")}[name]
+        day = 2 if name == "f1_split" else 1
+        reads = [read(*a_at, 96000.0, "a", 12), read(day, "07", 93500.0, "b", None),
+                 read(day, "08", 100000.0, "c", 11)]
+        return lead, reads, day + 1, 1, day, (93500.0, 1.3)
+    if name.startswith("f3"):
+        stale = 9 if name == "f3_older" else 11
+        reads = [read(1, "06", 93500.0, "a", 12), read(3, "06", 100000.0, "b", 14),
+                 read(2, "06", 96000.0, "c", stale)]
+        return lead, reads, 4, 1, 2, (93500.0, 1.3)
+    early = 17 if name == "f4" else 2
+    lead += [read(i, "06", 100000.0, f"d{i}", 10) for i in range(1, early - 1 if name == "f4_short" else early)]
+    first = len(lead)
+    reads = [read(first, "06", 93500.0, "a", 12), read(first + 2, "06", 100000.0, "b", 14),
+             read(first + 1, "06", 96000.0, "c", 13, fills=2)]
+    return lead, reads, None, 1, first + 2, (96000.0, 0.8)
+
+
+@pytest.mark.parametrize("order", ["012", "021", "102", "120", "201", "210"])
+@pytest.mark.parametrize("name", ["f1", "f1_early", "f1_split", "f3", "f3_older", "f4", "f4_short"])
+def test_round26_every_delivery_order_matches_replay(tmp_path, name, order):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r26-{name}-{order}"
+    lead, reads, start, fills, checked, expected = _r26_case(rt, days, name)
+    tail = [] if start is None else _r23_tail(rt, days, start, fills)
+    seq = [*lead, *[reads[int(k)] for k in order], *tail]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (fresh, upgraded):
+        row = _r18_row(served, days[checked])
+        assert (row["equity"], row["drawdown_utilisation"]) == expected
+    assert _r13_measurements(upgraded) == _r13_measurements(fresh)
+    assert _r15_health(upgraded) == _r15_health(fresh)
+    for where in (tmp_path / "fresh.json", path):
+        for event in reads:  # each one alone, after a restart
+            served = _r21_redeliver(where, rt, [event])
+            assert _r13_measurements(served) == _r13_measurements(fresh)
+            assert _r15_health(served) == _r15_health(fresh)
+
+
+def test_round26_account_journal_is_bounded_and_idempotent():
+    state = {}
+    for n in range(400):
+        args = ("b", f"2026-12-08T{n // 60:02d}:{n % 60:02d}:00Z", 1, n, 100000.0, 90000.0 + n)
+        prs._journal_account_read(state, *args)
+    reads = state[prs.ACCOUNT_JOURNAL_KEY]["b"]
+    assert len(reads) == prs._MAX_ACCOUNT_JOURNAL_READS
+    prs._journal_account_read(state, "b", "2026-12-08T00:00:00Z", 1, 0, 100000.0, 90000.0)
+    assert prs._journal_winner(state[prs.ACCOUNT_JOURNAL_KEY]["b"])[2] == 399
+    same = {}
+    for n in range(50):
+        prs._journal_account_read(same, "b", f"2026-12-08T06:{n:02d}:00Z", 1, 7, 100000.0, 93500.0)
+    assert len(same[prs.ACCOUNT_JOURNAL_KEY]["b"]) == 2

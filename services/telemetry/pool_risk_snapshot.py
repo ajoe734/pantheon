@@ -1121,6 +1121,9 @@ PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
 _MAX_PRECLOSE_READ_DAYS = 64
 UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refused for its counters (64 days)
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
+ACCOUNT_JOURNAL_KEY = "_pool_risk_account_journal"  # {binding: [[at, fills, revision, initial_cash, cash]]}
+_MAX_ACCOUNT_JOURNAL_READS = 128
+_MAX_ACCOUNT_JOURNAL_BINDINGS = 4
 ACCOUNT_REVISION_FLOOR_KEY = "_pool_risk_account_revision_floor"  # [fill_count, newest revision, seen at, binding]
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
@@ -4201,7 +4204,38 @@ def record_replayed_ladder_events(
         retired_bindings=retired_bids,
         verified_plan=verified_plan,
     )
+    if verified_complete and _journal_replayed_reads(current, pool_str, replay_events):
+        reconciled = True
     return preserved or ev_changed or reconciled
+
+
+def _journal_replayed_reads(current: dict[str, Any], pool_str: str, events: Sequence[Mapping[str, Any]]) -> bool:
+    """Journal the verified inventory's account reads and apply the same verdict as live projection."""
+    for ev in events:
+        if not isinstance(ev, Mapping) or ev.get("event_type") not in ("runtime_state_snapshot", "heartbeat"):
+            continue
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        facts = meta.get("account_facts")
+        if not isinstance(facts, Mapping) or _unbounded_counters(facts):
+            continue
+        init_cash, cash = _finite(facts.get("initial_cash")), _finite(facts.get("cash"))
+        if init_cash is None or init_cash <= 0 or cash is None:
+            continue
+        _journal_account_read(
+            current, ev.get("binding_id") or meta.get("runtime_binding_id"), ev.get("created_at"),
+            _ledger_count(facts.get("fill_count")), facts.get("ledger_revision"), init_cash, cash,
+        )
+    rows = [dict(r) for r in current.get(ROWS_KEY) or []]
+    account = current.get(ACCOUNT_KEY)
+    if not _apply_account_journal(current, rows, pool_str):
+        return current.get(ACCOUNT_KEY) != account
+    holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
+    _refuse_preclose_closes(current, rows, pool_str, holidays)
+    pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
+    others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
+    finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+    current[ROWS_KEY] = others + pool_rows
+    return True
 
 
 def needs_ladder_history_backfill(
@@ -5395,6 +5429,148 @@ def _earliest_governed_calendar_day(
     return min(cands) if cands else None
 
 
+def _read_day(read: Sequence[Any]) -> str:
+    day = _taipei_date(read[0])
+    return day.isoformat() if day is not None else ""
+
+
+def _journal_winner(reads: Sequence[Sequence[Any]]) -> Optional[Sequence[Any]]:
+    """The reading the ledger shows after ``reads``, taken in observation order.
+
+    A pure function of the set of reads, so delivery order and redelivery cannot change it: a read
+    behind the fill count or revision of an earlier one is refused, otherwise the latest one wins.
+    """
+    winner, top = None, None
+    for read in sorted(reads, key=lambda r: (_parse(r[0]), r[1], -1 if r[2] is None else r[2])):
+        fills, revision = read[1], read[2]
+        if top is not None and (
+            fills < top[0]
+            or (fills == top[0] and revision is not None and top[1] is not None and revision < top[1])
+        ):
+            continue
+        if top is None or fills > top[0]:
+            top = [fills, revision]
+        elif revision is not None:
+            top[1] = revision
+        winner = read
+    return winner
+
+
+def _journal_account_read(
+    current: dict[str, Any], binding_id: Any, at: Any, fill_count: Any, revision: Any,
+    init_cash: float, cash: float,
+) -> None:
+    """Retain one account read in the bounded per-binding journal (idempotent)."""
+    seen = _bounded_ladder_text(at, _MAX_POLICY_OBSERVED_AT_BYTES)
+    if seen is None or _parse(seen) is None or _ledger_count(fill_count) is None:
+        return
+    bid = str(binding_id or "")
+    journal = dict(current.get(ACCOUNT_JOURNAL_KEY) or {})
+    read = [seen, fill_count, _ledger_count(revision), init_cash, cash]
+    # Of identical readings on one day only the first (it raises the floor) and last (it wins) matter.
+    same = [r for r in journal.get(bid) or [] if r[1:] == read[1:] and _read_day(r) == _read_day(read)]
+    ends = sorted([*same, read], key=lambda r: _parse(r[0]))
+    reads = [r for r in journal.get(bid) or [] if r not in same]
+    reads.append(ends[0])
+    if ends[-1] != ends[0]:
+        reads.append(ends[-1])
+    reads.sort(key=lambda r: (_parse(r[0]), r[1], -1 if r[2] is None else r[2], r[3], r[4]))
+    excess = len(reads) - _MAX_ACCOUNT_JOURNAL_READS
+    if excess > 0:
+        # Eviction keeps the evicted reads' highest ledger position, so it never lowers the floor.
+        floor = max(reads[: excess + 1], key=lambda r: (r[1], -1 if r[2] is None else r[2]))
+        reads = [floor, *reads[excess + 1:]]
+    journal[bid] = reads
+    for other in sorted(journal, key=lambda b: _parse(journal[b][-1][0]))[:-_MAX_ACCOUNT_JOURNAL_BINDINGS]:
+        journal.pop(other)
+    current[ACCOUNT_JOURNAL_KEY] = journal
+
+
+def _journal_live_read(
+    current: dict[str, Any], binding_id: Any, at: Any, fill_count: int, revision: Any,
+    init_cash: float, cash: float,
+) -> None:
+    """Journal a live read without rewriting the journal for each repeat of the held reading.
+
+    ``ACCOUNT_OBSERVED_AT_KEY`` already dates the held reading's latest repeat; it is written to the
+    journal when a read that differs from it (or falls on another day) arrives.
+    """
+    reads = (current.get(ACCOUNT_JOURNAL_KEY) or {}).get(str(binding_id or "")) or []
+    pair = _account_pair(current.get(ACCOUNT_KEY))
+    order, seen = current.get(ACCOUNT_ORDER_KEY), current.get(ACCOUNT_OBSERVED_AT_KEY)
+    if (
+        pair is not None and isinstance(order, list) and len(order) == 2
+        and _parse(seen) is not None and not current.get(ACCOUNT_UNVERIFIED_KEY)
+    ):
+        held = [order[0], _ledger_count(order[1]), *pair]
+        journaled = [r for r in reads if r[1:] == held]
+        if journaled:
+            if held == [fill_count, _ledger_count(revision), init_cash, cash] and any(
+                _read_day(r) == _read_day([at]) and _ts_compare(at, r[0]) == 1 for r in journaled
+            ):
+                return
+            _journal_account_read(current, binding_id, seen, *held)
+    _journal_account_read(current, binding_id, at, fill_count, revision, init_cash, cash)
+
+
+def _journal_verdict(
+    journal: Sequence[Sequence[Any]], day_iso: str, pair: Optional[tuple[float, float]], at: Any, order: Any,
+) -> Optional[Sequence[Any]]:
+    """The journal read that replaces the held reading ``(pair, at, order)`` at ``day_iso``, if any."""
+    reads = [r for r in journal if _read_day(r) <= day_iso]
+    if not reads or pair is None or _parse(at) is None:
+        return None
+    if any((r[3], r[4]) == pair and _ts_compare(r[0], at) == 0 for r in journal):
+        return _journal_winner(reads)
+    # A reading the journal never saw (an older writer's) competes with it instead of being dropped.
+    if isinstance(order, list) and len(order) == 2 and _ledger_count(order[0]) is not None:
+        held = [at, order[0], order[1], *pair]
+        winner = _journal_winner([*reads, held])
+        return None if winner is held else winner
+    winner = _journal_winner(reads)
+    return None if winner is None or _ts_compare(at, winner[0]) == 1 else winner
+
+
+def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> list[str]:
+    """Show the journal's verdict on every proven ledger row and on ``ACCOUNT_KEY``; return changed days."""
+    journal = current.get(ACCOUNT_JOURNAL_KEY) or {}
+    cur_binding = str(_current_runtime_binding_id(current) or "")
+    changed: list[str] = []
+    for row in rows:
+        if (
+            str(row.get("pool_id") or "").strip() != pool_str
+            or int(row.get("_rank", 0)) != 1
+            or row.get("equity_basis") != "flat_cash_ledger"
+            or row.get("measurement_unverified")
+        ):
+            continue
+        day_iso = str(row.get("as_of") or "")
+        read = _journal_verdict(
+            journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or [], day_iso,
+            _account_pair(row), row.get("_measurement_observed_at"), row.get("_measurement_order"),
+        )
+        if read is None or _account_pair(row) == (read[3], read[4]):
+            continue
+        row.update(
+            initial_cash=read[3], cash=read[4], equity=read[4], valuation_as_of=None,
+            _measurement_observed_at=read[0], _measurement_order=[read[1], read[2]],
+        )
+        changed.append(day_iso)
+    account = current.get(ACCOUNT_KEY)
+    if isinstance(account, Mapping) and not current.get(ACCOUNT_UNVERIFIED_KEY):
+        read = _journal_verdict(
+            journal.get(cur_binding) or [], "9999-12-31", _account_pair(account),
+            current.get(ACCOUNT_OBSERVED_AT_KEY), current.get(ACCOUNT_ORDER_KEY),
+        )
+        if read is not None and (_account_pair(account), account.get("fill_count")) != ((read[3], read[4]), read[1]):
+            current[ACCOUNT_KEY] = {
+                "initial_cash": read[3], "cash": read[4], "fill_count": read[1], "as_of": _read_day(read),
+            }
+            current[ACCOUNT_OBSERVED_AT_KEY] = read[0]
+            current[ACCOUNT_ORDER_KEY] = [read[1], read[2]]
+    return changed
+
+
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
                 metadata: Mapping[str, Any]) -> None:
     """Fold one event into the summary's snapshot rows. Never raises into the projection path."""
@@ -5503,6 +5679,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
+                _journal_live_read(
+                    current, bounded_binding_id, event.get("created_at"), fc, inc_rev, init_cash, cash
+                )
                 floor = current.get(ACCOUNT_REVISION_FLOOR_KEY)
                 if floor and floor[3] != bounded_binding_id:
                     floor = None  # another binding numbers its own ledger
@@ -6179,6 +6358,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 if not outcomes:
                     outcomes.append((last_valued, "pruned_placeholder"))
 
+    if pool_id:
+        outcomes.extend((day_iso, "replaced") for day_iso in _apply_account_journal(current, rows, str(pool_id).strip()))
     if pool_id and _refuse_preclose_closes(current, rows, str(pool_id), holidays):
         outcomes.append((max(r["as_of"] for r in rows), "replaced"))
     if pool_id and _refuse_unbounded_rows(current, rows, str(pool_id).strip()):
@@ -6489,6 +6670,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         ACCOUNT_OBSERVED_AT_KEY,
         ACCOUNT_ORDER_KEY,
         ACCOUNT_REVISION_FLOOR_KEY,
+        ACCOUNT_JOURNAL_KEY,
         PRECLOSE_READS_KEY,
         PRECLOSE_CONFIRMED_KEY,
         UNBOUNDED_READS_KEY,
