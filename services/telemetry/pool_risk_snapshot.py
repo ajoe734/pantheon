@@ -21,6 +21,7 @@ import json
 import logging
 import math
 from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -80,9 +81,15 @@ def holidays_from_marks(mark_refs: Sequence[Mapping[str, Any]]) -> tuple[set[dat
     return holidays, market
 
 
-def is_trading_day(day: date, holidays: set[date]) -> bool:
+@lru_cache(maxsize=2048)
+def _governed_session(day: date) -> bool:
+    # The governed catalog is constant in-process; re-parsing it per row dominated replay time.
     from services.execution.lean_runtime.instrument_candidates import is_trading_day as governed
-    return bool(governed(day, holidays))
+    return bool(governed(day, ()))
+
+
+def is_trading_day(day: date, holidays: set[date]) -> bool:
+    return day not in holidays and _governed_session(day)
 
 
 def _market_close(day: date, market: str) -> Optional[datetime]:
@@ -2796,7 +2803,78 @@ def _reconcile_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str, Any])
     return changed
 
 
-def _reconcile_rank1_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str, Any]) -> bool:
+def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
+    if not isinstance(facts, Mapping):
+        return None
+    init_cash, cash = _finite(facts.get("initial_cash")), _finite(facts.get("cash"))
+    return None if init_cash is None or cash is None else (init_cash, cash)
+
+
+def _replayed_account_coverage(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, set[tuple[float, float]]], set[int]]:
+    """Account values (per binding) and ledger revisions that the replayed events actually carry.
+
+    The event inventory proves policy history only: account-only heartbeats are not part of it.
+    """
+    pairs: dict[str, set[tuple[float, float]]] = {}
+    revisions: set[int] = set()
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        bid = str(
+            ev.get("binding_id") or ev.get("runtime_binding_id")
+            or meta.get("binding_id") or meta.get("runtime_binding_id") or ""
+        ).strip()
+        facts = meta.get("account_facts")
+        obs = _pnl_snapshot_observation(ev, meta) if ev.get("event_type") == "pnl_snapshot" else None
+        for source in (facts, obs):
+            pair = _account_pair(source)
+            if pair is None:
+                continue
+            seen = pairs.setdefault(bid, set())
+            seen.add(pair)
+            if source.get("fill_count") == 0:
+                seen.add((pair[0], pair[0]))  # a never-filled book is projected at its initial cash
+        rev = facts.get("ledger_revision") if isinstance(facts, Mapping) else None
+        if isinstance(rev, int) and not isinstance(rev, bool):
+            revisions.add(rev)
+    return pairs, revisions
+
+
+def _measurement_outside_coverage(
+    stored: Any,
+    bid: str,
+    coverage: tuple[dict[str, set[tuple[float, float]]], set[int]],
+    ledger_book: Any,
+    replay_observed_at: Any,
+    row_day: Optional[str] = None,
+) -> bool:
+    """True when a persisted measurement cannot be shown to be superseded by the replayed events.
+
+    Either no replayed event carries that value, or the retained ledger book published it
+    outside the replayed events and later than the replayed measurement.
+    """
+    pair = _account_pair(stored)
+    if pair is None:
+        return False
+    pairs, revisions = coverage
+    if pair not in pairs.get(bid, set()):
+        return True
+    if not isinstance(ledger_book, Mapping) or ledger_book.get("binding_id") != bid:
+        return False
+    if ledger_book.get("revision") in revisions or _account_pair(ledger_book.get("account_facts")) != pair:
+        return False
+    book_day = _taipei_date(ledger_book.get("event_time"))
+    if row_day is not None and (book_day is None or book_day.isoformat() > row_day):
+        return False
+    return replay_observed_at is None or _ts_compare(ledger_book.get("event_time"), replay_observed_at) == 1
+
+
+def _reconcile_rank1_row_from_sim_row(
+    row: dict[str, Any], sim_row: Mapping[str, Any], *, keep_measurement: bool = False
+) -> bool:
     """Sync winning rank=1 measurement, calendar_basis, and policy fields from ``sim_row``.
 
     Measurement fields are only copied when ``sim_row`` carries provable ledger/valuation
@@ -2809,7 +2887,7 @@ def _reconcile_rank1_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str,
         changed = True
     sim_measured = bool(sim_row.get("_sim_measured"))
     sim_eq = _finite(sim_row.get("equity"))
-    if sim_measured and sim_eq is not None and sim_eq > 0:
+    if sim_measured and sim_eq is not None and sim_eq > 0 and not keep_measurement:
         for key in (
             "equity",
             "initial_cash",
@@ -2954,6 +3032,8 @@ def _reconcile_rows_from_events(
     cur_binding = plan["cur_binding"]
     b_account = plan.get("b_account") or {}
     b_account_obs = plan.get("b_account_obs") or {}
+    coverage = _replayed_account_coverage(events)
+    ledger_book = current.get("ledger_book")
     binding_account_by_day = plan.get("binding_account_by_day") or {}
 
     def _latest_resolved_before(bid: str, day_iso: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
@@ -3030,7 +3110,15 @@ def _reconcile_rows_from_events(
                 continue
 
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
-                if _reconcile_rank1_row_from_sim_row(row, sim_row):
+                keep = _measurement_outside_coverage(
+                    row,
+                    str(sim_row.get("_runtime_binding_id") or row_proven_bindings.get(day_iso) or ""),
+                    coverage,
+                    ledger_book,
+                    sim_row.get("_measurement_observed_at"),
+                    day_iso,
+                )
+                if _reconcile_rank1_row_from_sim_row(row, sim_row, keep_measurement=keep):
                     rows_changed = True
                 continue
 
@@ -3095,7 +3183,9 @@ def _reconcile_rows_from_events(
                             )
                         )
                     )
-                    if not cur_is_newer:
+                    if not cur_is_newer and not _measurement_outside_coverage(
+                        row, row_binding, coverage, ledger_book, rep_final_obs, day_iso
+                    ):
                         day_acc = acc_days_map[max(prior_acc_days)]
                         for mk, mv in (
                             ("initial_cash", day_acc.get("initial_cash")),
@@ -3162,7 +3252,9 @@ def _reconcile_rows_from_events(
                 )
             )
         )
-        if not skip_account_sync:
+        if not skip_account_sync and not _measurement_outside_coverage(
+            cur_acc, cur_binding, coverage, ledger_book, replay_acc_obs
+        ):
             if cur_acc != replay_acc:
                 current[ACCOUNT_KEY] = replay_acc
                 changed = True
@@ -4090,6 +4182,8 @@ def _idle_policy_facts(
             cand = _pick_day_policy_candidate(hist_map.get(d_iso), row_map.get(d_iso))
             if cand is not None and cand[0].get("risk_policy_digest"):
                 clean = {k: v for k, v in cand[0].items() if k != "_unavailable"}
+                # A carried fact is labelled the same as the live carry-forward of POLICY_KEY.
+                clean.setdefault("_basis", "last_valuation_event")
                 resolved_candidates[d_iso] = (clean, None, cand[2])
         if resolved_candidates:
             latest_day = max(resolved_candidates)

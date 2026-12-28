@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import functools
 import importlib
 import json
+import os
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -58,6 +60,12 @@ def valuation(day, equity, *, notional=1000.0, limit=2.0, runtime="rt-paper-001"
 
 def rows_of(store, runtime="rt-paper-001"):
     return store.get(runtime)["pool_risk_snapshots"]
+
+
+@pytest.fixture(autouse=True)
+def _no_fsync(monkeypatch):
+    """Scratch stores only: no case here depends on durability, and fsync dominated runtime."""
+    monkeypatch.setattr(os, "fsync", lambda _fd: None)
 
 
 def make(tmp_path):
@@ -1116,6 +1124,7 @@ def test_account_with_an_unavailable_book_writes_no_flat_row(tmp_path):
 
 # -- Ladder evidence, upgrade preservation & cross-binding parity (DEV-2) ------------------------
 
+@functools.lru_cache(maxsize=None)  # reloading per case re-parses acceptance/persona_day.py
 def _load_daily_check():
     path = Path(__file__).resolve().parents[2] / "acceptance" / "pool_risk_snapshot_day.py"
     spec = importlib.util.spec_from_file_location("pool_risk_snapshot_day_for_test", path)
@@ -1259,11 +1268,14 @@ def _load_frozen_b9495a9d():
     assert "_pool_risk_snapshot = __frozen_prs__" in patched
     rs_mod.__dict__["__frozen_prs__"] = prs_mod
     exec(compile(patched, rs_mod.__file__, "exec"), rs_mod.__dict__)
+    # Same calendar answer, cached: the frozen copy re-parses the constant catalog per call.
+    prs_mod.is_trading_day = prs.is_trading_day
     pair = (rs_mod.RuntimeSummaryProjectionStore, prs_mod)
     _FROZEN_B9495A9D_CACHE["pair"] = pair
     return pair
 
 
+@functools.lru_cache(maxsize=None)  # reloading per case re-parses acceptance/persona_day.py
 def _load_parent_acceptance_check():
     import subprocess
     import types
@@ -6482,3 +6494,109 @@ def test_round11_finding3_policyless_rank2_does_not_block_derived_recompute(
         monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
         expected_verdict="failed", expected_code=1,
     )
+
+
+def _r12_upgrade_twice(tmp_path, seq, rt):
+    """Real b9495a9d persistence, then two startups against the #9448 reader and inventory."""
+    reader_ev = _r8_reader_events(seq)
+    path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(path, seq)
+    served = []
+    for _ in range(2):
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.backfill_pool_risk_ladder_history(
+            _r8_reader(reader_ev),
+            binding_store=_r8_catalog(rt, reader_ev),
+            expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+        )
+        served.append(store.get(rt, tenant_id="tenant-dev"))
+        store.close()
+    assert served[0]["pool_risk_snapshots"] == served[1]["pool_risk_snapshots"]
+    return path, served[1]
+
+
+def _r12_fresh(tmp_path, seq, rt):
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        store.project_event(copy.deepcopy(ev))
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+def _r12_idle(rt, i, day, hour="06", cash=100000.0, event_id=None):
+    ev = _ladder_event(
+        "idle", rt, i, day, tenant="tenant-dev", created=f"{day}T{hour}:00:00Z",
+        event_id=event_id or f"{rt}-d{i}", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    ev["metadata"]["account_facts"].update(cash=cash, realized_pnl=cash - 100000.0)
+    return ev
+
+
+def _r12_account_only_heartbeat(rt, day, hour, cash):
+    hb = _r11_plain_hb(rt, day, hour, f"{rt}-account-only-{hour}")
+    hb["metadata"]["account_facts"] = _r12_idle(rt, 0, day, hour, cash)["metadata"]["account_facts"]
+    return hb
+
+
+@pytest.mark.parametrize("cash,utilisation", [(93500.0, 1.3), (98500.0, 0.3)])
+@pytest.mark.parametrize("trailing_snapshots", [0, 18])
+def test_round12_upgrade_keeps_account_facts_outside_event_inventory(tmp_path, cash, utilisation, trailing_snapshots):
+    """R12 finding 1: the policy inventory never covers account-only heartbeats."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r12f1"
+    seq = [
+        _r12_idle(rt, 0, days[0]),
+        _r12_account_only_heartbeat(rt, days[0], "07", cash),
+        _r11_plain_hb(rt, days[1], "06", f"{rt}-d1-hb"),
+        *[_r12_idle(rt, i, d) for i, d in enumerate(days[2:2 + trailing_snapshots], start=2)],
+    ]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for row in upgraded["pool_risk_snapshots"][:2]:
+        assert (row["equity"], row["cash"], row["drawdown_utilisation"]) == (cash, cash, utilisation)
+    assert upgraded["pool_observations"] == fresh["pool_observations"]
+    assert upgraded["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+
+    if not trailing_snapshots:  # ACCOUNT_KEY must still hold the newer book for the next heartbeat
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.project_event(_r11_plain_hb(rt, days[2], "06", f"{rt}-d2-hb"))
+        row = store.get(rt, tenant_id="tenant-dev")["pool_risk_snapshots"][-1]
+        store.close()
+        assert (row["as_of"], row["cash"]) == (days[2].isoformat(), cash)
+
+
+def test_round12_newer_ledger_book_outside_inventory_wins_over_equal_older_value(tmp_path):
+    """An account-only value equal to an older inventoried one is still newer than a later inventory value."""
+    days = _trading_days_from(date(2026, 12, 8), 2)
+    rt = "rt-r12f1-book"
+    seq = [
+        _r12_idle(rt, 0, days[0]),
+        _r12_idle(rt, 0, days[0], "07", 93500.0, event_id=f"{rt}-07"),
+        _r12_account_only_heartbeat(rt, days[0], "08", 100000.0),
+    ]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert upgraded["pool_risk_snapshots"][0]["cash"] == 100000.0
+    assert upgraded["pool_observations"] == fresh["pool_observations"]
+
+
+@pytest.mark.parametrize("first_day_kind", ["resolved_05", "missing_limits"])
+@pytest.mark.parametrize("order", [(0, 2, 1), (2, 0, 1), (0, 1, 2)])
+def test_round12_carried_valuation_policy_has_one_source_label(tmp_path, first_day_kind, order):
+    """R12 finding 2: a valuation policy carried across days is labelled the same in every order."""
+    days = _trading_days_from(date(2026, 12, 8), 3)
+    rt = "rt-r12f2"
+    events = [
+        _r11_make_policy_event(rt, 0, days[0], "06", first_day_kind, mode="valuation", event_id=f"{rt}-0"),
+        _r11_make_policy_event(rt, 1, days[1], "06", "no_policy", event_id=f"{rt}-1"),
+        _r11_make_policy_event(rt, 2, days[2], "06", "resolved_05", event_id=f"{rt}-2"),
+    ]
+    seq = [events[i] for i in order]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert [r["policy_ref"] for r in upgraded["pool_risk_snapshots"]] == [
+        r["policy_ref"] for r in fresh["pool_risk_snapshots"]
+    ]
+    assert upgraded["pool_observations"] == fresh["pool_observations"]
