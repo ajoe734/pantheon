@@ -1037,7 +1037,7 @@ def _ladder_binding(
     envelope = event.get("correlation_envelope", {})
     if not isinstance(meta, dict) or not isinstance(envelope, dict):
         return None
-    if ("risk_policy_facts" in meta and not isinstance(meta["risk_policy_facts"], dict)):
+    if "risk_policy_facts" in meta and not isinstance(meta["risk_policy_facts"], dict):
         return None
     if event.get("deployment_stage") != "paper" or event.get("execution_mode", "paper") != "paper":
         return None
@@ -1211,20 +1211,24 @@ def build_postgres_event_reader(
     ) -> dict[str, Any]:
         # Include legacy snapshots without facts and both valuation legs. Plain
         # heartbeats carry no policy and cannot witness a retired binding.
-        # Match any alias, then reject disagreements instead of hiding them.
+        # Probe the binding expression index and payload GIN for aliases.
+        # An alias conflict must reach validation even if only one id matches.
         sql = f"""
             WITH history AS (
-                SELECT event_id, event_type, created_at, ingested_seq, payload
-                FROM {table}
-                WHERE (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
-                       OR payload->'correlation_envelope'->>'tenant_id' = $2)
-                  AND (payload->>'binding_id' = ANY($1::text[])
-                       OR payload->>'runtime_binding_id' = ANY($1::text[])
-                       OR payload->'metadata'->>'binding_id' = ANY($1::text[])
-                       OR payload->'metadata'->>'runtime_binding_id' = ANY($1::text[]))
-                  AND (event_type IN ('runtime_state_snapshot', 'pnl_snapshot', 'drawdown_snapshot')
-                       OR payload->'metadata' ? 'risk_policy_facts')
-                LIMIT 5001
+                SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
+                CROSS JOIN LATERAL (
+                    SELECT event_id, event_type, created_at, ingested_seq, payload
+                    FROM {table}
+                    WHERE (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
+                           OR payload->'correlation_envelope'->>'tenant_id' = $2)
+                      AND (payload->>'binding_id' = bid
+                           OR payload @> jsonb_build_object('runtime_binding_id', bid)
+                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))
+                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('runtime_binding_id', bid)))
+                      AND (event_type IN ('runtime_state_snapshot', 'pnl_snapshot', 'drawdown_snapshot')
+                           OR payload->'metadata' ? 'risk_policy_facts')
+                    LIMIT 5001
+                ) probe LIMIT 5001
             )
             SELECT event_id, event_type, created_at, ingested_seq,
                    count(*) OVER () AS total, row_number() OVER ordered AS ordinal,
