@@ -10963,8 +10963,9 @@ def _has_eligible_cross_family_reviewer_fallback(
         roots=[reviewer, owner, previous_reviewer, previous_owner],
         exclude={reviewer, owner, lost_agent},
     )
+    authors = _assignment_source_authors(config, task)
     for candidate in candidates:
-        if agent_family(candidate) == owner_family:
+        if agent_family(candidate) == owner_family or not _source_reviewer_allowed(candidate, authors):
             continue
         if agent_can_take_task(config, candidate, task, state=state):
             return True
@@ -12198,16 +12199,14 @@ def _task_source_authors(
                        "--no-textconv", "--ignore-submodules=none", entry.sha, "--"):
                     return None
                 continue
-            agents = [value for key, value in trailers if key == "LLM-Agent"]
-            if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+            agents = entry.values("LLM-Agent")
+            if entry.values("Task-ID") != [task_id] or len(agents) != 1:
                 return None
-            author = canonical_agent_name(config, agents[0])
+            author = canonical_agent_name(config, _ai_status_module().canonical_agent_name(agents[0]))
             if not agent_is_known(config, author):
                 return None
             trailer_owners.add(author)
-            authors.add(author)
-            if entry.git_agent:
-                authors.add(entry.git_agent)
+            authors.update(canonical_agent_name(config, name) for name in entry.agents())
         return authors if binding is None or task["owner"] in trailer_owners else None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
@@ -12219,27 +12218,24 @@ def _assignment_source_authors(config: dict[str, Any], task: dict[str, Any]) -> 
     Missing local objects remain best effort for ordinary review dispatch.
     Source takeover and re-review after reassignment require a verified range.
     """
-    if task.get("status") == "review":
-        binding = task.get("delivery_binding")
-        if not isinstance(binding, Mapping) or binding.get("kind") != "pull_request":
-            return set()
-        try:
-            repo = validate_task_repository_scope(config, task)
-            root = worker_worktree_source_root(config, repository_id=repo)
-        except (ValueError, RuntimeError, OSError):
-            return set()
-        return {name for _, name, _ in _ai_status_module()._task_commit_agents(
-            task["id"], binding, repository_root=root)}
-    if task.get("status") not in {"in_progress", "blocked"}:
+    status = task.get("status")
+    if status not in {"review", "in_progress", "blocked"}:
         return set()
     bridge = task.get("github_review_bridge")
-    if isinstance(bridge, Mapping) and bridge.get("decision") == "reopen" and task_review_requeue_intent(task):
+    if (status == "in_progress" and isinstance(bridge, Mapping)
+            and bridge.get("decision") == "reopen" and task_review_requeue_intent(task)):
         return _task_source_authors(config, task, bridge)
     try:
         repo = validate_task_repository_scope(config, task)
         root = worker_worktree_source_root(config, repository_id=repo)
     except (ValueError, RuntimeError, OSError):
         return set()
+    if status == "review":
+        binding = task.get("delivery_binding")
+        if not isinstance(binding, Mapping) or binding.get("kind") != "pull_request":
+            return set()
+        return {name for _, name, _ in _ai_status_module()._task_commit_agents(
+            task["id"], binding, repository_root=root)}
     if not (root / ".git").exists():
         return set()
     return _task_source_authors(config, task, None)
@@ -12248,9 +12244,10 @@ def _assignment_source_authors(config: dict[str, Any], task: dict[str, Any]) -> 
 def _source_reviewer_allowed(reviewer: str, authors: set[str] | None) -> bool:
     if reviewer_is_explicit_human_gate(reviewer):
         return True
-    return authors is not None and not any(
-        _ai_status_module().reviewer_conflicts_with_author(reviewer, author) for author in authors
-    )
+    if not authors:
+        return authors is not None
+    conflict = _ai_status_module().reviewer_conflicts_with_author
+    return bool(agent_family(reviewer)) and not any(conflict(reviewer, author) for author in authors)
 
 
 def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
@@ -14604,11 +14601,6 @@ def _worker_recovery_candidate_has_capacity(
     return bool(decision.eligible)
 
 
-_BRANCH_TRAILER_RE = re.compile(
-    r"^(LLM-Agent|Reviewer|Task-ID):[ \t]*(.+?)[ \t]*$", re.MULTILINE
-)
-
-
 def task_branch_incumbent_pair(
     config: dict[str, Any], task: Mapping[str, Any]
 ) -> tuple[str, str] | None:
@@ -14629,21 +14621,16 @@ def task_branch_incumbent_pair(
         base_ref = worker_repository_base_ref(config, repository_id)
         branch = worker_task_branch(config, task_id)
         for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
-            proc = subprocess.run(
-                [
-                    "git", "log", "--no-merges", "--format=%B%x00",
-                    f"{base_ref}..{ref}",
-                ],
-                cwd=source,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
+            try:
+                history = _ai_status_module().task_source_history(source, [ref], base_ref)
+            except subprocess.SubprocessError:
                 continue
-            for body in proc.stdout.split("\x00"):
-                trailers = {k: v for k, v in _BRANCH_TRAILER_RE.findall(body)}
+            for entry in history:
+                if len(entry.parents) > 1:
+                    continue
+                # Advisory role pinning uses the declared pair only. The
+                # planner still checks the full author set before reuse.
+                trailers = dict(entry.trailers)
                 if trailers.get("Task-ID", "").strip() != task_id:
                     continue
                 owner = canonical_agent_name(config, trailers.get("LLM-Agent", ""))

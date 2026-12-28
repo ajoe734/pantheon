@@ -242,6 +242,7 @@ CLAUDE_AUTHORS = ("Claude2", "Claude", "Claude", "Claude")
 @pytest.mark.parametrize("authors,refused", [
     (CLAUDE_AUTHORS, []),
     (CLAUDE_AUTHORS + ("Antigravity",), ["unverified independent reviewer family"]),
+    (CLAUDE_AUTHORS + ("import",), ["unverified independent reviewer family"]),
 ])
 def test_real_recovery_and_trailers_decide_the_replacement(
         sandbox, monkeypatch, tmp_path, authors, refused):
@@ -261,7 +262,11 @@ def test_real_recovery_and_trailers_decide_the_replacement(
 
     base = git("rev-parse", "HEAD")
     for agent in authors:
-        git("commit", "-q", "--allow-empty", "-m",
+        attribution = []
+        if agent == "import":
+            agent = "Claude"
+            attribution = ["--author", "Antigravity <antigravity-agent@pantheon.local>"]
+        git("commit", "-q", "--allow-empty", *attribution, "-m",
             f"prior: work\n\nLLM-Agent: {agent}\nTask-ID: prior\nReviewer: Antigravity2")
     delivered = dict(base_sha=base, head_sha=git("rev-parse", "HEAD"))
     monkeypatch.setattr(api, "_dependency_contract_validate_worker_recovery", real_recovery)

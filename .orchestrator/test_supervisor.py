@@ -8455,6 +8455,67 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertFalse(supervisor.reserve_dispatch_plan(self.config, state, plan))
         self.assertEqual(self._review_plan(json.loads(json.dumps(state)))["events"], [])
 
+        restarted = json.loads(json.dumps(state))
+        with (mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+              mock.patch.object(supervisor, "check_worker_tree_clean", return_value=(True, None)),
+              mock.patch.object(supervisor, "sync_dispatched_task_status"),
+              mock.patch.object(supervisor, "start_worker_for_request",
+                                return_value=(True, "review-run", {"auto_delivered": True})) as launch):
+            supervisor.process_queue(self.config, restarted)
+            supervisor.process_queue(self.config, restarted)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[2].agent_id, "copilot")
+
+    def test_imported_source_repeated_switch_and_lease_recovery(self):
+        task, state = self._imported_review(generation=3)
+        binding = task["delivery_binding"]
+        receipt = {"recovery_role": "reviewer", "reason_kind": "worker_process_missing",
+                   "worker": {"agent": "Claude2"}}
+        self.assertEqual(supervisor.worker_recovery_assignment_pair(
+            self.config, state, self.status, task, receipt), ("Codex2", "Copilot"))
+        for name in ("Antigravity", "Antigravity2"):
+            self.assertFalse(supervisor.persist_task_reassignment(
+                self.config, task_id=task["id"], new_owner="Codex2", new_reviewer=name,
+                message="cannot pin an author"))
+            self.assertIn(binding["head_sha"], ai_status.reviewer_authored_head_message(
+                task, name, config=self.config))
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.config["worker_reassignment"]["reviewer_fallbacks"]["Copilot"] = [
+                "Antigravity2", "Antigravity", "Claude2"]
+            state["delivery_health"]["accounts"][supervisor.agent_account_id(self.config, "copilot")] = (
+                state["delivery_health"]["accounts"].pop(supervisor.agent_account_id(self.config, "claude2")))
+            state["delivery_health"]["accounts"].update({
+                supervisor.agent_account_id(self.config, "claude2"): dict(
+                    state="healthy", valid_until="2999-01-01T00:00:00Z")})
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        current = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((current["generation"], current["reviewer"]), (5, "Claude2"))
+        self.assertEqual(current["delivery_binding"], binding)
+
+    def test_imported_source_rejected_and_unfinished_owner_pair(self):
+        task, state = self._imported_review()
+        source = self.root.parent / "source"
+        binding = task["delivery_binding"]
+        for ref, sha in (("refs/remotes/origin/dev", binding["base_sha"]),
+                         ("refs/heads/" + binding["head_branch"], binding["head_sha"])):
+            subprocess.run(["git", "update-ref", ref, sha], cwd=source, check=True)
+        bridge = {key: binding[key] for key in ("pr", "head_sha", "head_branch", "base")}
+        bridge.update(actor="Claude2", decision="reopen", mode="pull_request_review",
+                      github_review_id=123, repository=supervisor.repository_slug(self.config, "pantheon"))
+        with (mock.patch.object(ai_status, "append_log"),
+              mock.patch.object(ai_status, "current_actor", return_value="Claude2"),
+              mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                                return_value={"github_review_bridge": bridge})):
+            ai_status.command_reopen(self.status, [task["id"], "Fix imported source"])
+        self.assertTrue(supervisor._pending_source_rejection(self.status, task))
+        for bound in (bridge, None):
+            authors = supervisor._task_source_authors(self.config, task, bound)
+            self.assertEqual(authors, {"Codex2", "Antigravity"})
+            self.assertEqual(supervisor._source_owner_pair(
+                self.config, self._state(), task, "Claude2", excluded_reviewers=authors,
+                ready_pairs_tried=bound is None), ("Claude2", "Copilot"))
+
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()
         # The replacement comes from a model family with no commit on the head.

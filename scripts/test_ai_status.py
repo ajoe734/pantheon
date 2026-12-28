@@ -13745,6 +13745,60 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             commit(message)
         return repo, base, git("rev-parse", "HEAD")
 
+    def test_imported_worker_excludes_family_without_granting_owner_authority(self):
+        task_id = "REG-002"
+        repo, base, _ = self._owner_trailer_repo(str(self._test_root), [])
+        config = ai_status.load_config()
+        config["coordination"] = {"repositories": {"pantheon": {"local_path": str(repo)}}}
+        task = dict(id=task_id, owner="Codex2", reviewer="Antigravity2", status="in_progress")
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        binding = {
+            "kind": "pull_request", "pr": 9459, "base": "dev", "base_sha": base,
+            "head_branch": f"task/{task_id}", "required_merge_method": "MERGE",
+            "evidence_manifest": {"path": "docs/evidence.json", "blob_sha": "a" * 40},
+        }
+
+        def commit(author, trailer="LLM-Agent: Codex2"):
+            subprocess.run([
+                "git", "-c", "user.name=Claude", "-c", "user.email=claude-agent@pantheon.local",
+                "commit", "-q", "--allow-empty", "--author", author, "-m",
+                f"{task_id}: import\n\nTask-ID: {task_id}\n{trailer}\nReviewer: Antigravity2",
+            ], cwd=repo, check=True)
+            binding["head_sha"] = ai_status.run_git_command(["rev-parse", "HEAD"], cwd=repo)
+            return {name for _, name, _ in ai_status._task_commit_agents(
+                task_id, binding, repository_root=repo)}
+
+        for unknown in ("Antigravity <human@example.org>", "Unknown <antigravity-agent@pantheon.local>",
+                        "CodexCustom <codexcustom-agent@pantheon.local>"):
+            self.assertEqual(commit(unknown), {"Codex2"})
+        worker = "Antigravity <antigravity-agent@pantheon.local>"
+        self.assertEqual(commit(worker), {"Codex2", "Antigravity"})
+        head = binding["head_sha"]
+        with (mock.patch.object(ai_status, "load_config", return_value=config),
+              mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+              mock.patch.object(ai_status, "current_actor", return_value="Codex2"),
+              mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                                return_value={"delivery_binding": binding})):
+            ai_status.reject_owner_trailer_mismatch_at_handoff(task, binding)
+            with self.assertRaisesRegex(SystemExit, "LLM-Agent: Codex2"):
+                ai_status.reject_owner_trailer_mismatch_at_handoff(
+                    dict(task, owner="Antigravity"), binding)
+            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Antigravity2 .*{head}"):
+                ai_status.command_handoff(state, [task_id, "Antigravity2", "Review"])
+            self.assertEqual(task["status"], "in_progress")
+            for command in ("approve", "done", "reconcile_merged_done"):
+                status = "review" if command == "approve" else "review_approved"
+                frozen = dict(task, status=status, delivery_binding=binding)
+                actor = task["owner"] if command == "done" else task["reviewer"]
+                with mock.patch.object(ai_status, "current_actor", return_value=actor):
+                    with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Antigravity2 .*{head}"):
+                        ai_status.prepare_external_mutation_preflight(command, frozen, [task_id, "Proceed"])
+        # Worker evidence alone excludes review but cannot supply an ownership trailer.
+        binding["base_sha"] = head
+        self.assertEqual(commit(worker, ""), {"Antigravity"})
+        self.assertEqual(ai_status._task_commit_agents(
+            task_id, binding, repository_root=repo, trailers_only=True), [])
+
     def test_reviewer_authored_head_local_assign_uses_registered_source_and_exact_task(self):
         task_id = "AGORA-VIZ-R2-ACCEPTANCE-IDENTITY-BE-20261212"
         repo, base, head = self._owner_trailer_repo(str(self._test_root), [

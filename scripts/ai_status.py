@@ -7028,8 +7028,11 @@ class TaskSourceCommit:
     trailers: tuple[tuple[str, str], ...]
     git_agent: str
 
+    def values(self, key: str) -> list[str]:
+        return [value for field, value in self.trailers if field == key]
+
     def agents(self) -> set[str]:
-        names = {canonical_agent_name(value) for key, value in self.trailers if key == "LLM-Agent"}
+        names = {canonical_agent_name(value) for value in self.values("LLM-Agent")}
         if self.git_agent:
             names.add(self.git_agent)
         return names - {""}
@@ -7043,7 +7046,7 @@ def _worker_git_author(name: str, email: str) -> str:
     """
     agent = canonical_agent_name(name)
     if (agent in KNOWN_AGENTS and agent_family(agent)
-            and name == agent and email == f"{agent.lower()}-agent@pantheon.local"):
+            and name.casefold() == agent.casefold() and email == f"{agent.lower()}-agent@pantheon.local"):
         return agent
     return ""
 
@@ -7087,10 +7090,10 @@ def _task_commit_agents(
         return []
     result = []
     for commit in history:
-        if [v for k, v in commit.trailers if k == "Task-ID"] != [task_id]:
+        if task_id not in commit.values("Task-ID"):
             continue
         if trailers_only:
-            names = [v for k, v in commit.trailers if k == "LLM-Agent" and v]
+            names = [value for value in commit.values("LLM-Agent") if value]
         else:
             names = sorted(commit.agents())
         result.extend((commit.sha, name, commit.timestamp) for name in names)
@@ -7117,7 +7120,8 @@ def reviewer_authored_head_message(
     task: Mapping[str, Any], reviewer: str, *, config: dict[str, Any] | None = None,
 ) -> str:
     """Use the registered source checkout, independent of the command runtime."""
-    if task.get("status") not in {"review", "review_approved"} or not task_machine.delivery_binding_is_current(task):
+    if (task.get("status") not in {"review", "review_approved"}
+            or not task_machine.delivery_binding_is_current(task)):
         return ""
     binding = task[DELIVERY_BINDING_KEY]
     if binding["kind"] != "pull_request":
@@ -9793,7 +9797,8 @@ def prepare_external_mutation_preflight(
     actor = current_actor()
     if not (command == "reconcile_merged_done" and actor == "Orchestrator"):
         ensure_agent(actor)
-    if command in {"approve", "done", "reconcile_merged_done"} and not operator_acceptance_evidence_matches(task):
+    if (command in {"approve", "done", "reconcile_merged_done"}
+            and not operator_acceptance_evidence_matches(task)):
         conflict = reviewer_authored_head_message(task, str(task.get("reviewer") or ""))
         if conflict:
             raise SystemExit(f"Cannot {command} {task_id}: {conflict}")
