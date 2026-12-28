@@ -1,0 +1,42 @@
+{
+  "task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226-DEV-2",
+  "development_for": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+  "base": "8eb0c5d2f699c761fcec019311bb43293d009788",
+  "scope": "Isolated readback validation for acceptance/probes/source-retention-dry-run. Temporary sweeper fixtures and loopback HTTP only. No hosted execution, parent candidate change, runtime configuration change or deletion enablement.",
+  "baseline": {
+    "test_commit": "a0e105a744c0c2f098931e03c64bb4796cd3ce3f",
+    "command": "timeout 90 python -m pytest -q acceptance/test_retention_dry_run.py --tb=short -k 'unknown_mode or invalid_date or invalid_store_count'",
+    "exit": 1,
+    "failed": 22,
+    "passed": 74,
+    "deselected": 17,
+    "unexpected_exit_0": "19 cases. Real sweep_mode fallback with mode_problem, six malformed dates including 2026-12-32, and a negative count in each of 12 fields.",
+    "unexpected_exit_77": "Three invalid dates were skipped. The empty string, 2026-02-29 and 2026-1-2 compared below the cutoff as text."
+  },
+  "validation": [
+    {
+      "command": "timeout 90 python -m pytest -q acceptance/test_retention_dry_run.py --tb=short -k 'unknown_mode or invalid_date or invalid_store_count'",
+      "exit": 0,
+      "passed": 96,
+      "deselected": 30,
+      "result": "All 96 invalid readbacks exit 1 through main. Includes 4 stores x 3 counts x 7 invalid inputs (negative, true, false, float, string, null and absent)."
+    },
+    {
+      "command": "timeout 100 python -m pytest -q --tb=short -rs acceptance/test_retention_dry_run.py",
+      "exit": 0,
+      "passed": 126,
+      "result": "Complete file including the original 17 cases. Checks zero and positive counts, valid leap dates, both sides of the cutoff and equality, never-run and unreadable reports, failed HTTP reads, pin and warrant blocks, store markers, both snapshot modes, mismatch count and shadow errors."
+    }
+  ],
+  "entrypoint": "test_probe_entrypoint_only_reads_the_two_endpoints executes the probe script in a subprocess. The fallback exits 1 with a generic mode_problem message. The server recorded only GET /api/source-ingest/retention and GET /health. The long invalid setting test checks redaction and the stage output window.",
+  "runtime_budget": {
+    "cadence": "Existing acceptance invocation only. No new schedule.",
+    "hosted_per_invocation": "At most two GETs, stdout only. Zero added persistent files, rows or bytes.",
+    "growth_bytes_per_day": 0,
+    "cap": "Zero new persistent storage. Existing stage retains the final 2000 characters.",
+    "cleanup": "No hosted cleanup required. Tests use temporary directories and close loopback servers at teardown."
+  },
+  "manifest_sync_required": false,
+  "parent_handoff": "After independent review, required checks and integration, supply the dev merge SHA and these test results to SOURCE-RETENTION-ENABLE-ENFORCE-20261226. Run the updated source-retention-dry-run probe against that release in the parent workflow and collect real dry-run and pin evidence for the same version. These tests provide no hosted receipt.",
+  "residual_findings": []
+}
