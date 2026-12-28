@@ -872,9 +872,18 @@ def _review_index_authority(
     task = supervisor.task_index_from_status(config, load_status(config)).get(task_id)
     events = state["queue"]["events"]
     event = events.get(queue_event_id) or {}
-    intent = event.get("intent") or {}
     actor = supervisor.canonical_agent_name(config, str(target_agent or ""))
     digest = delivery_binding_digest(task or {})
+
+    def same_review(record: Mapping[str, Any]) -> bool:
+        intent = record.get("intent") or {}
+        return (
+            intent.get("task_id") == task_id and intent.get("reason") == REASON_REVIEW_READY
+            and supervisor.canonical_agent_name(config, intent.get("target_agent")) == actor
+            and intent.get("task_generation") == task_generation(task)
+            and delivery_binding_digest((intent.get("metadata") or {}).get("task") or {}) == digest
+        )
+
     if (
         not task or not digest or request.reason != REASON_REVIEW_READY or request.task_id != task_id
         or task.get("status") != "review" or task.get("waiting_for")
@@ -886,25 +895,28 @@ def _review_index_authority(
         or not actor or supervisor.canonical_agent_name(config, task["reviewer"]) != actor
         or supervisor.canonical_agent_name(config, task["owner"]) == actor
         or not queue_event_id or event.get("status") not in {"queued", "pending"}
-        or intent.get("task_id") != task_id or intent.get("reason") != request.reason
-        or supervisor.canonical_agent_name(config, intent.get("target_agent")) != actor
+        or not same_review(event)
         or not task_generation(task) or task_generation(task) != request.metadata.get("task_generation")
-        or task_generation(task) != intent.get("task_generation")
         or digest != delivery_binding_digest(request.metadata.get("task") or {})
-        or digest != delivery_binding_digest((intent.get("metadata") or {}).get("task") or {})
     ):
         raise RuntimeError("index_lock_review_binding_mismatch")
     validate_worker_workspace_binding(source_root, worktree, expected_branch=branch)
     leases = state["worker_worktrees"]["leases"]
     lease = leases.get(task_id) or {}
+    prior_agent = supervisor.canonical_agent_name(config, lease.get("last_target_agent"))
+    prior_event = events.get(lease.get("last_queue_event_id")) or {}
+    # A previous reviewer needs a terminal failure bound to this same
+    # delivery. A matching agent name alone cannot prove a retry.
+    reviewer_retry = (
+        prior_agent == actor and prior_event.get("status") == "failed" and same_review(prior_event)
+    )
     if (
         lease.get("task_id") != task_id or lease.get("workspace_task_id") != task_id
         or lease.get("repository_id") != repository_id or lease.get("branch") != branch
         or lease.get("path") != str(worktree) or lease.get("source_root") != str(source_root)
         or lease.get("base_ref") != base_ref or not lease.get("last_queue_event_id")
         or lease["last_queue_event_id"] == queue_event_id
-        or supervisor.canonical_agent_name(config, lease.get("last_target_agent"))
-        != supervisor.canonical_agent_name(config, task["owner"])
+        or (prior_agent != supervisor.canonical_agent_name(config, task["owner"]) and not reviewer_retry)
     ):
         raise RuntimeError("index_lock_lease_mismatch")
     if any(
@@ -1033,7 +1045,10 @@ def _restore_reused_index_split(
         # a replacement, even after the private index has been published.
         if _index_identity(lock) != lock_id:
             raise RuntimeError("index_lock_identity_changed")
-        lock.unlink()
+        try:
+            lock.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"index_lock_release_failed: index published, archive={archive}, {exc}") from exc
         _fsync_directory(index.parent)
     return f"index_restored+index_lock_archived={archive}"
 

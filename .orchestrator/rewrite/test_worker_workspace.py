@@ -888,6 +888,46 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.lock.touch()
         self.refused("index_lock_no_parent_split")
 
+    def test_interrupted_release_preserves_archive_and_does_not_guess_lock_ownership(self):
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.lock:
+                raise OSError("release interrupted")
+            return unlink(path, *args, **kwargs)
+
+        previous = dict(self.leases[self.task["id"]])
+        with mock.patch.object(Path, "unlink", interrupt):
+            ok, error, request = self.prepare()
+        self.assertFalse(ok)
+        self.assertIn("release interrupted", error)
+        self.assertIn("index_lock_release_failed: index published", error)
+        self.assertNotIn("workspace_path", request.metadata)
+        self.assertEqual(self.leases[self.task["id"]], previous)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.refused("index_lock_no_parent_split")
+        archive, = (self.root / "archive").iterdir()
+        self.assertEqual((archive / "index").read_bytes(), self.original)
+        self.assertEqual(self.lock.read_bytes(), b"")
+
+    def test_only_failed_identical_review_can_precede_reviewer_retry(self):
+        lease = self.leases[self.task["id"]]
+        lease["last_target_agent"] = "codex2"
+        events = self.state["queue"]["events"]
+        intent = dict(events[self.event]["intent"])
+        prior = events[lease["last_queue_event_id"]] = {"status": "started", "intent": intent}
+        self.refused("index_lock_lease_mismatch")
+        prior.update(status="failed", pid=os.getpid())
+        self.refused("index_lock_active_lease")
+        prior.pop("pid")
+        for change in ({"task_generation": 0}, {"metadata": {}}, {"target_agent": "codex"}):
+            with self.subTest(change=change), mock.patch.dict(intent, change):
+                self.refused("index_lock_lease_mismatch")
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertFalse(self.lock.exists())
+
     def test_lock_free_split_and_clean_reuse(self):
         self.lock.unlink()
         for _ in range(2):
