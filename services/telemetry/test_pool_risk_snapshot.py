@@ -766,10 +766,13 @@ def test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days(tmp
         "observed_at": f"{days[2].isoformat()}T06:30:00Z",
     }
 
-    # Case 2: past days already existed before today's failed read.
+    # Case 2: past days already existed before today's resolved read and later failed read.
     store_existing = RuntimeSummaryProjectionStore(path=str(tmp_path / "existing.json"))
     store_existing.project_event(
         _idle_state_snapshot(days[1], created=f"{days[1].isoformat()}T06:00:00Z", effective_at=start_at)
+    )
+    store_existing.project_event(
+        _idle_state_snapshot(days[2], created=f"{days[2].isoformat()}T01:00:00Z", effective_at=start_at)
     )
     hb2 = _event("heartbeat", created_at=f"{days[2].isoformat()}T06:00:00Z")
     hb2.update(runtime_id="rt-3252fa75", event_id="hb-day2-ok")
@@ -782,10 +785,32 @@ def test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days(tmp
     assert [r["as_of"] for r in rows_existing] == [d.isoformat() for d in days]
     assert rows_existing[0].get("policy_unavailable") is None
     assert rows_existing[1].get("policy_unavailable") is None
+    assert rows_existing[2]["drawdown_limit"] == 0.10
     assert rows_existing[2]["policy_unavailable"] == {
         "reason": "CapitalPoolReadError",
         "observed_at": f"{days[2].isoformat()}T06:30:00Z",
     }
+
+    # Companion: when days[2] had only a carry-forward heartbeat (no same-day resolved read),
+    # a failed policy read on days[2] must fail closed instead of keeping days[1]'s carried policy.
+    store_carry = RuntimeSummaryProjectionStore(path=str(tmp_path / "carry.json"))
+    store_carry.project_event(
+        _idle_state_snapshot(days[1], created=f"{days[1].isoformat()}T06:00:00Z", effective_at=start_at)
+    )
+    hb2_carry = _event("heartbeat", created_at=f"{days[2].isoformat()}T06:00:00Z")
+    hb2_carry.update(runtime_id="rt-3252fa75", event_id="hb-day2-carry")
+    store_carry.project_event(hb2_carry)
+    bad2_carry = _idle_state_snapshot(days[2], created=f"{days[2].isoformat()}T06:30:00Z", effective_at=start_at)
+    bad2_carry["event_id"] = "rss-bad-carry"
+    bad2_carry["metadata"]["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+    store_carry.project_event(bad2_carry)
+    rows_carry = store_carry.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert [r["as_of"] for r in rows_carry] == [d.isoformat() for d in days]
+    assert rows_carry[0].get("policy_unavailable") is None
+    assert rows_carry[1].get("policy_unavailable") is None
+    assert rows_carry[2]["drawdown_limit"] is None
+    assert rows_carry[2]["policy_ref"] == {"unavailable_reason": "CapitalPoolReadError"}
+    assert "policy_unavailable" not in rows_carry[2]
 
 
 def test_policy_key_keeps_last_resolved_facts_and_records_unavailability_separately():
@@ -2453,14 +2478,22 @@ def test_round3_finding2_pre_close_dated_policy_history_preserved_across_gaps_an
     _assert_both_probes(monkeypatch, dev_check, parent_check, fresh_2b_served, fresh_2b_health, days[-1],
                         verdict="passed", exit_code=0)
 
-    # Upgrading from real b9495a9d right after d0 04Z also preserves d0 04Z before d3..d19 overwrite POLICY_KEY.
+    # Upgrading from real b9495a9d right after d0 04Z without verified inventory preserves
+    # first_ladder_day=d0 for evidence while quarantining the unproven legacy POLICY_KEY so
+    # d0/d1/d2 stay masked until verified complete replay proves them (see legacy_2b_path below).
     mid_2b_path = tmp_path / "mid-legacy-r3f2b.json"
     _write_real_b9495a9d_summary(mid_2b_path, [ev_2b_d0])
     mid_2b = RuntimeSummaryProjectionStore(path=str(mid_2b_path))
     for ev in ev_2b_rest:
         mid_2b.project_event(copy.deepcopy(ev))
-    mid_2b_rows = mid_2b.get(rt)["pool_risk_snapshots"]
-    assert all(r["drawdown_limit"] == 0.05 for r in mid_2b_rows)
+    mid_2b_served = mid_2b.get(rt)
+    mid_2b_by_day = {r["as_of"]: r for r in mid_2b_served["pool_risk_snapshots"]}
+    assert mid_2b_served["pool_drawdown_ladder_history"]["first_ladder_day"] == days[0].isoformat()
+    assert mid_2b_served["pool_drawdown_ladder_history"]["history_complete"] is False
+    for d in days[:3]:
+        assert mid_2b_by_day[d.isoformat()]["drawdown_limit"] is None
+    for d in days[3:]:
+        assert mid_2b_by_day[d.isoformat()]["drawdown_limit"] == 0.05
 
     # Complete-inventory upgrade of full b9495a9d store matches fresh 2B and passes both probes.
     legacy_2b_path = tmp_path / "legacy-r3f2b.json"
@@ -3222,3 +3255,502 @@ def test_round4_finding6_policy_history_type_and_byte_bounds(tmp_path):
     worst_obj = {prs.POLICY_HISTORY_KEY: {d: worst_entry for d in worst_days}}
     measured_bytes = len(json.dumps(worst_obj, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     assert measured_bytes == 47071
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_round5_finding1_retired_binding_reclaim_rejected_in_replay_and_contradictions(tmp_path, monkeypatch, mode):
+    """Codex R5 Finding 1: retired binding A cannot reclaim d0 after B takes over; contradictions fail closed."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    eff_a = f"{days[0].isoformat()}T00:00:00Z"
+    eff_b = f"{days[0].isoformat()}T07:00:00Z"
+
+    ev_a1 = _ladder_event(
+        mode, rt, 0, days[0], binding="rtb-a", effective_at=eff_a,
+        created=f"{days[0].isoformat()}T06:00:00Z", event_id=f"r5f1-{mode}-a1",
+        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    ev_b0 = _ladder_event(
+        mode, rt, 0, days[0], binding="rtb-b", effective_at=eff_b,
+        created=f"{days[0].isoformat()}T08:00:00Z", event_id=f"r5f1-{mode}-b0",
+        version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+    )
+    ev_a2 = _ladder_event(
+        mode, rt, 0, days[0], binding="rtb-a", effective_at=eff_a,
+        created=f"{days[0].isoformat()}T09:00:00Z", event_id=f"r5f1-{mode}-a2",
+        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    rest = [
+        _ladder_event(
+            mode, rt, i, d, binding="rtb-b", effective_at=eff_b,
+            created=f"{d.isoformat()}T06:00:00Z", event_id=f"r5f1-{mode}-b{i}",
+            version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[1:], start=1)
+    ]
+    all_events = [ev_a1, ev_b0, ev_a2, *rest]
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / f"fresh-r5f1-{mode}.json"))
+    for ev in all_events:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt)
+    fresh_raw = next(iter(fresh._summaries.values()))
+    assert fresh_raw["projection_diagnostics"]["last_binding_rollover_rejection"]["reason"] == "retired_binding_reclaim"
+    assert fresh_served["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    assert fresh_raw[prs.ROWS_KEY][0]["_runtime_binding_id"] == "rtb-b"
+    fresh_health = pool_policy.pool_health([], {}, fresh_served["pool_observations"], policy)
+    _assert_both_probes(monkeypatch, dev_check, parent_check, fresh_served, fresh_health, days[-1],
+                        verdict="failed", exit_code=1)
+
+    legacy_path = tmp_path / f"legacy-r5f1-{mode}.json"
+    _write_real_b9495a9d_summary(legacy_path, all_events)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    raw_up = copy.deepcopy(next(iter(up._summaries.values())))
+    prs.record_replayed_ladder_events(
+        raw_up,
+        all_events,
+        verified_complete=True,
+        verified_binding_ids=["rtb-a", "rtb-b"],
+        binding_order=["rtb-a", "rtb-b"],
+        binding_effective_days={"rtb-a": days[0].isoformat(), "rtb-b": days[0].isoformat()},
+        binding_effective_ats={"rtb-a": eff_a, "rtb-b": eff_b},
+    )
+    served_up = prs.served_view(raw_up)
+    assert raw_up[prs.ROWS_KEY][0]["_runtime_binding_id"] == "rtb-b"
+    assert served_up["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    assert served_up["pool_drawdown_ladder_history"]["history_complete"] is True
+    assert served_up["pool_observations"] == fresh_served["pool_observations"]
+    up_health = pool_policy.pool_health([], {}, served_up["pool_observations"], policy)
+    _assert_both_probes(monkeypatch, dev_check, parent_check, served_up, up_health, days[-1],
+                        verdict="failed", exit_code=1)
+
+    # Contradiction subcases must all fail closed (history_complete=False).
+    contradictions = [
+        (
+            "non_monotonic_catalog",
+            all_events,
+            {"rtb-a": f"{days[0].isoformat()}T07:00:00Z", "rtb-b": f"{days[0].isoformat()}T07:00:00Z"},
+        ),
+        (
+            "event_eff_conflicts_catalog",
+            all_events,
+            {"rtb-a": f"{days[0].isoformat()}T01:00:00Z", "rtb-b": eff_b},
+        ),
+        (
+            "event_before_catalog_eff",
+            all_events,
+            {"rtb-a": f"{days[0].isoformat()}T06:30:00Z", "rtb-b": eff_b},
+        ),
+        (
+            "ambiguous_a_after_b_eff",
+            [
+                _ladder_event(
+                    mode, rt, 0, days[0], binding="rtb-a", effective_at=eff_a,
+                    created=f"{days[0].isoformat()}T07:30:00Z", event_id=f"r5f1-{mode}-a-amb",
+                    version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                ),
+                ev_b0,
+                *rest,
+            ],
+            {"rtb-a": eff_a, "rtb-b": eff_b},
+        ),
+    ]
+    for cname, cevents, ceffs in contradictions:
+        cpath = tmp_path / f"legacy-r5f1-{mode}-{cname}.json"
+        _write_real_b9495a9d_summary(cpath, cevents)
+        cup = RuntimeSummaryProjectionStore(path=str(cpath))
+        craw = copy.deepcopy(next(iter(cup._summaries.values())))
+        prs.record_replayed_ladder_events(
+            craw,
+            cevents,
+            verified_complete=True,
+            verified_binding_ids=["rtb-a", "rtb-b"],
+            binding_order=["rtb-a", "rtb-b"],
+            binding_effective_days={"rtb-a": days[0].isoformat(), "rtb-b": days[0].isoformat()},
+            binding_effective_ats=ceffs,
+        )
+        cserved = prs.served_view(craw)
+        assert cserved["pool_drawdown_ladder_history"]["history_complete"] is False, cname
+        chealth = pool_policy.pool_health([], {}, cserved["pool_observations"], policy)
+        _assert_both_probes(monkeypatch, dev_check, parent_check, cserved, chealth, days[-1],
+                            verdict="failed", exit_code=1)
+
+
+@pytest.mark.parametrize("fill_count", [0, 1])
+@pytest.mark.parametrize("run_backfill_first", [True, False])
+def test_round5_finding2_unverified_policy_key_never_resurrects_on_heartbeat(
+    tmp_path, monkeypatch, fill_count, run_backfill_first
+):
+    """Codex R5 Finding 2: legacy b9495a9d POLICY_KEY=.05 never resurrects via heartbeat or restart."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-3252fa75"
+    ev_07z = _ladder_event(
+        "idle", rt, 0, days[0], created=f"{days[0].isoformat()}T07:00:00Z",
+        event_id=f"r5f2-fc{fill_count}-07z", version="3.0", digest="3" * 64,
+        risk_off=None, warn=None, fill_count=fill_count,
+    )
+    ev_06z = _ladder_event(
+        "idle", rt, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+        event_id=f"r5f2-fc{fill_count}-06z", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=fill_count,
+    )
+    hb_08z = {
+        **_event("heartbeat", created_at=f"{days[0].isoformat()}T08:00:00Z"),
+        "tenant_id": "default", "runtime_id": rt, "binding_id": "rtb-paper-001",
+        "capital_pool_id": POOL, "event_id": f"r5f2-fc{fill_count}-hb08z", "metadata": {},
+    }
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, created=f"{d.isoformat()}T06:00:00Z",
+            event_id=f"r5f2-fc{fill_count}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=fill_count,
+        )
+        for i, d in enumerate(days[1:], start=1)
+    ]
+
+    legacy_path = tmp_path / f"legacy-r5f2-fc{fill_count}-bf{int(run_backfill_first)}.json"
+    _write_real_b9495a9d_summary(legacy_path, [ev_07z, ev_06z])
+
+    store = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    if run_backfill_first:
+        store.backfill_pool_risk_ladder_history(None)
+        raw_mid = next(iter(store._summaries.values()))
+        assert raw_mid[prs.POLICY_KEY]["unavailable_reason"] == "pre_upgrade_row_policy_unverified"
+        assert store.get(rt)["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    store.project_event(copy.deepcopy(hb_08z))
+    assert store.get(rt)["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    for ev in rest:
+        store.project_event(copy.deepcopy(ev))
+    store.close()
+
+    served_before_restart = RuntimeSummaryProjectionStore(path=str(legacy_path)).get(rt)
+    assert served_before_restart["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    assert all(r["drawdown_limit"] == 0.05 for r in served_before_restart["pool_risk_snapshots"][1:])
+    assert served_before_restart["pool_drawdown_ladder_history"]["history_complete"] is False
+    h_before = pool_policy.pool_health([], {}, served_before_restart["pool_observations"], policy)
+    _assert_both_probes(monkeypatch, dev_check, parent_check, served_before_restart, h_before, days[-1],
+                        verdict="failed", exit_code=1)
+
+    restarted = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    restarted.backfill_pool_risk_ladder_history(None)
+    served_after = restarted.get(rt)
+    assert served_after["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    assert all(r["drawdown_limit"] == 0.05 for r in served_after["pool_risk_snapshots"][1:])
+    assert served_after["pool_drawdown_ladder_history"]["history_complete"] is False
+    h_after = pool_policy.pool_health([], {}, served_after["pool_observations"], policy)
+    _assert_both_probes(monkeypatch, dev_check, parent_check, served_after, h_after, days[-1],
+                        verdict="failed", exit_code=1)
+
+
+def test_round5_finding3_late_policy_recomputes_affected_derived_rows(tmp_path, monkeypatch):
+    """Codex R5 Finding 3: late policy updates [policy_day, next_proven_day) rank=1 rows only."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-3252fa75"
+    start_at = f"{days[0].isoformat()}T00:00:00Z"
+
+    # Case 3A: d0 06Z .05, d3 06Z .05, d1 04Z missing, d4..19 .05 -> d1/d2 must both be None.
+    ev_a_d0 = _ladder_event(
+        "idle", rt, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T06:00:00Z",
+        event_id="r5f3a-d0", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_a_d3 = _ladder_event(
+        "idle", rt, 3, days[3], effective_at=start_at, created=f"{days[3].isoformat()}T06:00:00Z",
+        event_id="r5f3a-d3", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_a_d1_miss = _ladder_event(
+        "idle", rt, 1, days[1], effective_at=start_at, created=f"{days[1].isoformat()}T04:00:00Z",
+        event_id="r5f3a-d1-04z", version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=0,
+    )
+    ev_a_rest = [
+        _ladder_event(
+            "idle", rt, i, d, effective_at=start_at, created=f"{d.isoformat()}T06:00:00Z",
+            event_id=f"r5f3a-d{i}", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+        )
+        for i, d in enumerate(days[4:], start=4)
+    ]
+    chrono_a = [ev_a_d0, ev_a_d1_miss, ev_a_d3, *ev_a_rest]
+    arrival_a = [ev_a_d0, ev_a_d3, ev_a_d1_miss, *ev_a_rest]
+
+    st_chrono_a = RuntimeSummaryProjectionStore(path=str(tmp_path / "r5f3a-chrono.json"))
+    for ev in chrono_a:
+        st_chrono_a.project_event(copy.deepcopy(ev))
+    served_chrono_a = st_chrono_a.get(rt)
+
+    arr_a_path = tmp_path / "r5f3a-arrival.json"
+    st_arr_a = RuntimeSummaryProjectionStore(path=str(arr_a_path))
+    for ev in arrival_a:
+        st_arr_a.project_event(copy.deepcopy(ev))
+    st_arr_a.close()
+    served_arr_a = RuntimeSummaryProjectionStore(path=str(arr_a_path)).get(rt)
+
+    assert [r["drawdown_limit"] for r in served_arr_a["pool_risk_snapshots"][:4]] == [0.05, None, None, 0.05]
+    assert all(r["drawdown_limit"] == 0.05 for r in served_arr_a["pool_risk_snapshots"][3:])
+    assert served_arr_a["pool_observations"] == served_chrono_a["pool_observations"]
+    assert served_arr_a["pool_drawdown_ladder_history"]["history_complete"] is True
+    _assert_both_probes(
+        monkeypatch, dev_check, parent_check, served_arr_a,
+        pool_policy.pool_health([], {}, served_arr_a["pool_observations"], policy), days[-1],
+        verdict="failed", exit_code=1,
+    )
+
+    legacy_a_path = tmp_path / "r5f3a-legacy.json"
+    _write_real_b9495a9d_summary(legacy_a_path, arrival_a)
+    up_a = RuntimeSummaryProjectionStore(path=str(legacy_a_path))
+    raw_up_a = copy.deepcopy(next(iter(up_a._summaries.values())))
+    prs.record_replayed_ladder_events(
+        raw_up_a, arrival_a, verified_complete=True, verified_binding_ids=["rtb-paper-001"]
+    )
+    served_up_a = prs.served_view(raw_up_a)
+    assert served_up_a["pool_observations"] == served_chrono_a["pool_observations"]
+    assert [r["drawdown_limit"] for r in served_up_a["pool_risk_snapshots"][:4]] == [0.05, None, None, 0.05]
+
+    # Case 3B: d0 04Z .05, d3 06Z .05, d0 06Z missing, d4..19 .05 -> d0/d1/d2 must all be None.
+    ev_b_d0_04 = _ladder_event(
+        "idle", rt, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T04:00:00Z",
+        event_id="r5f3b-d0-04z", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_b_d0_06 = _ladder_event(
+        "idle", rt, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T06:00:00Z",
+        event_id="r5f3b-d0-06z", version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=0,
+    )
+    ev_b_d3 = _ladder_event(
+        "idle", rt, 3, days[3], effective_at=start_at, created=f"{days[3].isoformat()}T06:00:00Z",
+        event_id="r5f3b-d3", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_b_rest = [
+        _ladder_event(
+            "idle", rt, i, d, effective_at=start_at, created=f"{d.isoformat()}T06:00:00Z",
+            event_id=f"r5f3b-d{i}", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+        )
+        for i, d in enumerate(days[4:], start=4)
+    ]
+    st_chrono_b = RuntimeSummaryProjectionStore(path=str(tmp_path / "r5f3b-chrono.json"))
+    for ev in [ev_b_d0_04, ev_b_d0_06, ev_b_d3, *ev_b_rest]:
+        st_chrono_b.project_event(copy.deepcopy(ev))
+    served_chrono_b = st_chrono_b.get(rt)
+
+    arr_b_path = tmp_path / "r5f3b-arrival.json"
+    st_arr_b = RuntimeSummaryProjectionStore(path=str(arr_b_path))
+    for ev in [ev_b_d0_04, ev_b_d3, ev_b_d0_06, *ev_b_rest]:
+        st_arr_b.project_event(copy.deepcopy(ev))
+    st_arr_b.close()
+    served_arr_b = RuntimeSummaryProjectionStore(path=str(arr_b_path)).get(rt)
+
+    assert [r["drawdown_limit"] for r in served_arr_b["pool_risk_snapshots"][:4]] == [None, None, None, 0.05]
+    assert all(r["drawdown_limit"] == 0.05 for r in served_arr_b["pool_risk_snapshots"][3:])
+    assert served_arr_b["pool_observations"] == served_chrono_b["pool_observations"]
+    _assert_both_probes(
+        monkeypatch, dev_check, parent_check, served_arr_b,
+        pool_policy.pool_health([], {}, served_arr_b["pool_observations"], policy), days[-1],
+        verdict="failed", exit_code=1,
+    )
+
+    legacy_b_path = tmp_path / "r5f3b-legacy.json"
+    _write_real_b9495a9d_summary(legacy_b_path, [ev_b_d0_04, ev_b_d3, ev_b_d0_06, *ev_b_rest])
+    up_b = RuntimeSummaryProjectionStore(path=str(legacy_b_path))
+    raw_up_b = copy.deepcopy(next(iter(up_b._summaries.values())))
+    prs.record_replayed_ladder_events(
+        raw_up_b, [ev_b_d0_04, ev_b_d3, ev_b_d0_06, *ev_b_rest],
+        verified_complete=True, verified_binding_ids=["rtb-paper-001"],
+    )
+    served_up_b = prs.served_view(raw_up_b)
+    assert served_up_b["pool_observations"] == served_chrono_b["pool_observations"]
+    assert [r["drawdown_limit"] for r in served_up_b["pool_risk_snapshots"][:4]] == [None, None, None, 0.05]
+
+    # Case 3C: subsequent proven policy in POLICY_HISTORY_KEY (d2 04Z .05) and rank=2 valuation are protected.
+    ev_c_d0 = _ladder_event(
+        "idle", rt, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T06:00:00Z",
+        event_id="r5f3c-d0", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_c_d2_04 = _ladder_event(
+        "idle", rt, 2, days[2], effective_at=start_at, created=f"{days[2].isoformat()}T04:00:00Z",
+        event_id="r5f3c-d2-04z", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_c_d3 = _ladder_event(
+        "idle", rt, 3, days[3], effective_at=start_at, created=f"{days[3].isoformat()}T06:00:00Z",
+        event_id="r5f3c-d3", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    ev_c_d1_miss = _ladder_event(
+        "idle", rt, 1, days[1], effective_at=start_at, created=f"{days[1].isoformat()}T04:00:00Z",
+        event_id="r5f3c-d1-04z", version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=0,
+    )
+    st_c = RuntimeSummaryProjectionStore(path=str(tmp_path / "r5f3c.json"))
+    for ev in [ev_c_d0, ev_c_d2_04, ev_c_d3, ev_c_d1_miss]:
+        st_c.project_event(copy.deepcopy(ev))
+    assert [r["drawdown_limit"] for r in st_c.get(rt)["pool_risk_snapshots"]] == [0.05, None, 0.05, 0.05]
+
+    rt_val = "rt-paper-001"
+    ev_v_d0 = _ladder_event(
+        "idle", rt_val, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T06:00:00Z",
+        event_id="r5f3v-d0", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    ev_v_d1 = _ladder_event(
+        "valuation", rt_val, 1, days[1], effective_at=start_at, created=f"{days[1].isoformat()}T06:00:00Z",
+        event_id="r5f3v-d1-val", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    ev_v_d2 = _ladder_event(
+        "idle", rt_val, 2, days[2], effective_at=start_at, created=f"{days[2].isoformat()}T06:00:00Z",
+        event_id="r5f3v-d2-idle", version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+    )
+    ev_v_d2["metadata"].pop("risk_policy_facts", None)
+    ev_v_d3 = _ladder_event(
+        "idle", rt_val, 3, days[3], effective_at=start_at, created=f"{days[3].isoformat()}T06:00:00Z",
+        event_id="r5f3v-d3", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    ev_v_d1_07_miss = _ladder_event(
+        "idle", rt_val, 1, days[1], effective_at=start_at, created=f"{days[1].isoformat()}T07:00:00Z",
+        event_id="r5f3v-d1-07-miss", version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+    )
+    st_v = RuntimeSummaryProjectionStore(path=str(tmp_path / "r5f3v.json"))
+    for ev in [ev_v_d0, ev_v_d1, ev_v_d2, ev_v_d3, ev_v_d1_07_miss]:
+        st_v.project_event(copy.deepcopy(ev))
+    v_rows = {r["as_of"]: r for r in st_v.get(rt_val)["pool_risk_snapshots"]}
+    assert v_rows[days[1].isoformat()]["equity_basis"] == "owner_valuation"
+    assert v_rows[days[1].isoformat()]["drawdown_limit"] == 0.05
+    assert v_rows[days[2].isoformat()]["drawdown_limit"] is None
+    assert v_rows[days[3].isoformat()]["drawdown_limit"] == 0.05
+
+
+def test_round5_finding4_heartbeat_carry_forward_and_stale_unavail_unified(tmp_path, monkeypatch):
+    """Codex R5 Finding 4: carry-forward heartbeat != same-day resolved; 04Z _unavail cleared by 06Z resolved."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-3252fa75"
+
+    # Case 4A: d0 .05, d1 06Z plain heartbeat, d1 07Z _unavail, d2..19 .05 -> d1 None, no policy_unavailable.
+    ev_d0 = _ladder_event(
+        "idle", rt, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+        event_id="r5f4a-d0", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    hb_d1 = {
+        **_event("heartbeat", created_at=f"{days[1].isoformat()}T06:00:00Z"),
+        "tenant_id": "default", "runtime_id": rt, "binding_id": "rtb-paper-001",
+        "capital_pool_id": POOL, "event_id": "r5f4a-d1-hb", "metadata": {},
+    }
+    ev_d1_u = _unavail(
+        _ladder_event(
+            "idle", rt, 1, days[1], created=f"{days[1].isoformat()}T07:00:00Z",
+            event_id="r5f4a-d1-u", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+        ),
+        reason="CapitalPoolReadError",
+        created=f"{days[1].isoformat()}T07:00:00Z",
+        event_id="r5f4a-d1-unavail",
+    )
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, created=f"{d.isoformat()}T06:00:00Z",
+            event_id=f"r5f4a-d{i}", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+        )
+        for i, d in enumerate(days[2:], start=2)
+    ]
+    all_4a = [ev_d0, hb_d1, ev_d1_u, *rest]
+    reader_4a = [ev_d0, ev_d1_u, *rest]  # #9448 excludes plain heartbeats.
+
+    fresh_4a = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh-r5f4a.json"))
+    for ev in all_4a:
+        fresh_4a.project_event(copy.deepcopy(ev))
+    f4a_served = fresh_4a.get(rt)
+    f4a_d1 = f4a_served["pool_risk_snapshots"][1]
+    assert f4a_d1["drawdown_limit"] is None
+    assert f4a_d1["policy_ref"] == {"unavailable_reason": "CapitalPoolReadError"}
+    assert "policy_unavailable" not in f4a_d1
+    _assert_both_probes(
+        monkeypatch, dev_check, parent_check, f4a_served,
+        pool_policy.pool_health([], {}, f4a_served["pool_observations"], policy), days[-1],
+        verdict="failed", exit_code=1,
+    )
+
+    legacy_4a = tmp_path / "legacy-r5f4a.json"
+    _write_real_b9495a9d_summary(legacy_4a, all_4a)
+    up_4a = RuntimeSummaryProjectionStore(path=str(legacy_4a))
+    raw_4a = copy.deepcopy(next(iter(up_4a._summaries.values())))
+    prs.record_replayed_ladder_events(
+        raw_4a, reader_4a, verified_complete=True, verified_binding_ids=["rtb-paper-001"]
+    )
+    served_4a = prs.served_view(raw_4a)
+    assert served_4a["pool_observations"] == f4a_served["pool_observations"]
+    assert served_4a["pool_risk_snapshots"][1]["drawdown_limit"] is None
+    assert "policy_unavailable" not in served_4a["pool_risk_snapshots"][1]
+
+    # Same-day resolved (d1 01Z .05) + heartbeat + 07Z _unavail keeps .05 + policy_unavailable.
+    ev_d1_01 = _ladder_event(
+        "idle", rt, 1, days[1], created=f"{days[1].isoformat()}T01:00:00Z",
+        event_id="r5f4a-d1-01", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=0,
+    )
+    fresh_res = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh-r5f4a-res.json"))
+    for ev in [ev_d0, ev_d1_01, hb_d1, ev_d1_u, *rest]:
+        fresh_res.project_event(copy.deepcopy(ev))
+    fr_d1 = fresh_res.get(rt)["pool_risk_snapshots"][1]
+    assert fr_d1["drawdown_limit"] == 0.05
+    assert fr_d1["policy_unavailable"]["reason"] == "CapitalPoolReadError"
+
+    # Case 4B: d1 04Z _unavail then d1 06Z resolved -> neither fresh nor replay keeps stale policy_unavailable.
+    for mode in ("idle", "valuation"):
+        rt_m = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+        m_d0 = _ladder_event(
+            mode, rt_m, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+            event_id=f"r5f4b-{mode}-d0", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        m_d1_04u = _unavail(
+            _ladder_event(
+                mode, rt_m, 1, days[1], created=f"{days[1].isoformat()}T04:00:00Z",
+                event_id=f"r5f4b-{mode}-d1-04", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            ),
+            reason="CapitalPoolReadError",
+            created=f"{days[1].isoformat()}T04:00:00Z",
+            event_id=f"r5f4b-{mode}-d1-04u",
+        )
+        m_d1_06 = _ladder_event(
+            mode, rt_m, 1, days[1], created=f"{days[1].isoformat()}T06:00:00Z",
+            event_id=f"r5f4b-{mode}-d1-06", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        m_rest = [
+            _ladder_event(
+                mode, rt_m, i, d, created=f"{d.isoformat()}T06:00:00Z",
+                event_id=f"r5f4b-{mode}-d{i}", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            )
+            for i, d in enumerate(days[2:], start=2)
+        ]
+        m_all = [m_d0, m_d1_04u, m_d1_06, *m_rest]
+        f_m = RuntimeSummaryProjectionStore(path=str(tmp_path / f"fresh-r5f4b-{mode}.json"))
+        for ev in m_all:
+            f_m.project_event(copy.deepcopy(ev))
+        fm_served = f_m.get(rt_m)
+        assert fm_served["pool_risk_snapshots"][1]["drawdown_limit"] == 0.05
+        assert fm_served["pool_risk_snapshots"][1].get("policy_unavailable") is None
+
+        l_m_path = tmp_path / f"legacy-r5f4b-{mode}.json"
+        _write_real_b9495a9d_summary(l_m_path, m_all)
+        up_m = RuntimeSummaryProjectionStore(path=str(l_m_path))
+        raw_m = copy.deepcopy(next(iter(up_m._summaries.values())))
+        prs.record_replayed_ladder_events(
+            raw_m, m_all, verified_complete=True, verified_binding_ids=["rtb-paper-001"]
+        )
+        sm_served = prs.served_view(raw_m)
+        assert sm_served["pool_risk_snapshots"][1]["drawdown_limit"] == 0.05
+        assert sm_served["pool_risk_snapshots"][1].get("policy_unavailable") is None
+        assert sm_served["pool_observations"] == fm_served["pool_observations"]
+        _assert_both_probes(
+            monkeypatch, dev_check, parent_check, sm_served,
+            pool_policy.pool_health([], {}, sm_served["pool_observations"], policy), days[-1],
+            verdict="passed", exit_code=0,
+        )

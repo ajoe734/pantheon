@@ -2,7 +2,7 @@
   "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
   "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
   "root_cause_class": "RC2",
-  "base": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
+  "base": "2403ace7512a1364a688fd90afa7ddedc10c75e8",
   "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "prerequisite_pr": {
     "pr": 9448,
@@ -103,6 +103,17 @@
       "6. Added _sanitize_policy_history_entry() (and OverflowError guard in _finite()) enforcing type and JSON-escaped byte caps across risk_policy_id (64), risk_policy_version (32), risk_policy_digest (64), unavailable_reason (64), _basis (allowed enum), _observed_at (40), _unavailable ({reason<=64, observed_at<=40}), and positive finite numbers on BOTH fresh and complete replay; overflows are rejected without storing raw values and set history_truncated=True. Re-measured 64-day mathematical worst-case POLICY_HISTORY_KEY compact JSON (47,071 B including outer key and braces) and per-row _policy_observed_at bytes; kept manifest_sync_required=true."
     ]
   },
+  "review_reopen_round_5": {
+    "pr": 9452,
+    "reopened_head": "4a395d99f8abac7374edcbe2909f127372a396b3",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. _resolve_pool_risk_binding_lineage() now returns binding_effective_ats with conflict and monotonicity checks (dt_j <= dt_i fails closed). Added _prepare_verified_replay_events() and retired_bindings enforcement in upsert() so retired binding A cannot reclaim d0 after B takes over, rejected reclaim events never pollute LADDER_EVIDENCE_KEY, and binding-generation/catalog/ambiguity contradictions downgrade verified_complete to incomplete (history_complete=False, failed/1).",
+      "2. Added _is_policy_key_pre_upgrade_unverified() and _quarantine_pre_upgrade_policy_key() (preserving R3 Finding 5 because missing-threshold legacy POLICY_KEY is not quarantined), switched _is_unverified_pre_upgrade_row() from revision>=2 to missing _policy_observed_at on unverified pre-upgrade summaries, and quarantined unproven POLICY_KEY across _reconcile_rows_from_events(verified_complete=False), _idle_policy_facts(), _snapshot_outgoing_policy_to_history(), _apply_event(), and served_view() so plain heartbeats and restarts never resurrect unverified limits.",
+      "3. Added _row_has_own_day_proven_policy() and _recompute_affected_derived_rows() in _apply_event() to boundedly recompute same-binding rank=1 rows in [policy_day_iso, next_proven_day) on late policy arrival (excluding the row itself for r_day > policy_day_iso), protecting rank=2 valuations, placeholders, other bindings, quarantined rows, a day's own failed read, and refused legacy restores; matches chronological and real b9495a9d complete replay.",
+      "4. Added _policy_carried_from_prior_day() so upsert() only preserves resolved policy against a same-day failed read when resolved on that day (heartbeat carry-forward + failed read now fails closed matching #9448 replay). Cleared stale earlier _unavailable timestamps when a newer same-day resolved policy arrives in _reconcile_rows_from_events(), _effective_policy_for_day(), _record_policy_history_entry(), and upsert() while preserving reverse 07Z _unavail -> 06Z resolved convergence in _store_policy()."
+    ]
+  },
   "parent_handback": {
     "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
     "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -128,12 +139,12 @@
     {
       "name": "final_pytest_batch_1_telemetry_core_and_reader",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
-      "result": "PASSED (exit 0): 205 passed, 55 subtests passed in 158.11s (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4 findings regressions)."
+      "result": "PASSED (exit 0): 213 passed, 55 subtests passed in 181.38s (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4/R5 regressions) + rerun of test_round5_startup_backfill_findings_1_2_4 after test import/attribute fix: 1 passed, 5 subtests passed in 6.95s (combined 214 passed, 60 subtests passed)."
     },
     {
       "name": "final_pytest_batch_2_projection_policy_and_acceptance",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-      "result": "PASSED (exit 0): 259 passed, 3 warnings, 115 subtests passed in 79.15s."
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
+      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 55.04s + 39 passed, 3 warnings in 24.23s (total 259 passed, 115 subtests passed, 3 warnings)."
     },
     {
       "name": "runtime_budget_row_binding_id_measurement",
