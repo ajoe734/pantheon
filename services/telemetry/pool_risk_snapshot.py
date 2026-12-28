@@ -1091,6 +1091,7 @@ LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
 ACCOUNT_UNVERIFIED_KEY = "_pool_risk_account_unverified"  # ACCOUNT_KEY came from an unordered legacy write
 ACCOUNT_ORDER_KEY = "_pool_risk_account_order"  # [fill_count, ledger_revision] of the reading in ACCOUNT_KEY
 MEASUREMENT_UNVERIFIED = "pre_upgrade_measurement_order_unproven"
+_MAX_LEDGER_COUNT = 2**63 - 1
 PRECLOSE_READS_KEY = "_pool_risk_preclose_reads"  # latest account read per day that wrote no close row
 PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
 _MAX_PRECLOSE_READ_DAYS = 64
@@ -2420,7 +2421,7 @@ def _build_verified_replay_plan(
                     )
                 init_cash = _finite(raw_acc.get("initial_cash"))
                 cash = _finite(raw_acc.get("cash"))
-                raw_fc = raw_acc.get("fill_count")
+                raw_fc = None if _unbounded_counters(raw_acc) else raw_acc.get("fill_count")
                 if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
                     b_lfc[bid] = max(b_lfc.get(bid, -1), raw_fc)
                     if raw_fc == 0:
@@ -2482,7 +2483,7 @@ def _build_verified_replay_plan(
                     )
                 init_cash = _finite(raw_acc.get("initial_cash"))
                 cash = _finite(raw_acc.get("cash"))
-                raw_fc = raw_acc.get("fill_count")
+                raw_fc = None if _unbounded_counters(raw_acc) else raw_acc.get("fill_count")
                 if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
                     b_lfc[bid] = max(b_lfc.get(bid, -1), raw_fc)
                     if raw_fc == 0:
@@ -2906,6 +2907,19 @@ def _build_verified_replay_plan(
                 return None
             row_proven_bindings[day_iso] = proven
 
+    # A day whose reads the ledger all refused is no new source: it carries the adopted reading before it.
+    carried_days: set[tuple[str, str]] = set()
+    for bid, acc_days in binding_account_by_day.items():
+        held: Optional[tuple[str, str]] = None
+        for day_iso in sorted(acc_days):
+            key = (bid, day_iso)
+            if key in account_order_by_day:
+                held = key
+            elif held is not None:
+                account_order_by_day[key] = account_order_by_day[held]
+                account_obs_by_day[key] = account_obs_by_day[held]
+                carried_days.add(key)
+
     return {
         "holidays": existing_holidays | sim_holidays,
         "first_holiday_day": first_holiday_day,
@@ -2923,6 +2937,7 @@ def _build_verified_replay_plan(
         "close_reads": close_reads,
         "stale_closes": stale_closes,
         "account_order_by_day": account_order_by_day,
+        "carried_days": carried_days,
         "b_account_rev": b_account_rev,
         "close_event_days": close_event_days,
         "legacy_revisions": _legacy_row_revisions(sorted_events),
@@ -2999,6 +3014,21 @@ def _reconcile_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str, Any])
     return changed
 
 
+def _ledger_count(value: Any) -> Optional[int]:
+    """A ledger fill count or revision short enough to store (a signed 64-bit counter), else None."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_LEDGER_COUNT:
+        return value
+    return None
+
+
+def _unbounded_counters(facts: Any) -> bool:
+    """True for a read whose ledger counters are too long to store; its amounts cannot be ordered."""
+    return isinstance(facts, Mapping) and any(
+        isinstance(facts.get(k), int) and abs(facts[k]) > _MAX_LEDGER_COUNT
+        for k in ("fill_count", "ledger_revision")
+    )
+
+
 def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
     if not isinstance(facts, Mapping):
         return None
@@ -3013,10 +3043,10 @@ def _remember_preclose_read(
     pair = _account_pair(facts)
     day = _taipei_date(created_at)
     observed = _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+    if _unbounded_counters(facts):
+        return False
     fills = facts.get("fill_count") if pair is not None else None
-    revision = facts.get("ledger_revision") if pair is not None else None
-    if not isinstance(revision, int) or isinstance(revision, bool):
-        revision = None
+    revision = _ledger_count(facts.get("ledger_revision")) if pair is not None else None
     order = [fills, revision]
     if (
         pair is None or pair[0] <= 0 or day is None or observed is None
@@ -3693,7 +3723,7 @@ def _reconcile_rows_from_events(
             if replay_acc_obs is not None and current.get(ACCOUNT_OBSERVED_AT_KEY) != replay_acc_obs:
                 current[ACCOUNT_OBSERVED_AT_KEY] = replay_acc_obs
                 changed = True
-            if rep_rev is not None and current.get(ACCOUNT_ORDER_KEY) != rep_order:
+            if current.get(ACCOUNT_ORDER_KEY) != rep_order:
                 current[ACCOUNT_ORDER_KEY] = rep_order
                 changed = True
         if not proven and not current.get(ACCOUNT_UNVERIFIED_KEY):
@@ -3723,7 +3753,6 @@ def _reconcile_rows_from_events(
         order = plan["account_order_by_day"].get((bid, source))
         if (
             order is not None
-            and order[1] is not None
             and row.get("_measurement_order") is None
             and str(row.get("pool_id") or "").strip() == pool_str
             and int(row.get("_rank", 0)) == 1
@@ -3740,6 +3769,7 @@ def _reconcile_rows_from_events(
         if (
             pairs
             and not plan["close_reads"].get(key)
+            and key not in plan["carried_days"]
             and str(row.get("pool_id") or "").strip() == pool_str
             and int(row.get("_rank", 0)) == 1
             and row.get("equity_basis") == "flat_cash_ledger"
@@ -5222,12 +5252,11 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         if isinstance(raw_account, Mapping):
             init_cash = _finite(raw_account.get("initial_cash"))
             cash = _finite(raw_account.get("cash"))
-            raw_fc = raw_account.get("fill_count")
-            fc = (
-                int(raw_fc)
-                if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0
-                else None
-            )
+            fc = _ledger_count(raw_account.get("fill_count"))
+            if _unbounded_counters(raw_account):
+                # Refused, not stored: the account in hand can no longer be shown to be the newest.
+                fc = None
+                current[ACCOUNT_UNVERIFIED_KEY] = True
             if init_cash is not None and init_cash > 0 and cash is not None and fc is not None:
                 event_day = _taipei_date(event.get("created_at"))
                 event_day_iso = event_day.isoformat() if event_day else None
@@ -5254,7 +5283,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         lb_rev = ledger_book.get("revision")
                         # The book may already hold this very event; that says nothing about the previous one.
                         own_book = ledger_book.get("event_time") == event.get("created_at") and lb_rev == inc_rev
-                        if isinstance(lb_rev, int) and not isinstance(lb_rev, bool) and not own_book:
+                        if _ledger_count(lb_rev) is not None and not own_book:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
@@ -5574,7 +5603,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         ) == 1
                     ):
                         usable_acc = {k: read[k] for k in ("initial_cash", "cash", "fill_count")}
-                        acc_order = read_order if read_order[1] is not None else None
+                        acc_order = read_order
                         acc_meas_obs = _preclose_read_at(current, held_day)
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})

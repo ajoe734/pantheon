@@ -7517,3 +7517,146 @@ def test_round21_bounded_search_keeps_the_revision_it_proved(tmp_path, monkeypat
         assert _r13_measurements(served) == _r13_measurements(fresh)
         assert _r15_health(served) == _r15_health(fresh)
     _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
+
+
+def _r22_heartbeat(snapshot):
+    """The same account reading delivered as a plain heartbeat."""
+    facts = snapshot["metadata"]["account_facts"]
+    hb = _r11_plain_hb(
+        snapshot["runtime_id"], snapshot["created_at"][:10], snapshot["created_at"][11:13],
+        snapshot["event_id"],
+    )
+    hb["created_at"] = snapshot["created_at"]
+    hb["metadata"]["account_facts"] = facts
+    return hb
+
+
+@pytest.mark.parametrize("c_type", ["snapshot", "heartbeat"])
+@pytest.mark.parametrize("behind", ["revision", "fill_count"])
+@pytest.mark.parametrize("b_hour", ["06", "04"])
+@pytest.mark.parametrize("odd,base", [(93500.0, 100000.0), (100000.0, 93500.0), (93500.0, 93500.0)])
+def test_round22_stale_only_day_carries_the_adopted_source(tmp_path, odd, base, b_hour, behind, c_type):
+    """R22 finding 1: a day whose only read the ledger refuses is no new source."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r22f1-{int(odd)}-{int(base)}-{b_hour}-{behind}-{c_type}"
+    fills = 2 if behind == "fill_count" else 1
+    b = _r21_read(rt, days[1], b_hour, odd, "b", fills=fills)
+    c = _r21_read(rt, days[2], "06", base, "c", rev_of=b, rev_shift=-1 if behind == "revision" else 0)
+    if c_type == "heartbeat":
+        c = _r22_heartbeat(c)
+    rest = _r16_days(rt, days, 3, 100000.0)
+    for ev in rest:
+        ev["metadata"]["account_facts"]["fill_count"] = fills
+    seq = [_r12_idle(rt, 0, days[0]), b, c, *rest]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.project_event(copy.deepcopy(c))  # unfiltered: a plain heartbeat is redelivered too
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    expected = _r18_row(fresh, days[2])
+    assert expected["equity"] == odd
+    assert (expected["drawdown_utilisation"] is None) == (b_hour == "04")
+    for served in (upgraded, redelivered):
+        row = _r18_row(served, days[2])
+        if c_type == "heartbeat" and row["drawdown_utilisation"] is None:
+            # A plain heartbeat is outside the event inventory, so the upgrade may only refuse.
+            assert _r15_health(served)["status"] == "unknown"
+            continue
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+
+
+@pytest.mark.parametrize("b_hour", ["06", "04"])
+def test_round22_fill_count_orders_reads_without_a_revision(tmp_path, b_hour):
+    """R22 finding 2: a read with fewer fills stays behind one that carries no ledger revision."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r22f2-{b_hour}"
+    b = _r21_read(rt, days[1], b_hour, 93500.0, "b", fills=2)
+    b["metadata"]["account_facts"].pop("ledger_revision")
+    c = _r21_read(rt, days[1], "07", 100000.0, "c")
+    rest = _r16_days(rt, days, 2, 100000.0)
+    for ev in rest:
+        ev["metadata"]["account_facts"]["fill_count"] = 2
+    seq = [_r12_idle(rt, 0, days[0]), b, c, *rest]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (fresh, upgraded, _r21_redeliver(path, rt, [c])):
+        row = _r18_row(served, days[1])
+        assert row["equity"] == 93500.0
+        assert (row["drawdown_utilisation"] is None) == (b_hour == "04")
+
+
+def _r22_stored_orders(node, found):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("_measurement_order", "_pool_risk_account_order"):
+                found.append(value)
+            elif key in ("fill_count", "ledger_revision") and "observed_at" in node:
+                found.append([value])
+            _r22_stored_orders(value, found)
+    elif isinstance(node, list):
+        for child in node:
+            _r22_stored_orders(child, found)
+    return found
+
+
+@pytest.mark.parametrize("field", ["fill_count", "ledger_revision"])
+@pytest.mark.parametrize("value,kept", [(2**63 - 1, True), (2**63, False), (10**50, False)])
+def test_round22_ledger_counters_are_bounded_before_they_are_stored(tmp_path, field, value, kept):
+    """R22 finding 3: the storage budget holds because a longer counter is never written."""
+    days = _trading_days_from(date(2026, 12, 8), 2)
+    rt = f"rt-r22f3-{field}-{len(str(value))}-{int(kept)}"
+    reads = [_r12_idle(rt, 1, days[1], hour, 93500.0, event_id=f"{rt}-{hour}") for hour in ("04", "06")]
+    for ev in reads:
+        ev["metadata"]["account_facts"][field] = value
+    served = _r12_fresh(tmp_path, [_r12_idle(rt, 0, days[0]), *reads], rt)
+    orders = _r22_stored_orders(json.loads((tmp_path / "fresh.json").read_text()), [])
+    assert orders
+    assert all(v is None or 0 <= v <= 2**63 - 1 for order in orders for v in order)
+    assert any(value in order for order in orders) == kept
+    row = _r18_row(served, days[1])
+    if not kept:
+        assert row["drawdown_utilisation"] is None
+        assert _r15_health(served)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("carry", ["snapshots", "heartbeat"])
+@pytest.mark.parametrize("b_hour", ["06", "04"])
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round22_reverse_delivery_keeps_the_ledger_newer_read(tmp_path, odd, base, b_hour, carry):
+    """R22 finding 1: C reaches the writer before B, which the ledger orders after it."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r22r-{int(odd)}-{b_hour}-{carry}"
+    b = _r21_read(rt, days[1], b_hour, odd, "b")
+    c = _r21_read(rt, days[2], "06", base, "c", rev_of=b, rev_shift=-1)
+    rest = _r16_days(rt, days, 3, 100000.0)
+    if carry == "heartbeat":
+        rest = [_r11_plain_hb(rt, days[3], "06", f"{rt}-d3"), *rest[1:]]
+    seq = [_r12_idle(rt, 0, days[0]), c, b, *rest]
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, [c]), _r21_redeliver(path, rt, [c, b])):
+        row = _r18_row(served, days[2])
+        assert row["equity"] == odd or row["drawdown_utilisation"] is None
+        if row["drawdown_utilisation"] is None:
+            assert _r15_health(served)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("carry_hour", ["06", "07"])
+def test_round22_order_without_revision_survives_a_carried_day(tmp_path, carry_hour):
+    """R22 finding 2: the carried row keeps [fills, None], so a lower-fill read cannot replace it."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r22f2-carry-{carry_hour}"
+    b = _r21_read(rt, days[1], "06", 93500.0, "b", fills=2)
+    b["metadata"]["account_facts"].pop("ledger_revision")
+    carry = _r11_plain_hb(rt, days[2], carry_hour, f"{rt}-d2")
+    c = _r21_read(rt, days[2], "08", 100000.0, "c")
+    rest = _r16_days(rt, days, 3, 100000.0)
+    for ev in rest:
+        ev["metadata"]["account_facts"]["fill_count"] = 2
+    seq = [_r12_idle(rt, 0, days[0]), b, carry, c, *rest]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (fresh, upgraded, _r21_redeliver(path, rt, [c])):
+        row = _r18_row(served, days[2])
+        assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)

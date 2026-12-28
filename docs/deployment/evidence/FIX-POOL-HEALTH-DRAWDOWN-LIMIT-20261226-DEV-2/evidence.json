@@ -166,7 +166,7 @@
    "preclose_ledger_revision_cap_compact_64_days": 2432
   },
   "growth_per_day": "Pool-level ladder evidence: 0 B/day on unchanged policy and binding set (bounded by <=16 unique non-ladder refs and <=64 tracked bindings). ACCOUNT_OBSERVED_AT_KEY (_pool_risk_account_observed_at): 0 B/day (replaced in place; 55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). POLICY_HISTORY_KEY: 0 B steady-state once rank>=1 rows cover the same-day policy and timestamp; +332 B/day compact (+413 B indent=2, +331 B delta line) for unclosed or rank=2-superseded days, capped at _MAX_POLICY_HISTORY_DAYS=64 (19,295 B typical / 47,071 B mathematical worst-case compact including outer key and braces; 24,101 B / 55,141 B indent=2; 19,294 B / 47,070 B delta line increment), plus 58 B compact for POLICY_HISTORY_TRUNCATED_KEY only when truncated/overflowed. Per-row _pool_risk_snapshot_rows[*]._runtime_binding_id (_backfilled removed): +61 B/day compact / +71 B/day indent=2 per pool for 36-char UUID (up to +89 B/day compact / +99 B/day indent=2 at 64-byte cap). Per-row _pool_risk_snapshot_rows[*]._policy_observed_at: +45 B/day compact for 20-char ISO timestamp (+18,000 B compact / +21,200 B indent=2 at 400 rows; +65 B/day / +26,000 B compact / +29,200 B indent=2 at 40-byte cap). Per-row _pool_risk_snapshot_rows[*]._measurement_observed_at: +50 B/day compact (+58 B/day indent=2) for 20-char ISO (+20,000 B compact / +23,200 B indent=2 at 400 rows; +70 B/day / +28,000 B compact / +31,200 B indent=2 at 40-byte cap). 0 B/day once capped at 400 rows/pool. Each row-writing event emits one .delta.jsonl record carrying _pool_risk_snapshot_rows (R11 minimal-summary measurement: 582,164 B without _measurement_observed_at -> 602,144 B with iso20 / 610,164 B with cap40 at 400 rows), compacted by existing flush()/full-persist. Ledger order: _pool_risk_account_order (one pair per summary, replaced in place, 0 B/day after first write; typical 42 B, cap 68 B compact / 86 B indent=2; three pools <=204 B / 258 B); _pool_risk_snapshot_rows[*]._measurement_order (+63 B/day compact, +96 B/day indent=2 per pool at most while rows accumulate; 400 rows: 25,200 B / 38,400 B per pool, 75,600 B / 115,200 B for three pools; 0 B/day once capped); pre-close entry ledger_revision (<=38 B per entry, <=2,432 B per summary at 64 days). Each value also travels in the existing .delta.jsonl records.",
-  "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16, _MAX_POLICY_HISTORY_DAYS=64, _MAX_LADDER_POOL_ID_BYTES=64, _MAX_LADDER_BINDING_ID_BYTES=64 (also applied to row _runtime_binding_id), _MAX_LADDER_POLICY_ID_BYTES=64, _MAX_LADDER_POLICY_VERSION_BYTES=32, _MAX_LADDER_POLICY_DIGEST_BYTES=64, _MAX_POLICY_UNAVAILABLE_REASON_BYTES=64, _MAX_POLICY_OBSERVED_AT_BYTES=40 (also applied to ACCOUNT_OBSERVED_AT_KEY, row _policy_observed_at, and row _measurement_observed_at), _ALLOWED_POLICY_BASES={last_valuation_event, runtime_state_snapshot}, RETENTION_TRADING_DAYS=400 rows/pool (overflow rejects raw values and fails closed). _measurement_order and _pool_risk_account_order are two integers each (<=19 digits), one per retained row and one per summary.",
+  "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16, _MAX_POLICY_HISTORY_DAYS=64, _MAX_LADDER_POOL_ID_BYTES=64, _MAX_LADDER_BINDING_ID_BYTES=64 (also applied to row _runtime_binding_id), _MAX_LADDER_POLICY_ID_BYTES=64, _MAX_LADDER_POLICY_VERSION_BYTES=32, _MAX_LADDER_POLICY_DIGEST_BYTES=64, _MAX_POLICY_UNAVAILABLE_REASON_BYTES=64, _MAX_POLICY_OBSERVED_AT_BYTES=40 (also applied to ACCOUNT_OBSERVED_AT_KEY, row _policy_observed_at, and row _measurement_observed_at), _ALLOWED_POLICY_BASES={last_valuation_event, runtime_state_snapshot}, RETENTION_TRADING_DAYS=400 rows/pool (overflow rejects raw values and fails closed). _measurement_order and _pool_risk_account_order are two values each, one per retained row and one per summary. fill_count and ledger_revision are bounded by _MAX_LEDGER_COUNT=2**63-1 (<=19 digits; ledger_revision may be null) before any pool-risk field stores them (account order, row order, pre-close entry, account facts); a read with a longer counter is refused: nothing of it is stored and the account in hand is marked unverified.",
   "cleanup": "Oldest unreferenced pools (lowest rebased _seq) evicted past _MAX_LADDER_EVIDENCE_POOLS; POLICY_HISTORY_KEY entries sanitized by _sanitize_policy_history_entry(), pruned by _prune_policy_history() once same-binding rank>=1 rows cover both policy content and timestamp, capped at newest 64 days (setting POLICY_HISTORY_TRUNCATED_KEY and history_truncated=True on eviction/overflow), and cleared on binding rollover; oldest snapshot rows evicted past RETENTION_TRADING_DAYS=400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY is stripped from served_view() with or without snapshot rows, tracked in _pool_risk_backfill_state(), cleared on binding rollover, and leaves with the summary on retirement; POLICY_RESOLVED_DAY_KEY, POLICY_OBSERVED_AT_KEY, POLICY_HISTORY_KEY, POLICY_HISTORY_TRUNCATED_KEY, LADDER_EVIDENCE_KEY, and all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(). Delta journal bytes in .delta.jsonl are compacted by the existing RuntimeSummaryProjectionStore flush/full-persist mechanism. _measurement_order leaves with its row (enforce_retention, 400 rows); _pool_risk_account_order is cleared on binding rollover and leaves with the summary; both are stripped from served_view().",
   "manifest_suggested_entries": [
    {
@@ -223,7 +223,7 @@
     "register_class": "RC2",
     "name": "PoolRiskSnapshot unverified legacy measurement marks",
     "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_unverified, _pool_risk_snapshot_rows[*].measurement_unverified, _pool_risk_snapshot_rows[*]._peak_equity_candidate",
-    "cadence": "Set at startup backfill on legacy flat-ledger rows; carried to rows derived from an unproven account until a newer live account read.",
+    "cadence": "Set at startup backfill on legacy flat-ledger rows; carried to rows derived from an unproven account until a newer live account read. Also set when an account read carries a ledger counter longer than _MAX_LEDGER_COUNT.",
     "size": "about 101 B per marked row compact plus about 57 B per nulls reason (drawdown_pct, drawdown_utilisation); 38 B account flag",
     "growth_per_day": "0 B after a newer account read; otherwise about 215 B per new row per pool",
     "cap": "400 rows per pool (RETENTION_TRADING_DAYS), about 86 KB per pool worst case",
@@ -258,11 +258,11 @@
     "cadence": "Written with the account reading it orders: paper account-bearing runtime_state_snapshot/heartbeat events and startup backfill.",
     "size": "account order 42 B typical / 68 B cap per summary; row order 63 B cap compact (96 B indent=2), 25,200 B / 38,400 B at 400 rows; three pools 75,600 B / 115,200 B rows plus 204 B / 258 B account order; pre-close revision <=2,432 B per summary",
     "growth_per_day": "account order 0 B after first write; rows <=63 B/day compact (96 B indent=2) per pool until 400 rows, then 0 B",
-    "cap": "RETENTION_TRADING_DAYS=400 rows per pool; one account order per summary; _MAX_PRECLOSE_READ_DAYS=64",
+    "cap": "RETENTION_TRADING_DAYS=400 rows per pool; one account order per summary; _MAX_PRECLOSE_READ_DAYS=64; each counter <= _MAX_LEDGER_COUNT=2**63-1, longer reads refused",
     "cleanup": "rows leave by enforce_retention(); account order cleared on binding rollover and leaves with the summary; stripped from served_view()",
     "bound_proof": {
      "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "ACCOUNT_ORDER_KEY = \"_pool_risk_account_order\""
+     "contains": "_MAX_LEDGER_COUNT = 2**63 - 1"
     }
    }
   ]
@@ -318,5 +318,17 @@
    "4. _pool_risk_account_order, _measurement_order and the pre-close ledger_revision are in runtime_budget and manifest_suggested_entries."
   ],
   "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round21 (27 cases fail on 16668759ac)"
+ },
+ "review_reopen_round_22": {
+  "pr": 9452,
+  "reopened_head": "95be57c938",
+  "reviewer": "Codex",
+  "addressed": [
+   "1. A day whose reads the ledger all refused carries the adopted source's order, time and provability instead of being judged as a new source.",
+   "2. [fill_count, null] is kept for account, row, pre-close and carried order, so a lower-fill read cannot pass on time alone.",
+   "3. Ledger counters are bounded by _MAX_LEDGER_COUNT before any pool-risk field stores them."
+  ],
+  "residual": "A refused-only day built from plain heartbeats is outside the event inventory, so the upgrade may refuse it where a fresh replay is known. The ledger_book copy of account_facts written by runtime_summary.py predates this task and is not bounded here.",
+  "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round22"
  }
 }
