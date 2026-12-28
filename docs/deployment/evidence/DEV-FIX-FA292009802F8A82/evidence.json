@@ -8,6 +8,29 @@
   "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
   "tested_code_commit": "31f21ecfbd907158f0f6831353619f5b4a242eb7",
   "dev_plan_sha256": "015aaf2a1899b3ebf8f7ffff9f808740d527355bb76aeb908a9dd2a3eced8da0",
+  "test_dev_plan_sha256": "f8fc39edbbbd0714f69fddc0d0a17b3925db50df4fda9a0a2c5a981cf6771a0c",
+  "ci_return": {
+    "pr": 9462,
+    "returned_head": "54b9986cbe71eee638427b02193453b2fc54ec9b",
+    "review": "Claude2 found no blocking issues on the returned head. The new evidence requires a fresh review and required checks. The editor and its tests are unchanged.",
+    "shard": "https://github.com/ajoe734/pantheon/actions/runs/52273354612/job/161671908979",
+    "failure": "Shard 1 reported 332 files passed and one timeout. scripts/test_dev_tw_market_refresh.py exceeded 600s. Service suites job 161680354771 reported the failed leg. Smoke acceptance passed. The PR changes neither the refresh test nor its CI runner or timeout.",
+    "comparison": "The identical test blob e4c03dd64b6f54b6c3c4d38327c0036cea651881 passed 297 cases in 578.1s including process overhead in job 161659832680 of run 52274562045. This comparison does not establish a pass for this PR.",
+    "verification": [
+      {
+        "command": "PYTHONPATH=.orchestrator timeout -k 10 500 python3 -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py",
+        "result": "765 passed, 38 optional adapter or historical cases skipped in 255.27s, exit 0."
+      },
+      {
+        "command": "PYTHONPATH=.orchestrator DEV_PLAN_BOARD_DIR=$adapter timeout -k 10 200 python3 -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'returned_scope or delivered_return or returned_review or external_board_refuses_unsafe_resume'",
+        "result": "81 passed in 35.58s, exit 0. The temporary copy of d0652cd2ebdc still rejects both complete bridge requests at check_dev_resume."
+      },
+      {
+        "command": "PYTHONPATH=.orchestrator timeout -k 10 600 python3 -m pytest -q -p no:cacheprovider -rfE --tb=short --durations=5 scripts/test_dev_tw_market_refresh.py",
+        "result": "Timed out locally after 600s, exit 124. Progress passed the 72% marker with no failure printed. No passing result claimed. The dev_plan batches ran concurrently for part of this interval."
+      }
+    ]
+  },
   "change": "After removing verified child deliveries, require each new formal-return grant to be a test_*.py file of the same assignment and reviewer. Existing native checks still require one exact structured owner request, valid bridge, materialized return, current digest, registered repository, regular existing files, engineering authority, satisfied dependencies, settled handoffs and idle writers.",
   "regression": {
     "before": "At d60a391711, test_returned_scope_transaction[9453] and test_delivered_return_grants_only_requested_existing_test each failed at _prepare with returned review bridge only settles delivered files. The #9104 control passed.",
@@ -39,6 +62,8 @@
     }
   ],
   "residual_findings": [
+    "Required check timing under CI load, market-data owner. The standalone refresh test hit the shard timeout on PR #9462. Track this separately from the WP4.3 change.",
+    "Claude2 observed two existing limits outside the same-generation Pantheon request. A second scope expansion after resumption has no active return receipt, and execute-plans *.test.ts(x) paths do not match test_*.py.",
     "Adapter d0652cd2ebdc plan.py SHA256 79fdc14f46fea16545f764a418b699d8bdce9d723ffba0f7385a30a73e8a74f2. board.commit -> transaction -> apply -> plan.prepare:518 -> check_dev_resume:369-370 -> require raises missing original scope request. The condition requires an absent github_review_bridge even with a complete matching request. Both the #9453 replay and delivered-only case stop before apply_contract or apply_dev_plan. Snapshot and activity remain unchanged.",
     "Existing adapter anchor PR path board.extend_returned_scope:261 calls _artifacts without state and expects a list instead of (paths, delivered). test_external_board_anchor_pr_scope_request fails with TypeError on base and candidate.",
     "Three existing test_external_board_commit_with_signed_source resume cases expect new brief before resuming. The adapter rejects with a resume keeps owner, reviewer and brief on both revisions."
