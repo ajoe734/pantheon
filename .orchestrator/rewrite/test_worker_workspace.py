@@ -157,6 +157,49 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             existing_archive=existing_archive,
         )
 
+    def _check_split_refresh(self, old_tree, *, scratch=False):
+        head = self._git(self.worktree, "rev-parse", "HEAD")
+        self._git(self.worktree, "read-tree", old_tree)
+        index = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir")) / "index"
+        original = index.read_bytes()
+        lock = index.with_name("index.lock")
+        lock.touch()
+        ok, status = worker_workspace._refresh_reused_worker_worktree(self.worktree, self.base_sha)
+        self.assertFalse(ok, status)
+        self.assertIn("index_split_unrelated_wip" if scratch else "index_lock_not_parent_split", status)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(lock.read_bytes(), b"")
+        lock.unlink()
+        ok, status = worker_workspace._refresh_reused_worker_worktree(self.worktree, self.base_sha)
+        self.assertTrue(ok, status)
+        self.assertTrue(status.endswith("+scratch_restored+index_restored" if scratch else "+index_restored"), status)
+        self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
+
+    def test_split_refresh_with_managed_scratch(self):
+        scratch = self.worktree / ".orchestrator/reviews/note"
+        scratch.parent.mkdir(parents=True)
+        scratch.write_text("tracked")
+        self._git(self.worktree, "add", ".")
+        self._git(self.worktree, "commit", "-m", "tracked review note")
+        (self.worktree / "source.txt").write_text("candidate")
+        self._git(self.worktree, "commit", "-am", "candidate")
+        scratch.write_text("regenerated")
+        self._check_split_refresh("HEAD^", scratch=True)
+        self.assertEqual(scratch.read_text(), "tracked")
+
+    def test_split_refresh_two_commits_behind(self):
+        (self.worktree / "source.txt").write_text("second change")
+        self._git(self.worktree, "commit", "-am", "another task change")
+        self._check_split_refresh("HEAD~2")
+
+    def test_split_refresh_from_merge_parent(self):
+        (self.repo / "other.txt").write_text("dev change")
+        self._git(self.repo, "add", "other.txt")
+        self._git(self.repo, "commit", "-m", "other change")
+        self._git(self.worktree, "merge", "--no-edit", "dev")
+        self._check_split_refresh("HEAD^2")
+
     def test_refresh_rejects_missing_base_instead_of_classifying_it_as_diverged(self) -> None:
         before = self._snapshot()
         missing_base = "f" * 40

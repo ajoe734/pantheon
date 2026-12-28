@@ -758,17 +758,11 @@ def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
     return proc.stdout
 
 
-def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
-    """Only a complete, single-parent reverse patch can be an index split."""
-    changes = _index_git(
-        worktree_path, "diff", "--cached", "--name-status", "--no-renames", "-z",
-    ).split("\0")[:-1]
-    if not changes or len(changes) % 2 or any(code not in {"M", "D"} for code in changes[::2]):
-        return []
+def _index_matches_single_parent(worktree_path: Path) -> bool:
     commits = _index_git(worktree_path, "rev-list", "--parents", "-1", "HEAD").split()
     if len(commits) != 2:
-        return []
-    head, parent = commits
+        return False
+    _, parent = commits
     # Include modes, stage and flags. A clean-looking diff alone misses
     # assume-unchanged, skip-worktree and intent-to-add entries.
     # --format quotes non-ASCII paths even with -z. Parse Git's raw records.
@@ -778,12 +772,28 @@ def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
         fields, path = entry.split("\t", 1)
         mode, _, oid = fields.split()
         expected.append(f"H {mode} {oid} 0\t{path}\0")
-    if _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") != "".join(expected):
+    return _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") == "".join(expected)
+
+
+def _staged_index_split_paths_matching_head(worktree_path: Path, *, locked: bool = False) -> list[str]:
+    """Repair reverse patches only. Breaking a lock needs full single-parent proof."""
+    raw = ("--raw", "--no-abbrev", "--no-renames", "-z")
+    changes = _index_git(worktree_path, "diff", "--cached", *raw).split("\0")[:-1]
+    if not changes or len(changes) % 2:
         return []
     paths = changes[1::2]
+    staged = set()
+    for fields, path in zip(changes[::2], paths):
+        _, mode, _, oid, code = fields.split()
+        if code not in {"M", "D"}:
+            return []
+        staged.add((path, mode, oid))
+
     changed = _index_git(worktree_path, "ls-files", "-mz", "--others", "--exclude-standard")
-    if set(changed.split("\0")[:-1]) - set(paths):
+    unrelated = set(changed.split("\0")[:-1]) - set(paths)
+    if any(locked or not path.startswith(_REUSABLE_DIRTY_PREFIXES) for path in unrelated):
         raise RuntimeError("index_split_unrelated_wip")
+    head = _index_git(worktree_path, "rev-parse", "HEAD").strip()
     for path in paths:
         candidate = worktree_path / path
         if first_symlink_component(candidate) is not None or not candidate.is_file():
@@ -791,7 +801,19 @@ def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
         blob = _index_git(worktree_path, "rev-parse", f"{head}:{path}")
         if blob != _index_git(worktree_path, "hash-object", "--no-filters", "--", path):
             return []
-    return paths
+    if locked:
+        return paths if _index_matches_single_parent(worktree_path) else []
+
+    # An unlocked index can lag several commits or come from either merge
+    # parent. Never discard staged bytes seen only in the index, even when
+    # the working file has already been changed back to HEAD.
+    history = _index_git(
+        worktree_path, "log", "--format=", "--full-history", "-m", *raw, head, "--", *paths,
+    ).split("\0")[:-1]
+    for fields, path in zip(history[::2], history[1::2]):
+        mode, _, oid, _, _ = fields.split()
+        staged.discard((path, mode.removeprefix(":"), oid))
+    return [] if staged else paths
 
 
 def _index_identity(path: Path) -> tuple[int, ...]:
@@ -986,7 +1008,7 @@ def _restore_reused_index_split(
             ):
                 raise RuntimeError("index_lock_worktree_changed")
             if (
-                _staged_index_split_paths_matching_head(worktree_path) != paths
+                _staged_index_split_paths_matching_head(worktree_path, locked=True) != paths
                 or Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
                 or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
             ):
@@ -1226,7 +1248,7 @@ def _refresh_reused_worker_worktree(
         if classification == "real":
             index_id = _index_identity(index)
             head = _index_git(worktree_path, "rev-parse", "HEAD").strip()
-            paths = _staged_index_split_paths_matching_head(worktree_path)
+            paths = _staged_index_split_paths_matching_head(worktree_path, locked=lock_id is not None)
             if not paths:
                 return False, "index_lock_not_parent_split" if lock_id else "skipped_dirty_worktree"
             if _index_identity(index) != index_id or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head:
