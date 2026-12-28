@@ -1,7 +1,10 @@
 """SOURCE-RETENTION-PINS-WIRED-20261224: retention dry run state probe, on reports a real RetentionSweeper wrote."""
 import json
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -72,7 +75,7 @@ def serve(monkeypatch):
                 return
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         servers.append(server)
         monkeypatch.setenv("ACCEPTANCE_SOURCE_INGEST_URL", f"http://127.0.0.1:{server.server_port}")
         return requests
@@ -94,6 +97,102 @@ def test_passes_on_a_real_dry_run_report_with_dual_snapshots(sweep, snapshots, s
 
 def test_store_names_match_the_sweeper():
     assert probe.STORES == ret.STORES
+
+
+def test_unknown_mode_falls_back_but_must_fail_readback(sweep, snapshots, serve, capsys):
+    raw = "invalid-setting-" + "x" * 3000
+    mode, problem = ret.sweep_mode({ret.MODE_ENV: raw})
+    report = sweep(mode=raw)
+    assert report["mode"] == report["last_run_mode"] == mode == "dry_run"
+    assert problem and report["mode_problem"] == problem
+    requests = serve(report, _health(snapshots))
+    assert probe.main() == 1
+    out = capsys.readouterr().out
+    assert "mode_problem" in out and "invalid-setting" not in out
+    assert len(out) < 2000
+    assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")]
+
+
+def test_probe_entrypoint_only_reads_the_two_endpoints(sweep, snapshots, serve):
+    requests = serve(sweep(mode="mistyped"), _health(snapshots))
+    script = Path(__file__).parent / "probes" / "source-retention-dry-run"
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1
+    assert "mode_problem" in result.stdout and "mistyped" not in result.stdout
+    assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")]
+
+
+@pytest.mark.parametrize("day", [
+    "2026-12-32", "2026-02-29", "", "not-a-date", "20261228", "2026-W52-5",
+    "2026-12-25T00:00:00Z", "2026-12-25 ", "2026-1-2", None, 20261228,
+])
+def test_invalid_date_neither_passes_nor_skips(sweep, snapshots, serve, capsys, day):
+    report = sweep()
+    report["last_run_date"] = day
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+    out = capsys.readouterr().out
+    assert "last_run_date" in out and "failed: run_date invalid" in out
+
+
+@pytest.mark.parametrize("name", ret.STORES)
+@pytest.mark.parametrize("field", ["would_delete_rows", "would_delete_partitions", "would_delete_bytes"])
+@pytest.mark.parametrize("value", [-1, True, False, 1.0, "1", None, pytest.param(..., id="missing")])
+def test_invalid_store_count_fails_readback(sweep, snapshots, serve, capsys, name, field, value):
+    report = sweep()
+    store = report["stores"][name]
+    if value is ...:
+        del store[field]
+    else:
+        store[field] = value
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+    out = capsys.readouterr().out
+    assert f"stores.{name}.{field}" in out
+    assert f"{field.removeprefix('would_delete_')} invalid" in out
+
+
+@pytest.mark.parametrize("day, expected", [
+    ("2024-02-29", 77), ("2026-12-23", 77), ("2026-12-25", 0), ("2028-02-29", 0),
+])
+def test_valid_dates_and_nonzero_counts(sweep, snapshots, serve, capsys, day, expected):
+    report = sweep(day=day)
+    for store in report["stores"].values():
+        store.update(would_delete_rows=3, would_delete_partitions=1, would_delete_bytes=512)
+    requests = serve(report, _health(snapshots))
+    assert probe.main() == expected
+    if expected == 77:
+        assert requests == [("GET", "/api/source-ingest/retention")]
+    else:
+        out = capsys.readouterr().out
+        assert f"passed: run_date {day}" in out
+        assert all(f"{name}: would delete rows 3, partitions 1, bytes 512" in out for name in ret.STORES)
+
+
+@pytest.mark.parametrize("alarm", ["retention_report_unreadable", "retention_never_ran"])
+@pytest.mark.parametrize("day", ["2026-12-24", DAY])
+def test_error_or_contradictory_alarm_cannot_hide_a_report(sweep, snapshots, serve, alarm, day):
+    report = sweep(day=day)
+    report["alarm"] = alarm
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+
+
+@pytest.mark.parametrize("marker", ["blocked", "refused", "note"])
+def test_store_objections_fail_readback(sweep, snapshots, serve, capsys, marker):
+    report = sweep()
+    report["stores"]["keyed"][marker] = "unavailable"
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+    assert f"stores.keyed {marker}" in capsys.readouterr().out
+
+
+def test_snapshot_shadow_error_fails_readback(sweep, snapshots, serve, capsys):
+    health = _health(snapshots)
+    health["latest_market_snapshot_journal"]["snapshot_current"]["shadow_error"] = "unavailable"
+    serve(sweep(), health)
+    assert probe.main() == 1
+    assert "snapshot_current.shadow_error" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("kwargs, expected", [

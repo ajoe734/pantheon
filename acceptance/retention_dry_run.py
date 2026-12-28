@@ -3,36 +3,61 @@
 GET only; never calls /retention/run. Reads GET /api/source-ingest/retention (RetentionSweeper.health) and
 GET /health (snapshot mode and latest_market_snapshot_journal.snapshot_current.mismatch_count). Only a report dated
 after ``FIXED_AFTER`` counts. The mismatch counter lives in memory and restarts at 0 with the service.
-Exit 0 passed, 1 failed, 77 when the service URL is unset or there is no report after ``FIXED_AFTER``.
+Exit 0 passed, 1 failed, 77 for an unset URL, no report yet or a valid date on or before ``FIXED_AFTER``.
 """
 from __future__ import annotations
 
 import json
 import os
 import urllib.request
+from datetime import date
 from typing import Any, Mapping
 
 from acceptance.daily_bars_volume import resolve_base_url
 
-FIXED_AFTER = "2026-12-24"  # the blocked report of that day was written by the container without the pin wiring
+FIXED_AFTER = date(2026, 12, 24)  # the blocked report of that day predates the pin wiring
 STORES = ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")  # retention.STORES
 COUNTS = ("would_delete_rows", "would_delete_partitions", "would_delete_bytes")
 
 
+def _report_day(retention: Mapping[str, Any]) -> date | None:
+    raw = retention.get("last_run_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        day = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    # fromisoformat also accepts compact dates and ISO week dates.
+    return day if day.isoformat() == raw else None
+
+
 def has_report(retention: Mapping[str, Any]) -> bool:
-    """False only when the service says there is no report newer than the fix; an unreadable report is not that."""
-    if retention.get("alarm") == "retention_never_ran":
-        return False
-    day = retention.get("last_run_date")
-    return not (isinstance(day, str) and day <= FIXED_AFTER)
+    """Only skip confirmed absence or an old report. Leave malformed replies for validation."""
+    alarm = retention.get("alarm")
+    if alarm == "retention_report_unreadable":
+        return True
+    if alarm == "retention_never_ran":
+        return any(retention.get(key) is not None for key in ("last_run_date", "last_run_status", "stores"))
+    day = _report_day(retention)
+    return day is None or day > FIXED_AFTER
+
+
+def _valid_count(value: Any) -> bool:
+    return type(value) is int and value >= 0  # bool is an int subclass
 
 
 def retention_problems(retention: Mapping[str, Any]) -> list[str]:
     problems: list[str] = []
     if retention.get("alarm") == "retention_report_unreadable":
         problems.append(f"retention report unreadable: {retention.get('last_run_reason')}")
-    if not isinstance(retention.get("last_run_date"), str):
-        problems.append("last_run_date is missing")
+    if retention.get("alarm") == "retention_never_ran":
+        problems.append("retention_never_ran conflicts with report data")
+    if _report_day(retention) is None:
+        problems.append("last_run_date is missing or invalid (expected YYYY-MM-DD)")
+    if retention.get("mode_problem") not in (None, ""):
+        # sweep_mode includes the raw environment value in the diagnostic.
+        problems.append("mode_problem reported by the retention service")
     status = retention.get("last_run_status")
     if status != "dry_run":
         problems.append(f"last_run_status is {status!r}, not 'dry_run' (reason: {retention.get('last_run_reason')})")
@@ -53,8 +78,8 @@ def retention_problems(retention: Mapping[str, Any]) -> list[str]:
             if store.get(marker):
                 problems.append(f"stores.{name} {marker}: {store[marker]}")
         for field in COUNTS:
-            if type(store.get(field)) is not int:
-                problems.append(f"stores.{name}.{field} is missing")
+            if not _valid_count(store.get(field)):
+                problems.append(f"stores.{name}.{field} is missing or invalid (expected a non-negative integer)")
     return problems
 
 
@@ -79,12 +104,18 @@ def snapshot_problems(health: Mapping[str, Any]) -> list[str]:
 def summary(retention: Mapping[str, Any]) -> str:
     """Report date and per store counts, the figures the original task records."""
     stores = retention.get("stores") or {}
-    lines = [f"run_date {retention.get('last_run_date')} at {retention.get('last_run_at')}, "
+    lines = [f"run_date {_report_day(retention) or 'invalid'} at {retention.get('last_run_at')}, "
              f"status {retention.get('last_run_status')}, alarm {retention.get('alarm')}"]
     for name in STORES:
-        store = stores.get(name) or {}
-        lines.append(f"  {name}: would delete rows {store.get('would_delete_rows')}, partitions "
-                     f"{store.get('would_delete_partitions')}, bytes {store.get('would_delete_bytes')}")
+        store = stores.get(name)
+        if not isinstance(store, Mapping):
+            lines.append(f"  {name}: missing")
+            continue
+        counts = []
+        for field in COUNTS:
+            value = store.get(field)
+            counts.append(f"{field.removeprefix('would_delete_')} {value if _valid_count(value) else 'invalid'}")
+        lines.append(f"  {name}: would delete {', '.join(counts)}")
     return "\n".join(lines)
 
 

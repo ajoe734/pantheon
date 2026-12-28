@@ -1,0 +1,114 @@
+{
+  "task_id": "DEV-FIX-EE94F995ACA5847D",
+  "problem_class": "worker-worktree-index-lock-recovery",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "baseline": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+  "scope": "Development tooling only. Isolated linked Git worktrees and a temporary TaskStore. No live workspace, source task, service or queue manipulation.",
+  "reproduction": {
+    "entry": "prepare_worker_workspace via LostLeaseWorkspaceRecoveryTests._prepare",
+    "setup": "Commit the candidate with a changed file and an addition, leave those bytes in place, read-tree HEAD^ into the linked index and create a zero-byte index.lock.",
+    "before": "Two consecutive refusals reported skipped_dirty_worktree. Direct git restore --staged in the same isolated checkout returned 128 with index.lock: File exists. Neither attempt published a review lease.",
+    "after": "Two attempts while an fd is open preserve the lock, parent index and prior lease. Closing it allows one lease on the original queue event. Replaying the started event refuses before context materialization. HEAD stays pinned, git status is clean and the original index and lock bytes are archived."
+  },
+  "acceptance": [
+    "ReviewIndexLockTests runs the real preparation entry, checks clean reuse and lock-free repair, and exercises a linked Git directory, a Unicode parent path and a new path with a space.",
+    "Match canonical review delivery, dispatch generation, queue, expected reviewer and registered branch. Require the prior owner lease or a different, failed event for the same reviewer, generation and delivery. Recheck authority and liveness before publication.",
+    "Only locked recovery requires an exact single-parent index, including modes and flags. Validate raw changed blobs and verify all tracked and untracked status against the privately restored index.",
+    "Unlocked reverse patches can coexist with managed review scratch, lag multiple commits or come from either merge parent. Match working files to HEAD and staged paths to a parent or earlier committed versions of those paths. Reject index-only staged bytes and unrelated WIP.",
+    "Refuse active workers or leases, conflicting paths, visible workspace users, open index or lock files, unresolved process inspection, nonempty or linked locks, ongoing Git operations, unknown delivery, changed modes, staged WIP, corrupt evidence and late changes to authority, branch, HEAD, worktree, index or lock. Preserve Git diagnostics.",
+    "No age-based deletion, checkout, clean, reset or branch update in lock recovery. A successful repair publishes only the index while the original lock still excludes Git writers.",
+    "Archive retention, duplicate incident suppression and the per-incident byte budget are described below. Registration belongs to the serialized storage manifest sync.",
+    "For a same-uid process with protected cwd, require changed proc entry ownership, readable nonempty command identity, no Git identity or target arguments, and kernel proof that both files have no competing opens. Refuse unknowns and lease breaks. The two read-only descriptors are transient and introduce no new persistent storage."
+  ],
+  "validation": {
+    "command": "timeout 240 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::LostLeaseWorkspaceRecoveryTests .orchestrator/test_supervisor.py::LostLeaseWorktreeRecoveryEligibilityTests .orchestrator/test_supervisor.py::CrossRepositoryWorkerWorkspaceTests --tb=short",
+    "interpreter": "Checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory",
+    "result": "180 passed, 181 subtests passed in 83.08s, exit 0 on 9bc2ea94adc02a5124c115abb9db5c07e54f9fdb before the evidence-only update. The unfiltered probe runs separately.",
+    "review_return": {
+      "previous_head": "f4a9891d7cb2bfba58a9cc9ad3324c5644a03b07",
+      "command": "timeout 60 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k split_refresh --tb=short",
+      "before": "All three new tests failed, exit 1. Managed scratch returned index_split_unrelated_wip. Two commits behind and the second merge parent returned skipped_dirty_worktree.",
+      "after": "All three pass in the combined suite. Each checks refusal and preservation while locked, then verifies unlocked repair, unchanged HEAD and a clean checkout. Both paths preserve injected Git failures. A failed prior reviewer event needs an identical binding and no live PID.",
+      "process_visibility": "A separate invocation of _check_index_users using an isolated temporary checkout and empty metadata/index.lock passed with real local /proc enumeration, exit 0. This only covers the worker namespace."
+    },
+    "ci_return": {
+      "previous_head": "968d60f897c490e72281de2ef51ea09e9c8e5c31",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52256383173/job/161599716144",
+      "failure": "Shard 2 reported 11 failures in test_worker_workspace.py. Permission denied on /proc/1227/cwd caused early refusal before the intended review lock checks and race injections.",
+      "correction": "Only the fixture's /proc listing is restricted to the test PID and its live child. Child cwd and open descriptors are inspected for real. A relative lock argument avoids an absolute command-line match. Injecting EACCES on the child's cwd must preserve the lock, index and lease. Production inspection is unchanged.",
+      "local_file_command": "timeout 120 python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/rewrite/test_worker_workspace.py",
+      "local_file_result": "104 passed, 32 subtests passed in 33.20s, exit 0"
+    },
+    "path_check": "Compared ls-tree -rz with ls-files -v --stage -z on the task checkout, all 19646 entries matched before adding this evidence.",
+    "scope_check": "git diff --check origin/dev",
+    "previous_result": "176 passed, 178 subtests passed in 88.69s, exit 0 on 9865a394bf0c247a6fb6d47351aaf069d593f517 before this evidence-only update",
+    "non_dumpable_review_return": {
+      "previous_head": "65fbcb0f18f644e005c3ea55d4cdf5d66df9f3a5",
+      "before": "timeout 60 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k nondumpable --tb=short returned 1 with the new tests. An unrelated PR_SET_DUMPABLE=0 child in / caused index_lock_process_view_unknown on /proc/<pid>/cwd. Real hidden holders also produced only EACCES.",
+      "change": "Removed the fixture process list filter. A protected process cannot be excluded by name alone. With other checks satisfied, F_SETLEASE(F_WRLCK) on both index.lock and index must succeed before snapshot and again before publication. Open descriptors read-only, pin the inodes and retain the final leases through replacement and release. F_GETLEASE detects a competing opener before publication.",
+      "tests": "Real non-dumpable child during preparation, inherited lock or index fd with parent copy closed and two refusals per file, Git argv with hidden cwd, unavailable lease support, and a nonblocking open triggering a real lease break before replace. Unrelated child permits the lease. Unknowns preserve prior lease, index bytes and lock inode.",
+      "limits": "This proves absence of competing open files at the lease checks. It cannot expose a protected cwd or identify arbitrary non-Git software that has closed every descriptor. Recovery relies on cooperative Git locking and the independent canonical worker, queue and delivery checks."
+    },
+    "supervisor_proc_probe": {
+      "command": "timeout 30 python3 -B .orchestrator/rewrite/test_worker_workspace.py WorkerWorkspaceModuleTests.probe_disposable_index_users -v",
+      "worker_only": "euid 1802994780, PID 1 bwrap, pid:[4026532610], 0 kernel leases on each scan, 1 passed, exit 0. This is an isolated worker PID namespace.",
+      "host_result": null,
+      "phase": "Deterministic verification after native Supervisor promotion. The host PID view has not been tested.",
+      "reason": "An unknown process view refuses publication and preserves the lock and original index. A persistent unknown can therefore keep the existing refusal to dispatch in place. This availability risk must be checked after promotion.",
+      "procedure": "Run the command in a disposable checkout of the promoted SHA as the Supervisor user in its host PID namespace. Record SHA, euid, PID 1, namespace, both lease counts and exit status. Require two successful unfiltered scans with unchanged file identities. Record the exact diagnostic on failure and return for repair."
+    },
+    "previous_suite_result": "181 passed, 180 subtests passed in 66.41s, exit 0 on 9ae596bf38bea37978fe660397f7268e9d740cfd before the evidence-only update.",
+    "runner_return": {
+      "previous_head": "eba0aee99ea98d171f91b5bb90d6307c0288e62e",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/52264584619/attempts/1",
+      "shard_1": "Job 161626880173 reported only scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s (600.1s). The inventory runner drops pytest output on timeout. No individual failing assertion or node was reported. This unchanged file and test_worker_workspace.py run in separate solo pytest processes on different shards. Baseline dev 6c76aada5e job 161538133141 passed all 297 in 516.5s wall time. Treat as an independent timing risk, not a reproducible baseline assertion.",
+      "shard_2": "Job 161626880213 reported 19 failures in test_worker_workspace.py. The first complete node retained in the truncated output was ReviewIndexLockTests.test_nondumpable_bystander_does_not_prevent_review. EACCES on /proc/969/cwd caused index_lock_process_view_unknown before the intended checks. The runner log cannot classify PID 969.",
+      "reproduction": "In the worker, injecting EACCES on readlink of the same-uid parent cwd reproduced that failure and the disposable probe failure on eba0aee99e (2 failed, exit 1). With normal visibility the four non-dumpable tests and probe passed. These tests were introduced by this PR.",
+      "correction": "Limit only the test process list to the current PID and its actual children from /proc/thread-self/children. Assert the non-dumpable child is present and both kernel write leases are requested on both scans. Keep real inherited lock and index holders, unknown Git, unsupported leases and a real lease break. Even an unrelated ordinary child with unexplained EACCES must refuse and preserve state. Production scanning remains unfiltered. The unfiltered qualification probe now has its own explicit unittest command.",
+      "child_startup": "The same job also reported EOF before ready for the Git identity child. Bare argv[0]=git resolved sys.executable to /usr/bin/git locally. CI used a separate toolcache Python. Its stderr was truncated, so the startup cause is unconfirmed. Launch the interpreter through an absolute temporary git symlink and assert its proc argv identity.",
+      "ci_scope": "A new GitHub Actions result qualifies only the non-sandbox CI runner. Check both sweep jobs and all required checks on the frozen PR head. No runner result is Supervisor evidence.",
+      "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "after": "On 9bc2ea94ad with EACCES injected for the parent cwd, pytest -k 'nondumpable or process_outside or unknown_process_visibility or review_recovers_once' passed 7 tests and 5 subtests in 7.22s, exit 0.",
+      "market_replay": "timeout 600 python3 -m pytest -vv -p no:cacheprovider -x --tb=short --durations=5 scripts/test_dev_tw_market_refresh.py. Exit 124 after 248 passes while running test_non_cash_profile_does_not_read_monitored_cash_snapshots_or_bind_cash_symbols. No assertion failure. This is a local timeout position only.",
+      "remaining_cases": "Same pytest command with -k 'non_cash_profile or ordinary_official_refresh_caller or kbar_1m or calendar_coverage_notice or finmind_gate_preflight or finmind_prepare_handles_pending or execute_bounded_refresh_drains_pending'. The 120s batch timed out (124). With timeout 300, 49 passed, 248 deselected, one warning in 242.11s (exit 0). The two logs contain 297 distinct passing node IDs with no overlap. The whole-file 600s run remains a timeout.",
+      "intermediate_ci": "Before syncing dev, GitHub Actions job 161693676303 at ac0d2cd233 passed shard 1 with 297 market refresh tests in 442.5s wall time. This is not final-head CI."
+    },
+    "dev_sync": "Merged dev c72c30fb32b57e3773be4d7823d2e16f54e4f9ba without overlapping paths. On e1cf0c2760eadecdad426afcc10bf508d36ba94b before the evidence-only update the same suite passed 180 tests and 181 subtests in 63.27s, the worker-only probe passed and the diff budget passed, each exit 0."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Event-driven during eligible review lease preparation only. No new timer. One archive per distinct lock identity, checkout, head and original index digest. Identical retries verify and reuse the same directory.",
+    "count_at_hosted_scale": "Zero hosted product files. Development host only, one directory containing three files per incident. Ordinary reuse and early refusals create zero archives.",
+    "size": "Original index up to 20971520 bytes, zero-byte lock and at most 16384 bytes of manifest, total at most 20987904 bytes per incident excluding filesystem overhead.",
+    "growth_per_day": "0 bytes without an incident. N distinct archived incidents add at most N x 20987904 bytes before sweeping. One incident per day would add at most 20.016 MiB/day.",
+    "cap": "Per-incident admission limits above. Shared disposal pool configured for 14 days and 20 GiB, oldest first. Entries younger than one hour are protected, so temporary overshoot is possible.",
+    "cleanup": "Existing sweep_host_storage / host_storage.sweep_worktree_archives in orphan maintenance every 600 seconds, up to 2000 removals per pass. No protected recovery receipt is attached.",
+    "temporary_storage": "One private review-* directory in the linked Git metadata directory per attempt for same-filesystem publication. One index copy plus Git's transient lock during restore. TemporaryDirectory removes it on ordinary success and exceptions. Abrupt process death can leave scratch until the linked worktree metadata is removed."
+  },
+  "proposed_manifest_entry": {
+    "name": "Review index snapshots within worker worktree disposal archives",
+    "kind": "development_host_archive_dir",
+    "owner": "development-tooling",
+    "writer": ".orchestrator/rewrite/worker_workspace.py::_archive_review_index",
+    "pattern": "worker_worktree_cleanup.archive_root/review-index-<sha256>/{index,index.lock,manifest.json}",
+    "register_class": "RC3",
+    "bound_status": "bounded",
+    "bound_proof": {
+      "file": ".orchestrator/rewrite/host_storage.py",
+      "contains": "def sweep_worktree_archives("
+    }
+  },
+  "qualification_handoff": {
+    "source_task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+    "source_owner": "DEV-6",
+    "source_reviewer": "Codex2",
+    "next": "Claude2 reviews the same PR head and all counterexamples together, including whether post-promotion verification replaces pre-merge host testing. If rejected, identify a concrete data-loss or wrong-lock removal scenario. After required CI, canonical integration and native promotion, run the host probe and verify the existing DEV-6 review queue receipt on the unchanged candidate. Require exactly one lease, a Codex2 review and its actual verdict. If index_lock_process_view_unknown recurs, record the reason and return as ineffective. Do not claim acceptance or create a replacement event.",
+    "limits": "Local verification covers the Supervisor lease boundary. No claim of live promotion or original review outcome. Process checks rely on Linux /proc visibility for the Supervisor user and cooperative Git index locking."
+  },
+  "residual_findings": [
+    "Interruption between index publication and lock release leaves a clean index and a preserved lock. The retry refuses index_lock_no_parent_split because the parent proof no longer holds. The test verifies the original archive survives for operator inspection. A caught unlink error reports its location.",
+    "The untested Supervisor PID view or missing kernel lease support may still prevent recovery. Host qualification and the original queue receipt belong to post-promotion verification.",
+    "Market-data CI timing risk in the unchanged scripts/test_dev_tw_market_refresh.py (job 161626880173). Route to the existing required-check-under-CI-load class. No market refresh or timeout changes in this task."
+  ]
+}
