@@ -1,0 +1,61 @@
+{
+  "task_id": "DEV-FIX-852A3F4DA5439869-DEV-2",
+  "development_for": "DEV-FIX-852A3F4DA5439869",
+  "work_package": "RC4 WP4.3",
+  "base_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+  "parent_branch": {
+    "head": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "commits_ahead_of_base": 0,
+    "changed_paths_since_merge_base": [],
+    "shared_fixture_pr": 9465,
+    "unchanged_shared_fixture_blob": "7f41ccbf6f67666230c3a5ce11645e6ee544be24"
+  },
+  "reproduction": {
+    "draft": "90060b4cacbd7c418ec10d4819f9f4185c2e899e",
+    "import": "e7c40b89750cd645e77d23a5e7a3e9ffb9597399",
+    "test_only_commit": "4e8468b5e2707737fd532c29caf056a61b21ea26",
+    "command": "python -m pytest -q --tb=short .orchestrator/test_supervisor.py -k imported_source",
+    "before": "Exit 1. Both cases failed. Only Codex2 was identified and reconcile_unavailable_assignments selected Antigravity, the retained Git author.",
+    "after": "Local head-only read of the original draft identifies Antigravity. The import identifies Antigravity and Codex2. Isolated replay excludes both families, selects Copilot and records one worker launch after queue serialization and restart."
+  },
+  "review_boundaries": [
+    "task_source_history reads raw Git author name and email, parent IDs, committer time and task trailers. A matching registered worker name and worker_commit.py address add exclusion evidence. Display names alone, shared addresses and committer identity do not confer a role.",
+    "The owner check at handoff uses only LLM-Agent and the audited prior-owner chain. Branch role hints use declared roles. Neither ownership nor review permission follows from Git authorship.",
+    "The assignment planner and locked reassignment guard apply family exclusions to ordinary replacement, failure loops and lost leases. Rejected source and deferred review retain strict branch, trailer and automatic base merge checks. Unfinished work can resume before trailers exist.",
+    "Manual reassignment, handoff, dispatch_ready_tasks, process_queue, recover_lost_worker_lease and reconcile_pending_worker_recoveries check the frozen review range. The existing ordinary dispatch behavior for unavailable Git objects is preserved.",
+    "Approval and terminal preflights check review conflicts. Dev closeout verifies the landed delivery, authors, owner, review proof and absence of reopen. Operator acceptance and frozen approval identities are unchanged."
+  ],
+  "validation": {
+    "source_and_test_commit": "9f9aee8c13010f6b598eea45a2a62ab631fba42f",
+    "environment": "Python 3.12.3, pytest 9.2.0. Provisioned venv under worker TMPDIR. Each final suite uses its own mktemp -d directory mounted as /var/tmp in a private bwrap namespace with TMPDIR=/var/tmp.",
+    "fixture_notes": "An invalid ancestor .git affected archive probes and the nested sandbox mounted its outer scratch root read-only. The private test mount avoids both without changing host files. The initial recovery failures were addressed by preserving unbound WIP and replacing an obsolete Git output mock with real commits.",
+    "batches": [
+      {
+        "command": "python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py .orchestrator/test_supervisor.py",
+        "exit_code": 0,
+        "result": "547 passed, 267 subtests passed in 186.58s (0:03:06)"
+      },
+      {
+        "command": "python -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py",
+        "exit_code": 0,
+        "result": "609 passed, 565 subtests passed in 115.57s (0:01:55)"
+      }
+    ],
+    "supplemental": "python -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'closeout or unavailable_owner' exited 0. 72 passed, 3 installed-adapter cases skipped, 728 deselected."
+  },
+  "runtime_changes": "Only local Git reads and existing decisions changed. No new or changed persistent writer, emitter or recurring job.",
+  "manifest_sync_required": false,
+  "review": {
+    "owner": "Codex2",
+    "requested_reviewer": "Claude",
+    "required_checks": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Smoke acceptance",
+      "Service suites",
+      "Pantheon canonical review gate"
+    ],
+    "receipt_source": "The canonical handoff binds this manifest to the PR and exact candidate. Review, CI and merge evidence must be taken from that delivery."
+  },
+  "parent_rejoin": "After independent review, successful required checks and integration, return the PR, reviewed head, merge SHA and test receipts to DEV-FIX-852A3F4DA5439869. The parent retains its existing hold and owns verification of the loaded runtime and actual reviewer eligibility. No service, parent, MCP candidate or prior sign-off was changed."
+}
