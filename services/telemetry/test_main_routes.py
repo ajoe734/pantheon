@@ -3952,6 +3952,240 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 svc4.get_runtime_summary(rt4, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]["history_complete"]
             )
 
+    def test_build_service_round3_findings_1_to_5(self):
+        from datetime import date
+        from services.telemetry import pool_risk_snapshot as prs
+        from services.telemetry import test_pool_risk_snapshot as tprs
+
+        def _inv_file(tmp_dir: str, name: str, rt: str, pool_id: str, bids: list[str], events: list[dict]) -> Path:
+            p = Path(tmp_dir) / name
+            p.write_text(
+                json.dumps({
+                    "inventories": [{
+                        "tenant_id": "tenant-dev",
+                        "runtime_id": rt,
+                        "capital_pool_id": pool_id,
+                        "binding_ids": bids,
+                        "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in events},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            return p
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            days = tprs._trading_days_from(date(2026, 12, 8), 20)
+
+            # Finding 1: only d19 event, revision=1 backfill in b9495a9d; test no-inv, empty-inv, reader-fail, restart.
+            rt1, pool1 = "rt-3252fa75", "pool-r3f1"
+            ev_d19 = tprs._ladder_event(
+                "idle", rt1, 19, days[19], effective_at="2026-12-08T01:00:00Z",
+                created=f"{days[19].isoformat()}T06:00:00Z", event_id="r3f1-d19",
+                pool=pool1, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                risk_off=0.05, warn=0.025, fill_count=0,
+            )
+            by1, cat1 = self._catalog_for([ev_d19])
+            empty_inv = Path(tmp_dir) / "inv-r3f1-empty.json"
+            empty_inv.write_text(json.dumps({"inventories": []}), encoding="utf-8")
+            for label, inv_p, ladder_fn in (
+                ("no_inventory", None, lambda *a, **k: {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": [ev_d19]}),
+                ("empty_inventory", empty_inv, lambda *a, **k: {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": [ev_d19]}),
+                ("reader_error", None, lambda *a, **k: {"complete": False, "reason": "ladder_read_failed"}),
+            ):
+                with self.subTest(finding="1", mode=label):
+                    sf1 = Path(tmp_dir) / f"r3f1-{label}.json"
+                    self._write_real_b9495a9d_summary(sf1, [ev_d19])
+
+                    def r1(*_a, **_k):
+                        return []
+
+                    r1.pool_risk_ladder_events = ladder_fn
+                    svc1 = self._run_startup(tmp_dir, sf1, r1, self._fake_binding_store(by1, cat1), inventory_path=inv_p)
+                    served1 = svc1.get_runtime_summary(rt1, tenant_id="tenant-dev")
+                    self.assertFalse(served1["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertTrue(all(r["drawdown_limit"] is None for r in served1["pool_risk_snapshots"]))
+                    # Restart without inventory keeps failing closed.
+                    svc1b = self._run_startup(tmp_dir, sf1, r1, self._fake_binding_store(by1, cat1), inventory_path=None)
+                    served1b = svc1b.get_runtime_summary(rt1, tenant_id="tenant-dev")
+                    self.assertFalse(served1b["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertTrue(all(r["drawdown_limit"] is None for r in served1b["pool_risk_snapshots"]))
+
+            # Finding 2: d0 .05, d1 04Z missing, d2 gap, d3..19 .05 (and counterexample d0 04Z .05).
+            rt2, pool2 = "rt-3252fa75", "pool-r3f2"
+            start_at = f"{days[0].isoformat()}T00:00:00Z"
+            ev2a = [
+                tprs._ladder_event("idle", rt2, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T06:00:00Z",
+                                   event_id="r3f2a-d0", pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                   risk_off=0.05, warn=0.025, fill_count=0),
+                tprs._ladder_event("idle", rt2, 1, days[1], effective_at=start_at, created=f"{days[1].isoformat()}T04:00:00Z",
+                                   event_id="r3f2a-d1", pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                   risk_off=None, warn=None, fill_count=0),
+                *[
+                    tprs._ladder_event("idle", rt2, i, d, effective_at=start_at, created=f"{d.isoformat()}T06:00:00Z",
+                                       event_id=f"r3f2a-d{i}", pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                       risk_off=0.05, warn=0.025, fill_count=0)
+                    for i, d in enumerate(days[3:], start=3)
+                ],
+            ]
+            sf2a = Path(tmp_dir) / "r3f2a.json"
+            self._write_real_b9495a9d_summary(sf2a, ev2a)
+            by2a, cat2a = self._catalog_for(ev2a)
+            inv2a = _inv_file(tmp_dir, "inv-r3f2a.json", rt2, pool2, ["rtb-paper-001"], ev2a)
+
+            def r2a(*_a, **_k):
+                return []
+
+            r2a.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev2a}
+            svc2a = self._run_startup(tmp_dir, sf2a, r2a, self._fake_binding_store(by2a, cat2a), inventory_path=inv2a)
+            snaps2a = svc2a.get_runtime_summary(rt2, tenant_id="tenant-dev")["pool_risk_snapshots"]
+            self.assertEqual(snaps2a[0]["drawdown_limit"], 0.05)
+            self.assertIsNone(snaps2a[1]["drawdown_limit"])
+            self.assertIsNone(snaps2a[2]["drawdown_limit"])
+            self.assertTrue(all(r["drawdown_limit"] == 0.05 for r in snaps2a[3:]))
+
+            ev2b = [
+                tprs._ladder_event("idle", rt2, 0, days[0], effective_at=start_at, created=f"{days[0].isoformat()}T04:00:00Z",
+                                   event_id="r3f2b-d0", pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                   risk_off=0.05, warn=0.025, fill_count=0),
+                *[
+                    tprs._ladder_event("idle", rt2, i, d, effective_at=start_at, created=f"{d.isoformat()}T06:00:00Z",
+                                       event_id=f"r3f2b-d{i}", pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                       risk_off=0.05, warn=0.025, fill_count=0)
+                    for i, d in enumerate(days[3:], start=3)
+                ],
+            ]
+            sf2b = Path(tmp_dir) / "r3f2b.json"
+            self._write_real_b9495a9d_summary(sf2b, ev2b)
+            by2b, cat2b = self._catalog_for(ev2b)
+            inv2b = _inv_file(tmp_dir, "inv-r3f2b.json", rt2, pool2, ["rtb-paper-001"], ev2b)
+
+            def r2b(*_a, **_k):
+                return []
+
+            r2b.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev2b}
+            svc2b = self._run_startup(tmp_dir, sf2b, r2b, self._fake_binding_store(by2b, cat2b), inventory_path=inv2b)
+            snaps2b = svc2b.get_runtime_summary(rt2, tenant_id="tenant-dev")["pool_risk_snapshots"]
+            self.assertTrue(all(r["drawdown_limit"] == 0.05 for r in snaps2b))
+
+            # Finding 3: fc=1 d0 06Z idle .05 + d0 07Z pnl_snapshot _unavail + d1..19 valuation .05.
+            rt3, pool3 = "rt-paper-001", "pool-r3f3"
+            ev3_val = tprs._ladder_event("valuation", rt3, 0, days[0], created=f"{days[0].isoformat()}T07:00:00Z",
+                                         event_id="r3f3-d0-val", pool=pool3, tenant="tenant-dev",
+                                         version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1)
+            ev3_val["metadata"]["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+            ev3 = [
+                tprs._ladder_event("idle", rt3, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+                                   event_id="r3f3-d0-idle", pool=pool3, tenant="tenant-dev",
+                                   version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1),
+                ev3_val,
+                *[
+                    tprs._ladder_event("valuation", rt3, i, d, created=f"{d.isoformat()}T06:00:00Z",
+                                       event_id=f"r3f3-d{i}", pool=pool3, tenant="tenant-dev",
+                                       version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1)
+                    for i, d in enumerate(days[1:], start=1)
+                ],
+            ]
+            sf3 = Path(tmp_dir) / "r3f3.json"
+            self._write_real_b9495a9d_summary(sf3, ev3)
+            by3, cat3 = self._catalog_for(ev3)
+            inv3 = _inv_file(tmp_dir, "inv-r3f3.json", rt3, pool3, ["rtb-paper-001"], ev3)
+
+            def r3(*_a, **_k):
+                return []
+
+            r3.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev3}
+            svc3 = self._run_startup(tmp_dir, sf3, r3, self._fake_binding_store(by3, cat3), inventory_path=inv3)
+            d0_3 = svc3.get_runtime_summary(rt3, tenant_id="tenant-dev")["pool_risk_snapshots"][0]
+            self.assertEqual(d0_3["drawdown_limit"], 0.05)
+            self.assertEqual(d0_3["policy_unavailable"]["reason"], "CapitalPoolReadError")
+
+            # Finding 4: d0 06Z A .05, B effective 07Z, d0 08Z B _unavail, d1..19 B .05 (no cross-binding merge).
+            rt4, pool4 = "rt-paper-001", "pool-r3f4"
+            eff_b = f"{days[0].isoformat()}T07:00:00Z"
+            ev4_b0 = tprs._ladder_event("idle", rt4, 0, days[0], binding="rtb-b", effective_at=eff_b,
+                                        created=f"{days[0].isoformat()}T08:00:00Z", event_id="r3f4-b0",
+                                        pool=pool4, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                        risk_off=0.05, warn=0.025, fill_count=1)
+            ev4_b0["metadata"]["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+            ev4 = [
+                tprs._ladder_event("idle", rt4, 0, days[0], binding="rtb-a", created=f"{days[0].isoformat()}T06:00:00Z",
+                                   event_id="r3f4-a0", pool=pool4, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                   risk_off=0.05, warn=0.025, fill_count=1),
+                ev4_b0,
+                *[
+                    tprs._ladder_event("idle", rt4, i, d, binding="rtb-b", effective_at=eff_b,
+                                       created=f"{d.isoformat()}T06:00:00Z", event_id=f"r3f4-b{i}",
+                                       pool=pool4, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                                       risk_off=0.05, warn=0.025, fill_count=1)
+                    for i, d in enumerate(days[1:], start=1)
+                ],
+            ]
+            sf4 = Path(tmp_dir) / "r3f4.json"
+            self._write_real_b9495a9d_summary(sf4, ev4)
+            by4, cat4 = self._catalog_for(ev4)
+            by4["rtb-b"]["metadata"]["runtime_binding_effective_at"] = eff_b
+            inv4 = _inv_file(tmp_dir, "inv-r3f4.json", rt4, pool4, ["rtb-a", "rtb-b"], ev4)
+
+            def r4(*_a, **_k):
+                return []
+
+            r4.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev4}
+            svc4 = self._run_startup(tmp_dir, sf4, r4, self._fake_binding_store(by4, cat4), inventory_path=inv4)
+            served4 = svc4.get_runtime_summary(rt4, tenant_id="tenant-dev")
+            self.assertIsNone(served4["pool_risk_snapshots"][0]["drawdown_limit"])
+            self.assertEqual(served4["pool_risk_snapshots"][0]["policy_ref"]["unavailable_reason"], "CapitalPoolReadError")
+            self.assertFalse(served4["pool_drawdown_ladder_history"]["pre_ladder_policy_errors"])
+
+            # Finding 5: b9495a9d d0 07Z missing -> startup -> live d0 06Z .05 -> restart (retained=[06Z,07Z]) -> d1 hb.
+            for fc in (0, 1):
+                with self.subTest(finding="5", fill_count=fc):
+                    rt5, pool5 = "rt-3252fa75", f"pool-r3f5-{fc}"
+                    ev5_06 = tprs._ladder_event("idle", rt5, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+                                                event_id=f"r3f5-{fc}-06", pool=pool5, tenant="tenant-dev",
+                                                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=fc)
+                    ev5_07 = tprs._ladder_event("idle", rt5, 0, days[0], created=f"{days[0].isoformat()}T07:00:00Z",
+                                                event_id=f"r3f5-{fc}-07", pool=pool5, tenant="tenant-dev",
+                                                version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=fc)
+                    hb5_d1 = {
+                        "event_id": f"r3f5-{fc}-hb1",
+                        "event_type": "heartbeat",
+                        "created_at": f"{days[1].isoformat()}T06:00:00Z",
+                        "tenant_id": "tenant-dev",
+                        "runtime_id": rt5,
+                        "binding_id": "rtb-paper-001",
+                        "capital_pool_id": pool5,
+                        "deployment_stage": "paper",
+                        "execution_mode": "paper",
+                        "metrics": {},
+                        "metadata": {},
+                    }
+                    sf5 = Path(tmp_dir) / f"r3f5-{fc}.json"
+                    self._write_real_b9495a9d_summary(sf5, [ev5_07])
+                    by5, cat5 = self._catalog_for([ev5_07])
+
+                    def r5a(*_a, **_k):
+                        return []
+
+                    r5a.pool_risk_ladder_events = lambda *a, _ev=[ev5_07], **k: {
+                        "complete": False, "reason": "ladder_coverage_unverified", "retained_events": _ev,
+                    }
+                    svc5a = self._run_startup(tmp_dir, sf5, r5a, self._fake_binding_store(by5, cat5), inventory_path=None)
+                    svc5a._runtime_summary_store.project_event(json.loads(json.dumps(ev5_06)))
+                    svc5a._runtime_summary_store.close()
+
+                    def r5b(*_a, **_k):
+                        return []
+
+                    r5b.pool_risk_ladder_events = lambda *a, _ev=[ev5_06, ev5_07], **k: {
+                        "complete": False, "reason": "ladder_coverage_unverified", "retained_events": _ev,
+                    }
+                    svc5b = self._run_startup(tmp_dir, sf5, r5b, self._fake_binding_store(by5, cat5), inventory_path=None)
+                    svc5b._runtime_summary_store.project_event(hb5_d1)
+                    served5 = svc5b.get_runtime_summary(rt5, tenant_id="tenant-dev")
+                    self.assertEqual([r["drawdown_limit"] for r in served5["pool_risk_snapshots"]], [None, None])
+                    self.assertFalse(served5["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertNotIn(prs.POLICY_HISTORY_KEY, served5)
+
     def test_build_service_handles_multi_page_and_65_bindings_safely(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             # Multi-page (>100 events) through real replay validator succeeds when complete.

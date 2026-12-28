@@ -1679,6 +1679,7 @@ class RuntimeSummaryProjectionStore:
                     _pool_risk_snapshot.POLICY_KEY,
                     _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
                     _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
+                    _pool_risk_snapshot.POLICY_HISTORY_KEY,
                     "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key",
                     "_decision_by_key", "_pending_decision_by_instrument",
                     "last_heartbeat_at", "last_heartbeat_event_id",
@@ -2908,6 +2909,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.POLICY_KEY,
             _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
             _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
+            _pool_risk_snapshot.POLICY_HISTORY_KEY,
             _pool_risk_snapshot.LADDER_EVIDENCE_KEY,
             _pool_risk_snapshot.ACCOUNT_KEY,
         )
