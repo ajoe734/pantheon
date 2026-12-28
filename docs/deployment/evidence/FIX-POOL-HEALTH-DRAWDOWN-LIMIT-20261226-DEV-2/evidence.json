@@ -357,6 +357,22 @@
           "file": "services/telemetry/pool_risk_snapshot.py",
           "contains": "_bounded_ladder_text(runtime_binding_id, _MAX_LADDER_BINDING_ID_BYTES)"
         }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing projection and startup backfill writes)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot unverified legacy measurement marks",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_unverified, _pool_risk_snapshot_rows[*].measurement_unverified, _pool_risk_snapshot_rows[*]._peak_equity_candidate",
+        "cadence": "Set at startup backfill on legacy flat-ledger rows; carried to rows derived from an unproven account until a newer live account read.",
+        "size": "about 101 B per marked row compact plus about 57 B per nulls reason (drawdown_pct, drawdown_utilisation); 38 B account flag",
+        "growth_per_day": "0 B after a newer account read; otherwise about 215 B per new row per pool",
+        "cap": "400 rows per pool (RETENTION_TRADING_DAYS), about 86 KB per pool worst case",
+        "cleanup": "account flag cleared by a newer account read or binding rollover; row marks leave with row retention or summary retirement",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "RETENTION_TRADING_DAYS"
+        }
       }
     ]
   },
@@ -369,7 +385,10 @@
     "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry (with updated byte caps and measured ceilings) for serialized registration.",
     "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
     "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
-    "Upgrade keeps a stored measurement unless the retained ledger book publishes the replayed value no later than that day. Where legacy b9495a9d received 07Z before 06Z and later snapshots replaced the book, the older 06Z value stays (drawdown may read lower than a full fresh replay); persisted rows cannot distinguish this from a later account-only heartbeat."
+    "Persisted rows carry no observation time and account-only heartbeats are outside the #9448 inventory. Unprovable days therefore differ from a fresh replay by being unknown, not by value parity.",
+    "Where the legacy projection never wrote a day-2 row (for example order ABCH) the upgrade does not create one, because the inventory holds no plain heartbeat; the 20-day window then stays short.",
+    "A later account-only read followed by two or more late inventoried reads equal to the stored value leaves revision within the day's event count and cannot be detected.",
+    "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified."
   ],
   "review_reopen_round_12": {
     "reviewed_head": "d74637333b1654ae64c097f44a4dce3ea8bb3e28",
@@ -388,10 +407,62 @@
   "review_reopen_round_13": {
     "reviewed_head": "a4a7c55ce25b98c90c71ab3fee9550b15014f213",
     "owner": "Claude2",
-    "fixes": ["Removed binding-wide equal-value coverage; rows, carried rows and ACCOUNT_KEY are overwritten only with ledger-book proof (ACCOUNT_KEY also on a higher fill_count).", "Live projection prefers the event's own same-day account over an ACCOUNT_KEY observed on a later day, so an equal value on both sides no longer covers the middle day.", "review_independence.owner corrected to Claude2."],
+    "fixes": [
+      "Removed binding-wide equal-value coverage; rows, carried rows and ACCOUNT_KEY are overwritten only with ledger-book proof (ACCOUNT_KEY also on a higher fill_count).",
+      "Live projection prefers the event's own same-day account over an ACCOUNT_KEY observed on a later day, so an equal value on both sides no longer covers the middle day.",
+      "review_independence.owner corrected to Claude2."
+    ],
     "changed_expectations": "R10 finding 3 and R11 finding 1 07_then_06 cases now assert the stored measurement is retained and only non-measurement policy fields match a fresh replay.",
-    "verification": {"test_pool_risk_snapshot.py": "283 passed, 2 skipped", "test_main_routes.py": "74 passed, 119 subtests passed", "other services/telemetry tests": "729 passed, 3 skipped, 201 subtests passed", "acceptance/test_pool_risk_snapshot_day.py": "19 passed", "control-plane/persona/test_pool_policy.py": "20 passed", "round13 tests against a4a7c55ce2 source": "4 failed, 4 passed"},
+    "verification": {
+      "test_pool_risk_snapshot.py": "283 passed, 2 skipped",
+      "test_main_routes.py": "74 passed, 119 subtests passed",
+      "other services/telemetry tests": "729 passed, 3 skipped, 201 subtests passed",
+      "acceptance/test_pool_risk_snapshot_day.py": "19 passed",
+      "control-plane/persona/test_pool_policy.py": "20 passed",
+      "round13 tests against a4a7c55ce2 source": "4 failed, 4 passed"
+    },
     "runtime_budget_change": "none; no new writer, table, schedule or persisted key; manifest_sync_required stays true"
   },
-  "review_reopen_round_14": {"reviewed_head": "e9f3b0fa3f1bc4a268c13be505625b5cca3ae4b8", "owner": "Claude2", "fixes": ["A stored rank=1 reading that looks healthier than the inventoried replay is replaced unless row lineage shows an account-only write (revision against the day's inventoried reads); carried days and ACCOUNT_KEY follow their source day.", "A plain heartbeat no longer backfills an account observed after its day.", "R10/R11 full-parity assertions weakened in R13 are restored."], "residual": "Persisted state cannot separate every late older read from a real account-only write (including previous_digest, which this fix does not rely on). Unprovable cases take the lower inventoried reading, so they can overstate drawdown but not report it healthy.", "verification": {"test_pool_risk_snapshot.py": "309 passed, 2 skipped", "reader, ledger_book, main_routes, projection, facts_without_recompute": "334 passed, 238 subtests passed", "other services/telemetry tests": "506 passed, 3 skipped, 82 subtests passed", "acceptance/test_pool_risk_snapshot_day.py + persona/test_pool_policy.py": "39 passed", "round14 tests against e9f3b0fa3f source": "9 failed, 17 passed"}, "runtime_budget_change": "none; no new writer, table, schedule or persisted key; manifest_sync_required stays true"}
+  "review_reopen_round_14": {
+    "reviewed_head": "e9f3b0fa3f1bc4a268c13be505625b5cca3ae4b8",
+    "owner": "Claude2",
+    "fixes": [
+      "A stored rank=1 reading that looks healthier than the inventoried replay is replaced unless row lineage shows an account-only write (revision against the day's inventoried reads); carried days and ACCOUNT_KEY follow their source day.",
+      "A plain heartbeat no longer backfills an account observed after its day.",
+      "R10/R11 full-parity assertions weakened in R13 are restored."
+    ],
+    "residual": "Persisted state cannot separate every late older read from a real account-only write (including previous_digest, which this fix does not rely on). Unprovable cases take the lower inventoried reading, so they can overstate drawdown but not report it healthy.",
+    "verification": {
+      "test_pool_risk_snapshot.py": "309 passed, 2 skipped",
+      "reader, ledger_book, main_routes, projection, facts_without_recompute": "334 passed, 238 subtests passed",
+      "other services/telemetry tests": "506 passed, 3 skipped, 82 subtests passed",
+      "acceptance/test_pool_risk_snapshot_day.py + persona/test_pool_policy.py": "39 passed",
+      "round14 tests against e9f3b0fa3f source": "9 failed, 17 passed"
+    },
+    "runtime_budget_change": "none; no new writer, table, schedule or persisted key; manifest_sync_required stays true"
+  },
+  "review_reopen_round_15": {
+    "reviewed_head": "bfba0e2b1e4cebcee78f0c6c35a1e047aed7da4e",
+    "owner": "Claude2",
+    "fixes": [
+      "Legacy flat-ledger readings no longer use amount direction, equality with a later day's read, or a carried-day stale heuristic. A value is restored from the timed ledger book or from a later-timed inventoried read in either direction; a value the inventory never read, or a day rewritten more often than the day has events, keeps its number and is marked measurement_unverified: drawdown and drawdown utilisation are unknown and pool health is unknown. The higher candidate still bounds later peaks.",
+      "An unproven ACCOUNT_KEY is remembered until a newer live account read replaces it, so later rows derived from it are refused too.",
+      "Fresh projection: a plain heartbeat whose account was read after its day now closes on the newest measured row at or before that day."
+    ],
+    "supersedes": "R12-R14 expectations that reported a known utilisation for account-only or unexplained-rewrite days (9 test cases) now expect the same equity and cash with drawdown refused.",
+    "residual": [
+      "Persisted rows carry no observation time and account-only heartbeats are outside the #9448 inventory. Unprovable days therefore differ from a fresh replay by being unknown, not by value parity.",
+      "Where the legacy projection never wrote a day-2 row (for example order ABCH) the upgrade does not create one, because the inventory holds no plain heartbeat; the 20-day window then stays short.",
+      "A later account-only read followed by two or more late inventoried reads equal to the stored value leaves revision within the day's event count and cannot be detected.",
+      "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified."
+    ],
+    "verification": {
+      "test_pool_risk_snapshot.py": "338 passed, 2 skipped",
+      "test_main_routes.py + test_runtime_summary_ledger_book.py": "100 passed, 123 subtests passed",
+      "ladder reader, projection, facts_without_recompute, persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py": "273 passed, 115 subtests passed",
+      "other services/telemetry tests (after dev sync)": "469 passed, 3 skipped, 82 subtests passed",
+      "note": "The first three batches ran before the dev sync; the sync changed no telemetry, persona or acceptance file."
+    },
+    "runtime_budget_change": "no new writer, table or schedule; three new persisted keys, listed in runtime_budget.manifest_suggested_entries; manifest_sync_required stays true"
+  }
 }
