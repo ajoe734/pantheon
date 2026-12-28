@@ -58,6 +58,10 @@ POSTMORTEMS_DATA_DIR
 PORT
     HTTP listen port (default 8091).
 
+POSTMORTEMS_DEFAULT_TENANT_ID
+    Only this verified tenant can read unstamped legacy reports. Reads leave
+    the stored tenant and lifecycle permissions unchanged.
+
 Referential integrity
 ---------------------
 create_postmortem() requires the referenced incident_id to exist in the store.
@@ -116,6 +120,7 @@ try:
         Postmortem,
         PostmortemStatus,
         PostmortemTransitionError,
+        _postmortem_tenant_visible,
         check_postmortem_transition,
         is_infrastructure_health_incident,
         is_infrastructure_postmortem,
@@ -132,6 +137,7 @@ except ImportError:
         Postmortem,
         PostmortemStatus,
         PostmortemTransitionError,
+        _postmortem_tenant_visible,
         check_postmortem_transition,
         is_infrastructure_health_incident,
         is_infrastructure_postmortem,
@@ -365,8 +371,8 @@ def read_tenant(
 ) -> Optional[str]:
     """The verified tenant a read is scoped to.
 
-    A bearer always engages verification and scoping: the caller then sees only
-    postmortems stamped with its tenant. Anonymous reads are refused unless the deployment explicitly sets
+    A bearer always engages verification and scoping. Only the configured default
+    tenant can also read unstamped reports. Anonymous reads are refused unless the deployment explicitly sets
     ``POSTMORTEMS_READ_AUTH=legacy_anonymous`` for in-cluster callers that predate tenant scoping.
     """
     if authorization is None:
@@ -383,8 +389,10 @@ def _write_tenant(authorization: Optional[str], x_tenant_id: Optional[str]) -> O
     return _verified_tenant(authorization, x_tenant_id, _WRITE_ROLES)
 
 
-def _visible(pm: Postmortem, tenant: Optional[str]) -> bool:
-    return tenant is None or getattr(pm, "tenant_id", None) == tenant
+def _legacy_read_default(tenant: Optional[str]) -> Optional[str]:
+    if tenant is None:
+        return None  # Preserve explicitly enabled unscoped reads.
+    return os.getenv("POSTMORTEMS_DEFAULT_TENANT_ID", "").strip() or None
 
 
 def _legacy_unscoped(payload: Any, tenant: Optional[str], response: Optional[Response] = None) -> Any:
@@ -409,21 +417,25 @@ def _legacy_unscoped(payload: Any, tenant: Optional[str], response: Optional[Res
     return JSONResponse(_dump(payload), headers=headers)
 
 
-def _get_or_404(postmortem_id: str, tenant: Optional[str] = None) -> Postmortem:
+def _get_or_404(
+    postmortem_id: str, tenant: Optional[str] = None, *, for_read: bool = False,
+) -> Postmortem:
     pm = store.get_postmortem(postmortem_id)
-    if pm is None or not _visible(pm, tenant):
+    # Shared with status and link writes. Never infer read access for a writer.
+    if pm is None or not _postmortem_tenant_visible(
+        pm.tenant_id, tenant, _legacy_read_default(tenant) if for_read else None,
+    ):
         raise HTTPException(status_code=404, detail=f"Postmortem '{postmortem_id}' not found")
     return pm
 
 
-def _get_incident_for_postmortem_or_404(postmortem_id: str, tenant: Optional[str] = None) -> IncidentCase:
-    pm = _get_or_404(postmortem_id, tenant)
+def _get_incident_for_postmortem_or_404(pm: Postmortem) -> IncidentCase:
     incident = store.get_incident(pm.incident_id)
     if incident is None:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Postmortem '{postmortem_id}' points to IncidentCase "
+                f"Postmortem '{pm.postmortem_id}' points to IncidentCase "
                 f"{pm.incident_id!r}, but the incident record is unavailable"
             ),
         )
@@ -785,6 +797,7 @@ def list_postmortems(
         offset=start,
         limit=effective_page_size,
         tenant_id=tenant,
+        legacy_default_tenant_id=_legacy_read_default(tenant),
     )
     if tenant is not None:
         response.headers["X-Tenant-Id"] = tenant
@@ -834,7 +847,8 @@ def list_postmortems(
 def get_postmortem(
     postmortem_id: str, response: Response, tenant: Optional[str] = Depends(read_tenant)
 ) -> Any:
-    return _legacy_unscoped(_to_response(_get_or_404(postmortem_id, tenant)), tenant, response)
+    pm = _get_or_404(postmortem_id, tenant, for_read=True)
+    return _legacy_unscoped(_to_response(pm), tenant, response)
 
 
 @app.get(
@@ -846,8 +860,8 @@ def get_operator_payload(
     postmortem_id: str, response: Response, tenant: Optional[str] = Depends(read_tenant)
 ) -> Any:
     """Return a postmortem payload shaped for operator post-incident review."""
-    pm = _get_or_404(postmortem_id, tenant)
-    incident = _get_incident_for_postmortem_or_404(postmortem_id, tenant)
+    pm = _get_or_404(postmortem_id, tenant, for_read=True)
+    incident = _get_incident_for_postmortem_or_404(pm)
 
     pm_dict = pm.to_dict()
     for list_field in (
@@ -1392,7 +1406,7 @@ def get_postmortem_for_incident(
     null body when no postmortem exists yet.
     """
     pm = store.find_postmortem_for_incident(incident_id)
-    visible = pm is not None and _visible(pm, tenant)
+    visible = pm is not None and _postmortem_tenant_visible(pm.tenant_id, tenant, _legacy_read_default(tenant))
     return _legacy_unscoped(_to_response(pm) if visible else None, tenant, response)
 
 
