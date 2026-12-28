@@ -19,16 +19,19 @@ supervisor.py's top level without a circular import.
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import hashlib
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -827,15 +830,18 @@ def _index_identity(path: Path) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
 
-def _check_index_users(worktree: Path, index: Path) -> None:
-    """Check live same-user processes, including holders outside the checkout."""
+def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[int]:
+    """Scan visible users and exclude hidden open files with kernel leases."""
     roots = (str(worktree), str(index.parent))
 
     def refers(value: str) -> bool:
         return any(value == root or value.startswith(root + "/") for root in roots)
 
     proc = Path("/proc")
-    lock_stat = index.with_name("index.lock").lstat()
+    lock = index.with_name("index.lock")
+    lock_stat = lock.lstat()
+    hidden = False
+    leases = []
     try:
         if (proc / "self").resolve(strict=True).name != str(os.getpid()):
             raise RuntimeError("index_lock_process_view_unknown")
@@ -847,7 +853,24 @@ def _check_index_users(worktree: Path, index: Path) -> None:
                     continue
                 if process.name != str(os.getpid()):
                     args = (process / "cmdline").read_bytes().split(b"\0")
-                    if any(refers(os.fsdecode(arg)) for arg in args) or refers(os.readlink(process / "cwd")):
+                    if any(refers(os.fsdecode(arg)) for arg in args):
+                        raise RuntimeError(f"index_lock_in_use: pid {process.name}")
+                    try:
+                        cwd = os.readlink(process / "cwd")
+                    except PermissionError:
+                        # Linux changes ownership of sensitive proc entries for
+                        # non-dumpable tasks. A generic EACCES isn't that proof.
+                        # Git can close a lock before committing it by rename.
+                        names = (os.path.basename(args[0]), (process / "comm").read_bytes().strip())
+                        if (
+                            (process / "cwd").lstat().st_uid == os.geteuid()
+                            or any(not name or name == b"git" or name.startswith(b"git-") for name in names)
+                            or any(os.fsencode(root) in arg for root in roots for arg in args)
+                        ):
+                            raise
+                        hidden = True
+                        continue
+                    if refers(cwd):
                         raise RuntimeError(f"index_lock_in_use: pid {process.name}")
                 for fd in (process / "fd").iterdir():
                     try:
@@ -857,6 +880,23 @@ def _check_index_users(worktree: Path, index: Path) -> None:
                         continue  # descriptor closed
             except (ProcessLookupError, FileNotFoundError):
                 continue  # exited
+        if hidden:
+            # A Linux write lease excludes even read-only opens by another
+            # process. Use read-only, nonblocking descriptors and keep both
+            # leases until publication. SIGURG is ignored by default, unlike
+            # SIGIO. Check for break requests synchronously with F_GETLEASE.
+            for path in (lock, index):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                guards.callback(os.close, fd)
+                if not os.path.samestat(os.fstat(fd), path.lstat()):
+                    raise RuntimeError("index_lock_identity_changed")
+                fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+                try:
+                    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                except BlockingIOError as exc:
+                    raise RuntimeError(f"index_lock_in_use: {path.name}") from exc
+                leases.append(fd)
+        return leases
     except OSError as exc:
         raise RuntimeError(f"index_lock_process_view_unknown: {exc}") from exc
 
@@ -1001,7 +1041,8 @@ def _restore_reused_index_split(
     if not authorize or not archive_root:
         raise RuntimeError("index_lock_missing_authority")
     authority = authorize(head)
-    _check_index_users(worktree_path, index)
+    with ExitStack() as guards:
+        _check_index_users(worktree_path, index, guards)
     if index_id[2] > 20 * 1024 * 1024:
         raise RuntimeError("index_lock_archive_too_large")
     original = read_regular_file_bytes(index, source="review index")
@@ -1014,7 +1055,7 @@ def _restore_reused_index_split(
 
         private_id = _index_identity(private)
 
-        def check_candidate(*, publishing: bool = False) -> None:
+        def check_candidate(guards: ExitStack | None = None) -> None:
             if _index_git(
                 worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
                 "--ignore-submodules=none", "--untracked-files=all", index=private,
@@ -1026,30 +1067,32 @@ def _restore_reused_index_split(
                 or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
             ):
                 raise RuntimeError("index_lock_candidate_changed")
-            if publishing:
-                _check_index_users(worktree_path, index)
+            leases = _check_index_users(worktree_path, index, guards) if guards is not None else []
             _check_index_operation(index.parent)
             if (
                 _index_identity(index) != index_id or _index_identity(lock) != lock_id
                 or _index_identity(private) != private_id
             ):
                 raise RuntimeError("index_lock_identity_changed")
+            if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
+                raise RuntimeError("index_lock_in_use: lease break requested")
 
         check_candidate()
         archive = _archive_review_index(archive_root, worktree_path, head, original, lock_id)
         if authorize(head) != authority:
             raise RuntimeError("index_lock_authority_changed")
-        check_candidate(publishing=True)
-        os.replace(private, index)
-        _fsync_directory(index.parent)
-        # Git writers are still excluded by the original lock. Never release
-        # a replacement, even after the private index has been published.
-        if _index_identity(lock) != lock_id:
-            raise RuntimeError("index_lock_identity_changed")
-        try:
-            lock.unlink()
-        except OSError as exc:
-            raise RuntimeError(f"index_lock_release_failed: index published, archive={archive}, {exc}") from exc
+        with ExitStack() as guards:
+            check_candidate(guards)
+            os.replace(private, index)
+            _fsync_directory(index.parent)
+            # Git writers are still excluded by the original lock. Never release
+            # a replacement, even after the private index has been published.
+            if _index_identity(lock) != lock_id:
+                raise RuntimeError("index_lock_identity_changed")
+            try:
+                lock.unlink()
+            except OSError as exc:
+                raise RuntimeError(f"index_lock_release_failed: index published, archive={archive}, {exc}") from exc
         _fsync_directory(index.parent)
     return f"index_restored+index_lock_archived={archive}"
 
