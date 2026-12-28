@@ -290,12 +290,15 @@ def verify_profile_revision_readback(
             failures.append(f"request_readback_failed:{type(exc).__name__}")
 
     report["profile_readback_passed"] = not failures
-    if approved and target_rev.get("state") == "effective":
+    if approved and target_rev.get("state") in ("effective", "superseded"):
         scope = _mapping(_mapping(gov.get("metadata")).get("grant_scope"))
-        # A re-grant can change a pin without adding a new name to the allow list.
-        candidates = added | set(_mapping(delta.get("tool_pins"))) | set(scope.get("granted_tools") or [])
-        candidates.update(name for name, pin in _mapping(active_rev.get("active_grants")).items()
-                          if _mapping(pin).get("governance_decision_id") == decision_id)
+        # A superseded revision can still supply grants to the active revision.
+        # Only check its retained pins, never tools since granted by another decision.
+        candidates = {name for name, pin in _mapping(active_rev.get("active_grants")).items()
+                      if _mapping(pin).get("governance_decision_id") == decision_id}
+        if target_rev.get("state") == "effective":
+            # A re-grant can change a pin without adding a new name to the allow list.
+            candidates.update(added, _mapping(delta.get("tool_pins")), scope.get("granted_tools") or [])
         for tool in sorted(candidates.intersection(MCP_TOOL_SERVERS)):
             check = _mcp_readback(tool, decision_id, scope, active_rev, action_cap, gateway_profile or {}, delta)
             report["mcp_tools"][tool] = check

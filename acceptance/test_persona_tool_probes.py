@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import threading
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -622,13 +623,14 @@ def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_dail
         "prohibited_scopes": ["revoked"], "connector_enabled": True}}}
 
 
+@pytest.mark.parametrize("inherited", [False, True])
 @pytest.mark.parametrize("digest,scope,expected", [
     (STALE, "governed_market_bars", ["schema_digest_mismatch", "data_entitlement_denied"]),
     (CURRENT, "governed_market_bars", ["data_entitlement_denied"]),
     (STALE, "market_daily", ["schema_digest_mismatch"]),
     (CURRENT, "market_daily", []),
 ])
-def test_profile_success_does_not_certify_invocation(digest, scope, expected):
+def test_profile_success_does_not_certify_invocation(digest, scope, expected, inherited):
     rev = {"state": "effective", "revision_id": "r2", "allowed_tools": [MARKET],
            "grant_binding": {"decision_id": D}, "approved_delta": {"added_tools": [MARKET]}}
     daily = {"tenant_id": T, "persona_id": P, "snapshot_id": "snap", "active_profile_revision": "r2",
@@ -637,12 +639,20 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
            "decision_state": "decided", "decision": "approved"}
     profile = {"tenant_id": T, "agent_id": P, "profile_revision": "r2", "tools": {"allow": [MARKET]},
                **_market_contract_fixture(rev, daily, gov, digest, scope)}
+    delta = rev["approved_delta"]
+    revisions = [rev]
+    if inherited:
+        # A later decision supersedes the revision but carries forward this grant.
+        revisions.insert(0, {**deepcopy(rev), "revision_id": "r1", "state": "superseded"})
+        delta = revisions[0]["approved_delta"]
+        rev.update(grant_binding={"decision_id": "later"}, approved_delta={"tool_pins": {}})
 
     def verify():
         return verify_profile_revision_readback(tenant_id=T, persona_id=P,
+            decision_id=D if inherited else None,
             persona_get=_routes({
                 f"/api/personas/{P}/tool-profile": {"tenant_id": T, "persona_id": P, "active_revision": "r2",
-                                                    "revisions": [rev]},
+                                                    "revisions": revisions},
                 f"/api/personas/{P}/action-capability": daily}),
             governance_get=lambda _: gov, gateway_get=lambda _: {"profile": profile})
 
@@ -658,7 +668,7 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
         "daily": daily["active_grants"][MARKET],
         "gateway": profile["pantheon_tool_grants"][MARKET],
         "snapshot": daily["tool_pins"][MARKET],
-        "approved_delta": rev["approved_delta"]["tool_pins"][MARKET],
+        "approved_delta": delta["tool_pins"][MARKET],
     }
     # The bound snapshot has identity and expiry only. Scope lives on the daily grant.
     assert set(check["reasons"]) == {
@@ -671,7 +681,7 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
         pin["schema_digest"] = STALE
         assert verify()["failures"] == [f"{MARKET}:{layer}:schema_digest_mismatch"]
         pin["schema_digest"] = CURRENT
-    for layer, source in (("snapshot", daily), ("approved_delta", rev["approved_delta"])):
+    for layer, source in (("snapshot", daily), ("approved_delta", delta)):
         saved = source.pop("tool_pins")
         assert verify()["failures"] == [f"{MARKET}:{layer}:grant_missing"]
         source["tool_pins"] = saved
@@ -681,5 +691,12 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
         denied = verify()
         assert not denied["passed"] and denied["failures"] == [failure] and not denied["mcp_tools"]
         source["tenant_id"] = T
+    if inherited:
+        # A later grant for the same name no longer belongs to the selected decision.
+        for layer in ("revision", "daily", "gateway", "snapshot"):
+            pins[layer]["governance_decision_id"] = "later"
+        assert MARKET not in verify()["mcp_tools"]
+        for layer in ("revision", "daily", "gateway", "snapshot"):
+            pins[layer]["governance_decision_id"] = D
     del profile["mcp_contracts"]
     assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
