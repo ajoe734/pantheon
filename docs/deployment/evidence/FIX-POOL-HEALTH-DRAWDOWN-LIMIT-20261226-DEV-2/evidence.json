@@ -361,7 +361,7 @@
     ]
   },
   "review_independence": {
-    "owner": "Antigravity",
+    "owner": "Claude2",
     "reviewer": "Codex",
     "cross_family": true
   },
@@ -369,7 +369,7 @@
     "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry (with updated byte caps and measured ceilings) for serialized registration.",
     "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
     "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
-    "Account-only heartbeats are outside the #9448 inventory. If one republished a value equal to an older inventoried value and later snapshots then replaced the ledger book, the upgrade cannot tell that row from an out-of-order arrival and applies the inventoried value."
+    "Upgrade keeps a stored measurement unless the retained ledger book publishes the replayed value no later than that day. Where legacy b9495a9d received 07Z before 06Z and later snapshots replaced the book, the older 06Z value stays (drawdown may read lower than a full fresh replay); persisted rows cannot distinguish this from a later account-only heartbeat."
   ],
   "review_reopen_round_12": {
     "reviewed_head": "d74637333b1654ae64c097f44a4dce3ea8bb3e28",
@@ -384,5 +384,24 @@
       "pool_policy + acceptance/test_pool_risk_snapshot_day.py": "39 passed",
       "ci": "not yet run on the new head"
     }
+  },
+  "review_reopen_round_13": {
+    "reviewed_head": "a4a7c55ce25b98c90c71ab3fee9550b15014f213",
+    "owner": "Claude2",
+    "fixes": [
+      "Removed binding-wide equal-value coverage; rows, carried rows and ACCOUNT_KEY are overwritten only with ledger-book proof (ACCOUNT_KEY also on a higher fill_count).",
+      "Live projection prefers the event's own same-day account over an ACCOUNT_KEY observed on a later day, so an equal value on both sides no longer covers the middle day.",
+      "review_independence.owner corrected to Claude2."
+    ],
+    "changed_expectations": "R10 finding 3 and R11 finding 1 07_then_06 cases now assert the stored measurement is retained and only non-measurement policy fields match a fresh replay.",
+    "verification": {
+      "test_pool_risk_snapshot.py": "283 passed, 2 skipped",
+      "test_main_routes.py": "74 passed, 119 subtests passed",
+      "other services/telemetry tests": "729 passed, 3 skipped, 201 subtests passed",
+      "acceptance/test_pool_risk_snapshot_day.py": "19 passed",
+      "control-plane/persona/test_pool_policy.py": "20 passed",
+      "round13 tests against a4a7c55ce2 source": "4 failed, 4 passed"
+    },
+    "runtime_budget_change": "none; no new writer, table, schedule or persisted key; manifest_sync_required stays true"
   }
 }
