@@ -3349,7 +3349,18 @@ class PreDispatchConfirmationTests(unittest.TestCase):
         failed = self._run(status="completed", conclusion="failure")
         rerun = {**failed, "run_attempt": 2, "status": "waiting_for_something_new"}
         untitled = self._run(display_title="Branch CI Gate")
+        unnamed = {**untitled, "status": "completed", "conclusion": "failure"}
+        bare = {**failed, "display_title": "Branch CI Gate"}
         cases = {
+            "known_id_untitled_same_attempt": ([failed], [bare]),
+            "known_id_untitled_attempt_1_to_2": ([failed], [{**bare, "run_attempt": 2}]),
+            "known_id_untitled_attempt_2_to_3": (
+                [{**failed, "run_attempt": 2}],
+                [{**bare, "run_attempt": 3}],
+            ),
+            "untitled_failure_only_in_first_view": ([unnamed], []),
+            "untitled_failure_only_in_second_view": ([], [unnamed]),
+            "untitled_failure_in_both": ([unnamed], [unnamed]),
             "query_failed": ([], bridge.GitHubReviewBridgeError("HTTP 503")),
             "malformed": ([], {}),
             "truncated": ([], {"total_count": 2, "workflow_runs": [failed]}),

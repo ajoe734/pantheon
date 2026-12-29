@@ -9184,6 +9184,44 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                     self._assert_no_write(runner)
                     self.assertEqual(self._requests(Path(tmp)), [])
 
+    def test_known_failed_run_must_be_confirmed_before_redispatch(self) -> None:
+        jobs = self._pin_failed_jobs()
+        first = self._failed_run(40)
+        untitled = {"display_title": "Branch CI Gate"}
+        newer = self._failed_run(1, run_attempt=2)
+        for label, first_run, second_run, posts in (
+            ("consistent", first, first, 1),
+            ("untitled", first, {**first, **untitled}, 0),
+            ("untitled_newer_attempt", first, {**newer, **untitled}, 0),
+            (
+                "untitled_later_attempt",
+                {**first, "run_attempt": 2},
+                {**self._failed_run(20, run_attempt=3), **untitled},
+                0,
+            ),
+            ("titled_newer_attempt", first, newer, 0),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                attempt_jobs = [
+                    {**job, "run_attempt": first_run["run_attempt"]} for job in jobs
+                ]
+                runner = self._recovery_runner(runs=[first_run], jobs=attempt_jobs)
+                healthy = runner.run
+
+                def run(args: Sequence[str], **kwargs: Any):
+                    command = [str(arg) for arg in args]
+                    if "/actions/runs?" not in command[-1]:
+                        return healthy(args, **kwargs)
+                    runner.commands.append(command)
+                    return completed(
+                        command, stdout=json.dumps({"workflow_runs": [second_run]})
+                    )
+
+                runner.run = run
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(len(runner.branch_ci_dispatches), posts, result.detail)
+                self.assertNotEqual(result.action, "merged", result.detail)
+
     def test_publication_retry_budget_is_bounded(self) -> None:
         limit = auto_integrator.FULL_CI_PUBLISH_MAX_ATTEMPTS
         jobs = [{**job, "run_attempt": limit} for job in self._publish_jobs()]
