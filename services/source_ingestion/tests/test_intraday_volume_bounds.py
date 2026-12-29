@@ -3928,3 +3928,69 @@ def test_a_failure_after_the_pull_releases_the_components_store(tmp_path, monkey
     assert [(r.source_id, r.content_ref) for r in retry.records] == [
         (r.source_id, r.content_ref) for r in pulled[0].records]
     assert _stored(root) == _expected("0050", "2330")
+
+
+# ---- component anomalies degrade health and never hold back the price cursor ------------------------
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("fault", ["list-empty", "list-invalid", "torn-run", "damaged-queue"])
+def test_a_component_anomaly_never_holds_back_later_prices_and_replays_once(tmp_path, monkeypatch, fault, cadence):
+    """The real scheduler with a read budget that cuts the backlog of 19 component bundles."""
+    valid = "2330.TWSE,0050.TWSE"
+    symbols = {"list-empty": "", "list-invalid": "2330.", "damaged-queue": "1234.TWO"}.get(fault, valid)
+    monkeypatch.setenv(ENV, symbols)
+    host = tmp_path / "host"
+    reports = _collector_modules()[2]
+    world = _PriceWorld(tmp_path, monkeypatch, reports.SOURCE, cadence_seconds=cadence, max_attempts=2)
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    transport = _ClockedTransport(host, clock)
+    transport.cost = 0.42
+    world.transport = transport
+    world.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+
+    def deliver(cursor, run):
+        return _deliver(replace(world.make_adapter(), transport=transport), world.raw_root, cursor=cursor, run=run)
+
+    _publish_price(host)
+    world.run_tick()
+    _publish_components_after_price(host)
+    if fault == "torn-run":
+        transport.cost = 0
+        deliver(None, "accepted")
+        transport.cost = 0.42
+        (torn,) = world.raw_root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/accepted.jsonl")
+        intact = torn.read_bytes()
+        torn.write_bytes(intact[:-10])
+    _publish_many(host, 19)
+    _publish_price_again(host)
+    queue = world.raw_root / f"volume-components-deferred-{collector_bundle._slug(world.connector_id)}.json"
+    if fault == "damaged-queue":
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text('{"cursors": "not-a-list"}', encoding="utf-8")
+
+    for tick in range(2):  # the deadline cuts the first pull; the second reaches the later price
+        done = world.run_tick()
+        reasons = world.fetch_state()["collector_outcome"]["observed"]["reasons"]
+        assert done.run.status.value == "completed" and not world.dlq_entries(), (tick, reasons)
+    assert done.watermark.value.endswith("close-2026-12-22-1440-later"), reasons
+    assert any("volume_components" in reason for reason in reasons), reasons
+    if fault == "damaged-queue":
+        assert queue.read_text(encoding="utf-8") == '{"cursors": "not-a-list"}'
+    if fault == "torn-run":
+        assert torn.read_bytes() == intact[:-10]  # the evidence is kept as it is
+    else:
+        assert not _stored(world.raw_root)  # nothing was signed off while it could not be judged
+
+    monkeypatch.setenv(ENV, valid)
+    if fault == "torn-run":
+        torn.write_bytes(intact)
+    queue.unlink(missing_ok=True)
+    _restart()
+    transport.cost = 0
+    cursor = done.watermark.value
+    for n in range(4):
+        cursor = deliver(cursor, f"repaired-{n}").next_cursor
+    assert cursor.endswith("close-2026-12-22-1440-later")
+    assert _stored(world.raw_root) == _expected("0050", "2330")  # replayed, and each row once

@@ -4874,11 +4874,17 @@ class CollectorBundleAdapter:
             and sym_status in {"invalid", "unavailable"}
             and (symbol_list_waiting or (sym_status == "invalid" and has_component_entries))
         )
+        latest_price = max((key for key, entry in source_entries
+                            if not _is_component_run_id_candidate(_raw_run_id(entry))), default=None)
+        # While a price run lies past the cursor, a bad symbol list, queue or preserved damaged run only
+        # degrades health: what is passed without rows gets no receipt, so it is replayed after repair.
+        price_behind = latest_price is not None and latest_price > str(base_cursor or "")
+        component_hold = not price_behind and bool(
+            queue_damaged or symbol_list_degraded or hold.damaged_run_caches)
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not derived_records and not feature_rejected
-                           and not unreadable and not queue_damaged and not symbol_list_degraded
-                           and not hold.damaged_run_caches and base_healthy
+                           and not unreadable and not component_hold and base_healthy
                            and (next_cursor != cursor or not stuck))
         if owns_components and sym_status == "no_twse" and has_component_entries:
             observed = {**observed, "health_state": "degraded", "reasons": (
@@ -4900,7 +4906,7 @@ class CollectorBundleAdapter:
                 and any(_is_component_run_id_candidate(b.run_id) for b in verified)
                 and all(b.cursor in acknowledged_only_keys for b in verified)
                 and next_cursor == verified[-1].cursor != cursor
-                and not symbol_list_degraded and not hold.damaged_run_caches):
+                and (price_behind or not (symbol_list_degraded or hold.damaged_run_caches))):
             # The read deadline cut the pull behind a verified prefix that stores nothing (refused for
             # capacity, or already stored). Failing it would read the same prefix on every retry and
             # never reach the bundles behind it. The cursor stops before the first unverified bundle.
@@ -4959,8 +4965,6 @@ class CollectorBundleAdapter:
             complete=complete,
             no_new_data=no_new_data,
         )
-        latest_price = max((key for key, entry in source_entries
-                            if not _is_component_run_id_candidate(_raw_run_id(entry))), default=None)
         if _DEFER_ACK.get():
             undelivered = result  # naming ``result`` in a closure its delivery holds would be a cycle
 
