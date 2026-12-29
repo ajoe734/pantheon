@@ -290,7 +290,12 @@ def run_probe(
             continue
         fundamental_cards += 1
         other_unserved = list(card_unserved_datasets(entry))
-        gaps = card_fundamental_coverage_gaps(entry, market, dataset=current)
+        gaps = card_fundamental_coverage_gaps(entry, market, dataset=current, load_mixed=True)
+        for gap in gaps:
+            if gap.get("read_error") and gap["dataset"] not in report["datasets"]:
+                error = f"fundamentals_read_error:{gap['dataset']}:{gap['read_error']}"
+                if error not in errors:
+                    errors.append(error)
         cov_reason = format_fundamental_coverage_reason(gaps)
 
         if other_unserved and cov_reason:
@@ -335,6 +340,7 @@ def run_probe(
             "reason": reason,
         })
 
+    report["source_refs"] = list(market.get("source_refs") or [])
     report["summary"] = {
         "gate_ready_total": gate_ready_total,
         "fundamental_cards": fundamental_cards,
