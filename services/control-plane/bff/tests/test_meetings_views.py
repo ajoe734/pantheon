@@ -1594,6 +1594,7 @@ def test_closed_round_readback(consultation_meetings_stack, round_meeting, monke
     tid = row["ticket_id"]
     if resumed:
         m["wait_state"]["status"] = "resumed"
+        m["prior_actions"] = [dict(row, meeting_id=mid, state="submitted", revision=1)]
     ticket = dict(row, meeting_id=mid, owner=row["assignee"], state="submitted" if resumed else "open",
                   revision=int(resumed), evidence_refs=[{"item_id": "facts:private", "excerpt": "hidden"},
                                                        {"tenant_id": "other", "excerpt": "foreign"}])
@@ -1637,6 +1638,31 @@ def test_closed_round_readback(consultation_meetings_stack, round_meeting, monke
     proxy = workflow_executor._HttpMeetingStoreProxy(object(), mid, "trace")
     assert proxy.get_meeting(mid)["in_round_actions"] == [row]
     assert store.get_meeting(mid) == before
+
+
+def test_resumed_wait_on_existing_ticket_stays_prior_work(consultation_meetings_stack, round_meeting, monkeypatch):
+    from services.consultation import meeting_outputs
+
+    bff, store, _, _ = consultation_meetings_stack
+    m = round_meeting
+    m.pop("in_round_actions")
+    tid = "rt-action-older"
+    m["wait_state"].update(status="resumed", ticket_id=tid)
+    prior = dict(action_id=tid, ticket_id=tid, meeting_id="mtg-earlier", state="submitted", revision=1)
+    m["prior_actions"] = [prior]
+    store.put_meeting(m)
+    calls = []
+
+    def read(tenant, ticket_id):
+        calls.append((tenant, ticket_id))
+        return {"status": "ok", "ticket": prior}
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", read)
+    detail = bff.get("/bff/management/meetings/" + m["meeting_id"], headers=make_headers()).json()
+    assert calls == [("tenant-a", tid)]
+    assert not detail.get("in_round_actions") and not detail.get("wait_state")
+    action, = detail["prior_actions"]
+    assert (action["meeting_id"], action["ticket_id"]) == ("mtg-earlier", tid)
 
 
 @pytest.mark.parametrize("change", [

@@ -17,6 +17,7 @@ import urllib.parse
 import pytest
 
 from services.consultation import meeting_outputs as mo
+from services.consultation.tests.test_persona_meetings import stack  # noqa: F401
 from services.research.tests.test_meeting_action_tickets import (  # noqa: F401  (world is a pytest fixture)
     URL, advance, assignment, command, create, headers, note, world, legacy_internal_request,
 )
@@ -4063,3 +4064,69 @@ def test_closed_round_original_joins_next_meeting_without_redispatch(world, tmp_
     summary, errors = check_ticket(row, ticket, result, (TENANT, "MT-1", SERIES["subject_ref"]), None, unavailable)
     assert not errors and not unavailable
     assert not summary["submitted"] and not summary["accepted"]
+
+
+def test_new_round_ticket_returned_before_close_preserves_executor_snapshot(world, monkeypatch, request):
+    from dataclasses import replace
+    from services.consultation import workflow_executor
+    from services.consultation.tests import test_persona_meetings as cases
+
+    monkeypatch.setattr(cases, "TENANT", TENANT)
+    ctx = request.getfixturevalue("stack")
+    transport, calls = _bridge(world[1])
+    send = mo._action_request
+
+    def research(*args, **kwargs):
+        kwargs["transport"] = transport
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", research)
+    obtain = cases.HttpContributionProvider.obtain
+
+    def ask_human(self, *, request, **kwargs):
+        reply = obtain(self, request=request, **kwargs)
+        meeting = request.get("meeting") or {}
+        if (meeting.get("round") != 2 or meeting.get("phase") == "synthesis"
+                or request["participant"]["persona_id"] != "persona-alpha"):
+            return reply
+        wait = _adopted("compare", "operator", "human", source_refs=["facts:mt1:base"],
+                        human_requirement="Supply licensed data", wait_seconds=600)
+        decision = dict(decision="wait_for_evidence", reason="Need a comparison", wait_for=wait)
+        return replace(reply, event_content=dict(reply.event_content or {}, chair_decision=decision))
+
+    monkeypatch.setattr(cases.HttpContributionProvider, "obtain", ask_human)
+    app = cases.consultation_main
+    mid = cases._open_chair_timing_meeting(ctx, new_evidence=[])
+    assert cases._tick(ctx)["waiting"] == 1
+    tid = app.store.get_meeting(mid)["wait_state"]["ticket_id"]
+    original = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    submitted = advance(command(world, original, "submit", actor="staff", roles=("operator",),
+                                evidence_note={"title": "Comparison", "body": "A had two samples, B had one."}))
+    assert submitted["revision"] == 1 and app.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid)
+    assert cases._tick(ctx)["completed"] == 1
+    stored = copy.deepcopy(app.store.get_meeting(mid))
+    assert stored["status"] == "closed" and stored["wait_state"]["status"] == "resumed"
+    snapshot, = stored["prior_actions"]
+    assert (snapshot["meeting_id"], snapshot["ticket_id"], snapshot["revision"]) == (mid, tid, 1)
+    assert calls.count(("POST", URL)) == 1
+    calls.clear()
+    detail = ctx["client"].get_meeting(mid)
+    assert calls == [("GET", f"{URL}/{tid}")]
+    assert not detail["actions"] and not detail["prior_actions"] and not detail["synthesis"]["actions"]
+    row, = detail["in_round_actions"]
+    assert row["ticket_id"] == tid and row["state"] == "open"
+    assert row["live_owner_status"]["ticket"]["state"] == "submitted"
+    assert app.store.get_meeting(mid) == stored
+    # Replay the executor's HTTP load/sync after close. The submitted revision
+    # is still needed to retry a chair review and must survive the round trip.
+    proxy = workflow_executor._HttpMeetingStoreProxy(ctx["cfg"], mid, "retry")
+    retry = proxy.get_meeting(mid)
+    assert retry["prior_actions"] == [snapshot]
+    proxy.put_meeting(retry)
+    after = app.store.get_meeting(mid)
+    for key in ("prior_actions", "in_round_actions", "synthesis"):
+        assert after[key] == stored[key]
+    page = mo.read_meeting_actions(dict(tenant_id=TENANT, meeting_id="mtg-next", meeting_series=stored["meeting_series"]))
+    prior, = page["items"]
+    assert (prior["ticket_id"], prior["state"], prior["revision"]) == (tid, "submitted", 1)
+    assert all(method == "GET" for method, _ in calls)
