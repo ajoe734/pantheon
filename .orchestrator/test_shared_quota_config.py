@@ -379,16 +379,16 @@ class SharedQuotaConfigTests(unittest.TestCase):
         policy = config["worker_reassignment"]
         policy["reviewer_fallbacks"] = {"Codex": ["Codex", "Codex2", "Unknown", "PiAstra"]}
         self.assertIsNone(pair(config))
-        policy["reviewer_fallbacks"]["Codex"].append("Claude2")
-        self.assertEqual(pair(config), ("Codex", "Claude2"))
-        account = supervisor.agent_account_id(config, "claude2")
+        policy["reviewer_fallbacks"]["Codex"].append("Antigravity2")
+        self.assertEqual(pair(config), ("Codex", "Antigravity2"))
+        account = supervisor.agent_account_id(config, "antigravity2")
         limits = config["ready_dispatcher"]["max_concurrent_per_account"]
         with mock.patch.dict(limits, {account: 0}):
             self.assertIsNone(pair(config))
-        config["agents"]["claude2"]["max_parallel"] = 0
+        config["agents"]["antigravity2"]["max_parallel"] = 0
         self.assertIsNone(pair(config))
-        policy["reviewer_fallbacks"]["Codex"].append("Claude")
-        del config["providers"]["claude"]
+        policy["reviewer_fallbacks"]["Codex"].append("Antigravity")
+        del config["providers"]["antigravity"]
         self.assertIsNone(pair(config))
 
     def test_lost_owner_capacity_and_ready_pair_priority(self):
@@ -420,9 +420,8 @@ class SharedQuotaConfigTests(unittest.TestCase):
         policy["owner_fallbacks"] = {"Claude2": ["Codex", "Antigravity"]}
         # Isolate the deferred-vs-ready comparison by keeping Antigravity out
         # of Codex/Codex2 reviewer fallback chains here (transitive walk).
-        policy["reviewer_fallbacks"] = {"Codex": ["Claude", "Claude2"]}
-        policy["reviewer_fallbacks"]["Codex2"] = ["Claude", "Claude2"]
-        self.assertEqual(pair(state), ("Codex", "Claude"))
+        policy["reviewer_fallbacks"] = {"Codex": ["Antigravity2"], "Codex2": ["Antigravity2"]}
+        self.assertEqual(pair(state), ("Codex", "Antigravity2"))
         fresh = self.healthy(("antigravity",))["delivery_health"]
         for bucket in ("accounts", "endpoints"):
             state["delivery_health"][bucket].update(fresh[bucket])
@@ -486,16 +485,16 @@ class SharedQuotaConfigTests(unittest.TestCase):
         # Codex authored only the resolution. Skipping the merge would
         # also lose the owner from the frozen head's author set.
         self._assert_reviewer_replaced_after_refresh(
-            "Claude2", "LLM-Agent: Codex\nTask-ID: TASK-1\nReviewer: Claude")
+            "Claude2", "LLM-Agent: Codex\nTask-ID: TASK-1\nReviewer: Antigravity2")
 
     def _assert_reviewer_replaced_after_refresh(self, first_author, conflict_trailers=None):
         harness, state, task = self._lost_owner_replay()
-        binding = self.push(first_author, "Claude")
+        binding = self.push(first_author, "Antigravity2")
         self._refresh_dev(binding, conflict_trailers=conflict_trailers)
-        task.update(owner="Codex", reviewer="Claude", generation=2, status="review",
+        task.update(owner="Codex", reviewer="Antigravity2", generation=2, status="review",
                     delivery_binding=binding)
         supervisor.write_status(self.config, {"tasks": [task]}, source="test-review-refresh")
-        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity"]}
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Antigravity2": ["Antigravity"]}
         fresh = self.healthy(("antigravity",))["delivery_health"]
         for bucket in ("accounts", "endpoints"):
             state["delivery_health"][bucket].update(fresh[bucket])
@@ -532,13 +531,21 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertEqual(supervisor.worker_recovery_assignment_pair(
             self.config, state, {"tasks": [task]}, task, receipt), ("Codex", "Antigravity"))
 
+    def _push_recovery_head(self):
+        # Claude2 wrote the source and Codex can take over. Keep deferred
+        # review in a third family even on dev builds excluding only exact authors.
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {
+            "Codex": ["Antigravity", "Antigravity2"],
+        }
+        return self.push("Claude2", "Codex")
+
     def _reopened_owner_replay(self, previous=None, *, refresh=False, extra_change=False):
         harness, state, task = self._lost_owner_replay()
         state["workers"].clear()
         source, push = self.source, self.push
         if previous:
             push(previous, "Codex")
-        original = push("Claude2", "Codex")
+        original = self._push_recovery_head()
         if refresh:
             self._refresh_dev(original, extra_change=extra_change)
         task.update(status="review", generation=3, delivery_binding=original,
@@ -570,7 +577,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         state, _, _, _, _, _ = self._reopened_owner_replay(refresh=True)
         self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
         task = supervisor.load_status(self.config)["tasks"][0]
-        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Claude"))
+        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Antigravity"))
 
     def test_reopened_owner_rejects_modified_dev_refresh(self):
         state, status, _, _, _, audit = self._reopened_owner_replay(refresh=True, extra_change=True)
@@ -584,7 +591,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
         latest = supervisor.load_status(self.config)
         task = latest["tasks"][0]
         self.assertEqual((task["owner"], task["reviewer"], task["generation"]),
-                         ("Codex", "Claude", 4))
+                         ("Codex", "Antigravity", 4))
         self.assertIn("Fix rejected source", task["next"])
         self.assertNotIn("review_requeue_intent", task)
         self.assertEqual(task["worker_recovery"], status["tasks"][0]["worker_recovery"])
@@ -691,11 +698,15 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertEqual((task["owner"], task["reviewer"]), ("Antigravity", "Codex"))
 
     def test_reopened_owner_prefers_ready_independent_reviewer(self):
-        state, _, _, _, _, _ = self._reopened_owner_replay(previous="Antigravity2")
+        state, status, _, _, original, _ = self._reopened_owner_replay(previous="Claude")
+        self.assertEqual(supervisor._task_source_authors(self.config, status["tasks"][0], original),
+                         {"Claude", "Claude2"})
         policy = self.config["worker_reassignment"]
         policy["owner_fallbacks"] = {"Claude2": ["Codex"]}
         policy["reviewer_fallbacks"] = {"Codex": ["Claude", "Antigravity2", "Antigravity"]}
-        fresh = self.healthy(("antigravity", "antigravity2"))["delivery_health"]
+        # Claude is ready but authored the earlier commit. Antigravity2
+        # is independent but still exhausted. Only Antigravity is both.
+        fresh = self.healthy(("claude", "antigravity"))["delivery_health"]
         for bucket in ("accounts", "endpoints"):
             state["delivery_health"][bucket].update(fresh[bucket])
         self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
@@ -723,6 +734,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertEqual(supervisor.load_status(self.config), status)
         # With the real config, both prior authors (Claude, Claude2) remain
         # excluded while non-author Antigravity is chosen as deferred reviewer.
+        del self.config["worker_reassignment"]["reviewer_fallbacks"]
         self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
         task = supervisor.load_status(self.config)["tasks"][0]
         self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Antigravity"))
@@ -768,9 +780,13 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
         latest = supervisor.load_status(self.config)
         task = latest["tasks"][0]
-        task.update(status="review", delivery_binding=push("Codex", "Claude"))
+        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Antigravity"))
+        task.update(status="review", delivery_binding=push("Codex", "Antigravity"))
         task.pop("github_review_bridge")
         supervisor.write_status(self.config, latest, source="test-new-review")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {
+            "Antigravity": ["Claude2", "Codex2", "Antigravity2"],
+        }
         fresh = self.healthy(("claude2",))["delivery_health"]
         for bucket in ("accounts", "endpoints"):
             state["delivery_health"][bucket].update(fresh[bucket])
@@ -779,14 +795,13 @@ class SharedQuotaConfigTests(unittest.TestCase):
         # Even if every other family is terminal, no exception for the
         # replacement's sibling. A ready independent non-author can take it.
         self.fail_quota(state, supervisor.delivery_lane_for_agent(self.config, "claude2"))
-        self.config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity"]}
-        for lane in ("codex2", "antigravity"):
+        for lane in ("codex2", "antigravity2"):
             fresh = self.healthy((lane,))["delivery_health"]
             for bucket in ("accounts", "endpoints"):
                 state["delivery_health"][bucket].update(fresh[bucket])
             self.assertEqual(supervisor.reconcile_unavailable_assignments(self.config, state),
-                             lane == "antigravity")
-        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["reviewer"], "Antigravity")
+                             lane == "antigravity2")
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["reviewer"], "Antigravity2")
 
     def test_lost_owner_resumes_once_before_independent_review(self):
         harness, state, task = self._lost_owner_replay()
@@ -799,7 +814,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             return harness._drain_status_outbox(config)
 
         source, push = self.source, self.push
-        original = push("Claude2", "Codex")
+        original = self._push_recovery_head()
         self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, task), ("Claude2", "Codex"))
         with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
             self.assertTrue(supervisor.recover_lost_worker_lease(
@@ -811,7 +826,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             self.assertEqual(receipts[receipt_id]["status"], "reassigned")
             task = latest["tasks"][0]
             self.assertEqual((task["owner"], task["reviewer"], task["generation"]),
-                             ("Codex", "Claude", 3))
+                             ("Codex", "Antigravity", 3))
             self.assertFalse(supervisor.worker_matches_current_task_generation(worker, task))
             for _ in range(2):
                 supervisor.reconcile_pending_worker_recoveries(self.config, state)
@@ -856,6 +871,10 @@ class SharedQuotaConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Reviewer: Codex"):
                 ai_status.command_handoff(latest, args)
             changed = push("Codex", task["reviewer"])
+            authors = supervisor._task_source_authors(self.config, task, changed)
+            self.assertEqual(authors, {"Claude2", "Codex"})
+            self.assertNotIn(supervisor.agent_family(task["reviewer"]),
+                             {supervisor.agent_family(author) for author in authors})
             self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, task),
                              ("Codex", task["reviewer"]))
             preflight.return_value = {"delivery_binding": changed}
@@ -876,13 +895,13 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertEqual(plan()["events"], [])
         self.now += timedelta(minutes=6)
         self.assertEqual(plan()["events"], [])
-        endpoint = supervisor.delivery_lane_for_agent(self.config, "claude").endpoints[0]
+        endpoint = supervisor.delivery_lane_for_agent(self.config, "antigravity").endpoints[0]
         state["delivery_health"] = health.apply_probe(
             state["delivery_health"], endpoint_id=endpoint.endpoint_id, account_id=endpoint.account_id,
             probe={"source": "live", "ready": True}, observed_at=self.now)
         review = plan()
         self.assertEqual([(e["target_agent"], e["reason"]) for e in review["events"]],
-                         [("Claude", supervisor.REASON_REVIEW_READY)])
+                         [("Antigravity", supervisor.REASON_REVIEW_READY)])
         self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, review))
         self.assertFalse(supervisor.reserve_dispatch_plan(self.config, state, review))
         with (
@@ -896,7 +915,7 @@ class SharedQuotaConfigTests(unittest.TestCase):
             supervisor.process_queue(self.config, state)
         launch.assert_called_once()
         request = launch.call_args.args[2]
-        self.assertEqual((request.agent_id, request.reason), ("claude", supervisor.REASON_REVIEW_READY))
+        self.assertEqual((request.agent_id, request.reason), ("antigravity", supervisor.REASON_REVIEW_READY))
         self.assertEqual(request.metadata["task"]["delivery_binding"], changed)
 
     def test_canonical_recovery_holds_then_reserves_one_fallback(self):
@@ -975,11 +994,13 @@ class SharedQuotaConfigTests(unittest.TestCase):
         )
         roster = ("codex", "codex2", "claude", "claude2", "antigravity", "antigravity2")
 
-        def state_without(*exhausted):
+        def state_without(*exhausted, spare=None):
             state = self.healthy(roster)
-            # Mark all endpoints of codex/codex2 (covers codex1 and lupinchen)
-            # plus exhausted candidates as quota_terminal in runtime health only.
+            # Keep the other Codex account available only where it is the
+            # last independent reviewer. The lost incumbent stays terminal.
             for name in ("codex", "codex2", *exhausted):
+                if name == spare:
+                    continue
                 for endpoint in supervisor.delivery_lane_for_agent(self.config, name).endpoints:
                     state["delivery_health"] = health.apply_failure(
                         state["delivery_health"],
@@ -1018,18 +1039,21 @@ class SharedQuotaConfigTests(unittest.TestCase):
                         Codex=["Claude", "Claude2"], Codex2=["Claude", "Claude2"]
                     )
                     self.assertIsNone(pair(state, previous))
-                    # Prior order wins first for cross-family owners; AGY lanes
-                    # are tried in order only after Claude then Claude2.
+                    # Prior order wins first for cross-family owners.
+                    spare = "Codex2" if incumbent == "Codex" else "Codex"
                     self.assertEqual(pair(state_without(), owner="Antigravity"), ("Antigravity", "Claude"))
                     self.assertEqual(pair(state_without("claude"), owner="Antigravity"), ("Antigravity", "Claude2"))
                     self.assertEqual(
-                        pair(state_without("claude", "claude2"), owner="Antigravity"),
-                        ("Antigravity", "Antigravity2"),
+                        pair(state_without("claude", "claude2", spare=spare.lower()), owner="Antigravity"),
+                        ("Antigravity", spare),
                     )
                     # For a Claude2-authored task, cross-family AGY beats same-family Claude.
                     self.assertEqual(pair(state_without()), ("Claude2", "Antigravity"))
                     self.assertEqual(pair(state_without("claude", "antigravity")), ("Claude2", "Antigravity2"))
-                    self.assertEqual(pair(state_without("antigravity", "antigravity2")), ("Claude2", "Claude"))
+                    self.assertEqual(
+                        pair(state_without("antigravity", "antigravity2", spare=spare.lower())),
+                        ("Claude2", spare),
+                    )
                     # Exhausted candidates stay excluded; Claude2 never self-reviews.
                     self.assertIsNone(pair(state_without("claude", "antigravity", "antigravity2")))
                     # Zero-capacity or saturated AGY accounts stay excluded.

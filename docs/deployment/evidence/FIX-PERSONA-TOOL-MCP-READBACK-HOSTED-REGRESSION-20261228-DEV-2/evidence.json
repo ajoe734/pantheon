@@ -1,0 +1,52 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-2",
+  "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "base": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+  "implementation_commit": "c39223eb2d",
+  "source": {
+    "previous_delivery": "#9459 (c72c30fb32b57e3773be4d7823d2e16f54e4f9ba), already in base",
+    "parent_draft": "90060b4cacbd7c418ec10d4819f9f4185c2e899e, imported by the previous delivery; not re-applied"
+  },
+  "diagnostics": {
+    "surface": "503 body of GET /api/openclaw-adapter/agents/mcp/governed-servers adds server_id and shape when the reason is invalid_governed_mcp_server. The DEV-B probe appends both only when each is in its fixed set.",
+    "server_ids": ["pantheon-market-data-mcp", "pantheon-research-worker-gateway-mcp", "pantheon-research-authority-mcp"],
+    "shapes": ["entry_not_object", "command", "args", "entry_keys", "env_not_object", "broker_refs", "env_keys", "env_flag_values"],
+    "limits": "Only the first failing governed entry in config order, and its first mismatch in the order command, args, entry_keys, env_not_object, broker_refs, env_keys, env_flag_values, is reported. A second defect shows on the next readback.",
+    "behavior_changes": [
+      "An entry env carrying PANTHEON_PERSONA_MCP_PLUGIN_DIST with a non-default value is now reported as invalid_governed_mcp_server/env_keys instead of untrusted_persona_mcp_plugin_dist. It is still rejected with no write. The adapter's own untrusted dist setting keeps its reason.",
+      "The reconcile loop outcome and the POST ensure message now name GovernedMcpShapeError instead of RuntimeError for this failure."
+    ]
+  },
+  "reconcile_assessment": {
+    "safe_to_reconcile": [
+      "Current spec: fixed command and args, any subset of the server's own flags set to true, both unresolved broker references.",
+      "Flags-only form (first merged writer, #8629): the same without either reference."
+    ],
+    "new_reconcile_paths": "none",
+    "method": "Read the history of build_governed_mcp_server_entry. The merged writers found are #8629 (flags-only) and #9425 (current), and both were already accepted.",
+    "not_rebuildable": {
+      "entry_not_object": "No trusted writer produces it; nothing identifies what it was meant to register.",
+      "command_or_args": "A different launcher, path or mode has an unknown owner. Overwriting it would replace a launch setting that cannot be attributed to the adapter.",
+      "entry_keys_or_env_keys": "Rebuilding would silently delete settings the trusted spec does not define.",
+      "broker_refs": "A partial, literal, expanded, redacted or substituted reference means the raw value is not what the adapter writes. The reconciler cannot tell a resolved view from an intentional override.",
+      "env_flag_values": "Activation and approval come from the adapter environment; a different stored value has no trusted origin and is not normalized."
+    },
+    "unchanged_refusals": "Unreadable raw config, ambiguous published prefix, unmanaged entry preservation, deny-all recheck and rollback."
+  },
+  "verification": {
+    "environment": "Isolated venv under the worker TMPDIR, fictional fixtures only, no hosted access.",
+    "focused": "governed_mcp_registration, test_persona_tool_probes, adapter test_main: 281 passed, 35 subtests passed",
+    "adapter_suite": "services/openclaw-gateway-adapter: 938 passed, 15 skipped, 3 failed, 11 errors. The same 3 test names fail and the same 11 test names error on an unmodified export of the base; compiled plugin npm ci/build fails on this host.",
+    "persona_acceptance": "acceptance/test_persona_*.py: 518 passed",
+    "integrations_openclaw": "governed_mcp_registration 29, persona_agent_sync 76, persona_ooda_runtime 51, trading_persona_agent_adapter 11, persona_memory_bridge 6 passed. test_dev_gates.py fails collection (Postgres DSN requirement) and was not run.",
+    "related": "services/persona/test_tool_profile_revisions.py and scripts/test_openclaw_gateway_plugin_rollback_contract.py: 37 passed, 5 skipped",
+    "not_completed": "The non-persona acceptance tests exceeded the 480s bound and produced no terminal result; not counted as passed. None of them imports the changed modules (grep over acceptance/*.py)."
+  },
+  "runtime_budget": {
+    "trigger": "Existing on-demand GET and existing reconcile loop only. No new job, emitter or persistent writer.",
+    "hosted_added_records": 0,
+    "growth_bytes_per_day": 0
+  },
+  "manifest_sync_required": false,
+  "return_to_parent": "After independent review and merge, the parent task reads persona-tool-mcp-registration-readback on the exact hosted version and records the server_id and shape labels only. Hosted status is unverified."
+}
