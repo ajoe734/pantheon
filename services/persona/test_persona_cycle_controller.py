@@ -1804,6 +1804,43 @@ def test_unconfigured_or_failing_registry_never_blocks_or_invents_a_regime(syste
     assert packet["orient"]["regime_state_ref"] is None and packet["persona_cycle"]["failure_reason"] is None
 
 
+@pytest.mark.parametrize("failed_call,stage", [
+    (1, "evaluate"), (2, "active"), (3, "active"), (4, "market-state"),
+])
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionError])
+def test_observe_regime_transport_failure_discards_partial_records(failed_call, stage, error):
+    calls, receipts = [], []
+    requested, evaluated = "2026-12-24", "2026-12-23"
+    response = {"sets": [{"computed": True}], "evaluated_session": evaluated}
+
+    def transport(method, path, body):
+        calls.append((method, path))
+        if len(calls) == failed_call:
+            raise error(f"private {path} {body} Bearer secret")
+        if method == "POST":
+            return 200, response
+        return 200, {"regime_id": "partial", "window_end": evaluated, "state": "active"}
+
+    transport.last_request_id = "req-1"
+    out = regime_consumer.observe_regime(
+        transport, session=requested, strategy_ids=["momentum", "momentum", "carry/private"],
+        save_receipt=lambda rid, reply: receipts.append((rid, reply)))
+    assert calls == [
+        ("POST", "/api/registry/regime/evaluate"),
+        ("GET", "/api/registry/regime/strategies/momentum/active"),
+        ("GET", "/api/registry/regime/strategies/carry%2Fprivate/active"),
+        ("GET", f"/api/registry/regime/market-state/TW/{evaluated}"),
+    ][:failed_call]
+    assert receipts == ([] if failed_call == 1 else [("req-1", response)])
+    reason = (f"registry_unavailable:TimeoutError:{stage}" if error is TimeoutError
+              else "registry_unavailable:ConnectionError")
+    assert out == {
+        "status": "unavailable", "reason": reason, "requested_session": requested,
+        "session": requested if failed_call == 1 else evaluated, "records": {},
+        "regime_state_ref": None, "regime_tag": "", "macro": None, "market_state": None,
+    }
+
+
 def test_cycle_requests_macro_regime_shift_consultation_only_on_a_change(system, monkeypatch):
     controller, state, owner, _pool = system
     sequence = iter([("2026-11-12", "expansion"), ("2026-11-13", "slowdown"), ("2026-11-16", "slowdown")])
