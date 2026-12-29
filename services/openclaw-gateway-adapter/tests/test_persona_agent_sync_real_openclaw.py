@@ -326,9 +326,9 @@ def _one_time_existing_owner_worker_recovery(
             raise RecoveryRefusal(unavailable_reason, rolled_back=False) from exc
         return _validated_release_pair(raw_pair, invalid_reason=unavailable_reason)
 
-    if not provenance_verified:
+    if provenance_verified is not True:
         raise RecoveryRefusal("provenance_unverified")
-    if not code_digests_verified:
+    if code_digests_verified is not True:
         raise RecoveryRefusal("code_digests_unverified")
     expected_pair = _validated_release_pair(expected_release_pair, invalid_reason="release_pair_unavailable")
     if _read_release_pair("release_pair_unavailable") != expected_pair:
@@ -457,33 +457,20 @@ def _one_time_existing_owner_worker_recovery(
                 write_failure = "recovery_write_failed"
 
         if write_failure is not None:
-            try:
-                live_servers, _ = _parse_raw_openclaw_config(read_raw_config)
-                _validated_release_pair(get_release_pair(), invalid_reason="post_write_state_unknown")
-            except Exception as exc:  # noqa: BLE001
-                raise RecoveryRefusal("post_write_state_unknown", rolled_back=False) from exc
+            live_servers, _ = _verify_attributable_locked_state(
+                attributable_servers=(previous_servers, staged_servers),
+                read_error_reason="post_write_state_unknown",
+            )
             if live_servers == previous_servers:
                 raise RecoveryRefusal(write_failure, rolled_back=False)
             _guarded_rollback(write_failure, attributable_servers=(staged_servers,))
 
-        try:
-            staged_live, staged_agents = _parse_raw_openclaw_config(read_raw_config)
-            staged_pair = _validated_release_pair(get_release_pair(), invalid_reason="post_stage_readback_unavailable")
-        except Exception as exc:  # noqa: BLE001
-            raise RecoveryRefusal("post_stage_readback_unavailable", rolled_back=False) from exc
-        if (
-            staged_pair != expected_pair
-            or sync.governed_mcp_activation(env) != expected_active
-            or not _historical_all_flags_enabled(env)
-            or {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS} != expected
-            or _canonical_sha256(staged_agents) != pre_agents_sha256
-            or sync.deny_all_agent_violations(staged_agents) != []
-        ):
-            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+        staged_live, _ = _verify_attributable_locked_state(
+            attributable_servers=(previous_servers, staged_servers),
+            read_error_reason="post_stage_readback_unavailable",
+        )
         if staged_live == previous_servers:
             raise RecoveryRefusal("recovery_stage_readback_mismatch", rolled_back=False)
-        if staged_live != staged_servers:
-            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
         try:
             sync.checked_mcp_servers(staged_live)
         except Exception:  # noqa: BLE001
@@ -914,8 +901,32 @@ def _refusal_case_setup(case_name, env, sample):
     if case_name == "provenance_unverified":
         kwargs["provenance_verified"] = False
         expected_reason = "provenance_unverified"
+    elif case_name == "provenance_string_false":
+        kwargs["provenance_verified"] = "false"
+        expected_reason = "provenance_unverified"
+    elif case_name == "provenance_dict_false":
+        kwargs["provenance_verified"] = {"verified": False}
+        expected_reason = "provenance_unverified"
+    elif case_name == "provenance_string_true":
+        kwargs["provenance_verified"] = "true"
+        expected_reason = "provenance_unverified"
+    elif case_name == "provenance_int_one":
+        kwargs["provenance_verified"] = 1
+        expected_reason = "provenance_unverified"
     elif case_name == "code_digests_unverified":
         kwargs["code_digests_verified"] = False
+        expected_reason = "code_digests_unverified"
+    elif case_name == "code_digests_string_unknown":
+        kwargs["code_digests_verified"] = "unknown"
+        expected_reason = "code_digests_unverified"
+    elif case_name == "code_digests_dict_false":
+        kwargs["code_digests_verified"] = {"verified": False}
+        expected_reason = "code_digests_unverified"
+    elif case_name == "code_digests_string_true":
+        kwargs["code_digests_verified"] = "true"
+        expected_reason = "code_digests_unverified"
+    elif case_name == "code_digests_int_one":
+        kwargs["code_digests_verified"] = 1
         expected_reason = "code_digests_unverified"
     elif case_name == "release_pair_changed":
         kwargs["get_release_pair"] = lambda: {**pair, "backend": "be-moved"}
@@ -1034,7 +1045,15 @@ def _refusal_case_setup(case_name, env, sample):
 
 REFUSAL_CASES = (
     "provenance_unverified",
+    "provenance_string_false",
+    "provenance_dict_false",
+    "provenance_string_true",
+    "provenance_int_one",
     "code_digests_unverified",
+    "code_digests_string_unknown",
+    "code_digests_dict_false",
+    "code_digests_string_true",
+    "code_digests_int_one",
     "release_pair_changed",
     "concurrent_config_change",
     "extra_server_present",
@@ -1160,6 +1179,12 @@ POST_WRITE_FAULT_CASES = (
     "stage_write_timeout_without_mutation",
     "stage_write_timeout_after_mutation_rolls_back",
     "stage_write_timeout_after_mutation_with_foreign_server",
+    "stage_write_timeout_first_read_expected_then_staged",
+    "stage_write_timeout_first_read_expected_stays_expected",
+    "stage_write_timeout_first_read_agents_changed_then_restored",
+    "stage_write_timeout_first_read_release_pair_changed_then_restored",
+    "stage_write_timeout_first_read_activation_changed_then_restored",
+    "stage_write_timeout_stable_staged_then_foreign_before_rollback_set",
     "stage_write_oserror_without_mutation",
     "reconcile_write_timeout_after_mutation_rolls_back",
     "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes",
@@ -1226,7 +1251,26 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         read_calls += 1
         if fail_on_read is not None and read_calls == fail_on_read:
             raise OSError("injected_read_failure")
-        return cfg_path.read_text(encoding="utf-8")
+        text = cfg_path.read_text(encoding="utf-8")
+        if read_calls == 2:
+            if case_name == "stage_write_timeout_first_read_expected_then_staged":
+                _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(staged_servers)))
+            elif case_name == "stage_write_timeout_first_read_agents_changed_then_restored":
+                _mutate_cfg(lambda d: d["agents"].__setitem__("list", copy.deepcopy(agents)))
+            elif case_name == "stage_write_timeout_stable_staged_then_foreign_before_rollback_set":
+                _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+        elif read_calls == 3 and case_name == "stage_write_timeout_first_read_activation_changed_then_restored":
+            env["PERSONA_QUANTLIB_PRICING_ENABLED"] = "true"
+        return text
+
+    def get_release_pair():
+        snapshot = dict(live_pair)
+        if (
+            case_name == "stage_write_timeout_first_read_release_pair_changed_then_restored"
+            and snapshot["backend"] == "be-moved"
+        ):
+            live_pair["backend"] = pair["backend"]
+        return snapshot
 
     def on_set(call_index, args, _path, apply_write):
         if call_index == 1:
@@ -1250,6 +1294,29 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
             if case_name == "stage_write_timeout_after_mutation_with_foreign_server":
                 apply_write()
                 _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_first_read_expected_then_staged":
+                apply_write()
+                _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(expected_three)))
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_first_read_expected_stays_expected":
+                apply_write()
+                _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(expected_three)))
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_first_read_agents_changed_then_restored":
+                apply_write()
+                _mutate_cfg(lambda d: d["agents"]["list"].append(copy.deepcopy(concurrent_agent)))
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_first_read_release_pair_changed_then_restored":
+                apply_write()
+                live_pair["backend"] = "be-moved"
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_first_read_activation_changed_then_restored":
+                apply_write()
+                env["PERSONA_QUANTLIB_PRICING_ENABLED"] = "false"
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_stable_staged_then_foreign_before_rollback_set":
+                apply_write()
                 raise subprocess.TimeoutExpired(args, timeout=120)
             if case_name == "stage_write_oserror_without_mutation":
                 raise OSError("injected_write_oserror")
@@ -1361,6 +1428,12 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         "stage_write_timeout_without_mutation": ("recovery_write_timeout", False, 1, previous_servers, agents, 503),
         "stage_write_timeout_after_mutation_rolls_back": ("recovery_write_timeout", True, 2, previous_servers, agents, 503),
         "stage_write_timeout_after_mutation_with_foreign_server": ("rollback_skipped_concurrent_change", False, 1, {**staged_servers, "unmanaged-extra": foreign_entry}, agents, None),
+        "stage_write_timeout_first_read_expected_then_staged": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "stage_write_timeout_first_read_expected_stays_expected": ("rollback_skipped_concurrent_change", False, 1, expected_three, agents, 200),
+        "stage_write_timeout_first_read_agents_changed_then_restored": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "stage_write_timeout_first_read_release_pair_changed_then_restored": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "stage_write_timeout_first_read_activation_changed_then_restored": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "stage_write_timeout_stable_staged_then_foreign_before_rollback_set": ("rollback_skipped_concurrent_change", False, 1, {**staged_servers, "unmanaged-extra": foreign_entry}, agents, None),
         "stage_write_oserror_without_mutation": ("recovery_write_failed", False, 1, previous_servers, agents, 503),
         "reconcile_write_timeout_after_mutation_rolls_back": ("post_recovery_reconcile_failed", True, 3, previous_servers, agents, 503),
         "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes": ("rollback_failed", False, 2, staged_servers, agents, 200),
@@ -1386,7 +1459,7 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
             provenance_verified=True,
             code_digests_verified=True,
             expected_release_pair=pair,
-            get_release_pair=lambda: dict(live_pair),
+            get_release_pair=get_release_pair,
             pre_servers_sha256=pre_servers_sha,
             pre_agents_sha256=pre_agents_sha,
             reconcile_fn=reconcile_fn,
@@ -1394,6 +1467,16 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
 
     assert caught.value.rolled_back is exp_rolled_back
     assert len(write_log) == exp_writes
+    expected_read_calls = {
+        "stage_write_timeout_first_read_expected_then_staged": 2,
+        "stage_write_timeout_first_read_expected_stays_expected": 2,
+        "stage_write_timeout_first_read_agents_changed_then_restored": 2,
+        "stage_write_timeout_first_read_release_pair_changed_then_restored": 2,
+        "stage_write_timeout_first_read_activation_changed_then_restored": 2,
+        "stage_write_timeout_stable_staged_then_foreign_before_rollback_set": 3,
+    }
+    if case_name in expected_read_calls:
+        assert read_calls == expected_read_calls[case_name]
     final_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert final_doc["mcp"]["servers"] == exp_servers
     assert final_doc["agents"]["list"] == exp_agents
