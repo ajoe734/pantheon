@@ -27,6 +27,8 @@ def _write(root: Path, session: str, connector: str, rows: list[dict], name: str
     part.mkdir(parents=True, exist_ok=True)
     with (part / name).open("a", encoding="utf-8") as fh:
         for r in rows:
+            if r.get("date"):  # a dated stored row carries the provider's raw date
+                r = {"raw_row": {"Date": r["date"]}, **r}
             fh.write(json.dumps({"connector_id": connector, "metadata": {"date": r.get("date", session), "normalized_row": r}}) + "\n")
 
 

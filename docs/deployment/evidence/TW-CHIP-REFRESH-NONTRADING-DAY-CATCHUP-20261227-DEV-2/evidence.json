@@ -176,7 +176,7 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 167
+  "total_def_test_functions": 170
  },
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -244,5 +244,24 @@
   },
   "behaviour_change": "a stored run lacking any of this evidence is now judged incomplete and collected again",
   "changed_existing_tests": "no assertion changed; stored-run fixtures gained receipt source time, keyed generation and content_digest, freshness source_timestamp_status and SSF schema_hash"
+ },
+ "round_14": {
+  "reviewed_head": "41bc59cc62063eb6908c345abe1b5a4984b25ad9",
+  "fixes": {
+   "1": "a broker JSON body is empty only with an explicit empty list and no error or unknown field; backfill, whole-market and adapter share that reading, two filled containers yield no rows",
+   "2": "a previous margin row needs the same proof as readback: a provider raw date, or a valid chain where the raw rows state none",
+   "3": "every receipt of the run passes the keyed, run-file and run_date checks and agrees per partition generation; latest_receipt count and source time and latest_source_record status are judged by the shared verdict",
+   "4": "SSF readback resolves columns and raw_row levels as the writer does; chip raw dates include nested raw_row levels"
+  },
+  "behaviour_change": "a broker body with a non-success msg or unknown filled field is refused and retried",
+  "changed_existing_tests": "no assertion changed; fixtures gained latest_receipt.normalized_count and the raw date of dated stored margin rows",
+  "test_record": {
+   "scripts/test_dev_tw_market_refresh.py": "530 passed in 455.35s",
+   "source_ingestion_files": "23 files (broker, taiwan, tw, chip, taifex, controller worker): 1198 passed, 1 skipped in 343.79s",
+   "diagnostics_contract": "56 passed in 107.47s",
+   "deploy_nonprod_vm_selection": "95 passed, 1 skipped, 269 deselected in 195.50s",
+   "workflow": "110 passed in 284.00s",
+   "old_source_with_new_tests": "24 new or extended cases fail on 41bc59cc62"
+  }
  }
 }

@@ -3233,17 +3233,20 @@ def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequ
 
 
 def chip_raw_row_session(raw: Mapping[str, Any]) -> str:
-    """The one date a raw row or response header states ('' when none); conflicts raise, on write and readback."""
-    return _extract_strict_chip_raw_date(raw, connector_id="chip raw row", dataset="chip")
+    """The one date a raw row or response header states ('' when none); conflicts, also with its ``raw_row``
+    levels, raise on write and readback."""
+    return _extract_strict_chip_raw_date(_merge_nested_raw_row(raw), connector_id="chip raw row", dataset="chip")
 
 
 def ssf_raw_row_identity(row: Mapping[str, Any]) -> dict[str, str]:
-    """Identity of one raw SSF row, read with the same column aliases on write and readback.
+    """Identity of one raw SSF row, read with the same column aliases and ``raw_row`` rules on write and readback.
 
     Raises ``SourceEvidenceError`` on conflicting spellings of one field or a broken date; absent fields are ''.
     """
+    row = _merge_nested_raw_row(row)
     _refuse_conflicting_aliases("SSF raw row", row, _TAIFEX_SSF_COLUMN_ALIASES)
     return {
+        "session": _text(_first(row, "TradingSession", "交易時段")),
         "contract": _text(_first(row, "Contract", "契約代號")),
         "month": _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)")),
         "date": _extract_strict_chip_raw_date(row, connector_id="SSF raw row", dataset=TAIFEX_SSF_DATASET),

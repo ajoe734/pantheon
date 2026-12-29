@@ -425,6 +425,8 @@ def test_ssf_empty_set_refuses_raw_contract_evidence(key, value):
 @pytest.mark.parametrize("raw,refused", [
     ({}, True),
     ({"payload_raw_dates": {"Date": "1151223"}}, False),
+    ({"session_chain": None}, True),  # dated, no raw date, no chain: the readback refuses it too
+    ({"session_chain": None, "raw_row": {"Date": "1151223"}}, False),
 ])
 def test_invalid_stored_chain_cannot_anchor_the_next_margin_session(tmp_path, raw, refused):
     cid = "tw-official-twse-margin-balances"

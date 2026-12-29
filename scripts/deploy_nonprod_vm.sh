@@ -2226,7 +2226,7 @@ if connector_id == "tw-taifex-futures-options-chip":
    raise SystemExit(_scope_error)
 if chip_verdict is not None and chip_verdict.status in {"published", "published_early"}:
  _stored = receipt["normalized_count"] if "normalized_count" in receipt else latest_receipt.get("normalized_count")
- _storage_error = chip_receipt_storage_error(connector_id, expected_dataset, receipts, run_id, chip_verdict.provider_session, _stored, record_metadata, freshness.get("latest_run"), freshness)
+ _storage_error = chip_receipt_storage_error(connector_id, expected_dataset, receipts, run_id, chip_verdict.provider_session, _stored, record_metadata, freshness.get("latest_run"), freshness, latest_record)
  if _storage_error:
   raise SystemExit(_storage_error)
 projection = load(projection_path)
@@ -3454,7 +3454,7 @@ if connector_id in CHIP_CONNECTORS:
     stored_receipts = json.loads(r.read().decode("utf-8"))["receipts"]
   except Exception:
    emit("proceed", reason="coverage_readback_unavailable", **cd, session_date=str(session_date))
-  if chip_receipt_storage_error(connector_id, bounded_dataset, stored_receipts, run_id, record_session_date, stored, metadata, freshness.get("latest_run"), freshness):
+  if chip_receipt_storage_error(connector_id, bounded_dataset, stored_receipts, run_id, record_session_date, stored, metadata, freshness.get("latest_run"), freshness, latest_record):
    emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
  if connector_id == "tw-finmind-broker-daily-report":
   records_path = os.environ.get("FINMIND_SOURCE_RECORDS_PATH", "").strip()

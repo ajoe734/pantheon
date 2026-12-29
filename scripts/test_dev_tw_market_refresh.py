@@ -4171,7 +4171,8 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
             if 'dataset' in meta_patch:
                 latest['provenance']['dataset'] = meta_patch['dataset']
             readback = {'connectors': [{'connector_id': cid, 'freshness': {
-                'latest_receipt': {'ingest_run_id': 'chip-run'}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
+                'latest_receipt': {'ingest_run_id': 'chip-run', 'normalized_count': 1000},
+                'source_timestamp_status': 'valid', 'status': 'fresh'},
                 'latest_source_record': latest}]}
             day = str(latest['metadata'].get('date') or default_date)
             if cid not in ('tw-official-twse-margin-balances', 'tw-taifex-futures-options-chip'):
@@ -10624,7 +10625,8 @@ def test_r11_outer_and_inner_taifex_dates_must_agree(target: str) -> None:
 
 @pytest.mark.parametrize("fault", [
     "none", "schema_hash", "freshness_time", "receipt_time", "latest_failed", "earlier_failed", "no_generation",
-    "no_digest", "omitted_failure",
+    "no_digest", "omitted_failure", "latest_no_count", "latest_time", "record_failed", "earlier_keyed_counts",
+    "earlier_keyed_partition", "earlier_keyed_preserved", "earlier_keyed_no_digest", "earlier_keyed_disagrees",
 ])
 def test_r13_terminal_and_preflight_judge_stored_evidence_alike(tmp_path: Path, monkeypatch, fault: str) -> None:
     monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
@@ -10650,6 +10652,26 @@ def test_r13_terminal_and_preflight_judge_stored_evidence_alike(tmp_path: Path, 
             stored["keyed_receipts"][0].pop("content_digest")
         elif fault == "omitted_failure":
             stored["keyed_receipts_omitted"] = {"preserved": 1}
+        elif fault == "latest_no_count":
+            freshness["latest_receipt"].pop("normalized_count")
+        elif fault == "latest_time":
+            freshness["latest_receipt"]["source_timestamp_status"] = "invalid"
+        elif fault == "record_failed":
+            connector["latest_source_record"]["status"] = "failed"
+        elif fault.startswith("earlier_keyed"):
+            earlier = json.loads(json.dumps(receipts[0]))
+            said = earlier["storage_refs"]["keyed_receipts"][0]
+            if fault == "earlier_keyed_counts":
+                said.update(stored_row_count=0, run_key_count=0)
+            elif fault == "earlier_keyed_partition":
+                said["partition"] = "2026-12-23"
+            elif fault == "earlier_keyed_preserved":
+                said["status"] = "preserved"
+            elif fault == "earlier_keyed_no_digest":
+                said.pop("content_digest")
+            else:
+                said["content_digest"] = "another-content"
+            receipts.insert(0, earlier)
 
     proc, preflight, _ = _r8_store_and_replay(
         tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
@@ -10657,3 +10679,53 @@ def test_r13_terminal_and_preflight_judge_stored_evidence_alike(tmp_path: Path, 
     accepted = fault == "none"
     assert (proc.returncode == 0) is accepted, proc.stderr
     assert (preflight["status"] == "skipped") is accepted, preflight
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "trading_session", "tradingsession", "market_nested_date", "margin_nested_identity",
+])
+def test_r14_ssf_readback_reads_raw_columns_like_the_writer(tmp_path: Path, monkeypatch, fault: str) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    if fault in ("trading_session", "tradingsession"):
+        payload["DailyMarketReportFut"] = [
+            {(fault if key == "TradingSession" else key): value for key, value in row.items()}
+            for row in payload["DailyMarketReportFut"]]
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            if fault == "market_nested_date" and "raw_market_row" in holder:
+                holder["raw_market_row"]["raw_row"] = {"Date": "20261223"}
+            elif fault == "margin_nested_identity" and "raw_margin_row" in holder:
+                holder["raw_margin_row"]["raw_row"] = {"Contract": "CCF", "UnderlyingSecurityCode": "2330"}
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols=",".join(f"{2000 + i}.TW" for i in range(21)), tamper=change)
+    accepted = fault in ("none", "trading_session", "tradingsession")
+    assert (proc.returncode == 0) is accepted, proc.stderr
+    assert (preflight["status"] == "skipped") is accepted, preflight
+
+
+@pytest.mark.parametrize("cid", [
+    "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow", "tw-taifex-tx-daily",
+])
+def test_r14_nested_raw_row_date_must_be_the_stored_session(tmp_path: Path, monkeypatch, cid: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def change(meta: dict, stored: dict) -> None:
+        raw = meta["normalized_row"]["raw_row"]
+        raw["raw_row"] = {**(raw.get("raw_row") or {}), "raw_row": {"Date": "20261223"}}
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert (preflight["status"], preflight["reason"]) == ("proceed", "coverage_incomplete"), preflight

@@ -730,3 +730,37 @@ def test_only_a_truly_empty_envelope_is_an_attempted_symbol(tmp_path, payload, d
 
     result = run(tmp_path, Empty(), {"1101", "1102", "2330"})
     assert result["symbols_pending"] == (0 if done else 1)
+
+
+def test_r14_error_body_leaves_the_symbol_pending_and_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
+    now, symbols = datetime(2026, 12, 26, 12, 25, tzinfo=timezone.utc), {str(2000 + i) for i in range(1001)}
+    clock = Clock()
+
+    class Errored(_RawBody):
+        def _get_raw(self, url, *, token, max_bytes=None):
+            raw, meta = super()._get_raw(url, token=token, max_bytes=max_bytes)
+            if "data_id=2000&" in url:
+                raw = json.dumps({"status": 200, "error": "upstream unavailable"}).encode()
+            return raw, meta
+
+    def collect(fetcher):
+        return fbb.run_whole_market_session(
+            market_data_root=tmp_path, trade_date="2026-12-24", fetcher=fetcher, expected_symbols=symbols,
+            now=lambda: now, monotonic=clock.monotonic, sleep=clock.sleep, max_wall_seconds=2400)
+
+    result = collect(Errored(None))
+    again = Errored(None)
+    second = collect(again)
+    assert result["status"] != "complete" and result["symbols_pending"] == 1, result
+    assert second["status"] != "already_complete" and again.calls > 0, second
+    assert not fbb.verify_whole_market_session(tmp_path, "2026-12-24", expected_symbols=symbols)["passed"]
+
+
+def test_r14_adapter_refuses_two_filled_containers():
+    rows = [{"date": "2026-12-24", "stock_id": "2330", "securities_trader": "a", "buy": 1000, "sell": 0}]
+    other = [{**rows[0], "date": "2026-12-23", "stock_id": "9999"}]
+    adapter = fm.FinMindTaiwanBrokerDailyReportAdapter()
+    kwargs = {"symbol": "2330", "trade_date": "2026-12-24"}
+    assert adapter.records_from_daily_report_payload({"status": 200, "data": rows}, **kwargs)
+    assert not adapter.records_from_daily_report_payload({"status": 200, "data": rows, "items": other}, **kwargs)

@@ -1173,7 +1173,7 @@ def _ssf_raw_rows_error(row, meta, day):
                 got = ssf_raw_row_identity(raw)
             except ValueError as exc:
                 return f"raw row refused: {exc}"
-            if market and str(raw.get("TradingSession") or raw.get("交易時段") or "").strip() != "一般":
+            if market and got["session"] != "一般":
                 return "raw market row is not a regular-session row"
             if (got["contract"] != contract or got["month"] not in ((month,) if market else ("", month))
                     or got["date"] not in ((day,) if market else ("", day))
@@ -1216,20 +1216,50 @@ def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str |
     return None if ok else bad
 
 
-def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None, freshness=None):
-    # What the run really stored: its own successful receipt, the keyed writer's proof and run/partition/date/count refs.
+def _keyed_receipt_error(refs, dataset, run_id, day, count, content):
+    """One receipt's keyed-writer proof; ``content`` carries what each partition generation held across receipts."""
+    # No refusal is not proof: the writer must say this run's rows are in this partition, and the partition
+    # must be able to hold them (a shared partition may hold more).
+    said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
+    here = [r for r in said if r.get("partition") == day]
+    # Entries dropped by the receipt size bound carry only a status count: a dropped failure still counts, and a
+    # single-session dataset has no second partition to drop.
+    omitted = refs.get("keyed_receipts_omitted")
+    if omitted is not None and (
+            not isinstance(omitted, dict) or set(omitted) - {"written", "unchanged"}
+            or (omitted and dataset not in MULTI_SESSION_CHIP_DATASETS)):
+        return f"keyed receipts omitted {omitted!r} leave the write unproven"
+    # One writer answer per partition: a repeated one contradicts the other, whatever it claims.
+    if (not here or type(count) is not int or len({r.get("partition") for r in said}) != len(said)
+            or (dataset not in MULTI_SESSION_CHIP_DATASETS and len(here) != len(said))
+            or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id
+                   or type(r.get("generation")) is not int or r["generation"] < 1
+                   or not str(r.get("content_digest") or "").strip() for r in said)
+            or any(r.get("run_key_count") != count or type(r.get("stored_row_count")) is not int
+                   or r["stored_row_count"] < count for r in here)):
+        return f"keyed store does not prove {count} rows in partition {day}: {said!r}"
+    for r in said:
+        held = (r["content_digest"], r.get("stored_row_count"), r.get("run_key_count"))
+        if content.setdefault((r.get("partition"), r["generation"]), held) != held:
+            return f"receipts disagree on partition {r.get('partition')} generation {r['generation']}"
+    return None
+
+
+def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None,
+                               freshness=None, record=None):
+    # What the run really stored: its own successful receipts, the keyed writer's proof and run/partition/date/count
+    # refs. Preflight and terminal share this verdict; receipt order never decides it.
     from .daily_bars_store import KEYED_DATASETS
     from .market_data_storage import keyed_datasets_write_mode
 
     ssf = connector_id == "tw-taifex-futures-options-chip"
     e = lambda msg: f"{connector_id} storage evidence for run {run_id!r}: {msg}"
     found = [r for r in receipts or () if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == connector_id]
-    refs = found[-1].get("storage_refs") if found else None
-    if not isinstance(refs, dict) or not refs:
+    if not found or any(not isinstance(r.get("storage_refs"), dict) or not r["storage_refs"] for r in found):
         return e("receipt has no storage manifest")
     # Every receipt of the run must agree: a later success does not erase a failure or a different count.
     for receipt in found:
-        manifest = receipt.get("storage_refs") if isinstance(receipt.get("storage_refs"), dict) else {}
+        manifest = receipt["storage_refs"]
         refused = [r for r in manifest.get("keyed_rejections") or ()
                    if not isinstance(r, dict) or r.get("dataset") == dataset]
         if refused:
@@ -1242,14 +1272,20 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         if manifest.get("ingest_run_id") != run_id or receipt.get("normalized_count") != count:
             return e(f"manifest run={manifest.get('ingest_run_id')!r} receipt count="
                      f"{receipt.get('normalized_count')!r} != {count!r}")
+    if record is not None and record.get("status") not in (None, "", "normalized", "valid"):
+        return e(f"latest_source_record status={record.get('status')!r}")
     if freshness is not None:
         state = freshness if isinstance(freshness, dict) else {}
         latest = state.get("latest_receipt") if isinstance(state.get("latest_receipt"), dict) else {}
         if state.get("source_timestamp_status") != "valid":
             return e(f"freshness source_timestamp_status={state.get('source_timestamp_status')!r} != 'valid'")
         if (latest.get("ingest_run_id") != run_id or latest.get("status") not in (None, "", "completed")
-                or latest.get("typed_failure") is not None):
-            return e(f"latest_receipt {latest.get('ingest_run_id')!r}/{latest.get('status')!r} is not this successful run")
+                or latest.get("typed_failure") is not None
+                or latest.get("source_timestamp_status") not in (None, "valid")
+                or type(latest.get("normalized_count")) is not int or latest["normalized_count"] != count):
+            return e(f"latest_receipt {latest.get('ingest_run_id')!r}/{latest.get('status')!r}/"
+                     f"{latest.get('normalized_count')!r}/{latest.get('source_timestamp_status')!r} "
+                     "is not this successful run")
     run = latest_run if isinstance(latest_run, dict) else {}
     if run.get("ingest_run_id") != run_id or run.get("normalized_count") != count or run.get("status") != "completed":
         return e(f"latest_run {run.get('ingest_run_id')!r}/{run.get('normalized_count')!r}/{run.get('status')!r} disagrees")
@@ -1260,26 +1296,11 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     day = str(session)[:10]
     mode = keyed_datasets_write_mode()
     if mode != "run_files" and dataset in KEYED_DATASETS:
-        # No refusal is not proof: the writer must say this run's rows are in this partition, and the partition
-        # must be able to hold them (a shared partition may hold more).
-        said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
-        here = [r for r in said if r.get("partition") == day]
-        # Entries dropped by the receipt size bound carry only a status count: a dropped failure still counts, and a
-        # single-session dataset has no second partition to drop.
-        omitted = refs.get("keyed_receipts_omitted")
-        if omitted is not None and (
-                not isinstance(omitted, dict) or set(omitted) - {"written", "unchanged"}
-                or (omitted and dataset not in MULTI_SESSION_CHIP_DATASETS)):
-            return e(f"keyed receipts omitted {omitted!r} leave the write unproven")
-        # One writer answer per partition: a repeated one contradicts the other, whatever it claims.
-        if (not here or type(count) is not int or len({r.get("partition") for r in said}) != len(said)
-                or (dataset not in MULTI_SESSION_CHIP_DATASETS and len(here) != len(said))
-                or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id
-                       or type(r.get("generation")) is not int or r["generation"] < 1
-                       or not str(r.get("content_digest") or "").strip() for r in said)
-                or any(r.get("run_key_count") != count or type(r.get("stored_row_count")) is not int
-                       or r["stored_row_count"] < count for r in here)):
-            return e(f"keyed store does not prove {count} rows in partition {day}: {said!r}")
+        content: dict[tuple, tuple] = {}
+        for receipt in found:
+            problem = _keyed_receipt_error(receipt["storage_refs"], dataset, run_id, day, count, content)
+            if problem:
+                return e(problem)
     job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
     # A plain scheduled run of a single-endpoint source carries no session date: its job is absent or names only the
     # dataset. A fanout job (always the case for SSF) carries the schedule day, which is not the provider's data day:
@@ -1293,9 +1314,10 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             if not _is_chip_session_day(scheduled_day, governed_chip_session_day):
                 raise ValueError("closed")
             # A run cannot have been scheduled for a day after the one it finished on.
-            finished = str(found[-1].get("finished_at") or found[-1].get("created_at") or "").replace("Z", "+00:00")
-            if scheduled_day > datetime.fromisoformat(finished).astimezone(TAIPEI_TZ).date():
-                raise ValueError("future")
+            for receipt in found:
+                finished = str(receipt.get("finished_at") or receipt.get("created_at") or "").replace("Z", "+00:00")
+                if scheduled_day > datetime.fromisoformat(finished).astimezone(TAIPEI_TZ).date():
+                    raise ValueError("future")
         except ValueError:
             return e(f"ingest_job.run_date {job.get('run_date')!r} does not fit session {day} and its receipt time")
     if ssf and not (row.get("tombstone") or meta.get("tombstone")):
@@ -1321,7 +1343,12 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             return e(problem)
     if mode == "keyed_only" and dataset in KEYED_DATASETS:
         return None  # the keyed store is the only store of this dataset and was proven above
-    return _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, require_record_raw=ssf)
+    for receipt in found:
+        problem = _chip_run_file_error(
+            e, dataset, receipt["storage_refs"], run_id, day, count, meta, require_record_raw=ssf)
+        if problem:
+            return problem
+    return None
 
 
 def _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, *, require_record_raw):
@@ -1540,12 +1567,14 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
             if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                 continue
             symbol = _anchor_symbol(connector_id, meta, nrow, session)
-            # A chain the readback refuses cannot date the next batch; the provider's own raw date still can.
+            # The next batch is dated only by a row the readback would prove: the provider's own raw date, or a
+            # valid chain where the raw rows state no date at all.
             day = session.isoformat()
-            if any(
-                margin_session_chain_error(x["session_chain"], connector_id, day)
-                for x in (meta, nrow) if x.get("session_chain") is not None
-            ) and _raw_session_error(nrow, meta, day):
+            problem = _raw_session_error(nrow, meta, day)
+            chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
+            if problem and not (
+                    chains and problem.startswith("raw provider dates []")
+                    and not any(margin_session_chain_error(c, connector_id, day) for c in chains)):
                 unproven.add(symbol)
                 continue
             out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
@@ -1555,7 +1584,7 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
         if unproven - set(out):
             raise ChipSessionUndecidable(
                 f"{connector_id}: previous session {session.isoformat()} holds {len(unproven - set(out))} row(s) "
-                "with invalid session_chain evidence and no provider date"
+                "with invalid session_chain evidence or no provider date"
             )
         if out:
             return out

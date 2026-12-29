@@ -303,6 +303,24 @@ def test_json_body_with_another_date_or_rows_is_not_an_empty_day(tmp_path, paylo
     assert not result.empty_dates and not result.completed and "2026-06-08" in result.failed
 
 
+@pytest.mark.parametrize("payload", [
+    {"error": "upstream unavailable"},
+    {"url": "https://signed.example/x"},
+    {"data": None},
+    {"data": [], "total": 12},
+    {"data": [], "msg": "upstream error"},
+    {},
+])
+def test_json_body_without_an_explicit_clean_empty_set_stays_retryable(tmp_path, payload) -> None:
+    body = json.dumps({"status": 200, **payload}).encode()
+    for _ in range(2):
+        fetcher = FakeFetcher(body=body)
+        result = run_backfill(output_dir=tmp_path, start=date(2026, 6, 8), end=date(2026, 6, 8),
+                              fetcher=fetcher, sleep=lambda s: None)
+        assert not result.empty_dates and not result.completed and "2026-06-08" in result.failed
+        assert result.requests_made == 1
+
+
 def test_json_manifest_body_is_rejected_not_loaded(tmp_path) -> None:
     body = json.dumps({"status": 200, "data": [{"url": "https://signed.example/x"}]}).encode()
     result = run_backfill(output_dir=tmp_path, start=date(2026, 6, 8), end=date(2026, 6, 8),

@@ -286,30 +286,46 @@ def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_
 
 
 def broker_payload_rows(payload: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
-    """Rows of one broker envelope in any supported form: ``()`` only when it holds none at all, ``None`` when
-    it cannot be read without dropping something (two filled containers, an unknown filled field, a non-row)."""
+    """Rows of one broker envelope in any supported form.
+
+    ``()`` only for an explicitly empty list in an otherwise clean envelope; ``None`` when the body cannot be
+    read without dropping something: no container at all, an error or unknown filled field, two filled
+    containers or a non-row. ``None`` is never an empty day, so the request stays retryable.
+    """
     names = ("data", "results", "items")
     found: list[Any] = []
+    explicit_empty = False
 
     def walk(envelope: Mapping[str, Any], top: bool) -> None:
+        nonlocal explicit_empty
         for key, value in envelope.items():
-            if value is None or (isinstance(value, (list, Mapping)) and not value):
-                continue
-            if key not in names:
-                if isinstance(value, (list, Mapping)):
+            if key in names:
+                if isinstance(value, list):
+                    if value:
+                        found.append(value)
+                    else:
+                        explicit_empty = True
+                elif top and key == "data" and isinstance(value, Mapping) and value:
+                    if set(value) & set(names):
+                        walk(value, False)
+                    else:
+                        found.append([value])
+                elif value is not None and value != {}:
                     found.append(None)
-            elif isinstance(value, list):
-                found.append(value)
-            elif not (top and key == "data" and isinstance(value, Mapping)):
+            elif value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            elif key == "status":
+                if str(value).strip() not in ("200", "201"):
+                    found.append(None)
+            elif key == "msg":
+                if str(value).strip().lower() != "success":
+                    found.append(None)
+            elif key not in _BROKER_DATE_KEYS + _BROKER_SYMBOL_KEYS + ("raw_row",):
                 found.append(None)
-            elif set(value) & set(names):
-                walk(value, False)
-            else:
-                found.append([value])
 
     walk(payload, True)
     if not found:
-        return ()
+        return () if explicit_empty else None
     rows = found[0]
     if len(found) > 1 or rows is None or any(not isinstance(row, Mapping) for row in rows):
         return None
@@ -666,7 +682,10 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
                 return ()
         if broker_envelope_conflicts(payload, symbol=symbol, trade_date=trade_date):
             return ()
-        raw_items = _rows_from_payload(payload)
+        # One reading of the envelope for every entry point: an unreadable body yields no rows.
+        raw_items = broker_payload_rows(payload) if isinstance(payload, Mapping) else _rows_from_payload(payload)
+        if raw_items is None:
+            return ()
         validated_items: list[tuple[dict[str, Any], str, str]] = []
         for row in raw_items:
             ident = validate_broker_row_identity(
