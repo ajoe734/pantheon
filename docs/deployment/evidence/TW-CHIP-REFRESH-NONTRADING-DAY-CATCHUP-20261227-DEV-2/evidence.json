@@ -8,10 +8,17 @@
  "reviewer": "Codex2",
  "delivery_state": "ready_for_independent_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
- "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
- "tests_verified_on_base_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
- "verified_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
+ "full_text_of_previous_version": {
+  "git_blob": "1143e650daa24bd49ffd3143791a3b9f77246c49",
+  "holds": "baseline reproduction, connector inventory, request-cap detail, rounds 1-11 narratives and their verification records"
+ },
+ "bases": {
+  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
+  "frozen_review_base_dev_sha": "44893e242c8d6c12f4efdc8f917957ab6142597f",
+  "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
+  "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
+  "r12_tests_code_head": "c7072e83f3 (merge-base and origin/dev = frozen base; later commits change only this file and the problem register)"
+ },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "parent_pr": 9427,
@@ -22,346 +29,57 @@
  },
  "baseline_reproduction_20261225_0649_taipei": {
   "clock": "2026-12-25T06:49:00+08:00 (2026-12-24T22:49:00Z)",
-  "before_fix": {
-   "preflight_session_date": "2026-12-23",
-   "prepare_run_date": "2026-12-24",
-   "fanout_job_run_date": "2026-12-24",
-   "record_date_with_9449": "2026-12-23",
-   "record_as_of_date_with_9449": null,
-   "ingest_job_run_date": "2026-12-24",
-   "raw_and_normalized_ref_dates": [
-    "2026-12-23"
-   ],
-   "keyed_partition_1223_exists": true,
-   "keyed_partition_1224_exists": false
-  },
-  "after_fix": {
-   "preflight_session_date": "2026-12-23",
-   "prepare_run_date": "2026-12-23",
-   "fanout_job_run_date": "2026-12-23",
-   "raw_normalized_keyed_dates": [
-    "2026-12-23"
-   ],
-   "second_preflight": "skipped/holiday (session_date=2026-12-23, 0 external requests)",
-   "delayed_in_tolerance_1225_0655": "prepare=2026-12-24, provider=2026-12-23, stored=2026-12-23, ingest_job.run_date=2026-12-24, verifier=not_yet_published",
-   "delayed_late_1226_0825": "prepare=2026-12-24, provider=2026-12-23, stored=2026-12-23, verifier=provider_publication_late",
-   "catchup_1226_0825": "prepare=2026-12-24, provider=2026-12-24, stored=2026-12-24, second_preflight=skipped/weekend"
-  }
+  "before_fix": "preflight 12/23, prepare and fanout 12/24, record 12/23, no 12/24 partition",
+  "after_fix": "preflight, prepare, fanout and stored 12/23; second preflight skipped/holiday with 0 external requests; 12/26 catch-up stores 12/24"
  },
- "scope_boundaries": {
-  "changed_files": [
-   "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2/evidence.json",
-   "docs/operations/problem-register.md",
-   "scripts/deploy_nonprod_vm.sh",
-   "scripts/test_deploy_nonprod_vm.py",
-   "scripts/test_dev_tw_market_refresh.py",
-   "scripts/test_dev_tw_market_refresh_workflow.py",
-   "scripts/test_source_ingest_deploy_diagnostics_contract.py",
-   "scripts/tw_refresh_outcome_summary.py",
-   "services/source_ingestion/chip_publication_schedule.py",
-   "services/source_ingestion/connectors/finmind_taiwan.py",
-   "services/source_ingestion/connectors/taiwan_official.py",
-   "services/source_ingestion/controller_worker.py",
-   "services/source_ingestion/finmind_broker_backfill.py",
-   "services/source_ingestion/tests/test_chip_publication_schedule.py",
-   "services/source_ingestion/tests/test_controller_worker.py",
-   "services/source_ingestion/tests/test_finmind_broker_backfill.py",
-   "services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py",
-   "services/source_ingestion/tests/test_finmind_taiwan_connectors.py",
-   "services/source_ingestion/tests/test_provider_adapter_chip_session_and_bounds.py",
-   "services/source_ingestion/tests/test_taifex_openapi_response_forms.py",
-   "services/source_ingestion/tests/test_taiwan_official_connectors.py",
-   "services/source_ingestion/tests/test_tw_margin_session_chain_wired.py",
-   "services/source_ingestion/tests/test_tw_official_chip_full_market.py"
-  ],
-  "explicitly_unchanged": [
-   "services/source_ingestion/provider_adapters.py (#9449 already merged)",
-   "docs/operations/storage-manifest.json",
-   "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227/evidence.json",
-   ".github/workflows/dev-tw-market-refresh.yml",
-   ".github/workflows/branch-ci.yml",
-   "services/source_ingestion/market_data_storage.py (keyed_receipts came from DEV-FIX-2C1BC973DC0BDB31, PR #9472)"
-  ]
- },
+ "changed_files": "git diff --name-only <frozen base>...HEAD (23 files, all in task artifacts)",
+ "explicitly_unchanged": [
+  "services/source_ingestion/provider_adapters.py (#9449 already merged)",
+  "docs/operations/storage-manifest.json",
+  "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227/evidence.json",
+  ".github/workflows/dev-tw-market-refresh.yml",
+  ".github/workflows/branch-ci.yml",
+  "services/source_ingestion/market_data_storage.py (keyed_receipts came from DEV-FIX-2C1BC973DC0BDB31, PR #9472)"
+ ],
  "connector_inventory": {
   "catchup_chip_connectors": [
-   {
-    "connector_id": "tw-official-twse-margin-balances",
-    "dataset": "tw_margin_short_balance",
-    "pub_taipei": "05:40 T+1",
-    "body_date_field": null,
-    "full_market": true,
-    "per_run_cap": 6,
-    "two_claim_cap": 12
-   },
-   {
-    "connector_id": "tw-official-tpex-margin-balances",
-    "dataset": "tw_margin_short_balance",
-    "pub_taipei": "22:15 T+0",
-    "body_date_field": "Date",
-    "full_market": true,
-    "per_run_cap": 6,
-    "two_claim_cap": 12
-   },
-   {
-    "connector_id": "tw-official-tpex-institutional-flow",
-    "dataset": "tw_institutional_flow",
-    "pub_taipei": "20:15 T+0",
-    "body_date_field": "Date",
-    "full_market": true,
-    "per_run_cap": 6,
-    "two_claim_cap": 12
-   },
-   {
-    "connector_id": "tw-taifex-institutional-positions",
-    "dataset": "taifex_futures_chip",
-    "pub_taipei": "06:50 T+1",
-    "body_date_field": "Date",
-    "full_market": false,
-    "per_run_cap": 6,
-    "two_claim_cap": 12
-   },
-   {
-    "connector_id": "tw-taifex-put-call",
-    "dataset": "taifex_options_chip",
-    "pub_taipei": "06:50 T+1",
-    "body_date_field": "Date",
-    "full_market": false,
-    "per_run_cap": 6,
-    "two_claim_cap": 12
-   },
-   {
-    "connector_id": "tw-taifex-tx-daily",
-    "dataset": "taifex_tx_daily",
-    "pub_taipei": "06:50 T+1",
-    "body_date_field": "Date",
-    "full_market": false,
-    "per_run_cap": 6,
-    "two_claim_cap": 12
-   },
-   {
-    "connector_id": "tw-taifex-futures-options-chip",
-    "dataset": "taifex_ssf_contracts",
-    "pub_taipei": "06:50 T+1",
-    "body_date_field": "Date",
-    "full_market": false,
-    "per_run_cap": 30,
-    "two_claim_cap": 60,
-    "endpoints": "4 TAIFEX_SSF_OPENAPI_ENDPOINTS + stockLists"
-   },
-   {
-    "connector_id": "tw-finmind-broker-daily-report",
-    "dataset": "tw_broker_top",
-    "pub_taipei": "18:00 T+0",
-    "body_date_field": "date",
-    "full_market": false,
-    "per_run_cap": "see runtime_budget_and_external_request_caps"
-   }
+   "tw-official-twse-margin-balances | tw_margin_short_balance | 05:40 T+1 | per run 6, two claims 12",
+   "tw-official-tpex-margin-balances | tw_margin_short_balance | 22:15 T+0 | per run 6, two claims 12",
+   "tw-official-tpex-institutional-flow | tw_institutional_flow | 20:15 T+0 | per run 6, two claims 12",
+   "tw-taifex-institutional-positions | taifex_futures_chip | 06:50 T+1 | per run 6, two claims 12",
+   "tw-taifex-put-call | taifex_options_chip | 06:50 T+1 | per run 6, two claims 12",
+   "tw-taifex-tx-daily | taifex_tx_daily | 06:50 T+1 | per run 6, two claims 12",
+   "tw-taifex-futures-options-chip | taifex_ssf_contracts | 06:50 T+1 | per run 30, two claims 60",
+   "tw-finmind-broker-daily-report | tw_broker_top | 18:00 T+0 | per run see runtime_budget_and_external_request_caps, two claims see request caps"
   ],
   "other_audited_tw_sources": [
-   {
-    "connector_id": "tw-twse-tpex-official-market",
-    "datasets": [
-     "tw_price_daily",
-     "tw_securities_lending",
-     "tw_day_trading"
-    ],
-    "note": "cash close remains 13:30 Taipei; lending/day_trading guarded by #9449 provider_adapters.py"
-   },
-   {
-    "connector_id": "tw-tdcc-shareholding-distribution",
-    "dataset": "tdcc_shareholding_distribution",
-    "note": "weekly schedule; provider-dated guard via #9449"
-   },
-   {
-    "connector_id": "tw-official-twse-industry-classification",
-    "dataset": "tw_industry_classification",
-    "note": "company_profile=True; early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-official-tpex-industry-classification",
-    "dataset": "tw_industry_classification",
-    "note": "company_profile=True; early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-monthly-revenue",
-    "dataset": "tw_monthly_revenue",
-    "note": "early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-quarterly-statements",
-    "dataset": "tw_financial_statement",
-    "note": "early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-valuation",
-    "dataset": "tw_valuation_bwibbu",
-    "note": "early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-kbar-1m",
-    "dataset": "tw_price_1m",
-    "note": "early non-trading skip preserved"
-   }
+   "tw-twse-tpex-official-market",
+   "tw-tdcc-shareholding-distribution",
+   "tw-official-twse-industry-classification",
+   "tw-official-tpex-industry-classification",
+   "tw-finmind-monthly-revenue",
+   "tw-finmind-quarterly-statements",
+   "tw-finmind-valuation",
+   "tw-finmind-kbar-1m"
   ]
  },
  "runtime_budget_and_external_request_caps": {
   "new_scheduled_jobs": 0,
   "new_persistent_writers": 0,
   "manifest_sync_required": true,
-  "workflow_schedules": "4 crons, 1 job (unchanged)",
   "external_requests_when_complete_on_nontrading_day": 0,
-  "internal_readback_requests": {
-   "snapshots_latest": "N active symbols x up to 12 retries (PANTHEON_PREFLIGHT_API_ATTEMPTS)",
-   "controller_readback": "1 per preflight x up to 12 retries + 1 per terminal verifier",
-   "receipts": "1 per terminal verifier + 1 per chip preflight that is about to skip (+ 1 in fetch_finmind_source_records for broker)",
-   "finmind_source_records_readback": "1 receipts + B evidence bundles + S source-records/{id} (per-run bounded; 0 unbounded list calls)",
-   "frontier_reads": "1 per preflight status in {queued,retry,running} for fundamental backlog + 1 pre-schedule head check in controller_worker when expected_frontier_ids/expected_run_date are set + 1 in controller_worker terminal backlog check",
-   "dlq_recovery_reads_force_true_only": "1 /dlq + 1 /frontier pre-replay + 1 /dlq/replay + 1 /dlq post-replay",
-   "prepare_calls": "reconcile + connectors + schedule + active-universe/schedule (unchanged 4 calls)"
-  },
-  "official_and_taifex_retry_model": "OFFICIAL_FETCH_ATTEMPTS=3 per endpoint x IngestionScheduler.max_attempts=2 (runtime.py default); transport uses external_egress.open_external_url default max_redirects=3 (up to 4 wire HTTP requests per logical call)",
-  "ordinary_round_force_false": {
-   "single_endpoint_profile_logical_cap": 6,
-   "single_endpoint_profile_wire_http_cap": 24,
-   "single_endpoint_profile_two_claim_logical_cap": 12,
-   "single_endpoint_profile_two_claim_wire_http_cap": 48,
-   "taifex_ssf_logical_cap": 30,
-   "taifex_ssf_wire_http_cap": 120,
-   "taifex_ssf_two_claim_logical_cap": 60,
-   "taifex_ssf_two_claim_wire_http_cap": 240,
-   "combined_seven_official_and_taifex_logical_cap": 66,
-   "combined_seven_official_and_taifex_wire_http_cap": 264,
-   "finmind_broker_default_whole_market_path": {
-    "already_complete_session": "0 logical / 0 wire",
-    "per_symbol_cursor_480s_cap": "320 logical / 1280 wire (<= min(2400, floor(wall/1.5)+1))",
-    "per_symbol_cursor_2400s_cap": "1600 logical / 6400 wire",
-    "hourly_ledger_cap": "2400 logical / 9600 wire",
-    "storage_objects_opt_in": "1 logical / 4 wire when FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true (default false)"
-   },
-   "finmind_broker_general_preflight_path": {
-    "selection": "BROKER_WHOLE_MARKET_DISABLED=true",
-    "per_25_symbol_job_cap": "50 logical / 200 wire (25 x 1 x 2 scheduler attempts)",
-    "per_round_cap": "<= 24 ticks x concurrency x 50 logical (<= 2400 logical / 9600 wire at default concurrency=2), capped by shared hourly ledger 2400"
-   },
-   "full_round_combined_480s_cap": "386 logical / 1544 wire",
-   "full_round_combined_2400s_cap": "1666 logical / 6664 wire",
-   "full_round_combined_hourly_cap": "2466 logical / 9864 wire"
-  },
-  "forced_round_force_true_with_dlq_replay": {
-   "mechanism": "RECOVER_DLQ_PY replays up to MAX_REPLAY_COUNT=20 eligible egress-denied DLQ entries via replay_source_event before the ordinary scheduled run",
-   "single_endpoint_profile_formula": "(k + 1) * 6 logical / (k + 1) * 24 wire where 0 <= k <= 20 (k=1: 12/48, k=20: 126/504)",
-   "taifex_ssf_formula": "(k + 1) * 30 logical / (k + 1) * 120 wire where 0 <= k <= 20 (k=1: 60/240, k=20: 630/2520)",
-   "combined_seven_official_and_taifex_cap_k0": "66 logical / 264 wire",
-   "combined_seven_official_and_taifex_cap_k20_each": "1386 logical / 5544 wire",
-   "full_round_combined_forced_k20_hourly_cap": "3786 logical / 15144 wire",
-   "finmind_broker_default_whole_market_path": "unaffected (returns before recover_bounded_source_refresh_dlq)",
-   "finmind_broker_general_preflight_path": "replayed entries plus scheduled batches remain capped by shared hourly ledger 2400 logical / 9600 wire",
-   "over_cap_behavior": "k > 20 refused by RECOVER_DLQ_PY before any replay mutation (0 external replay requests)"
-  },
-  "round6_external_requests": "unchanged (0 added); anchor lookups read at most 10 local sessions from run files and keyed partitions"
- },
- "ci_runtime_budget": {
-  "file": "scripts/test_dev_tw_market_refresh.py",
-  "ci_timeout_seconds": 600,
-  "ci_timeout_modified": false,
-  "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 167,
-  "tests_skipped": 0,
-  "local_full_suite": "503 passed in 439.16s (wall 441s), single-file command, timeout 599, head fa0ce42012, load about 7",
-  "r10": {
-   "full_suite": "490 passed in 424.93s (wall 426s), host load about 16",
-   "baseline_649d0ff600": "single command hit 590s; two halves 307.88s + 383.43s",
-   "cause": "PYTHONDONTWRITEBYTECODE in the worker environment made every child interpreter of a clean checkout recompile its imports (3.2s against 0.8s per import)",
-   "fix": "module fixture gives child interpreters a run-private PYTHONPYCACHEPREFIX; no test or assertion removed, limit unchanged"
-  }
- },
- "verification": [
-  {
-   "command": "pytest scripts/test_dev_tw_market_refresh.py (timeout 599) at fa0ce42012",
-   "result": "503 passed in 439.16s",
-   "exit_code": 0
-  },
-  {
-   "command": "pytest chip schedule, official x2, margin chain wired, provider adapter, taifex forms x2, finmind x3, controller dlq backlog, keyed write, official fetch retry",
-   "result": "699 passed, 1 skipped in 211.87s (before the dev merge, which touched only scripts/native_rollout)",
-   "exit_code": 0
-  },
-  {
-   "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py",
-   "result": "56 passed in 138.36s",
-   "exit_code": 0
-  },
-  {
-   "command": "pytest scripts/test_dev_tw_market_refresh_workflow.py",
-   "result": "110 passed in 217.73s",
-   "exit_code": 0
-  },
-  {
-   "command": "pytest scripts/test_deploy_nonprod_vm.py -k margin/chip/finmind/source_ingest/taiwan/bounded_source/shared_helpers/refresh",
-   "result": "115 passed, 250 deselected in 271.03s",
-   "exit_code": 0
-  },
-  {
-   "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-   "result": "production +3614/-2154, test +6702/-925, docs/evidence +284/-103",
-   "exit_code": 0
-  },
-  {
-   "command": "pytest test_scheduled_connector.py, test_intraday_*.py and the rest of test_deploy_nonprod_vm.py",
-   "result": "not run this round; not counted as passed (CI covers)",
-   "exit_code": null
-  }
- ],
- "handoff_for_parent_card": {
-  "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
-  "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
-  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
-  "tests_verified_on_base_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
-  "verified_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
-  "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
-  "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
- },
- "residual_findings": [
-  {
-   "id": "RESIDUAL-SOURCE-INGESTION-EAGER-INIT",
-   "location": "services/source_ingestion/__init__.py",
-   "summary": "Eager top-level imports add cold-subprocess startup overhead; refresh suite finishes well under 600s CI cap.",
-   "disposition": "deferred_out_of_scope_record_for_coordinator"
-  },
-  {
-   "id": "RESIDUAL-WORKFLOW-TEST-REGEX-BACKTRACKING",
-   "location": "scripts/test_dev_tw_market_refresh_workflow.py:1161",
-   "summary": "Pre-existing regex exhibits catastrophic backtracking on dev-tw-market-refresh.yml (~3 min CPU per run).",
-   "disposition": "deferred_out_of_scope_record_for_coordinator"
-  },
-  {
-   "id": "RESIDUAL-DIAGNOSTICS-CONTRACT-30S-SUBPROCESS-TIMEOUT",
-   "location": "scripts/test_source_ingest_deploy_diagnostics_contract.py:192",
-   "summary": "Pre-existing _run_root_failure hardcoded timeout=30 flaked under heavy host contention; passes solo and in CI.",
-   "disposition": "deferred_out_of_scope_record_for_coordinator"
-  },
-  {
-   "id": "RESIDUAL-BROKER-RECORDS-READBACK-PROCEED",
-   "location": "scripts/deploy_nonprod_vm.sh preflight coverage_readback_unavailable",
-   "summary": "Unavailable FinMind source-records readback (broker coverage only) still proceeds; pre-existing behavior outside scope.",
-   "disposition": "recorded_for_reviewer"
-  },
-  {
-   "id": "RESIDUAL-EXECUTION-TEST-UNMOCKED-TELEMETRY-DNS",
-   "location": "services/execution/lean_runtime/test_paper_signal_producer.py:2485,2958,3247,3268",
-   "summary": "Inherits PANTHEON_TELEMETRY_API_URL=http://telemetry:8083 without mocking emit_payload/urlopen, causing live DNS hangs.",
-   "disposition": "deferred_out_of_scope_record_for_coordinator"
-  }
- ],
- "tests_verified_on_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc (code head; afterwards only this evidence file, docs/operations/problem-register.md, and a dev merge to 44893e242c touching consultation files and the problem register, no source-ingestion or refresh code)",
- "earlier_review_rounds": {
-  "full_text_blob": "ce50f9ac723f75ea1df9e95273c8fd9ba7b36979",
-  "rounds_1_to_8": "rejection fix narratives: git history of this file at 6669ad29642a, a687595be2 and PR #9453",
-  "round_9": "refused duplicate headers/keys and colliding date columns and conflicting TAIFEX/TX dates; readback requires each dated source stored date to equal the session; SSF stores and requires its contract mapping (380 rows/76 contracts: 61640 B of 100000 B); per-batch FinMind receipt and write evidence",
-  "round_10": "reviewed head 649d0ff600; 42 new cases (28 fail/14 pass before, 42 pass after): FinMind duplicate keys refused, nested raw_row must agree, undated margin first load needs own balances on >= 90% of rows, SSF job symbols/session-day/regular session/ref count, mixed-date TX and futures responses refused; request caps unchanged",
-  "round_10_results_at_blob": "refresh 490 passed in 424.93s; source suites 559 passed, 1 skipped, 2 failed (the two thin first-load fixtures, fixed in r11); controller/keyed/readback 458 passed; diagnostics 56 passed; deploy subset 115 passed"
+  "r12_external_requests": "0 added",
+  "retry_model": "OFFICIAL_FETCH_ATTEMPTS=3 per endpoint x IngestionScheduler.max_attempts=2 (runtime.py default); transport uses external_egress.open_external_url default max_redirects=3 (up to 4 wire HTTP requests per logical call)",
+  "seven_official_and_taifex_logical_wire": [
+   66,
+   264
+  ],
+  "full_round_480s": "386 logical / 1544 wire",
+  "full_round_2400s": "1666 logical / 6664 wire",
+  "full_round_hourly": "2466 logical / 9864 wire",
+  "forced_k20_seven_sources": "1386 logical / 5544 wire",
+  "forced_k20_full_round_hourly": "3786 logical / 15144 wire",
+  "over_replay_cap": "k > 20 refused by RECOVER_DLQ_PY before any replay mutation (0 external replay requests)"
  },
  "writer_runtime_budget": {
   "manifest_sync_required": true,
@@ -404,20 +122,142 @@
    "bound_proof": "keyed: 100000 B/day budget; run files and scheduler log: none, record cap 5000 per run only"
   }
  },
- "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
- "r11_fixture_fix": "Only the valid first-load fixtures in test_provider_adapter_chip_session_and_bounds.py and test_tw_margin_session_chain_wired.py gained own balances. Null/calendar refusal, legacy/gap and first-load assertions and the strict missing-balance refusal are kept; no production change.",
  "round_11": {
   "reviewed_head": "b1d0a26060d20d9fb0ba2fb6007ef732952349a3",
+  "result": "rejected again in round 12 at 1507a5bd04 (fix 1 still dated a single missing session by exclusion)",
+  "test_record": "503 passed in 439.16s at fa0ce42012 on base d83aedd876; diff_budget then exit 0, before the evidence file passed 400 added lines"
+ },
+ "round_12": {
+  "reviewed_head": "1507a5bd04b6aac8612be014b6e6e50d60fa1bfe",
+  "reviewer_failures_at_reviewed_head": [
+   "one missing session still dated by exclusion; readback checked only the length of missing_sessions",
+   "SSF JSON text/bytes tables and FinMind data.data/results/items envelopes skipped the outer/inner check",
+   "a repeated SSF keyed receipt and provider_listed_count below the stored count passed and skipped",
+   "redirect test resolved external DNS (put-call 2/0 instead of 6/24 when blocked); refresh subset 245 passed, 1 failed",
+   "diff_budget exit 1 (evidence 423 added lines); stale exit 0 and base in this file",
+   "first source batch timed out at 180s (not counted); split run 443+433 passed, 1 skipped"
+  ],
   "fixes": {
-   "1_multi_session_gap": "a dateless margin batch is bridged over at most one missing session; two or more are refused, and readback refuses a stored gap_bridged chain claiming more",
-   "2_current_balances": "the adapter write gate refuses an undated batch with today's balances on fewer than 90% of rows, for chain_verified and gap_bridged as for first load; zero and one-sided balances count",
-   "3_ssf_evidence": "a partition listed twice, stated summary/ref_counts totals that disagree with the lists, a contract both present and absent, and a missing normalized date are all incomplete",
-   "4_outer_inner_identity": "nested raw_row is merged with conflict refusal for TAIFEX SSF market/margin/settlement and TX rows; envelope dates must match; FinMind broker nested and envelope date/stock code must match before either is dropped"
+   "1": "gap bridging removed: a dateless margin batch is dated only against the stored session directly before; gap_bridged chains are refused at readback",
+   "2": "SSF tables merge raw_row after parsing in every form; broker envelopes are compared with rows from every supported form",
+   "3": "one keyed receipt per partition; more stored rows than provider_listed_count is count_conflict",
+   "4": "every wrapper in the redirect test passes its own resolver; no assertion changed"
   },
-  "changed_existing_tests": "test_gap_bridge_through_adapter_path now bridges one missing session (it accepted three, the refused behaviour) and asserts the multi-session refusal; one provider adapter fixture gained today balances; _ssf_evidence adds the normalized date real records carry when a fixture is silent",
-  "residual": [
-   "Margin stall: after two or more unstored sessions TWSE dateless margin is refused on every later run until the provider supplies date evidence or an operator acts; no recovery path is built. A dated (TPEx) response is unaffected.",
-   "Single-session gap: the batch is still dated by exclusion against the stored anchors, so a provider serving data three or more sessions old would not be detected."
-  ]
- }
+  "changed_existing_tests": "gap tests that asserted a bridged write now assert refusal and no partition (wired adapter, full market multiday/zero-overlap/undated/one-symbol/r11 anchor 12/22); two unit tests of the removed bridge function in test_chip_publication_schedule.py are deleted, their replays covered at adapter level; the earlier-lookup test uses the plural lookup"
+ },
+ "verification": [
+  {
+   "command": "pytest scripts/test_dev_tw_market_refresh.py, timeout 599, PYTHONPATH sitecustomize that raises on any non-loopback getaddrinfo; no host was blocked",
+   "result": "505 passed, 1 warning in 453.54s (0:07:33)",
+   "exit_code": 0,
+   "log_sha256": "39dc669ad0f2f39d68a48b271f2f1603f9626e27fe4286f1fb840968de474adf"
+  },
+  {
+   "command": "pytest the 10 changed files under services/source_ingestion/tests/, same DNS block (blocked only the fixture host source-ingest.test)",
+   "result": "863 passed, 1 skipped, 1 warning in 359.28s (0:05:59)",
+   "exit_code": 0,
+   "log_sha256": "dd5a54b7f659139a7d58ecea8894e244db7e414253b4b6a6abcb4023017a6aa0"
+  },
+  {
+   "command": "pytest test_datasets_keyed_write, test_controller_readback, test_controller_worker_dlq_backlog, test_taiwan_official_fetch_retry, test_taifex_tx_daily_response_forms, test_finmind_broker_readback_provenance, test_finmind_broker_whole_market, test_chip_readback_published_session_freshness, same DNS block",
+   "result": "200 passed, 1 warning in 109.67s (0:01:49)",
+   "exit_code": 0,
+   "log_sha256": "7569ad6743336794ac0f4c0316d6407c6b10c2df5d07601facf0124e532dbadf"
+  },
+  {
+   "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py",
+   "result": "56 passed in 169.88s (0:02:49)",
+   "exit_code": 0,
+   "log_sha256": "684732bfd0d963d9f61907e10251c2ef04c35518f96e2d56dc9b0a6caf8b1e73"
+  },
+  {
+   "command": "pytest scripts/test_dev_tw_market_refresh_workflow.py",
+   "result": "110 passed in 211.48s (0:03:31)",
+   "exit_code": 0,
+   "log_sha256": "a7e9642de50e4f8cc1a7f1852cca40ace6d26b81a57f780e73b88edd81c48d6e"
+  },
+  {
+   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'margin or chip or finmind or source_ingest or taiwan or bounded_source or shared_helpers or refresh'",
+   "result": "115 passed, 250 deselected in 260.50s (0:04:20)",
+   "exit_code": 0,
+   "log_sha256": "b348f40b0bbfc28093e80b931e483045d82da339d1eda7af5bd5b8ca1b138cf9"
+  },
+  {
+   "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check <frozen base>...HEAD",
+   "exit_code": 0
+  },
+  {
+   "command": "one batch of 31 source test files, timeout 590",
+   "result": "timed out, not counted; rerun as the two batches above",
+   "exit_code": 124
+  },
+  {
+   "command": "test_scheduled_connector.py, test_intraday_*.py, rest of test_deploy_nonprod_vm.py",
+   "result": "not run; not counted (CI covers)",
+   "exit_code": null
+  }
+ ],
+ "log_retention": "log_sha256 identifies the raw logs of this run; they lived in the worker's temporary directory and are not retained",
+ "ci_runtime_budget": {
+  "ci_timeout_seconds": 600,
+  "ci_timeout_modified": false,
+  "original_def_test_preserved": "126/126",
+  "total_def_test_functions": 167
+ },
+ "handoff_for_parent_card": {
+  "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+  "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+  "pr": 9453,
+  "base_dev_sha": "44893e242c8d6c12f4efdc8f917957ab6142597f",
+  "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
+  "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
+ },
+ "residual_findings": [
+  {
+   "id": "RESIDUAL-MARGIN-STALL-AFTER-MISSING-SESSION",
+   "summary": "After ONE unstored session, dateless TWSE margin is refused on every later run (each previous session stays unstored) until the provider gives date evidence or an operator acts; no recovery path is built. A dated (TPEx) response is unaffected. Check hosted has no open TWSE margin gap before relying on the refresh.",
+   "disposition": "for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-STORED-GAP-BRIDGED-ROWS",
+   "summary": "Rows already stored as gap_bridged now fail readback and cannot be rewritten while the session before is missing; they are still read as anchors.",
+   "disposition": "for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-FIRST-LOAD-DATED-BY-SCHEDULE",
+   "summary": "A first load into an empty store has no balance chain and takes its date from the publication schedule (behaviour already on dev).",
+   "disposition": "recorded_for_reviewer"
+  },
+  {
+   "id": "RESIDUAL-SOURCE-INGESTION-EAGER-INIT",
+   "location": "services/source_ingestion/__init__.py",
+   "summary": "Eager top-level imports add cold-subprocess startup overhead; refresh suite finishes well under 600s CI cap.",
+   "disposition": "deferred_out_of_scope_record_for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-WORKFLOW-TEST-REGEX-BACKTRACKING",
+   "location": "scripts/test_dev_tw_market_refresh_workflow.py:1161",
+   "summary": "Pre-existing regex exhibits catastrophic backtracking on dev-tw-market-refresh.yml (~3 min CPU per run).",
+   "disposition": "deferred_out_of_scope_record_for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-DIAGNOSTICS-CONTRACT-30S-SUBPROCESS-TIMEOUT",
+   "location": "scripts/test_source_ingest_deploy_diagnostics_contract.py:192",
+   "summary": "Pre-existing _run_root_failure hardcoded timeout=30 flaked under heavy host contention; passes solo and in CI.",
+   "disposition": "deferred_out_of_scope_record_for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-BROKER-RECORDS-READBACK-PROCEED",
+   "location": "scripts/deploy_nonprod_vm.sh preflight coverage_readback_unavailable",
+   "summary": "Unavailable FinMind source-records readback (broker coverage only) still proceeds; pre-existing behavior outside scope.",
+   "disposition": "recorded_for_reviewer"
+  },
+  {
+   "id": "RESIDUAL-EXECUTION-TEST-UNMOCKED-TELEMETRY-DNS",
+   "location": "services/execution/lean_runtime/test_paper_signal_producer.py:2485,2958,3247,3268",
+   "summary": "Inherits PANTHEON_TELEMETRY_API_URL=http://telemetry:8083 without mocking emit_payload/urlopen, causing live DNS hangs.",
+   "disposition": "deferred_out_of_scope_record_for_coordinator"
+  }
+ ],
+ "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it."
 }
