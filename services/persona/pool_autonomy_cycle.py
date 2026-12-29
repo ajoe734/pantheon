@@ -878,6 +878,10 @@ def governed_dataset_loader(env: Mapping[str, str] | None = None) -> Callable[[M
     return load
 
 
+class _SeedResumeFailed(RuntimeError):
+    """Only the seed call received the seed cursor. Other loader failures cannot invalidate it."""
+
+
 def governed_discovery_loader(*, seeds: Callable[..., list], specs: Callable[[Mapping], list] | None = None,
                               route_policy: Callable[[Mapping], Mapping | None],
                               capability_snapshot: Callable[[Mapping], Mapping | None]) -> Callable[..., dict]:
@@ -886,7 +890,13 @@ def governed_discovery_loader(*, seeds: Callable[..., list], specs: Callable[[Ma
     Each source is an owner read; one that raises makes the demand's discovery fail closed with that reason.
     """
     def load(persona: Mapping, **continuation) -> dict:
-        return {"seeds": seeds(persona, **continuation), "specs": specs(persona) if specs else None,
+        try:
+            seed_rows = seeds(persona, **continuation)
+        except Exception as exc:
+            if continuation.get("page_token"):
+                raise _SeedResumeFailed from exc
+            raise
+        return {"seeds": seed_rows, "specs": specs(persona) if specs else None,
                 "route_policy": route_policy(persona) or {},
                 "capability_snapshot": capability_snapshot(persona) or {}}
     return load
@@ -1056,7 +1066,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
             raise ValueError("discovery_cursor_scope_mismatch")
         tenant = persona["tenant_id"]
         continuation = {"page_token": resume["seed"], "page_token_tenant_id": tenant} if resume.get("seed") else {}
-        source = "seed"
+        reading_registry = False
         metadata = {}
         try:
             sources = self.discovery_loader(persona, **continuation)
@@ -1068,24 +1078,30 @@ class HttpPoolCyclePorts(PoolPublishPort):
             if hasattr(seeds, "continuation"):
                 metadata["seed_read"] = {"seeds_seen": len(seeds), "pages": seeds.pages, "partial": seeds.partial,
                                          "stop_reason": seeds.stop_reason, "resumed": seeds.resumed}
-            source = "spec"
-            specs = self.read_strategy_specs(persona, resume=resume) if sources.get("specs") is None else sources["specs"]
+            specs = sources.get("specs")
+            if specs is None:
+                reading_registry = True
+                specs = self.read_strategy_specs(persona, resume=resume)
         except Exception as exc:  # No scoring occurred. Retry both positions unless the owner rejected a cursor.
-            cause = exc.__cause__ if source == "spec" and exc.__cause__ else exc
-            status = getattr(cause, "status_code", None) or getattr(cause, "code", None)
+            seed_failed = isinstance(exc, _SeedResumeFailed)
+            cause = exc.__cause__ if (reading_registry or seed_failed) and exc.__cause__ else exc
+            status = (getattr(cause, "status_code", None) or getattr(cause, "downstream_status", None)
+                      or getattr(cause, "code", None) or getattr(getattr(cause, "response", None), "status_code", None))
             retry = dict(resume)
-            if status in (400, 422):
-                retry.pop(source, None)
+            if status in (400, 422) and (reading_registry or seed_failed):
+                retry.pop("spec" if reading_registry else "seed", None)
             # Do not persist rejected URLs, response bodies or credential-bearing errors.
             detail = f"discovery_inputs_unavailable:{type(cause).__name__}"
-            if source == "spec":
+            if reading_registry:
                 detail = f"strategy_spec_read_unavailable:pages=0:specs=0:{type(cause).__name__}"
-            elif getattr(exc, "error_code", None) in ("seed_store_unconfigured", "seed_store_credential_unconfigured"):
-                detail = exc.error_code
-            if isinstance(status, int):
+            elif getattr(cause, "error_code", None) in ("seed_store_unconfigured", "seed_store_credential_unconfigured",
+                                                      "route_policy_unavailable", "capability_snapshot_unavailable"):
+                detail = cause.error_code
+            if isinstance(status, int) and 100 <= status <= 599:
                 detail += f":http_{status}"
+            failure = cause if seed_failed else exc
             return {**metadata, "matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
-                    "reason": f"discovery_unavailable:{type(exc).__name__}: {detail}",
+                    "reason": f"discovery_unavailable:{type(failure).__name__}: {detail}",
                     "read_resume": _read_resume(persona, demand, retry.get("seed"), retry.get("spec"))}
         found = module.discover_for_demand(
             persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),

@@ -482,7 +482,7 @@ def test_lifespan_daily_loader_fails_closed_when_referenced_policy_owner_is_unav
     with pytest.raises(ConnectionError):
         ports.discovery_loader(referenced)
     ports = _boot_lifespan(monkeypatch, tmp_path, _Surface(policy=None))
-    with pytest.raises(RuntimeError, match="route_policy_unavailable:rp-block-qlib"):
+    with pytest.raises(RuntimeError, match="^route_policy_unavailable$"):
         ports.discovery_loader(referenced)
 
 
@@ -532,7 +532,7 @@ def test_lifespan_loader_ignores_stale_persona_scoped_row_and_uses_the_reference
 def test_lifespan_loader_fails_closed_when_only_a_mismatched_persona_row_exists(monkeypatch, tmp_path):
     referenced = {**PERSONA, "route_policy_id": "rp-block-qlib"}
     ports = _boot_lifespan(monkeypatch, tmp_path, _real_surface([{"policy_id": "rp-old-open", "persona_id": "p-mom"}]))
-    with pytest.raises(RuntimeError, match="route_policy_unavailable:rp-block-qlib"):
+    with pytest.raises(RuntimeError, match="^route_policy_unavailable$"):
         ports.discovery_loader(referenced)
 
 
@@ -897,13 +897,13 @@ def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
     assert requests([]) == first
 
 
-def _restart_discovery(monkeypatch, tmp_path, world, registry, seed_page):
+def _restart_discovery(monkeypatch, tmp_path, world, registry, seed_page, *, surface=None):
     """Keep only the owner files and tickets between boots. Stub HTTP at the transport boundary."""
     from services.control_plane.bff.source_management_client import SourceManagementClient
     from services.runtime_auth_inbound import encode_jwt_hs256
 
     token = encode_jwt_hs256({"tenant_id": TENANT, "sub": "seed-reader"}, secret="test-only")
-    ports = _boot_lifespan(monkeypatch, tmp_path, _Surface(), source_token=token)
+    ports = _boot_lifespan(monkeypatch, tmp_path, surface or _Surface(), source_token=token)
 
     def source(self, method, path, *, params, headers_override, timeout_seconds, **kwargs):
         assert method == "GET" and path == "/api/source-ingest/management/strategy-seeds"
@@ -1001,14 +1001,24 @@ def test_restart_empty_partial_seed_windows_never_backfill_until_full_head(monke
     assert action["action"] == "request_data_backfill"
 
 
-@pytest.mark.parametrize("source,status", [("seed", 422), ("spec", 400), ("seed", 503), ("spec", 403)])
+@pytest.mark.parametrize("source,status", [
+    ("seed", 422), ("spec", 400), ("seed", 503), ("spec", 403),
+    ("route_policy", 422), ("capability_snapshot", 400),
+    ("route_policy", None), ("capability_snapshot", None),
+])
 def test_restart_owner_failure_retries_unscored_positions_and_resets_rejected_cursor(
         monkeypatch, tmp_path, source, status):
     from services.control_plane.bff.source_management_client import SourceManagementClientError
     from services.persona.test_pool_autonomy_cycle import FakeRegistry, reg_entry
     world = World(tmp_path, [], live_member=True)
+    constraint = source in ("route_policy", "capability_snapshot")
+    if constraint:
+        monkeypatch.setitem(PERSONA, source + "_id", "private-reference")
     for owner in ("SEED", "SPEC"):
-        monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_BUDGET_SECONDS", "0.000000001")
+        if constraint:
+            monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_MAX_PAGES", "1")
+        else:
+            monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_BUDGET_SECONDS", "0.000000001")
         monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_PAGE_SIZE", "1")
     registry = FakeRegistry([reg_entry(i) for i in range(2)])
     registry.entries[0]["metadata"]["strategy_spec"]["data_dependencies"] = [{"ref": "news"}]
@@ -1030,20 +1040,41 @@ def test_restart_owner_failure_retries_unscored_positions_and_resets_rejected_cu
             raise SourceManagementClientError("secret-owner-message", status_code=status, error_code="FAILED")
         return {"items": [], "next_page_token": "s1" if not cursor else None}
 
+    def reject(*args):
+        raise HTTPError("https://private-url", status, "secret-owner-message", {"Authorization": "Bearer private-auth"}, None)
+
     def run():
-        return _restart_discovery(monkeypatch, tmp_path, world, registry, page)
+        surface = _Surface(policy={"policy_id": "private-reference"}, snapshot={"id": "private-reference"})
+        if fail and constraint:
+            surface = _Surface()
+            if status:
+                method = "list_route_policies" if source == "route_policy" else "get_capability_snapshot_for_persona"
+                monkeypatch.setattr(surface, method, reject)
+        return _restart_discovery(monkeypatch, tmp_path, world, registry, page, surface=surface)
 
     first = run()
-    assert first["partial_reason"] == first["spec_partial_reason"] == "time_budget"
+    assert first["partial_reason"] == first["spec_partial_reason"] == ("page_cap" if constraint else "time_budget")
+    assert first["read_resume"]["seed"] == "s1" and first["read_resume"]["spec"] == "reg-00000"
     fail = True
     failed = run()
-    assert failed["reason"].startswith("discovery_unavailable:") and f"http_{status}" in failed["reason"]
+    assert failed["reason"].startswith("discovery_unavailable:")
+    if status:
+        assert f"http_{status}" in failed["reason"]
+    else:
+        assert failed["reason"] == f"discovery_unavailable:RuntimeError: {source}_unavailable"
     assert failed["partial"] and not failed["matched"] and failed["candidates_considered"] == 0
-    assert "secret-owner-message" not in world.demands.path.read_text()
+    persisted = world.demands.path.read_text()
+    assert all(value not in persisted for value in ("secret-owner-message", "private-reference", "private-url", "private-auth"))
     assert not only_demand(world)["discovery"]["actions"]
+    assert not failed["match_requests"] and not world.tickets.list_research_tickets() and not world.memory
+    if constraint:
+        assert failed["read_resume"] == first["read_resume"]
+        assert len(registry.requests) == 1
     fail = False
     recovered = run()
-    assert request == [None, "s1", None if status == 422 else "s1"]
-    assert registry.requests[-1][1].get("page_token") == (None if status == 400 else "reg-00000")
-    assert recovered["partial"] and recovered["seed_read"]["resumed"] == (status != 422)
-    assert recovered["spec_read"]["resumed"] == (status != 400)
+    reset_seed = source == "seed" and status in (400, 422)
+    reset_spec = source == "spec" and status in (400, 422)
+    assert request == [None, "s1", None if reset_seed else "s1"]
+    assert registry.requests[-1][1].get("page_token") == (None if reset_spec else "reg-00000")
+    assert recovered["partial"] and recovered["seed_read"]["resumed"] == (not reset_seed)
+    assert recovered["spec_read"]["resumed"] == (not reset_spec)

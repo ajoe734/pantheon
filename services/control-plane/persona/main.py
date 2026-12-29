@@ -369,7 +369,7 @@ async def persona_lifespan(app):
         from services.control_plane.cron.persona_cron_registrar import PersonaCronRegistrar
         from services.persona.pool_autonomy_cycle import governed_discovery_loader
 
-        def _source_read_unconfigured(code):
+        def _source_read_unavailable(code):
             # Bounded code the cycle can report (data_needs_unavailable:RuntimeError:<code>); no message text.
             exc = RuntimeError(code)
             exc.error_code = code
@@ -383,12 +383,12 @@ async def persona_lifespan(app):
             from services.service_token_file import configured_service_token
             client = SourceManagementClient(**client_options)
             if not client.configured:
-                raise _source_read_unconfigured("seed_store_unconfigured")
+                raise _source_read_unavailable("seed_store_unconfigured")
             token = configured_service_token("PERSONA_SOURCE_INGEST_SERVICE_TOKEN") or configured_service_token(
                 "PERSONA_POOL_SOURCE_READ_TOKEN"
             )
             if not token:
-                raise _source_read_unconfigured("seed_store_credential_unconfigured")
+                raise _source_read_unavailable("seed_store_credential_unconfigured")
             auth_mark = authorization.set("Bearer " + token)
             tenant_mark = selected_tenant.set(persona["tenant_id"])
             try:
@@ -438,7 +438,7 @@ async def persona_lifespan(app):
                         str(policy.get("policy_id") or "").strip(), str(policy.get("id") or "").strip()} - {""}:
                     return policy
             # referenced policy unreadable/mismatched: never score without (or with other) constraints
-            raise RuntimeError(f"route_policy_unavailable:{policy_id}")
+            raise _source_read_unavailable("route_policy_unavailable")
 
         def _capability_snapshot(persona):
             inline = persona.get("capability_snapshot")
@@ -447,7 +447,7 @@ async def persona_lifespan(app):
             snapshot = _owner_surface_reads(persona, lambda surface, pid: surface.get_capability_snapshot_for_persona(pid))
             snapshot_id = str(persona.get("capability_snapshot_id") or "").strip()
             if not snapshot and snapshot_id:
-                raise RuntimeError(f"capability_snapshot_unavailable:{snapshot_id}")
+                raise _source_read_unavailable("capability_snapshot_unavailable")
             return snapshot or {}
 
         # StrategySpec candidates come from the registry owner through the cycle ports (specs=None).
