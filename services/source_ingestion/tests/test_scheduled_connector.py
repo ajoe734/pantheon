@@ -2028,6 +2028,50 @@ def test_steady_controller_calls_drive_real_scheduler_and_collector_adapter(stea
     assert final["source_record_count"] == 2
 
 
+@pytest.mark.parametrize("stage", ["unproven", "record_failure", "record_success", "batch", "transfer"])
+def test_configured_collector_owns_delivery_until_batch_return(tmp_path, monkeypatch, stage):
+    from services.source_ingestion import configured
+    from services.source_ingestion.connectors import SourceEvidenceError, SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import CollectorPullResult
+    from services.source_ingestion.tests.test_collector_outcome_truth import setup_path
+    from services.source_ingestion.tests.test_ingest_run import ReleasableDelivery
+
+    _, _, _, store, _ = setup_path(tmp_path, monkeypatch)
+    events = []
+    records = () if stage in {"unproven", "record_failure"} else (
+        SourceRecord("row", "conn-truth", "social", "title", "ref"),
+    )
+    delivery = ReleasableDelivery(records, lambda: events.append("ack"), lambda: events.append("release"))
+    pull = CollectorPullResult(records, "next", 1, delivery=delivery)
+    monkeypatch.setattr(configured, "execute_provider_owned_adapter", lambda **kwargs: pull)
+    record = store.record_fetch_attempt
+
+    def record_attempt(connector_id, *, success, **kwargs):
+        assert not events
+        if stage == ("record_success" if success else "record_failure"):
+            raise OSError(stage)
+        return record(connector_id, success=success, **kwargs)
+
+    monkeypatch.setattr(store, "record_fetch_attempt", record_attempt)
+    if stage == "batch":
+        def fail_batch(**kwargs):
+            raise OSError("batch")
+
+        monkeypatch.setattr(configured, "IngestBatch", fail_batch)
+
+    fetcher = configured.ConfiguredConnectorFetcher(store)
+    if stage == "transfer":
+        batch = fetcher.fetch_batch("conn-truth", "start")
+        assert not events and batch.collector_delivery is delivery
+        batch.collector_delivery.acknowledge()
+        assert events == ["ack"]
+    else:
+        error = SourceEvidenceError if stage == "unproven" else OSError
+        with pytest.raises(error, match="empty outcome" if stage == "unproven" else stage):
+            fetcher.fetch_batch("conn-truth", "start")
+        assert events == ["release"]
+
+
 def test_collector_empty_then_paused_preserves_source_records_freshness_and_health(client, monkeypatch):
     import json
     from services.source_ingestion.tests.test_collector_outcome_truth import CURSOR, SOURCE, setup_path

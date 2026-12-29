@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import fcntl
+import gc
 import importlib
 import json
 import os
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+
+from services.source_ingestion.tests.test_ingest_run import ReleasableDelivery
 
 
 def _read_headers(tenant: str = "tenant-dev") -> dict[str, str]:
@@ -174,7 +179,7 @@ def test_operator_stop_preservation_blocks_schedule_enable(client) -> None:
     assert "disabled by explicit operator stop" in failed[0]["error"]
 
 
-def _failing_scheduler(tmp_path):
+def _failing_scheduler(tmp_path, max_attempts=1):
     from services.foundation import DeadLetterQueue
     from services.source_ingestion.connectors.base import SourceConnector
     from services.source_ingestion.ingest_manager import IngestManager
@@ -185,7 +190,228 @@ def _failing_scheduler(tmp_path):
     store = JsonlIngestScheduleStore(tmp_path / 'ingest_schedule.jsonl')
     dlq = DeadLetterQueue(tmp_path / 'source_ingest_dlq.jsonl')
     dlq.load_from_spill()
-    return IngestionScheduler(manager=manager, store=store, dead_letter_queue=dlq, max_attempts=1)
+    return IngestionScheduler(manager=manager, store=store, dead_letter_queue=dlq, max_attempts=max_attempts)
+
+
+@pytest.fixture
+def delivery_lock(tmp_path):
+    """The delivery owns a real exclusive lock until acknowledged or dropped."""
+    path = tmp_path / "delivery.lock"
+
+    def acquire():
+        handle = path.open("a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise RuntimeError("store_busy") from None
+        return handle
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield acquire
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("failure", ["validate", "process", "acknowledge"])
+@pytest.mark.parametrize("recover", [True, False])
+def test_collector_delivery_retry(tmp_path, delivery_lock, failure, recover, explicit):
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import CollectorDelivery
+    from services.source_ingestion.scheduler import IngestBatch, SourceWatermark
+
+    scheduler = _failing_scheduler(tmp_path, max_attempts=3)
+    initial = SourceWatermark("repeat-poller", "macro", "start", "2026-12-22T00:00:00Z")
+    scheduler.store.update_watermark(initial)
+    attempts, acknowledgements = [], []
+    releases, retained, errors = [], [], []
+
+    class TracedDelivery(ReleasableDelivery):
+        def validate(self, records):
+            try:
+                super().validate(records)
+            except Exception as exc:
+                errors.append((exc, exc.__traceback__))
+                raise
+
+    records = (SourceRecord("row", "repeat-poller", "macro", "title", "ref"),)
+
+    def fetch(cursor):
+        lock = delivery_lock()
+        attempts.append(cursor)
+        attempt = len(attempts)
+        fail = not recover or attempt == 1
+
+        def acknowledge():
+            if fail and failure == "acknowledge":
+                raise OSError("acknowledgement failed")
+            acknowledgements.append(attempt)
+            lock.close()
+
+        rows = () if fail and failure == "process" else records
+        expected = () if fail and failure == "validate" else rows
+        if explicit:
+            def release():
+                releases.append(attempt)
+                lock.close()
+
+            delivery = TracedDelivery(expected, acknowledge, release)
+            retained.append(delivery)
+        else:
+            delivery = CollectorDelivery(expected, acknowledge)
+            weakref.finalize(delivery, lock.close)
+        return IngestBatch(records=rows, next_watermark="next", collector_delivery=delivery)
+
+    result = scheduler.run_once(connector_id="repeat-poller", trace_id="retry", fetch_batch=fetch)
+    assert attempts == ["start"] * (2 if recover else 3), result.run.events[-1].message
+    delivery_lock().close()
+    if explicit:
+        assert releases == ([1] if recover else [1, 2, 3])
+        assert len(retained) == len(attempts)
+        if failure == "validate":
+            assert len(errors) == len(releases)
+            for exc, tb in errors:
+                assert "coverage mismatch" in str(exc)
+                assert tb.tb_frame.f_locals["self"] in retained
+    if recover:
+        assert result.run.status.value == "completed"
+        assert acknowledgements == [2]
+        assert scheduler.store.get_watermark("repeat-poller").value == "next"
+        assert not result.dlq_entries and result.typed_failure is None
+    else:
+        assert result.run.status.value == "failed"
+        assert not acknowledgements and result.collector_delivery is None
+        assert result.watermark == scheduler.store.get_watermark("repeat-poller") == initial
+        entry, = result.dlq_entries
+        assert entry.event.payload["attempts"] == 3
+        assert entry.reason == result.run.events[-1].message == {
+            "validate": "collector delivery record coverage mismatch",
+            "process": "scheduled ingest returned zero rows without explicit no-new-data marker",
+            "acknowledge": "acknowledgement failed",
+        }[failure]
+        assert result.typed_failure["code"] == (
+            "network_transport_failure" if failure == "acknowledge" else "source_evidence_rejected"
+        )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("mode", ["immediate", "deferred", "derived", "rejected", "watermark_error"])
+def test_collector_delivery_ownership(tmp_path, delivery_lock, monkeypatch, mode, explicit):
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import CollectorDelivery
+    from services.source_ingestion.scheduler import IngestBatch
+
+    scheduler = _failing_scheduler(tmp_path, max_attempts=2)
+    acknowledgements, releases, retained = [], [], []
+
+    def fetch(cursor):
+        lock = delivery_lock()
+
+        def acknowledge():
+            acknowledgements.append(cursor)
+            lock.close()
+
+        records = (SourceRecord("row", "repeat-poller", "macro", "title", "ref",
+                                status="rejected" if mode == "rejected" else "normalized"),)
+        derived = ()
+        if mode == "derived":
+            derived = (SourceRecord("derived", "repeat-poller", "market", "series", "ref",
+                                    metadata={"dataset": "tw_macro_series"}),)
+        if explicit:
+            def release():
+                releases.append(cursor)
+                lock.close()
+
+            delivery = ReleasableDelivery(derived + records, acknowledge, release)
+            retained.append(delivery)
+        else:
+            delivery = CollectorDelivery(derived + records, acknowledge)
+            weakref.finalize(delivery, lock.close)
+        return IngestBatch(records=records, derived_records=derived, next_watermark="next",
+                           collector_delivery=delivery)
+
+    def run():
+        return scheduler.run_once(connector_id="repeat-poller", trace_id="ownership",
+                                  fetch_batch=fetch, defer_commit=mode == "deferred")
+
+    if mode == "watermark_error":
+        def fail_write(_):
+            raise OSError("watermark unavailable")
+
+        monkeypatch.setattr(scheduler.store, "update_watermark", fail_write)
+        with pytest.raises(OSError, match="watermark unavailable"):
+            run()
+        assert acknowledgements == [None]
+        assert scheduler.store.get_watermark("repeat-poller") is None
+    else:
+        result = run()
+        watermark = scheduler.store.get_watermark("repeat-poller")
+        if mode == "rejected":
+            assert result.run.status.value == "rejected"
+            assert result.typed_failure["code"] == "all_records_rejected"
+            assert not acknowledgements and result.collector_delivery is None and watermark is None
+        else:
+            assert result.run.status.value == "completed"
+            if mode == "immediate":
+                assert watermark.value == "next"
+            else:
+                assert not acknowledgements and watermark is None
+                with pytest.raises(RuntimeError, match="store_busy"):
+                    delivery_lock()
+                result.collector_delivery.acknowledge()
+            assert acknowledgements == [None]
+    delivery_lock().close()
+    assert releases == ([None] if explicit and mode == "rejected" else [])
+
+
+@pytest.mark.parametrize("failure", ["connector", "derived", "persist", "result"])
+def test_deferred_delivery_released_before_result_transfer(tmp_path, monkeypatch, failure):
+    from services.source_ingestion import scheduler as module
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    scheduler = _failing_scheduler(tmp_path)
+    events = []
+    connector_id = "other" if failure == "connector" else "repeat-poller"
+    records = (SourceRecord("row", connector_id, "macro", "title", "ref"),)
+    derived = ()
+    if failure == "derived":
+        derived = (SourceRecord("derived", connector_id, "market", "series", "ref",
+                                metadata={"dataset": "wrong"}),)
+    delivery = ReleasableDelivery(derived + records, lambda: events.append("ack"), lambda: events.append("release"))
+    batch = module.IngestBatch(records=records, derived_records=derived, collector_delivery=delivery,
+                               next_watermark="next")
+
+    def run():
+        return scheduler.run_once(connector_id="repeat-poller", trace_id="deferred",
+                                  fetch_batch=lambda cursor: batch, defer_commit=True)
+
+    if failure in {"connector", "derived"}:
+        result = run()
+        assert result.run.status.value == "failed" and result.collector_delivery is None
+        assert result.dlq_entries and result.watermark is None
+    else:
+        upsert = scheduler.store.upsert_run
+
+        def persist(run):
+            if run.status.value == "completed":
+                raise OSError("persist")
+            return upsert(run)
+
+        def fail_result(**kwargs):
+            raise OSError("result")
+
+        if failure == "persist":
+            monkeypatch.setattr(scheduler.store, "upsert_run", persist)
+        else:
+            monkeypatch.setattr(module, "ScheduledIngestResult", fail_result)
+        with pytest.raises(OSError, match=failure):
+            run()
+    assert events == ["release"]
+    assert scheduler.store.get_watermark("repeat-poller") is None
 
 
 def _fail_repeat(scheduler, error='parse blocked', frontier='frontier-one'):

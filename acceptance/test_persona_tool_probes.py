@@ -432,18 +432,19 @@ def test_devb_rejects_wrong_mode_path_command_and_extra_fields(sid):
         assert not _devb(body)["passed"]
 
 
+@pytest.mark.parametrize("sid", GOVERNED_MCP_SERVERS)
 @pytest.mark.parametrize("key", MCP_BROKER_REFS)
 @pytest.mark.parametrize("bad", [None, "http://expanded.invalid", "__OPENCLAW_REDACTED__", "literal-secret",
                                  "${OTHER_REFERENCE}", "true"])
-def test_devb_only_accepts_exact_broker_references(key, bad):
+def test_devb_only_accepts_exact_broker_references(sid, key, bad):
     body = _registration()
-    env = body["registered"][MARKET_SERVER]["env"]
+    env = body["registered"][sid]["env"]
     if bad is None:
         del env[key]
     else:
         env[key] = bad
     report = _devb(body)
-    assert report["failures"] == [f"{MARKET_SERVER}:invalid_broker_refs"]
+    assert report["failures"] == [f"{sid}:invalid_broker_refs"]
     assert "env" not in json.dumps(report) and key not in json.dumps(report)
     assert bad in (None, "true") or bad not in json.dumps(report)
 
@@ -481,6 +482,7 @@ def test_devb_503_only_reports_known_code_and_reason(code, reason, expected):
 
 
 @pytest.mark.parametrize("reason,server_id,shape,suffix", [
+    ("invalid_governed_mcp_server", WORKER_SERVER, "broker_refs", f":{WORKER_SERVER}:broker_refs"),
     ("invalid_governed_mcp_server", MARKET_SERVER, "args", f":{MARKET_SERVER}:args"),
     ("invalid_governed_mcp_server", "private", "args", ""),
     ("invalid_governed_mcp_server", MARKET_SERVER, "private", ""),
@@ -494,6 +496,8 @@ def test_devb_503_shape_labels_come_only_from_fixed_sets(reason, server_id, shap
                       "server_id": server_id, "shape": shape, "private": "private"}).encode()
     error = HTTPError("http://private.invalid", 503, "private", {}, io.BytesIO(raw))
     report = mcp_check.verify_mcp_registration(_routes({"/api/openclaw-adapter/agents/mcp/governed-servers": error}))
+    assert not report["passed"] and not report.get("not_applicable")
+    assert report["desired_active"] is None and report["registered"] is None
     assert report["failures"] == [
         f"gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:{reason}{suffix}"
     ]
