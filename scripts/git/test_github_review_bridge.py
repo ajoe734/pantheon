@@ -3273,6 +3273,7 @@ class PreDispatchConfirmationTests(unittest.TestCase):
         repository_view: Any,
         sample=None,
         recover: bool = True,
+        now: float | None = None,
     ) -> tuple[Any, int]:
         pr, head, branch, _, _ = sample or self.SAMPLES[0]
         workflow_id = self.WORKFLOW_ID
@@ -3304,6 +3305,7 @@ class PreDispatchConfirmationTests(unittest.TestCase):
             repository=REPOSITORY,
             binding={"pr": pr, "head_sha": head, "head_branch": branch, "base": "dev"},
             recover=recover,
+            now=now,
         )
         return outcome, len(posts)
 
@@ -3374,6 +3376,38 @@ class PreDispatchConfirmationTests(unittest.TestCase):
                 outcome, posts = self._dispatch(workflow_view=first, repository_view=second)
                 self.assertEqual(posts, 0)
                 self.assertEqual(outcome.status, "unknown", outcome.detail)
+
+    def test_views_must_agree_on_the_time_that_starts_the_cooldown(self) -> None:
+        now = bridge._parse_iso_timestamp("2026-12-29T17:50:00Z")
+        failed = self._run(
+            status="completed", conclusion="failure", created_at="2026-12-29T17:00:00Z"
+        )
+        old, recent = "2026-12-29T17:10:00Z", "2026-12-29T17:49:00Z"
+        cases = {
+            "old_then_recent": (old, recent, "unknown", 0),
+            "missing_then_recent": (None, recent, "unknown", 0),
+            "recent_then_old": (recent, old, "dispatched", 0),
+            "old_then_missing": (old, None, "unknown", 0),
+            "both_recent": (recent, recent, "dispatched", 0),
+            "both_old": (old, old, "dispatched_now", 1),
+            "same_instant_other_format": (old, "2026-12-29T17:10:00+00:00", "dispatched_now", 1),
+            "both_fall_back_to_created": (None, None, "dispatched_now", 1),
+        }
+        for label, (first, second, status, expected_posts) in cases.items():
+            with self.subTest(label):
+                outcome, posts = self._dispatch(
+                    workflow_view=[{**failed, "updated_at": first}],
+                    repository_view=[{**failed, "updated_at": second}],
+                    now=now,
+                )
+                self.assertEqual((outcome.status, posts), (status, expected_posts), outcome.detail)
+        with self.subTest("no_usable_time_in_second_view"):
+            outcome, posts = self._dispatch(
+                workflow_view=[failed],
+                repository_view=[{**failed, "created_at": None, "updated_at": None}],
+                now=now,
+            )
+            self.assertEqual((outcome.status, posts), ("unknown", 0), outcome.detail)
 
     def test_rerun_in_progress_in_second_view_is_not_redispatched(self) -> None:
         failed = self._run(status="completed", conclusion="failure")

@@ -9189,8 +9189,11 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
         first = self._failed_run(40)
         untitled = {"display_title": "Branch CI Gate"}
         newer = self._failed_run(1, run_attempt=2)
+        recent = {"updated_at": self._aged(1)}
         for label, first_run, second_run, posts in (
             ("consistent", first, first, 1),
+            ("newer_update_time", first, {**first, **recent}, 0),
+            ("missing_then_newer_update_time", {**first, "updated_at": None}, {**first, **recent}, 0),
             ("untitled", first, {**first, **untitled}, 0),
             ("untitled_newer_attempt", first, {**newer, **untitled}, 0),
             (

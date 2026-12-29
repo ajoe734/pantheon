@@ -24,7 +24,7 @@
     "not_established": "The lookup answer received at the second dispatch was not kept. The root cause is not established; the omitted and untitled first answers are offline reproductions."
   },
   "change": {
-    "scripts/git/github_review_bridge.py": "dispatch_branch_ci_if_needed confirms immediately before the POST with one bounded, paginated read of repos/{repo}/actions/runs?event=workflow_dispatch&head_sha=. An active or succeeded same-PR/head/branch run absent from the workflow view is reused. A failed, malformed or truncated read holds the dispatch as unknown. A run the workflow view matched to this PR must be listed again with the same id, run_attempt, status, conclusion and PR identity, else unknown (a rerun that is active or succeeded and still identified is reused). A run of this head and branch without PR number or head SHA holds the dispatch in any state, in either view, unless the repository view identifies the same run id. The existing paginator is shared by both reads.",
+    "scripts/git/github_review_bridge.py": "dispatch_branch_ci_if_needed confirms immediately before the POST with one bounded, paginated read of repos/{repo}/actions/runs?event=workflow_dispatch&head_sha=. An active or succeeded same-PR/head/branch run absent from the workflow view is reused. A failed, malformed or truncated read holds the dispatch as unknown. A run the workflow view matched to this PR must be listed again with the same id, run_attempt, status, conclusion, reference time (updated_at, else created_at) and PR identity, else unknown (a rerun that is active or succeeded and still identified is reused). A run of this head and branch without PR number or head SHA holds the dispatch in any state, in either view, unless the repository view identifies the same run id. The existing paginator is shared by both reads.",
     "scripts/git/auto_integrator.py": "The integrator reads the dispatch outcome, so a reused run is reported as not re-dispatching instead of dispatched."
   },
   "known_limits": [
@@ -34,7 +34,7 @@
   ],
   "verification": {
     "offline_only": "No workflow was dispatched, rerun or cancelled. One read-only GET of the repository runs view for #9497 head d1751e2c0a79 returned both historical runs with workflow_id 278205246 and PR-titled display_title.",
-    "new_tests_on_origin_dev_modules": "PreDispatchConfirmationTests run against the unchanged modules: 4 tests, 16 failing subtests.",
+    "new_tests_on_origin_dev_modules": "PreDispatchConfirmationTests run against the unchanged modules: 37 failing subtests and 1 further failing test.",
     "commands": [
       "python -m pytest -q -p no:cacheprovider scripts/test_ci_fast_checks.py scripts/test_run_auto_integrator.py .orchestrator/test_approved_unreported_checks_dispatch.py .orchestrator/rewrite/test_integration_receipt.py scripts/git/test_github_review_bridge.py scripts/git/test_auto_integrator.py",
       "python3 -m unittest scripts/git/test_task_review_merge_gate.py",
@@ -58,6 +58,13 @@
       "decision": "reopen",
       "finding": "AC2/3: a known run id listed untitled with a newer failed attempt in the second view was dispatched again, skipping cooldown and recovery budget; an unidentified failure on one side counted as no run.",
       "resolution": "Known ids must match attempt, status, conclusion and identity; unidentified runs hold in any state. Reverse tests added for the bridge and the integrator; 9 subtests fail on the reviewed bridge."
+    },
+    {
+      "reviewed_head": "2440cb1e97c42040e17d2275ad98e6bbc7c4ad76",
+      "reviewer": "Codex",
+      "decision": "reopen",
+      "finding": "AC2/3: the two views were not compared on the time that orders runs and starts the 600 s cooldown, so a failed run listed as recently updated in the second view only was dispatched again.",
+      "resolution": "The run signature includes that time, parsed. Bridge and integrator reverse tests with consistent controls added; 6 subtests fail on the reviewed bridge."
     }
   ]
 }

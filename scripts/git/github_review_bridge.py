@@ -1817,6 +1817,13 @@ def _parse_iso_timestamp(value: Any) -> float | None:
     return parsed.timestamp()
 
 
+def _workflow_run_reference_time(run: Mapping[str, Any]) -> float | None:
+    """Time that orders finished runs and starts their cooldown."""
+
+    updated = _parse_iso_timestamp(run.get("updated_at"))
+    return updated if updated is not None else _parse_iso_timestamp(run.get("created_at"))
+
+
 def _workflow_run_matches_pr_head(
     run: Mapping[str, Any],
     *,
@@ -2048,8 +2055,7 @@ def inspect_branch_ci_dispatch_state(
         status = str(run.get("status") or "").strip().lower()
         conclusion = str(run.get("conclusion") or "").strip().lower()
         created = _parse_iso_timestamp(run.get("created_at"))
-        updated = _parse_iso_timestamp(run.get("updated_at"))
-        ref_ts = updated if updated is not None else created
+        ref_ts = _workflow_run_reference_time(run)
         age = max(0.0, current - created) if created is not None else None
         if status in FULL_CI_DISPATCH_ACTIVE_STATUSES:
             age_note = f" ({int(age // 60)}m old)" if age is not None else ""
@@ -2240,8 +2246,9 @@ def _confirm_branch_ci_dispatch_absent(
 
     One workflow-runs answer can omit a run, or list it before its PR title is
     set. Returns None only when this second read-only view lists every run
-    ``state`` matched with the same identity, attempt and outcome, holds no other
-    run of this PR, and leaves no run of this head and branch unidentified.
+    ``state`` matched with the same identity, attempt, outcome and reference
+    time, holds no other run of this PR, and leaves no run of this head and
+    branch unidentified.
     """
 
     def unconfirmed(reason: str) -> FullCiDispatchOutcome:
@@ -2287,9 +2294,12 @@ def _confirm_branch_ci_dispatch_absent(
         )
 
     def signature(run: Mapping[str, Any]) -> tuple[str, ...]:
-        return tuple(
-            str(run.get(key) or "")
-            for key in ("id", "run_attempt", "status", "conclusion")
+        return (
+            *(
+                str(run.get(key) or "")
+                for key in ("id", "run_attempt", "status", "conclusion")
+            ),
+            str(_workflow_run_reference_time(run)),
         )
 
     known = {
