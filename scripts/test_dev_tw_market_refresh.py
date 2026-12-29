@@ -9596,8 +9596,11 @@ def test_r3_redirect_transport_external_request_ceilings(tmp_path: Path, monkeyp
     monkeypatch.setenv("PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "openapi.taifex.com.tw,www.taifex.com.tw,api.finmindtrade.com")
     monkeypatch.setattr(taiwan_official.time, "sleep", lambda _s: None)
     fake_addr = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-    monkeypatch.setattr(_socket, "getaddrinfo", lambda *a, **kw: fake_addr)
-    monkeypatch.setattr(ee.socket, "getaddrinfo", lambda *a, **kw: fake_addr)
+
+    def _offline_resolver(*_a, **_kw):
+        return fake_addr
+
+    # ``open_external_url`` bound its default resolver at import: every wrapper passes this one explicitly.
 
     counts = {"logical": 0, "wire": 0}
     hop_state: dict[int, int] = {}
@@ -9606,7 +9609,7 @@ def test_r3_redirect_transport_external_request_ceilings(tmp_path: Path, monkeyp
     def _counting_open(req, **kw):
         hop_state.clear()
         counts["logical"] += 1
-        return real_open(req, **kw)
+        return real_open(req, resolver=_offline_resolver, **kw)
 
     def _fake_https_open(self, req):
         counts["wire"] += 1
@@ -9666,7 +9669,7 @@ def test_r3_redirect_transport_external_request_ceilings(tmp_path: Path, monkeyp
         name = req.full_url.rsplit("/", 1)[-1].split("?", 1)[0]
         ssf_logical_by_name[name] = ssf_logical_by_name.get(name, 0) + 1
         counts["logical"] += 1
-        return real_open(req, **kw)
+        return real_open(req, resolver=_offline_resolver, **kw)
 
     def _ssf_https_open(self, req):
         counts["wire"] += 1
@@ -9739,7 +9742,7 @@ def test_r3_redirect_transport_external_request_ceilings(tmp_path: Path, monkeyp
         pc_log = {"n": 0}
         def _pc_replay_open(req, **kw):
             hop_state.clear(); pc_log["n"] += 1; counts["logical"] += 1
-            return real_open(req, **kw)
+            return real_open(req, resolver=_offline_resolver, **kw)
         def _pc_replay_https(self, req):
             counts["wire"] += 1; key = id(self.policy); hop = hop_state.get(key, 0) + 1; hop_state[key] = hop
             if hop <= 3:
@@ -10239,6 +10242,7 @@ def test_r8_put_call_multi_session_partitions(tmp_path: Path, monkeypatch, mode:
     ("dual", "none"), ("keyed_only", "none"), ("dual", "stored_short"), ("keyed_only", "stored_short"),
     ("keyed_only", "stored_missing"), ("keyed_only", "other_run"), ("keyed_only", "stored_more"),
     ("dual", "market_alias"), ("dual", "margin_no_underlying"),
+    ("dual", "repeated_partition"), ("keyed_only", "repeated_partition"),
 ])
 def test_r8_ssf_early_publication_and_stored_evidence(tmp_path: Path, monkeypatch, mode: str, tamper: str) -> None:
     """12/25 06:49 the job is scheduled for 12/23 while the provider already serves 12/24."""
@@ -10263,6 +10267,9 @@ def test_r8_ssf_early_publication_and_stored_evidence(tmp_path: Path, monkeypatc
             proof["stored_row_count"] = 200
         elif tamper == "other_run":
             stored["keyed_receipts"].append({**proof, "ingest_run_id": "run-other"})
+        elif tamper == "repeated_partition":
+            stored["keyed_receipts"].append(
+                {**proof, "generation": "g-other", "content_digest": "sha256:" + "0" * 64})
         elif tamper == "market_alias":
             nrow["raw_market_row"]["contract"] = "ZZF"
         elif tamper == "margin_no_underlying":

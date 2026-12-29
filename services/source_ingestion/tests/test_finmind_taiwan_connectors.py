@@ -680,3 +680,23 @@ def test_r10_ordinary_broker_fetch_refuses_duplicate_json_keys(body) -> None:
     fetcher._get_raw = lambda url, **kwargs: (body, {"http_status": 200})
     with pytest.raises(FinMindFetchError, match="duplicate keys"):
         fetcher.fetch_broker_report("2330", "2026-12-24")
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda rows: {"data": rows},
+    lambda rows: {"data": {"data": rows}},
+    lambda rows: {"data": {"results": rows}},
+    lambda rows: {"data": {"items": rows}},
+    lambda rows: {"results": rows},
+    lambda rows: {"items": rows},
+])
+@pytest.mark.parametrize("envelope,conflicting", [
+    ({"date": "2026-12-24", "stock_id": "2330"}, False),
+    ({"date": "2026-12-23"}, True),
+    ({"stock_id": "2331"}, True),
+])
+def test_broker_envelope_is_compared_with_rows_in_every_form(wrap, envelope, conflicting) -> None:
+    from services.source_ingestion.connectors.finmind_taiwan import broker_envelope_conflicts
+
+    rows = [{"date": "2026-12-24", "stock_id": "2330", "securities_trader_id": "1", "buy": 1, "sell": 0}]
+    assert broker_envelope_conflicts({**envelope, **wrap(rows)}) is conflicting

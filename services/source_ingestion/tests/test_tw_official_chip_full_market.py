@@ -355,6 +355,8 @@ def test_readback_coverage_helper_handles_old_image_record_shape() -> None:
     assert out["is_failure"] is False and out["stored_count"] == 500
     new = ns["chip_row_coverage_outcome"](TWSE_MARGIN, {"provider_listed_count": 1310}, 500, "2026-11-18", "2026-11-18")
     assert new["status"] == "partial" and new["missing_count"] == 810
+    over = ns["chip_row_coverage_outcome"](TWSE_MARGIN, {"provider_listed_count": 1}, 2, "2026-11-18", "2026-11-18")
+    assert (over["status"], over["is_failure"]) == ("count_conflict", True)
     assert ns["chip_row_coverage_outcome"]("tw-official-twse-institutional-flow", {}, 1, "x", "y") is None
 
 
@@ -681,27 +683,26 @@ def test_margin_chain_replay_rejects_missing_balances_and_zero_overlap_gap_bridg
         encoding="utf-8",
     )
     adapter_gap = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=root_gap))
-    with pytest.raises(SourceEvidenceError, match="no comparable numeric"):
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
         adapter_gap.records_from_payload(
             "tw_margin_short_balance", "TWSE",
             [{"股票代號": "1101", "股票名稱": "TCC", "融資前日餘額": "10", "融資今日餘額": "12",
               "融券前日餘額": "1", "融券今日餘額": "2"}],
             fetch_time=fetch_1225, trace_id="g1",
         )
-    with pytest.raises(SourceEvidenceError, match="no comparable numeric"):
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
         adapter_gap.records_from_payload(
             "tw_margin_short_balance", "TWSE", [{"股票代號": "2330", "股票名稱": "TSMC"}],
             fetch_time=fetch_1225, trace_id="g2",
         )
-    bridged = adapter_gap.records_from_payload(
-        "tw_margin_short_balance", "TWSE",
-        [{"股票代號": "2330", "股票名稱": "TSMC", "融資前日餘額": "0", "融資今日餘額": "150",
-          "融券前日餘額": "0", "融券今日餘額": "30"}],
-        fetch_time=fetch_1225, trace_id="g3",
-    )
-    assert {r.metadata["date"] for r in bridged} == {"2026-12-24"}
-    chain = bridged[0].metadata["normalized_row"]["session_chain"]
-    assert chain["status"] == "gap_bridged" and chain["compared_session"] == "2026-12-22"
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
+        adapter_gap.records_from_payload(
+            "tw_margin_short_balance", "TWSE",
+            [{"股票代號": "2330", "股票名稱": "TSMC", "融資前日餘額": "0", "融資今日餘額": "150",
+              "融券前日餘額": "0", "融券今日餘額": "30"}],
+            fetch_time=fetch_1225, trace_id="g3",
+        )
+    assert not (root_gap / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
 
 
 @pytest.mark.parametrize("alias", ["Date", "TradingDate", "PublicationDate"])
@@ -768,20 +769,20 @@ def test_margin_multiday_gap_rejects_1221_replay_and_writes_no_1224(tmp_path: Pa
     )
     writer.write_run(result=SimpleNamespace(records=r2, run=SimpleNamespace(ingest_run_id="r-1222")), connector=adapter.connector())
     # Missing 12/23. On 12/25 08:25 Taipei, replaying 12/21 (80, 90) MUST fail closed and NOT write date=2026-12-24.
-    with pytest.raises(SourceEvidenceError, match="predates stored session|repeats stored session"):
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
         adapter.records_from_payload(
             "tw_margin_short_balance", "TWSE", _margin_payload(80, 90),
             fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-replay-1221",
         )
     assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
 
-    # Legitimate 12/24 payload (110, 120) still gap-bridges and writes date=2026-12-24.
-    r4 = adapter.records_from_payload(
-        "tw_margin_short_balance", "TWSE", _margin_payload(110, 120),
-        fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-1224",
-    )
-    assert {r.metadata["date"] for r in r4} == {"2026-12-24"}
-    assert r4[0].metadata["normalized_row"]["session_chain"]["status"] == "gap_bridged"
+    # 12/23 is missing, so even the real 12/24 batch (110, 120) has no positive date evidence.
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
+        adapter.records_from_payload(
+            "tw_margin_short_balance", "TWSE", _margin_payload(110, 120),
+            fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="m-1224",
+        )
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
 
 
 def _balances(n: int, unchanged: int) -> list[dict]:
@@ -958,7 +959,7 @@ def test_undated_previous_partition_is_compared_with_stored_history(tmp_path) ->
     write("2026-12-22", [{**m, "date": "2026-12-22", "event_time": "2026-12-22", "normalized_row": {
         **m["normalized_row"], "date": "2026-12-22", "event_time": "2026-12-22", "session_chain": {}}} for m in stored])
     write("2026-12-23", [{**m, "date": "", "normalized_row": {**m["normalized_row"], "date": ""}} for m in stored])
-    with pytest.raises(SourceEvidenceError, match="repeats the stored session"):
+    with pytest.raises(SourceEvidenceError, match="holds only undated rows"):
         fetch(payload)
 
 
@@ -994,7 +995,8 @@ def test_r8_one_symbol_anchor_cannot_date_a_batch_with_stated_balances(tmp_path,
             **stored["normalized_row"], "date": "2026-12-22", "event_time": "2026-12-22", "session_chain": {}}}
     write("2026-12-22" if skipped_sessions else "2026-12-23", [stored])
     following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "500"} for row in payload]
-    with pytest.raises(SourceEvidenceError, match="shares only 1"):
+    why = "without provider date evidence" if skipped_sessions else "shares only 1"
+    with pytest.raises(SourceEvidenceError, match=why):
         fetch(following)
 
 
@@ -1062,15 +1064,32 @@ def test_r11_margin_batch_across_two_missing_sessions_is_not_dated_by_exclusion(
     (_r11_margin(230, 240, one_sided=True), True),
     (_r11_margin(230, -9), True),  # includes a legitimate zero balance
 ])
-@pytest.mark.parametrize("anchor_day", [24, 23])  # chain verified against 12/23; bridged from 12/22
+@pytest.mark.parametrize("anchor_day", [24, 23])  # chain verified against 12/23; 12/23 missing: refused
 def test_r11_undated_margin_batch_needs_current_balances(tmp_path: Path, monkeypatch, payload, stored, anchor_day) -> None:
     monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
     _r11_margin_run(tmp_path, _r11_margin(220, 230) if anchor_day == 24 else _r11_margin(210, 220), anchor_day)
     target = tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24"
-    if stored:
+    if stored and anchor_day == 24:
         records = _r11_margin_run(tmp_path, payload, 25)
         assert {r.metadata["date"] for r in records} == {"2026-12-24"} and target.exists()
     else:
-        with pytest.raises(SourceEvidenceError, match="refusing to store"):
+        why = "refusing to store" if anchor_day == 24 else "without provider date evidence"
+        with pytest.raises(SourceEvidenceError, match=why):
             _r11_margin_run(tmp_path, payload, 25)
         assert not target.exists()
+
+
+@pytest.mark.parametrize("anchor_previous,replay", [
+    (210, _r11_margin(190, 200)),  # R12: older than the 12/22 anchor
+    (None, _r11_margin(200, 210)),  # R12: anchor has no previous balances and the batch is 12/21 again
+])
+def test_r12_one_missing_session_is_never_dated_by_exclusion(tmp_path: Path, monkeypatch, anchor_previous, replay) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    anchor = _r11_margin(anchor_previous or 210, 220)
+    if anchor_previous is None:
+        for row in anchor:
+            row["融資前日餘額"] = row["融券前日餘額"] = ""
+    _r11_margin_run(tmp_path, anchor, 23)  # stores 12/22; 12/23 is never stored
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
+        _r11_margin_run(tmp_path, replay, 25)
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()

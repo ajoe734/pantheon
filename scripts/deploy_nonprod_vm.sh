@@ -2622,7 +2622,10 @@ def chip_row_coverage_outcome(connector_id, record_metadata, stored_count, recor
  if got != expected:
   return {**base, "status": "session_mismatch", "is_failure": True, "missing_count": max(listed - stored, 0),
   "detail": f"{connector_id} stored session {got!r} != expected {expected!r}"}
- missing = max(listed - stored, 0)
+ if stored > listed:
+  return {**base, "status": "count_conflict", "is_failure": True, "missing_count": 0,
+  "detail": f"{connector_id} stored {stored} rows but the record states only {listed} provider rows"}
+ missing = listed - stored
  if missing:
   return {**base, "status": "partial", "is_failure": True, "missing_count": missing,
   "detail": f"{connector_id} stored {stored} of {listed} provider rows; missing {missing}"}

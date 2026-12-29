@@ -3707,6 +3707,25 @@ def test_ssf_market_underlying_contradiction_is_refused_before_storage():
         execute_provider_owned_adapter(**call)
 
 
+@pytest.mark.parametrize("form", ["rows", "json_text", "bytes"])
+@pytest.mark.parametrize("nested,accepted", [("20261223", True), ("20261222", False)])
+def test_ssf_every_table_form_checks_the_nested_raw_row(form, nested, accepted):
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["SingleStockFuturesMargining"][0]["raw_row"] = {"Date": nested}
+    text = json.dumps(payload["SingleStockFuturesMargining"])
+    if form != "rows":
+        payload["SingleStockFuturesMargining"] = text if form == "json_text" else text.encode("utf-8")
+    if accepted:
+        assert len(execute_provider_owned_adapter(**call)) == 105
+    else:
+        with pytest.raises(SourceEvidenceError, match="raw_row"):
+            execute_provider_owned_adapter(**call)
+
+
 @pytest.mark.parametrize("old,new", [("Date", "TradingDate"), ("Contract", "contract")])
 def test_ssf_accepted_market_column_spellings_are_accepted_on_readback(old, new):
     from services.source_ingestion.chip_publication_schedule import _ssf_raw_rows_error

@@ -1204,9 +1204,6 @@ def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str |
         ok = matched > 0 and mismatched >= 0 and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * (matched + mismatched)
     elif status == "first_load_accepted":
         ok = chain.get("first_load_accepted") is True and matched == mismatched == 0
-    elif status == "gap_bridged":
-        compared = str(chain.get("compared_session") or "")
-        ok = matched == mismatched == 0 and bool(compared) and compared < day and len(chain.get("missing_sessions") or ()) <= 1
     else:
         ok = False
     return None if ok else bad
@@ -1244,7 +1241,8 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         # must be able to hold them (a shared partition may hold more).
         said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
         here = [r for r in said if r.get("partition") == day]
-        if (not here or type(count) is not int
+        # One writer answer per partition: a repeated one contradicts the other, whatever it claims.
+        if (not here or type(count) is not int or len({r.get("partition") for r in said}) != len(said)
                 or (dataset not in MULTI_SESSION_CHIP_DATASETS and len(here) != len(said))
                 or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id for r in said)
                 or any(r.get("run_key_count") != count or type(r.get("stored_row_count")) is not int
@@ -1524,38 +1522,6 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
     return lookup
 
 
-def stored_margin_earlier_session_lookup(
-    root: str | Path | None = None,
-) -> Callable[..., tuple[date, dict[str, dict[str, Any]]] | None]:
-    """Newest stored session of one connector among the ``max_sessions`` sessions from ``start`` backwards.
-
-    Reads at most the partitions of those sessions, newest first, and stops at the first one that holds rows of
-    the connector with a recorded session equal to the partition. Returns ``(session, {symbol: balances})`` or
-    ``None`` when none is stored in the window (the caller fails closed).
-    """
-    def lookup(connector_id: str, start: date, *, is_session_day: Callable[[date], bool] | None = None,
-               max_sessions: int = MARGIN_CHAIN_GAP_LOOKBACK_SESSIONS):
-        session = start
-        for index in range(max_sessions):
-            if index:
-                session = previous_chip_session(session, is_session_day=is_session_day)
-            out: dict[str, dict[str, Any]] = {}
-            for row in _stored_margin_rows(root, session):
-                if row.get("connector_id") != connector_id:
-                    continue
-                meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-                nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                if not _stored_row_is_of_session(connector_id, meta, nrow, session):
-                    continue
-                out[_anchor_symbol(connector_id, meta, nrow, session)] = {
-                    "margin_balance": nrow.get("margin_balance"), "short_balance": nrow.get("short_balance")}
-            if out:
-                return session, out
-        return None
-
-    return lookup
-
-
 def stored_margin_earlier_sessions_lookup(
     root: str | Path | None = None,
 ) -> Callable[..., tuple[tuple[date, dict[str, dict[str, Any]]], ...]]:
@@ -1596,7 +1562,6 @@ def margin_chain_wiring(connector_id: str, *, root: str | Path | None = None) ->
     if connector_id not in margin_chain_connector_ids():
         return {}
     lookup = stored_margin_session_lookup(root)
-    lookup.earlier_session_lookup = stored_margin_earlier_session_lookup(root)  # type: ignore[attr-defined]
     lookup.earlier_sessions_lookup = stored_margin_earlier_sessions_lookup(root)  # type: ignore[attr-defined]
     return {"previous_session_lookup": lookup, "accept_first_load": True}
 
@@ -1661,8 +1626,6 @@ def verify_margin_session_chain(
     stored_previous: Mapping[str, Mapping[str, Any]] | None,
     *,
     accept_first_load: bool = False,
-    compared_session: date | None = None,
-    missing_sessions: Sequence[date] = (),
     earlier_sessions: Sequence[tuple[date, Mapping[str, Mapping[str, Any]]]] = (),
 ) -> dict[str, Any]:
     """Verify an inferred margin session with the provider's own balance chain.
@@ -1683,9 +1646,6 @@ def verify_margin_session_chain(
             f"{connector_id}: previous session of {inferred_session.isoformat()} is not stored; cannot verify the "
             "inferred session (matched 0, mismatched 0); first load needs an explicit accept_first_load flag"
         )
-    if compared_session is not None:
-        return _verify_gap_bridge(connector_id, inferred_session, rows, stored_previous, compared_session,
-                                  missing_sessions, earlier_sessions=earlier_sessions)
     matched = mismatched = 0
     uncomparable = _refuse_thin_overlap(
         f"{connector_id}: inferred session {inferred_session.isoformat()}", rows, stored_previous
@@ -1757,118 +1717,3 @@ def _refuse_replayed_batch(
             f"{connector_id}: inferred session {inferred_session.isoformat()} replays the stored previous batch "
             f"({repeated} of {compared} symbols identical); refusing to store"
         )
-
-
-def _balance_match(rows: Sequence[Mapping[str, Any]], stored: Mapping[str, Mapping[str, Any]],
-                   margin_key: str, short_key: str) -> tuple[int, int, int]:
-    matched = mismatched = uncomparable = 0
-    for row in rows:
-        prev = stored.get(str(row.get("symbol") or "").strip().upper())
-        if prev is None:
-            continue
-        verdict = _compare_balance_pair(row, prev, margin_key, short_key, strict_one_sided=False)
-        if verdict is None:
-            uncomparable += 1
-        elif verdict:
-            matched += 1
-        else:
-            mismatched += 1
-    return matched, mismatched, uncomparable
-
-
-def _compare_against_stored_previous(
-    rows: Sequence[Mapping[str, Any]],
-    stored: Mapping[str, Mapping[str, Any]],
-) -> tuple[int, int, int]:
-    """Compare incoming own balances against stored previous balances when stored carries them."""
-    matched = mismatched = uncomparable = 0
-    for row in rows:
-        prev = stored.get(str(row.get("symbol") or "").strip().upper())
-        if prev is None:
-            continue
-        rm = _numeric_balance(row.get("margin_balance"))
-        pm = _numeric_balance(prev.get("margin_previous_balance"))
-        rs = _numeric_balance(row.get("short_balance"))
-        ps = _numeric_balance(prev.get("short_previous_balance"))
-        m_both = rm is not None and pm is not None
-        s_both = rs is not None and ps is not None
-        if not m_both and not s_both:
-            uncomparable += 1
-        elif (not m_both or rm == pm) and (not s_both or rs == ps):
-            matched += 1
-        else:
-            mismatched += 1
-    return matched, mismatched, uncomparable
-
-
-def _verify_gap_bridge(
-    connector_id,
-    inferred_session,
-    rows,
-    stored,
-    compared_session,
-    missing_sessions,
-    *,
-    earlier_sessions: Sequence[tuple[date, Mapping[str, Mapping[str, Any]]]] = (),
-):
-    """The session before the inferred one is not stored: compare with all stored earlier sessions in window."""
-    label = f"{connector_id}: inferred session {inferred_session.isoformat()} vs stored {compared_session.isoformat()}"
-    unnumbered = _refuse_thin_overlap(label, rows, stored)
-    for kind, keys, why in (
-        ("previous", ("margin_previous_balance", "short_previous_balance"), "payload is an earlier session"),
-        ("own", ("margin_balance", "short_balance"), "payload repeats the stored session"),
-    ):
-        matched, mismatched, uncomparable = _balance_match(rows, stored, *keys)
-        uncomparable += unnumbered
-        comparable = matched + mismatched
-        if comparable == 0:
-            raise ChipSessionUndecidable(
-                f"{label} (no comparable numeric {kind} balances; uncomparable {uncomparable}); refusing to store"
-            )
-        if matched and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * comparable:
-            raise ChipSessionUndecidable(
-                f"{label} ({why}: {kind} balances matched {matched}, mismatched {mismatched}); refusing to store"
-            )
-        if comparable < MARGIN_CHAIN_MIN_MATCH_RATIO * (comparable + uncomparable):
-            raise ChipSessionUndecidable(
-                f"{label} (insufficient comparable numeric {kind} balances: comparable {comparable}, "
-                f"uncomparable {uncomparable}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); refusing to store"
-            )
-    matched, mismatched, _ = _compare_against_stored_previous(rows, stored)
-    comparable = matched + mismatched
-    if comparable > 0 and matched and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * comparable:
-        raise ChipSessionUndecidable(
-            f"{label} (payload predates stored session: own vs stored previous matched {matched}, mismatched {mismatched}); "
-            "refusing to store"
-        )
-    for anc_session, anc_stored in earlier_sessions:
-        anc_label = f"{connector_id}: inferred session {inferred_session.isoformat()} vs stored {anc_session.isoformat()}"
-        for kind, keys, why in (
-            ("previous", ("margin_previous_balance", "short_previous_balance"), f"payload is an earlier session after {anc_session.isoformat()}"),
-            ("own", ("margin_balance", "short_balance"), f"payload repeats stored session {anc_session.isoformat()}"),
-        ):
-            m, ms, _ = _balance_match(rows, anc_stored, *keys)
-            comp = m + ms
-            if comp > 0 and m and m >= MARGIN_CHAIN_MIN_MATCH_RATIO * comp:
-                raise ChipSessionUndecidable(
-                    f"{anc_label} ({why}: {kind} balances matched {m}, mismatched {ms}); refusing to store"
-                )
-        m, ms, _ = _compare_against_stored_previous(rows, anc_stored)
-        comp = m + ms
-        if comp > 0 and m and m >= MARGIN_CHAIN_MIN_MATCH_RATIO * comp:
-            raise ChipSessionUndecidable(
-                f"{anc_label} (payload predates stored session {anc_session.isoformat()}: own vs stored previous matched {m}, mismatched {ms}); "
-                "refusing to store"
-            )
-    # Differing from an old anchor excludes only that anchor: across several unstored sessions the batch may belong
-    # to any of them, so without provider date evidence it is refused.
-    if len(missing_sessions) > 1:
-        raise ChipSessionUndecidable(
-            f"{label} (sessions {[d.isoformat() for d in missing_sessions]} are not stored; the batch cannot be "
-            "dated without provider date evidence); refusing to store"
-        )
-    return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "gap_bridged",
-            "compared_session": compared_session.isoformat(),
-            "compared_sessions": [compared_session.isoformat(), *(s.isoformat() for s, _ in earlier_sessions)],
-            "missing_sessions": [d.isoformat() for d in missing_sessions],
-            "matched_count": 0, "mismatched_count": 0, "first_load_accepted": False}

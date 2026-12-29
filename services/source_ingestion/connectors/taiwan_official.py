@@ -2034,56 +2034,29 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             inferred = date.fromisoformat(session_cache[""])
             try:
                 previous = previous_chip_session(inferred, is_session_day=_is_session_day)
-                bridge: dict[str, Any] = {}
+                history = getattr(self.previous_session_lookup, "earlier_sessions_lookup", None)
+                older: tuple[Any, ...] = ()
+                # Only the stored session directly before can date a dateless batch: balances that differ from an
+                # older one exclude that session and prove nothing about which later session this batch is.
                 try:
                     stored_previous = self.previous_session_lookup(self.connector_id, previous)
-                    history = getattr(self.previous_session_lookup, "earlier_sessions_lookup", None)
-                    if not stored_previous and history is not None and history(
-                        self.connector_id, previous, is_session_day=_is_session_day
-                    ):
+                    if history is not None:
+                        older = history(self.connector_id, previous, is_session_day=_is_session_day)
+                    if not stored_previous and older:
                         raise ChipSessionUndecidable(
                             f"{self.connector_id}: {previous.isoformat()} holds only undated rows"
                         )
-                    if stored_previous and history is not None:
-                        older = history(self.connector_id, previous, is_session_day=_is_session_day)
-                        bridge = {"earlier_sessions": tuple(item for item in older if item[0] < previous)}
-                except ChipSessionUndecidable:
-                    # gap bridging: check all stored earlier sessions in the bounded lookback window
-                    earlier_sessions_lookup = getattr(self.previous_session_lookup, "earlier_sessions_lookup", None)
-                    if earlier_sessions_lookup is not None:
-                        found_all = earlier_sessions_lookup(
-                            self.connector_id, previous, is_session_day=_is_session_day
-                        )
-                        if not found_all:
-                            raise
-                        compared, stored_previous = found_all[0]
-                        earlier_extra: tuple[Any, ...] = tuple(found_all[1:])
-                    else:
-                        earlier_lookup = getattr(self.previous_session_lookup, "earlier_session_lookup", None)
-                        if earlier_lookup is None:
-                            raise
-                        found = earlier_lookup(self.connector_id, previous, is_session_day=_is_session_day)
-                        if found is None:
-                            raise
-                        compared, stored_previous = found
-                        earlier_extra = ()
-                    missing = []
-                    cursor = previous
-                    while cursor > compared:
-                        missing.append(cursor)
-                        cursor = previous_chip_session(cursor, is_session_day=_is_session_day)
-                    bridge = {
-                        "compared_session": compared,
-                        "missing_sessions": tuple(reversed(missing)),
-                        **({"earlier_sessions": earlier_extra} if earlier_extra else {}),
-                    }
+                except ChipSessionUndecidable as exc:
+                    raise ChipSessionUndecidable(
+                        f"{exc}; the batch cannot be dated without provider date evidence"
+                    ) from exc
                 evidence = verify_margin_session_chain(
                     self.connector_id,
                     inferred,
                     inferred_rows,
                     stored_previous,
                     accept_first_load=self.accept_first_load,
-                    **bridge,
+                    earlier_sessions=tuple(item for item in older if item[0] < previous),
                 )
                 # The write gate: whichever way the session was proven, the next one must be checkable against it.
                 refuse_unbalanced_margin_batch(self.connector_id, inferred, inferred_rows)
@@ -3121,7 +3094,8 @@ def _parse_taifex_ssf_table(
         raise OfficialBodyNotParseable(
             f"{dataset_name}: JSON array contains non-object element; first bytes {_taifex_body_head(raw_bytes)}"
         )
-    rows = tuple(dict(item) for item in parsed)
+    # Same merge as the row-sequence form: a JSON text or bytes body must not skip the raw_row conflict check.
+    rows = tuple(_merge_nested_raw_row(item) for item in parsed)
     present = set().union(*(r.keys() for r in rows))
     missing = [list(group) for group in required if not any(name in present for name in group)]
     if missing:

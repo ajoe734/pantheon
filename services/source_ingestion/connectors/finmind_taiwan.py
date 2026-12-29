@@ -269,7 +269,7 @@ def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_
     if not isinstance(payload, Mapping):
         return False
     holders = _broker_holders(payload) + _broker_holders(payload.get("data"))
-    rows = _rows_from_payload(payload) if isinstance(payload.get("data"), list) else ()
+    rows = _rows_from_payload(payload)  # every supported form: data, data.data/results/items, results, items
     for keys, parse, wanted in (
         (_BROKER_DATE_KEYS, parse_strict_finmind_broker_date, trade_date),
         (_BROKER_SYMBOL_KEYS, _bare_tw_symbol, symbol),
