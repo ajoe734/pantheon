@@ -614,7 +614,7 @@ class _ClockedTransport(LocalDirectoryBundleTransport):
 
     def __init__(self, host: Path, clock: list[float]):
         super().__init__(host)
-        self.clock, self.component_reads = clock, []
+        self.clock, self.component_reads, self.reads = clock, [], []
 
     def read(self, relative_path: str, *, max_bytes: int) -> bytes:
         if "volume-components" in relative_path:
@@ -3610,3 +3610,125 @@ def test_a_list_without_twse_symbols_writes_nothing_while_the_store_is_busy(tmp_
     _deliver(adapter, root, cursor=busy.next_cursor, run="free")
     (cache,) = _cache_dirs(root)
     assert collector_bundle.sealed_component_cache(cache) and _stored(root) == _expected("0050", "2330")
+
+
+# ---- a replay wider than the proof progress cache, a delivery that cannot happen, whole-bundle proof ----
+
+
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_more_unproven_bundles_than_the_progress_cache_holds_still_get_stored(tmp_path, monkeypatch, bad_first):
+    monkeypatch.setattr(collector_bundle, "_COMPONENT_REPORT_PROGRESS_ENTRIES", 2)
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    runs = _publish_many(host, 4)
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    _publish_price_again(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    if bad_first:  # its raw files are gone: it is set aside and holds nobody back
+        (bundle,) = (host / "bundles").rglob("volume-components-20261222T100000Z")
+        for raw in (bundle / "raw").iterdir():
+            raw.unlink()
+    _restart()
+    collector_bundle._COMPONENT_REPORT_PROGRESS.clear()
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    adapter, _ = _clocked(adapter, host, monkeypatch, 3)
+
+    pulls = []
+    for i in range(2 * len(runs) + 2):
+        collector_bundle._METADATA_CACHE.clear()
+        pulls.append(_deliver(adapter, root, cursor=cursor, run=f"replay-{i}"))
+        if pulls[-1].records:
+            break
+
+    assert _stored(root) == _expected("2330"), [p.observed["reasons"] for p in pulls]
+    # A bundle not judged to the end is never called a capacity refusal.
+    assert not any("capacity_full" in r for p in pulls for r in p.observed["reasons"])
+
+
+def test_a_capacity_refusal_is_still_reported_and_a_restart_does_not_invent_one(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "2330.TWSE")
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 0)
+    first = _deliver(adapter, root, cursor=cursor, run="full")
+
+    assert "collector_volume_components_capacity_full:1" in first.observed["reasons"]
+    collector_bundle._COMPONENT_REFUSED.clear()  # as after a restart
+    _publish_price_again(host)  # a new price run: nothing is replayed, so nothing is judged yet
+    later = _deliver(adapter, root, cursor=first.next_cursor, run="price-2")
+
+    assert "collector_volume_components_unjudged:1" in later.observed["reasons"]
+    assert not any("capacity_full" in r for r in later.observed["reasons"])
+
+
+def test_a_scheduled_tick_that_cannot_deliver_frees_the_store_lock_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    host = tmp_path / "host"
+    reports = _collector_modules()[2]
+    world = _PriceWorld(tmp_path, monkeypatch, reports.SOURCE, cadence_seconds=1800)
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    world.transport = _ClockedTransport(host, clock)
+    world.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+    _publish_price(host)
+    assert world.run_tick().run.raw_count == 1
+    _publish_components_after_price(host)
+    collector_bundle._COMPONENT_REPORT_PROGRESS.clear()
+
+    gc.disable()  # only an explicit release may free the lock
+    try:
+        counts = []
+        for _ in range(3):
+            counts.append(world.run_tick().run.raw_count)
+            lock = collector_bundle.lock_volume_components(world.raw_root)
+            assert lock is not None, counts
+            lock.close()
+            if counts[-1]:
+                break
+    finally:
+        gc.enable()
+
+    # 16 of the 20 rows are judged within the first read budget, the rest by the retry.
+    assert counts[-1] == 4, counts
+
+
+def _unsound_items(fault: str) -> list:
+    """0050's intraday odd-lot row, which the list leaves out, is not from the governed response."""
+    items = _items()
+    (index,) = [i for i, item in enumerate(items) if item.item_id.endswith("-0050-intraday_odd")]
+    item = items[index]
+    if fault == "arrival":
+        items[index] = replace(item, fetched_at="2026-12-22T10:00:50Z")
+        return items
+    change = {"market": {"market": "TPEX", "exchange": "TPEX"},
+              "date": {"api_endpoint": item.url.replace("20261222", "20261221")},
+              "report": {"upstream_endpoint": "MI_INDEX"}}[fault]
+    record = {**json.loads(item.raw_bytes), **change}
+    items[index] = replace(
+        item, url=change.get("api_endpoint", item.url),
+        raw_bytes=json.dumps(record, ensure_ascii=False).encode("utf-8"),
+        extra_fields={**item.extra_fields, **change})
+    return items
+
+
+@pytest.mark.parametrize("fault", ["market", "date", "report", "arrival"])
+@pytest.mark.parametrize("page", [None, 1])
+def test_a_row_left_out_by_the_list_is_still_judged_by_both_ends(tmp_path, monkeypatch, fault, page):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = _adapter(host, root)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-1").next_cursor
+    if page:
+        adapter = replace(adapter, max_records=page)
+    items = _unsound_items(fault)
+    _publish_components(host, items)
+    _host_status(host)
+    collector = _collector_modules()[0]
+
+    with pytest.raises(collector.BundleIntegrityError):
+        collector.verify_component_items(items, run_id=LATER, started_at="2026-12-22T10:00:00Z",
+                                         finished_at="2026-12-22T10:01:00Z")
+    with pytest.raises(collector.BundleIntegrityError):
+        collector.verify_component_bundle_directory(_component_bundle(host))
+    with pytest.raises(SourceEvidenceError, match="arrival times" if fault == "arrival" else "evidence"):
+        _deliver(adapter, root, cursor=cursor, run="components-1")
+
+    assert not _stored(root) and not _cache_dirs(root)

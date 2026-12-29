@@ -1096,8 +1096,12 @@ def _verify_component_report_proof(item_id: str, record: Mapping[str, Any]) -> N
         raise BundleIntegrityError(f"raw record unit differs from its source rows: {item_id}")
 
 
-def _add_component_report_row(reports: dict[tuple[str, str], list[Any]], record: Mapping[str, Any]) -> None:
+def _add_component_report_row(
+    reports: dict[tuple[str, str], list[Any]], record: Mapping[str, Any], fetched_at: Any
+) -> None:
     """Rows of one session's report must come from one response and fit inside its total.
+
+    One response arrived once, so its rows also state one ``fetched_at``.
 
     ``record`` already passed the single-row proof. A subset of a report is legitimate.
     """
@@ -1105,10 +1109,12 @@ def _add_component_report_row(reports: dict[tuple[str, str], list[Any]], record:
 
     day, category = record["trade_date"], record["category"]
     _report, _url, fields, volume_field, _unit = TWSE_VOLUME_COMPONENT_REPORTS[category]
-    proof = [record["response_sha256"], record["report_total_row"]]
+    proof = [record["response_sha256"], record["report_total_row"],
+             _parse_manifest_utc(fetched_at, f"{day} {category} fetched_at")]
     held = reports.setdefault((day, category), [proof, 0])
     if held[0] != proof:
-        raise BundleIntegrityError(f"rows of the {day} {category} report state different responses or totals")
+        raise BundleIntegrityError(
+            f"rows of the {day} {category} report state different responses or totals (or arrival times)")
     held[1] += record["volume"]
     total = _component_amount(proof[1][fields.index(volume_field)], f"{day} {category} total")
     if held[1] > total:
@@ -1226,7 +1232,7 @@ def verify_component_items(
                      "bytes": len(item.raw_bytes)}
             _add_component_report_row(reports, _verify_component_item(
                 entry, row, lambda item=item: item.raw_bytes,
-                started_dt=started_dt, finished_dt=finished_dt, expected_date=expected_date))
+                started_dt=started_dt, finished_dt=finished_dt, expected_date=expected_date), row.get("fetched_at"))
     except BundleIntegrityError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -1358,7 +1364,8 @@ def verify_component_bundle_directory(
             for item in manifest["items"]:
                 _add_component_report_row(reports, _verify_component_item(
                     item, rows_by_id[item["item_id"]], lambda item=item: raw.read(item["raw_path"]),
-                    started_dt=started_dt, finished_dt=finished_dt, expected_date=effective_expected_date))
+                    started_dt=started_dt, finished_dt=finished_dt, expected_date=effective_expected_date),
+                    rows_by_id[item["item_id"]].get("fetched_at"))
     except BundleIntegrityError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
