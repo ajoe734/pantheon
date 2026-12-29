@@ -3185,9 +3185,14 @@ def test_drain_verified_cleanup_grace_waits_for_exit_with_default_budget(
     assert promotion.runtime_state.valid_promotion_drain(state, worker) is not None
 
 
-def test_drain_verified_cleanup_grace_exhaustion_rolls_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _run_cleanup_grace_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pid_alive,
+    on_sleep=None,
+    sleep_override=None,
+) -> tuple[dict, dict, float]:
     candidate, status_root = _candidate(tmp_path)
     live = tmp_path / "runtime" / "live.json"
     incumbent, identity = promotion.render_v2_config(
@@ -3222,11 +3227,13 @@ def test_drain_verified_cleanup_grace_exhaustion_rolls_back(
         "status_command_runtime": incumbent_rt,
     })
 
-    clock = _clock_fixture(monkeypatch)
+    clock = _clock_fixture(monkeypatch, on_sleep=on_sleep)
+    if sleep_override is not None:
+        monkeypatch.setattr(promotion.time, "sleep", lambda seconds: sleep_override(clock, seconds))
     monkeypatch.setattr(promotion, "qualify_incumbent_identity", lambda *a, **k: old_identity)
     monkeypatch.setattr(promotion, "stop_existing_supervisor", lambda *a, **k: 41)
     monkeypatch.setattr(promotion, "launch_v2_supervisor", lambda *a, **k: 43)
-    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda pid: pid_alive(pid, clock))
     monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
 
     def signal_worker(_pid: int, _sig: int) -> None:
@@ -3242,13 +3249,114 @@ def test_drain_verified_cleanup_grace_exhaustion_rolls_back(
         python_executable=Path(sys.executable),
         termination_timeout=15.0,
     )
+    return result, rs.load_runtime_state(incumbent), clock[0]
+
+
+def test_drain_verified_cleanup_grace_exhaustion_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, final_state, ended_at = _run_cleanup_grace_rollback(
+        tmp_path, monkeypatch, pid_alive=lambda _pid, _clock: True
+    )
 
     assert result["outcome"] == "failed"
     assert "did not finish verified drain cleanup within 120s" in result["error"]
-    assert clock[0] == pytest.approx(135.0, abs=0.001)
+    assert ended_at == pytest.approx(135.0, abs=0.001)
     assert result["restarted_pid"] == 43
     assert result["verified_drain_cleanup_timeout_seconds"] == 120.0
-    final_state = rs.load_runtime_state(incumbent)
+    assert final_state["promotion"]["phase"] == "rolled_back"
+    assert final_state["promotion"]["receipts"] == {}
+
+
+def test_drain_cleanup_grace_alive_at_deadline_not_flipped_by_second_query_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Alive at 135.00s must fail closed even if a second query at 135.01s would return False."""
+    def make_pid_alive(queries_at_deadline: list[float]):
+        def pid_alive(_pid: int, clock: list[float]) -> bool:
+            if clock[0] >= 135.0:
+                queries_at_deadline.append(clock[0])
+                if len(queries_at_deadline) == 1:
+                    return True
+                clock[0] = 135.01
+                return False
+            return True
+        return pid_alive
+
+    # Direct drain path.
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    config, worker = _seed_bound_drain_worker(direct_dir)
+    clock = _clock_fixture(monkeypatch)
+    direct_deadline_queries: list[float] = []
+    direct_alive = make_pid_alive(direct_deadline_queries)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda pid: direct_alive(pid, clock))
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_worker(_pid: int, _sig: int) -> None:
+        digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+        promotion.write_json_atomic(Path(worker["runner_status_path"]), _valid_cleanup_marker(worker, digest))
+
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+    with pytest.raises(RuntimeError, match="did not finish verified drain cleanup within 120s"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+    assert direct_deadline_queries == [135.0]
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+    # Full replace_supervisor rollback path (uses tmp_path so command-runtimes matches fixture root).
+    rb_deadline_queries: list[float] = []
+    result, final_state, ended_at = _run_cleanup_grace_rollback(
+        tmp_path, monkeypatch, pid_alive=make_pid_alive(rb_deadline_queries)
+    )
+    assert result["outcome"] == "failed"
+    assert "did not finish verified drain cleanup within 120s" in result["error"]
+    assert ended_at == pytest.approx(135.0, abs=0.001)
+    assert rb_deadline_queries == [135.0]
+    assert result["restarted_pid"] == 43
+    assert final_state["promotion"]["phase"] == "rolled_back"
+    assert final_state["promotion"]["receipts"] == {}
+
+
+def test_drain_cleanup_grace_sleep_overshoot_late_exit_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Last sleep overshooting 134.75s -> 137s with exit at 136s must fail closed and roll back."""
+    def overshoot_sleep(clock: list[float], seconds: float) -> None:
+        if 134.75 <= clock[0] < 135.0:
+            clock[0] = 137.0
+        else:
+            clock[0] += seconds
+
+    # Direct drain path.
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    config, worker = _seed_bound_drain_worker(direct_dir)
+    clock = _clock_fixture(monkeypatch)
+    monkeypatch.setattr(promotion.time, "sleep", lambda seconds: overshoot_sleep(clock, seconds))
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock[0] < 136.0)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_worker(_pid: int, _sig: int) -> None:
+        digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+        promotion.write_json_atomic(Path(worker["runner_status_path"]), _valid_cleanup_marker(worker, digest))
+
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+    with pytest.raises(RuntimeError, match="did not finish verified drain cleanup within 120s"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+    assert clock[0] == pytest.approx(137.0, abs=0.001)
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+    # Full replace_supervisor rollback path (uses tmp_path so command-runtimes matches fixture root).
+    result, final_state, ended_at = _run_cleanup_grace_rollback(
+        tmp_path,
+        monkeypatch,
+        pid_alive=lambda _pid, c: c[0] < 136.0,
+        sleep_override=overshoot_sleep,
+    )
+    assert result["outcome"] == "failed"
+    assert "did not finish verified drain cleanup within 120s" in result["error"]
+    assert ended_at == pytest.approx(137.0, abs=0.001)
+    assert result["restarted_pid"] == 43
     assert final_state["promotion"]["phase"] == "rolled_back"
     assert final_state["promotion"]["receipts"] == {}
 
@@ -4016,20 +4124,18 @@ def test_drain_cleanup_grace_large_state_read_count_and_wall_bound(
     config, worker = _seed_bound_drain_worker(tmp_path)
     state_path = Path(config["paths"]["state_file"])
     with rs.runtime_state_update(config) as st:
-        st["queue"]["events"]["Q-PAD"] = {
-            "intent": {"event_id": "Q-PAD", "task_id": "HIST-1"},
-            "status": "completed", "run_id": "hist-1",
-        }
-        st["workers"]["hist-1"] = {
-            "run_id": "hist-1", "status": "completed", "queue_event_id": "Q-PAD",
-            "pad": "a" * 5_200_000,
-        }
+        # Keep padding on active run-1 so prune_worker_records retains it across prepare_promotion_drain.
+        st["workers"]["run-1"]["pad"] = "a" * 5_200_000
     assert state_path.stat().st_size >= 5_183_833
 
     real_load = rs.load_runtime_state
     read_count = [0]
+    observed_sizes: list[int] = []
 
     def counting_load(cfg):
+        size = state_path.stat().st_size
+        assert size >= 5_183_833
+        observed_sizes.append(size)
         read_count[0] += 1
         return real_load(cfg)
 
@@ -4093,3 +4199,6 @@ def test_drain_cleanup_grace_large_state_read_count_and_wall_bound(
         assert read_count[0] == 1
         assert wall < 3.0
         assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+    assert len(observed_sizes) == read_count[0]
+    assert all(size >= 5_183_833 for size in observed_sizes)
+    assert state_path.stat().st_size >= 5_183_833

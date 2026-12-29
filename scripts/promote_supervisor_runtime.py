@@ -1180,13 +1180,20 @@ def qualify_and_drain_incumbent_writers(
             os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + timeout_seconds
             expected_ticks = identity.get("pid_start_ticks")
-            while (
-                _worker_same_process_alive(pid, expected_ticks)
-                and time.monotonic() < deadline
-            ):
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            exited_within_initial_deadline = False
+            while True:
+                if time.monotonic() > deadline:
+                    break
+                if not _worker_same_process_alive(pid, expected_ticks):
+                    if time.monotonic() <= deadline:
+                        exited_within_initial_deadline = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
             used_cleanup_grace = False
-            if _worker_same_process_alive(pid, expected_ticks):
+            if not exited_within_initial_deadline:
                 state_token = _regular_file_stat_token(state_path)
                 marker_token = _regular_file_stat_token(marker_file)
                 binding: tuple[Mapping[str, Any], Mapping[str, Any], dict[str, Any]] | None = None
@@ -1224,12 +1231,20 @@ def qualify_and_drain_incumbent_writers(
                     )
                 cached_fence, cached_worker, cached_prepared = binding
                 used_cleanup_grace = True
-                cleanup_started = time.monotonic()
-                cleanup_deadline = cleanup_started + cleanup_timeout_seconds
-                while (
-                    _worker_same_process_alive(pid, expected_ticks)
-                    and time.monotonic() < cleanup_deadline
-                ):
+                cleanup_started = deadline
+                cleanup_deadline = deadline + cleanup_timeout_seconds
+                cleanup_exited_at: float | None = None
+                while True:
+                    if time.monotonic() > cleanup_deadline:
+                        break
+                    alive = _worker_same_process_alive(pid, expected_ticks)
+                    observed_at = time.monotonic()
+                    if not alive:
+                        if observed_at <= cleanup_deadline:
+                            cleanup_exited_at = observed_at
+                        break
+                    if observed_at >= cleanup_deadline:
+                        break
                     next_state_token = _regular_file_stat_token(state_path)
                     next_marker_token = _regular_file_stat_token(marker_file)
                     if next_state_token is None or next_marker_token is None:
@@ -1284,20 +1299,23 @@ def qualify_and_drain_incumbent_writers(
                                 f"worker process {pid} ({run_id}) lost verified planned drain binding during cleanup"
                             )
                         marker_token = next_marker_token
+                    remaining = cleanup_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
                     time.sleep(
                         min(
                             VERIFIED_DRAIN_CLEANUP_POLL_INTERVAL_SECONDS,
-                            max(0.0, cleanup_deadline - time.monotonic()),
+                            remaining,
                         )
                     )
-                if _worker_same_process_alive(pid, expected_ticks):
+                if cleanup_exited_at is None:
                     raise RuntimeError(
                         f"worker process {pid} ({run_id}) did not finish verified drain cleanup "
                         f"within {cleanup_timeout_seconds:g}s (after {timeout_seconds:g}s termination timeout)"
                     )
                 cleanup_grace_run_ids.add(str(run_id))
                 cleanup_grace_waited_seconds[str(run_id)] = round(
-                    max(0.0, time.monotonic() - cleanup_started), 3
+                    max(0.0, cleanup_exited_at - cleanup_started), 3
                 )
             try:
                 marker = _load_json(marker_file, label="planned drain terminal marker")

@@ -99,40 +99,57 @@
   "large_state_overhead_measurement": {
     "live_state_reference_bytes": 5183833,
     "poll_interval_seconds": 0.25,
-    "mechanism": "os.lstat regular-file token (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) guards both state.json and marker_file; load_runtime_state runs once on cleanup-grace entry and re-runs only if state.json stat token changes; marker-only changes re-read only marker_file against the cached prepared binding; final exit always re-reads marker_file and performs authoritative runtime_state_update CAS.",
+    "mechanism": "os.lstat regular-file token (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) guards both state.json and marker_file; load_runtime_state runs once on cleanup-grace entry and re-runs only if state.json stat token changes; marker-only changes re-read only marker_file against the cached prepared binding; final exit always re-reads marker_file and performs authoritative runtime_state_update CAS. Padding is stored on active worker run-1 so prune_worker_records retains >=5,183,833 bytes across prepare_promotion_drain and every load_runtime_state call.",
     "measured_cases": {
       "exit_53_8s": {
-        "state_bytes": 5203587,
+        "initial_state_bytes": 5203285,
+        "final_state_bytes": 5204899,
+        "observed_read_sizes": [
+          5204454
+        ],
         "simulated_seconds": 54.0,
         "load_runtime_state_calls": 1,
         "stat_token_calls": 314,
-        "wall_seconds": 0.15,
+        "wall_seconds": 1.9012,
         "outcome": "drained"
       },
       "exhaust_135s": {
-        "state_bytes": 5203589,
+        "initial_state_bytes": 5203285,
+        "final_state_bytes": 5204454,
+        "observed_read_sizes": [
+          5204454
+        ],
         "simulated_seconds": 135.0,
         "load_runtime_state_calls": 1,
         "stat_token_calls": 962,
-        "wall_seconds": 0.1289,
+        "wall_seconds": 0.6234,
         "outcome": "raised",
         "error": "worker process 77777 (run-1) did not finish verified drain cleanup within 120s (after 15s termination timeout)"
       },
       "state_mutated_20s": {
-        "state_bytes": 5203594,
+        "initial_state_bytes": 5203285,
+        "final_state_bytes": 5204455,
+        "observed_read_sizes": [
+          5204454,
+          5204455
+        ],
         "simulated_seconds": 20.0,
         "load_runtime_state_calls": 2,
         "stat_token_calls": 44,
-        "wall_seconds": 0.1121,
+        "wall_seconds": 0.841,
         "outcome": "raised",
         "error": "worker process 77777 (run-1) lost verified planned drain binding during cleanup"
       },
       "marker_revoked_20s": {
-        "state_bytes": 5203595,
+        "initial_state_bytes": 5203285,
+        "final_state_bytes": 5204454,
+        "observed_read_sizes": [
+          5204454
+        ],
         "simulated_seconds": 20.0,
         "load_runtime_state_calls": 1,
         "stat_token_calls": 44,
-        "wall_seconds": 0.107,
+        "wall_seconds": 0.4732,
         "outcome": "raised",
         "error": "worker process 77777 (run-1) lost verified planned drain binding during cleanup"
       }
@@ -147,7 +164,7 @@
       "_validated_prepared_drain_binding",
       "_marker_matches_prepared_receipt"
     ],
-    "behavior": "After the initial 15s termination_timeout expires, grant one bounded per-worker cleanup grace (default 120.0s, 250ms poll) only while a regular non-symlink promotion_drained marker (no revocation keys, signal 15, exit 143/-15, non-boolean int pid/signal/exit_code, non-empty finished_at, matching run_id, optional matching task_id, matching status_command_runtime and promotion_drain_digest), live runtime state (promotion.phase=='draining', unchanged epoch, unchanged worker binding and conflict status, valid process identity, prepared receipt digest match, valid_promotion_drain(..., terminal=True) probe without mutation), and pinned Linux /proc start ticks remain valid. Stat-token gating keeps full state.json reads O(1) unless state.json changes. Receipt stays 'prepared' during cleanup and transitions to 'drained' only after confirmed real exit and final runtime-state CAS.",
+    "behavior": "After the initial 15s termination_timeout expires, grant one bounded per-worker cleanup grace (default 120.0s, 250ms poll) anchored to a fixed monotonic deadline (deadline + cleanup_timeout_seconds) only while a regular non-symlink promotion_drained marker (no revocation keys, signal 15, exit 143/-15, non-boolean int pid/signal/exit_code, non-empty finished_at, matching run_id, optional matching task_id, matching status_command_runtime and promotion_drain_digest), live runtime state (promotion.phase=='draining', unchanged epoch, unchanged worker binding and conflict status, valid process identity, prepared receipt digest match, valid_promotion_drain(..., terminal=True) probe without mutation), and pinned Linux /proc start ticks remain valid. Each wait loop performs at most one liveness check per iteration and never flips a timeout with a second post-deadline query; if the worker is still alive at the deadline or exit is only observed after the deadline (including sleep overshoot), the drain fails closed and rolls back with zero confirmed receipts. Stat-token gating keeps full state.json reads O(1) unless state.json changes. Receipt stays 'prepared' during cleanup and transitions to 'drained' only after confirmed real exit and final runtime-state CAS.",
     "unchanged_15s_budgets": [
       "stop_existing_supervisor",
       "stop_unaccepted_candidate",
@@ -186,41 +203,41 @@
     "source_and_isolated_verification": {
       "status": "passed",
       "tested_blobs": {
-        "scripts/promote_supervisor_runtime.py": "dd2ed8bd76727d982ae1ca7c212687bcefe05fcb",
-        "scripts/test_promote_supervisor_runtime.py": "4c87603310d96d33388fda338ecf4cda4b977958",
-        "docs/operations/supervisor-runtime-promotion-drain.md": "d053ed1bfec9c92f1c3e2bce1a82d6d439c6600c",
+        "scripts/promote_supervisor_runtime.py": "71ee468837ccf540e3be86ea9479def3b45728a3",
+        "scripts/test_promote_supervisor_runtime.py": "75a3e7670f0df185f99ed0e95526459c336f023b",
+        "docs/operations/supervisor-runtime-promotion-drain.md": "704d684fafd6e4779e16be47cde95210cf5740f7",
         "docs/operations/problem-register.md": "8fb18efb5d392ec041cfd62bd886f1cadd04b189"
       },
       "commands": [
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"not test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync\"",
           "exit_code": 0,
-          "summary": "169 passed, 3 deselected in 54.34s"
+          "summary": "171 passed, 3 deselected in 45.84s"
         },
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync\"",
           "exit_code": 0,
-          "summary": "3 passed, 169 deselected in 174.85s (0:02:54)"
+          "summary": "3 passed, 171 deselected in 161.62s (0:02:41)"
         },
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_runtime_state.py -k \"promotion or drain\"",
           "exit_code": 0,
-          "summary": "4 passed, 40 deselected, 4 subtests passed in 2.82s"
+          "summary": "4 passed, 40 deselected, 4 subtests passed in 5.52s"
         },
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_supervisor.py -k \"promotion or drain\"",
           "exit_code": 0,
-          "summary": "14 passed, 504 deselected, 11 subtests passed in 35.56s"
+          "summary": "14 passed, 504 deselected, 11 subtests passed in 37.09s"
         },
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/native_rollout/test_rollout.py",
           "exit_code": 0,
-          "summary": "25 passed, 67 subtests passed in 5.82s"
+          "summary": "25 passed, 67 subtests passed in 6.13s"
         },
         {
           "command": "PANTHEON_WORKER_TEMP_ROOT=\"$TMPDIR/test-worker-temp\" .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_worker_runner_heartbeat.py -k \"promotion or drain\"",
           "exit_code": 0,
-          "summary": "3 passed, 82 deselected in 12.18s",
+          "summary": "3 passed, 82 deselected in 18.15s",
           "note": "PANTHEON_WORKER_TEMP_ROOT set to writable subdir inside worker sandbox where parent /tmp/pantheon-worker-temp is mounted read-only."
         },
         {
@@ -231,9 +248,10 @@
       ]
     },
     "independent_review": {
-      "status": "pending_codex_review",
+      "status": "pending_codex_re_review",
       "reviewer": "Codex",
-      "review_focus": "Verify 5.18 MB large-state read counts (1/1/2/1), stat-token gating, exit-only confirmation, final CAS, and time bounds."
+      "previous_reopened_head": "11ce674e8a0b6afa8162da9353fce213164f6185",
+      "review_focus": "Verify fixed deadline enforcement (no second-query flip at 135.00s/135.01s, sleep overshoot 134.75s->137s with exit at 136s rolls back with zero receipts) and >=5,183,833-byte state.json retained on active run-1 across every counting_load call (read counts 1/1/2/1)."
     },
     "ci_checks": {
       "status": "pending_pr_ci"

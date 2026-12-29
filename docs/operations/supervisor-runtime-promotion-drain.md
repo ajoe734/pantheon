@@ -123,6 +123,12 @@ initial `termination_timeout` expires AND all of the following hold:
   closed immediately.
 - Process identity stays pinned via Linux start ticks; an unreadable `/proc` start
   tick while the PID is still alive is treated as still alive.
+- Both the initial `termination_timeout` wait and the cleanup grace wait enforce a
+  fixed monotonic deadline (`deadline` and `deadline + cleanup_timeout_seconds`) with
+  at most one liveness check per iteration and no post-deadline second query. If the
+  process is still alive at the deadline, or exit is only observed after the deadline
+  (including when a final sleep overshoots past the deadline), the drain fails closed
+  and rolls back with zero confirmed receipts.
 
 The receipt stays `prepared` throughout cleanup and transitions to `drained` only
 after confirmed process exit and a final runtime-state CAS check verifying unchanged
