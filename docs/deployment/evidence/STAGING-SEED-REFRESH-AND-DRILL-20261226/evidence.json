@@ -1,0 +1,147 @@
+{
+  "task_id": "STAGING-SEED-REFRESH-AND-DRILL-20261226",
+  "owner": "Human/Ops",
+  "reviewer": "Codex",
+  "operator_handoff": {
+    "authorized_at": "2026-12-27T18:08:39Z",
+    "instruction": "接手做一做",
+    "gcp_account_used": "bryan.wei@dev.cctech-support.com",
+    "account_selection_mode": "CLOUDSDK_CORE_ACCOUNT env override only; persistent default gcloud account stayed admin@dev.cctech-support.com"
+  },
+  "prerequisites_archived": [
+    "STAGING-SEED-BUILDER-POSTGRES-IMAGE-PIN-20261226 (#9377)",
+    "STAGING-DRILL-OFFLINE-READINESS-20261226 (#9388)",
+    "STAGING-SEED-BUILDER-OS-LOGIN-20261227 (#9395)",
+    "#9416"
+  ],
+  "schema_review": {
+    "source_host": "pantheon-dev-deploy (pantheon-dev-20260902, asia-east1-b, read-only transaction)",
+    "reviewed_schema_sha256": "sha256:b3436888603db959635341d44e16709db8c92b50a759f06e5ad566ab5c1c7c03",
+    "bytes": 182620,
+    "table_count": 127,
+    "non_public_schemas": [
+      "agora",
+      "agora_research",
+      "bff",
+      "governance",
+      "management_ai",
+      "persona",
+      "policy_learning",
+      "rankings",
+      "reconciliation_drift",
+      "registry",
+      "research",
+      "source_ingest",
+      "trade_journey_projection"
+    ],
+    "has_telemetry_events": true,
+    "has_foreign": false,
+    "has_password_kw": false,
+    "has_psql_meta": false,
+    "scratch_sql_discarded": true
+  },
+  "sanitized_seed_snapshot": {
+    "snapshot_name": "pantheon-stg-sanitized-seed-20261227-v1",
+    "snapshot_id": "6479816960658697001",
+    "seed_build": "24edbdcd5508a9129113f1cb",
+    "source_disk_id": "7201097357278899186",
+    "status": "READY",
+    "source_environment": "dev_sanitized_seed",
+    "dry_run": false,
+    "pii_masked": true,
+    "secrets_excluded": true,
+    "retention_days": 7,
+    "created_at": "2026-12-27T18:11:35Z",
+    "created_at_epoch": 1798395095,
+    "expires_at_epoch": 1798999895,
+    "dataset_sha256": "sha256:2ac032332df69b0824cf715b38ba3b12fedb9e3d24ecc789f0d18f0e36f002e1",
+    "schema_migration_sha256": "sha256:b3436888603db959635341d44e16709db8c92b50a759f06e5ad566ab5c1c7c03",
+    "postgres_image": "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685",
+    "post_build_temporary_inventory": {
+      "instances": 0,
+      "disks": 0,
+      "addresses": 0
+    },
+    "staging_env_variable_updated_and_readback": "STAGING_SANITIZED_SNAPSHOT=pantheon-stg-sanitized-seed-20261227-v1"
+  },
+  "ephemeral_staging_drill": {
+    "executed_count": 1,
+    "auto_retried": false,
+    "workflow": ".github/workflows/staging-ephemeral-deploy.yml",
+    "run_id": 52151205085,
+    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/52151205085",
+    "conclusion": "success",
+    "inputs": {
+      "release_id": "pantheon-20261108-112",
+      "release_manifest_path": "deploy/staging/releases/pantheon-20261108-112.json",
+      "expected_manifest_sha256": "sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc",
+      "fe_artifact_uri": "gs://pantheon-stg-20260902-release-artifacts/immutable/retained/accepted-78a37e06c-FEf6d528080/frontend/5cb97f1a340a2192a979e621ecceed8636c35b3fab3c360cdca1f3640ce6a06a/fe-dist.tar.gz",
+      "fe_baseline_artifact_uri": "gs://pantheon-stg-20260902-release-artifacts/immutable/retained/accepted-78a37e06c-FEf6d528080/frontend/5cb97f1a340a2192a979e621ecceed8636c35b3fab3c360cdca1f3640ce6a06a/fe-dist.tar.gz",
+      "ttl_seconds": 3600,
+      "dry_run": false,
+      "VITE_BFF_REAL_WRITES": false,
+      "hosted_qa_window_seconds": 0
+    },
+    "stage_results": {
+      "gate_and_wif": "success",
+      "stage_1_2_provision_deploy": "success",
+      "stage_3_verify": "success",
+      "stage_3b_qa_window": "skipped",
+      "stage_4_5_collect_destroy": "success",
+      "upload_evidence_bundle": "success"
+    },
+    "verification_summary": {
+      "status": "staging_verified",
+      "exact_pair_rollback_verified": true,
+      "rollback_duration_seconds": 46.045,
+      "phase_timings_seconds": {
+        "baseline_up": 22.152,
+        "drain": 0.878,
+        "owners_healthy": 15.602,
+        "readback": 1.283,
+        "readyz_200": 6.128
+      },
+      "restored_release_id": "pantheon-20261108-111",
+      "backup_restore_verified": true,
+      "backup_sha256": "sha256:3dba9ccef159e27d8cf3f28443bf385a891e445c00e7e8078344607466aab8d1",
+      "owner_store_backup_sha256": "sha256:cbf51d642c2fd7b5fd6ac1e84c9d97edf4779ac21dbf7b2e16ba2b688cff39ca",
+      "migration_verified": true,
+      "old_app_new_schema_compatible": true,
+      "migration_set_sha256": "sha256:b54198cc799fa126b955f9ea383969152ac45e59ed18d94849ed04342d2d22e2",
+      "sanitized_verified": true,
+      "sanitized_table_count": 127,
+      "observed_phase": "pre_owner_start",
+      "live_broker_enabled": false,
+      "provider_enabled": false,
+      "real_writes_enabled": false
+    },
+    "teardown": {
+      "reason": "completed",
+      "post_delete_readback_verified": true,
+      "deleted_resource_count": 4,
+      "deleted_resources": [
+        "pantheon-stg-pantheon-20261108-112 (instance)",
+        "pantheon-stg-data-pantheon-20261108-112 (disk)",
+        "pantheon-stg-pantheon-20261108-112-boot (disk)",
+        "pantheon-stg-ip-pantheon-20261108-112 (address)"
+      ]
+    }
+  },
+  "independent_post_drill_inventory_readback": {
+    "project": "pantheon-stg-20260902",
+    "instances": 0,
+    "disks": 0,
+    "addresses": 0,
+    "snapshots": [
+      "pantheon-stg-sanitized-seed-20261227-v1"
+    ]
+  },
+  "safety_boundaries": {
+    "production_touched": false,
+    "shared_dev_writes": false,
+    "product_acceptance_advanced": false,
+    "lifecycle_drill_only_note": "pantheon-20261108-112 validates the ephemeral staging lifecycle and rollback path only; it does not qualify current dev for production.",
+    "default_gcloud_account_unchanged": "admin@dev.cctech-support.com",
+    "no_new_recurring_job_or_writer": true
+  }
+}
