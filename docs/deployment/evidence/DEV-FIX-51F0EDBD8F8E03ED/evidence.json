@@ -1,0 +1,51 @@
+{
+  "task_id": "DEV-FIX-51F0EDBD8F8E03ED",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "problem_class": "same-task-wip-blocks-native-worktree-lease",
+  "baseline": "c4417f9d009af8ee1a2d5209b012df040d92524e",
+  "scope": "Development tooling and tests only. Temporary Git repositories and state; no live workspace, service, queue or source task was touched.",
+  "original_task": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 keeps its delivery and external acceptance. This repair does not replace either.",
+  "resume_location": "prepare_worker_workspace -> _same_owner_reopen_wip_may_resume -> _exited_owner_resume_refusal, on the original card's next owned_in_progress_dispatch after this code is in the promoted Supervisor runtime.",
+  "reproduction": "With the new tests over the baseline worker_workspace.py, the three admission tests fail: a same-owner dirty checkout whose previous delivery was released, with no review-requeue record or scope amendment, is refused (skipped_dirty_worktree). The two refusal tests already pass on the baseline.",
+  "behaviour": [
+    "Admission needs: in_progress task, owner (not reviewer) on owned_in_progress_dispatch, matching generation; lease bound to the same task, repository, branch, path, source root, base ref and agent with no overlapping lease; the leased queue event is the same owner and generation; no other delivery in flight; every worker record for the task or path is in an exited status with no live PID; the writer is shown to have ended (released queue record, exited worker record, or a delivery admitted here and never launched). An expired lease or missing record alone is not proof.",
+    "Every dirty path must be covered by task artifacts. WIP (index patch, working tree patch, untracked files) is archived and re-verified before admission; identical bytes are archived once. Nothing is committed, pushed, stashed, reset or removed.",
+    "All owner-WIP resume paths, including the existing review-requeue and scope-amendment ones, now also refuse a live process using the checkout, unmerged index entries and unfinished git operations.",
+    "The lease binding check is shared with the scope-amendment proof instead of duplicated."
+  ],
+  "validation": {
+    "focused": "pytest -q -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::{LostLeaseWorkspaceRecoveryTests,LostLeaseWorktreeRecoveryEligibilityTests,CrossRepositoryWorkerWorkspaceTests}: 185 passed, 181 subtests passed, exit 0 (index lock and lost-lease recovery regressions included)",
+    "supervisor": ".orchestrator/test_supervisor.py: 517 passed, 1 failed, exit 1",
+    "shared_quota": ".orchestrator/test_shared_quota_config.py: 31 passed (before the digest change)",
+    "dev_plan": ".orchestrator/rewrite/test_dev_plan.py: 765 passed, 38 skipped (before the digest change)",
+    "known_failure": "RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart also fails on an untouched origin/dev copy inside this worker sandbox (OSError: read-only file system writing fake_worker_evidence.json). Same-head CI is the authority.",
+    "diff_budget": "exit 0: production +235/-30, test +140"
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "writer": ".orchestrator/rewrite/worker_workspace.py::_preserve_owner_wip via _archive_dirty_worktree (reason owner_wip_resume_preserve)",
+    "cadence": "Event-driven: only when an exited owner's dirty checkout is admitted for resume. No timer. Unchanged bytes on retry reuse the previous archive.",
+    "count_at_hosted_scale": "0 hosted product files. Development host only, at most one archive directory per distinct WIP content per task.",
+    "size": "Same per-file limit as disposal archives (archive_max_file_bytes, default 20 MiB). This path has no total-size admission limit beyond the file limit times the number of dirty files.",
+    "growth_per_day": "0 bytes without an interrupted worker. Expected a few archives per day, each about the size of the WIP (typically under 10 MB); estimate, not measured.",
+    "cap": "Shared disposal pool: archive_retention_days and archive_max_total_gb, oldest first, entries younger than one hour kept.",
+    "cleanup": "Existing sweep_host_storage -> host_storage.sweep_worktree_archives. A partial failed archive is deleted by _archive_dirty_worktree."
+  },
+  "proposed_manifest_entry": {
+    "action": "Add this writer to the existing 'Worker worktree disposal archives' entry; no new directory or entry is needed.",
+    "owner": "development-tooling",
+    "kind": "development_host_archive_dir",
+    "pattern": "worker_worktree_cleanup.archive_root/<worktree-name>-<utc>-<pid>/",
+    "bound_status": "bounded",
+    "bound_proof": {
+      "file": ".orchestrator/rewrite/host_storage.py",
+      "contains": "def sweep_worktree_archives("
+    }
+  },
+  "limits": [
+    "Source-level proof only. The running Supervisor is unchanged until the governed runtime promotion.",
+    "The process check covers cwd, argv and open files of processes visible to the Supervisor user.",
+    "Test runs before the fixture pinned its archive root left a few small test archives in /tmp/pantheon-worker-worktree-archive; they fall under the existing sweep."
+  ]
+}
