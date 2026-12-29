@@ -99,19 +99,33 @@
     "commands": [
       "python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/control-plane/bff/test_datastrat_seed_review_bff.py",
       "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'cycle_match_is_recorded_before or cycle_searches_each_open or reconcile_without_the_search or failed_first_read_searches or research_that_ignores_the_flag or no_open_demand_adds or new_demand_is_searched'",
+      "python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_card_production_wiring.py",
+      "python -m pytest -q --disable-warnings --tb=short services/source_ingestion/tests/test_hypothesis_compiler_wiring.py -k 'compiler_need_reaches_persona or market_attribution_through_worker'",
       "git diff --check origin/dev"
     ],
     "code_blobs": {
-      "services/control-plane/persona/main.py": "af312d92e711bf997771eec5bac220eaf31148ed",
-      "services/persona/pool_autonomy_cycle.py": "1aa1945353b40f930477259d7f1f21f56b4f8804",
-      "services/persona/test_persona_demand_discovery.py": "34c4a706644efeb708cba3a4bf9a7c22e7bcb312",
-      "services/persona/test_pool_autonomy_cycle.py": "5b78cf56515b093afbb115ae26f1ad619a32428b"
+      "services/control-plane/persona/main.py": "407c8f9d78a978ba748135120f1f2ed18cb3b82f",
+      "services/persona/pool_autonomy_cycle.py": "1eed86ad5b604f075ce3cf6d9659708c3a38a847",
+      "services/persona/test_persona_demand_discovery.py": "01d2dfaa8b51e0030d1c39afec12d57c7e7f6c61",
+      "services/persona/test_pool_autonomy_cycle.py": "06799fa77f5b44fbc0b31a8d9eb984610763f2f5"
     },
     "results": [
-      "201 passed, 155 warnings in 227.74 s, exit 0",
-      "19 passed, 126 deselected, 245 warnings in 48.20 s, exit 0",
+      "213 passed, 155 warnings in 175.21s (0:02:55), exit 0",
+      "19 passed, 126 deselected, 245 warnings in 35.90s, exit 0",
+      "43 passed, 17 warnings in 110.12s (0:01:50), exit 0",
+      "29 passed, 10 deselected in 18.58s, exit 0",
       "clean, exit 0"
     ],
     "regression_notes": "Initial runs exposed a test double missing owner scope and a legacy specs-only loader. The double now supplies real demand scope and the loader still allows omitted seeds while retaining empty SeedMatchRead instances. Results above are the full rerun after both corrections."
+  },
+  "loader_contract_follow_up": {
+    "previous_head": "be9e74137fef77dae4f969ad59abdd9e65ed2f6b",
+    "implementation": "d537c56852ced113111f993784e1067bcb3e7d0f",
+    "ci_failure": "https://github.com/ajoe734/pantheon/actions/runs/52512745707/job/162464797365",
+    "reproduction": "On be9e74137f, python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_card_production_wiring.py -k matcher_resolves_exactly_as_the_persona_daily_cycle returned 3 failed, 3 passed, 37 deselected, exit 1. Cases persona_extra2 and persona_extra3 lost the policy ID and persona_extra4 lost the snapshot ID.",
+    "contract": "Persona lifespan now raises RuntimeError with the original code and reference ID for direct loader callers. Its separate error_code contains only the constant. The Research matcher and its tests are unchanged.",
+    "consumers": "The cycle reads the loader through HttpPoolCyclePorts.discover_for_demand. Only a rejected seed or registry position can reset that position. Constraint failures leave both intact. Owner exception details use the exception type, allowlisted codes and valid HTTP status. No exception message is copied into the discovery fallback, record error, later registry page diagnostics, action reason or data needs diagnostic. Summary reasons and unattributed market keys use known owner values.",
+    "negative_checks": "The fresh and resumed lifespan tests verify both missing references without scoring, queued matches, tickets, actions or memory writes. The file-backed demand tests check last_run and action attempts for a non-allowlisted code, URL, authorization and payload. Later registry failures retain counts and only reset the position on 400 or 422. A 503 keeps it. The source compiler tests verify known attribution codes survive.",
+    "runtime_delta": "Same writer, cadence, read limits and checkpoint size as the budget below. Existing failure reason fields are replaced in place. No extra records or requests."
   }
 }
