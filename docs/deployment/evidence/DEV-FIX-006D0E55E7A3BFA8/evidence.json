@@ -1,0 +1,58 @@
+{
+  "task_id": "DEV-FIX-006D0E55E7A3BFA8",
+  "work_package": "RC6 WP6.4",
+  "issue": "agora-committee-meeting-wait-state-redaction",
+  "origin": "Independent review of #9485, CONSULT-WAIT-EVIDENCE-READBACK-20261229",
+  "return_to": "Report the merged dev revision to RC6 WP6.4 and RC2 WP2.3. The original task retains Management readback and hosted acceptance.",
+  "scope": "Local BFF source and isolated tests only",
+  "projection": {
+    "function": "agora.committee.owner.project_meeting",
+    "change": "Exclude Consultation wait_state from generic fields after merging detail over the summary. Keep the meeting status and outcome and leave the source intact.",
+    "callers": ["CommitteeOwnerClient.meeting", "CommitteeOwnerClient.meetings", "CommitteeOwnerClient._project_trader_meeting"],
+    "routes": [
+      "GET /bff/agora/committee/sessions",
+      "GET /bff/agora/committee/sessions/{session_id}",
+      "GET /bff/agora/committee/meetings",
+      "GET /bff/agora/committee/meetings/{meeting_id}"
+    ],
+    "client_review": "The trader client adds timestamps and display names after projection. No caller restores wait_state.",
+    "unchanged": ["Management operator contract", "Consultation execution state", "trader ownership and tenant checks", "private memory filters"]
+  },
+  "verification": {
+    "base": "abd43b475f2c31b57e75e9a210b80376912ce359",
+    "regression_anchor": "bc259319e6f5dbaed70049753e38834d4f334f64",
+    "focused": {
+      "command": "python3 -m pytest -q services/control-plane/bff/tests/test_agora_committee_memory_owners.py services/control-plane/bff/tests/test_agora_meetings.py -k wait_state --tb=short",
+      "before": "9 failed with wait_state in the projection, both list aliases and both detail aliases. The two legacy cases passed.",
+      "after": "11 passed. List only, detail only, both and neither covered on each paged list. No wait_state or private marker in responses. Closed and waiting_for_evidence business states retained."
+    },
+    "agora": {
+      "command": "python3 -m pytest -q services/control-plane/bff/tests/test_agora_committee_memory_owners.py services/control-plane/bff/tests/test_agora_meetings.py --tb=short",
+      "passed": 34
+    },
+    "case_files": {
+      "command": "python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py -k 'meeting or committee' --tb=short",
+      "passed": 22
+    },
+    "after_dev_refresh": {
+      "dev": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
+      "tested_commit": "11fc1c15cb3dd46f111cd2dd896a41bbf4e512e1",
+      "reruns": "With #9485 included, all 34 Agora tests passed, including the 11 wait_state cases also run separately. All 22 selected case file tests passed.",
+      "management": {
+        "command": "python3 -m pytest -q services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py -k wait_state --tb=short",
+        "passed": 3,
+        "coverage": "Consultation to Management list and detail readback, operator four-field contract, viewer and trader exclusion, inactive and invalid records."
+      }
+    }
+  },
+  "runtime": "No new calls or writers. The paged fixture asserts one list GET and one existing detail GET for the selected row without rounds. Direct detail uses one GET.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52467387045/job/162321285002",
+      "finding": "On PR #9487 at b7314063a7, scripts/test_dev_tw_market_refresh.py timed out at 600 seconds. The other 333 files in shard 1 passed. Service suites failed as a result.",
+      "comparison": "On #9484, job 162311851973 ran the same market refresh file in 441.8 seconds with 297 tests passing.",
+      "follow_up": "Track the timeout with the dev market refresh and CI owners. This PR leaves that suite and the time limit unchanged. Check the new PR head independently."
+    }
+  ]
+}
