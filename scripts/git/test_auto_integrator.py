@@ -423,7 +423,7 @@ class FakeRunner(auto_integrator.CommandRunner):
             )
         if (
             command[:2] == ["gh", "api"]
-            and "/actions/workflows/456/runs" in joined
+            and ("/actions/workflows/456/runs" in joined or "/actions/runs?" in joined)
             and "POST" not in command
         ):
             endpoint = command[-1]
@@ -9012,7 +9012,10 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             f"repos/{self.REPO}/actions/workflows/branch-ci.yml/runs"
             f"?head_sha={APPROVED_HEAD}&per_page=100"
         )
-        dispatched_runs_prefix = f"repos/{self.REPO}/actions/workflows/456/runs"
+        dispatched_runs_prefix = (
+            f"repos/{self.REPO}/actions/workflows/456/runs",
+            f"repos/{self.REPO}/actions/runs?",
+        )
         jobs_path = f"repos/{self.REPO}/actions/runs/{self.RUN_ID}/attempts/"
 
         class Runner(FakeRunner):
@@ -9180,6 +9183,47 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                         )
                     self._assert_no_write(runner)
                     self.assertEqual(self._requests(Path(tmp)), [])
+
+    def test_known_failed_run_must_be_confirmed_before_redispatch(self) -> None:
+        jobs = self._pin_failed_jobs()
+        first = self._failed_run(40)
+        untitled = {"display_title": "Branch CI Gate"}
+        newer = self._failed_run(1, run_attempt=2)
+        recent = {"updated_at": self._aged(1)}
+        for label, first_run, second_run, posts in (
+            ("consistent", first, first, 1),
+            ("newer_update_time", first, {**first, **recent}, 0),
+            ("missing_then_newer_update_time", {**first, "updated_at": None}, {**first, **recent}, 0),
+            ("untitled", first, {**first, **untitled}, 0),
+            ("untitled_newer_attempt", first, {**newer, **untitled}, 0),
+            (
+                "untitled_later_attempt",
+                {**first, "run_attempt": 2},
+                {**self._failed_run(20, run_attempt=3), **untitled},
+                0,
+            ),
+            ("titled_newer_attempt", first, newer, 0),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                attempt_jobs = [
+                    {**job, "run_attempt": first_run["run_attempt"]} for job in jobs
+                ]
+                runner = self._recovery_runner(runs=[first_run], jobs=attempt_jobs)
+                healthy = runner.run
+
+                def run(args: Sequence[str], **kwargs: Any):
+                    command = [str(arg) for arg in args]
+                    if "/actions/runs?" not in command[-1]:
+                        return healthy(args, **kwargs)
+                    runner.commands.append(command)
+                    return completed(
+                        command, stdout=json.dumps({"workflow_runs": [second_run]})
+                    )
+
+                runner.run = run
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(len(runner.branch_ci_dispatches), posts, result.detail)
+                self.assertNotEqual(result.action, "merged", result.detail)
 
     def test_publication_retry_budget_is_bounded(self) -> None:
         limit = auto_integrator.FULL_CI_PUBLISH_MAX_ATTEMPTS
@@ -9788,7 +9832,8 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 [2, 0],
                 0,
             ),
-            ("missing_run", [], [2, 0], 1),
+            # A dispatch adds the one pre-dispatch confirmation read.
+            ("missing_run", [], [3, 0], 1),
         ):
             with self.subTest(label):
                 cache = auto_integrator.PrObservationCache()
@@ -10816,7 +10861,11 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         with (
             mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=not_dispatched),
             mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
-            mock.patch.object(bridge_mod, "_dispatch_branch_ci_workflow", return_value=True) as dispatch_mock,
+            mock.patch.object(
+                bridge_mod,
+                "dispatch_branch_ci_if_needed",
+                return_value=bridge_mod.FullCiDispatchOutcome(status="dispatched_now", dispatched=True),
+            ) as dispatch_mock,
         ):
             result = auto_integrator.integrate_candidate(
                 candidate,
@@ -10837,7 +10886,7 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         with (
             mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=unknown_state),
             mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
-            mock.patch.object(bridge_mod, "_dispatch_branch_ci_workflow") as dispatch_mock,
+            mock.patch.object(bridge_mod, "dispatch_branch_ci_if_needed") as dispatch_mock,
         ):
             unknown_result = auto_integrator.integrate_candidate(
                 candidate,
@@ -10857,7 +10906,7 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         with (
             mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=dispatched_state),
             mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
-            mock.patch.object(bridge_mod, "_dispatch_branch_ci_workflow") as dispatch_mock,
+            mock.patch.object(bridge_mod, "dispatch_branch_ci_if_needed") as dispatch_mock,
         ):
             wait_result = auto_integrator.integrate_candidate(
                 candidate,
@@ -10879,7 +10928,7 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
             mock.patch.object(
                 bridge_mod,
-                "_dispatch_branch_ci_workflow",
+                "dispatch_branch_ci_if_needed",
                 side_effect=bridge_mod.GitHubReviewBridgeError("HTTP 502"),
             ),
         ):
@@ -11420,6 +11469,65 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         )
         self.assertEqual(ok_res.action, "would_merge")
         self.assertEqual(succeeded_runner.branch_ci_dispatches, [])
+
+    def test_run_omitted_once_by_workflow_view_is_not_redispatched(self) -> None:
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-OMITTED-ONCE")
+        pr = {**base_pr, "statusCheckRollup": self._fast_only_rollup()}
+        active = {
+            "id": 52571193334,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-OMITTED-ONCE",
+            "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+            "status": "in_progress",
+            "conclusion": None,
+        }
+
+        class OmittingRunner(FakeRunner):
+            def run(self, args, **kwargs):  # type: ignore[override]
+                if "/actions/runs?" in str(args[-1]):
+                    self.commands.append([str(arg) for arg in args])
+                    return completed(args, stdout=json.dumps({"workflow_runs": [active]}))
+                return super().run(args, **kwargs)
+
+        runner = OmittingRunner(pr=pr)
+        result = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertEqual(result.action, "waiting", result.detail)
+        self.assertIn("not re-dispatching full Branch CI", result.detail)
+        self.assertIn("52571193334", result.detail)
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_untitled_workflow_view_run_not_resolved_by_id_is_not_redispatched(self) -> None:
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-UNTITLED-ONCE")
+        pr = {**base_pr, "statusCheckRollup": self._fast_only_rollup()}
+        untitled = {
+            "id": 52571193334,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-UNTITLED-ONCE",
+            "display_title": "Branch CI Gate",
+            "status": "queued",
+            "conclusion": None,
+        }
+
+        class UntitledRunner(FakeRunner):
+            def run(self, args, **kwargs):  # type: ignore[override]
+                endpoint = str(args[-1])
+                for view, runs in (("/actions/workflows/456/runs", [untitled]), ("/actions/runs?", [])):
+                    if view in endpoint:
+                        self.commands.append([str(arg) for arg in args])
+                        return completed(args, stdout=json.dumps({"workflow_runs": runs}))
+                return super().run(args, **kwargs)
+
+        runner = UntitledRunner(pr=pr)
+        result = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertIn("52571193334", result.detail)
+        self.assertNotEqual(result.action, "merged", result.detail)
+        self.assertEqual(runner.branch_ci_dispatches, [])
 
     def test_same_sha_push_and_missing_pr_number_dispatch_never_satisfy_pr_gate(
         self,
