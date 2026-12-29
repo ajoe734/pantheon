@@ -482,8 +482,9 @@ def test_lifespan_daily_loader_fails_closed_when_referenced_policy_owner_is_unav
     with pytest.raises(ConnectionError):
         ports.discovery_loader(referenced)
     ports = _boot_lifespan(monkeypatch, tmp_path, _Surface(policy=None))
-    with pytest.raises(RuntimeError, match="^route_policy_unavailable$"):
+    with pytest.raises(RuntimeError, match="^route_policy_unavailable:rp-block-qlib$") as caught:
         ports.discovery_loader(referenced)
+    assert caught.value.error_code == "route_policy_unavailable"
 
 
 def test_lifespan_daily_loader_without_the_policy_would_have_recommended_the_blocked_seed(monkeypatch, tmp_path):
@@ -532,7 +533,7 @@ def test_lifespan_loader_ignores_stale_persona_scoped_row_and_uses_the_reference
 def test_lifespan_loader_fails_closed_when_only_a_mismatched_persona_row_exists(monkeypatch, tmp_path):
     referenced = {**PERSONA, "route_policy_id": "rp-block-qlib"}
     ports = _boot_lifespan(monkeypatch, tmp_path, _real_surface([{"policy_id": "rp-old-open", "persona_id": "p-mom"}]))
-    with pytest.raises(RuntimeError, match="^route_policy_unavailable$"):
+    with pytest.raises(RuntimeError, match="^route_policy_unavailable:rp-block-qlib$"):
         ports.discovery_loader(referenced)
 
 

@@ -473,13 +473,13 @@ class PoolAutonomyCycle:
                         if k in found})
             except Exception as exc:  # noqa: BLE001 - fail closed, record why
                 record = {"run_at": self.now(), "matched": 0, "excluded": [], "candidates_considered": 0,
-                          "reason": f"discovery_unavailable:{type(exc).__name__}: {str(exc)[:160]}", "actions": []}
+                          "reason": "discovery_unavailable:" + _owner_failure(exc), "actions": []}
             try:
                 ports.record_discovery(persona, demand["demand_id"], record)
                 entry["recorded"] = True
             except Exception as exc:  # noqa: BLE001
                 entry["recorded"] = False
-                entry["record_error"] = type(exc).__name__
+                entry["record_error"] = _owner_failure(exc)
             entry.update(matched=record["matched"], reason=record["reason"],
                          actions=[{k: a.get(k) for k in ("action", "match_id", "status")} for a in record["actions"]])
             out.append(entry)
@@ -510,7 +510,7 @@ class PoolAutonomyCycle:
         try:
             return {**base, **self.ports.execute_match_action(persona, demand, match)}
         except Exception as exc:  # noqa: BLE001 - the owner refused or was down: record, do not retry blindly
-            return {**base, "status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            return {**base, "status": "failed", "reason": _owner_failure(exc)}
 
     def _publish(self, persona, packet_id) -> dict[str, Any]:
         """Publish the owner's current pool version when it changes what runs; never raises.
@@ -878,6 +878,33 @@ def governed_dataset_loader(env: Mapping[str, str] | None = None) -> Callable[[M
     return load
 
 
+def _http_status(exc: BaseException) -> int | None:
+    for value in (getattr(exc, "status_code", None), getattr(exc, "downstream_status", None),
+                  getattr(exc, "code", None), getattr(getattr(exc, "response", None), "status_code", None)):
+        if isinstance(value, int) and 100 <= value <= 599:
+            return int(value)
+    return None
+
+
+def _owner_failure(exc: BaseException, *, registry: bool = False) -> str:
+    """Safe for demand last_run and action attempts. Never copy owner text or arbitrary error codes."""
+    kind = type(exc).__name__
+    code = getattr(exc, "error_code", None)
+    if registry:
+        detail = f"RuntimeError: strategy_spec_read_unavailable:pages=0:specs=0:{kind}"
+    elif code in ("route_policy_unavailable", "capability_snapshot_unavailable"):
+        detail = f"{kind}: {code}"
+    elif code in ("seed_store_unconfigured", "seed_store_credential_unconfigured",
+                  "AUTH_REQUIRED", "SOURCE_UNREACHABLE", "CONNECTION_ERROR", "SERVICE_NOT_CONFIGURED",
+                  "SERVICE_TOKEN_NOT_CONFIGURED", "TENANT_MISMATCH", "INVALID_PAGE_TOKEN",
+                  "SEED_PAGE_REJECTED", "INVALID_SEED_PAGE"):
+        detail = f"{kind}:{code}"
+    else:
+        detail = kind
+    status = _http_status(exc)
+    return f"{detail}:http_{status}" if status else detail
+
+
 class _SeedResumeFailed(RuntimeError):
     """Only the seed call received the seed cursor. Other loader failures cannot invalidate it."""
 
@@ -1085,23 +1112,11 @@ class HttpPoolCyclePorts(PoolPublishPort):
         except Exception as exc:  # No scoring occurred. Retry both positions unless the owner rejected a cursor.
             seed_failed = isinstance(exc, _SeedResumeFailed)
             cause = exc.__cause__ if (reading_registry or seed_failed) and exc.__cause__ else exc
-            status = (getattr(cause, "status_code", None) or getattr(cause, "downstream_status", None)
-                      or getattr(cause, "code", None) or getattr(getattr(cause, "response", None), "status_code", None))
             retry = dict(resume)
-            if status in (400, 422) and (reading_registry or seed_failed):
+            if (reading_registry or seed_failed) and _http_status(cause) in (400, 422):
                 retry.pop("spec" if reading_registry else "seed", None)
-            # Do not persist rejected URLs, response bodies or credential-bearing errors.
-            detail = f"discovery_inputs_unavailable:{type(cause).__name__}"
-            if reading_registry:
-                detail = f"strategy_spec_read_unavailable:pages=0:specs=0:{type(cause).__name__}"
-            elif getattr(cause, "error_code", None) in ("seed_store_unconfigured", "seed_store_credential_unconfigured",
-                                                      "route_policy_unavailable", "capability_snapshot_unavailable"):
-                detail = cause.error_code
-            if isinstance(status, int) and 100 <= status <= 599:
-                detail += f":http_{status}"
-            failure = cause if seed_failed else exc
             return {**metadata, "matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
-                    "reason": f"discovery_unavailable:{type(failure).__name__}: {detail}",
+                    "reason": "discovery_unavailable:" + _owner_failure(cause, registry=reading_registry),
                     "read_resume": _read_resume(persona, demand, retry.get("seed"), retry.get("spec"))}
         found = module.discover_for_demand(
             persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
@@ -1182,8 +1197,8 @@ class HttpPoolCyclePorts(PoolPublishPort):
             except Exception as exc:  # noqa: BLE001 - an unreadable owner is never an empty registry
                 if not read.pages:
                     raise RuntimeError(f"strategy_spec_read_unavailable:pages=0:specs=0:{type(exc).__name__}") from exc
-                rejected = getattr(exc, "code", None) in (400, 422)
-                read.stop(f"page_failed:{type(exc).__name__}", None if rejected else token)
+                rejected = _http_status(exc) in (400, 422)
+                read.stop("page_failed:" + _owner_failure(exc), None if rejected else token)
                 break
             read.pages += 1
             read.bytes_read += len(json.dumps(page, default=str))
@@ -1426,15 +1441,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
             return {row["dataset"] for market in sorted(markets)
                     for row in (section["by_market"].get(market) or {}).get("datasets", [])}
         except Exception as exc:  # noqa: BLE001 - an unreadable owner adds no demand
-            # Connection and authorization failures stay distinguishable: the client's own bounded code
-            # and HTTP status, never its message or payload.
-            code = str(getattr(exc, "error_code", "") or "")
-            status = getattr(exc, "status_code", None)
-            safe = re.sub(r"[^A-Za-z0-9_.-]", "", code)[:40]
-            detail = f"{type(exc).__name__}:{safe}" if safe else type(exc).__name__
-            if isinstance(status, int) and status:
-                detail += f":http_{status}"
-            reasons.append(f"data_needs_unavailable:{detail}")
+            reasons.append("data_needs_unavailable:" + _owner_failure(exc))
             return set()
 
     def admission_dataset(self, persona, candidate):

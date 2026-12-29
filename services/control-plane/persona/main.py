@@ -369,9 +369,10 @@ async def persona_lifespan(app):
         from services.control_plane.cron.persona_cron_registrar import PersonaCronRegistrar
         from services.persona.pool_autonomy_cycle import governed_discovery_loader
 
-        def _source_read_unavailable(code):
-            # Bounded code the cycle can report (data_needs_unavailable:RuntimeError:<code>); no message text.
-            exc = RuntimeError(code)
+        def _source_read_unavailable(code, reference=None):
+            # Keep the loader's reference-specific exception in sync with the Research matcher.
+            # Only the separate code may be recorded by the cycle.
+            exc = RuntimeError(f"{code}:{reference}" if reference else code)
             exc.error_code = code
             return exc
 
@@ -438,7 +439,7 @@ async def persona_lifespan(app):
                         str(policy.get("policy_id") or "").strip(), str(policy.get("id") or "").strip()} - {""}:
                     return policy
             # referenced policy unreadable/mismatched: never score without (or with other) constraints
-            raise _source_read_unavailable("route_policy_unavailable")
+            raise _source_read_unavailable("route_policy_unavailable", policy_id)
 
         def _capability_snapshot(persona):
             inline = persona.get("capability_snapshot")
@@ -447,7 +448,7 @@ async def persona_lifespan(app):
             snapshot = _owner_surface_reads(persona, lambda surface, pid: surface.get_capability_snapshot_for_persona(pid))
             snapshot_id = str(persona.get("capability_snapshot_id") or "").strip()
             if not snapshot and snapshot_id:
-                raise _source_read_unavailable("capability_snapshot_unavailable")
+                raise _source_read_unavailable("capability_snapshot_unavailable", snapshot_id)
             return snapshot or {}
 
         # StrategySpec candidates come from the registry owner through the cycle ports (specs=None).
