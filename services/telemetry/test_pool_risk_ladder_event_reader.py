@@ -712,3 +712,90 @@ def test_r37_a_late_stamped_valuation_counts_for_its_own_day(postgres, tmp_path,
         served = _upgrade(path, events, source, events, _through(events))
         assert _risk(served) == _risk(fresh)
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+def _r38_history(idle):
+    """Every stated policy is v3 (.05/.025); returns the events and the 12/18 close."""
+    events = snap._hosted_shaped_history(0, idle, fill_count=1)
+    v3 = events[-1]["metadata"]["risk_policy_facts"]
+    for event in events:
+        event["metadata"]["risk_policy_facts"] = dict(v3)
+    return events, next(e for e in events if e["created_at"].startswith("2026-12-18"))
+
+
+def _r38_again(close, at, event_id):
+    event = copy.deepcopy(close)
+    event.update(event_id=event_id, created_at=f"2026-12-18T{at}:00Z")
+    return event
+
+
+def _r38_omitted(postgres, tmp_path, monkeypatch, events, omitted, **kwargs):
+    events = sorted(events + [omitted], key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    listed = [e for e in events if e is not omitted]
+    _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed, **kwargs)
+
+
+@pytest.mark.parametrize("idle", [True, False])
+@pytest.mark.parametrize("seen_on", ["2026-12-02", "2026-12-16"])
+def test_r38_an_older_equal_limit_does_not_excuse_an_omitted_policy_read(
+    postgres, tmp_path, monkeypatch, idle, seen_on,
+):
+    events, close = _r38_history(idle)
+    if not idle:
+        close["metrics"].update(portfolio_value=96600.0, cash=95600.0, pnl=-3400.0)
+    v4 = dict(close["metadata"]["risk_policy_facts"], risk_policy_version="4.0",
+              risk_policy_digest="4" * 64, drawdown_risk_off=0.03, drawdown_warn=0.015)
+    next(e for e in events if e["created_at"].startswith(seen_on))["metadata"]["risk_policy_facts"] = dict(v4)
+    late = _r38_again(close, "07:00", "late-policy")
+    late["metadata"]["risk_policy_facts"] = dict(v4)
+    _r38_omitted(postgres, tmp_path, monkeypatch, events, late)
+
+
+@pytest.mark.parametrize("shape", ["heartbeat", "one_revision"])
+def test_r38_a_later_read_of_the_day_supersedes_an_earlier_equal_amount(
+    postgres, tmp_path, monkeypatch, shape,
+):
+    events, close = _r38_history(True)
+    revision = close["metadata"]["account_facts"]["ledger_revision"]
+    early, late = _r38_again(close, "05:31", "early-loss"), _r38_again(close, "07:00", "late-loss")
+    for event, step in ((early, -1), (late, 1)):
+        event["metadata"]["account_facts"].update(cash=93500.0, realized_pnl=-6500.0)
+        if shape == "heartbeat":
+            event["metadata"]["account_facts"]["ledger_revision"] = revision + step
+    if shape == "heartbeat":
+        close.update(event_type="heartbeat", metrics={}, metadata={
+            "runtime_binding_id": close["binding_id"],
+            "account_facts": close["metadata"]["account_facts"]})
+    events.insert(events.index(close), early)
+    _r38_omitted(postgres, tmp_path, monkeypatch, events, late)
+
+
+def test_r38_an_equal_equity_does_not_prove_the_closing_valuation(postgres, tmp_path, monkeypatch):
+    events, close = _r38_history(False)
+
+    def holding(event, cash, quantity):
+        event["metrics"].update(portfolio_value=100900.0, cash=cash, pnl=900.0)
+        event["metadata"].update(ledger_cash=cash, position_facts=[
+            {"symbol": "2330", "quantity": quantity, "notional": 1000.0 * quantity}])
+
+    holding(close, 99900.0, 1)
+    late = _r38_again(close, "07:00", "late-close")
+    holding(late, 98900.0, 2)
+    _r38_omitted(postgres, tmp_path, monkeypatch, events, late)
+
+
+@pytest.mark.parametrize("field", ["risk_policy_id", "risk_policy_version", "risk_policy_digest"])
+def test_r38_an_oversized_stored_policy_is_not_saved_again(postgres, tmp_path, field):
+    events = snap._hosted_shaped_history(0, True, fill_count=1)
+    events[-3]["metadata"]["risk_policy_facts"][field] = "x" * 8000
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    for _ in range(2):
+        _upgrade(path, events, MagicMock(
+            pool_risk_ladder_events=MagicMock(return_value=None)), None, None)
+    stored = next(iter(json.loads(path.read_text(encoding="utf-8")).values()))
+    kept = [r[prs._PRE_QUARANTINE_KEY] for r in stored[prs.ROWS_KEY] if prs._PRE_QUARANTINE_KEY in r]
+    assert any(k.get("oversize") for k in kept)
+    assert "x" * 65 not in json.dumps(kept)

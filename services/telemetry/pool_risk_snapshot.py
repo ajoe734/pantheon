@@ -1254,6 +1254,11 @@ def _ts_compare(a: Any, b: Any) -> Optional[int]:
     return -1 if sa < sb else (1 if sa > sb else 0)
 
 
+def _instant(value: Any) -> Any:
+    """A key equal for two times exactly when ``_ts_compare`` finds them equal; falsy for no time."""
+    return None if value is None else _parse(value) or str(value).strip()
+
+
 def _current_runtime_binding_id(current: Mapping[str, Any]) -> Optional[str]:
     return str(current.get("runtime_binding_id") or current.get("binding_id") or "").strip() or None
 
@@ -3353,11 +3358,32 @@ def within_coverage(event: Mapping[str, Any], covered_through: Any) -> bool:
     return _ts_compare(event.get("created_at"), covered_through) in (-1, 0)
 
 
+def _closing_valuations(events: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Each day's row facts as formed by the latest valuation that closes it."""
+    closes: dict[str, tuple[tuple[datetime, datetime], dict[str, Any]]] = {}
+    for ev in events:
+        if ev.get("event_type") != "pnl_snapshot":
+            continue
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        observed = _pnl_snapshot_observation(ev, meta)
+        closing, _ = build_base(valuation=observed, metadata=meta, pool_id="pool", binding=None,
+                                event_created_at=ev.get("created_at")) if observed else (None, None)
+        if closing is not None:
+            key = (_parse(observed.get("as_of")), _parse(ev.get("created_at")))
+            if closing["as_of"] not in closes or key >= closes[closing["as_of"]][0]:
+                closes[closing["as_of"]] = (key, closing)
+    return {day: closing for day, (_, closing) in closes.items()}
+
+
+# What a closing valuation says about its day, besides the policy.
+_CLOSING_FACT_KEYS = ("equity", "initial_cash", "cash", "gross_notional", "net_notional", "top_name_notional")
+
+
 def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
     """True when the summary holds an amount that the events' reads cannot have left there."""
     reads: list[tuple[Any, str, Any, tuple[float, float]]] = []
     bound_reads: list[tuple[str, str, list[Any], tuple[float, float], Any, bool]] = []
-    closes: dict[str, tuple[tuple[datetime, datetime], float]] = {}  # day -> the valuation that closes it
+    writes: dict[str, int] = {}  # day -> listed events that could each have written its row once
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
         facts = meta.get("account_facts")
@@ -3368,14 +3394,10 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
                                 [_ledger_count(facts.get("fill_count")),
                                  _ledger_count(facts.get("ledger_revision"))], pair,
                                 ev.get("created_at"), ev.get("event_type") != "heartbeat"))
-        if ev.get("event_type") == "pnl_snapshot":
-            observed = _pnl_snapshot_observation(ev, meta)
-            closing, _ = build_base(valuation=observed, metadata=meta, pool_id="pool", binding=None,
-                                    event_created_at=ev.get("created_at")) if observed else (None, None)
-            if closing is not None:
-                key = (_parse(observed.get("as_of")), _parse(ev.get("created_at")))
-                if closing["as_of"] not in closes or key >= closes[closing["as_of"]][0]:
-                    closes[closing["as_of"]] = (key, observed["equity"])
+        written = _taipei_day_after_close(ev.get("created_at"))
+        if written is not None:
+            writes[written.isoformat()] = writes.get(written.isoformat(), 0) + 1
+    closes = _closing_valuations(events)
 
     def still_held(amounts: tuple[float, float], through: str, binding: str) -> bool:
         """Whether a read of ``amounts`` can still stand at ``through``: a writer keeps it over a
@@ -3427,8 +3449,20 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
             and not still_held(pair, day_iso, str(row.get("_runtime_binding_id") or ""))
         ):
             return True
-        equity = _finite(row.get("equity"))
-        if rank == 2 and equity is not None and closes.get(day_iso, (None, None))[1] != equity:
+        # An older writer's row counts its writes; more of them than the day's events means one is unlisted.
+        kept = row.get(_PRE_QUARANTINE_KEY)
+        claim = kept if isinstance(kept, Mapping) else row
+        if (
+            rank == 1 and row.get("equity_basis") == "flat_cash_ledger" and "_runtime_binding_id" not in row
+            # A row refused without keeping its claim was rewritten here, so its count proves nothing.
+            and (claim.get("policy_ref") or {}).get("unavailable_reason") != "pre_upgrade_row_policy_unverified"
+            and (_ledger_count(claim.get("revision")) or 1) > max(writes.get(day_iso, 0), 1)
+        ):
+            return True
+        closing = closes.get(day_iso) or {}
+        if rank == 2 and _finite(row.get("equity")) is not None and any(
+            row.get(key) != closing.get(key) for key in _CLOSING_FACT_KEYS
+        ):
             return True
     return False
 
@@ -3436,10 +3470,12 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
 def stored_policy_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
     """True when a stored ladder limit is not explained by the events.
 
-    Such an inventory lost the read, however complete it claims to be. A limit must be stated by
-    an event up to the row's day. The older writer put a later policy on a row in two cases, and
-    its write count must agree: it rewrote a never-filled account's past rows, at most once per
-    policy change the events hold; and it created a late-delivered day that states no policy.
+    Such an inventory lost the read, however complete it claims to be. A row must state the policy
+    in force on its day: its closing valuation's, else the latest read up to that day. An equal
+    limit read earlier proves nothing once another read replaced it. The older writer put a later
+    policy on a row in two cases, and its write count must agree: it rewrote a never-filled
+    account's past rows, at most once per policy change the events hold; and it created a
+    late-delivered day that states no policy.
     """
     def fact(ref: Any, limit: Any, warn: Any) -> tuple[Any, ...]:
         ref = ref if isinstance(ref, Mapping) else {}
@@ -3459,25 +3495,35 @@ def stored_policy_contradicted(stored: Mapping[str, Any], events: Sequence[Mappi
         _taipei_date(ev.get("created_at")) for ev in events) if day is not None}
     silent -= {day for _, day, _ in reads}
     pool_str = str(stored.get("capital_pool_id") or "").strip()
+    closes = _closing_valuations(events)
     for row in stored.get(ROWS_KEY) or []:
         if str(row.get("pool_id") or "").strip() != pool_str:
             continue
         kept = row.get(_PRE_QUARANTINE_KEY)
         claim = kept if isinstance(kept, Mapping) else row
+        if claim.get("oversize"):
+            return True  # the claim was too long to keep, so nothing can ever explain it
         if _finite(claim.get("drawdown_limit")) is None:
             continue
         held = fact(claim.get("policy_ref"), claim.get("drawdown_limit"), claim.get("drawdown_warn_limit"))
         day_iso = str(row.get("as_of") or "")
-        days = [day for _, day, key in reads if key == held]
-        if any(day <= day_iso for day in days):
+        closing = closes.get(day_iso) if int(row.get("_rank", 0)) == 2 else None
+        if closing and closing["drawdown_limit"] is not None:
+            in_force = [fact(closing["policy_ref"], closing["drawdown_limit"], closing["drawdown_warn_limit"])]
+        else:
+            # Any read of the latest day that states one: which of them the writer folded last is not recorded.
+            stated = [(day, key) for _, day, key in reads if day <= day_iso and key[0]]
+            in_force = [key for day, key in stated if day == stated[-1][0]]
+        if held in in_force:
             continue
+        days = [day for _, day, key in reads if key == held]
         since = [key for _, day, key in reads if day >= day_iso]
         changes = sum(before != after for before, after in zip(since, since[1:]))
         if row.get("equity_basis") == "flat_never_filled_initial_cash":
             allowed = 1 + changes
         else:
             allowed = 1 if day_iso in silent else 0
-        if not days or (_ledger_count(claim.get("revision")) or 1) > allowed:
+        if not any(day > day_iso for day in days) or (_ledger_count(claim.get("revision")) or 1) > allowed:
             return True
     return False
 
@@ -3983,6 +4029,29 @@ def _reconcile_rank1_row_from_sim_row(
     return changed
 
 
+def _bounded_claim(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The older writer's policy claim on ``row`` within the ladder byte caps, else a refusal marker."""
+    ref = row.get("policy_ref") if isinstance(row.get("policy_ref"), Mapping) else {}
+    kept: dict[str, str] = {}
+    for key, cap in (
+        ("risk_policy_id", _MAX_LADDER_POLICY_ID_BYTES),
+        ("risk_policy_version", _MAX_LADDER_POLICY_VERSION_BYTES),
+        ("risk_policy_digest", _MAX_LADDER_POLICY_DIGEST_BYTES),
+    ):
+        if ref.get(key) is None:
+            continue
+        text = ref[key]
+        if not isinstance(text, str) or len(text.encode("utf-8", "surrogatepass")) > cap:
+            return {"oversize": True}
+        kept[key] = text
+    return {
+        "policy_ref": kept,
+        "drawdown_limit": _finite(row.get("drawdown_limit")),
+        "drawdown_warn_limit": _finite(row.get("drawdown_warn_limit")),
+        "revision": _ledger_count(row.get("revision")),
+    }
+
+
 def _reconcile_rows_from_events(
     current: dict[str, Any],
     pool_str: str,
@@ -4015,8 +4084,7 @@ def _reconcile_rows_from_events(
                 if _is_unverified_pre_upgrade_row(row, is_pre_upgrade=is_pre_upgrade):
                     # Keep what the older writer stored, so a later inventory can still be checked against it.
                     if _finite(row.get("drawdown_limit")) is not None:
-                        row[_PRE_QUARANTINE_KEY] = {
-                            k: row.get(k) for k in ("policy_ref", "drawdown_limit", "drawdown_warn_limit", "revision")}
+                        row[_PRE_QUARANTINE_KEY] = _bounded_claim(row)
                     if _apply_policy_to_row(row, {"unavailable_reason": "pre_upgrade_row_policy_unverified"}):
                         rows_changed = True
             if rows_changed:
@@ -6005,7 +6073,12 @@ def _journal_verdict(
         return winner if winner[4] is None else None
     if not reads or pair is None:
         return None
-    if any(r[3] == pair[0] and r[4] in (pair[1], None) and _ts_compare(r[0], at) == 0 for r in journal):
+    # Indexed once per journal: scanning it for every row re-parsed each time millions of times.
+    listed = winners.get(-1)
+    if listed is None:
+        listed = winners[-1] = {(_instant(r[0]), r[3], r[4]) for r in journal}
+    instant = _instant(at)
+    if instant and any((instant, pair[0], cash) in listed for cash in (pair[1], None)):
         return winner_of()
     # A reading the journal never saw (an older writer's) competes with it instead of being dropped.
     if isinstance(order, list) and len(order) == 2 and _ledger_count(order[0]) is not None:
