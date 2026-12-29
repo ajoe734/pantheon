@@ -40,7 +40,8 @@
   },
   "unverified": [
     "Hosted summaries are assumed to publish ledger_book with position_count=0 for the three paused books. If they do not, pnl stays unavailable by design; the coordinator's hosted read must confirm.",
-    "Hosted books are assumed to carry no unresolved _valuation_failure, and any open paused book a current mark for every holding. Otherwise the total stays null by design; the coordinator's hosted read must confirm."
+    "Hosted books are assumed to carry no unresolved _valuation_failure, and any open paused book a current mark for every holding. Otherwise the total stays null by design; the coordinator's hosted read must confirm.",
+    "An open paused book also needs hosted mark_refs that match its holdings' current quote; a newer quote without a newer P&L sample keeps the total null by design."
   ],
   "owner_reads_added": 0,
   "new_persistent_outputs": [],
@@ -251,5 +252,22 @@
       "portfolio book contract, cross-page probe, management cockpit, ledger book": "247 passed, 4 subtests passed"
     },
     "hosted": "not checked; isolated abnormal-input controls only"
+  },
+  "review_round_14": {
+    "reviewed_head": "389909789246e46393ed1134e760c3ccffe77676",
+    "findings": [
+      "A drawdown_snapshot quote refreshed the holding's mark_as_of while the latest P&L sample still used the previous close, so the old amount was summed as 3/3.",
+      "Ledger book positions were not matched one-to-one with holdings: an extra booked symbol or a different booked quantity was still summed."
+    ],
+    "change": "For an open paused book, booked rows, holdings and each latest valuation's mark_refs must agree one to one by instrument: equal quantity, and the holding's source_ref, price and mark time must be those the valuation used. Flat books are unchanged.",
+    "controls": "Formal list read with a newer same-price drawdown quote, plus nine booked-row and mark_refs mismatches: B/C 1316.522438 TWD and total_pnl null. All ten failed before the production change. Current open books and three flat books still sum 3/3.",
+    "tests_at_fix": {
+      "merged_dev": "09cfce5978",
+      "persona league, trading pulse, ranking evidence composition": "342 passed",
+      "quarterly read latency, portfolio book contract, cross-page probe, ledger book, management cockpit": "281 passed, 2 failed, 4 subtests passed",
+      "test_bff_management_cockpit.py rerun alone": "37 passed on this head and 37 passed on an export of origin/dev; the two failures (parallel owner read timing) appeared only in the combined run at host load 13 on 12 cores",
+      "diff_budget": "exit 0; net production +277, test +975"
+    },
+    "residual_for_coordinator": "Reviewer reproduced that Telemetry keeps only the last currency label when one instrument fills in USD then TWD. That is in the Telemetry writer, outside this task's artifacts."
   }
 }
