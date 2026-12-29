@@ -4,13 +4,13 @@
   "reviewer": "Codex",
   "phase": "RC2-Management-Truth-Consistency",
   "functional_evidence_only": true,
-  "base_commit": "09cfce597842fd5920470c498045ce8e1236c1a8",
+  "base_commit": "6ae498cccd489afaa169e7957d22530cbabeb9fc",
   "hosted": "No hosted checks run by worker. Exact-version hosted verification remains with coordinator/acceptance stage after merge and deploy.",
-  "root_cause": "Three runtime binding selection paths could select an older retired/terminal binding instead of a newer active binding for the same capital_pool_id or runtime_id: (1) _runtime_for_pool in services/control-plane/bff/personas/service.py returned the first matching capital_pool_id binding without excluding retired bindings; (2) _build_persona_health_items_impl built runtime_by_pool using first-wins insertion without lifecycle/recency ranking; (3) _persona_fleet_slim_list_payload built runtime_by_pool via a raw dict comprehension and build_cohort_row deduplicated runtimes_by_persona_id by runtime_id using first-wins seen_r_ids before sorting by priority (so older retired lineage bindings sharing the same runtime_id shadowed newer active bindings), did not include pool-only bindings without persona_id, and collected retired runtime_ids alongside active ones.",
+  "root_cause": "Three runtime binding selection paths could select an older retired/terminal binding instead of a newer active binding for the same capital_pool_id or runtime_id, and the initial fix on ef93a6c6bd accepted every same-pool runtime missing persona_id even when persona_capital_binding_id identified another persona (leaking another persona's binding, runtime_id, and critical telemetry on shared pools): (1) _runtime_for_pool returned the first matching capital_pool_id binding without excluding retired bindings; (2) _build_persona_health_items_impl built runtime_by_pool without lifecycle/recency ranking or ownership isolation; (3) _persona_fleet_slim_list_payload built runtime_by_pool via a raw dict comprehension and build_cohort_row deduplicated runtimes by runtime_id before ranking, lacked unambiguous pool-only fallback, and did not resolve ownership via persona_id / persona_capital_binding_id / capital binding id before ranking and collecting runtime_ids.",
   "changes": [
     {
       "path": "services/control-plane/bff/personas/service.py",
-      "summary": "Added shared helpers (_persona_fleet_runtime_is_retired_or_terminal, _persona_fleet_runtime_binding_rank, _select_preferred_runtime_binding, _index_preferred_runtime_bindings_by_pool) preferring active/running/bound/ready non-retired bindings over other non-retired (e.g. paused) and retired/terminal bindings, breaking ties by latest effective_at/updated_at/created_at/activated_at/retired_at. Reused in _persona_fleet_slim_list_payload (runtime_by_pool, runtimes_by_pool_id with owner guard, best-ranked dedupe per runtime_id before selection, non-terminal runtime_ids filtering), _runtime_for_pool, and _build_persona_health_items_impl runtime_by_pool."
+      "summary": "Added shared lifecycle/recency selector helpers (_persona_fleet_runtime_is_retired_or_terminal, _persona_fleet_runtime_binding_rank, _select_preferred_runtime_binding, _index_preferred_runtime_bindings_by_pool) and shared ownership-first resolution helpers (_persona_fleet_capital_binding_owners, _persona_fleet_runtime_explicit_owner, _index_runtime_bindings_by_owner_and_pool, _persona_fleet_binding_keys, _persona_fleet_pool_claimants, _select_persona_candidate_runtime_bindings). Ownership is resolved via direct persona_id, persona_capital_binding_id (treated as explicit owner marker even if unresolved), or binding_id when present in capital bindings before ranking and collecting runtime_ids; genuinely unowned pool-only bindings fall back only when the pool has no competing non-retired claimant. Reused in both _persona_fleet_slim_list_payload and _build_persona_health_items_impl; _runtime_for_pool uses _select_preferred_runtime_binding."
     },
     {
       "path": "scripts/probe_management_cross_page_invariants.py",
@@ -18,11 +18,11 @@
     },
     {
       "path": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
-      "summary": "Added regression tests covering (a) same-runtime_id lineage and pool-only distinct-runtime_id retired/degraded bindings preceding newer active/healthy bindings on GET /bff/management/persona-fleet, (b) selector helpers, _runtime_for_pool, and _build_persona_health_items_impl ranking/tie-breaking/fallback semantics, and (c) cross-page probe rejection of retired fleet runtime_binding for active cockpit trading personas."
+      "summary": "Added regression tests covering (a) same-runtime_id lineage and pool-only distinct-runtime_id retired/degraded bindings preceding newer active/healthy bindings on GET /bff/management/persona-fleet, (b) selector helpers, _runtime_for_pool, and _build_persona_health_items_impl ranking/tie-breaking/fallback semantics, (c) cross-page probe rejection of retired fleet runtime_binding for active cockpit trading personas, (d) shared-pool active binding ownership isolation (rb-A vs newer rb-B missing persona_id with persona_capital_binding_id=cb-B) in both fleet and health items, (e) shared-pool retired-A isolation from B-only critical telemetry (pnl=-500, drawdown=0.25), and (f) shared-pool ambiguous unowned binding + unresolved foreign persona_capital_binding_id exclusion while preserving solo-pool unambiguous fallback."
     },
     {
       "path": "docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json",
-      "summary": "Task evidence manifest recording root cause, scoped changes, deterministic verification results, and zero new persistent writers."
+      "summary": "Task evidence manifest recording root cause, ownership-first fix, deterministic verification results, residual finding, and zero new persistent writers."
     }
   ],
   "verification": {
@@ -36,15 +36,20 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py",
         "exit_code": 0,
-        "result": "148 passed, 3 warnings in 65.02s"
+        "result": "151 passed, 3 warnings in 52.22s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page",
         "exit_code": 0,
-        "result": "9 passed, 518 deselected in 5.58s"
+        "result": "9 passed, 518 deselected in 12.10s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py",
+        "exit_code": 0,
+        "result": "8 passed, 3 warnings in 52.17s"
       }
     ],
-    "total_passed": 157,
+    "total_passed": 168,
     "total_failed": 0
   },
   "runtime_budget": {
@@ -54,5 +59,10 @@
     "cleanup": "None required (no persistent state written)."
   },
   "manifest_sync_required": false,
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "location": "services/control-plane/bff/personas/service.py:12636-12640 (base 6ae498cccd: 12360-12368; ef93a6c6bd: 12440-12442)",
+      "summary": "Pre-existing on base: raw_metadata.get(\"runtime_id\") precedes runtime.get(\"runtime_id\"), so a stale metadata.runtime_id=rt-old can pair an active rb-new with a retired rt-old. Out of scope for this task; track separately."
+    }
+  ]
 }

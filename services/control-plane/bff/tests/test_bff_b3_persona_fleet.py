@@ -1724,3 +1724,421 @@ def test_cross_page_probe_rejects_retired_fleet_runtime_binding_for_active_cockp
     # No false failure when cockpit itself marks the runtime retired.
     pages["cockpit"]["data"]["today"]["items"][0]["runtime_status"] = "retired"
     assert "fleet_runtime_bindings" not in probe.validate(pages)
+
+
+def _seed_shared_pool_persona(
+    store: Any,
+    *,
+    persona_id: str,
+    name: str,
+    pool_id: str,
+    capital_binding_id: str,
+) -> None:
+    store.create_persona(
+        persona_id=persona_id,
+        tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+        name=name,
+        actor_id="pantheon-dev-browser",
+        created_at="2026-12-01T00:00:00Z",
+        lifecycle_state="paper_running",
+        status="active",
+        metadata={
+            "persona_class": "trading",
+            "deployment_stage": "paper",
+            "capital_mode": "paper",
+            "capital_pool_id": pool_id,
+        },
+    )
+    bindings = store.data.setdefault("bindings", {})
+    record = {
+        "id": capital_binding_id,
+        "binding_id": capital_binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "role": "paper_owner",
+        "status": "active",
+        "validity": "active",
+        "allowed_deployment_scope": "paper",
+    }
+    if isinstance(bindings, dict):
+        bindings[capital_binding_id] = record
+    elif isinstance(bindings, list):
+        bindings.append(record)
+
+
+def _seed_telemetry_summary(store: Any, runtime_id: str, summary: dict[str, Any]) -> None:
+    summaries = store.data.setdefault("telemetry_summaries", {})
+    if isinstance(summaries, dict):
+        summaries[runtime_id] = summary
+    elif isinstance(summaries, list):
+        summaries.append(summary)
+
+    def _list_telemetry_summaries(**_kwargs: Any) -> list[dict[str, Any]]:
+        val = store.data.get("telemetry_summaries") or {}
+        return list(val.values()) if isinstance(val, dict) else list(val)
+
+    def _get_telemetry_summary(target_runtime_id: str, **_kwargs: Any) -> Optional[dict[str, Any]]:
+        val = store.data.get("telemetry_summaries") or {}
+        if isinstance(val, dict) and target_runtime_id in val:
+            return val[target_runtime_id]
+        return store.ports.get_telemetry_summary(target_runtime_id)
+
+    store.list_telemetry_summaries = _list_telemetry_summaries
+    store.get_telemetry_summary = _get_telemetry_summary
+
+
+def test_persona_fleet_shared_pool_active_binding_ownership_isolation() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: on a shared pool, a newer
+    binding missing persona_id but carrying persona_capital_binding_id=cb-B
+    belongs solely to persona B and must not override persona A's rb-A."""
+    with tempfile.TemporaryDirectory() as td:
+        client = _fresh_client(td)
+        store = client.app.state.store
+        personas_service._persona_fleet_shared_cache_clear()
+
+        shared_pool = "pool-shared-ownership"
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-shared-a",
+            name="Shared Pool Persona A",
+            pool_id=shared_pool,
+            capital_binding_id="cb-A",
+        )
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-shared-b",
+            name="Shared Pool Persona B",
+            pool_id=shared_pool,
+            capital_binding_id="cb-B",
+        )
+
+        existing = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {
+            "rb-A": {
+                "id": "rb-A",
+                "binding_id": "rb-A",
+                "runtime_binding_id": "rb-A",
+                "runtime_id": "rt-A",
+                "persona_id": "persona-shared-a",
+                "persona_capital_binding_id": "cb-A",
+                "capital_pool_id": shared_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-10T00:00:00Z",
+            },
+            "rb-B": {
+                "id": "rb-B",
+                "binding_id": "rb-B",
+                "runtime_binding_id": "rb-B",
+                "runtime_id": "rt-B",
+                "persona_capital_binding_id": "cb-B",
+                "capital_pool_id": shared_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            **existing,
+        }
+
+        resp = client.get(
+            "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=20",
+            headers=OPERATOR_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+        rows = {item["persona_id"]: item for item in resp.json()["data"]["items"]}
+        assert rows["persona-shared-a"]["runtime_binding_id"] == "rb-A"
+        assert rows["persona-shared-a"]["runtime_id"] == "rt-A"
+        assert rows["persona-shared-a"]["runtime_binding"]["id"] == "rb-A"
+        assert rows["persona-shared-b"]["runtime_binding_id"] == "rb-B"
+        assert rows["persona-shared-b"]["runtime_id"] == "rt-B"
+        assert rows["persona-shared-b"]["runtime_binding"]["id"] == "rb-B"
+
+        token = personas_service._current_persona_service.set(client.app.state.service)
+        try:
+            health_items = {
+                item["persona_id"]: item
+                for item in personas_service._build_persona_health_items_impl("2026-12-29T12:00:00Z")
+            }
+        finally:
+            personas_service._current_persona_service.reset(token)
+        assert health_items["persona-shared-a"]["runtime_id"] == "rt-A"
+        assert health_items["persona-shared-b"]["runtime_id"] == "rt-B"
+
+
+def test_persona_fleet_shared_pool_isolates_retired_owner_from_other_persona_telemetry() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: with A's retired binding
+    listed first and B-only critical telemetry (pnl=-500, drawdown=0.25) on a
+    shared pool, B's binding and telemetry must never leak into A."""
+    with tempfile.TemporaryDirectory() as td:
+        client = _fresh_client(td)
+        store = client.app.state.store
+        personas_service._persona_fleet_shared_cache_clear()
+
+        shared_pool = "pool-shared-telemetry"
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-retired-a",
+            name="Shared Pool Retired A",
+            pool_id=shared_pool,
+            capital_binding_id="cb-ret-A",
+        )
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-crit-b",
+            name="Shared Pool Critical B",
+            pool_id=shared_pool,
+            capital_binding_id="cb-crit-B",
+        )
+
+        existing = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {
+            "rb-A-retired": {
+                "id": "rb-A-retired",
+                "binding_id": "rb-A-retired",
+                "runtime_binding_id": "rb-A-retired",
+                "runtime_id": "rt-A-retired",
+                "persona_id": "persona-retired-a",
+                "persona_capital_binding_id": "cb-ret-A",
+                "capital_pool_id": shared_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "retired",
+                "state": "retired",
+                "effective_at": "2026-12-01T00:00:00Z",
+                "retired_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "rb-B-active": {
+                "id": "rb-B-active",
+                "binding_id": "rb-B-active",
+                "runtime_binding_id": "rb-B-active",
+                "runtime_id": "rt-B-critical",
+                "persona_capital_binding_id": "cb-crit-B",
+                "capital_pool_id": shared_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            **existing,
+        }
+        _seed_telemetry_summary(
+            store,
+            "rt-B-critical",
+            {
+                "runtime_id": "rt-B-critical",
+                "binding_id": "rb-B-active",
+                "runtime_binding_id": "rb-B-active",
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-29T10:00:00Z",
+                "last_event_at": "2026-12-29T10:00:00Z",
+                "pnl": -500.0,
+                "drawdown": 0.25,
+                "max_drawdown": 0.25,
+                "total_trades": 3,
+            },
+        )
+
+        resp = client.get(
+            "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=20",
+            headers=OPERATOR_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+        rows = {item["persona_id"]: item for item in resp.json()["data"]["items"]}
+
+        row_a = rows["persona-retired-a"]
+        assert row_a["runtime_binding_id"] == "rb-A-retired"
+        assert row_a["runtime_id"] == "rt-A-retired"
+        assert row_a["health"] != "critical"
+        reasons_a = set(row_a["runtime_health"].get("reasons") or [])
+        assert "drawdown_threshold" not in reasons_a
+        assert "negative_pnl" not in reasons_a
+
+        row_b = rows["persona-crit-b"]
+        assert row_b["runtime_binding_id"] == "rb-B-active"
+        assert row_b["runtime_id"] == "rt-B-critical"
+        assert row_b["health"] == "critical"
+        reasons_b = set(row_b["runtime_health"].get("reasons") or [])
+        assert "drawdown_threshold" in reasons_b
+        assert "negative_pnl" in reasons_b
+
+
+def test_persona_fleet_shared_pool_unowned_ambiguous_vs_unambiguous_fallback() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: ambiguous unowned bindings
+    on shared pools and unresolved foreign persona_capital_binding_id bindings
+    must not leak, while an unambiguous unowned pool-only active binding still
+    beats an older retired owned binding on a single-persona pool."""
+    with tempfile.TemporaryDirectory() as td:
+        client = _fresh_client(td)
+        store = client.app.state.store
+        personas_service._persona_fleet_shared_cache_clear()
+
+        ambiguous_pool = "pool-shared-unowned"
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-amb-a",
+            name="Ambiguous Pool Persona A",
+            pool_id=ambiguous_pool,
+            capital_binding_id="cb-amb-A",
+        )
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-amb-b",
+            name="Ambiguous Pool Persona B",
+            pool_id=ambiguous_pool,
+            capital_binding_id="cb-amb-B",
+        )
+
+        solo_pool = "pool-solo-fallback"
+        _seed_shared_pool_persona(
+            store,
+            persona_id="persona-solo",
+            name="Solo Pool Persona",
+            pool_id=solo_pool,
+            capital_binding_id="cb-solo",
+        )
+
+        existing = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {
+            "rb-amb-A": {
+                "id": "rb-amb-A",
+                "binding_id": "rb-amb-A",
+                "runtime_binding_id": "rb-amb-A",
+                "runtime_id": "rt-amb-A",
+                "persona_id": "persona-amb-a",
+                "persona_capital_binding_id": "cb-amb-A",
+                "capital_pool_id": ambiguous_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-10T00:00:00Z",
+            },
+            "rb-amb-unowned": {
+                "id": "rb-amb-unowned",
+                "binding_id": "rb-amb-unowned",
+                "runtime_binding_id": "rb-amb-unowned",
+                "runtime_id": "rt-amb-unowned",
+                "capital_pool_id": ambiguous_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            "rb-solo-retired": {
+                "id": "rb-solo-retired",
+                "binding_id": "rb-solo-retired",
+                "runtime_binding_id": "rb-solo-retired",
+                "runtime_id": "rt-solo-retired",
+                "persona_id": "persona-solo",
+                "persona_capital_binding_id": "cb-solo",
+                "capital_pool_id": solo_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "retired",
+                "state": "retired",
+                "effective_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-05T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "rb-solo-foreign-unresolved": {
+                "id": "rb-solo-foreign-unresolved",
+                "binding_id": "rb-solo-foreign-unresolved",
+                "runtime_binding_id": "rb-solo-foreign-unresolved",
+                "runtime_id": "rt-solo-foreign-unresolved",
+                "persona_capital_binding_id": "cb-other-unknown",
+                "capital_pool_id": solo_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-30T00:00:00Z",
+                "updated_at": "2026-12-30T00:00:00Z",
+                "created_at": "2026-12-30T00:00:00Z",
+            },
+            "rb-solo-unowned-active": {
+                "id": "rb-solo-unowned-active",
+                "binding_id": "rb-solo-unowned-active",
+                "runtime_binding_id": "rb-solo-unowned-active",
+                "runtime_id": "rt-solo-unowned-active",
+                "capital_pool_id": solo_pool,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-20T00:00:00Z",
+                "updated_at": "2026-12-20T00:00:00Z",
+                "created_at": "2026-12-20T00:00:00Z",
+            },
+            **existing,
+        }
+        _seed_telemetry_summary(
+            store,
+            "rt-amb-unowned",
+            {
+                "runtime_id": "rt-amb-unowned",
+                "binding_id": "rb-amb-unowned",
+                "runtime_binding_id": "rb-amb-unowned",
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-29T10:00:00Z",
+                "last_event_at": "2026-12-29T10:00:00Z",
+                "pnl": -500.0,
+                "drawdown": 0.25,
+                "max_drawdown": 0.25,
+                "total_trades": 3,
+            },
+        )
+        assert store.get_telemetry_summary("rt-amb-unowned")["drawdown"] == 0.25
+
+        resp = client.get(
+            "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=20",
+            headers=OPERATOR_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+        rows = {item["persona_id"]: item for item in resp.json()["data"]["items"]}
+
+        amb_a = rows["persona-amb-a"]
+        assert amb_a["runtime_binding_id"] == "rb-amb-A"
+        assert amb_a["runtime_id"] == "rt-amb-A"
+        assert amb_a["health"] != "critical"
+        reasons_amb_a = set(amb_a["runtime_health"].get("reasons") or [])
+        assert "drawdown_threshold" not in reasons_amb_a
+        assert "negative_pnl" not in reasons_amb_a
+
+        amb_b = rows["persona-amb-b"]
+        assert amb_b["runtime_binding_id"] != "rb-amb-unowned"
+        assert amb_b["runtime_id"] != "rt-amb-unowned"
+        assert amb_b["health"] != "critical"
+
+        solo = rows["persona-solo"]
+        assert solo["runtime_binding_id"] == "rb-solo-unowned-active"
+        assert solo["runtime_id"] == "rt-solo-unowned-active"
+        assert solo["runtime_binding"]["state"] == "active"
