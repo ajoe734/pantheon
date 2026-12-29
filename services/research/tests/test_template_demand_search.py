@@ -9,6 +9,7 @@ import io
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -3074,3 +3075,196 @@ def test_scored_seed_match_keeps_its_family_through_search_and_registrar(tmp_pat
     if status == "registered":
         assert search.registrar.calls == outcome["registered"]
         assert row["attempts"][outcome["registered"][0]]["match_ids"] == [requests[0]["match_id"]]
+
+
+# --- POOL-REFILL-DISCOVERY-SEARCH-ORDER-20261229: the search starts after this cycle's discovery ---
+
+def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True, old_research=False, run_budget=1,
+                   templates=('alpha101:#12', 'qlib_alpha158:CORD10')):
+    """Real cycle and Research demand routes and run records; only the child interpreter runs in process."""
+    from services.persona import test_persona_demand_discovery as discovery
+
+    service = _load_service_module(data_dir=str(tmp_path / 'research'))
+    world = discovery.World(tmp_path, [])
+    world.demands = service.research_demand_store
+    world.registry_specs = [discovery._news_ticket('same', ['tw_price_daily.close', 'tw_price_daily.volume'])]
+    gate, registrar = _PassGate(passed=passed), _Registrar()
+    context = {'dataset': attested_view(history_days=120), 'universe': ['2330.TW', '0050.TW'],
+               'templates': entries(*templates)}
+    launches, waiting = [], []
+
+    def launch(request):
+        launches.append(request['demand_id'])
+
+        class Store:
+            def __getattr__(self, name):
+                return getattr(service.research_demand_store, name)
+
+            def record_template_search(self, tenant, demand_id, record, **kwargs):
+                return service.research_demand_store.record_template_search(
+                    tenant, demand_id, {**record, 'search_id': request['search_id']}, **kwargs)
+
+        TemplateDemandSearch(store=Store(), gate=gate, registrar=registrar, run_budget=run_budget,
+                             context_loader=lambda _: context, lock_path=tmp_path / 'search.lock',
+                             cgroup_memory_max_path=tmp_path / 'no-cgroup-memory.max').run(
+                                 service._search_demand(request))
+
+    def execute(run_id, params):
+        try:
+            service._execute_template_search(run_id, params)
+        except service._RetrainFinished:
+            service._retrain_record(run_id, status='completed')
+
+    monkeypatch.setattr(service, '_launch_template_search', launch)
+    monkeypatch.setattr(service, '_trigger_retrain_execution',
+                        # like the real trigger, a run already waiting for the slot is not started twice
+                        (lambda *run: run in waiting or waiting.append(run)) if queued else execute)
+
+    def transport(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            if old_research:  # the previous route never reads the flag and never confirms a hold
+                body = {k: v for k, v in body.items() if k != 'search'}
+            return service.reconcile_persona_research_demands(body, tenant_id=tenant)
+        if path.endswith('/actions'):
+            return service.record_persona_research_demand_discovery(path.split('/')[-2], body, tenant_id=tenant)
+        return world.transport(method, service_name, path, tenant, body)
+
+    world.ports.transport = transport
+
+    def run(packet='pk1'):
+        out = world.run(packet)
+        while waiting:
+            execute(*waiting.pop(0))
+        return out
+
+    return SimpleNamespace(world=world, service=service, run=run, launches=launches, gate=gate,
+                           registrar=registrar, discovery=discovery)
+
+
+def _open_cycle_demand(env, measure, tenant=None, persona=None):
+    return env.service.research_demand_store.open(tenant or env.discovery.TENANT, dict(
+        persona_id=persona or env.discovery.PERSONA['persona_id'], mandate='TW equity', missing_datasets=[],
+        tried_families=[], short_measure=measure, pool_version=1))
+
+
+@pytest.mark.parametrize('queued', [False, True], ids=['immediate', 'queued'])
+@pytest.mark.parametrize('existing', [False, True], ids=['new-demand', 'existing-demand'])
+@pytest.mark.parametrize('passed', [True, False], ids=['registered', 'gate-rejected'])
+def test_cycle_match_is_recorded_before_the_search_picks_its_template(
+        tmp_path, monkeypatch, configured_owners, queued, existing, passed):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=queued, passed=passed)
+    if existing:
+        _open_cycle_demand(env, 'no_live_members')
+    out = env.run()
+    assert out['status'] == 'completed', out
+    row, = env.service.research_demand_store.list(env.discovery.TENANT)
+    match, = row['discovery']['last_run']['match_requests']
+    assert match['families'] == ['volume']
+    search = row['discovery']['template_search']
+    attempt, = search['attempts'].values()
+    assert attempt['template_id'] == 'qlib_alpha158:CORD10'  # not the registry-order alpha101:#12
+    assert attempt['match_ids'] == [match['match_id']]
+    assert search['match_evaluations'][match['match_id']]['status'] == ('registered' if passed else 'gate_rejected')
+    assert bool(env.registrar.calls) is passed
+    assert env.launches == [row['demand_id']]
+    assert len(env.service.store.list_runs()) == 1
+
+
+@pytest.mark.parametrize('broken', [None, 'sources', 'record', 'regime_or_candidates'])
+def test_cycle_searches_each_open_demand_once_and_only_in_its_scope(tmp_path, monkeypatch, configured_owners, broken):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    mine = {_open_cycle_demand(env, m)['demand_id'] for m in ('no_live_members', 'effective_bets')}
+    others = [_open_cycle_demand(env, 'no_live_members', tenant='t2'),
+              _open_cycle_demand(env, 'no_live_members', persona='p-other')]
+    if broken == 'sources':
+        env.world.loader_fails = True
+    elif broken == 'record':
+        monkeypatch.setattr(env.world.ports, 'record_discovery', Mock(side_effect=ConnectionError('down')))
+    elif broken:
+        monkeypatch.setattr(env.world.ports, 'candidates', Mock(side_effect=ConnectionError('owner down')))
+    for cycle, packet in enumerate(('pk1', 'pk2'), 1):
+        out = env.run(packet)
+        assert out['status'] == ('failed' if broken == 'regime_or_candidates' else 'completed'), out
+        if out['status'] == 'failed':
+            assert 'owner down' in out['reason']
+        assert sorted(env.launches) == sorted(list(mine) * cycle)
+    store = env.service.research_demand_store
+    for other in others:
+        row, = [r for r in store.list(other['tenant_id']) if r['demand_id'] == other['demand_id']]
+        assert 'discovery' not in row
+
+
+def test_reconcile_without_the_search_flag_still_searches(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    demand = _open_cycle_demand(env, 'no_live_members')
+    body = {'persona_id': demand['persona_id'], 'members': []}
+    env.service.reconcile_persona_research_demands({**body, 'search': False}, tenant_id=demand['tenant_id'])
+    assert env.launches == [] and env.service.store.list_runs() == []
+    env.service.reconcile_persona_research_demands(body, tenant_id=demand['tenant_id'])
+    assert env.launches == [demand['demand_id']]
+
+
+@pytest.mark.parametrize('old_research', [False, True], ids=['new-research', 'old-research'])
+def test_a_failed_first_read_searches_the_open_demand_once_and_keeps_its_error(
+        tmp_path, monkeypatch, configured_owners, old_research):
+    from services.research import query_plan
+
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False, old_research=old_research)
+    demand = _open_cycle_demand(env, 'no_live_members')
+    monkeypatch.setattr(query_plan, 'QUERY_VOCABULARY_PATH', tmp_path / 'missing-vocabulary.json')
+    out = env.run()
+    assert (out['status'], out['step']) == ('failed', 'observe'), out
+    assert '503' in out['reason']
+    assert env.launches == [demand['demand_id']]
+
+
+@pytest.mark.parametrize('queued', [False, True], ids=['immediate', 'queued'])
+def test_a_research_that_ignores_the_flag_gets_no_extra_search(tmp_path, monkeypatch, configured_owners, queued):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=queued, old_research=True, passed=False,
+                         templates=('alpha101:#12', 'qlib_alpha158:CORD10', 'qlib_alpha158:KMID',
+                                    'qlib_alpha158:ROC5'))
+    _open_cycle_demand(env, 'no_live_members')
+    assert env.run()['status'] == 'completed'
+    # one per cycle read, as before this change; a queued run waiting for the slot absorbs the second
+    assert len(env.launches) == len(env.service.store.list_runs()) == (1 if queued else 2)
+
+
+def test_no_open_demand_adds_no_read_before_a_pending_publication(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    env.world.members = [{'stage': 'active', 'artifact_ref': 'existing'}]
+    reads, published, transport = [], [], env.world.ports.transport
+
+    def two_reads_only(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            reads.append(path)
+            if len(reads) > 2:
+                raise TimeoutError('a read with no search work')
+        return transport(method, service_name, path, tenant, body)
+
+    env.world.ports.transport = two_reads_only
+    env.world.ports.propose_evolution = lambda *_: {'status': 'proposed'}
+    env.world.ports.publication_state = lambda _: {'published': {'2': {'status': 'dispatched', 'pool_version': 2}}}
+    env.world.ports.publish_pool = lambda _, version: published.append(version) or {'status': 'dispatched'}
+    persona = env.discovery.PERSONA
+    out = env.world.cycle.run(persona, {'pool': env.world.current(persona['persona_id'], persona['tenant_id']),
+                                        'pool_health': {'demand_reasons': []}, 'unavailable': []}, 'pk1')
+    assert out['status'] == 'completed', out
+    assert len(reads) == 2 and published == [2] and env.launches == []
+
+
+def test_a_new_demand_is_searched_when_the_read_after_it_gets_no_answer(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    reads, transport = [], env.world.ports.transport
+
+    def lose_second_read(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            reads.append(path)
+            if len(reads) == 2:
+                raise TimeoutError('no answer')
+        return transport(method, service_name, path, tenant, body)
+
+    env.world.ports.transport = lose_second_read
+    out = env.run()
+    assert (out['status'], out['step']) == ('failed', 'discover'), out
+    row, = env.service.research_demand_store.list(env.discovery.TENANT)
+    assert env.launches == [row['demand_id']]
