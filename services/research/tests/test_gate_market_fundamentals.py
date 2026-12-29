@@ -3474,6 +3474,9 @@ def mixed_store(tmp_path, monkeypatch):
 def test_mixed_probe_quantifies_only_real_gaps(mixed_store, tmp_path):
     from scripts import probe_gate_market_fundamentals as probe
 
+    from services.research.regime.features import TAIEX_ENTITY
+
+    assert TAIEX == TAIEX_ENTITY
     root, dataset = mixed_store
     _write(root, INDEX, "2026-05-20", _index_row(20001), _index_row(999, name="電子類指數"))
     _write(root, VALUATION, "2026-05-20", _filing(VALUATION, pe_ratio=12),
@@ -3525,6 +3528,7 @@ def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
     assert series[0]["event_time"] == "2026-05-15" and series[0]["available_time"] == AVAILABLE
     assert (series is second["features"][key]) == (ds == INDEX)
     assert second["features"][key][0]["value"] == (20 if ds == INDEX else 15)
+    replay = cp.ScreenReplay(artifact, market)
     for when, expected in [("2026-06-03T08:00:00Z", 20), (revision, 21)]:
         cutoff = datetime.fromisoformat(when.replace("Z", "+00:00"))
         features, closes = cp._features(first, cutoff)
@@ -3532,7 +3536,11 @@ def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
         env = fr.resolve_point_in_time_inputs(logic, closes, features=dated, decision_time=cutoff)
         assert env["daily"] == (expected,) and env["earnings"] == (5,)
         assert closes and closes[-1] != expected
+        fast = replay.step_env(replay.parsed_market()[1]["2330.TW"], logic["inputs"], cutoff)
+        assert fast is not None and fast["daily"] == env["daily"]
     assert _measure_pit_history(resolved, artifact)[:2] == (11, 10)
+    lagged = [*logic["inputs"], {**logic["inputs"][-1], "availability_lag_days": 90}]
+    assert tds.gate_market_fundamental_coverage_gaps(lagged, market)[0]["covered"] == 0
 
 
 @pytest.mark.parametrize("ds,field", [(INDEX, "close"), (VALUATION, "pe_ratio")])
@@ -3601,3 +3609,15 @@ def test_mixed_daily_coverage_includes_non_filers_and_corruption_fails_probe(mix
     assert code == 1 and any(INDEX in error and "BadGzipFile" in error for error in report["errors"])
     assert report["cards"][0]["reason"].startswith(f"needs_data:{INDEX}.close:coverage=0/3")
     assert report["cards"][1]["reason"] == f"needs_data:{VALUATION}.pe_ratio:coverage=2/3:uncovered=0050.TW"
+
+
+def test_mixed_preserves_existing_eps_gap_without_daily_scan(mixed_store):
+    root, dataset = mixed_store
+    _write(root, STATEMENTS, "2026-05-20", _filing(STATEMENTS, eps=5))
+    market = tds.market_from_dataset(dataset, root=root)
+    with mock.patch.object(feed, "_partitions", side_effect=AssertionError("unexpected scan")) as scans:
+        for ds, field in ((INDEX, "close"), (VALUATION, "pe_ratio")):
+            draft = _draft_card_entry(ds, _mixed_artifact(ds, field))
+            assert card_fundamental_coverage_reason(draft, market, dataset=dataset) == (
+                f"needs_data:{QUARTERLY}.eps:coverage=1/2:uncovered=2317.TW")
+        scans.assert_not_called()
