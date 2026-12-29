@@ -2200,6 +2200,7 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 _LEGACY_SEARCH_STEPS = 100000  # per day; past it only the in-order and reversed arrivals prove a row
 _LEGACY_SEARCH_KINDS = 64  # distinct writes of one day; more are not reordered
 _LEGACY_STARTS = 32  # distinct states a day can start from; past it that day and later ones cannot refute
+_LEGACY_LATE = 8  # distinct writes of the previous day tried as delivered late; more are not tried
 _LEGACY_START = (None, -1, None, None, None, None, None, None, None)  # see _legacy_apply
 
 
@@ -2209,7 +2210,8 @@ def _legacy_row_revisions(
     """What the b9495a9d writer can have left on each day's row, given the inventory's own events.
 
     Returns ``(in_order, any_order, end_states)``. Delivery order was not retained, so ``end_states(day)`` gives
-    ``(state, revision)`` over the arrival orders of that day's events, and whether that is all of them.
+    ``(state, revision)`` over the arrival orders of that day's events, and whether that is all of them. One read
+    or policy of the previous listed day may also arrive during this one; those ends only add to what a row can be.
     ``any_order(day, pair, needed)`` is the highest flat-row revision of an order ending on ``pair``. Only a
     judgement that replaces no amount may rely on it: a possible arrival order is not evidence that an amount
     was overwritten.
@@ -2231,26 +2233,35 @@ def _legacy_row_revisions(
     # searched from every state the days before it can have left, not only the in-order one.
     searched: dict[str, tuple[set[Any], bool]] = {}
     pending = sorted(by_day)
-    carried: list[Any] = [(frozenset({_LEGACY_START}), True)]
+    # (in-day starts, all of them, starts only a late delivery leaves, the previous day's (starts, writes))
+    carried: list[Any] = [(frozenset({_LEGACY_START}), True, frozenset(), None)]
 
     def search(day: str) -> None:
-        starts, known = carried[0]
+        starts, known, late_starts, previous = carried[0]
         steps = by_day[day]
         kinds: dict[tuple[Any, ...], int] = {}
         for step in steps:
             kinds[step] = kinds.get(step, 0) + 1
-        ends, complete = _day_end_states(starts, tuple(sorted(kinds.items(), key=repr)))
+        writes = tuple(sorted(kinds.items(), key=repr))
+        ends, complete = _day_end_states(starts, writes)
         ends = set(ends)
         if not complete:
             # Partly searched: any order tried can prove a row, and nothing can refute one.
             ends |= {_legacy_run(first, order) for first in (before[day], *starts)
                      for order in (steps, steps[::-1])}
-        searched[day] = (ends, known and complete)
+        late = set(_day_end_states(late_starts, writes)[0]) if late_starts else set()
+        if previous is not None:
+            late |= _late_end_states(*previous, writes)
+        searched[day] = (ends | late, known and complete)
         following = sorted({_next_day(end[0]) for end in ends}, key=repr)
         bounded = len(following) <= _LEGACY_STARTS
         if not bounded:
             following = following[:_LEGACY_STARTS]
-        carried[0] = (frozenset(following), known and complete and bounded)
+        extra = sorted({_next_day(end[0]) for end in late} - set(following), key=repr)[:_LEGACY_STARTS]
+        carried[0] = (
+            frozenset(following), known and complete and bounded, frozenset(extra),
+            (starts | late_starts, writes),
+        )
 
     def end_states(day: str) -> tuple[set[Any], bool]:
         if day not in by_day:
@@ -2291,7 +2302,49 @@ def _legacy_run(state: tuple[Any, ...], steps: Sequence[Any]) -> tuple[tuple[Any
     return state, revision, replaced
 
 
-@functools.lru_cache(maxsize=4096)  # covers 400 retained days of the 8 tracked pools
+def _only_moves_policy(step: tuple[Any, ...], writes: Sequence[tuple[tuple[Any, ...], int]]) -> bool:
+    """A policy-bearing write whose late arrival could move no amount: its book is older than another of its
+    day's and its account is one another write also states."""
+    others = [s for s, _ in writes if s != step]
+    account, publication = step[4], step[5]
+    if (step[2] is None and step[3] is None) or (account is not None and all(s[4] != account for s in others)):
+        return False
+    if publication is None:
+        return True
+    _, book, refused_at = publication
+    return refused_at is None and (
+        book is None or any(s[5] and s[5][1] and book[0] < s[5][1][0] for s in others)
+    )
+
+
+def _late_end_states(
+    firsts: frozenset,
+    earlier: tuple[tuple[tuple[Any, ...], int], ...],
+    writes: tuple[tuple[tuple[Any, ...], int], ...],
+) -> set[Any]:
+    """The day's ends when one stale write of the previous day (``earlier``, from ``firsts``) arrives during it.
+
+    That write changes what the writer holds but derives no row of this day. Its own day is searched without
+    it. No end found here refutes a row, and past a bound none is added, so the row stays refused.
+    """
+    carrying = [step for step, _ in earlier if _only_moves_policy(step, earlier)]
+    if len(carrying) > _LEGACY_LATE:
+        return set()
+    ends: set[Any] = set()
+    for step in carrying:
+        rest = tuple((s, n - (s == step)) for s, n in earlier if n - (s == step))
+        starts = sorted({_next_day(end[0]) for end in _day_end_states(firsts, rest)[0]}, key=repr)
+        if not starts:
+            continue
+        added = dict(writes)
+        arrived = (step[0], False, *step[2:6], None, step[7])
+        added[arrived] = added.get(arrived, 0) + 1
+        ends |= _day_end_states(
+            frozenset(starts[:_LEGACY_STARTS]), tuple(sorted(added.items(), key=repr)))[0]
+    return ends
+
+
+@functools.lru_cache(maxsize=16384)  # a day takes a few searches; 400 retained days of the 8 tracked pools
 def _day_end_states(
     firsts: frozenset, kinds: tuple[tuple[tuple[Any, ...], int], ...]
 ) -> tuple[frozenset, bool]:

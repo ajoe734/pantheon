@@ -1211,9 +1211,9 @@ def build_postgres_event_reader(
     ) -> dict[str, Any]:
         # Include legacy snapshots without facts and both valuation legs. A heartbeat
         # counts when it carries policy or account facts; a plain one witnesses nothing.
-        # Of the plain ones, those after each Taipei day's close are kept up to one more
-        # than that day's pre-close reads: each can witness a close the live projection
-        # valued; so is the first carrying each rollover boundary or fill count.
+        # Of the plain ones, those after each Taipei day's close are kept up to two more
+        # than that day's pre-close reads (one for a previous day's write delivered late):
+        # each can witness a close the live projection valued; so is the first carrying each rollover boundary or fill count.
         # Probe the binding expression index and payload GIN for aliases.
         # An alias conflict must reach validation even if only one id matches.
         owned = """(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
@@ -1239,7 +1239,7 @@ def build_postgres_event_reader(
                 SELECT * FROM read
                 UNION ALL
                 -- A plain heartbeat after the close writes what is held by then. Each read before
-                -- the close can change that once more, so keep one more heartbeat than those reads.
+                -- the close, or one late from the previous day, can change that once more.
                 SELECT witness.event_id, witness.event_type, witness.created_at,
                        witness.ingested_seq, witness.payload
                 FROM unnest($1::text[]) AS ids(bid)
@@ -1256,7 +1256,7 @@ def build_postgres_event_reader(
                           AND NOT COALESCE(payload->'metadata' ?| array['risk_policy_facts', 'account_facts'], false)
                     ) beats
                 ) witness
-                WHERE witness.nth <= 1 + (
+                WHERE witness.nth <= 2 + (
                     SELECT count(*) FROM read r
                     WHERE (r.created_at AT TIME ZONE 'Asia/Taipei')::date = witness.day
                       AND (r.created_at AT TIME ZONE 'Asia/Taipei')::time < TIME '13:30')

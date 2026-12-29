@@ -411,11 +411,12 @@ def test_r34_account_heartbeat_is_read_and_a_plain_one_is_not(postgres, tmp_path
     plain = dict(events[-1], event_id="plain-hb", metadata={})
     later = dict(plain, event_id="plain-hb-later", created_at="2026-12-24T08:00:00+00:00")
     early = dict(plain, event_id="plain-hb-early", created_at="2026-12-24T05:00:00+00:00")
-    result = postgres([early, *events, plain, later]).pool_risk_ladder_events(**_scope(events))
-    # Only the first plain heartbeat after that day's close is returned besides the inventory.
+    third = dict(plain, event_id="plain-hb-third", created_at="2026-12-24T09:00:00+00:00")
+    result = postgres([early, *events, plain, later, third]).pool_risk_ladder_events(**_scope(events))
+    # Two plain heartbeats after that day's close (one for a late write) besides the inventory.
     assert result["complete"] is True
-    assert [e for e in result["events"] if e["event_id"] != "plain-hb"] == events
-    assert len(result["events"]) == len(events) + 1
+    assert [e for e in result["events"] if not e["event_id"].startswith("plain-hb")] == events
+    assert [e["event_id"] for e in result["events"] if e not in events] == ["plain-hb", "plain-hb-later"]
 
 
 @pytest.mark.parametrize("through", [5, "", "not-a-time", "2026-12-24T06:00:00", "2026-12-24T06:00:00." + "0" * 30 + "Z"])
@@ -963,7 +964,7 @@ def test_r41_only_writes_the_older_writer_could_make_explain_a_row(
 
 
 def test_r41_repeated_writes_cost_one_shared_search_per_day():
-    """23 days of 8 alternating writes: searched once, and every later judgement reuses it."""
+    """23 days of 8 alternating writes: warmed once, and every later judgement reuses the searches."""
     events, _ = _r38_history(False)
     burst = []
     for close in events:
@@ -980,7 +981,9 @@ def test_r41_repeated_writes_cost_one_shared_search_per_day():
     end_states = prs._legacy_row_revisions(burst)[2]
     days = {event["created_at"][:10] for event in burst}
     assert all(end_states(day)[1] and max(n for _, n, _ in end_states(day)[0]) == 8 for day in days)
-    assert searched == len(days) == prs._day_end_states.cache_info().misses
+    # Each day: its own orders, those after a late arrival, and two per candidate late write.
+    assert len(days) <= searched <= len(days) * (2 + 2 * prs._LEGACY_LATE)
+    assert searched == prs._day_end_states.cache_info().misses
 
 
 @pytest.mark.parametrize("boot_first", [True, False])
@@ -1202,15 +1205,8 @@ def _r43_cases():
 _MISSING = object()
 
 
-_R43_CROSS_DAY = pytest.mark.xfail(strict=True, reason=(
-    "open: a read delivered during a later Taipei day is not replayed, so a complete inventory is refused"))
-
-
 @pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
-@pytest.mark.parametrize("case", [
-    pytest.param(name, marks=_R43_CROSS_DAY) if name.startswith("delayed_day") else name
-    for name in sorted(_r43_cases())
-])
+@pytest.mark.parametrize("case", sorted(_r43_cases()))
 def test_r43_older_writer_publication_order_and_digest(postgres, tmp_path, monkeypatch, case, start):
     arrivals, omitted = _r43_cases()[case]()
     path = tmp_path / "legacy.json"
@@ -1230,3 +1226,20 @@ def test_r43_older_writer_publication_order_and_digest(postgres, tmp_path, monke
         _assert_probes(monkeypatch, served, fresh, events, passes=True)
     else:
         _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", ["delayed_day_beats_only", "delayed_day_with_pre_close"])
+def test_r44_an_unlisted_late_write_is_not_assumed(postgres, tmp_path, monkeypatch, case, start):
+    """The stored row needs the previous day's late write; without it in the list the history stays refused."""
+    arrivals, _ = _r43_cases()[case]()
+    omitted = next(e for e in arrivals if e["event_id"] == "delayed")
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    listed = [e for e in events if e is not omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(listed), None, None)
+    _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed)
