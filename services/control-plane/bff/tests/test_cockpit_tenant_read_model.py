@@ -664,13 +664,16 @@ def test_failing_rebuild_makes_only_one_read_wait_per_max_serve_age(
     assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 3
 
 
+@pytest.mark.parametrize("idle", [HOSTED_IDLE_SECONDS, DEV_IDLE_SECONDS])
 def test_seven_concurrent_over_age_reads_start_one_rebuild_and_all_get_it(
-    calibrated_control_room_client, clock, monkeypatch
+    calibrated_control_room_client, clock, monkeypatch, idle
 ):
     client, _ = calibrated_control_room_client
+    if idle == DEV_IDLE_SECONDS:
+        monkeypatch.setenv("PANTHEON_ENV", "dev")
     first = get(client)
     gate = gate_builds(monkeypatch)
-    clock["offset"] = HOSTED_IDLE_SECONDS
+    clock["offset"] = idle
     with ThreadPoolExecutor(max_workers=7) as pool:
         pending = [pool.submit(get, client) for _ in range(7)]
         try:
@@ -725,6 +728,7 @@ def test_over_age_read_waits_for_a_rebuild_slot_within_the_stale_wait(monkeypatc
 
 
 def test_max_serve_age_and_stale_wait_are_bounded(monkeypatch):
+    monkeypatch.delenv("PANTHEON_ENV", raising=False)
     monkeypatch.delenv(crm.REFRESH_ENV, raising=False)
     for raw, expected in (("", 300.0), ("5", 30.0), ("99999", 3600.0), ("600", 600.0), ("junk", 300.0)):
         monkeypatch.setenv(crm.MAX_SERVE_AGE_ENV, raw)
@@ -734,6 +738,76 @@ def test_max_serve_age_and_stale_wait_are_bounded(monkeypatch):
         assert crm.stale_wait_seconds(20.0) == expected
     monkeypatch.delenv(crm.STALE_WAIT_ENV)
     assert crm.stale_wait_seconds(2.0) == 2.0
+
+
+@pytest.mark.parametrize("env, override, limit", [
+    ("dev", None, 60), ("dev", "120", 120), ("staging", None, 300), ("production", None, 300),
+])
+@pytest.mark.parametrize("offset", [None, -0.001, 0, 0.001])
+def test_healthy_wait_boundary(idle_clock, monkeypatch, env, override, limit, offset):
+    monkeypatch.setenv("PANTHEON_ENV", env)
+    if override:
+        monkeypatch.setenv(crm.MAX_SERVE_AGE_ENV, override)
+    assert crm.stale_wait_seconds(crm.cold_wait_seconds()) == 8
+    assert crm.max_serve_age_seconds(failed_attempt=True) == (float(override) if override else 300)
+
+    def build(snap):
+        return {name: _ok(name, snap) for name in SECTIONS}
+
+    def read():
+        return read_model(COCKPIT_READ_MODEL.read(
+            crm.cockpit_key("t", ["viewer"]), executor=executor, build=build, compose=_compose,
+        ))
+
+    age = 31 if offset is None else limit + offset
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = read()
+        now = idle_clock(age)
+        answer = read()
+        assert ("waited_seconds" in answer) == (age >= limit)
+        assert answer["built_at"] == (crm.utc_iso(now) if age >= limit else first["built_at"])
+        assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+
+
+@pytest.mark.parametrize("age", [299.999, 300, 300.001])
+@pytest.mark.parametrize("problem", ["owners", "partial", "store"])
+def test_dev_failed_attempt_protects_readers_until_recovery(idle_clock, age, problem):
+    def build(snap):
+        if failure == "owners":
+            raise RuntimeError("owners unavailable")
+        return {name: _ok(name, snap) for name in SECTIONS if failure != "partial" or name != "today"}
+
+    def compose(sections, at):
+        if failure == "store":
+            raise RuntimeError("composition failed")
+        return _compose(sections, at)
+
+    def read():
+        return read_model(COCKPIT_READ_MODEL.read(
+            crm.cockpit_key("t", ["viewer"]), executor=executor, build=build, compose=compose,
+        ))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        failure = None
+        first = read()
+        failure = problem
+        idle_clock(DEV_IDLE_SECONDS)
+        failed = read()
+        assert "waited_seconds" in failed
+        if failure != "partial":
+            assert failed["built_at"] == first["built_at"]
+        if failure != "store":
+            assert "today" in failed["section_errors"]
+        failure = None
+        recovered_at = idle_clock(age)
+        answer = read()
+        assert ("waited_seconds" in answer) == (age >= 300)
+        wait_idle()
+        recovered = read()
+        assert recovered["built_at"] == crm.utc_iso(recovered_at)
+        assert "section_errors" not in recovered
+        idle_clock(60)
+        assert "waited_seconds" in read()
 
 
 def test_over_age_read_refreshes_its_lru_position_before_waiting(
