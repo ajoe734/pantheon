@@ -9,7 +9,7 @@ process exits 0.  ``deploymentState`` of the hosted manifest is not touched.
 Inputs
   * feature probes    executable files directly inside ``acceptance/probes/``
     (contract: ``acceptance/README.md``)
-  * one built-in read-only check, ``deployed-pair-identity``
+  * built-in read-only deployed pair identity and Management cross-page checks
   * after the probes, the existing execute-plans management page crawl
     (``scripts/accept-management-hosted-production.mjs`` at the deployed
     frontend commit) as ``check:management-crawl``, read-only, as the viewer
@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import functools
 import json
 import os
 import re
@@ -184,6 +185,8 @@ CONTAINER_PYTHON_BOOTSTRAP = (
 
 # Post-switch management page crawl (ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126).
 CRAWL_ID = "check:management-crawl"
+CROSS_PAGE_ID = "check:management-cross-page-invariants"
+CROSS_PAGE_OWNER = "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226"
 CRAWL_OWNER = "ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126"
 CRAWL_SCRIPT = "scripts/accept-management-hosted-production.mjs"
 CRAWL_SCHEMA = "pantheon.dev-acceptance-crawl.v1"
@@ -945,22 +948,27 @@ def _crawl_result(status: str, *, detail: str = "", seconds: float = 0.0, reason
     return result
 
 
-def mint_viewer_token(bff_url: str, client_id: str, client_secret: str) -> str:
+def mint_viewer_token(bff_url: str, client_id: str, client_secret: str, *, timeout=30) -> str:
     """Exchange the existing read-only viewer identity at /bff/auth/dev-login; the token stays in memory."""
     body = json.dumps({"grant_type": "client_credentials", "client_id": client_id,
                        "client_secret": client_secret}).encode()
     request = urllib.request.Request(f"{bff_url.rstrip('/')}/bff/auth/dev-login", data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - pinned dev BFF URL
-            token = str(json.loads(response.read().decode("utf-8")).get("access_token") or "").strip()
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - pinned dev BFF URL
+            token = json.loads(response.read(65537).decode("utf-8")).get("access_token")
     except urllib.error.HTTPError as exc:
+        exc.close()
         raise RuntimeError(f"http_{exc.code}") from None
     except Exception as exc:  # never echo the body or the secret
+        if isinstance(exc, TimeoutError) or (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+        ):
+            raise TimeoutError("viewer_timeout") from None
         raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
-    if token.count(".") != 2:
+    if not isinstance(token, str) or token.count(".") != 2:
         raise RuntimeError("no_access_token")
-    return token
+    return token.strip()
 
 
 def run_crawl_process(argv: list[str], *, env: dict, cwd: Path, deadline: int) -> tuple[int | None, str]:
@@ -1560,6 +1568,9 @@ def summary_markdown(verdict: dict, deployed: str) -> str:
     skipped = [item["id"] for item in verdict["checks"] if item["status"] == "skipped"]
     if skipped:
         lines.append(f"- skipped: {', '.join(f'`{name}`' for name in skipped)}")
+    cross = next((item for item in verdict["checks"] if item["id"] == CROSS_PAGE_ID), None)
+    if cross:
+        lines.append(f"- management cross-page: `{cross['status']}` {cross['detail']}")
     crawl = next((item for item in verdict["checks"] if item["id"] == CRAWL_ID), None)
     if crawl:
         routes = ", ".join(f"`{r['path']}`" for r in crawl.get("failedRoutes") or [])
@@ -1612,7 +1623,28 @@ def state_summary_markdown(verdict: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _run_crawl(args, identity: dict, results: list[dict]) -> dict:
+def _cross_page_check(identity, results, minter):
+    item = {"id": CROSS_PAGE_ID, "kind": "check", "owner": CROSS_PAGE_OWNER}
+    if not any(r["id"] == "check:deployed-pair-identity" and r["status"] == "passed" for r in results):
+        return _result(item, "skipped", detail="stack_not_verified")
+    started = time.monotonic()
+    try:
+        if __package__:
+            from .probe_management_cross_page_invariants import run_probe
+        else:
+            from probe_management_cross_page_invariants import run_probe
+        report = run_probe(identity["bff_url"], os.environ, minter)
+        detail = ", ".join(report["failures"])
+        if report["warnings"]:
+            detail = (detail + " >5s warning: " + ", ".join(report["warnings"])).lstrip()
+        result = _result(item, report["status"], detail=detail, seconds=time.monotonic() - started)
+        result.update(required=True, endpointSeconds=report["seconds"], warnings=report["warnings"])
+        return result
+    except Exception:
+        return _result(item, "failed", detail="probe_internal_error", seconds=time.monotonic() - started)
+
+
+def _run_crawl(args, identity: dict, results: list[dict], minter) -> dict:
     """The crawl after the probes; any internal error is a skipped crawl (pending), never a pass or a crash."""
     import tempfile
     identity_passed = any(item["id"] == "check:deployed-pair-identity" and item["status"] == "passed"
@@ -1622,7 +1654,7 @@ def _run_crawl(args, identity: dict, results: list[dict]) -> dict:
             check, artifact = crawl_check(frontend_dir=args.crawl_frontend_dir, prepared=args.crawl_prepared,
                                           identity=identity, identity_passed=identity_passed,
                                           base_env=dict(os.environ), work_dir=Path(work),
-                                          deadline=args.crawl_deadline_seconds)
+                                          deadline=args.crawl_deadline_seconds, minter=minter)
     except Exception as exc:
         check = _crawl_result("skipped", reason="crawl_internal_error",
                               detail=f"skipped: crawl_internal_error ({redact(str(exc), dict(os.environ))})")
@@ -1710,8 +1742,11 @@ def main(argv=None) -> int:
     except Exception as exc:
         results = [_result({"id": "check:stage-internal", "kind": "check", "owner": SELF_OWNER}, "failed",
                            detail=f"acceptance stage error: {exc}")]
+    # One in-memory viewer session per release invocation, independent of browser preparation.
+    viewer = functools.lru_cache(maxsize=1)(functools.partial(mint_viewer_token, timeout=10))
+    results.append(_cross_page_check(identity, results, viewer))
     if args.crawl_frontend_dir is not None:
-        results.append(_run_crawl(args, identity, results))
+        results.append(_run_crawl(args, identity, results, viewer))
     verdict = build_verdict(status=verdict_status(results), results=results, identity=identity, run=_run_info(),
                             state_probes=state_probes_field(state))
     _write(args.verdict_out, verdict)

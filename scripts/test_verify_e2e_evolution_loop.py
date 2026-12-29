@@ -106,16 +106,39 @@ class TestPostmortemsReadAuth(unittest.TestCase):
             return 403, {"detail": "tenant"}
         return 200, [{"status": "draft"}]
 
-    def test_credential_and_tenant_reach_only_the_postmortems_read(self):
+    def test_credential_and_tenant_reach_only_postmortems(self):
         error, _, pm, other = self._run(
             self._owner, {"POSTMORTEMS_AUTH_TOKEN": TOKEN, "POSTMORTEMS_DEFAULT_TENANT_ID": TENANT})
         self.assertIn("Postmortem publication failed", error)
         (_, _, read), (method, path, publish) = pm
         self.assertEqual((read["Authorization"], read["X-Tenant-Id"]), (f"Bearer {TOKEN}", TENANT))
         self.assertEqual((method, path.rsplit("/", 1)[1]), ("POST", "status"))
-        for headers in [publish] + [h for _, _, h in other]:
+        self.assertEqual((publish["Authorization"], publish["X-Tenant-Id"]), (f"Bearer {TOKEN}", TENANT))
+        for headers in [h for _, _, h in other]:
             self.assertNotIn("X-Tenant-Id", headers)
             self.assertNotIn(TOKEN, str(headers))
+
+    def test_publication_walks_review_and_approval_in_order(self):
+        sent = []
+
+        def walk(method, path, headers):
+            if method != "POST":
+                return 200, [{"status": "draft"}]
+            sent.append(headers.get("Authorization"))
+            return (200, {}) if len(sent) < 3 else (403, {"detail": headers.get("Authorization")})
+
+        pm, other = _Loopback(walk), _Loopback(_other_services)
+        self.addCleanup(pm.close)
+        self.addCleanup(other.close)
+        clean = {k: v for k, v in os.environ.items() if k not in AUTH_ENV}
+        clean.update({f"{name}_API_URL": other.url for name in SERVICES})
+        clean.update({"POSTMORTEMS_API_URL": pm.url, "POSTMORTEMS_AUTH_TOKEN": TOKEN,
+                      "EVOLUTION_AUTH_TOKEN": "evolution-token"})
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(mod.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError) as caught:
+            mod.run_full_cycle_verification(other.url, "bff-token", None)
+        self.assertEqual(sent, [f"Bearer {TOKEN}"] * 3)
+        self.assertEqual(str(caught.exception), "Postmortem publication failed at published. Status: 403")
 
     def test_credential_without_tenant_sends_only_the_bearer(self):
         _, _, pm, _ = self._run(lambda h: (200, [{"status": "draft"}]), {"POSTMORTEMS_AUTH_TOKEN": TOKEN})

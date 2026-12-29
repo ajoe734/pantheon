@@ -19,9 +19,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     # Importing the directory predicates initializes a store whose constructor
     # ensures its parent exists. Use the existing cwd, never a runtime data dir.
-    # The served --collect-url path reads the BFF's own persona directory, so it keeps the real data dir.
-    if not any(arg.split("=", 1)[0] == "--collect-url" for arg in sys.argv[1:]):
-        os.environ["BFF_DATA_DIR"] = "."
+    # Served persona inputs come from the HTTP owner and Postgres, never local files.
+    os.environ["BFF_DATA_DIR"] = "."
 
 if not __package__:
     # Direct execution puts scripts/ on the path, but the persona classifiers
@@ -86,7 +85,7 @@ def _gate(row, out):
         out["replication_gate"] = None if gate is None else {"passed": check.gate_passed(row)}
 
 
-def _lineage(row, out):
+def _lineage(row, out, owner):
     if "dataset_lineage" not in row:
         return
     lineage = row["dataset_lineage"]
@@ -94,6 +93,8 @@ def _lineage(row, out):
         out["dataset_lineage"] = None
         return
     check.require(isinstance(lineage, dict), "dataset_lineage")
+    # Validate before redaction. Lineage must never supply the row's owner.
+    check.require(check.tenant_stamp(lineage) in (None, owner), "conflicting_tenant")
     reduced = _pick(lineage, "persona_id")
     if "persona_ids" in lineage:
         reduced["persona_ids"] = lineage["persona_ids"]
@@ -101,7 +102,7 @@ def _lineage(row, out):
     out["dataset_lineage"] = reduced
 
 
-def _research_row(row, *, task):
+def _research_row(row, *, task, owner):
     check.require(not {"is_non_real", "latest_run", "run_count"} & row.keys(), "viewer_projection")
     out = _pick(row, "id", "task_id", "status", "created_at", "data_scope")
     for key in ("tenant_id", "tenantId"):
@@ -109,10 +110,27 @@ def _research_row(row, *, task):
             out[key] = row[key]
     if task:
         out.update(_pick(row, "task_type"))
-        check.require("constraints" in row, "tasks.constraints")
-        out["constraints"] = _pick(row["constraints"], "data_scope")
-        if row["constraints"].get("tenant_id") is not None:
-            out["constraints"]["tenant_id"] = row["constraints"]["tenant_id"]
+        if "constraints" in row:
+            out["constraints"] = _pick(row["constraints"], "data_scope")
+            if row["constraints"].get("tenant_id") is not None:
+                out["constraints"]["tenant_id"] = row["constraints"]["tenant_id"]
+        else:
+            # Only imitation intake and query-plan projections omit this block.
+            # DEV-3 needs a scope map, but ownership stays on the original row.
+            tenant = check.identifier(row.get("tenant_id"), "tasks.tenant_id")
+            if row.get("task_type") == "rapid_eval":
+                metadata = row.get("metadata")
+                check.require(isinstance(metadata, dict) and metadata.get("policy_learning_handoff") is True
+                              and isinstance(metadata.get("dataset_lineage"), dict), "tasks.constraints")
+                candidate = check.identifier(metadata.get("candidate_id"), "tasks.candidate_id")
+                check.require(row.get("task_id") == f"rtask-exp-{candidate}", "tasks.candidate_id")
+            else:
+                plan = row.get("query_plan")
+                check.require(row.get("task_type") == "collector_query_plan" and isinstance(plan, dict)
+                              and plan.get("schema_version") == "collector_query_plan.v1"
+                              and plan.get("tenant_id") == tenant, "tasks.constraints")
+                check.tenant_stamp(row, plan)
+            out["constraints"] = {}
         if "title" in row:
             marker = "ACCEPTANCE TEST"
             title = _pick(row, "title")["title"] or ""
@@ -125,11 +143,11 @@ def _research_row(row, *, task):
                 if row["parameters"].get(key) is not None:
                     params[key] = check.identifier(row["parameters"][key], "tenant_id")
             out["parameters"] = params
-    _lineage(row, out)
+    _lineage(row, out, owner)
     if row.get("metadata") is not None:
         check.require(isinstance(row["metadata"], dict), "metadata")
         meta = {}
-        _lineage(row["metadata"], meta)
+        _lineage(row["metadata"], meta, owner)
         if not task:
             _gate(row["metadata"], meta)
             for key in ("tenant_id", "tenantId"):
@@ -156,7 +174,7 @@ def _research(raw, export, tenant):
         if owner is None:
             excluded += 1
         elif owner == tenant:
-            export["tasks"]["body"].append(_research_row(row, task=True))
+            export["tasks"]["body"].append(_research_row(row, task=True, owner=owner))
     if "excluded_unscoped_count" in raw["tasks"]:
         check.require(
             check.number(raw["tasks"]["excluded_unscoped_count"], "tasks.excluded_unscoped_count") >= excluded,
@@ -168,7 +186,7 @@ def _research(raw, export, tenant):
         if owner == tenant:
             # A null stamp from dispatch_run is an unstamped historical run.
             # Never promote it to the stamped Alpha population.
-            export["runs"]["body"].append(_research_row(row, task=False))
+            export["runs"]["body"].append(_research_row(row, task=False, owner=owner))
 
 
 def _entry(row, tenant):
@@ -251,11 +269,27 @@ def _http_get(url, token, tenant):
 
 
 def _count_header(headers, header, name):
+    target = header.lower()
+    if callable(getattr(type(headers), "multi_items", None)):
+        pairs = headers.multi_items()
+    else:
+        items = getattr(headers, "items", None)
+        if not callable(items):
+            raise check.Invalid("%s.%s_missing" % (name, target))
+        pairs = items()
+    matches = [value for key, value in pairs if isinstance(key, str) and key.lower() == target]
+    if not matches:
+        raise check.Invalid("%s.%s_missing" % (name, target))
+    if len(matches) != 1:
+        raise check.Invalid("%s.%s_duplicate" % (name, target))
+    raw_value = matches[0]
+    if not isinstance(raw_value, str) or not raw_value.isascii() or not raw_value.isdecimal():
+        raise check.Invalid("%s.%s" % (name, target))
     try:
-        value = int(headers[header])
-    except (KeyError, TypeError, ValueError):
-        raise check.Invalid("%s.%s_missing" % (name, header.lower())) from None
-    check.require(value >= 0, name + "." + header.lower())
+        value = int(raw_value)
+    except ValueError:
+        raise check.Invalid("%s.%s" % (name, target)) from None
+    check.require(value >= 0, name + "." + target)
     return value
 
 
@@ -281,20 +315,30 @@ def served_persona_records(tenant):
     This process never composes the BFF app, so the read store is built here from the container's own
     Persona configuration. Any failure is a named refusal, never an empty or partial directory.
     """
+    check.identifier(tenant, "tenant_id")
     try:
+        from types import SimpleNamespace
+
         from services.control_plane.bff.core.owner_reads import selected_tenant
-        from services.control_plane.bff.persona_provisioning import MemoryPersonaProvisioningStore
+        from services.control_plane.bff.persona_provisioning import (
+            PostgresPersonaProvisioningStore, make_persona_provisioning_store,
+        )
         from services.control_plane.bff.personas import service
         from services.control_plane.bff.ports import create_persona_registry_write_owner
 
         # A memory ledger belongs to the BFF process; from here it would only ever look empty.
-        check.require(not isinstance(service._persona_provisioning_store(), MemoryPersonaProvisioningStore),
-                      "persona_directory_not_durable")
+        ledger = make_persona_provisioning_store(bootstrap=False)
+        check.require(isinstance(ledger, PostgresPersonaProvisioningStore), "persona_directory_not_durable")
+        # The directory resolves its ledger through the lazy service singleton. Only bind
+        # an unused slot in this standalone process, exposing just the READ ONLY transaction.
+        check.require(service._PERSONA_PROVISIONING_STORE is None, "persona_directory_already_initialized")
         scope = selected_tenant.set(tenant)
         try:
+            service._PERSONA_PROVISIONING_STORE = SimpleNamespace(list_for_directory=ledger.list_for_directory)
             snapshot = service._get_persona_directory_snapshot(
                 tenant, read_store=_PersonaReadStore(create_persona_registry_write_owner()))
         finally:
+            service._PERSONA_PROVISIONING_STORE = None
             selected_tenant.reset(scope)
     except check.Invalid:
         raise
@@ -309,6 +353,7 @@ def collect_reads(base_url, token, tenant, fetch=_http_get, now=None, personas=N
     Uses only the Research service's own tenant-scoped read credential. A missing or disagreeing server
     total is a failure, never an empty or partial success.
     """
+    check.identifier(tenant, "tenant_id")
     check.require(isinstance(base_url, str) and re.fullmatch(r"https?://[^\s/?#]+(?::\d+)?", base_url.rstrip("/")),
                   "research_url")
     check.require(isinstance(token, str) and token and token == token.strip(), "research_token")

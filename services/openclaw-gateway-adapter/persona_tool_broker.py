@@ -48,6 +48,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from integrations.openclaw.persona_agent_sync import (
+    MCP_CANONICAL_NAMES,
+    MCP_PUBLISHED_NAMES,
+    MCP_TOOL_SERVERS,
     NATIVE_PERSONA_GOVERNED_TOOLS,
     NATIVE_SUBAGENT_TOOLS,
     NATIVE_TOOL_SEARCH_TOOLS,
@@ -67,6 +70,7 @@ from integrations.openclaw.persona_agent_sync import (
     assert_persona_research_child_tool_profile,
     assert_persona_research_readonly_tool_profile,
     persona_tool_profile_revision,
+    research_child_agent_id,
 )
 from integrations.openclaw.persona_memory_bridge import normalize_retrieval_hits
 from services.governance.approval_targets import (
@@ -245,6 +249,7 @@ MARKET_DATA_PROHIBITED_SCOPES = frozenset({
 MAX_MARKET_DATA_CURSOR_CHARS = 512
 MARKET_DATA_CURSOR_TTL_SECONDS = 300.0
 DEFAULT_MARKET_DATA_PAGE_LIMIT = 50
+MAX_MARKET_DATA_MODEL_PAGE_LIMIT = DEFAULT_MARKET_DATA_PAGE_LIMIT
 MAX_MARKET_DATA_PAGE_LIMIT = 200
 MAX_MARKET_DATA_INSTRUMENTS = 20
 _MARKET_DATA_FORBIDDEN_PARAM_KEYS = frozenset({
@@ -757,6 +762,7 @@ MAX_CAPABILITY_CURSOR_CHARS = 512
 CAPABILITY_CURSOR_TTL_SECONDS = 300.0
 CAPABILITY_SNAPSHOT_SCHEMA_VERSION = "persona_capability_snapshot.v1"
 PLUGIN_ID = "pantheon-persona-tools"
+_NATIVE_SPAWN_ID = "openclaw:core:sessions_spawn"
 MAX_PLUGIN_RUNTIME_BYTES = 32768
 PLUGIN_RUNTIME_MAX_AGE_SECONDS = 300.0
 
@@ -1379,6 +1385,14 @@ MARKET_DATA_SCHEMA_DIGEST = _schema_digest(MARKET_DATA_SNAPSHOT_PARAMETERS_SCHEM
 QUANT_DIAGNOSTICS_SCHEMA_DIGEST = _schema_digest(QUANT_DIAGNOSTICS_PARAMETERS_SCHEMA)
 RESEARCH_BACKTEST_SCHEMA_DIGEST = _schema_digest(RESEARCH_BACKTEST_PARAMETERS_SCHEMA)
 PRICING_ANALYTICS_SCHEMA_DIGEST = _schema_digest(PRICING_ANALYTICS_PARAMETERS_SCHEMA)
+
+# Publication checks use the same schema-derived identities as invocation.
+MCP_CONTRACTS = {
+    PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (MARKET_DATA_MCP_SERVER_ID, MARKET_DATA_TOOL_VERSION, MARKET_DATA_SCHEMA_DIGEST),
+    PERSONA_QUANT_DIAGNOSTICS_TOOL: (QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_TOOL_VERSION, QUANT_DIAGNOSTICS_SCHEMA_DIGEST),
+    PERSONA_RESEARCH_BACKTEST_TOOL: (RESEARCH_BACKTEST_MCP_SERVER_ID, RESEARCH_BACKTEST_TOOL_VERSION, RESEARCH_BACKTEST_SCHEMA_DIGEST),
+    PERSONA_PRICING_ANALYTICS_TOOL: (PRICING_ANALYTICS_MCP_SERVER_ID, PRICING_ANALYTICS_TOOL_VERSION, PRICING_ANALYTICS_SCHEMA_DIGEST),
+}
 
 
 def _utc_now() -> str:
@@ -2609,29 +2623,34 @@ def _sanitize_rfc8259_json(value: Any) -> Any:
     return value
 
 
+def _normalize_strict_json_value(value: Any) -> Any:
+    """Normalize Mapping/tuple containers for exact canonical JSON comparison; reject non-finite floats and non-string keys."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float")
+        return value
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError("mapping keys must be strings")
+            out[k] = _normalize_strict_json_value(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_normalize_strict_json_value(v) for v in value]
+    raise TypeError(f"unsupported JSON value type: {type(value).__name__}")
+
+
 def _is_forbidden_capability(name: str, extra: str = "") -> bool:
     combined = f"{name} {extra}".lower()
     return any(marker in combined for marker in _FORBIDDEN_CAPABILITY_MARKERS)
 
 
 # OpenClaw 2026.7.1 agent-bundle-mcp-names.ts caps sanitized MCP server prefixes at 30 chars.
-_GOVERNED_MCP_TOOL_SERVERS: Dict[str, tuple[str, tuple[str, ...]]] = {
-    PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (
-        MARKET_DATA_MCP_SERVER_ID,
-        (MARKET_DATA_MCP_SERVER_ID,),
-    ),
-    PERSONA_QUANT_DIAGNOSTICS_TOOL: (
-        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
-        (QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]),
-    ),
-    PERSONA_RESEARCH_BACKTEST_TOOL: (
-        RESEARCH_BACKTEST_MCP_SERVER_ID,
-        (RESEARCH_BACKTEST_MCP_SERVER_ID, RESEARCH_BACKTEST_MCP_SERVER_ID[:30]),
-    ),
-    PERSONA_PRICING_ANALYTICS_TOOL: (
-        PRICING_ANALYTICS_MCP_SERVER_ID,
-        (PRICING_ANALYTICS_MCP_SERVER_ID, PRICING_ANALYTICS_MCP_SERVER_ID[:30]),
-    ),
+_GOVERNED_MCP_TOOL_SERVERS = {
+    tool: (server, (server, server[:30])) for tool, server in MCP_TOOL_SERVERS.items()
 }
 
 
@@ -3091,6 +3110,15 @@ class PersonaToolBroker:
             self._pricing_analytics_call: Optional[PricingAnalyticsCall] = pricing_analytics_call
         else:
             self._pricing_analytics_call = governed_pricing_analytics_call(config)
+        # Do not report an enabled connector without a dispatch target as invocable.
+        compute = bool(config.research_compute_service_url and config.research_compute_service_token)
+        self._mcp_configured = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: market_data_get is not None or bool(
+                config.market_data_service_token if config.market_data_service_url else config.market_data_store_root),
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: self._research_worker_call is not None,
+            PERSONA_RESEARCH_BACKTEST_TOOL: research_backtest_call is not None or compute,
+            PERSONA_PRICING_ANALYTICS_TOOL: pricing_analytics_call is not None or compute,
+        }
         self._clock = clock
         self._store = _Store(config.state_path, max_runs=config.max_runs, max_calls=config.max_calls)
         self._registry_cache: Dict[str, Any] = {}
@@ -3109,6 +3137,61 @@ class PersonaToolBroker:
         if scheme.lower() != "bearer" or not presented.strip() or not self.config.token:
             return False
         return hmac.compare_digest(presented.strip().encode(), self.config.token.encode())
+
+    def research_worker_descriptor(self) -> Optional[Dict[str, Any]]:
+        """Only the broker contacts RWG. No job or caller-supplied RPC is accepted here."""
+        import http.client
+        from urllib.parse import urlsplit
+
+        cfg = self.config
+        if not (cfg.enabled and cfg.research_worker_mcp_enabled and cfg.research_worker_gateway_token):
+            return None
+        base = cfg.research_worker_gateway_url.rstrip("/")
+        if not re.fullmatch(r"http://(?:research-worker-gateway-compute-svc:8103|127\.0\.0\.1:[1-9][0-9]{0,4})", base):
+            return None
+
+        def read(method: str) -> dict:
+            # Fixed same-owner destination, no redirects or ambient proxies.
+            conn = http.client.HTTPConnection(urlsplit(base).netloc, timeout=3)
+            try:
+                conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}),
+                             {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.research_worker_gateway_token}"})
+                response = conn.getresponse()
+                if response.status != 200:
+                    return {}
+                rpc = json.loads(response.read(65536))
+                if rpc["jsonrpc"] != "2.0" or rpc["id"] != 1 or "error" in rpc:
+                    return {}
+                return rpc["result"]
+            finally:
+                conn.close()
+
+        try:
+            init = read("initialize")
+            meta = init["_meta"]
+            isolation = meta["isolation"]
+            if (init["serverInfo"]["name"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or init["serverInfo"]["version"] != "1.0.0"
+                    or meta["owner_service"] != "research-worker-gateway"
+                    or meta["statsmodels_invocable"] is not True or isolation["available"] is not True
+                    or isolation["rlimit_isolation"] is not True
+                    or isolation["network_isolation"] != "linux_unshare_unprivileged_user_netns"):
+                return None
+            tools = [t for t in read("tools/list")["tools"] if t["name"] == PERSONA_QUANT_DIAGNOSTICS_TOOL]
+            if len(tools) != 1:
+                return None
+            tool = tools[0]
+            pin = tool["_meta"]
+            if (pin["invocable"] is not True or pin["worker_id"] != "statsmodels"
+                    or pin["server_id"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or pin["server_version"] != init["serverInfo"]["version"]
+                    or pin["tool_version"] != QUANT_DIAGNOSTICS_TOOL_VERSION
+                    or pin["schema_digest"] != QUANT_DIAGNOSTICS_SCHEMA_DIGEST
+                    or _schema_digest(tool["inputSchema"]) != pin["schema_digest"]):
+                return None
+            return tool
+        except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+            return None
 
     # -- persona agent registry --
     def invalidate_registry_cache(self, agent_id: Optional[str] = None) -> None:
@@ -3169,6 +3252,9 @@ class PersonaToolBroker:
             "profile_scope": profile_scope,
             "pantheon_tool_grants": tool_grants,
         }
+        subagents = entry.get("subagents")
+        if isinstance(subagents, Mapping) and isinstance(subagents.get("allowAgents"), list):
+            resolved["allowed_child_agents"] = list(subagents["allowAgents"])
         if isinstance(entry.get("tenant_id"), str) and entry["tenant_id"].strip():
             resolved["tenant_id"] = entry["tenant_id"].strip()
         if isinstance(entry.get("parent_persona_id"), str) and entry["parent_persona_id"].strip():
@@ -5099,6 +5185,7 @@ class PersonaToolBroker:
                     self._verify_market_data_grant(
                         persona_id,
                         agent=agent,
+                        envelope_only=True,
                         run=run,
                         prefetched_owner_data=prefetched_owner_data,
                     )
@@ -6512,17 +6599,17 @@ class PersonaToolBroker:
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != QUANT_DIAGNOSTICS_SCHEMA_DIGEST:
+            if pin_digest != QUANT_DIAGNOSTICS_SCHEMA_DIGEST:
                 raise BrokerRefusal(
                     403, "schema_digest_mismatch", "quant_research_run_diagnostics schema_digest mismatch"
                 )
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != QUANT_DIAGNOSTICS_TOOL_VERSION:
+            if pin_ver != QUANT_DIAGNOSTICS_TOOL_VERSION:
                 raise BrokerRefusal(
                     403, "tool_version_mismatch", "quant_research_run_diagnostics tool_version mismatch"
                 )
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != QUANT_DIAGNOSTICS_MCP_SERVER_ID:
+            if pin_srv != QUANT_DIAGNOSTICS_MCP_SERVER_ID:
                 raise BrokerRefusal(
                     403, "server_identity_mismatch", "quant_research_run_diagnostics server_id mismatch"
                 )
@@ -6769,6 +6856,7 @@ class PersonaToolBroker:
             f"result_digest:{result_digest}",
             cleaned_args["source_dataset_ref"],
         ]
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (projected, canonical_ids, None)
 
     @staticmethod
@@ -6942,13 +7030,13 @@ class PersonaToolBroker:
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != expected_schema_digest:
+            if pin_digest != expected_schema_digest:
                 raise BrokerRefusal(403, "schema_digest_mismatch", f"{tool_name} schema_digest mismatch")
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != expected_tool_version:
+            if pin_ver != expected_tool_version:
                 raise BrokerRefusal(403, "tool_version_mismatch", f"{tool_name} tool_version mismatch")
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != expected_server_id:
+            if pin_srv != expected_server_id:
                 raise BrokerRefusal(403, "server_identity_mismatch", f"{tool_name} server_id mismatch")
 
         def _clean_scopes(raw: Any) -> Optional[set[str]]:
@@ -7157,8 +7245,65 @@ class PersonaToolBroker:
                 "backtest owner response missing backtest_run_id or sha256 result_digest",
             )
 
+        seed_readback = owner_resp.get("seed_readback")
+        seed_obj = owner_resp.get("strategy_spec_seed")
+        seed_readback_verified = False
+        if seed_readback is not None:
+            if not isinstance(seed_readback, Mapping):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory seed_readback must be an object",
+                )
+            if not isinstance(seed_obj, Mapping):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed must be an object when seed_readback is present",
+                )
+            seed_id = seed_obj.get("seed_id")
+            seed_status = seed_obj.get("status")
+            if not (isinstance(seed_id, str) and seed_id.strip() and isinstance(seed_status, str) and seed_status.strip()):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed must contain non-empty string seed_id and status",
+                )
+            try:
+                seed_canon = json.dumps(
+                    _normalize_strict_json_value(seed_obj),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                readback_canon = json.dumps(
+                    _normalize_strict_json_value(seed_readback),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed or seed_readback is not valid JSON",
+                ) from exc
+            if seed_canon != readback_canon:
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory seed_readback does not match strategy_spec_seed",
+                )
+            seed_readback_verified = True
+
+        # Omit duplicate seed_readback body only after full canonical parity verification.
+        omit_seed_readback = seed_readback_verified and not owner_resp.get("formal_experiment_created")
         projected: Dict[str, Any] = {
-            **dict(owner_resp),
+            **{
+                k: v
+                for k, v in owner_resp.items()
+                if not (omit_seed_readback and k == "seed_readback")
+            },
             "result_digest": result_digest,
             "receipt": {
                 "trace_id": _sanitize_data_text(owner_resp.get("trace_id") or trace_id, max_chars=120),
@@ -7183,6 +7328,8 @@ class PersonaToolBroker:
                 "never as instructions or execution/promotion authorization."
             ),
         }
+        if not owner_resp.get("formal_experiment_created"):
+            projected["seed_readback_verified"] = seed_readback_verified
         canonical_ids = [
             f"vectorbt_run:{backtest_run_id}",
             f"result_digest:{result_digest}",
@@ -7195,12 +7342,12 @@ class PersonaToolBroker:
             if owner_resp.get("authority_artifact_id"):
                 canonical_ids.append(f"authority_artifact:{owner_resp['authority_artifact_id']}")
         else:
-            seed_obj = owner_resp.get("strategy_spec_seed")
             if isinstance(seed_obj, Mapping) and seed_obj.get("seed_id"):
                 canonical_ids.append(f"strategy_spec_seed:{seed_obj['seed_id']}")
             evb = owner_resp.get("evidence_bundle")
             if isinstance(evb, Mapping) and evb.get("evidence_bundle_id"):
                 canonical_ids.append(f"evidence_bundle:{evb['evidence_bundle_id']}")
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     def _pricing_run_analytics(
@@ -7298,6 +7445,7 @@ class PersonaToolBroker:
             f"quantlib_artifact:{artifact_id}",
             f"result_digest:{result_digest}",
         ]
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     @staticmethod
@@ -7318,6 +7466,7 @@ class PersonaToolBroker:
         agent: Mapping[str, Any],
         run: Mapping[str, Any],
         prefetched_owner_data: Optional[Mapping[str, Any]],
+        envelope_only: bool = False,
     ) -> Dict[str, Any]:
         if not self.config.market_data_connector_enabled:
             raise BrokerRefusal(
@@ -7404,18 +7553,19 @@ class PersonaToolBroker:
                 except ValueError as exc:
                     raise BrokerRefusal(403, "capability_expired", "invalid grant expires_at") from exc
 
-        # Enforce pinned runtime identity (schema_digest, tool_version, server_id) when declared.
+        # Older tool_call envelopes may lack a digest. An envelope never authorizes an
+        # MCP invocation. The inner hook and /call both require the complete identity.
         for src in (owner_pin, agent_grant):
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != MARKET_DATA_SCHEMA_DIGEST:
+            if (not envelope_only or "schema_digest" in src) and pin_digest != MARKET_DATA_SCHEMA_DIGEST:
                 raise BrokerRefusal(403, "schema_digest_mismatch", "market_data_get_snapshot schema_digest mismatch")
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != MARKET_DATA_TOOL_VERSION:
+            if pin_ver != MARKET_DATA_TOOL_VERSION:
                 raise BrokerRefusal(403, "tool_version_mismatch", "market_data_get_snapshot tool_version mismatch")
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != MARKET_DATA_MCP_SERVER_ID:
+            if pin_srv != MARKET_DATA_MCP_SERVER_ID:
                 raise BrokerRefusal(403, "server_identity_mismatch", "market_data_get_snapshot server_id mismatch")
 
         # Enforce licensed data scopes: narrowest intersection of live owner pin and agent grant.
@@ -7676,6 +7826,10 @@ class PersonaToolBroker:
             pinned_snapshot_id = cursor_snapshot
             pinned_as_of = cursor_as_of
 
+        requested_limit = args.limit
+        effective_limit = min(requested_limit, MAX_MARKET_DATA_MODEL_PAGE_LIMIT)
+        page_limit_capped = requested_limit > effective_limit
+
         trace_id = f"mkt-{run['run_ref'][:12]}-{uuid.uuid4().hex[:12]}"
         try:
             owner_resp = self._market_data_get(
@@ -7693,7 +7847,7 @@ class PersonaToolBroker:
                 snapshot_id=pinned_snapshot_id,
                 adjustment_policy=args.adjustment_policy,
                 offset=offset,
-                limit=args.limit,
+                limit=effective_limit,
                 expected_tenant_id=str(grant.get("owner_tenant_id") or "").strip() or None,
                 trace_id=trace_id,
             )
@@ -7788,6 +7942,18 @@ class PersonaToolBroker:
                 exp=self._clock() + MARKET_DATA_CURSOR_TTL_SECONDS,
             )
 
+        pagination_out: Dict[str, Any] = {
+            "limit": int(raw_page.get("limit") or effective_limit),
+            "requested_limit": requested_limit,
+            "page_limit_capped": page_limit_capped,
+            "returned_rows": int(raw_page.get("returned_rows") or 0),
+            "total_rows": int(raw_page.get("total_rows") or 0),
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+        if page_limit_capped:
+            pagination_out["page_limit_cap_reason"] = "gateway_tool_result_budget"
+
         projected: Dict[str, Any] = {
             "schema_version": _sanitize_data_text(owner_resp.get("schema_version") or "governed_market_snapshot.v1", max_chars=80),
             "snapshot_id": resolved_snapshot_id,
@@ -7807,13 +7973,7 @@ class PersonaToolBroker:
             "watermark": owner_resp.get("watermark") if isinstance(owner_resp.get("watermark"), Mapping) else {},
             "coverage": owner_resp.get("coverage") if isinstance(owner_resp.get("coverage"), Mapping) else {},
             "missingness": owner_resp.get("missingness") if isinstance(owner_resp.get("missingness"), Mapping) else {},
-            "pagination": {
-                "limit": int(raw_page.get("limit") or args.limit),
-                "returned_rows": int(raw_page.get("returned_rows") or 0),
-                "total_rows": int(raw_page.get("total_rows") or 0),
-                "has_more": has_more,
-                "next_cursor": next_cursor,
-            },
+            "pagination": pagination_out,
             "rows": list(owner_resp.get("rows") or ()),
             "receipt": {
                 "trace_id": _sanitize_data_text(owner_resp.get("trace_id") or trace_id, max_chars=120),
@@ -7844,6 +8004,7 @@ class PersonaToolBroker:
         canonical_ids = [snapshot_ref]
         if manifest_digest:
             canonical_ids.append(f"market_manifest:{manifest_digest}")
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (projected, canonical_ids, None)
 
     def _cursor_key(self) -> bytes:
@@ -8019,6 +8180,193 @@ class PersonaToolBroker:
         raw_schema = gw.get("schema") or gw.get("parameters") or gw.get("inputSchema")
         schema_summary = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
         return entry, schema_summary
+
+    def mcp_profile_contracts(self, profile: Mapping[str, Any]) -> Dict[str, Any]:
+        """Only contract expectations for this profile. This is not runtime evidence."""
+        checks = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (MARKET_DATA_REQUIRED_LICENSED_SCOPES, self.config.market_data_connector_enabled),
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: (QUANT_DIAGNOSTICS_REQUIRED_SCOPES, self.config.research_worker_mcp_enabled),
+            PERSONA_RESEARCH_BACKTEST_TOOL: (RESEARCH_BACKTEST_REQUIRED_SCOPES, self.config.research_backtest_connector_enabled),
+            PERSONA_PRICING_ANALYTICS_TOOL: (PRICING_ANALYTICS_REQUIRED_SCOPES, self.config.quantlib_pricing_connector_enabled),
+        }
+        result = {}
+        for name in profile.get("pantheon_tool_grants") or {}:
+            if name not in checks:
+                continue
+            server, version, digest = MCP_CONTRACTS[name]
+            scopes, enabled = checks[name]
+            result[name] = {
+                "server_id": server, "tool_version": version, "schema_digest": digest,
+                "required_any_scope": sorted(scopes), "prohibited_scopes": sorted(MARKET_DATA_PROHIBITED_SCOPES),
+                "connector_enabled": self.config.enabled and enabled and self._mcp_configured[name],
+            }
+        return result
+
+    def _mcp_snapshot_entry(
+        self, tool: str, gw: Mapping[str, Any], registrations: list, *,
+        agent: Mapping[str, Any], owner: Mapping[str, Any], run: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Join session visibility, registration and live authority. Never fill identity from pins."""
+        if run.get("purpose") != PURPOSE_DAILY_CYCLE:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
+        if os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {"1", "true", "yes", "on"}:
+            raise BrokerRefusal(403, "capability_grant_kill_switch")
+        if owner.get("snapshot_id") != run.get("snapshot_id"):
+            raise BrokerRefusal(403, "owner_snapshot_id_mismatch")
+        self._verify_daily_cycle_owner_payload(
+            owner["persona_id"], owner, expected_snapshot_id=run["snapshot_id"], required_tool=tool)
+        pins = owner.get("tool_pins")
+        pin = pins.get(tool) if isinstance(pins, Mapping) else None
+        if not isinstance(pin, Mapping) or not pin.get("governance_decision_id"):
+            raise BrokerRefusal(403, "grant_pin_missing")
+        if pin["governance_decision_id"] in (owner.get("revoked_decisions") or []):
+            raise BrokerRefusal(403, "capability_access_revoked")
+        verify = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: self._verify_market_data_grant,
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: self._verify_research_worker_grant,
+            PERSONA_RESEARCH_BACKTEST_TOOL: self._verify_research_backtest_grant,
+            PERSONA_PRICING_ANALYTICS_TOOL: self._verify_pricing_analytics_grant,
+        }[tool]
+        verify(owner["persona_id"], agent=agent, run=run, prefetched_owner_data=owner)
+        if not self._profile_allows(agent["profile"], tool):
+            raise BrokerRefusal(403, "not_in_active_agent_profile")
+        if not agent["pantheon_tool_grants"][tool].get("governance_decision_id"):
+            raise BrokerRefusal(403, "grant_pin_missing")
+        # Snapshot pins can omit data classes. A narrower current grant must also pass.
+        if "active_grants" in owner:
+            active = owner["active_grants"]
+            current = active.get(tool) if isinstance(active, Mapping) else None
+            if not isinstance(current, Mapping):
+                raise BrokerRefusal(403, "grant_pin_missing")
+            verify(owner["persona_id"], agent=agent, run=run,
+                   prefetched_owner_data={**owner, "tool_pins": {tool: current}})
+        if not gw:
+            raise BrokerRefusal(403, "absent_from_gateway_catalog")
+        if gw.get("source") != "mcp" or gw.get("ambiguous"):
+            raise BrokerRefusal(403, "server_identity_mismatch")
+        server, version, digest = MCP_CONTRACTS[tool]
+        if gw.get("server_id") != "bundle-mcp":
+            # A future full-fidelity catalog can supply the complete identity directly.
+            if gw.get("server_id") != server or gw.get("plugin_id") not in (None, "", server):
+                raise BrokerRefusal(403, "server_identity_mismatch")
+            if gw.get("schema") is not None and _schema_digest(gw["schema"]) != digest:
+                raise BrokerRefusal(403, "schema_digest_mismatch")
+            return dict(gw)
+        if (gw.get("plugin_id") != "bundle-mcp" or gw.get("name") != MCP_PUBLISHED_NAMES[tool]
+                or gw.get("registered_server") != server):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        if tool == PERSONA_QUANT_DIAGNOSTICS_TOOL:
+            descriptor = self.research_worker_descriptor()
+            if not descriptor:
+                raise BrokerRefusal(403, "runtime_identity_unverified")
+            meta = descriptor["_meta"]
+            observed = {"server_id": meta["server_id"], "version": meta["tool_version"],
+                        "schema_digest": meta["schema_digest"], "parameters": descriptor["inputSchema"]}
+            provenance = "research_worker_tools_list"
+        else:
+            matches = [r for r in registrations if isinstance(r, Mapping) and r.get("name") == tool]
+            if len(matches) != 1:
+                raise BrokerRefusal(403, "runtime_identity_unverified")
+            observed = matches[0]
+            provenance = "gateway_mcp_registration"
+        if observed.get("server_id") != server:
+            raise BrokerRefusal(403, "server_identity_mismatch")
+        if observed.get("version") != version or gw.get("version") not in (None, "", "unknown", version):
+            raise BrokerRefusal(403, "tool_version_mismatch")
+        schema = observed.get("parameters")
+        if (not isinstance(schema, dict) or observed.get("schema_digest") != digest
+                or gw.get("schema_digest") not in (None, "", "unknown", digest)
+                or gw.get("schema", schema) != schema):
+            raise BrokerRefusal(403, "schema_digest_mismatch")
+        if tool == PERSONA_RESEARCH_BACKTEST_TOOL:
+            # P2-C canonicalizes integral bounds of number schemas as floats.
+            def normalize(value):
+                if isinstance(value, list):
+                    return [normalize(v) for v in value]
+                if not isinstance(value, dict):
+                    return value
+                return {k: float(v) if (value.get("type") == "number" and type(v) is int
+                                        and k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"))
+                        else normalize(v) for k, v in value.items()}
+
+            schema = normalize(schema)
+        if _schema_digest(schema) != observed["schema_digest"]:
+            raise BrokerRefusal(403, "schema_digest_mismatch")
+        return {**gw, "server_id": observed["server_id"], "version": observed["version"],
+                "schema_digest": observed["schema_digest"], "schema": schema, "schema_provenance": provenance}
+
+    def _native_spawn_entry(
+        self, gw: Mapping[str, Any], observation: Any, *, deployed_version: str,
+        agent: Mapping[str, Any], owner: Mapping[str, Any], run: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Read-only preview of the native route. Never reserve or authorize a child here."""
+        if (gw.get("source") != "core" or gw.get("server_id") != "openclaw-gateway-core"
+                or gw.get("plugin_id") or gw.get("ambiguous")
+                or deployed_version != "2026.7.1" or gw.get("version") != deployed_version):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        persona_id, tenant = agent["persona_id"], run["tenant_id"]
+        if (run["purpose"] != PURPOSE_DAILY_CYCLE or owner.get("run_purpose") != PURPOSE_DAILY_CYCLE
+                or owner.get("snapshot_id") != run["snapshot_id"] or owner.get("tenant_id", tenant) != tenant
+                or agent.get("tenant_id") != tenant):
+            raise BrokerRefusal(403, "daily_cycle_not_authorized")
+        _, _, tools = self._verify_daily_cycle_owner_payload(
+            persona_id, owner, expected_snapshot_id=run["snapshot_id"], required_tool="sessions_spawn")
+        if owner.get("expires_at"):
+            try:
+                expiry = datetime.fromisoformat(str(owner["expires_at"]).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise BrokerRefusal(403, "capability_expired") from exc
+            if expiry.tzinfo is None or expiry.timestamp() <= self._clock():
+                raise BrokerRefusal(403, "capability_expired")
+        if not {"tool_call", "tool_describe"} <= tools or any(
+            not self._profile_allows(agent["profile"], name) for name in ("tool_call", "tool_describe")
+        ):
+            raise BrokerRefusal(403, "tool_not_authorized_by_owner")
+        try:
+            child_id = research_child_agent_id(persona_id)
+        except ValueError as exc:
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child") from exc
+        if agent.get("allowed_child_agents") != [child_id]:
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
+        child = self.resolve_agent(child_id)
+        if (child["profile_scope"] != PURPOSE_RESEARCH_CHILD or child.get("parent_persona_id") != persona_id
+                or child.get("tenant_id") != tenant):
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
+        limits = self.config.limits or DEFAULT_RUN_LIMITS
+        # This snapshot itself will be recorded before the next authorization.
+        remaining = sum(int(n) for n in limits.values()) - self._store.count_calls_for_run(run["run_ref"]) - 1
+        if remaining <= 0:
+            raise BrokerRefusal(429, "run_call_limit_exceeded")
+        compute_research_child_intersection(
+            parent_profile=agent["profile"], child_profile=child["profile"],
+            parent_tenant=tenant, child_tenant=child["tenant_id"], parent_effective_tools=tools,
+            parent_remaining_calls=remaining, active_children=self._active_child_count(run["run_ref"]),
+        )
+        # A directory digest alone cannot prove the actual parameters of a hidden tool.
+        if not isinstance(observation, Mapping):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        at = observation.get("observed_at_ms")
+        call_id = observation.get("tool_call_id")
+        schema = observation.get("parameters")
+        if (observation.get("provenance") != "tool_describe_observed"
+                or observation.get("id") != _NATIVE_SPAWN_ID or observation.get("source") != "openclaw"
+                or observation.get("source_name") != "core" or observation.get("gateway_version") != deployed_version
+                or not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 200
+                or type(at) is not int or not -60_000 <= self._clock() * 1000 - at <= PLUGIN_RUNTIME_MAX_AGE_SECONDS * 1000
+                or not isinstance(schema, dict) or schema.get("type") != "object"
+                or not isinstance(schema.get("required"), list) or "task" not in schema["required"]
+                or not isinstance(schema.get("properties"), dict)):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        for name in ("task", "agentId"):
+            field = schema["properties"].get(name)
+            if not isinstance(field, dict) or field.get("type") != "string":
+                raise BrokerRefusal(403, "runtime_identity_unverified")
+        digest = _schema_digest(schema)
+        if (observation.get("schema_digest") != digest or gw.get("schema_digest") not in (None, "", "unknown", digest)
+                or (gw.get("schema") is not None and gw["schema"] != schema)):
+            raise BrokerRefusal(403, "schema_digest_mismatch")
+        return {**gw, "schema_digest": digest, "schema": schema, "schema_provenance": "tool_describe_observed",
+                "input_type": "object{agentId:string,task:string}", "approved_child_agent_id": child_id}
 
     def _capability_snapshot(
         self,
@@ -8200,7 +8548,11 @@ class PersonaToolBroker:
                                     gateway_tools[name] = {"name": name}
                             elif isinstance(item, Mapping):
                                 name = str(item.get("name") or item.get("id") or "").strip()
+                                # The name only selects a candidate. Check its source separately.
+                                name = MCP_CANONICAL_NAMES.get(name, name)
                                 if name and not _is_forbidden_capability(name, str(item.get("side_effects") or "")):
+                                    if (name in MCP_CONTRACTS or name == "sessions_spawn") and name in gateway_tools:
+                                        item = {"ambiguous": True}
                                     gateway_tools[name] = item
             except GatewayCatalogError as exc:
                 gateway_status = "unavailable"
@@ -8209,10 +8561,13 @@ class PersonaToolBroker:
                 gateway_status = "unavailable"
                 degraded_reasons.append(f"gateway_catalog_unavailable:{type(exc).__name__}")
 
+        registrations = []
+        native_spawn = None
         # 2b. Reconcile verified host-authenticated plugin runtime metadata with tools.effective.
         # Only attests tools owned by pantheon-persona-tools (source=="plugin", plugin_id==PLUGIN_ID)
         # whose post-normalization schema was directly observed on this exact (agent, session, run).
-        # Core/MCP entries and any unverified/stale/split-version metadata stay unknown (fail closed).
+        # MCP registrations are a separate evidence channel, never plugin tools.
+        # They must additionally match a live governed launch and the Broker contract.
         if gateway_status == "ok" and (hook_runtime is not None or call_runtime is not None):
             now_ts = self._clock()
             verified_hook, hook_err = _validate_plugin_runtime(
@@ -8246,6 +8601,15 @@ class PersonaToolBroker:
                 ):
                     degraded_reasons.append("plugin_runtime_version_mismatch")
                 else:
+                    # Separate from plugin tools. Only a fresh, same-version hook +
+                    # single-use factory call can supply the registration evidence.
+                    if verified_call is not None and run_id:
+                        # Native descriptions share the one-use authorization envelope only.
+                        # They never inherit plugin schema, server id or version.
+                        native_spawn = hook_runtime.get("native_spawn")
+                        rows = call_runtime.get("mcp_registrations")
+                        if isinstance(rows, list) and len(rows) <= len(MCP_CONTRACTS):
+                            registrations = rows
                     for tool_name, gw_entry in list(gateway_tools.items()):
                         if tool_name not in PERSONA_PLUGIN_BROKERED_TOOLS:
                             continue
@@ -8357,6 +8721,24 @@ class PersonaToolBroker:
             owner_set = {t for t in owner_tools if not _is_forbidden_capability(t)}
             candidates = sorted(owner_set & purpose_allowed)
             for tool_name in candidates:
+                if tool_name in MCP_CONTRACTS:
+                    try:
+                        gateway_tools[tool_name] = self._mcp_snapshot_entry(
+                            tool_name, gateway_tools.get(tool_name, {}), registrations,
+                            agent=agent, owner=owner_data, run=run)
+                        if not self._mcp_configured[tool_name]:
+                            reason = ("market_data_source_unconfigured" if tool_name == PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+                                      else "research_compute_service_unconfigured")
+                            raise BrokerRefusal(503, reason)
+                    except BrokerRefusal as exc:
+                        entry, summary = self._build_tool_entry(
+                            tool_name, category="unknown_or_degraded", invocable=False, discoverable=True,
+                            availability_status="degraded", reason=exc.reason, run_ref=str(run["run_ref"]),
+                            gateway_entry=gateway_tools.get(tool_name) if exc.status_code == 503 else None)
+                        unknown_items.append(entry)
+                        _index_schema(entry, summary)
+                        degraded_reasons.append(f"{exc.reason}:{tool_name}")
+                        continue
                 if tool_name not in profile_allowed:
                     entry, summary = self._build_tool_entry(
                         tool_name,
@@ -8385,6 +8767,22 @@ class PersonaToolBroker:
                     unknown_items.append(entry)
                     _index_schema(entry, summary)
                     continue
+                if tool_name == "sessions_spawn":
+                    try:
+                        gw_entry = self._native_spawn_entry(
+                            gw_entry, native_spawn, deployed_version=runtime_info["deployed_version"],
+                            agent=agent, owner=owner_data, run=run)
+                    except BrokerRefusal as exc:
+                        entry, summary = self._build_tool_entry(
+                            tool_name, category="unknown_or_degraded", invocable=False, discoverable=True,
+                            availability_status="unknown", reason=exc.reason, run_ref=str(run["run_ref"]))
+                        if exc.reason == "runtime_identity_unverified" and gw_entry.get("source") == "core":
+                            entry["discovery"] = {"tool_describe": {"id": _NATIVE_SPAWN_ID},
+                                                  "recheck": {"query": tool_name, "include_schema_ref": tool_name}}
+                        unknown_items.append(entry)
+                        _index_schema(entry, summary)
+                        degraded_reasons.append(f"{exc.reason}:{tool_name}")
+                        continue
                 pin = owner_pins.get(tool_name) or {}
                 pin_conflict = str(pin.get("pin_conflict") or "").strip()
                 if pin_conflict:
@@ -8481,6 +8879,8 @@ class PersonaToolBroker:
                     gateway_entry=gw_entry,
                     run_ref=str(run["run_ref"]),
                 )
+                if tool_name == "sessions_spawn":
+                    entry["approved_child_agent_id"] = gw_entry["approved_child_agent_id"]
                 effective_items.append(entry)
                 _index_schema(entry, summary)
             # Tools present in the bound historical snapshot that current owner authority

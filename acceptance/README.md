@@ -501,11 +501,21 @@ its SQLite file is held locked past the 10 s busy timeout (both fail with `datab
 
 ## source-retention-dry-run state probe (`acceptance/probes/source-retention-dry-run`)
 
-Task: SOURCE-RETENTION-PINS-WIRED-20261224. State probe, GET only, never calls `/retention/run`; runs in the
-source-ingest-scheduler container. Reads `GET /api/source-ingest/retention` and `GET /health`. Passes only when the
-latest report and the current setting are `dry_run`, the warrant step is `ok`, each of `daily_bars`, `lineage`,
-`snapshot_current` and `keyed` has planned `would_delete` numbers and no `blocked`/`refused`/`note`, the snapshot mode
-is `dual`, `snapshot_current.mismatch_count` is 0 and there is no `shadow_error`. Exit 77 when the URL is unset or no
-report is dated after 2026-12-24; any read error or missing field exits 1. The mismatch count is in memory and restarts
-at 0 with the service, so a 0 covers only the time since that restart. Output ends with the report date and the counts
-per store. Tests: `acceptance/test_retention_dry_run.py`.
+The probe runs in the source-ingest-scheduler container for SOURCE-RETENTION-PINS-WIRED-20261224.
+It reads `GET /api/source-ingest/retention` and `GET /health` and never calls `/retention/run`.
+
+- Exit 77 skips an unset service URL, a confirmed `retention_never_ran` response or a readable report
+  dated on or before 2026-12-24. A missing or invalid report date, an unreadable report or a failed
+  request exits 1. Dates must be real calendar dates in `YYYY-MM-DD` form.
+- Exit 0 requires a newer report with `last_run_status`, `last_run_mode` and current `mode` all set to
+  `dry_run`. A nonempty `mode_problem` fails the check even if the service fell back to `dry_run`.
+  The probe omits the raw setting from its diagnostic. The warrant step must be `ok`.
+- Each of `daily_bars`, `lineage`, `snapshot_current` and `keyed` must have non-negative integer
+  `would_delete_rows`, `would_delete_partitions` and `would_delete_bytes` and no `blocked`, `refused`
+  or `note` marker. Booleans are invalid. The summary shows the date and counts per store.
+- Both snapshot modes must be `dual`, with `snapshot_current.mismatch_count` equal to integer zero and
+  no `shadow_error`. The in-memory counter covers only the time since the last service restart.
+
+Any failed check exits 1. The isolated tests in `acceptance/test_retention_dry_run.py` exercise the
+readback. SOURCE-RETENTION-ENABLE-ENFORCE-20261226 still needs hosted dry-run and pin evidence
+from the same release.

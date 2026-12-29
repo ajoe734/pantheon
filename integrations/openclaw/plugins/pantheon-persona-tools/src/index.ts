@@ -19,8 +19,10 @@
  * plugin entry object, so it loads from a path without dependency resolution.
  */
 
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import {
+  createMarketDataMcpServer,
   MARKET_DATA_HOST_META_KEY,
   MARKET_DATA_MCP_SERVER_ID,
   TOOL_MARKET_DATA_SNAPSHOT,
@@ -29,7 +31,10 @@ import {
   stripMetaKey,
 } from "./market_data_mcp.js";
 import {
+  createResearchAuthorityMcpServer,
   RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID,
+  TOOL_QUANT_DIAGNOSTICS,
   RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
   TOOL_PRICING_ANALYTICS,
   TOOL_RESEARCH_BACKTEST,
@@ -115,7 +120,6 @@ export {
   type ResearchAuthorityJsonRpcResponse,
 } from "./research_authority_mcp.js";
 
-const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
 const TOOL_QUANT_DIAGNOSTICS_ALIAS = "quant_research.run_diagnostics";
 
 export const GOVERNED_MCP_TOOLS = new Set<string>([
@@ -125,15 +129,12 @@ export const GOVERNED_MCP_TOOLS = new Set<string>([
   TOOL_QUANT_DIAGNOSTICS,
 ]);
 
-const RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID = "pantheon-research-worker-gateway-mcp";
-
-const GOVERNED_MCP_SERVER_PREFIXES = [
-  `${MARKET_DATA_MCP_SERVER_ID}__`,
-  `${RESEARCH_AUTHORITY_MCP_SERVER_ID}__`,
-  `${RESEARCH_AUTHORITY_MCP_SERVER_ID.slice(0, 30)}__`,
-  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID}__`,
-  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID.slice(0, 30)}__`,
-] as const;
+const MCP_OWNER: Readonly<Record<string, string>> = {
+  [TOOL_MARKET_DATA_SNAPSHOT]: MARKET_DATA_MCP_SERVER_ID,
+  [TOOL_RESEARCH_BACKTEST]: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  [TOOL_PRICING_ANALYTICS]: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  [TOOL_QUANT_DIAGNOSTICS]: RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID,
+};
 
 const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
   [TOOL_MARKET_DATA_SNAPSHOT_ALIAS]: TOOL_MARKET_DATA_SNAPSHOT,
@@ -141,15 +142,15 @@ const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
   ...RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
 };
 
-function normalizeDynamicToolName(raw: string): string {
-  let clean = raw;
-  for (const prefix of GOVERNED_MCP_SERVER_PREFIXES) {
-    if (clean.startsWith(prefix)) {
-      clean = clean.slice(prefix.length);
-      break;
-    }
-  }
-  return CANONICAL_DYNAMIC_TOOL_ALIASES[clean] ?? clean;
+function normalizeDynamicToolName(raw: string): string | null {
+  const split = raw.lastIndexOf("__");
+  const name = split < 0 ? raw : raw.slice(split + 2);
+  const canonical = CANONICAL_DYNAMIC_TOOL_ALIASES[name] ?? name;
+  if (split < 0) return canonical;
+  if (!GOVERNED_MCP_TOOLS.has(canonical)) return raw;
+  const owner = MCP_OWNER[canonical];
+  const prefix = raw.slice(0, split);
+  return owner && (prefix === owner || prefix === owner.slice(0, 30)) ? canonical : null;
 }
 
 // Keep explicit symbol references so consumers know canonical research authority tool IDs.
@@ -187,6 +188,7 @@ const NATIVE_DYNAMIC_AUTH_TOOLS = new Set<string>([
 export const MAX_CAPABILITY_CURSOR_CHARS = 512;
 export const PLUGIN_RUNTIME_TTL_MS = 300_000;
 const MAX_RUNTIME_SCHEMA_BYTES = 16_384;
+const SPAWN_ID = "openclaw:core:sessions_spawn";
 
 const DEFAULT_AUTHORIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -672,6 +674,8 @@ interface ObservedLlmRuntime {
   provider?: string;
   model?: string;
   tools: ObservedToolRuntime[];
+  pendingDescribe?: { callId: string; id: string; version: string };
+  nativeSpawn?: Json;
 }
 
 interface LlmOutputEvent {
@@ -687,7 +691,49 @@ interface AgentTool {
   execute(toolCallId: string, params: Json, signal?: AbortSignal): Promise<{ content: { type: "text"; text: string }[]; details: unknown }>;
 }
 
+// Read only the two registration modules loaded alongside this plugin. Never
+// execute a configured command or accept a model-provided descriptor. The worker
+// descriptor is checked by the Broker against RWG directly.
+type GatewayConfig = { mcp?: { servers?: Record<string, {
+  command?: string; args?: string[]; env?: Record<string, string>;
+}> } };
+
+async function registrationEvidence(gateway: GatewayConfig | undefined, config: PluginConfig | null) {
+  const registrations: Json[] = [];
+  if (!config) return registrations;
+  for (const [id, module] of [
+    [MARKET_DATA_MCP_SERVER_ID, "market_data_mcp.js"],
+    [RESEARCH_AUTHORITY_MCP_SERVER_ID, "research_authority_mcp.js"],
+  ] as const) {
+    const entry = gateway?.mcp?.servers?.[id];
+    if (entry?.command !== "node" || entry.args?.length !== 2 || entry.args[1] !== "--stdio" ||
+        entry.args[0] !== fileURLToPath(new URL(module, import.meta.url))) continue;
+    const enabled = (key: string) => entry.env?.[key] === "true";
+    const server = id === MARKET_DATA_MCP_SERVER_ID
+      ? createMarketDataMcpServer({ ...config, enabled: enabled("PERSONA_MARKET_DATA_MCP_ENABLED"),
+          ownerApproved: enabled("PERSONA_MARKET_DATA_OWNER_APPROVED") })
+      : createResearchAuthorityMcpServer({ ...config, backtestEnabled: enabled("PERSONA_RESEARCH_BACKTEST_ENABLED"),
+          pricingEnabled: enabled("PERSONA_QUANTLIB_PRICING_ENABLED"),
+          ownerApproved: enabled("PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED") });
+    const init = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    const info = (init?.result as Json | undefined)?.["serverInfo"] as Json | undefined;
+    if (info?.["name"] !== id || !info["version"]) continue;
+    const list = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const tools = (list?.result as Json | undefined)?.["tools"];
+    if (!Array.isArray(tools)) continue;
+    for (const tool of tools) {
+      const meta = tool?._meta;
+      if (meta?.server_id !== id || meta.invocable === false || MCP_OWNER[tool.name] !== id) continue;
+      registrations.push({ name: tool.name, server_id: meta.server_id, version: meta.tool_version ?? meta.version,
+        schema_digest: meta.schema_digest, parameters: tool.inputSchema });
+    }
+  }
+  return registrations;
+}
+
 export interface PluginApi {
+  runtime?: { version?: string };
+  config?: GatewayConfig;
   id?: string;
   version?: string;
   pluginConfig?: unknown;
@@ -927,7 +973,7 @@ export function createPlugin(deps: PluginDeps = {}) {
         const cleanSession = typeof sessionKey === "string" ? sessionKey.trim() : "";
         const cleanRun = typeof runId === "string" ? runId.trim() : "";
         if (!cleanAgent || !cleanSession || !cleanRun) return null;
-        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanAgent}|${cleanSession}|${cleanRun}`;
+        return JSON.stringify([hostPluginId, hostPluginVersion, cleanAgent, cleanSession, cleanRun]);
       }
 
       function rememberObservedPersona(agentId: string | undefined, sessionKey: string | undefined): void {
@@ -1049,6 +1095,10 @@ export function createPlugin(deps: PluginDeps = {}) {
       ): void {
         const key = llmRunCacheKey(agentId, sessionKey, runId);
         if (!key) return;
+        // Tool Search hides native parameters from the provider tool list. Keep the
+        // separate describe receipt across model steps without refreshing its age.
+        const previous = observedLlmTools.get(key);
+        if (previous?.nativeSpawn) entry.nativeSpawn = previous.nativeSpawn;
         observedLlmTools.delete(key);
         observedLlmTools.set(key, entry);
         while (observedLlmTools.size > PERSONA_SESSION_CACHE_MAX) {
@@ -1245,6 +1295,30 @@ export function createPlugin(deps: PluginDeps = {}) {
       api.on(
         "after_tool_call",
         async (event, ctx) => {
+          if (event?.toolName === "tool_describe" && ctx) {
+            const key = llmRunCacheKey(ctx.agentId, ctx.sessionKey, ctx.runId);
+            const obs = key ? observedLlmTools.get(key) : undefined;
+            const pending = obs?.pendingDescribe;
+            if (!obs || !pending || event.toolCallId !== pending.callId) return;
+            delete obs.pendingDescribe;
+            if (event.error || ctx.toolName !== event.toolName || ctx.toolCallId !== pending.callId ||
+                event.runId !== ctx.runId || event.params?.id !== pending.id ||
+                api.runtime?.version !== pending.version) return;
+            // Only the host's structured result, never model arguments or rendered text.
+            const result = event.result as Json | undefined;
+            const details = result?.details as Json | undefined;
+            if (result?.isError || details?.id !== SPAWN_ID || details.name !== "sessions_spawn" ||
+                details.source !== "openclaw" || details.sourceName !== "core") return;
+            const parameters = sanitizeSchemaObject(details.parameters);
+            if (!parameters) return;
+            obs.nativeSpawn = {
+              provenance: "tool_describe_observed", id: details.id, source: details.source,
+              source_name: details.sourceName, gateway_version: pending.version,
+              observed_at_ms: now(), tool_call_id: pending.callId,
+              parameters, schema_digest: computeSchemaDigest(parameters),
+            };
+            return;
+          }
           if (event?.toolName !== "sessions_spawn") {
             return;
           }
@@ -1472,6 +1546,9 @@ export function createPlugin(deps: PluginDeps = {}) {
             const isObservedPersona = isObservedPersonaSession || isMissingIdentityForObservedPersona;
             const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
             const canonicalTool = normalizeDynamicToolName(tool);
+            if (canonicalTool === null) {
+              return { block: true, blockReason: "persona tool blocked: unauthorized_tool_namespace" };
+            }
             const isGovernedMcpTool = GOVERNED_MCP_TOOLS.has(canonicalTool);
             if (!known && !isObservedPersona && !isGovernedMcpTool) {
               return undefined;
@@ -1559,6 +1636,19 @@ export function createPlugin(deps: PluginDeps = {}) {
                 }
                 if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
+                }
+                if (tool === "tool_describe" && (sanitizedParams.id === SPAWN_ID || sanitizedParams.id === "sessions_spawn")) {
+                  const key = llmRunCacheKey(agentId, sessionKey, runId);
+                  const obs = key ? observedLlmTools.get(key) : undefined;
+                  if (obs) {
+                    delete obs.nativeSpawn;
+                    delete obs.pendingDescribe;
+                    const version = api.runtime?.version;
+                    if (version && toolCallId && toolCallId.length <= 200 && purpose === "daily_cycle" &&
+                        (!ctx.runId || ctx.runId === runId)) {
+                      obs.pendingDescribe = { callId: toolCallId, id: sanitizedParams.id, version };
+                    }
+                  }
                 }
                 if (tool === "sessions_spawn") {
                   const spawnedChildAgent =
@@ -1694,6 +1784,9 @@ export function createPlugin(deps: PluginDeps = {}) {
                   ...(obs.provider ? { provider: obs.provider } : {}),
                   ...(obs.model ? { model: obs.model } : {}),
                   tools: obs.tools,
+                  ...(obs.nativeSpawn && obs.nativeSpawn.gateway_version === api.runtime?.version &&
+                      now() - Number(obs.nativeSpawn.observed_at_ms) <= PLUGIN_RUNTIME_TTL_MS
+                    ? { native_spawn: obs.nativeSpawn } : {}),
                 };
               }
             }
@@ -1777,6 +1870,7 @@ export function createPlugin(deps: PluginDeps = {}) {
                   observed_at_ms: now(),
                   ...(activeModel && Object.keys(activeModel).length > 0 ? { active_model: activeModel } : {}),
                   tools: sessionToolSummaries,
+                  mcp_registrations: await registrationEvidence(api.config, config),
                 };
               }
               let result: Json;

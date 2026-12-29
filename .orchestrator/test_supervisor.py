@@ -8367,7 +8367,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         state["queue"]["events"][event_id]["status"] = "started"
         state["workers"][str(worker["run_id"])] = worker
 
-    def _agora_review(self, *, authors=None, generation=54):
+    def _agora_review(self, *, authors=None, generation=54, imported=None):
         """Rebuild the #8850 author distribution in a separate local Git database."""
         self._add_agent("claude2", "Claude2")
         self._add_agent("antigravity", "Antigravity")
@@ -8383,7 +8383,8 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             ).stdout.strip()
 
         def commit(agent, task=task_id):
-            git("commit", "--allow-empty", "-qm",
+            attribution = ["--author", imported] if imported and agent == "Codex2" else []
+            git("commit", "--allow-empty", *attribution, "-qm",
                 f"{task}: edit\n\nLLM-Agent: {agent}\nTask-ID: {task}\nReviewer: Claude2")
             return git("rev-parse", "HEAD")
 
@@ -8415,6 +8416,182 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             self.config, state, supervisor.load_status(self.config),
             supervisor.queue_events(state), live_total=0,
         )
+
+    def _imported_review(self, generation=1, *, imported=True):
+        # #9459 retained the author of 90060b4cac on import e7c40b8975.
+        task, _ = self._agora_review(
+            authors=["Codex2"], generation=generation,
+            imported="Antigravity <antigravity-agent@pantheon.local>" if imported else None)
+        task["owner"] = "Codex2"
+        self.status["handoffs"][0]["from"] = "Codex2"
+        self.config["coordination"]["repositories"]["pantheon"]["default_branch"] = "dev"
+        self._add_agent("antigravity2", "Antigravity2")
+        self._add_agent("copilot", "Copilot")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {
+            "Claude2": ["Antigravity", "Antigravity2", "Copilot"]}
+        supervisor.write_status(self.config, self.status, source="imported-source")
+        state = self._state()
+        account = supervisor.agent_account_id(self.config, "claude2")
+        state["delivery_health"]["accounts"][account] = dict(
+            state="retry_after", reason_kind="quota_terminal", retry_at="2999-01-01T00:00:00Z")
+        return task, state
+
+    def test_imported_source_authors(self):
+        task, _ = self._imported_review()
+        self.assertEqual(supervisor._task_source_authors(self.config, task, task["delivery_binding"]),
+                         {"Antigravity", "Codex2"})
+
+    def test_imported_source_reassignment_and_restart(self):
+        task, state = self._imported_review()
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        current = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual(current["reviewer"], "Copilot")
+        self.assertEqual(current["delivery_binding"], task["delivery_binding"])
+        plan = self._review_plan(state)
+        self.assertEqual([e["target_agent"] for e in plan["events"]], ["Copilot"])
+        self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, plan))
+        self.assertFalse(supervisor.reserve_dispatch_plan(self.config, state, plan))
+        self.assertEqual(self._review_plan(json.loads(json.dumps(state)))["events"], [])
+
+        restarted = json.loads(json.dumps(state))
+        with (mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+              mock.patch.object(supervisor, "check_worker_tree_clean", return_value=(True, None)),
+              mock.patch.object(supervisor, "sync_dispatched_task_status"),
+              mock.patch.object(supervisor, "start_worker_for_request",
+                                return_value=(True, "review-run", {"auto_delivered": True})) as launch):
+            supervisor.process_queue(self.config, restarted)
+            supervisor.process_queue(self.config, restarted)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[2].agent_id, "copilot")
+
+    def test_imported_source_repeated_switch_and_lease_recovery(self):
+        task, state = self._imported_review(generation=3)
+        binding = task["delivery_binding"]
+        receipt = {"recovery_role": "reviewer", "reason_kind": "worker_process_missing",
+                   "worker": {"agent": "Claude2"}}
+        self.assertEqual(supervisor.worker_recovery_assignment_pair(
+            self.config, state, self.status, task, receipt), ("Codex2", "Copilot"))
+        for name in ("Antigravity", "Antigravity2"):
+            self.assertFalse(supervisor.persist_task_reassignment(
+                self.config, task_id=task["id"], new_owner="Codex2", new_reviewer=name,
+                message="cannot pin an author"))
+            self.assertIn(binding["head_sha"], ai_status.reviewer_authored_head_message(
+                task, name, config=self.config))
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.config["worker_reassignment"]["reviewer_fallbacks"]["Copilot"] = [
+                "Antigravity2", "Antigravity", "Claude2"]
+            state["delivery_health"]["accounts"][supervisor.agent_account_id(self.config, "copilot")] = (
+                state["delivery_health"]["accounts"].pop(supervisor.agent_account_id(self.config, "claude2")))
+            state["delivery_health"]["accounts"].update({
+                supervisor.agent_account_id(self.config, "claude2"): dict(
+                    state="healthy", valid_until="2999-01-01T00:00:00Z")})
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        current = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((current["generation"], current["reviewer"]), (5, "Claude2"))
+        self.assertEqual(current["delivery_binding"], binding)
+
+    def _reopen_import(self, task):
+        source = self.root.parent / "source"
+        binding = task["delivery_binding"]
+        for ref, sha in (("refs/remotes/origin/dev", binding["base_sha"]),
+                         ("refs/heads/" + binding["head_branch"], binding["head_sha"])):
+            subprocess.run(["git", "update-ref", ref, sha], cwd=source, check=True)
+        bridge = {key: binding[key] for key in ("pr", "head_sha", "head_branch", "base")}
+        bridge.update(actor="Claude2", decision="reopen", mode="pull_request_review",
+                      github_review_id=123, repository=supervisor.repository_slug(self.config, "pantheon"))
+        with (mock.patch.object(ai_status, "append_log"),
+              mock.patch.object(ai_status, "current_actor", return_value="Claude2"),
+              mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                                return_value={"github_review_bridge": bridge})):
+            ai_status.command_reopen(self.status, [task["id"], "Fix imported source"])
+        self.assertTrue(supervisor._pending_source_rejection(self.status, task))
+        return bridge
+
+    def test_imported_source_rejected_and_unfinished_owner_pair(self):
+        task, _ = self._imported_review()
+        bridge = self._reopen_import(task)
+        for bound in (bridge, None):
+            authors = supervisor._task_source_authors(self.config, task, bound)
+            self.assertEqual(authors, {"Codex2", "Antigravity"})
+            self.assertEqual(supervisor._source_owner_pair(
+                self.config, self._state(), task, "Claude2", excluded_reviewers=authors,
+                ready_pairs_tried=bound is None), ("Claude2", "Copilot"))
+
+    def test_unfinished_resolution_keeps_independent_pair(self):
+        self._assert_unfinished_pair(conflict=True)
+
+    def test_unfinished_foreign_commit_keeps_independent_pair(self):
+        self._assert_unfinished_pair(conflict=False)
+
+    def _assert_unfinished_pair(self, *, conflict):
+        # In the conflict case the only Antigravity contribution is the
+        # unlabelled resolution. No earlier import can mask a lost author.
+        task, review_state = self._imported_review(imported=not conflict)
+        source = self.root.parent / "source"
+        binding = task["delivery_binding"]
+
+        def git(*args):
+            return LostLeaseWorkspaceRecoveryTests._git(
+                source, "-c", "user.name=test", "-c", "user.email=test@example.org", *args)
+
+        git("checkout", "-b", binding["head_branch"], binding["head_sha"])
+        if conflict:
+            git("checkout", "-b", "dev", binding["base_sha"])
+            path = source / "source.txt"
+            path.write_text("upstream")
+            git("add", path.name)
+            git("commit", "-m", "advance dev")
+            binding["base_sha"] = git("rev-parse", "HEAD")
+            git("checkout", binding["head_branch"])
+            path.write_text("work")
+            git("add", path.name)
+            git("commit", "-m", f"edit\n\nTask-ID: {task['id']}\nLLM-Agent: Codex2\nReviewer: Claude2")
+            with self.assertRaises(subprocess.CalledProcessError):
+                git("merge", "--no-edit", "dev")
+            path.write_text("work")  # A resolution can match the first parent.
+            git("commit", "-a", "--no-edit", "--author", "Antigravity <antigravity-agent@pantheon.local>")
+        else:
+            git("commit", "--allow-empty", "-m", "other\n\nTask-ID: OTHER\nLLM-Agent: Claude")
+        binding["head_sha"] = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/dev", binding["base_sha"])
+        for status in ("in_progress", "review"):
+            candidate = dict(task, status=status)
+            self.assertEqual(supervisor._assignment_source_authors(self.config, candidate),
+                             {"Codex2", "Antigravity"})
+            self.assertEqual(supervisor.plan_task_assignment_pair(
+                self.config, candidate, state=review_state, fixed_owner="Codex2",
+                allowed_reviewers=["Antigravity2", "Copilot"],
+                preferred_reviewers=["Antigravity2", "Copilot"]), ("Codex2", "Copilot"))
+        supervisor.write_status(self.config, self.status, source="frozen-review")
+        self.assertFalse(supervisor.persist_task_reassignment(
+            self.config, task_id=task["id"], new_owner="Codex2", new_reviewer="Antigravity2",
+            message="rotate reviewer"))
+        bridge = self._reopen_import(task)
+        self.assertIsNone(supervisor._task_source_authors(self.config, task, bridge))
+        self.assertIsNone(supervisor._task_source_authors(self.config, task, None))
+        state = self._state()
+        receipt = dict(recovery_role="owner", reason_kind="worker_process_missing",
+                       worker={"agent": "Codex2"})
+        for status in ("in_progress", "blocked", "in_progress"):
+            task["status"] = status
+            with self.subTest(status=status, reopened="github_review_bridge" in task):
+                self.assertEqual(supervisor.plan_task_assignment_pair(
+                    self.config, task, state=state), ("Codex2", "Claude2"))
+                # A blocked task can be planned but cannot dispatch a worker.
+                self.assertEqual(supervisor.worker_recovery_assignment_pair(
+                    self.config, state, self.status, task, receipt),
+                    None if status == "blocked" else ("Codex2", "Claude2"))
+            task.pop("github_review_bridge", None)
+            task.pop(supervisor.REVIEW_REQUEUE_INTENT_KEY, None)
+        supervisor.write_status(self.config, self.status, source="unfinished")
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            for reviewer, allowed in (("Antigravity2", False), ("Copilot", True)):
+                self.assertEqual(supervisor.persist_task_reassignment(
+                    self.config, task_id=task["id"], new_owner="Codex2", new_reviewer=reviewer,
+                    message="rotate reviewer"), allowed)
 
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()
@@ -9302,31 +9479,27 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
 
     def test_task_branch_incumbent_pair_parses_trailers(self) -> None:
         self.task["id"] = "T-TRAILER"
-        log = (
-            "newer\n\nTask-ID: OTHER\nLLM-Agent: Claude\nReviewer: Codex\n\x00"
-            "mine\n\nTask-ID: T-TRAILER\nLLM-Agent: Codex\nReviewer: Antigravity\n\x00"
-        )
-        proc = mock.Mock(returncode=0, stdout=log)
-        with (
-            mock.patch.object(supervisor, "validate_task_repository_scope", return_value="r"),
-            mock.patch.object(supervisor, "worker_worktree_source_root", return_value="."),
-            mock.patch.object(supervisor, "worker_repository_base_ref", return_value="dev"),
-            mock.patch.object(supervisor, "worker_task_branch", return_value="task/x"),
-            mock.patch.object(supervisor.subprocess, "run", return_value=proc),
-        ):
-            self.assertEqual(
-                supervisor.task_branch_incumbent_pair(self.config, self.task),
-                ("Codex", "Antigravity"),
-            )
-        proc.stdout = "no trailers\x00"
-        with (
-            mock.patch.object(supervisor, "validate_task_repository_scope", return_value="r"),
-            mock.patch.object(supervisor, "worker_worktree_source_root", return_value="."),
-            mock.patch.object(supervisor, "worker_repository_base_ref", return_value="dev"),
-            mock.patch.object(supervisor, "worker_task_branch", return_value="task/x"),
-            mock.patch.object(supervisor.subprocess, "run", return_value=proc),
-        ):
-            self.assertIsNone(supervisor.task_branch_incumbent_pair(self.config, self.task))
+        source = self.root.parent / "roles"
+        source.mkdir()
+        self.config["coordination"] = {"repositories": {"pantheon": {
+            "local_path": str(source), "default_branch": "dev"}}}
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Claude", "-c",
+                            "user.email=claude-agent@pantheon.local", *args],
+                           cwd=source, capture_output=True, check=True)
+
+        git("init", "-q", "-b", "task/T-TRAILER")
+        git("commit", "--allow-empty", "-qm", "base")
+        git("update-ref", "refs/remotes/origin/dev", "HEAD")
+        git("commit", "--allow-empty", "-qm", "no trailers")
+        self.assertIsNone(supervisor.task_branch_incumbent_pair(self.config, self.task))
+        git("commit", "--allow-empty", "-qm",
+            "mine\n\nTask-ID: T-TRAILER\nLLM-Agent: Codex\nReviewer: Antigravity")
+        git("commit", "--allow-empty", "-qm",
+            "newer\n\nTask-ID: OTHER\nLLM-Agent: Claude\nReviewer: Codex")
+        self.assertEqual(supervisor.task_branch_incumbent_pair(self.config, self.task),
+                         ("Codex", "Antigravity"))
 
     def test_lost_owner_retries_healthy_incumbent_only_for_process_missing(self) -> None:
         self._add_agent("antigravity", "Antigravity")
@@ -10700,6 +10873,90 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertIn(current_id, receipts)
         self.assertNotIn(orphan_pending, receipts)
         self.assertNotIn(orphan_reassigned, receipts)
+
+    def _runtime_with_receipts(self, settled: int) -> dict[str, object]:
+        state = self._state()
+        receipts = state.setdefault(supervisor.WORKER_RECOVERY_RECEIPTS_KEY, {})
+        statuses = ("materialized", "reassigned", "held")
+        for index in range(settled):
+            receipts[f"settled-{index:04d}"] = {
+                "receipt_id": f"settled-{index:04d}",
+                "status": statuses[index % 3],
+                "detected_at": f"2026-10-01T{index // 3600:02d}:{index // 60 % 60:02d}:{index % 60:02d}Z",
+            }
+        return state
+
+    def test_runtime_receipts_keep_references_and_newest_within_limit(self) -> None:
+        limit = supervisor.MAX_WORKER_RECOVERY_RECEIPTS
+        state = self._runtime_with_receipts(limit * 3)
+        receipts = state[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]
+        old = {"status": "materialized", "detected_at": "2026-09-01T00:00:00Z"}
+        referenced = ("by-task", "by-record", "by-intent", "by-worker", "by-lost", "by-lease")
+        receipts.update({name: dict(old) for name in referenced})
+        receipts["unsettled"] = {**old, "status": "pending"}
+        receipts["unknown"] = {**old, "status": "new-status"}
+        state["queue"]["events"] = {
+            "one": {"status": "completed", "recovery_receipt_id": "by-record"},
+            "two": {"status": "pending", "intent": {"recovery_receipt_id": "by-intent"}},
+        }
+        state["workers"] = {
+            "one": {"recovery_receipt_id": "by-worker"},
+            "two": {"lost_lease_receipt_id": "by-lost"},
+        }
+        state["worker_worktrees"] = {"leases": {"T": {"recovery_receipt_id": "by-lease"}}}
+        status = {
+            "tasks": [{"id": "T", supervisor.WORKER_RECOVERY_TASK_KEY: {"receipt_id": "by-task"}}]
+        }
+
+        removed = supervisor.prune_runtime_worker_recovery_receipts(state, status)
+
+        self.assertEqual(removed, limit * 2 + 8)
+        self.assertEqual(len(receipts), limit)
+        self.assertLessEqual({*referenced, "unsettled", "unknown"}, set(receipts))
+        kept = sorted(name for name in receipts if name.startswith("settled-"))
+        self.assertEqual(kept[0], f"settled-{limit * 2 + 8:04d}")
+        self.assertEqual(kept[-1], f"settled-{limit * 3 - 1:04d}")
+        self.assertEqual(supervisor.prune_runtime_worker_recovery_receipts(state, status), 0)
+
+    def test_runtime_receipt_limit_commits_once_and_is_not_undone_by_reconcile(self) -> None:
+        limit = supervisor.MAX_WORKER_RECOVERY_RECEIPTS
+        state = self._runtime_with_receipts(limit + 5)
+        state["version"] = 2
+        # The oldest receipt is still the current one of a live task.
+        current = state[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["settled-0000"]
+        current["task_id"] = self.task["id"]
+        self.task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+            "receipt_id": "settled-0000",
+            "status": current["status"],
+        }
+        self.status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {"settled-0000": dict(current)}
+        supervisor.write_status(self.config, self.status, source="test-receipt-limit")
+        supervisor.save_runtime_state(self.config, state)
+
+        snapshot = supervisor.load_runtime_state_snapshot(self.config)
+        self.assertTrue(supervisor.prune_runtime_recovery_receipts(self.config, snapshot))
+
+        pruned = supervisor.load_runtime_state(self.config)
+        receipts = pruned[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]
+        self.assertEqual(len(receipts), limit)
+        self.assertIn("settled-0000", receipts)
+        self.assertNotIn("settled-0001", receipts)
+        self.assertEqual(pruned["supervisor"].get("runtime_phase_reservations"), {})
+        supervisor.reconcile_pending_worker_recoveries(self.config, pruned)
+        self.assertEqual(len(pruned[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]), limit)
+        with mock.patch.object(supervisor, "_run_reserved_runtime_phase") as phase:
+            self.assertFalse(supervisor.prune_runtime_recovery_receipts(self.config, pruned))
+        phase.assert_not_called()
+
+    def test_runtime_receipt_limit_runs_outside_rejectable_maintenance(self) -> None:
+        source = inspect.getsource(supervisor.run_once)
+        self.assertLess(
+            source.index('"process_queue_after_health_refresh_reserved"'),
+            source.index('"prune_runtime_recovery_receipts"'),
+        )
+        self.assertNotIn(
+            "prune_runtime", inspect.getsource(supervisor.apply_post_dispatch_maintenance)
+        )
 
     def test_same_task_can_record_a_second_lost_generation_with_lineage(self) -> None:
         self.config["worker_reassignment"]["owner_fallbacks"]["Codex2"] = ["Codex"]

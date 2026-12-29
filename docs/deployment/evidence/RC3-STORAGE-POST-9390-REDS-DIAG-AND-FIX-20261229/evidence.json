@@ -1,0 +1,313 @@
+{
+  "task_id": "RC3-STORAGE-POST-9390-REDS-DIAG-AND-FIX-20261229",
+  "branch": "task/RC3-STORAGE-POST-9390-REDS-DIAG-AND-FIX-20261229",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "register_classes": [
+    "RC3 WP3.1 L1801 (STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 / JSON-STORE-STALE-TEMP-SWEEP-20261125)",
+    "RC3 WP3.1 L1806 / L1812 (distill_job_queue.jsonl / RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)"
+  ],
+  "delivery_state": "source_verified_ready_for_review",
+  "hosted_actions_performed": false,
+  "delivery_separation": {
+    "source": "Implemented minimal bounded fixes in services/source_ingestion/distillation_controller.py and services/paper_fleet_reconciler/paper_fleet_reconciler.py with deterministic offline regression tests in test_distillation_queue_lifetime.py and test_paper_fleet_reconciler.py. Not yet merged.",
+    "deployed": "Not deployed by this task.",
+    "accepted": "Not hosted-accepted by this task. Post-deploy Dev Storage Budget runs confirm whether either red clears; if either red remains after deploy, run the embedded read-only probes below to attribute protected floor / operator-gated orphan state without deleting live or referenced data."
+  },
+  "storage_reports_read_only": {
+    "trigger_run_52451286510": {
+      "run_id": 52451286510,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/52451286510",
+      "collected_at_iso": "2026-12-29T04:47:12+00:00",
+      "head_sha": "a17e0b5e52881d17d809199efda19a892fd5c651",
+      "backend_note": "BE 0e906dbeee containing #9390",
+      "status": "red",
+      "red_count": 2,
+      "cleared_since_52093452108": [
+        "/data/reconciliation-drift (15,491,285 B orphan temp cleared in 52285388637 and remained clear in 52451286510)"
+      ],
+      "findings": [
+        {
+          "finding": "exceeded_size",
+          "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+          "bytes": 490524672,
+          "files": 1,
+          "limit": 100000000,
+          "growth_per_day": 4569932,
+          "owner": "compose:source-ingest",
+          "task": "RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221"
+        },
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/runtime/paper-performance",
+          "count": 1,
+          "bytes": 17416364,
+          "older_than_seconds": 86400
+        }
+      ],
+      "container_resources": {
+        "strategy-distillation-worker": {
+          "memory_peak_bytes": 603521024,
+          "memory_limit_bytes": 671088640,
+          "memory_percent": 89.9,
+          "oom_kill": 0,
+          "restarts": 0,
+          "cores_since_start": 0.027,
+          "started_at": "2026-12-29T01:30:57.173101534Z"
+        },
+        "paper-fleet-reconciler": {
+          "memory_peak_bytes": 619757568,
+          "memory_limit_bytes": 1342177280,
+          "memory_percent": 46.2,
+          "oom_kill": 0,
+          "restarts": 0,
+          "cores_since_start": 0.326,
+          "started_at": "2026-12-29T01:31:00.925605377Z"
+        }
+      }
+    },
+    "time_series": [
+      {
+        "run_id": 50606980900,
+        "collected_at_iso": "2026-12-20T09:21:57+00:00",
+        "distill_bytes": 923766784,
+        "distill_files": null,
+        "distill_growth_per_day": 1346596,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 51030824057,
+        "collected_at_iso": "2026-12-22T10:11:59+00:00",
+        "red_count": 7,
+        "distill_note": "source-ingest mount unreadable (exit 124)",
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 51303538271,
+        "collected_at_iso": "2026-12-23T09:57:47+00:00",
+        "red_count": 4,
+        "distill_bytes": 461262848,
+        "distill_files": 1,
+        "distill_growth_per_day": null,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 51564409221,
+        "collected_at_iso": "2026-12-24T10:22:16+00:00",
+        "red_count": 4,
+        "distill_bytes": 473993216,
+        "distill_files": 3,
+        "distill_growth_per_day": 12517540,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 51770675494,
+        "collected_at_iso": "2026-12-25T10:31:50+00:00",
+        "red_count": 4,
+        "distill_note": "source-ingest mount unreadable (exit 124)",
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 51905079269,
+        "collected_at_iso": "2026-12-26T05:56:36+00:00",
+        "red_count": 3,
+        "distill_bytes": 459673600,
+        "distill_files": 1,
+        "distill_growth_per_day": null,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 51931255798,
+        "collected_at_iso": "2026-12-26T10:02:22+00:00",
+        "red_count": 3,
+        "distill_note": "source-ingest mount unreadable (exit 124)",
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 52093452108,
+        "collected_at_iso": "2026-12-27T11:05:17+00:00",
+        "red_count": 3,
+        "distill_bytes": 512286720,
+        "distill_files": 1,
+        "distill_growth_per_day": null,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 52285388637,
+        "collected_at_iso": "2026-12-28T11:28:13+00:00",
+        "red_count": 2,
+        "distill_bytes": 487227392,
+        "distill_files": 1,
+        "distill_growth_per_day": -24666491,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      },
+      {
+        "run_id": 52451286510,
+        "collected_at_iso": "2026-12-29T04:47:12+00:00",
+        "red_count": 2,
+        "distill_bytes": 490524672,
+        "distill_files": 1,
+        "distill_growth_per_day": 4569932,
+        "paper_perf_orphan_count": 1,
+        "paper_perf_orphan_bytes": 17416364
+      }
+    ]
+  },
+  "diagnoses_and_fixes": {
+    "distill_job_queue": {
+      "files": [
+        "services/source_ingestion/distillation_controller.py",
+        "services/source_ingestion/tests/test_distillation_queue_lifetime.py"
+      ],
+      "code_gap_fixed": {
+        "root_cause": "run_controller_tick passed the full tick_deadline to dead-letter recovery, retired closure, worker.catch_up, and lease_redrive with zero reserved tail for _maintain_queue. Three follow-up review defects were also fixed: (a) reserving only for vacuum_due/_checkpoint_due starved prune() indefinitely after a packed over-cap DB aged past retention with zero free pages, zero pruned_bytes debt, and WAL=0; (b) _maintain_queue cleared reconcile['maintenance_deferred'] = False after compact(), clobbering prior recovery deferrals from skipped recovery blocks; (c) checking time before claiming a job meant non-aligned slow jobs (e.g. 8s or 25s) could overrun the 20s tail reserve across repeated ticks, leaving <15s (or 0s) and starving due compaction or prune indefinitely.",
+        "fix": "Added COMPACT_MAINTENANCE_RESERVE_SECONDS = COMPACT_MIN_REMAINING_SECONDS + 5.0 (20.0 s), extracted _checkpoint_due(stats), added bounded indexed _prune_due(queue, config) (LIMIT 1 on distillation_outbox_prune_idx, active dl_time cursor check, and PRUNE_BATCH-bounded check on distillation_dead_letters_resolved_idx excluding active outbox rows), and updated _maintenance_reserve_seconds(queue, whole_tick_budget, config) to reserve 20.0 s whenever vacuum_due, _checkpoint_due, or _prune_due is true (below-cap steady-state and packed over-cap protected-only queues reserve 0.0 s). Added process-local _MAINTENANCE_DEFERRED and _pre_work_maintenance_due(queue, config, queue_key): on any tick where durable vacuum_due/_checkpoint_due is already true (survives process restart) or the previous tick deferred maintenance while _prune_due is still true, run _maintain_queue BEFORE worker.catch_up inside the same tick_deadline (leaving >= COMPACT_MIN_REMAINING_SECONDS required to enter). Separated recovery_deferred and queue_maintenance_deferred in reconcile_meta; _maintain_queue returns a bool and no longer clears maintenance_deferred=False so prior recovery deferrals are preserved.",
+        "not_changed": "services/source_ingestion/distillation_worker.py is unchanged; QUEUE_CAP_BYTES (100,000,000 B), PRUNE_BATCH (500/tick), terminal_retention_seconds (7d), and dead_letter_retention_seconds (30d) are unchanged; failed ticks still do not run _maintain_queue."
+      },
+      "hosted_packed_floor_analysis": {
+        "observation": "Runs 51303538271 (461,262,848 B, files=1), 51905079269 (459,673,600 B, files=1), 52093452108 (512,286,720 B, files=1), 52285388637 (487,227,392 B, files=1, -24,666,491 B/day), and 52451286510 (490,524,672 B, files=1, +4,569,932 B/day) confirm #9110 VACUUM + TRUNCATE checkpoint already ran and dropped the DB from 923.8 MB to a 459.7-512.3 MB single-file band. This task cannot inspect hosted SQLite rows directly without hosted access; remaining excess above 100 MB may be unexpired <7d terminal payloads, non-terminal protected work, unresolved dead letters, <30d resolved dead letters, or permanent deduplication identity rows/indexes.",
+        "read_only_attribution_probe": {
+          "instructions": "Run read-only inside the hosted strategy-distillation-worker container via python3 -B - /data/source-ingest/distill_job_queue.jsonl with read_only_python on stdin (zero writes, mode=ro, PRAGMA query_only=ON, 45s progress handler).",
+          "read_only_python": "import json, sqlite3, sys, time\nfrom contextlib import closing\nfrom pathlib import Path\npath = Path(sys.argv[1]).resolve()\nnow = time.time()\nterm_cutoff = now - 7 * 86400\ndl_cutoff = now - 30 * 86400\nuntil = time.monotonic() + 45\nwith closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as c:\n    c.execute('PRAGMA query_only = ON')\n    c.set_progress_handler(lambda: int(time.monotonic() >= until), 10000)\n    c.execute('BEGIN')\n    out = {k: c.execute('PRAGMA ' + k).fetchone()[0] for k in ('page_size', 'page_count', 'freelist_count')}\n    out['file_bytes'] = path.stat().st_size\n    try:\n        out['wal_bytes'] = Path(str(path) + '-wal').stat().st_size\n    except FileNotFoundError:\n        out['wal_bytes'] = 0\n    out['status_counts'] = dict(c.execute('SELECT status, count(*) FROM distillation_outbox GROUP BY status'))\n    out['terminal_payload_bytes'] = {\n        'unexpired_lt_7d': c.execute(\"SELECT coalesce(sum(length(CAST(s.payload_json AS BLOB))),0) FROM distillation_source_versions s JOIN distillation_outbox o USING(source_id,source_digest) WHERE o.status IN ('done','skipped','failed') AND o.pruned_at IS NULL AND o.processed_at >= ?\", (term_cutoff,)).fetchone()[0],\n        'expired_gt_7d_unpruned': c.execute(\"SELECT coalesce(sum(length(CAST(s.payload_json AS BLOB))),0) FROM distillation_source_versions s JOIN distillation_outbox o USING(source_id,source_digest) WHERE o.status IN ('done','skipped','failed') AND o.pruned_at IS NULL AND o.processed_at < ?\", (term_cutoff,)).fetchone()[0],\n        'pruned_rows': c.execute(\"SELECT count(*) FROM distillation_outbox WHERE pruned_at IS NOT NULL\").fetchone()[0],\n    }\n    out['protected_non_terminal_payload_bytes'] = c.execute(\"SELECT coalesce(sum(length(CAST(s.payload_json AS BLOB))),0) FROM distillation_source_versions s WHERE EXISTS (SELECT 1 FROM distillation_outbox o WHERE o.source_id=s.source_id AND o.source_digest=s.source_digest AND o.status IN ('pending','leased','retry_wait','dead_letter'))\").fetchone()[0]\n    out['dead_letters'] = {\n        'unresolved_count': c.execute('SELECT count(*) FROM distillation_dead_letters WHERE resolved_at IS NULL').fetchone()[0],\n        'unresolved_bytes': c.execute('SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM distillation_dead_letters WHERE resolved_at IS NULL').fetchone()[0],\n        'resolved_lt_30d_bytes': c.execute('SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM distillation_dead_letters WHERE resolved_at IS NOT NULL AND resolved_at >= ?', (dl_cutoff,)).fetchone()[0],\n        'resolved_gt_30d_bytes': c.execute('SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM distillation_dead_letters WHERE resolved_at IS NOT NULL AND resolved_at < ?', (dl_cutoff,)).fetchone()[0],\n    }\n    if c.execute(\"SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')\").fetchone()[0]:\n        out['allocated_and_payload_bytes'] = c.execute('SELECT type, sum(pgsize), sum(payload) FROM dbstat JOIN sqlite_master USING(name) GROUP BY type').fetchall()\n    if c.execute(\"SELECT 1 FROM sqlite_master WHERE name='distillation_compaction'\").fetchone():\n        out['compaction'] = c.execute('SELECT pruned_bytes, batches, packed_bytes FROM distillation_compaction WHERE singleton=1').fetchone()\n    print(json.dumps(out, sort_keys=True))\n"
+        }
+      }
+    },
+    "paper_performance_orphan_temp": {
+      "files": [
+        "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
+        "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py"
+      ],
+      "measured_facts_from_storage_runs": {
+        "source": "Dev Storage Budget Runs 50606980900..52451286510 (read-only)",
+        "facts": [
+          "Directory /data/runtime/paper-performance reported exactly count=1, bytes=17416364, older_than_seconds=86400 across all 10 runs (2026-12-20..2026-12-29)."
+        ],
+        "not_measured_by_this_task": [
+          "Exact filename, whether the target file exists, whether the file is a regular file or symlink, JSON validity/schema, pending array contents, byte-identity with target, and live binding status in /api/fleet/state."
+        ]
+      },
+      "offline_reproduced_hypotheses": [
+        {
+          "id": "PFR-1",
+          "root_cause": "_cleanup_retired_state_files skipped any retired binding whose real state or outbox file was pre-existing pending or unverifiable before sweeping its temp siblings, so binding_id was missing from removed_retired_ids. reconcile_once then added every retired binding not in removed_retired_ids to excluded_protected_ids, blocking _sweep_inactive_binding_stale_temps from ever inspecting or reclaiming its safe >24h corrupt, empty-pending, or identical .tmp siblings.",
+          "fix": "Added optional protected_retired_ids: Optional[Set[str]] = None to _cleanup_retired_state_files, recording binding_id only when cleanup actually encountered an unverifiable/busy lock, kept temp, post-check mutation, or abort. reconcile_once now excludes retired bindings only when in cleanup_protected_retired_ids (while still protecting all desired, active, and non-retired excluded e.g. paused bindings and leaving real state/outbox files untouched)."
+        },
+        {
+          "id": "PFR-2",
+          "root_cause": "In _sweep_safe_retired_temp_siblings, the is_outbox branch omitted files_byte_identical(temp_path, target) and set cache_target_sig = None, so >24h valid outbox .tmp files byte-identical to an existing real *.lifecycle-outbox.json with non-empty pending or legacy schema were kept indefinitely and cached without target identity invalidation. Follow-up review caught a data-loss path when byte-identical cleanup ran on unsupported schema or missing/non-list pending shapes: temp cleanup removed the .tmp, then _snapshot_retired_file_state treated missing pending as clean and retired cleanup unlinked the real outbox.",
+          "fix": "Set cache_target_sig = target_sig for all targets and restricted outbox byte-identical reclaim to allow_outbox_identical=True AND valid paper_lifecycle_telemetry_outbox.v1 schema AND no duplicate top-level keys AND O(1)-RAM streaming _outbox_has_list_pending(temp_path, expected_sig=temp_sig) verification AND existing regular target byte-identity. Hardened _snapshot_retired_file_state to fail closed as 'unverifiable' on lone surrogates, unsupported schema_version, missing/non-list pending (or extra keys on schema-less legacy outbox fixtures), and missing/non-list pending_fill_publications or invalid pending_performance_pair on state files; passed explicit expected_schema_version in _cleanup_retired_state_files and disabled allow_outbox_identical=False during retired-file deletion sweep."
+        },
+        {
+          "id": "PFR-17MB-OFFLINE-PROOF",
+          "proof": "test_retired_17416364b_outbox_temp_identical_removed_and_differing_or_unreadable_kept and test_reconcile_once_preserves_unknown_schema_and_unverifiable_pending_outbox_with_controls deterministically verify exact 17,416,364 B and full reconcile_once retired *.lifecycle-outbox.json .tmp files (>24h): byte-identical valid v1 pending temp is removed (real outbox kept byte-for-byte), differing non-empty-pending temp is kept, unreadable lone-surrogate temp is kept, unknown-schema / missing-pending / non-list-pending / schema-less-extra-key outboxes preserve BOTH real and .tmp byte-for-byte, and empty v1 control removes both cleanly."
+        }
+      ],
+      "post_deploy_read_only_classification_probe": {
+        "interpretation_rule": "Persistence after deploy does NOT prove intentional protection by itself: it cannot distinguish differing pending events, unreadable JSON, absent target, active/paused binding, unrecognized filename, or a missed sweep/contention/fence abort. Run this read-only probe (zero writes, zero deletions) and cross-check read-only GET /api/fleet/state to distinguish active/paused protection from a genuine missed sweep.",
+        "instructions": "Run read-only inside the hosted paper-fleet-reconciler container via python3 -B - /data/runtime/paper-performance with read_only_python on stdin (O(1)-RAM streaming using services.foundation.reliable_delivery helpers).",
+        "read_only_python": "import codecs, json, os, re, stat, sys, time\nfrom pathlib import Path\nfrom services.foundation.reliable_delivery import ORPHAN_STALE_TEMP_MIN_AGE_SECONDS, _fd_stat_unchanged, _open_regular_readonly, extract_stale_temp_target, files_byte_identical, inspect_json_object_file\nRETIRED_RE = re.compile(r'^[A-Za-z0-9._-]+-[0-9a-f]{12}\\.json(?:\\.lifecycle-outbox\\.json(?:\\.member-books\\.json)?)?$')\ndef _outbox_has_list_pending(path):\n    opened = _open_regular_readonly(path)\n    if opened is None:\n        return False\n    fd, finfo = opened\n    try:\n        dec = codecs.getincrementaldecoder('utf-8')(errors='strict')\n        depth = 0; in_str = escaped = expect_key = cap = key_too_long = expect_colon = expect_val = False\n        key_buf = []; key_len = 0; current_key = None\n        while True:\n            raw = os.read(fd, 65536)\n            for ch in dec.decode(raw, final=not raw):\n                if in_str:\n                    if cap and not key_too_long:\n                        key_len += 1\n                        if key_len <= 16384:\n                            key_buf.append(ch)\n                        else:\n                            key_too_long = True; key_buf.clear()\n                    if escaped:\n                        escaped = False\n                    elif ch == '\\\\':\n                        escaped = True\n                    elif ch == '\"':\n                        in_str = False\n                        if cap:\n                            cap = False\n                            current_key = None if key_too_long else json.loads(''.join(key_buf))\n                            key_buf.clear(); key_len = 0; key_too_long = False; expect_colon = True\n                    continue\n                if expect_val:\n                    if ch in ' \\t\\r\\n':\n                        continue\n                    return ch == '[' and _fd_stat_unchanged(fd, finfo)\n                if expect_colon:\n                    if ch in ' \\t\\r\\n':\n                        continue\n                    if ch != ':':\n                        return False\n                    expect_colon = False\n                    if current_key == 'pending':\n                        expect_val = True\n                    continue\n                if ch in ' \\t\\r\\n':\n                    continue\n                if ch == '\"':\n                    in_str = True\n                    if depth == 1 and expect_key:\n                        cap = True; key_too_long = False; key_buf = ['\"']; key_len = 1; expect_key = False\n                elif ch == '{':\n                    depth += 1\n                    if depth == 1:\n                        expect_key = True\n                elif ch == '[':\n                    depth += 1\n                elif ch in '}]':\n                    depth -= 1\n                    if depth == 0:\n                        return False\n                elif ch == ',' and depth == 1:\n                    expect_key = True; current_key = None\n            if not raw:\n                return False\n    except (OSError, UnicodeDecodeError, ValueError):\n        return False\n    finally:\n        os.close(fd)\nroot = Path(sys.argv[1])\nnow_ns = time.time_ns()\nmin_age_ns = int(ORPHAN_STALE_TEMP_MIN_AGE_SECONDS * 1_000_000_000)\nrows = []\nfor entry in sorted(os.scandir(root), key=lambda e: e.name):\n    if '.tmp' not in entry.name:\n        continue\n    p = Path(entry.path)\n    st = os.lstat(p)\n    is_reg = stat.S_ISREG(st.st_mode)\n    is_sym = stat.S_ISLNK(st.st_mode)\n    age_s = round((now_ns - st.st_mtime_ns) / 1e9, 3)\n    target_name = extract_stale_temp_target(entry.name, RETIRED_RE)\n    is_outbox = bool(target_name and target_name.endswith('.lifecycle-outbox.json'))\n    is_account = entry.name.startswith('paper-account-') or (target_name or '').startswith('paper-account-')\n    tpath = root / target_name if target_name else None\n    t_exists = t_reg = False\n    t_size = None\n    locks = []\n    if tpath is not None:\n        try:\n            tst = os.lstat(tpath)\n            t_exists = True\n            t_reg = stat.S_ISREG(tst.st_mode)\n            t_size = tst.st_size\n        except FileNotFoundError:\n            pass\n        locks = [ln for ln in (f'.{target_name}.lock', f'{target_name}.lock') if os.path.lexists(root / ln)]\n    temp_insp = inspect_json_object_file(p, inspect_outbox_pending=is_outbox) if is_reg else None\n    target_insp = inspect_json_object_file(tpath, inspect_outbox_pending=is_outbox) if (tpath and t_reg) else None\n    temp_pending_is_list = _outbox_has_list_pending(p) if (is_reg and is_outbox and temp_insp['status'] == 'valid') else None\n    identical = bool(is_reg and tpath and t_reg and files_byte_identical(p, tpath))\n    if not is_reg or is_sym:\n        cls = 'non_regular_entry'\n    elif (now_ns - st.st_mtime_ns) <= min_age_ns:\n        cls = 'recent_under_24h'\n    elif target_name is None or is_account:\n        cls = 'unrecognized_or_account_filename'\n    elif temp_insp['status'] == 'invalid':\n        cls = 'reclaimable_corrupt_missed_sweep'\n    elif temp_insp['status'] != 'valid':\n        cls = 'protected_unreadable_json'\n    elif is_outbox and (temp_insp['schema_version'] != 'paper_lifecycle_telemetry_outbox.v1' or temp_insp['has_duplicate_keys'] or not temp_pending_is_list):\n        cls = 'protected_unsupported_schema_or_unverifiable_outbox'\n    elif is_outbox and temp_insp['pending_empty'] is True:\n        cls = 'reclaimable_empty_pending_outbox_missed_sweep'\n    elif identical:\n        cls = 'reclaimable_byte_identical_missed_sweep'\n    elif is_outbox:\n        cls = 'protected_differing_pending_or_schema_outbox_with_target' if t_reg else 'protected_non_empty_outbox_absent_target'\n    else:\n        cls = 'protected_differing_or_absent_target_non_outbox'\n    rows.append({'name': entry.name, 'size_bytes': st.st_size, 'age_seconds': age_s, 'is_regular': is_reg, 'is_symlink': is_sym, 'extracted_target': target_name, 'is_outbox_target': is_outbox, 'is_paper_account': is_account, 'target_exists': t_exists, 'target_is_regular': t_reg, 'target_size_bytes': t_size, 'temp_inspection': temp_insp, 'temp_pending_is_list': temp_pending_is_list, 'target_inspection': target_insp, 'byte_identical_to_target': identical, 'lock_files_present': locks, 'classification': cls})\nprint(json.dumps({'root': str(root), 'count': len(rows), 'files': rows}, sort_keys=True))"
+      }
+    }
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "storage_manifest_touched": false,
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_emitters": 0,
+    "cap_changes": 0,
+    "existing_writers_touched": [
+      {
+        "writer": "services/source_ingestion/distillation_controller.py (run_controller_tick / _maintain_queue)",
+        "cadence": "Existing 60 s controller tick (up to 1440 passes/day); 0 new schedules.",
+        "size_and_count": "1 existing SQLite DB (/data/source-ingest/distill_job_queue.jsonl) + transient -wal/-shm sidecars. New _MAINTENANCE_DEFERRED dict is process-local in-memory only (bounded by queue path count).",
+        "growth_per_day": "Unchanged; observed +4,569,932 B/day in Run 52451286510 (existing daily growth budget 50,000,000 B).",
+        "cap": "Unchanged QUEUE_CAP_BYTES = 100,000,000 B, PRUNE_BATCH = 500/tick, terminal 7d, DLQ 30d.",
+        "cleanup": "Existing prune + VACUUM + TRUNCATE checkpoint, protected by a 20.0 s work_deadline tail reservation when vacuum_due, _checkpoint_due, or _prune_due is true, and serviced before worker.catch_up on ticks where durable vacuum_due/_checkpoint_due is already true or the prior tick deferred maintenance while _prune_due is true."
+      },
+      {
+        "writer": "services/paper_fleet_reconciler/paper_fleet_reconciler.py (reconcile_once / _cleanup_retired_state_files / _sweep_safe_retired_temp_siblings)",
+        "cadence": "Existing once-per-leadership-epoch inactive sweep and per-cycle retired cleanup; 0 new schedules.",
+        "size_and_count": "0 new files/inodes; in-memory _kept_retired_temp_cache remains capped at 1024 entries (now storing target_sig for outbox entries too, fixed 6-tuple).",
+        "growth_per_day": "0 B/day net (only reclaims safe >24h corrupt, empty-pending, or byte-identical regular temp siblings).",
+        "cap": "Existing unconditional 86400 s age gate, content validation, atomic_write_guard, leader fence, and _kept_retired_temp_cache max 1024 entries.",
+        "cleanup": "Never touches real state/outbox files during inactive sweep, never touches paused/desired/active bindings, and preserves differing-pending, recent, and unreadable temps."
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "distill-job-queue-packed-floor-attribution",
+      "register_class": "RC3 WP3.1 L1812",
+      "owner": "source_ingestion / distillation owner",
+      "summary": "Hosted distill_job_queue.jsonl oscillated between 459.7 MB and 512.3 MB across 5 single-file reports (490,524,672 B, +4,569,932 B/day in Run 52451286510), indicating a packed floor above the 100 MB cap even after #9110 VACUUM + TRUNCATE. After deploy, run diagnoses_and_fixes.distill_job_queue.hosted_packed_floor_analysis.read_only_attribution_probe to separate unexpired <7d terminal rows, >7d unpruned rows, protected non-terminal work, and permanent deduplication floor before any retention or cap decision."
+    },
+    {
+      "id": "paper-performance-17mb-orphan-temp-classification",
+      "register_class": "RC3 WP3.1 L1801",
+      "owner": "paper-performance / Human/Ops",
+      "summary": "Only count=1, bytes=17416364, age>86400s is measured from storage reports. After deploying PFR-1 and PFR-2, persistence alone does not prove intentional protection; run diagnoses_and_fixes.paper_performance_orphan_temp.post_deploy_read_only_classification_probe and cross-check read-only GET /api/fleet/state to distinguish differing pending, unreadable JSON, absent target, active/paused binding, unrecognized filename, or a missed sweep before any operator-gated disposition."
+    }
+  ],
+  "validation": {
+    "status": "passed",
+    "commands": [
+      {
+        "name": "Distillation queue lifetime suite (incl. reservation, no-pre-prune, protected-only, and non-aligned 8s/25s regressions)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py --tb=short",
+        "exit_code": 0,
+        "result": "38 passed in 299.01s (0:04:59)"
+      },
+      {
+        "name": "Distillation controller suite",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py --tb=short",
+        "exit_code": 0,
+        "result": "65 passed, 2 warnings in 204.36s (0:03:24)"
+      },
+      {
+        "name": "Paper fleet reconciler suite (incl. 2 retired temp sweep tests, 17,416,364 B proof, and unknown/unverifiable outbox controls)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py --tb=short",
+        "exit_code": 0,
+        "result": "128 passed, 2 skipped, 17 subtests passed in 43.00s"
+      },
+      {
+        "name": "Repo guards",
+        "command": "python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && git diff --check (plus scripts.git.diff_budget)",
+        "exit_code": 0,
+        "result": "check_storage_manifest: passed (406 entries, 4 waivers, 0 failures); test inventory ok; test wall-clock check: ok; diff_budget totals production +334 net (378/-44), test +1257, docs/evidence +313, violations=[]; diff --check clean"
+      },
+      {
+        "name": "CI selector unit tests",
+        "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_component_boundary",
+        "exit_code": 0,
+        "result": "Ran 43 tests in 29.015s OK"
+      },
+      {
+        "name": "Embedded read-only SQLite attribution probe smoke test",
+        "command": "python3 -B - <temp>/distill_job_queue.jsonl (read_only_python from this manifest)",
+        "exit_code": 0,
+        "result": "SQL_PROBE_OK (mode=ro, PRAGMA query_only=ON, 114688 B temp queue; zero DB row writes; SQLite opens -wal/-shm sidecars on unopened WAL DB)"
+      },
+      {
+        "name": "Embedded read-only paper-performance classification probe smoke test",
+        "command": "python3 -B - <temp>/paper-perf (read_only_python from this manifest)",
+        "exit_code": 0,
+        "result": "PFR_PROBE_OK (13/13 cases verified incl. unknown schema, v1 missing pending, and v1 non-list pending byte-identical temps -> protected_unsupported_schema_or_unverifiable_outbox; zero directory mutations)"
+      },
+      {
+        "name": "Skipped env-gated items (not counted as passed)",
+        "status": "skipped_env_gated",
+        "result": "test_paper_fleet_reconciler.py: 2 skipped (real Redis proof unavailable)"
+      }
+    ]
+  }
+}

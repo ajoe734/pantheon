@@ -356,11 +356,13 @@ def test_isolated_run_deploy_authority_against_capital_app(capital_reader_env, m
     client, module, _ = capital_reader_env
     _seed_pool_and_binding(client, "tenant-alpha")
 
-    # Import deploy authority
-    _rm_dir = str(Path(__file__).resolve().parents[1] / "runtime-manager")
-    if _rm_dir not in sys.path:
-        sys.path.insert(0, _rm_dir)
+    # Load both as service-local modules so pytest isolates their shared
+    # DeployAuthorityError class together across test files.
+    services_dir = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(services_dir / "runtime-manager"))
+    monkeypatch.syspath_prepend(str(services_dir / "deployment"))
     import deploy_authority as deploy_auth
+    import outbox_consumer_worker as worker
 
     rm_token = _token(
         service="runtime-manager",
@@ -411,11 +413,11 @@ def test_isolated_run_deploy_authority_against_capital_app(capital_reader_env, m
 
     # 3. Regression: Invoke full verify_deploy_authorities through the real caller transport
     # (services/deployment/outbox_consumer_worker._fetch_authority_json) against the Capital app.
-    from services.deployment import outbox_consumer_worker as worker
-
     monkeypatch.setenv("PANTHEON_CAPITAL_API_URL", "http://capital:8092")
     monkeypatch.setenv("DEPLOYMENT_API_URL", "http://deployment:8095")
-    monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "deployment-test-token")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_SECRET", "isolated-capital-plan-fixture")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_ISSUER", "isolated-issuer")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_AUDIENCE", "isolated-deployment")
 
     from services.registry.strategy_artifact import (
         BUILTIN_STRATEGY_ARTIFACT_PATHS,

@@ -1,5 +1,7 @@
 """Only synthetic reads. DEV-4's fixture builds the DEV-3 sample in a child process."""
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -497,21 +499,39 @@ def test_collect_reads_fails_closed(raw, fault):
 # ``psycopg.connect`` is the only seam: the ledger store, the Persona HTTP owner port, the directory
 # snapshot and the CLI itself all run for real, in the isolated interpreter the hosted command uses.
 _CLI_WITH_LEDGER = """
-import runpy, sys
-script, root = sys.argv[1:3]
-del sys.argv[1:3]
-sys.path.insert(0, root)
+import os, runpy, sys
+script = sys.argv.pop(1)
 import psycopg
-from services.control_plane.bff.persona_provisioning import ProvisioningRecord
-from services.control_plane.bff.tests.test_persona_directory_ledger_reuse import _SQLDouble
 def row(pid, tenant):
+    from services.control_plane.bff.persona_provisioning import ProvisioningRecord
     return ProvisioningRecord(
         tenant_id=tenant, idempotency_key=pid, request_hash=pid, normalized_name=pid, persona_id=pid,
         request_payload={"name": pid, "tenant_id": tenant, "requested_by": "operator"}, state="succeeded",
         current_step="authoritative_readback", references={}, created_at="2026-11-10T00:00:00Z",
         updated_at="2026-11-10T00:00:00Z")
-psycopg.connect = _SQLDouble([row("ledger-only", "tenant-a"), row("ledger-foreign", "other")]).connect
-sys.path.pop(0)
+def connect(dsn):
+    # Import the BFF double only after the CLI has set up its own import path and data directory.
+    from services.control_plane.bff.tests.test_persona_directory_ledger_reuse import _SQLDouble
+    db = _SQLDouble([row("ledger-only", "tenant-a"), row("ledger-foreign", "other")])
+    conn = db.connect(dsn)
+    cursor = conn.cursor()
+    if os.environ.get("TEST_MISSING_REVISION"):
+        cursor.fetchone = lambda: None
+    execute = cursor.execute
+    def read_only(sql, params=()):
+        if sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
+            pass
+        elif sql.startswith("SELECT revision FROM bff.persona_provisioning_revision WHERE singleton"):
+            assert db.calls[0].endswith("READ ONLY")
+        elif sql.startswith("SELECT ") and " FROM bff.persona_provisioning WHERE tenant_id=%s " in sql:
+            assert db.calls[1].startswith("SELECT revision") and params == ("tenant-a",)
+        else:
+            raise PermissionError("private: only scoped directory reads allowed")
+        execute(sql, params)
+    cursor.execute = read_only
+    conn.cursor = lambda: cursor
+    return conn
+psycopg.connect = connect
 sys.argv[0] = script
 runpy.run_path(script, run_name="__main__")
 """
@@ -519,7 +539,7 @@ runpy.run_path(script, run_name="__main__")
 
 @pytest.fixture
 def owners(raw):
-    """Loopback Research and Persona owners. ``faults`` maps a path to a status or a replacement body."""
+    """Loopback Research and Persona owners with injectable statuses and count headers."""
     fetch, seen = _scoped_fetch(raw)
     faults, tenants = {}, []
 
@@ -535,6 +555,10 @@ def owners(raw):
                 status, headers, body = fetch("https://research.internal" + path,
                                               self.headers["Authorization"].removeprefix("Bearer "),
                                               self.headers["X-Tenant-Id"])
+                if "wrong_total" in faults:
+                    headers["X-Total-Count"] = str(len(body) + 1)
+                if "wrong_tenant" in faults and path == builder.SOURCES["entries"]:
+                    body[0] = dict(body[0], tenant_id="private-other")
             status = faults.get(path, status)
             data = json.dumps(body).encode()
             self.send_response(status)
@@ -556,7 +580,7 @@ def owners(raw):
 def _collect_cli(url, cwd, *, joined=False, ledger=True, **env):
     script = str(Path(builder.__file__).resolve())
     head = [sys.executable, "-I", "-B"]
-    head += ["-c", _CLI_WITH_LEDGER, script, str(Path(script).parents[1])] if ledger else [script]
+    head += ["-c", _CLI_WITH_LEDGER, script] if ledger else [script]
     return subprocess.run(
         head + ["--authorized", "--tenant-id", "tenant-a", "--served-pair", "a" * 40, "b" * 40]
         + (["--collect-url=" + url] if joined else ["--collect-url", url]),
@@ -564,6 +588,155 @@ def _collect_cli(url, cwd, *, joined=False, ledger=True, **env):
         env={"GIT_SHA": "a" * 40, "BFF_DATA_DIR": str(cwd / "bff"), "PANTHEON_PERSONA_API_URL": url,
              "PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND": "postgres",
              "PANTHEON_PERSONA_PROVISIONING_STORE_DSN": "host=127.0.0.1 port=1 connect_timeout=2", **env})
+
+
+@pytest.fixture
+def native_rows(tmp_path):
+    from services.research.experiment_candidate_intake import intake_imitation_candidate
+    from services.research.query_plan import QueryPlanStore
+    from services.research.store import ResearchOrchestratorStore
+
+    tenant = "tenant-a"
+    store = ResearchOrchestratorStore(tmp_path / "research")
+    receipt = intake_imitation_candidate({
+        "candidate_id": "sample", "status": "processed",
+        "dataset_lineage": {"tenant_id": tenant, "persona_ids": ["probe", "test"], "notes": "private"},
+    }, store=store)
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    plans = QueryPlanStore(tmp_path / "plans.json", now=lambda: now)
+    demands = [{"tenant_id": tenant, "demand_id": "private", "status": "open", "mandate": "momentum",
+                "expires_at": (now + timedelta(days=1)).isoformat()}]
+    plan = plans.project_task(plans.refresh(tenant, demands), demands)
+    return store.get_task(receipt.task_id), plan, store.get_run(receipt.run_id)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["rapid_eval", "collector_query_plan"])
+def test_native_task_reduction(native_rows, index):
+    task = native_rows[index]
+    assert "constraints" not in task
+    reduced = builder._research_row(task, task=True, owner="tenant-a")
+    assert reduced["constraints"] == {}
+    for key in ("id", "task_id", "tenant_id", "task_type", "status", "created_at"):
+        assert reduced[key] == task[key]
+    assert "constraints" not in task
+
+
+@pytest.mark.parametrize("index,changes", [
+    (0, {"constraints": None}), (1, {"constraints": []}), (0, {"constraints": ""}),
+    (0, {"task_type": "ordinary"}), (0, {"tenant_id": None}), (1, {"tenant_id": "other"}),
+    (0, {"task_id": "ordinary"}), (0, {"metadata": {"dataset_lineage": {}}}),
+    (1, {"query_plan": None}), (1, {"query_plan": {"tenant_id": "tenant-a"}}),
+    (0, {"latest_run": None}), (1, {"run_count": 0}), (0, {"is_non_real": False}),
+])
+def test_native_task_requires_owner_shape(native_rows, index, changes):
+    with pytest.raises(builder.check.Invalid):
+        builder._research_row({**native_rows[index], **changes}, task=True, owner="tenant-a")
+
+
+def test_conventional_tasks_still_require_constraints(raw):
+    for index in (0, 3):
+        task = raw["tasks"]["body"][index]
+        del task["constraints"]
+        with pytest.raises(builder.check.Invalid, match="tasks.constraints"):
+            builder.build_export(raw, "tenant-a")
+        task["constraints"] = {"data_scope": "test", "tenant_id": "tenant-a"}
+        assert builder._research_row(task, task=True, owner="tenant-a")["constraints"] == task["constraints"]
+
+
+@pytest.fixture
+def mixed_raw(raw, native_rows):
+    rapid, plan, run = native_rows
+    raw["tasks"]["body"].extend([rapid, plan])
+    raw["tasks"].update(total=11, export_total=9)
+    raw["runs"]["body"].append(run)
+    raw["runs"].update(total=5, export_total=4)
+    return raw
+
+
+@pytest.mark.parametrize("index,field", [(1, "status"), (0, "created_at")])
+def test_native_task_missing_required_field(mixed_raw, native_rows, index, field):
+    del native_rows[index][field]
+    with pytest.raises(KeyError, match=field):
+        builder.build_export(mixed_raw, "tenant-a")
+
+
+@pytest.mark.parametrize("index,path,value,error", [
+    (0, "metadata.tenantId", "other", "conflicting_tenant"),
+    (0, "metadata.dataset_lineage.tenant_id", "other", "conflicting_tenant"),
+    (1, "query_plan.tenant_id", "other", "tasks.constraints"),
+    (2, "tenant_id", "other", "ownership"),
+    (2, "metadata.dataset_lineage.tenant_id", "other", "conflicting_tenant"),
+    (2, "metadata.dataset_lineage.persona_ids", ["unknown"], "missing_lineage"),
+    (0, "metadata.dataset_lineage.persona_ids", "test", "persona_ids"),
+    (1, "tenant_id", "other", "tasks.total"),
+])
+def test_native_task_rejects_invalid_capture(mixed_raw, native_rows, index, path, value, error):
+    record = native_rows[index]
+    *parents, key = path.split(".")
+    for parent in parents:
+        record = record[parent]
+    record[key] = value
+    with pytest.raises(builder.check.Invalid, match=error):
+        builder.build_export(mixed_raw, "tenant-a")
+
+
+def test_collect_cli_mixed_native_tasks(owners, mixed_raw, snapshot, tmp_path):
+    from services.control_plane.bff.research.routes.tasks import _scoped_tasks
+
+    url, _, seen, tenants = owners
+    raw = mixed_raw
+    original = deepcopy(raw)
+    work = tmp_path / "cli"
+    work.mkdir()
+    result = _collect_cli(url, work)
+    assert result.returncode == 0, result.stderr
+    assert not list(work.iterdir())
+    assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
+    assert set(tenants) == {"tenant-a"}
+    assert all(s not in result.stdout + result.stderr for s in
+               ("private", "read-token", "artifact_checksum", '"query_plan"', "ledger-foreign"))
+    export = json.loads(result.stdout)
+    full = builder.build_export(raw, "tenant-a")
+    reads = builder.collect_reads("https://research.internal", "read-token", "tenant-a",
+                                  fetch=_scoped_fetch(raw)[0])
+    assert raw == original
+    # The viewer receives the scoped body without the legacy or foreign row.
+    # It must agree with the export using the owner's headers alone.
+    _, headers, body = _scoped_fetch(raw)[0](
+        "https://research.internal" + builder.SOURCES["tasks"], "read-token", "tenant-a")
+    viewer_tasks, excluded_count = _scoped_tasks(body, headers, "tenant-a")
+    assert viewer_tasks == reads["tasks"]["body"]
+    assert excluded_count == export["tasks"]["excluded_unscoped_count"] == 1
+    for section, key, excluded in (("tasks", "task_id", {"unscoped", "external"}),
+                                   ("runs", "run_id", {"outside"})):
+        source = raw[section]
+        assert len(source["body"]) == source["total"] == reads[section]["source_total"]
+        scoped = [r for r in source["body"] if r[key] not in excluded]
+        assert scoped == reads[section]["body"]
+        assert reads[section]["total"] == reads[section]["export_total"] == source["export_total"]
+        rows = export[section]["body"]
+        assert rows == full[section]["body"]
+        assert len(rows) == export[section]["total"] == source["export_total"] == len(scoped)
+        for row, owner in zip(rows, scoped):
+            for field in (key, "task_id", "tenant_id", "created_at", "status"):
+                assert row.get(field) == owner.get(field)
+            if section == "tasks":
+                assert row["constraints"].get("tenant_id") == owner.get("constraints", {}).get("tenant_id")
+    assert export["tasks"]["body"][-2]["metadata"] == export["runs"]["body"][-1]["metadata"] == {
+        "dataset_lineage": {"persona_ids": ["probe", "test"]}}
+    assert {p["persona_id"] for p in export["personas"]["body"]} == {"probe", "test", "ledger-only"}
+    # The extra test-only evaluation is hidden, the plan is counted separately.
+    for page in snapshot["research_pages"]:
+        meta = page["body"]["meta"]
+        meta["hidden_non_real_count"] = meta["surfaces"]["research_tasks"]["hidden_non_real_count"] = 5
+        for level in (meta, meta["surfaces"]["research_tasks"]):
+            level["excluded_unscoped_count"] = excluded_count
+    for page in snapshot["alpha_pages"]:
+        page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 2
+    report = verify_snapshot({**snapshot, **export}, "tenant-a")
+    assert report["passed"], report
+    counts = report["counts"]
+    assert (counts["hidden"], counts["collector_checks"], counts["detail_runs"]) == (5, 2, 2)
 
 
 @pytest.mark.parametrize("joined", [False, True])
@@ -575,12 +748,14 @@ def test_collect_cli_reads_the_real_persona_directory(owners, raw, tmp_path, joi
     # The Persona owner's rows and the durable ledger's, for this tenant only.
     assert {p["persona_id"] for p in out["personas"]["body"]} == {"probe", "test", "ledger-only"}
     assert out["personas"]["total"] == 3
-    assert out["tasks"]["total"] == 7 and out["runs"]["total"] == 3
+    assert out["tasks"]["excluded_unscoped_count"] == 1
+    for name in ("tasks", "runs", "entries"):
+        assert out[name]["total"] == len(out[name]["body"]) == raw[name].get("export_total", raw[name]["total"])
+    assert [path for path, *_ in seen] == [builder.SOURCES[n] for n in ("tasks", "runs", "entries")]
     assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
     assert set(tenants) == {"tenant-a"}
-    assert "private" not in result.stdout and "read-token" not in result.stdout + result.stderr
-    # Either spelling keeps the container's data directory instead of the offline mode's cwd.
-    assert {p.name for p in tmp_path.iterdir()} <= {"bff"}
+    assert all(value not in result.stdout + result.stderr for value in ("private", "read-token", "ledger-foreign"))
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("fault,reason", [
@@ -588,10 +763,14 @@ def test_collect_cli_reads_the_real_persona_directory(owners, raw, tmp_path, joi
     ("persona_unconfigured", "persona_directory_unavailable.PersonaWriteOwnerUnavailable"),
     ("ledger_down", "persona_directory_unavailable.HTTPException|persona_directory_unavailable.OperationalError"),
     ("ledger_in_memory", "persona_directory_not_durable"),
+    ("missing_revision", "persona_directory_unavailable.HTTPException"),
+    ("wrong_image", "image_revision"),
+    ("wrong_total", "tasks.total_header"),
+    ("wrong_tenant", "entries.tenant"),
     ("research_denied", "owner_read_http_403"),
 ])
 def test_collect_cli_names_the_failure_and_prints_no_export(owners, tmp_path, fault, reason):
-    url, faults, _, _ = owners
+    url, faults, seen, tenants = owners
     env = {}
     if fault == "persona_down":
         faults["/api/personas"] = 503
@@ -599,12 +778,21 @@ def test_collect_cli_names_the_failure_and_prints_no_export(owners, tmp_path, fa
         env["PANTHEON_PERSONA_API_URL"] = ""
     elif fault == "ledger_in_memory":
         env["PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND"] = "memory"
+    elif fault == "missing_revision":
+        env["TEST_MISSING_REVISION"] = "1"
+    elif fault == "wrong_image":
+        env["GIT_SHA"] = "c" * 40
+    elif fault in ("wrong_total", "wrong_tenant"):
+        faults[fault] = True
     elif fault == "research_denied":
         faults[builder.SOURCES["runs"]] = 403
     result = _collect_cli(url, tmp_path, ledger=not fault.startswith("ledger"), **env)
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip().splitlines()[-1] in {"invalid owner capture: " + r for r in reason.split("|")}
-    assert "Traceback" not in result.stderr and "read-token" not in result.stderr
+    assert all(value not in result.stderr for value in ("Traceback", "read-token", "private", "ledger-only"))
+    if fault == "wrong_image":
+        assert not seen and not tenants
+    assert not list(tmp_path.iterdir())
 
 
 def _hosted_legacy_parent_raw(snapshot):
@@ -1215,3 +1403,275 @@ def test_three_way_service_read_export_and_verifier_match_on_legacy_unstamped_pa
     zero_report = verify_snapshot(zero_snap, tenant)
     assert not zero_report["passed"]
     assert any("unknown_task" in failure for failure in zero_report["failures"])
+
+
+def _http_message(pairs):
+    message = http.client.HTTPMessage()
+    for key, value in pairs:
+        message.add_header(key, value)
+    return message
+
+
+def _count_rows(count):
+    return [{"task_id": f"mine-{i:02}", "tenant_id": "tenant-dev"} for i in range(count)]
+
+
+@pytest.mark.parametrize("pairs,target,reason_suffix", [
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+      ("X-Excluded-Unscoped-Count", "0")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "25"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "0")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("x-excluded-unscoped-count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("x-excluded-unscoped-count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Total-Count", "25"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Total-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("x-total-count", "24"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Total-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Export-Total-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("x-export-total-count", "27"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Export-Total-Count", "_duplicate"),
+])
+def test_count_header_rejects_duplicate_http_message_declarations(pairs, target, reason_suffix):
+    message = _http_message(pairs)
+    with pytest.raises(builder.check.Invalid) as exc_info:
+        builder._count_header(message, target, "tasks")
+    assert str(exc_info.value) == f"tasks.{target.lower()}{reason_suffix}"
+
+
+@pytest.mark.parametrize("mapping,target", [
+    ({"X-Total-Count": "25", "x-total-count": "25"}, "X-Total-Count"),
+    ({"X-Total-Count": "25", "x-total-count": "24"}, "X-Total-Count"),
+    ({"X-Export-Total-Count": "26", "x-export-total-count": "26"}, "X-Export-Total-Count"),
+    ({"X-Export-Total-Count": "26", "x-export-total-count": "27"}, "X-Export-Total-Count"),
+    ({"X-Excluded-Unscoped-Count": "1", "x-excluded-unscoped-count": "1"}, "X-Excluded-Unscoped-Count"),
+    ({"X-Excluded-Unscoped-Count": "2", "x-excluded-unscoped-count": "1"}, "X-Excluded-Unscoped-Count"),
+])
+def test_count_header_rejects_mixed_case_dict_duplicates(mapping, target):
+    with pytest.raises(builder.check.Invalid) as exc_info:
+        builder._count_header(mapping, target, "tasks")
+    assert str(exc_info.value) == f"tasks.{target.lower()}_duplicate"
+
+
+@pytest.mark.parametrize("bad_value", [
+    "2, 1", "1, 1", "0, 1, 0", "+1", "-1", "-0", "+0",
+    " 1", "1 ", "1_0", "1.0", "\u0662", "\uff12", "",
+    1, True, None, "9" * 5000,
+])
+def test_count_header_enforces_strict_non_negative_ascii_decimal(bad_value):
+    with pytest.raises(builder.check.Invalid) as exc_info:
+        builder._count_header({"X-Excluded-Unscoped-Count": bad_value}, "X-Excluded-Unscoped-Count", "tasks")
+    message = str(exc_info.value)
+    assert message == "tasks.x-excluded-unscoped-count"
+    if isinstance(bad_value, str) and bad_value:
+        assert bad_value not in message
+
+
+def test_collect_reads_rejects_duplicates_on_all_three_sources_without_extra_requests():
+    cases = [
+        ("tasks", [
+            ("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+            ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1"),
+        ], "tasks.x-excluded-unscoped-count_duplicate", 1),
+        ("tasks", [
+            ("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+            ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+            ("X-Excluded-Unscoped-Count", "0"),
+        ], "tasks.x-excluded-unscoped-count_duplicate", 1),
+        ("tasks", [
+            ("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+            ("X-Excluded-Unscoped-Count", "2"),
+        ], "tasks.excluded_unscoped_count", 1),
+        ("runs", [
+            ("X-Total-Count", "0"), ("X-Total-Count", "0"), ("X-Export-Total-Count", "0"),
+        ], "runs.x-total-count_duplicate", 2),
+        ("runs", [
+            ("X-Total-Count", "0"), ("X-Export-Total-Count", "0"), ("x-export-total-count", "1"),
+        ], "runs.x-export-total-count_duplicate", 2),
+        ("entries", [
+            ("X-Total-Count", "0"), ("x-total-count", "0"),
+        ], "entries.x-total-count_duplicate", 3),
+    ]
+    for failing_source, bad_pairs, expected_err, expected_calls in cases:
+        seen = []
+
+        def fetch(url, token, tenant):
+            del token, tenant
+            path = url[len("https://research.internal"):]
+            seen.append(path)
+            if path == builder.SOURCES[failing_source]:
+                rows = _count_rows(25) if failing_source == "tasks" else []
+                return 200, _http_message(bad_pairs), rows
+            if path == builder.SOURCES["tasks"]:
+                return 200, _http_message([
+                    ("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1"),
+                ]), _count_rows(25)
+            return 200, _http_message([
+                ("X-Total-Count", "0"), ("X-Export-Total-Count", "0"),
+            ]), []
+
+        with pytest.raises(builder.check.Invalid) as exc_info:
+            builder.collect_reads("https://research.internal", "read-token", "tenant-dev", fetch=fetch)
+        assert str(exc_info.value) == expected_err
+        assert len(seen) == expected_calls
+
+
+@pytest.mark.parametrize("task_count,export_total,excluded", [
+    (25, 26, 1),
+    (25, 25, 0),
+    (0, 0, 0),
+])
+def test_two_end_wire_agreement_for_valid_single_counts(task_count, export_total, excluded):
+    from services.control_plane.bff.command_adapters import base
+    from services.control_plane.bff.research.routes.tasks import _scoped_tasks
+    from services.research.tests.test_research_orchestrator_http_service import _strict_retry_jwt
+
+    tasks_body = _count_rows(task_count)
+    served_paths = []
+    jwt_token = _strict_retry_jwt(
+        secret="two-end-wire-count-header-secret-0123456789",
+        sub="reader",
+        roles=["viewer"],
+        tenant_id="tenant-dev",
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            served_paths.append(path)
+            if path == builder.SOURCES["tasks"]:
+                data = json.dumps(tasks_body).encode()
+                extra = [
+                    ("Cache-Control", "no-store"),
+                    ("Cache-Control", "private"),
+                    ("X-Custom", "first"),
+                    ("x-custom", "second"),
+                    ("X-Total-Count", str(task_count)),
+                    ("X-Export-Total-Count", str(export_total)),
+                    ("X-Excluded-Unscoped-Count", str(excluded)),
+                ]
+            else:
+                data = b"[]"
+                extra = [("X-Total-Count", "0"), ("X-Export-Total-Count", "0")]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in extra:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        reads = builder.collect_reads(base_url, jwt_token, "tenant-dev", fetch=builder._http_get)
+        assert reads["tasks"]["total"] == task_count
+        assert reads["tasks"]["source_total"] == export_total
+        assert reads["tasks"]["excluded_unscoped_count"] == excluded
+        assert len(served_paths) == 3
+
+        served_paths.clear()
+        status, headers, body = base.http_request_json_with_headers(
+            base_url + builder.SOURCES["tasks"],
+            auth_token=jwt_token,
+            tenant_id="tenant-dev",
+        )
+        assert status == 200 and len(served_paths) == 1
+        scoped, viewer_excluded = _scoped_tasks(body, headers, "tenant-dev")
+        assert len(scoped) == reads["tasks"]["total"] == task_count
+        assert viewer_excluded == reads["tasks"]["excluded_unscoped_count"] == excluded
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("bad_pairs,target_lower", [
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1")],
+     "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+      ("X-Excluded-Unscoped-Count", "0")],
+     "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("x-excluded-unscoped-count", "1")],
+     "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Total-Count", "25"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "x-total-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("x-export-total-count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "x-export-total-count"),
+])
+def test_two_end_wire_rejection_for_duplicate_count_headers(bad_pairs, target_lower):
+    from services.control_plane.bff.command_adapters import base
+    from services.research.tests.test_research_orchestrator_http_service import _strict_retry_jwt
+
+    tasks_body = _count_rows(25)
+    served_paths = []
+    jwt_token = _strict_retry_jwt(
+        secret="two-end-wire-count-header-secret-0123456789",
+        sub="reader",
+        roles=["viewer"],
+        tenant_id="tenant-dev",
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            served_paths.append(self.path.split("?")[0])
+            data = json.dumps(tasks_body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in bad_pairs:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(builder.check.Invalid) as export_exc:
+            builder.collect_reads(base_url, jwt_token, "tenant-dev", fetch=builder._http_get)
+        assert str(export_exc.value) == f"tasks.{target_lower}_duplicate"
+        assert served_paths == [builder.SOURCES["tasks"]]
+
+        served_paths.clear()
+        with pytest.raises(ValueError) as bff_exc:
+            base.http_request_json_with_headers(
+                base_url + builder.SOURCES["tasks"],
+                auth_token=jwt_token,
+                tenant_id="tenant-dev",
+            )
+        assert str(bff_exc.value) == f"Duplicate response count header: {target_lower}"
+        assert served_paths == [builder.SOURCES["tasks"]]
+    finally:
+        server.shutdown()
+        server.server_close()

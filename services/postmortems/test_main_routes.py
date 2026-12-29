@@ -360,34 +360,240 @@ def test_get_postmortem_operator_payload():
 # POST /api/postmortems/{id}/status
 # ---------------------------------------------------------------------------
 
-def test_status_draft_to_review():
+def _create_tenant_pm(tenant: str = "tenant-a") -> None:
     _seed_incident()
-    client.post("/api/postmortems", json=_PM_PAYLOAD)
-    r = client.post(f"/api/postmortems/{_PM_ID}/status", json={"status": "review"})
-    assert r.status_code == 200
-    assert r.json()["status"] == "review"
+    created = client.post("/api/postmortems", json=_PM_PAYLOAD, headers=_tenant_headers(tenant, ("operator",)))
+    assert created.status_code == 201, created.text
 
 
-def test_status_to_published_sets_published_at():
-    _seed_incident()
-    client.post("/api/postmortems", json=_PM_PAYLOAD)
-    r = client.post(f"/api/postmortems/{_PM_ID}/status", json={"status": "published"})
-    assert r.status_code == 200
-    body = r.json()
+def _set_status(status: str, roles=("approver",), tenant: str = "tenant-a", headers=None):
+    return client.post(
+        f"/api/postmortems/{_PM_ID}/status",
+        json={"status": status},
+        headers=_tenant_headers(tenant, roles) if headers is None else headers,
+    )
+
+
+def test_status_lifecycle_records_each_verified_actor(strict_auth):
+    _create_tenant_pm()
+    assert _set_status("review", ("operator",)).status_code == 200
+    assert _set_status("approved").status_code == 200
+    published = _set_status("published")
+    assert published.status_code == 200, published.text
+    body = published.json()
     assert body["status"] == "published"
     assert body["published_at"] is not None
+    assert [e["actor"] for e in body["timeline"]] == ["reader"] * 3
+    assert "draft -> review (tenant=tenant-a, roles=operator)" in body["timeline"][0]["description"]
+    assert store.get_postmortem(_PM_ID).timeline == body["timeline"]
+    # Replay is accepted and leaves no new trace.
+    assert _set_status("published").json()["timeline"] == body["timeline"]
 
 
-def test_status_invalid():
-    _seed_incident()
-    client.post("/api/postmortems", json=_PM_PAYLOAD)
-    r = client.post(f"/api/postmortems/{_PM_ID}/status", json={"status": "invalid"})
-    assert r.status_code == 400
+def test_status_body_cannot_name_the_actor(strict_auth):
+    _create_tenant_pm()
+    r = client.post(
+        f"/api/postmortems/{_PM_ID}/status",
+        json={"status": "review", "actor_id": "someone-else", "tenant_id": "tenant-b"},
+        headers=_tenant_headers("tenant-a", ("operator",)),
+    )
+    assert r.status_code == 200
+    assert r.json()["tenant_id"] == "tenant-a"
+    assert r.json()["timeline"][0]["actor"] == "reader"
 
 
-def test_status_404():
-    r = client.post("/api/postmortems/pm-missing/status", json={"status": "review"})
-    assert r.status_code == 404
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-Tenant-Id": "tenant-a"},
+        {"Authorization": "Bearer someone:admin", "X-Tenant-Id": "tenant-a"},
+        {"Authorization": "Bearer nope.bad.sig", "X-Tenant-Id": "tenant-a"},
+    ],
+)
+def test_status_rejects_unauthenticated(strict_auth, monkeypatch, headers):
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    _create_tenant_pm()
+    assert _set_status("review", headers=headers).status_code == 401
+    assert store.get_postmortem(_PM_ID).status == "draft"
+
+
+def test_status_rejects_unsigned_token_in_permissive_mode(strict_auth, monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_AUTH_MODE", "permissive")
+    _create_tenant_pm()
+    headers = {"Authorization": "Bearer someone:admin", "X-Tenant-Id": "tenant-a"}
+    assert _set_status("review", headers=headers).status_code == 403
+    assert store.get_postmortem(_PM_ID).status == "draft"
+
+
+@pytest.mark.parametrize(
+    "current,target,role",
+    [
+        ("draft", "review", "viewer"),
+        ("draft", "review", "reviewer"),
+        ("draft", "review", "runtime_writer"),
+        ("review", "approved", "operator"),
+        ("review", "approved", "service"),
+        ("approved", "published", "operator"),
+        ("published", "published", "operator"),
+    ],
+)
+def test_status_rejects_wrong_role(strict_auth, current, target, role):
+    _create_tenant_pm()
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), status=current)
+    assert _set_status(target, (role,)).status_code == 403
+    assert store.get_postmortem(_PM_ID).status == current
+
+
+def _claim_headers(**claims):
+    import time
+
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"tenant_id": "tenant-a", "iat": now, "exp": now + 3600, "iss": "pm-test", "aud": "pm-test", **claims},
+        secret=_TENANT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-a"}
+
+
+@pytest.mark.parametrize("current,target", [("draft", "review"), ("review", "approved"), ("approved", "published")])
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"roles": ["approver"]},
+        {"roles": ["approver"], "sub": ""},
+        {"roles": ["approver"], "sub": "   "},
+        {"roles": ["approver"], "sub": "   ", "actor_id": "second-name"},
+        {"roles": ["approver"], "sub": 7},
+        {"roles": ["approver"], "sub": "x" * 257},
+        {"sub": "nameless-role"},
+        {"sub": "empty-role", "roles": []},
+        {"sub": "blank-role", "roles": "  "},
+    ],
+)
+def test_status_never_defaults_identity_or_role(strict_auth, monkeypatch, current, target, claims):
+    _create_tenant_pm()
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), status=current)
+    before = store.get_postmortem(_PM_ID).to_dict()
+    delivery = []
+    monkeypatch.setattr(
+        "services.postmortems.main._prepare_evolution_delivery", lambda *args: delivery.append(args)
+    )
+
+    response = _set_status(target, headers=_claim_headers(**claims))
+
+    assert response.status_code == 403, response.text
+    assert store.get_postmortem(_PM_ID).to_dict() == before
+    assert delivery == []  # no outbox intent
+
+
+def test_status_accepts_alternate_identity_and_role_claims(strict_auth):
+    _create_tenant_pm()
+    response = _set_status("review", headers=_claim_headers(actor_id="named-by-actor-id", role="operator"))
+    assert response.status_code == 200, response.text
+    assert response.json()["timeline"][0]["actor"] == "named-by-actor-id"
+
+
+def test_status_rejects_cross_tenant_and_unstamped_records(strict_auth):
+    _create_tenant_pm("tenant-a")
+    assert _set_status("review", tenant="tenant-b").status_code == 404
+    forged = {**_tenant_headers("tenant-b", ("approver",)), "X-Tenant-Id": "tenant-a"}
+    assert _set_status("review", headers=forged).status_code == 403
+    assert store.get_postmortem(_PM_ID).status == "draft"
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), tenant_id=None)
+    assert _set_status("review").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "current,target",
+    [
+        ("draft", "draft"),
+        ("draft", "approved"),
+        ("draft", "published"),
+        ("review", "published"),
+        ("review", "draft"),
+        ("approved", "review"),
+        ("published", "approved"),
+    ],
+)
+def test_status_rejects_out_of_order_before_preparing_delivery(strict_auth, monkeypatch, current, target):
+    _create_tenant_pm()
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), status=current)
+    prepared = []
+    monkeypatch.setattr(
+        "services.postmortems.main._prepare_evolution_delivery",
+        lambda *args: prepared.append(args),
+    )
+    r = _set_status(target)
+    assert r.status_code == 409, r.text
+    assert store.get_postmortem(_PM_ID).status == current
+    assert prepared == []
+
+
+@pytest.mark.parametrize(
+    "current,target", [("draft", "review"), ("review", "approved"), ("approved", "published")]
+)
+@pytest.mark.parametrize(
+    "change", [{"root_cause": "edited concurrently"}, {"tenant_id": "tenant-b"}]
+)
+def test_status_refuses_record_changed_after_the_tenant_check(
+    strict_auth, monkeypatch, tmp_path, current, target, change
+):
+    from services.foundation.reliable_delivery import ReliableOutboxStore
+    from services.postmortems import main
+
+    # Event ids repeat within a second, so another case's intent would hide this one's.
+    monkeypatch.setattr(main, "outbox_store", ReliableOutboxStore(
+        backend="json", dsn=None, table_name="incident.postmortems_outbox",
+        json_path=tmp_path / "outbox.json", owner_service="postmortem-svc",
+    ))
+    _create_tenant_pm()
+    for step in ("review", "approved"):
+        if current == "draft":
+            break
+        assert _set_status(step).status_code == 200
+        if step == current:
+            break
+    lookup = store.get_incident
+    concurrent: list = []
+
+    def change_then_lookup(incident_id):
+        if not concurrent:
+            record = store.get_postmortem(_PM_ID)
+            edited = replace(record, **change)
+            # Only drafts have a public edit; later states are replaced in place.
+            if current == "draft":
+                store.update_postmortem_draft(edited)
+            else:
+                store._postmortems[_PM_ID] = edited
+            concurrent.append(edited.to_dict())
+        return lookup(incident_id)
+
+    monkeypatch.setattr(store, "get_incident", change_then_lookup)
+    outbox_before = [r.to_dict() for r in main.outbox_store.list_all()]
+
+    response = _set_status(target)
+
+    assert response.status_code == 409, response.text
+    assert "edited concurrently" not in response.text
+    assert store.get_postmortem(_PM_ID).to_dict() == concurrent[0]
+    if target == "published":
+        # EVO-003 stages the intent before the write and leaves a refused one inert.
+        added = [r for r in main.outbox_store.list_all() if r.to_dict() not in outbox_before]
+        assert [r.delivery_ready for r in added] == [False]
+        main.reconcile_postmortems_outbox()
+        assert main.outbox_store.get(added[0].outbox_id).delivery_ready is False
+    else:
+        assert [r.to_dict() for r in main.outbox_store.list_all()] == outbox_before
+
+
+def test_status_invalid(strict_auth):
+    _create_tenant_pm()
+    assert _set_status("invalid").status_code == 400
+
+
+def test_status_404(strict_auth):
+    assert _set_status("review").status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -807,6 +1013,8 @@ class _FakePmOwner:
 
     def select_where(self, where, params=(), *, tail_sql=""):
         self.stats["payload_loads"] = self.stats.get("payload_loads", 0) + len(self.rows)
+        if where == "payload ->> 'incident_id' = %s":
+            return [dict(p) for p in self.rows.values() if p["incident_id"] == params[0]]
         needle = params[0].strip("%").lower()
         return [dict(p) for p in self.rows.values() if needle in str(p).lower()]
 
@@ -981,6 +1189,108 @@ def _seed_tenant_postmortems():
     assert client.post("/api/postmortems", json={**_PM_PAYLOAD, "postmortem_id": "pm-legacy",
                                                  "incident_id": "inc-legacy"}).status_code == 201
     return ids
+
+
+@pytest.mark.parametrize("backend", ["memory", "postgres_projection"])
+@pytest.mark.parametrize("default", [None, "  ", "  configured-tenant  "])
+def test_default_tenant_legacy_reads(strict_auth, monkeypatch, backend, default):
+    from services.incident.test_postmortem_default_tenant_paging import DEFAULT, _records
+    from services.postmortems import main
+
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH")
+    monkeypatch.setenv("PANTHEON_TENANT_ID", DEFAULT)  # No fallback to an unrelated default.
+    if default is None:
+        monkeypatch.delenv("POSTMORTEMS_DEFAULT_TENANT_ID", raising=False)
+    else:
+        monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", default)
+    enabled = bool(default and default.strip())
+    rows = _records()
+    stats = {}
+    if backend == "postgres_projection":
+        reader = _pg_page_store([row.to_dict() for row in rows], stats)
+    else:
+        reader = IncidentStore()
+        reader._postmortems = {row.postmortem_id: row for row in rows}
+    reader._incidents = {row.incident_id: _si_drift(row.incident_id) for row in rows}
+    monkeypatch.setattr(main, "store", reader)
+
+    for tenant, keys in ((DEFAULT, ["legacy", "own"] if enabled else ["own"]), ("other", ["foreign"])):
+        headers = _tenant_headers(tenant)
+        for offset in range(len(keys) + 1):
+            before = stats.get("payload_loads", 0)
+            page = client.get("/api/postmortems", headers=headers, params={
+                "status": "draft", "page_size": 1, "page_token": f"offset:{offset}",
+            })
+            assert page.status_code == 200, page.text
+            body = page.json()
+            assert body["tenant_id"] == page.headers["X-Tenant-Id"] == tenant
+            assert body["total"] == body["page_info"]["total"] == len(keys)
+            assert body["hidden_infrastructure_count"] == len(keys)
+            assert page.headers["X-Total-Count"] == page.headers["X-Hidden-Infrastructure-Count"] == str(len(keys))
+            assert [p["postmortem_id"] for p in body["items"]] == keys[offset:offset + 1]
+            token = str(offset + 1) if offset + 1 < len(keys) else None
+            assert body["next_page_token"] == body["page_info"]["next_page_token"] == token
+            assert page.headers.get("X-Next-Page-Token") == token
+            if backend == "postgres_projection":
+                assert stats["payload_loads"] - before == len(body["items"])
+
+        for query, expected in (
+            ("binding_id=binding", keys),
+            ("status=published", []),
+            ("q=LEGACY", ["legacy"] if "legacy" in keys else []),
+            ("incident_id=inc-legacy-hidden", ["legacy-hidden"] if "legacy" in keys else []),
+            ("include_infrastructure=true", [k + "-hidden" for k in keys] + keys),
+        ):
+            result = client.get("/api/postmortems?" + query, headers=headers)
+            assert result.headers["X-Total-Count"] == str(len(expected))
+            assert [p["postmortem_id"] for p in result.json()] == expected
+
+        for key in ("legacy", "own", "foreign", "blank"):
+            for route in (f"/api/postmortems/{key}", f"/api/postmortems/{key}/operator-payload",
+                          f"/api/incidents/inc-{key}/postmortem"):
+                response = client.get(route, headers=headers)
+                if key in keys:
+                    assert response.status_code == 200
+                    assert response.headers["X-Tenant-Id"] == tenant
+                    assert response.json()["postmortem_id"] == key
+                    assert response.json()["tenant_id"] == (None if key == "legacy" else tenant)
+                elif route.startswith("/api/incidents/"):
+                    assert response.status_code == 200 and response.json() is None
+                else:
+                    assert response.status_code == 404
+
+    assert client.get("/api/postmortems/legacy", headers={"X-Tenant-Id": DEFAULT}).status_code == 401
+    forged = {**_tenant_headers("other"), "X-Tenant-Id": DEFAULT}
+    assert client.get("/api/postmortems/legacy", headers=forged).status_code == 403
+    assert client.post("/api/postmortems/legacy/status", json={"status": "review"},
+                       headers=_tenant_headers(DEFAULT, ("operator",))).status_code == 404
+    assert reader.require_postmortem("legacy").tenant_id is None
+    assert reader.require_postmortem("legacy").status == "draft"
+
+
+def test_legacy_anonymous_mode_never_downgrades_a_bearer(strict_auth, monkeypatch):
+    from services.incident.test_postmortem_default_tenant_paging import DEFAULT, _records
+    from services.postmortems import main
+
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", DEFAULT)
+    payloads = {row.postmortem_id: row.to_dict() for row in _records()}
+    # Both historical encodings occur in JSON projections.
+    assert "tenant_id" not in payloads["legacy"]
+    payloads["legacy-hidden"]["tenant_id"] = None
+    monkeypatch.setattr(main, "store", _pg_page_store(payloads.values(), {}))
+    url = "/api/postmortems?status=draft&page_size=20"
+    for tenant, expected in ((DEFAULT, ["legacy", "own"]), ("other", ["foreign"])):
+        response = client.get(url, headers=_tenant_headers(tenant))
+        assert response.status_code == 200
+        page = response.json()
+        assert page["tenant_id"] == tenant
+        assert [row["postmortem_id"] for row in page["items"]] == expected
+        assert page["total"] == page["hidden_infrastructure_count"] == len(expected)
+
+    forged = {**_tenant_headers("other"), "X-Tenant-Id": DEFAULT}
+    assert client.get(url, headers=forged).status_code == 403
+    assert client.get(url, headers={"Authorization": "Bearer invalid"}).status_code == 401
 
 
 def test_tenant_reads_are_isolated_and_marked(strict_auth):

@@ -27,6 +27,7 @@ from services.execution.lean_runtime.pending_signal_store import (
     binding_queue_key,
 )
 from services.execution.lean_runtime.signal_producer import DecisionSignalProducer
+from services.runtime_auth import resolve_runtime_manager_auth
 from services.trade_journey.hosted_lifecycle_probe import (
     PAPER_GATE_REJECTION_REASONS,
     _atomic_write_json,
@@ -459,7 +460,20 @@ def fetch_active_paper_bindings(
         + "/api/runtime-fleet/desired-state?stage=paper"
     )
     try:
-        payload = http_get_json(url, headers=_headers(token), timeout=10.0)
+        auth = resolve_runtime_manager_auth(token=token, env={
+            **os.environ,
+            "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+            "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+            "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "hosted-lifecycle-stimulus",
+            "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+        })
+        if token is None and (
+            auth.source != "jwt_mint" or not auth.tenant_id
+            or auth.tenant_id == "*" or "," in auth.tenant_id
+        ):
+            raise ValueError("Runtime JWT signing configuration and tenant are required")
+        headers = {**_headers(tenant_id=auth.tenant_id), **auth.headers()}
+        payload = http_get_json(url, headers=headers, timeout=10.0)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise _http_error(
             "runtime_manager_unavailable",
@@ -1186,7 +1200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     code, artifact = execute(
         output=args.output,
         runtime_manager_url=args.runtime_manager_url,
-        runtime_manager_token=os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "").strip() or None,
+        runtime_manager_token=None,
         paper_fleet_reconciler_url=args.paper_fleet_reconciler_url,
         telemetry_url=args.telemetry_url,
         reconciliation_url=args.reconciliation_url,

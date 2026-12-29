@@ -1,0 +1,387 @@
+{
+  "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "scope": "Source verification on current origin/dev plus hosted read-only evidence from Pantheon Nonprod Deploy run 52054260720 attempt 2. No deployment re-triggered, no new persistent writers or recurring jobs, no acceptance-criteria changes, and zero edits to docs/operations/storage-manifest.json.",
+  "base": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+  "implementation_commit": "65db10c677cc2049c2f78dff2835fe64b2ec00f8",
+  "problem_register": "WP2.1/WP2.3 Cross-page Management truth contradictions",
+  "hosted_verification": {
+    "status": "passed_probe_in_deployed_not_accepted_batch",
+    "workflow_run": {
+      "workflow": "nonprod-deploy.yml",
+      "run_id": 52054260720,
+      "attempt": 2,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/52054260720/attempts/2",
+      "job_id": 161010166404,
+      "job_name": "Post-deploy acceptance verdict",
+      "job_url": "https://github.com/ajoe734/pantheon/actions/runs/52054260720/job/161010166404",
+      "job_completed_at": "2026-12-27T08:14:43Z",
+      "verdict_generated_at": "2026-12-27T08:14:39Z"
+    },
+    "artifacts": [
+      {
+        "name": "dev-acceptance-verdict-52054260720-2",
+        "id": 17964271726,
+        "size_bytes": 8973,
+        "digest": "sha256:9d8d2a6fd182c903456e95b146599dc9f20515233afe220a1d2f1a21fb66c3e1",
+        "created_at": "2026-12-27T08:14:40Z"
+      },
+      {
+        "name": "pantheon-cross-repo-release-52054260720-2",
+        "id": 17960778265,
+        "size_bytes": 16871,
+        "digest": "sha256:9a7df20517d42bb48d25be50099f2ce9f624a6a4c5bdf99a4ac3855e03ba4e77",
+        "created_at": "2026-12-27T07:02:44Z"
+      },
+      {
+        "name": "pantheon-dev-steady-restart-52054260720-2",
+        "id": 17958229035,
+        "size_bytes": 6650,
+        "digest": "sha256:3ace85fb3e421b4d37de99c5343eeaec1d555aa5940582e4f0d6f87c12e03c7b",
+        "created_at": "2026-12-27T06:01:16Z"
+      },
+      {
+        "name": "pantheon-dev-deployment-posture-52054260720-2",
+        "id": 17959015084,
+        "size_bytes": 699,
+        "digest": "sha256:0c522505cfe91b8c525b5d20086735cd32925ddf6e260eb5d852f40f2e091770",
+        "created_at": "2026-12-27T05:58:42Z"
+      }
+    ],
+    "served_pair": {
+      "frontend_repo": "ajoe734/execute-plans",
+      "frontend_sha": "c7601590f5f5774d3cbb5b6e527c80c073c69bd3",
+      "frontend_url": "https://app.dev.mvl-cap.tw",
+      "frontend_target": "/var/www/pantheon-dev-fe-releases/20261227T065748Z-c7601590f5f5-gate-52045754972-52071612190-1-1240403-operator-live",
+      "frontend_dist_sha256": "ffe5bd1db9df1024bbf432e0c8504b62532ab58da233ead2ed1e6cbc2b2c3ccb",
+      "frontend_manifest_sha256": "81d7788ce583204706c5f48b406d08729ade7254f385e2cab1cfd13570e245ac",
+      "backend_repo": "ajoe734/pantheon",
+      "backend_sha": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+      "bff_url": "https://api.dev.mvl-cap.tw",
+      "release_candidate_id": "92cd05d65fd66720d028969fcf020c97810322db7fc12a310d90a0fc7377fa94",
+      "observed_pair_id": "e73da0e45798b1c2c3fe63cc7b38bb59c0661724be45e691e78fd3a508d5ab8a",
+      "auth_mode": "strict",
+      "deployment_profile": "operator-live",
+      "agora_compatibility_status": "accepted",
+      "release_controller_outcome": "accepted",
+      "proof_state": "IDENTITY_VERIFIED",
+      "served_verified_at": "2026-12-27T07:01:11.331540Z",
+      "check_deployed_pair_identity": {
+        "status": "passed",
+        "seconds": 1.24
+      },
+      "ancestry_verified": {
+        "pr_9387_merge_in_deployed_bff": "69e42a56e699f8a764cac33bd283de07c9f5077f",
+        "pr_9400_merge_in_deployed_bff": "70f4b924f7698ac5d1c6a6231da7052e2584d620",
+        "diff_deployed_to_origin_dev_on_probe_and_stage_files": "empty"
+      }
+    },
+    "steady_services": {
+      "image_readback_verified": true,
+      "baseline_nonsecret_config_verified": true,
+      "protected_owners_unchanged": true,
+      "candidate_images": {
+        "operator-bff": {
+          "image_id": "sha256:87359e26975a616dc7d2a45a6acc7da83653234a6108f923a7bf30ee0044a1c8",
+          "oci_revision": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc"
+        },
+        "agora-interaction-worker": {
+          "image_id": "sha256:562b0c7d6aa74d07ed12e645350811232f1b8f283ecc10fccf4213bb8d19b8fa",
+          "oci_revision": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc"
+        },
+        "loop-run-projector-scheduler": {
+          "image_id": "sha256:e13a762d893138f924fa28b48be1a37792eda7b060008f9ac18c86b7f7e6247f",
+          "oci_revision": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc"
+        }
+      },
+      "protected_owner_restarts": {
+        "capital": 0,
+        "deployment": 0,
+        "deployment-outbox-consumer": 0,
+        "dev-paper-principal-issuer": 0,
+        "governance": 0,
+        "registry": 0,
+        "runtime-manager": 0
+      },
+      "steady_restart_check": {
+        "sample_gap_seconds": 93,
+        "steady_service_restart_loop": {},
+        "total_containers": 62,
+        "running_services": 59,
+        "total_restarts": 0,
+        "oom_killed": 0,
+        "expected_exited_oneshots": [
+          "source-ingest-controller-migrate",
+          "openclaw-data-init",
+          "minio-init"
+        ]
+      }
+    },
+    "cross_page_probe": {
+      "id": "check:management-cross-page-invariants",
+      "kind": "check",
+      "owner": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+      "status": "passed",
+      "required": true,
+      "seconds": 6.44,
+      "within_15s_budget": true,
+      "failures": [],
+      "warnings": [
+        "fleet",
+        "ranking"
+      ],
+      "detail": ">5s warning: fleet, ranking",
+      "endpointSeconds": {
+        "cockpit": 0.9731,
+        "exposure": 2.9706,
+        "fleet": 5.8364,
+        "incidents_investigating": 1.2236,
+        "incidents_open": 3.9353,
+        "login": 0.5742,
+        "personas": 4.6989,
+        "pulse": 4.5598,
+        "ranking": 5.441,
+        "risk": 2.6477,
+        "strategies": 4.7504
+      },
+      "secret_output_check": "PASS: regex scans of acceptance-verdict.json (bearer=0, jwt=0, client_secret_val=0, viewer_client_id=0) and job 161010166404 logs (bearer=0, jwt=0, client_secret_unmasked=0) confirm zero secret or raw payload output."
+    },
+    "five_invariant_categories": {
+      "1_persona_roster_and_ids": "passed (roster: cockpit, persona-fleet, trading-pulse, quarterly-ranking)",
+      "2_pnl_and_currency_0_05_twd": "passed (pnl_currency, pnl: cockpit, trading-pulse, runtime sum, exposure within 0.05 TWD)",
+      "3_strategy_and_persona_buckets": "passed (strategy_buckets, persona_buckets)",
+      "4_quarterly_ranking_evidence_refs": "passed (ranking_evidence: non-empty string ref_id values)",
+      "5_incidents_risk_latencies_and_secrets": "passed (incidents, risk, all 11 endpointSeconds recorded, warnings=[fleet, ranking], total 6.44s < 15s, zero secrets emitted)"
+    },
+    "deployment_verdict": {
+      "acceptance": "failed",
+      "release_delivery_state": "deployed, not accepted",
+      "non_blocking_no_rollback": true,
+      "counts": {
+        "total": 21,
+        "passed": 17,
+        "failed": 1,
+        "skipped": 3
+      },
+      "unrelated_failure": {
+        "id": "probe:paper-ledger-carry-across-bindings",
+        "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+        "exit_code": 1,
+        "seconds": 4.62,
+        "detail": "{\"status\": \"failed\", \"code\": \"paper_account_ledger_audit_failed\"}"
+      },
+      "skipped_exit_77_probes": [
+        "probe:paper-parked-operator-pause",
+        "probe:persona-member-book-admission",
+        "probe:trade-journey-quantity-adjustment"
+      ],
+      "management_crawl": {
+        "id": "check:management-crawl",
+        "status": "passed",
+        "route_count": 113,
+        "seconds": 300.77
+      }
+    }
+  },
+  "contracts": {
+    "roster": "Cockpit overview today.items vs trading nonarchived fleet vs verified pulse operator_scope and distinct runtime persona IDs vs quarterly-ranking items. Check advertised totals, reject duplicate identities and empty sets. Exclude test provenance using listScope and fleet data_scope. Trading records may lack a regular data_scope classification.",
+    "pnl": "Compare cockpit portfolio_book_summary, pulse summary, sum of pulse runtime telemetry metrics and exposure summary. All must carry TWD. Decimal max minus min must be <= 0.05. Missing totals and missing or conflicting currency fail independently.",
+    "buckets": "Unfiltered strategies page total excludes retired. Check visible_state_counts against sampled rows and available owner counts. /personas has no status histogram. Recount projected state, retired vs active, purpose, scope and fleet lifecycle buckets against page_info and fleet population.",
+    "ranking": "data.evidence_refs may be empty with matching summary count. Require visible evidence on each trading row and nonblank string ref_id on every reference at both levels.",
+    "risk": "Check each radar surface and returned_indicator_count before merging. Require consistent page totals, indicator_count, by_risk_state and derived buckets throughout. Recount distinct indicator IDs and observed states across the complete population.",
+    "limits": "Directory and radar each stop at ten pages of 200 with cycle detection. Fleet, ranking and each incident status require one complete page of up to 200. Partial comparisons fail. Strategies use the first 20 rows and whole-population counts.",
+    "sources": [
+      "services/control-plane/bff/management_read_models/service.py",
+      "services/control-plane/bff/pm12/service.py",
+      "services/control-plane/bff/personas/service.py",
+      "services/control-plane/bff/personas/routes/collection.py",
+      "services/control-plane/bff/personas/fleet_classification.py",
+      "services/control-plane/bff/strategies/routes/collection.py",
+      "services/control-plane/bff/incidents/router.py",
+      "services/control-plane/bff/ports/lifecycle_telemetry_governance.py",
+      "services/control-plane/bff/incidents/service.py"
+    ],
+    "incidents": "Separate GETs for open and investigating send the status filter to the owner before its history limit. Require complete, healthy, status-specific pages with disjoint unique incident IDs. Compare the sum with cockpit runtime_health.groups[incident].details.open_incidents. Verified zero is valid."
+  },
+  "validation": [
+    {
+      "base_commit": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "command": "PANTHEON_PY -m pytest -q scripts/test_probe_management_cross_page_invariants.py --tb=short",
+      "result": "100 passed in 28.40s",
+      "exit": 0
+    },
+    {
+      "base_commit": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "command": "PANTHEON_PY scripts/ci_test_inventory.py check && PANTHEON_PY scripts/check_test_wall_clock.py check",
+      "result": "test inventory ok; test wall-clock check: ok",
+      "exit": 0
+    },
+    {
+      "base_commit": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "command": "PANTHEON_PY -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short",
+      "result": "519 passed, 1 warning in 236.59s",
+      "seconds": 236.59,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q scripts/test_probe_management_cross_page_invariants.py scripts/test_dev_acceptance_stage.py -k 'test_probe_management_cross_page_invariants or cross_page or cli_exit_code or cli_internal_crawl or viewer_login or owner_capture' --tb=short --durations=6",
+      "passed": 115,
+      "deselected": 504,
+      "seconds": 63.61,
+      "exit": 0,
+      "note": "Includes 201-row radar with page-local counts, changing summaries, duplicate IDs, cursor cycle and page cap, disjoint incident reads, direct and wrapped login timeouts, wrapped GET errors, missing/null token, warning-only detail, shared viewer and post-switch failure without rollback."
+    },
+    {
+      "command": "python -m pytest -q scripts/test_acceptance_workflows_truthful.py -k 'acceptance_stage_runs_existing_crawl or pre_switch_gate' --tb=short",
+      "passed": 2,
+      "deselected": 22,
+      "seconds": 1.75,
+      "exit": 0
+    },
+    {
+      "test_commit": "0fb49e09ca5ea24f649030646b8013d8134a09d0",
+      "reason": "PR #9387 job 160724449486 rejected two elapsed-time assertions. Probe and acceptance stage runtime code unchanged since 0675c2ad1b.",
+      "coverage": "Simulated 12 s login timeout and 8 s remaining after a 4 s login. An HTTP barrier requires all ten GETs to arrive before any can finish. Per-reader clocks distinguish 5 s from 5.01 s and 5.1 s. Stage checks the warning without a real sleep. Separate CLI runs below measure elapsed time.",
+      "commands": [
+        "python3 -m pytest -q scripts/test_ci_test_inventory.py",
+        "python3 scripts/ci_test_inventory.py check",
+        "python3 -m pytest -q scripts/test_check_test_wall_clock.py",
+        "python3 scripts/check_test_wall_clock.py check"
+      ],
+      "results": [
+        "29 passed",
+        "test inventory ok",
+        "24 passed",
+        "test wall-clock check: ok"
+      ],
+      "exit": 0
+    },
+    {
+      "experiment": "In-process BFF TestClient with test_cockpit_trading_overview._build_hosted_dev_store and _build_client. Mount create_incident_router and use in-memory DomainIncidentPort.list_incidents with one of the five fixture incidents changed to investigating. Route probe.read_page through TestClient with fixture headers and request radar page_size=100 to exercise its real cursor.",
+      "exit": 0,
+      "observation": "All six GETs returned 200. Radar reconciled 100 + 74 indicators. Separate 4 open and 1 investigating matched cockpit. Exposure summary lacked both currency fields. Existing Starlette TestClient deprecation warning."
+    }
+  ],
+  "offline_timing_method": "Standalone Python CLI against test_probe_management_cross_page_invariants.serve(paged_risk(), delays={'risk_next': seconds}) with fixture ENV and loopback ACCEPTANCE_BFF_URL. Wall clock includes process startup and viewer login. Both radar GETs observed in each run. The fixture supplies the pending exposure currency. The expected timeout returns CLI exit 1 while the stage records failures with exit 0.",
+  "offline_timings": {
+    "normal": {
+      "elapsed_seconds": 1.4374,
+      "risk_second_page_delay_seconds": 0,
+      "cli_exit": 0,
+      "report": {
+        "status": "passed",
+        "failures": [],
+        "warnings": [],
+        "seconds": {
+          "login": 0.1402,
+          "cockpit": 0.4901,
+          "fleet": 0.5433,
+          "pulse": 0.2216,
+          "ranking": 0.5231,
+          "exposure": 0.3556,
+          "strategies": 0.497,
+          "personas": 0.5146,
+          "incidents_open": 0.5162,
+          "incidents_investigating": 0.3849,
+          "risk": 0.6123
+        }
+      }
+    },
+    "slow": {
+      "elapsed_seconds": 6.4177,
+      "risk_second_page_delay_seconds": 5.2,
+      "cli_exit": 0,
+      "report": {
+        "status": "passed",
+        "failures": [],
+        "warnings": [
+          "risk"
+        ],
+        "seconds": {
+          "login": 0.1603,
+          "cockpit": 0.3809,
+          "fleet": 0.4108,
+          "pulse": 0.386,
+          "ranking": 0.5082,
+          "exposure": 0.5278,
+          "strategies": 0.4298,
+          "personas": 0.3476,
+          "incidents_open": 0.4396,
+          "incidents_investigating": 0.3557,
+          "risk": 5.6904
+        }
+      }
+    },
+    "deadline": {
+      "elapsed_seconds": 12.276,
+      "risk_second_page_delay_seconds": 16,
+      "cli_exit": 1,
+      "report": {
+        "status": "failed",
+        "failures": [
+          "risk.timeout",
+          "risk"
+        ],
+        "warnings": [
+          "risk"
+        ],
+        "seconds": {
+          "login": 0.0771,
+          "cockpit": 0.2572,
+          "fleet": 0.188,
+          "pulse": 0.229,
+          "ranking": 0.2533,
+          "exposure": 0.2484,
+          "strategies": 0.1742,
+          "personas": 0.1837,
+          "incidents_open": 0.1259,
+          "incidents_investigating": 0.2145,
+          "risk": 11.9005
+        }
+      }
+    }
+  },
+  "runtime_budget": {
+    "cadence": "Once after verified dev switch in dev_acceptance_stage.py run. No state-mode or scheduled invocation.",
+    "reads": "One viewer exchange shared with crawl on success (crawl may retry failed login). Ten concurrent initial GETs, including one per incident status. Up to nine more directory and nine more radar pages, 28 GETs maximum at 8 MiB each. Shared 12 s probe deadline including login, 10 s stage login socket timeout. Warn above 5 s per endpoint including all its pages.",
+    "hosted_persistent_writers_added": 0,
+    "hosted_bytes_added_per_day": 0,
+    "recurring_jobs_added": 0,
+    "manifest_sync_required": true,
+    "proposed_manifest_entry": {
+      "owner": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+      "kind": "existing GitHub Actions verdict emitter",
+      "pattern": "dev-acceptance-verdict-*/acceptance-verdict.json",
+      "count_and_size": "One additional check per existing dev release verdict, zero new artifacts. Allow 8 KiB per invocation including duplicated failure detail and summary.",
+      "growth_per_day": "0 bytes on hosted. At most 8 KiB times dev release attempts per day in existing runner output.",
+      "bound_proof": "Fixed endpoint, failure and warning labels plus eleven elapsed values including login. _result clips detail to 2000 characters. No response payload, token, client ID or secret in the probe output.",
+      "cleanup": "Existing stage replaces the verdict per run. Existing nonprod-deploy.yml upload expires after 30 days. In-memory reads and token released with the process."
+    }
+  },
+  "manifest_sync_required": true,
+  "residual_findings": [
+    "BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226 merged in PR #9400 (70f4b924f7) and is included in deployed BFF 5f9ac7b7bd98c175c846807ac557bb5977e80bcc; cross-page pnl and pnl_currency passed on hosted dev.",
+    "Hosted advisory >5s latency warnings on run 52054260720 attempt 2: fleet=5.8364s, ranking=5.441s (total probe elapsed 6.44s < 15s).",
+    "Out-of-scope batch verdict failure on run 52054260720 attempt 2: probe:paper-ledger-carry-across-bindings (owner PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202) exited 1 (paper_account_ledger_audit_failed), leaving overall release deployed, not accepted.",
+    "Supplementary non-gating trading-pulse-readonly-qa.json in artifact 17960778265 reported outcome=unproven (exit_code=2, stderr: invalid input: group denominator).",
+    "manifest_sync_required=true: single serialized docs/operations/storage-manifest.json owner to assess proposed entry for existing dev-acceptance-verdict-*/acceptance-verdict.json emitter."
+  ],
+  "handoff": "Hosted read-only evidence from run 52054260720 attempt 2 and full local pytest reruns on origin/dev are recorded. Ready for independent Claude review and required CI. Overall dev release batch remains deployed, not accepted due to unrelated probe:paper-ledger-carry-across-bindings exit_code 1. Serialized manifest owner to assess manifest_sync_required=true entry.",
+  "prior_stage_baseline": {
+    "commit": "dc04be9d07",
+    "command": "python -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short --durations=6",
+    "passed": 514,
+    "seconds": 559.74,
+    "exit": 0,
+    "note": "Before review revisions. Affected cases rerun in the focused suite."
+  },
+  "prior_dev_slice": {
+    "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226-DEV",
+    "pr_number": 9387,
+    "merge_commit": "69e42a56e699f8a764cac33bd283de07c9f5077f",
+    "head_commit": "e6bde98102133d01a754dfabd8b7ae4611739e59",
+    "owner": "Codex",
+    "reviewer": "Antigravity"
+  }
+}

@@ -1866,3 +1866,105 @@ def test_http_pool_cycle_ports_request_regime_model_fit_uses_research_transport(
     out = ports.request_regime_model_fit(PERSONA)
     assert out == {"run_id": "rrun-9", "status": "queued", "replayed": False}
     assert calls == [("POST", "research", "/api/research/regime-models/fit", "t1", {"market": "TW"})]
+
+
+def _requested_families(*, seeds=(), specs=()):
+    """Run the real scorer for one demand and return {object id: match request families}."""
+    from services.control_plane.persona.persona_strategy_discovery import discover_for_demand
+
+    persona = {"persona_id": "p1", "name": "P1", "mandate": "TWSE equity", "strategy_family": "pairs",
+               "lifecycle_state": "research_only", "status": "active", "created_at": "2026-06-10T00:00:00Z",
+               "metadata": {"market_scope": ["TWSE"], "asset_classes": ["equity"],
+                            "holding_periods": ["swing"], "allowed_research_backends": ["qlib"],
+                            "allowed_source_scopes": ["open"], "data_availability_scope": ["ohlcv"]}}
+    found = discover_for_demand(persona, {"tried_families": [], "short_measure": "no_live_members"},
+                                strategy_seeds=seeds, strategy_specs=specs, max_matches=8)
+    rows = PoolAutonomyCycle._match_requests(found["matches"])
+    return {row["matched_object_id"]: row["families"] for row in rows}
+
+
+def _hinted_seed(seed_id, hints, metadata=None):
+    return {"seed_id": seed_id, "hypothesis": "TWSE equity momentum and reversal news", "asset_class": ["equity"],
+            "market_scope": ["TWSE"], "required_data": ["ohlcv"], "feature_hints": hints, "confidence": .6,
+            "holding_period": "swing", "backend_hint": "qlib",
+            "metadata": {"source_license_scope": "open", **(metadata or {})}}
+
+
+def _news_spec(spec_id, hints, **extra):
+    return {"strategy_id": spec_id, "title": "News: momentum fades, reversal and volume in focus",
+            "source_kind": "news_event", "lifecycle_state": "draft",
+            "market_scope": {"venues": ["TWSE"], "asset_classes": ["equity"]},
+            "data_dependencies": [{"ref": "ohlcv"}],
+            "metadata": {"feature_hints": hints, "holding_period": "swing", "backend_hint": "qlib"}, **extra}
+
+
+def test_seed_and_news_spec_without_a_declared_family_use_exact_catalog_feature_hints():
+    families = _requested_families(
+        seeds=[_hinted_seed("seed-hinted", ["Momentum", "2330", "sentiment", "Mean Reversion"])],
+        specs=[_news_spec("spec-hinted", ["volume", "news", "volatility"])])
+    assert families == {"seed-hinted": ["momentum", "reversal"], "spec-hinted": ["volatility", "volume"]}
+
+
+def test_families_are_never_read_from_text_or_from_part_of_a_hint():
+    families = _requested_families(
+        seeds=[_hinted_seed("seed-text", ["trading volume spikes", "momentum_20d", "liquidity"])],
+        specs=[_news_spec("spec-text", [])])
+    assert families == {"seed-text": [], "spec-text": []}
+
+
+@pytest.mark.parametrize("hint", [
+    "非momentum策略", "news sentiment, momentum, not reliable", "momentum, volume", "momentum!", "non-momentum"])
+def test_a_hint_that_only_contains_a_family_name_supplies_none_and_matches_no_family(tmp_path, hint):
+    from services.research.tests import test_template_match_receipts as receipts
+
+    found = _requested_families(seeds=[_hinted_seed("seed-1", [hint])], specs=[_news_spec("spec-1", [hint])])
+    assert found == {"seed-1": [], "spec-1": []}
+
+    search, store, demand, _ = receipts.build(tmp_path, templates=(receipts.MOMENTUM,))
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", found["seed-1"]),
+                             (receipts.M_B, "spec-1", found["spec-1"]))
+    row = search.run(demand)["discovery"]["template_search"]
+    for outcome in (row["match_evaluations"][receipts.M_A], row["match_evaluations"][receipts.M_B]):
+        assert (outcome["status"], outcome["reason"]) == ("no_eligible_template", "match_without_family")
+        assert outcome["attempts"] == []
+    assert all("match_ids" not in attempt for attempt in row["attempts"].values())
+
+
+def test_hint_normalization_is_limited_to_case_outer_space_and_mean_reversion_spellings():
+    families = _requested_families(
+        seeds=[_hinted_seed("seed-1", ["  MOMENTUM ", "mean-reversion"])],
+        specs=[_news_spec("spec-1", ["Mean_Reversion", "Volume"])])
+    assert families == {"seed-1": ["momentum", "reversal"], "spec-1": ["reversal", "volume"]}
+
+
+def test_declared_family_wins_over_feature_hints_and_uses_the_catalog_spelling():
+    families = _requested_families(
+        seeds=[_hinted_seed("seed-declared", ["momentum"], {"strategy_family": "mean_reversion"})],
+        specs=[_news_spec("spec-declared", ["momentum"], strategy_family="carry")])
+    assert families == {"seed-declared": ["reversal"], "spec-declared": ["carry"]}
+
+
+def test_template_family_vocabulary_is_the_time_series_template_catalog():
+    import json
+    from pathlib import Path
+
+    from services.control_plane.persona.persona_strategy_discovery import TEMPLATE_LIBRARIES
+
+    catalog = Path(__file__).resolve().parents[1] / "registry" / "alpha_templates"
+    templates = [t for path in catalog.glob("*.v1.json")
+                 for t in json.loads(path.read_text())["templates"] if t["scope"] == "time_series"]
+    assert {(t["family"], t["origin"]["library"]) for t in templates} == {
+        (family, library) for family, libraries in TEMPLATE_LIBRARIES.items() for library in libraries}
+    assert {t["origin"]["library"] for t in templates if t["family"] == "volume"
+            and any(i["field"] == "volume" and i["dataset"] == "tw_price_volume" for i in t["inputs"])
+            } == set(TEMPLATE_LIBRARIES["volume"])
+
+
+def test_qualified_hint_is_exact_and_subordinate_to_any_declaration():
+    hints = [" TW_PRICE_DAILY.VOLUME "]
+    assert _requested_families(
+        seeds=[_hinted_seed("seed", hints), _hinted_seed("declared", hints, {"family": "mean_reversion"})],
+        specs=[_news_spec("spec", hints), _news_spec("unsupported", hints, strategy_family="carry"),
+               _news_spec("noise", ["tw_price_daily.close", "tw_monthly_revenue.mom", "tw_price_daily.volume_z",
+                                    "other.volume", "tw_price_daily.volume in news", {"field": "volume"}])],
+    ) == {"seed": ["volume"], "declared": ["reversal"], "spec": ["volume"], "unsupported": ["carry"], "noise": []}

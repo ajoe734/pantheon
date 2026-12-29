@@ -29,9 +29,12 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   extractVerifiedHostContext,
+  stdioBrokerConfig,
   stripMetaKey,
 } from "./market_data_mcp.js";
 
+export const RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID = "pantheon-research-worker-gateway-mcp";
+export const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
 export const RESEARCH_AUTHORITY_MCP_SERVER_ID = "pantheon-research-authority-mcp";
 export const RESEARCH_AUTHORITY_MCP_SERVER_VERSION = "1.0.0";
 export const RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -463,6 +466,7 @@ export interface ResearchAuthorityMcpConfig {
   brokerToken: string;
   backtestEnabled: boolean;
   pricingEnabled: boolean;
+  workerMode?: boolean;
   ownerApproved: boolean;
   openclawRunnerPin?: string;
   authorizeTimeoutMs?: number;
@@ -515,9 +519,10 @@ function makeError(
 }
 
 function makeToolErrorResult(payload: Json) {
+  // Omit structuredContent so OpenClaw 2026.7.1 toAgentToolResult + tool_call jsonResult
+  // do not duplicate and pretty-print the payload (~3.3x wire amplification).
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
-    structuredContent: payload,
     isError: true,
   };
 }
@@ -608,11 +613,12 @@ export function createResearchAuthorityMcpServer(
   deps: ResearchAuthorityMcpDeps = {},
 ) {
   const doFetch: ResearchAuthorityFetchLike =
-    deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<ResearchAuthorityFetchLike>);
+    deps.fetchImpl ?? ((url, init) => fetch(url, { ...init, redirect: "error" }) as ReturnType<ResearchAuthorityFetchLike>);
   const brokerUrl = (config.brokerUrl ?? "").trim().replace(/\/+$/, "");
   const brokerToken = (config.brokerToken ?? "").trim();
   const authorizeTimeoutMs = config.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS;
   const callTimeoutMs = config.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+  const serverId = config.workerMode ? RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID : RESEARCH_AUTHORITY_MCP_SERVER_ID;
   const openclawRunnerPin = (config.openclawRunnerPin ?? "openclaw-2026.7.1").trim();
 
   function isToolInvocable(toolName: typeof TOOL_RESEARCH_BACKTEST | typeof TOOL_PRICING_ANALYTICS): {
@@ -672,7 +678,7 @@ export function createResearchAuthorityMcpServer(
   }
 
   async function postBroker(
-    path: "authorize" | "call",
+    path: "research-worker-descriptor" | "call",
     body: Json,
     timeoutMs: number,
   ): Promise<{ status: number; body: Json }> {
@@ -704,6 +710,24 @@ export function createResearchAuthorityMcpServer(
     return { status: response.status, body: payload };
   }
 
+  // The worker transport shares only the signed broker call path. Its catalog
+  // comes from RWG through the authenticated broker, never from a local schema.
+  async function workerDescriptor() {
+    if (!config.workerMode || !config.ownerApproved || !brokerUrl || !brokerToken) return null;
+    try {
+      const reply = await postBroker("research-worker-descriptor", {}, 7000);
+      const tool = reply.body["tool"] as Json | undefined;
+      const meta = tool?.["_meta"] as Json | undefined;
+      if (reply.status !== 200 || tool?.["name"] !== TOOL_QUANT_DIAGNOSTICS ||
+          meta?.["server_id"] !== serverId || meta["invocable"] !== true ||
+          meta["tool_version"] !== "1.0.0" || !tool["inputSchema"] ||
+          meta["schema_digest"] !== computeResearchAuthoritySchemaDigest(tool["inputSchema"] as object)) return null;
+      return { tool, digest: meta["schema_digest"], version: meta["tool_version"] };
+    } catch {
+      return null;
+    }
+  }
+
   async function handleMessage(raw: unknown): Promise<ResearchAuthorityJsonRpcResponse | null> {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return makeError(null, -32600, "Invalid Request");
@@ -723,6 +747,12 @@ export function createResearchAuthorityMcpServer(
       return { jsonrpc: "2.0", id, result: {} };
     }
     if (method === "initialize") {
+      if (config.workerMode) {
+        return { jsonrpc: "2.0", id, result: {
+          protocolVersion: RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: serverId, version: "1.0.0" },
+        } };
+      }
       const bt = isToolInvocable(TOOL_RESEARCH_BACKTEST);
       const pr = isToolInvocable(TOOL_PRICING_ANALYTICS);
       return {
@@ -756,6 +786,10 @@ export function createResearchAuthorityMcpServer(
       };
     }
     if (method === "tools/list") {
+      if (config.workerMode) {
+        const descriptor = await workerDescriptor();
+        return { jsonrpc: "2.0", id, result: { tools: descriptor ? [descriptor.tool] : [] } };
+      }
       const tools: ReturnType<typeof buildDescriptor>[] = [];
       if (isToolInvocable(TOOL_RESEARCH_BACKTEST).invocable) {
         tools.push(buildDescriptor(TOOL_RESEARCH_BACKTEST));
@@ -769,6 +803,11 @@ export function createResearchAuthorityMcpServer(
       const params =
         req.params && typeof req.params === "object" && !Array.isArray(req.params) ? (req.params as Json) : {};
       const rawName = typeof params["name"] === "string" ? params["name"].trim() : "";
+      if (config.workerMode) {
+        const descriptor = rawName === TOOL_QUANT_DIAGNOSTICS ? await workerDescriptor() : null;
+        return descriptor ? { jsonrpc: "2.0", id, result: { tool: descriptor.tool, invocable: true } }
+          : makeError(id, -32602, "tool_not_discovered");
+      }
       const classified = classifyResearchAuthorityToolTarget(rawName);
       if (!classified.ok) {
         return {
@@ -801,7 +840,10 @@ export function createResearchAuthorityMcpServer(
         return makeError(id, -32602, "tools/call requires params object");
       }
       const rawName = typeof params["name"] === "string" ? params["name"].trim() : "";
-      const classified = classifyResearchAuthorityToolTarget(rawName);
+      const worker = config.workerMode && rawName === TOOL_QUANT_DIAGNOSTICS ? await workerDescriptor() : null;
+      if (config.workerMode && !worker) return makeError(id, -32602, "tool_not_discovered");
+      const classified = worker ? { ok: true, canonicalName: TOOL_QUANT_DIAGNOSTICS } as const
+        : classifyResearchAuthorityToolTarget(rawName);
       if (!classified.ok) {
         return {
           jsonrpc: "2.0",
@@ -876,7 +918,8 @@ export function createResearchAuthorityMcpServer(
         }
       }
 
-      const state = isToolInvocable(canonicalName);
+      const state = canonicalName === TOOL_QUANT_DIAGNOSTICS
+        ? { invocable: Boolean(worker), reason: "activation_deferred" } : isToolInvocable(canonicalName);
       if (!state.invocable) {
         return {
           jsonrpc: "2.0",
@@ -906,9 +949,9 @@ export function createResearchAuthorityMcpServer(
       }
       const { agentId, sessionKey, toolCallId } = hostBinding.context;
 
-      const expectedDigest =
+      const expectedDigest = worker ? worker.digest :
         canonicalName === TOOL_RESEARCH_BACKTEST ? RESEARCH_BACKTEST_SCHEMA_DIGEST : PRICING_ANALYTICS_SCHEMA_DIGEST;
-      const expectedVersion =
+      const expectedVersion = worker ? worker.version :
         canonicalName === TOOL_RESEARCH_BACKTEST ? RESEARCH_BACKTEST_TOOL_VERSION : PRICING_ANALYTICS_TOOL_VERSION;
 
       try {
@@ -979,7 +1022,7 @@ export function createResearchAuthorityMcpServer(
             }),
           };
         }
-        if (receipt["server_id"] !== RESEARCH_AUTHORITY_MCP_SERVER_ID) {
+        if (receipt["server_id"] !== serverId) {
           return {
             jsonrpc: "2.0",
             id,
@@ -992,12 +1035,12 @@ export function createResearchAuthorityMcpServer(
           };
         }
 
+        // Omit structuredContent so OpenClaw 2026.7.1 forwards compact single-copy JSON.
         return {
           jsonrpc: "2.0",
           id,
           result: {
             content: [{ type: "text", text: JSON.stringify(toolResult) }],
-            structuredContent: toolResult,
             isError: false,
           },
         };
@@ -1019,7 +1062,7 @@ export function createResearchAuthorityMcpServer(
   }
 
   return {
-    serverId: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+    serverId,
     serverVersion: RESEARCH_AUTHORITY_MCP_SERVER_VERSION,
     protocolVersion: RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION,
     backtestSchemaDigest: RESEARCH_BACKTEST_SCHEMA_DIGEST,
@@ -1210,14 +1253,15 @@ if (isDirectCli && process.argv.includes("--probe")) {
 // Gateway-registered stdio entrypoint: `node dist/src/research_authority_mcp.js --stdio`
 // (PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208). Broker URL/token and activation flags come from the
 // process env; each tool stays unlisted unless its owner flag is on.
-if (isDirectCli && process.argv.includes("--stdio")) {
+if (isDirectCli && (process.argv.includes("--stdio") || process.argv.includes("--worker-stdio"))) {
   const flag = (name: string): boolean => (process.env[name] ?? "").trim().toLowerCase() === "true";
   const server = createResearchAuthorityMcpServer({
-    brokerUrl: (process.env["PERSONA_TOOL_BROKER_URL"] ?? "").trim(),
-    brokerToken: (process.env["PERSONA_TOOL_BROKER_TOKEN"] ?? "").trim(),
+    ...stdioBrokerConfig(process.env),
+    workerMode: process.argv.includes("--worker-stdio"),
     backtestEnabled: flag(ENV_RESEARCH_BACKTEST_ENABLED),
     pricingEnabled: flag(ENV_PRICING_ANALYTICS_ENABLED),
-    ownerApproved: flag("PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED"),
+    ownerApproved: flag("PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED") &&
+      (!process.argv.includes("--worker-stdio") || flag("PERSONA_RESEARCH_WORKER_MCP_ENABLED")),
   });
   void serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
 }

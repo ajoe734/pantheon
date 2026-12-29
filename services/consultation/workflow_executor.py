@@ -51,9 +51,12 @@ from .workflow_state import (
     StaleWorkflowClaim,
     WorkflowClaim,
     WorkflowStateStore,
-    recoverable_kind,
+    REDRIVE_WAIT,
+    redrive_kind,
     REDRIVE_IDEMPOTENT,
     REDRIVE_WRITEBACK,
+    WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX,
+    is_waited_ticket_verification_unavailable,
     recovery_exhausted,
 )
 
@@ -566,6 +569,128 @@ def _dispatch_handoff(
     return str(response.get("consumer_ref") or "configured-handoff-sink")
 
 
+def _wait_request_matches(request: Any, tenant: str, mid: str) -> bool:
+    if not isinstance(request, Mapping):
+        return False
+    status = request.get("status")
+    return (
+        request.get("request_id") == mid
+        and request.get("tenant_id") == tenant
+        and request.get("consultation_type") == "persona_meeting"
+        and status in {"submitted", "assigned", "in_progress", "memo_pending", "published", "failed"}
+        and not request.get("canceled_at")
+        and (status in {"failed", "published"} or not request.get("completed_at"))
+        and ((request.get("metadata") or {}).get("meeting") or {}).get("meeting_id", mid) == mid
+    )
+
+
+def _has_resumed_wait_checkpoint(
+    meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    if not isinstance(meeting, Mapping):
+        return False
+    wait = meeting.get("wait_state")
+    rounds = meeting.get("rounds")
+    round_no = meeting.get("round")
+    return bool(
+        meeting.get("tenant_id") == tenant_id
+        and meeting.get("meeting_id") == meeting_id
+        and round_no in (2, 3)
+        and isinstance(wait, Mapping)
+        and wait.get("meeting_id") == meeting_id
+        and wait.get("resumed_once") is True
+        and wait.get("status") in {"resumed", "timed_out"}
+        and isinstance(wait.get("ticket_id"), str)
+        and wait["ticket_id"].strip()
+        and wait.get("completed_rounds") == [1, 2]
+        and isinstance(rounds, list)
+        and len(rounds) == round_no
+        and all(
+            isinstance(r, Mapping)
+            and r.get("round") == n
+            and isinstance(r.get("positions"), list)
+            and r["positions"]
+            for n, r in enumerate(rounds, 1)
+        )
+    )
+
+
+def _is_continuing_chair_wait(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    return bool(
+        isinstance(request, Mapping)
+        and _has_resumed_wait_checkpoint(meeting, tenant_id, meeting_id)
+        and request.get("status") in {"submitted", "assigned", "in_progress"}
+        and not request.get("completed_at")
+        and meeting.get("status") == "in_round"
+        and not any(meeting.get(k) for k in ("closed_at", "outcome", "action_decision_frozen"))
+        and not (meeting.get("synthesis") or {}).get("outcome")
+        and not (meeting.get("minutes") or {}).get("memo_id")
+    )
+
+
+def _is_frozen_close_chair_wait(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    if not isinstance(request, Mapping) or not _has_resumed_wait_checkpoint(
+        meeting, tenant_id, meeting_id
+    ):
+        return False
+    synthesis = meeting.get("synthesis")
+    synth_outcome = synthesis.get("outcome") if isinstance(synthesis, Mapping) else None
+    return bool(
+        request.get("status") in {"submitted", "assigned", "in_progress", "memo_pending", "published"}
+        and not request.get("completed_at")
+        and meeting.get("status") == "in_round"
+        and meeting.get("action_decision_frozen") is True
+        and bool(synth_outcome)
+        and meeting.get("outcome") in (None, synth_outcome)
+        and not meeting.get("closed_at")
+        and not (meeting.get("minutes") or {}).get("memo_id")
+    )
+
+
+def _is_closed_chair_wait_replay(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    if not isinstance(request, Mapping) or not _has_resumed_wait_checkpoint(
+        meeting, tenant_id, meeting_id
+    ):
+        return False
+    synthesis = meeting.get("synthesis")
+    synth_outcome = synthesis.get("outcome") if isinstance(synthesis, Mapping) else None
+    minutes = meeting.get("minutes")
+    return bool(
+        request.get("status") == "published"
+        and meeting.get("status") == "closed"
+        and meeting.get("action_decision_frozen") is True
+        and bool(meeting.get("closed_at"))
+        and bool(synth_outcome)
+        and meeting.get("outcome") == synth_outcome
+        and isinstance(minutes, Mapping)
+        and bool(minutes.get("memo_id"))
+    )
+
+
+def _wait_checkpoint_eligible(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    from .meetings import is_parked_chair_wait
+
+    if not _wait_request_matches(request, tenant_id, meeting_id):
+        return False
+    if request.get("status") in {"submitted", "assigned", "in_progress", "failed"} and is_parked_chair_wait(
+        meeting, tenant_id, meeting_id
+    ):
+        return True
+    return (
+        _is_continuing_chair_wait(request, meeting, tenant_id, meeting_id)
+        or _is_frozen_close_chair_wait(request, meeting, tenant_id, meeting_id)
+        or _is_closed_chair_wait_replay(request, meeting, tenant_id, meeting_id)
+    )
+
+
 def execute_claim(
     *,
     config: ExecutorConfig,
@@ -581,6 +706,11 @@ def execute_claim(
         raise WorkflowBlocked("ConsultRequest response must be an object")
     if str(request.get("tenant_id") or "") != config.tenant_id:
         raise WorkflowBlocked("ConsultRequest tenant does not match worker tenant")
+
+    if claim.phase == "waiting_for_evidence" and not _wait_request_matches(
+        request, claim.tenant_id, claim.request_id
+    ):
+        raise WorkflowBlocked("parked meeting request no longer eligible")
 
     # A panel or deliberative meeting claim never short-circuits on an acknowledged
     # handoff: memory writeback must also complete idempotently.
@@ -2040,6 +2170,19 @@ def _execute_meeting_claim(
         request.get("trace_id") or _stable_id("trace", config.tenant_id, claim.request_id)
     )
     proxy_store = _HttpMeetingStoreProxy(config, claim.request_id, trace_id)
+    if claim.phase == "waiting_for_evidence":
+        meeting = proxy_store.get_meeting(claim.request_id)
+        # The owner may have persisted resume, Round 3, frozen close, or closed replay just before a crash.
+        if not _wait_checkpoint_eligible(request, meeting, claim.tenant_id, claim.request_id):
+            raise WorkflowBlocked("parked meeting checkpoint no longer eligible")
+        if request.get("status") == "failed":
+            _renew_cb()
+            # The previous release recorded exhaustion on the request. Only the
+            # current fenced redrive may clear that projection on the owner.
+            _api_post(config, f"/api/consult/meetings/{claim.request_id}/sync", {
+                "resume_wait": claim.lease_token,
+            })
+            _EXHAUSTION_RECORDED.discard((claim.tenant_id, claim.request_id))
     try:
         completed_meeting = execute_persona_meeting(
             store=proxy_store,
@@ -2245,16 +2388,36 @@ def _probe_ensure_route(
 
 
 def _record_recovery_exhausted(
-    config: ExecutorConfig, row: Mapping[str, Any]
+    config: ExecutorConfig,
+    row: Mapping[str, Any],
+    *,
+    request: Any = None,
+    meeting: Any = None,
 ) -> None:
     """Name the failure on the request itself so readers stop treating it as pending."""
     request_id = str(row["request_id"])
     key = (config.tenant_id, request_id)
     if key in _EXHAUSTION_RECORDED:
         return
-    request = _api_get(config, f"/api/consult/requests/{request_id}")
-    if isinstance(request, Mapping) and str(request.get("status") or "") not in (
-        "failed", "published", "cancelled"
+    if request is None:
+        try:
+            request = _api_get(config, f"/api/consult/requests/{request_id}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                _EXHAUSTION_RECORDED.add(key)
+                return
+            raise
+    meeting_closed = (
+        isinstance(meeting, Mapping)
+        and (meeting.get("status") == "closed" or bool((meeting.get("minutes") or {}).get("memo_id")))
+    ) or str(row.get("last_error") or "") == "wait_recovery_ineligible:meeting_closed"
+    if (
+        isinstance(request, Mapping)
+        and request.get("tenant_id", config.tenant_id) == config.tenant_id
+        and request.get("request_id", request_id) == request_id
+        and str(request.get("status") or "") not in ("failed", "published", "cancelled")
+        and not request.get("canceled_at")
+        and not meeting_closed
     ):
         reason = str(row.get("last_error") or "")[:300]
         try:
@@ -2282,14 +2445,16 @@ def recover_dead_letters(
     reason class (one persona + one registry read for auth; one adapter ensure
     call for ensure), nothing when there is no recoverable dead letter. An item
     redriven ``AUTO_REDRIVE_MAX_PER_ITEM`` times stays dead_letter with its
-    reason and is named failed on its request.
+    reason and is named failed on its request. Parked waits share that cap
+    and probe at most AUTO_REDRIVE_PER_TICK request/detail pairs per tick.
     """
     summary: dict[str, Any] = {"redriven": [], "exhausted": [], "probe_failed": [], "errors": []}
     rows = state.list_items(tenant_id=config.tenant_id, status="dead_letter")
     candidates: dict[str, list[dict[str, Any]]] = {
         REDRIVE_AUTH: [], REDRIVE_ENSURE: [], REDRIVE_WRITEBACK: [], REDRIVE_IDEMPOTENT: []}
+    waits = []
     for row in rows:
-        kind = recoverable_kind(row.get("last_error"))
+        kind = redrive_kind(row)
         _touch_progress()
         if recovery_exhausted(row):
             try:
@@ -2298,6 +2463,8 @@ def recover_dead_letters(
             except Exception as exc:
                 summary["errors"].append(
                     f"request_id={row['request_id']} exhausted_record={_error_detail(exc)}")
+        elif kind == REDRIVE_WAIT:
+            waits.append(row)
         elif kind is not None:
             candidates[kind].append(row)
     healthy: dict[str, bool] = {}
@@ -2319,6 +2486,99 @@ def recover_dead_letters(
             summary["probe_failed"].append(f"{kind}: {_error_detail(exc)}"[:300])
         _touch_progress()
     budget = AUTO_REDRIVE_PER_TICK
+    if waits:
+        # Probe the actual owner paths before consuming a replay. Rotate so an
+        # invalid/closed row cannot starve later waits or grow a retry queue.
+        for _ in range(min(budget, len(waits))):
+            row = waits[state.wait_probe_offset % len(waits)]
+            state.wait_probe_offset = (state.wait_probe_offset + 1) % len(waits)
+            mid = str(row["request_id"])
+            _touch_progress()
+            request: Any = None
+            meeting: Any = None
+            ineligible_reason: str | None = None
+            try:
+                request = _api_get(config, f"/api/consult/requests/{mid}")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    ineligible_reason = "wait_recovery_ineligible:request_not_found"
+                else:
+                    summary["probe_failed"].append(f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300])
+                    continue
+            except Exception as exc:
+                summary["probe_failed"].append(f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300])
+                continue
+            if ineligible_reason is None and not _wait_request_matches(request, config.tenant_id, mid):
+                ineligible_reason = "wait_recovery_ineligible:request_ineligible"
+            elif ineligible_reason is None:
+                try:
+                    meeting = _api_get(config, f"/api/consult/meetings/{mid}")
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 404:
+                        ineligible_reason = "wait_recovery_ineligible:meeting_not_found"
+                    else:
+                        summary["probe_failed"].append(f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300])
+                        continue
+                except Exception as exc:
+                    summary["probe_failed"].append(f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300])
+                    continue
+                if ineligible_reason is None and not _wait_checkpoint_eligible(
+                    request, meeting, config.tenant_id, mid
+                ):
+                    if isinstance(meeting, Mapping) and (
+                        meeting.get("status") == "closed"
+                        or bool((meeting.get("minutes") or {}).get("memo_id"))
+                    ):
+                        ineligible_reason = "wait_recovery_ineligible:meeting_closed"
+                    else:
+                        ineligible_reason = "wait_recovery_ineligible:checkpoint_ineligible"
+            if ineligible_reason is not None:
+                if state.exhaust_dead_letter(
+                    tenant_id=config.tenant_id,
+                    request_id=mid,
+                    reason=ineligible_reason,
+                    expected_epoch=row["lease_epoch"],
+                ):
+                    try:
+                        _record_recovery_exhausted(
+                            config,
+                            {**row, "last_error": ineligible_reason},
+                            request=request,
+                            meeting=meeting,
+                        )
+                    except Exception as exc:
+                        summary["errors"].append(
+                            f"request_id={mid} exhausted_record={_error_detail(exc)}"
+                        )
+                    summary["exhausted"].append(mid)
+                continue
+            if is_waited_ticket_verification_unavailable(row.get("last_error")):
+                from .meetings import _is_transient_waited_ticket_error, is_parked_chair_wait
+
+                if is_parked_chair_wait(meeting, config.tenant_id, mid):
+                    waited_tid = str((meeting.get("wait_state") or {}).get("ticket_id") or "").strip()
+                    if waited_tid:
+                        from .meeting_outputs import read_same_meeting_waited_ticket
+
+                        try:
+                            waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
+                        except Exception as exc:
+                            summary["probe_failed"].append(
+                                f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300]
+                            )
+                            continue
+                        _touch_progress()
+                        if _is_transient_waited_ticket_error(waited_read):
+                            reason = str((waited_read or {}).get("reason") or "unavailable").strip()
+                            summary["probe_failed"].append(
+                                f"{REDRIVE_WAIT}: {WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX}{reason}"[:300]
+                            )
+                            continue
+            if state.redrive_dead_letter(
+                tenant_id=config.tenant_id, request_id=mid, expected_epoch=row["lease_epoch"],
+            ):
+                summary["redriven"].append(mid)
+                budget -= 1
     for kind, items in candidates.items():
         if not healthy.get(kind):
             continue

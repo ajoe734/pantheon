@@ -152,10 +152,23 @@ def _owner_snapshot(
     signal_store_url: str | None = None,
     now_dt: datetime | None = None,
 ) -> dict:
-    tenant = os.getenv("PANTHEON_TENANT_ID", "default")
+    from services.runtime_auth import resolve_runtime_manager_auth
+
+    tenant = os.getenv("PANTHEON_TENANT_ID", "default").strip()
+    # The reconciler can have operator credentials. Mint only a tenant-scoped viewer JWT.
+    auth = resolve_runtime_manager_auth(env={
+        **os.environ,
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+        "PANTHEON_RUNTIME_MANAGER_ROLES": "viewer",
+        "PANTHEON_RUNTIME_MANAGER_TENANT_ID": tenant,
+        "PANTHEON_RUNTIME_MANAGER_JWT_TTL_SECONDS": "120",
+    })
+    if auth.source != "jwt_mint" or auth.tenant_id != tenant or tenant == "*" or "," in tenant:
+        raise ValueError("Runtime JWT signing configuration and a single tenant are required")
     catalog = _owner_json(
         runtime_manager_url.rstrip("/") + "/api/runtime-bindings",
-        os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "").strip(),
+        auth.current_token(),
         tenant,
     )["bindings"]
     histories = {}

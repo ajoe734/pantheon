@@ -1,0 +1,49 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226",
+  "problem_register": "RC2 WP2.1, docs/operations/problem-register.md line 1346",
+  "reproduction": {
+    "base": "93227ad2b57a1ab9e32d46c002065675db9101b3",
+    "command": "python -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py -k test_collect_cli_reads_the_real_persona_directory --tb=short",
+    "fixture": "Both --collect-url forms run the builder under -I -B via runpy with --authorized, --tenant-id and --served-pair. Loopback Research and Persona HTTP responses and psycopg.connect simulate existing rows for two tenants. SQL outside the original READ ONLY transaction, revision and parameterized directory SELECTs is refused.",
+    "before": "2 failed (exit 1). The cold service store called _bootstrap. The first CREATE SCHEMA was denied, yielding persona_directory_unavailable.PermissionError. A writable connection would also run table, revision row, function and trigger installation.",
+    "after": "2 passed (exit 0). The CLI imports the BFF against an existing working directory and opens the configured Postgres ledger with bootstrap=False. It binds only list_for_directory on the unused service singleton for this standalone snapshot and resets both the slot and selected tenant in finally.",
+    "counts": {
+      "tasks": {
+        "source": 9,
+        "scoped": 7,
+        "excluded_unscoped": 1
+      },
+      "runs": {
+        "source": 4,
+        "scoped": 3
+      },
+      "entries": 3,
+      "personas": {
+        "registry": 2,
+        "ledger_only": 1,
+        "snapshot_total": 3
+      }
+    },
+    "authority": "Same Persona owner client, directory snapshot, tenant filters, snapshot.total and Research header checks. No replacement projection, tenant grants, credential changes, acceptance stage or deployment changes."
+  },
+  "verification": [
+    {
+      "command": "timeout 480 python -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py --tb=short",
+      "result": "129 passed, exit 0. Both collect-url spellings, synthetic GETs, header and snapshot totals, no new data directory, wrong tenant, mismatched image, missing revision, memory backend, owner denial and outages. Failures return no export or raw diagnostic payload."
+    },
+    {
+      "command": "timeout 180 python -m pytest -q -p no:cacheprovider services/control-plane/bff/test_persona_provisioning_store.py services/control-plane/bff/tests/test_persona_directory_ledger_reuse.py -k 'not pg_ledger and not test_postgres_hosted_payloads and not test_postgres_first_start and not test_postgres_each_write and not test_postgres_rollback' --tb=short",
+      "result": "29 passed, 4 real Postgres tests deselected, exit 0. Verified normal BFF bootstrap, schema selection, directory isolation and revision behavior."
+    },
+    {
+      "check": "Additional isolated python -I -B assertions using a sentinel store and a forced snapshot error",
+      "result": "Passed. Invalid tenants rejected before HTTP. An existing service store is left intact. On failure the unused slot and selected tenant are restored."
+    }
+  ],
+  "runtime_budget": "Existing on-demand export only. No new or modified persistent writer, schedule, emitter or storage. No bootstrap or directory creation in the CLI. BFF bootstrap and cache limits unchanged. Added persistent growth 0 bytes/day.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Dev State 51974001451 artifact 17922179917 reports owner_capture_unavailable. That aggregate does not distinguish a transport timeout, nonzero builder exit or rejected output. Local reproduction proves a read-only defect, not the specific hosted cause.",
+    "Coordinator to verify AC1/2/3/4/6 on the same hosted pair. Still needed are the bounded transport result, builder exit status and sanitized failure label if any, or valid section totals for that pair. Local fixtures only. Do not retain raw owner records, credentials or unfiltered stderr."
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "task_id": "FIX-POSTMORTEMS-TENANT-READBACK-AND-EVOLUTION-RECOUNT-20261227",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "phase": "RC4-Security-And-Auth",
+  "scope": "Reconcile the served backend with the two merged fixes and extend regression coverage. This parent changes tests and evidence only.",
+  "implementation": [
+    {
+      "pr": 9446,
+      "merge": "6989c0a2b856315558d7362b1add9707853fb5c7",
+      "role": "IncidentStore and PostgresIncidentStore apply the explicit default-tenant option before counting and slicing. The PostgreSQL reader checks ownership again on payload fetch."
+    },
+    {
+      "pr": 9450,
+      "merge": "37923b429fa8917692eb05afd7869e53f85c70eb",
+      "role": "Verified Postmortems GET handlers pass POSTMORTEMS_DEFAULT_TENANT_ID. Only a matching verified tenant may include unstamped rows. Explicit other tenant stamps stay excluded. Status writes still require a matching stamp."
+    }
+  ],
+  "hosted_investigation": {
+    "probe": "probe:evolution-research-owner-readback",
+    "sources": [
+      {
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/52125219649",
+        "artifact": "acceptance-state-verdict-52125219649-1",
+        "verdict_json_sha256": "985ba00eced550f01bfbd5f2d330d25d6a9c4775b74d3f60df40a3e3be722681",
+        "checkoutRevision": "316aca58246dd67d45c2901569b32506c13e3b14",
+        "probeRevision": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+        "servedPair": {
+          "backendSha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+          "frontendSha": "91e071b93186dc932bc6e6c7d22c42aea69dd845"
+        }
+      },
+      {
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/52212066308",
+        "artifact": "acceptance-state-verdict-52212066308-1",
+        "verdict_json_sha256": "b364ca6bfc399d9e08dea6cfd2faf8d641494ed8d2d05b8b9af03e341b8b48dd",
+        "checkoutRevision": "37923b429fa8917692eb05afd7869e53f85c70eb",
+        "probeRevision": "b9495a9d79554e32246543f343f666227137d889",
+        "servedPair": {
+          "backendSha": "b9495a9d79554e32246543f343f666227137d889",
+          "frontendSha": "66d9aaea3ca81e7ec381db0b97691c37c411e66e"
+        }
+      }
+    ],
+    "both_verdicts": {
+      "AC3": {
+        "counts": {
+          "auto_total": 61,
+          "decisions": 515,
+          "drafts": 0,
+          "proposed": 61
+        },
+        "codes": [
+          "owner_bff_mismatch",
+          "journal_recount_mismatch"
+        ]
+      },
+      "AC4": {
+        "counts": {
+          "drafted": 0,
+          "evaluated": 15,
+          "qualified": 0
+        },
+        "codes": [
+          "owner_bff_mismatch"
+        ]
+      },
+      "AC6": {
+        "counts": {
+          "followup": 0,
+          "programs": 2,
+          "severity1": 0,
+          "unqualified": 0
+        },
+        "codes": [
+          "owner_bff_mismatch"
+        ]
+      }
+    },
+    "diagnosis": "Deployment 52205343501 targeted b9495a9d79. The subsequent state workflow checked out #9450 but ran the served revision. The backend included #9446 and lacked #9450. Its list route passed only tenant_id, leaving the new legacy_default_tenant_id option unset even with a configured default. The signed owner excluded legacy drafts while the anonymous BFF counted them.",
+    "comparison": "git merge-base --is-ancestor succeeded for 6989c0a2b8 -> b9495a9d79 -> 37923b429f -> e1e96b969d. Between the latter probe backend and the tested source, only services/postmortems/main.py changed among the two Incident stores, Postmortems routes, BFF Evolution router/service, recount verifier and state probe.",
+    "attribution": "verify_http compares draft counts and IDs and uses the owner count for the journal recount. A draft count difference also conflicts with the BFF journal. The probe assigns journal_recount_mismatch to AC3 and owner_bff_mismatch to all three items via _own_group. No independent qualification or program link defect was reproduced.",
+    "limits": "Verdict artifacts contain aggregate differences. They cannot establish individual hosted record ownership or a successful read on a backend containing #9450. The dev environment variable was configured as tenant-dev, which alone does not prove the container received it."
+  },
+  "verification": {
+    "test_commit": "e1e96b969d27f9f617b9bdde56cb4bbd533900d2",
+    "setup": [
+      "v=$(mktemp -d)",
+      "export PYTHONDONTWRITEBYTECODE=1 PYTEST_ADDOPTS=\"-p no:cacheprovider\"",
+      "PANTHEON_PY=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$v/venv\" --print-python)",
+      "export POSTMORTEMS_DATA_DIR=\"$(mktemp -d)\" INCIDENT_DATA_DIR=\"$(mktemp -d)\" EVOLUTION_DATA_DIR=\"$(mktemp -d)\""
+    ],
+    "negative_control": {
+      "scope": "Load the exact served Postmortems route module in an isolated process with the current test harness. No hosted data used.",
+      "command": [
+        "d=$(mktemp -d)",
+        "git show b9495a9d79:services/postmortems/main.py > \"$d/main.py\"",
+        "timeout 90 \"$PANTHEON_PY\" - \"$d\" <<'PY'",
+        "import sys, pytest, services.postmortems",
+        "services.postmortems.__path__.insert(0, sys.argv[1])",
+        "raise SystemExit(pytest.main([\"-q\",\"scripts/test_verify_evolution_owner_recount.py::test_scoped_owner_and_legacy_bff_draft_recount\",\"--tb=short\", \"--disable-warnings\"]))",
+        "PY"
+      ],
+      "exit_code": 1,
+      "expected_failure": [
+        "owner_bff_mismatch:postmortem_draft:0!=2",
+        "journal_recount_mismatch:postmortem_draft:bff=2!=recounted=0"
+      ]
+    },
+    "regressions": [
+      "With legacy_anonymous enabled, invalid and contradictory bearer requests fail (401/403). Signed tenants see only allowed rows and hidden counts for absent and null tenant stamps.",
+      "All three journal views use the bounded owner total, exclude hidden infrastructure and count the duplicated proposal once.",
+      "The signed owner and anonymous BFF agree on two legacy drafts with a matching default. A foreign draft remains a mismatch until the BFF is also scoped. With both scoped, the PostgreSQL projection test double returns legacy, own, older across single-row pages and excludes the newer foreign and hidden drafts. AC3, AC4 and AC6 pass locally."
+    ],
+    "batches": [
+      {
+        "command": "timeout 110 \"$PANTHEON_PY\" -m pytest -q services/postmortems/test_main_routes.py::test_legacy_anonymous_mode_never_downgrades_a_bearer services/control-plane/bff/evolution/test_journal_owner_reads.py::test_journal_counts_scoped_drafts_from_owner_total_and_proposals_once scripts/test_verify_evolution_owner_recount.py::test_scoped_owner_and_legacy_bff_draft_recount --tb=short --disable-warnings",
+        "passed": 5,
+        "exit_code": 0,
+        "subset": true
+      },
+      {
+        "command": "timeout 170 \"$PANTHEON_PY\" -m pytest -q services/incident/test_incident.py services/incident/test_postmortem_default_tenant_paging.py scripts/test_evolution_research_owner_readback.py --tb=short --disable-warnings",
+        "exit_code": 124,
+        "result": "Timed out and excluded from pass counts."
+      },
+      {
+        "command": "timeout 540 \"$PANTHEON_PY\" -m pytest -q services/postmortems/test_main_routes.py services/control-plane/bff/evolution/test_journal_owner_reads.py scripts/test_verify_evolution_owner_recount.py --tb=short --disable-warnings",
+        "exit_code": 0,
+        "passed": 277,
+        "warnings": 5
+      },
+      {
+        "command": "timeout 540 \"$PANTHEON_PY\" -m pytest -q services/incident/test_incident.py services/incident/test_postmortem_default_tenant_paging.py scripts/test_evolution_research_owner_readback.py --tb=short --disable-warnings",
+        "exit_code": 0,
+        "passed": 217
+      }
+    ],
+    "total_distinct_passed": 494
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "changed_persistent_writers": 0,
+    "additional_bytes_per_day": 0,
+    "manifest_sync_required": false
+  },
+  "residual_findings": [
+    "The explicit legacy_anonymous BFF upstream read remains unscoped. If foreign drafts exist on a shared instance, a signed owner and anonymous BFF can still disagree. The negative test retains this failure. Migrating legacy callers to verified tenant-bound reads is separate RC4 work."
+  ]
+}

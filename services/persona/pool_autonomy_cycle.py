@@ -457,22 +457,15 @@ class PoolAutonomyCycle:
     @classmethod
     def _match_requests(cls, matches) -> list[dict[str, Any]]:
         """Compact, bounded (<= 8 rows, ~200 B each) research requests for create_research_ticket matches."""
+        from services.control_plane.persona.persona_strategy_discovery import match_request_families
+
         out = []
         for m in matches:
             if (m.get("recommended_action") or {}).get("type") != "create_research_ticket" or not m.get("match_id"):
                 continue
-            meta = m.get("metadata")
-            raw_families = meta.get("declared_strategy_families") if isinstance(meta, Mapping) else None
-            if isinstance(raw_families, str):
-                items: Any = (raw_families,)
-            elif isinstance(raw_families, (list, tuple, set)):
-                items = raw_families
-            else:
-                items = ()
-            families = sorted({item.strip().lower() for item in items if isinstance(item, str) and item.strip()})
             out.append({"match_id": m["match_id"], "matched_object_type": m.get("matched_object_type"),
                         "matched_object_id": m.get("matched_object_id"), "score": m.get("score"),
-                        "families": families[:8]})
+                        "families": match_request_families(m.get("metadata"))})
             if len(out) >= cls.MATCH_REQUEST_LIMIT:
                 break
         return out

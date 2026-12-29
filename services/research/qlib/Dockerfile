@@ -6,7 +6,12 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY services/research/qlib/requirements.txt .
 ARG PANTHEON_INSTALL_UPSTREAM_DEPS=true
-RUN if [ "$PANTHEON_INSTALL_UPSTREAM_DEPS" = "true" ]; then pip install --no-cache-dir -r requirements.txt; fi
+RUN if [ "$PANTHEON_INSTALL_UPSTREAM_DEPS" = "true" ]; then \
+    apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir -r requirements.txt; \
+fi
 COPY services/research/qlib/adapter/ ./adapter/
 COPY services/research/qlib/preflight.py services/research/qlib/worker.py services/research/qlib/smoke_test.py ./
 COPY services/research/qlib/examples/ ./examples/

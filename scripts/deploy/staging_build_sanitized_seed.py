@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -13,8 +14,10 @@ import re
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 if __package__:
@@ -26,13 +29,30 @@ else:
 DEV = "pantheon-dev-20260902"
 VM = "pantheon-dev-deploy"
 VM_ID = "7359126697477292303"
+DEV_SSH_HOST = "35.194.154.62"
 STAGING = "pantheon-stg-20260902"
 ZONE = "asia-east1-b"
 SOURCE = "dev_sanitized_seed"
-PG_IMAGE = "postgres:16-alpine@sha256:6b202572e5a92a4938fa080be515ad270515fc2d4a5850fa4ca10b0bd3efad89"
+# Physical PGDATA must use the same libc and collation as the staging restore.
+PG_IMAGE = "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
 EVENTS = "public.telemetry_events"
 METADATA = "sanitized/snapshot-metadata.json"
 PREFIX = "pantheon-stg-sanitized-seed-"
+BUILDER_VM_METADATA = {
+    "enable-oslogin": "TRUE",
+    "block-project-ssh-keys": "TRUE",
+}
+SSH_KEY_EXPIRE_AFTER = "30m"
+SSH_KEY_TYPES = frozenset({
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+})
+SSH_USER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 Error = sanitizer.SanitizationError
 
 
@@ -42,7 +62,7 @@ def require(ok, reason):
 
 
 def now():
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    return datetime.now(timezone.utc)
 
 
 def canonical(value):
@@ -113,6 +133,14 @@ def arguments(argv):
     parser.add_argument("--output", type=Path, help="new directory for offline fixtures only")
     parser.add_argument("--schema-sha256", help="reviewed normalized Dev schema-only dump digest")
     parser.add_argument("--password-secret", help="staging Postgres Secret Manager name")
+    parser.add_argument("--postgres-image", choices=[PG_IMAGE],
+                        help="assert the live staging image pin without overriding STAGING_POSTGRES_IMAGE")
+    parser.add_argument("--dev-ssh-user",
+                        help="Dev SSH username (must match DEV_DEPLOY_SSH_USER if set)")
+    parser.add_argument("--dev-ssh-key-file", type=Path,
+                        help="existing registered Dev SSH private key file")
+    parser.add_argument("--dev-known-hosts-file", type=Path,
+                        help="pinned OpenSSH known_hosts file for Dev")
     parser.add_argument("--source-environment", choices=[SOURCE], default=SOURCE)
     parser.add_argument("--source-project", choices=[DEV], default=DEV)
     parser.add_argument("--source-host", choices=[VM], default=VM)
@@ -120,7 +148,9 @@ def arguments(argv):
     parser.add_argument("--zone", choices=[ZONE], default=ZONE)
     args = parser.parse_args(argv)
     if args.dry_run:
-        require(args.output and args.schema_sha256 is None and args.password_secret is None,
+        require(args.output and args.schema_sha256 is None and args.password_secret is None
+                and args.postgres_image is None and args.dev_ssh_user is None
+                and args.dev_ssh_key_file is None and args.dev_known_hosts_file is None,
                 "dry-run requires only --output")
     else:
         require(args.output is None and sanitizer.SHA256_PREFIXED_RE.fullmatch(args.schema_sha256 or ""),
@@ -132,7 +162,7 @@ def arguments(argv):
 
 def check_environment():
     for key, expected in (("DEV_GCP_DEPLOY_PROJECT_ID", DEV), ("DEV_VM", VM), ("DEV_ZONE", ZONE),
-                          ("DEV_DEPLOY_SSH_HOST", "35.194.154.62"),
+                          ("DEV_DEPLOY_SSH_HOST", DEV_SSH_HOST),
                           ("STAGING_GCP_PROJECT_ID", STAGING), ("STAGING_GCP_ZONE", ZONE),
                           ("STAGING_POSTGRES_USER", "pantheon_stg"), ("STAGING_POSTGRES_DB", "pantheon_staging"),
                           ("STAGING_POSTGRES_IMAGE", PG_IMAGE)):
@@ -184,22 +214,213 @@ def resource_link(project, kind, name):
     return f"https://www.googleapis.com/compute/v1/projects/{project}/{location}/{kind}/{name}"
 
 
-def ssh(project, host, instance_id, command, data=b""):
+def remote_identity_guard(project, host, instance_id):
     require(str(instance_id).isdecimal(), "missing instance ID")
-    require((project, host, instance_id) == (DEV, VM, VM_ID)
-            or (project == STAGING and re.fullmatch("stg-seed-[0-9a-f]{24}", host)),
-            "unexpected SSH target")
     # Check the GCE identity inside the session too, before using the local
     # Unix socket or formatting a device. No caller-provided DSN or SSH target.
-    guard = f"""
+    return f"""
 set -euo pipefail
 meta() {{ curl --noproxy '*' -fsS --max-time 5 -H 'Metadata-Flavor: Google' "http://169.254.169.254/computeMetadata/v1/$1"; }}
 test "$(meta project/project-id)" = {project}
 test "$(meta instance/name)" = {host}
 test "$(meta instance/id)" = {instance_id}
 """
-    return cloud(project, "compute", "ssh", host, f"--zone={ZONE}", "--tunnel-through-iap",
+
+
+def staging_ssh(host, instance_id, command, data=b""):
+    require(re.fullmatch("stg-seed-[0-9a-f]{24}", host or ""), "unexpected staging SSH target")
+    guard = remote_identity_guard(STAGING, host, instance_id)
+    return cloud(STAGING, "compute", "ssh", host, f"--zone={ZONE}", "--tunnel-through-iap",
+                 f"--ssh-key-expire-after={SSH_KEY_EXPIRE_AFTER}",
                  "--command=bash -c " + shlex.quote(guard + command), data=data, timeout=600)
+
+
+def parse_public_key_blob(text):
+    require(isinstance(text, str) and "\n" not in text and "\r" not in text, "invalid SSH public key")
+    parts = text.strip().split()
+    require(len(parts) >= 2, "invalid SSH public key")
+    key_type, key_blob = parts[0], parts[1]
+    require(key_type in SSH_KEY_TYPES, "unsupported SSH key type")
+    try:
+        decoded = base64.b64decode(key_blob.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raise Error("invalid SSH public key blob") from None
+    require(len(decoded) >= 16, "invalid SSH public key blob")
+    return key_type, key_blob
+
+
+def extract_pinned_known_hosts(raw_text, host=DEV_SSH_HOST):
+    require(isinstance(raw_text, str), "invalid Dev known_hosts")
+    entries = []
+    seen = set()
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        require(not stripped.startswith("@"), "unsupported known_hosts marker")
+        tokens = stripped.split()
+        require(len(tokens) >= 3, "invalid known_hosts entry")
+        patterns = tokens[0].split(",")
+        for pattern in patterns:
+            require(bool(pattern) and "*" not in pattern and "?" not in pattern
+                    and not pattern.startswith("!"),
+                    "wildcard or negated known_hosts entry rejected")
+        if host in patterns:
+            key_type, key_blob = parse_public_key_blob(f"{tokens[1]} {tokens[2]}")
+            canonical_entry = f"{host} {key_type} {key_blob}"
+            if canonical_entry not in seen:
+                seen.add(canonical_entry)
+                entries.append(canonical_entry)
+    require(entries, "missing pinned Dev host key")
+    return entries
+
+
+def parse_iso8601_utc(value):
+    require(isinstance(value, str) and bool(value.strip()), "invalid timestamp")
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise Error("invalid timestamp") from None
+    require(dt.tzinfo is not None, "timestamp must include timezone")
+    return dt.astimezone(timezone.utc)
+
+
+def _require_utc(dt):
+    require(isinstance(dt, datetime) and dt.tzinfo is not None, "timestamp must include timezone")
+    return dt.astimezone(timezone.utc)
+
+
+def _utc_epoch_usec(dt):
+    utc = _require_utc(dt)
+    delta = utc - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _require_regular_path(raw_path, label, *, private=False):
+    require(isinstance(raw_path, str) and bool(raw_path)
+            and "\n" not in raw_path and "\r" not in raw_path and "\x00" not in raw_path,
+            f"invalid {label}")
+    path = Path(raw_path)
+    require(path.is_absolute(), f"{label} must be an absolute path")
+    require(not path.is_symlink(), f"{label} cannot be a symlink")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode), f"{label} must be a regular file")
+    require(info.st_size > 0, f"{label} is empty")
+    if private:
+        require((stat.S_IMODE(info.st_mode) & 0o077) == 0,
+                f"{label} must not be group/world accessible")
+    return path
+
+
+def _read_private_key_bytes(raw_path):
+    text_path = str(raw_path) if isinstance(raw_path, Path) else raw_path
+    require(isinstance(text_path, str) and bool(text_path)
+            and "\n" not in text_path and "\r" not in text_path and "\x00" not in text_path,
+            "invalid Dev SSH key file")
+    path = Path(text_path)
+    require(path.is_absolute(), "Dev SSH key file must be an absolute path")
+    require(not path.is_symlink(), "Dev SSH key file cannot be a symlink")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), "Dev SSH key file must be a regular file")
+        require(info.st_size > 0, "Dev SSH key file is empty")
+        require(info.st_size <= 1024 * 1024, "Dev SSH key file is too large")
+        require((stat.S_IMODE(info.st_mode) & 0o077) == 0,
+                "Dev SSH key file must not be group/world accessible")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= 1024 * 1024, "Dev SSH key file is too large")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    require(len(data) > 0, "Dev SSH key file is empty")
+    return path, data
+
+
+def _write_private_temp_file(directory, name, data):
+    target = Path(directory) / name
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    return target
+
+
+def read_public_key(key_file):
+    env = {"PATH": os.environ.get("PATH", ""), "SSH_ASKPASS_REQUIRE": "never"}
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    out = subprocess.run(
+        ["ssh-keygen", "-y", "-P", "", "-f", str(key_file)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30, env=env,
+    ).stdout
+    try:
+        text = out.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise Error("invalid SSH public key") from None
+    return parse_public_key_blob(text)
+
+
+def resolve_dev_ssh_config(user=None, key_file=None, known_hosts_file=None):
+    env_user = os.environ.get("DEV_DEPLOY_SSH_USER")
+    if user is not None:
+        require(isinstance(user, str) and bool(user), "invalid Dev SSH user")
+    if "DEV_DEPLOY_SSH_USER" in os.environ:
+        require(bool(env_user), "invalid Dev SSH user")
+    if user is not None and env_user is not None:
+        require(user == env_user, "conflicting Dev SSH user")
+    resolved_user = user if user is not None else env_user
+    if resolved_user is not None:
+        require(SSH_USER_RE.fullmatch(resolved_user), "invalid Dev SSH user")
+
+    env_key = os.environ.get("DEV_DEPLOY_SSH_KEY_FILE")
+    cli_key = str(key_file) if key_file is not None else None
+    if cli_key is not None and env_key is not None:
+        require(cli_key == env_key, "conflicting Dev SSH key file")
+    resolved_key = cli_key if cli_key is not None else env_key
+    require(resolved_key is not None and bool(resolved_key), "missing Dev SSH key file")
+    key_path, key_bytes = _read_private_key_bytes(resolved_key)
+
+    env_kh_file = os.environ.get("DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE")
+    cli_kh_file = str(known_hosts_file) if known_hosts_file is not None else None
+    if cli_kh_file is not None and env_kh_file is not None:
+        require(cli_kh_file == env_kh_file, "conflicting Dev known_hosts file")
+    resolved_kh_file = cli_kh_file if cli_kh_file is not None else env_kh_file
+
+    has_env_kh_text = "DEV_DEPLOY_SSH_KNOWN_HOSTS" in os.environ
+    env_kh_text = os.environ.get("DEV_DEPLOY_SSH_KNOWN_HOSTS")
+    if has_env_kh_text:
+        require(bool(env_kh_text), "missing Dev known_hosts")
+
+    file_entries = None
+    if resolved_kh_file is not None:
+        kh_path = _require_regular_path(resolved_kh_file, "Dev known_hosts file")
+        file_entries = extract_pinned_known_hosts(kh_path.read_text(encoding="utf-8"), DEV_SSH_HOST)
+
+    env_entries = None
+    if has_env_kh_text:
+        env_entries = extract_pinned_known_hosts(env_kh_text, DEV_SSH_HOST)
+
+    if file_entries is not None and env_entries is not None:
+        require(set(file_entries) == set(env_entries), "conflicting Dev known_hosts entries")
+    pinned_entries = file_entries if file_entries is not None else env_entries
+    require(pinned_entries, "missing pinned Dev host key")
+
+    with tempfile.TemporaryDirectory(prefix="pantheon-dev-key-") as key_dir:
+        staged_key = _write_private_temp_file(key_dir, "id_dev", key_bytes)
+        pubkey = read_public_key(staged_key)
+    return {
+        "user": resolved_user,
+        "key_file": key_path,
+        "public_key": pubkey,
+        "pinned_known_hosts": pinned_entries,
+    }
 
 
 def normalized_schema(raw):
@@ -216,20 +437,241 @@ def normalized_schema(raw):
     return schema
 
 
-def dev_schema():
+def dev_metadata_snapshot():
+    vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
+    require(isinstance(vm, dict)
+            and vm.get("selfLink") == resource_link(DEV, "instances", VM)
+            and vm.get("id") == VM_ID
+            and vm.get("name") == VM
+            and vm.get("status") == "RUNNING",
+            "unexpected Dev instance")
+    vm_meta = vm.get("metadata")
+    require(isinstance(vm_meta, dict), "missing Dev VM metadata")
+    vm_fp = vm_meta.get("fingerprint")
+    require(isinstance(vm_fp, str) and bool(vm_fp), "missing Dev VM metadata fingerprint")
+    vm_items = metadata_map(vm_meta, "invalid Dev VM metadata")
+
+    info = json.loads(cloud(DEV, "compute", "project-info", "describe", "--format=json"))
+    require(isinstance(info, dict) and info.get("name") == DEV, "unexpected Dev project info")
+    proj_meta = info.get("commonInstanceMetadata")
+    require(isinstance(proj_meta, dict), "missing Dev project metadata")
+    proj_fp = proj_meta.get("fingerprint")
+    require(isinstance(proj_fp, str) and bool(proj_fp), "missing Dev project metadata fingerprint")
+    proj_items = metadata_map(proj_meta, "invalid Dev project metadata")
+    return {
+        "vm": {"fingerprint": vm_fp, "items": vm_items},
+        "project": {"fingerprint": proj_fp, "items": proj_items},
+    }
+
+
+def check_dev_metadata_unchanged(before):
+    require(dev_metadata_snapshot() == before, "Dev metadata changed")
+
+
+def _parse_metadata_bool(value, reason):
+    lowered = value.lower()
+    require(lowered in ("true", "false"), reason)
+    return lowered == "true"
+
+
+def effective_dev_os_login(snapshot):
+    vm_items = snapshot["vm"]["items"]
+    if "enable-oslogin" in vm_items:
+        return _parse_metadata_bool(vm_items["enable-oslogin"], "invalid Dev VM enable-oslogin value")
+    proj_items = snapshot["project"]["items"]
+    if "enable-oslogin" in proj_items:
+        return _parse_metadata_bool(proj_items["enable-oslogin"], "invalid Dev project enable-oslogin value")
+    return False
+
+
+def verify_dev_metadata_ssh_key(snapshot, pubkey, user, at=None):
+    require(isinstance(user, str) and bool(user) and SSH_USER_RE.fullmatch(user),
+            "missing or invalid Dev SSH user")
+    checked_at = _require_utc(now() if at is None else at)
+    vm_items = snapshot["vm"]["items"]
+    blocked = False
+    if "block-project-ssh-keys" in vm_items:
+        blocked = _parse_metadata_bool(
+            vm_items["block-project-ssh-keys"], "invalid Dev VM block-project-ssh-keys value"
+        )
+    sources = []
+    if "ssh-keys" in vm_items:
+        sources.append(vm_items["ssh-keys"])
+    if not blocked and "ssh-keys" in snapshot["project"]["items"]:
+        sources.append(snapshot["project"]["items"]["ssh-keys"])
+    saw_expired = False
+    for raw_keys in sources:
+        for line in raw_keys.splitlines():
+            stripped = line.strip()
+            if not stripped or ":" not in stripped:
+                continue
+            entry_user, rest = stripped.split(":", 1)
+            if entry_user != user:
+                continue
+            parts = rest.strip().split(None, 2)
+            if len(parts) < 2:
+                continue
+            if (parts[0], parts[1]) != pubkey:
+                continue
+            if len(parts) == 3 and (
+                parts[2] == "google-ssh" or parts[2].startswith(("google-ssh ", "google-ssh\t"))
+            ):
+                payload_text = parts[2][len("google-ssh"):].strip()
+                try:
+                    payload = json.loads(payload_text)
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict) or not isinstance(payload.get("expireOn"), str):
+                    continue
+                try:
+                    expire_dt = parse_iso8601_utc(payload["expireOn"])
+                except Error:
+                    continue
+                if expire_dt > checked_at:
+                    return user
+                saw_expired = True
+                continue
+            return user
+    if saw_expired:
+        raise Error("Dev SSH key is expired")
+    raise Error("Dev SSH key is not registered")
+
+
+def verify_dev_os_login_key(pubkey, requested_user, at=None):
+    profile = json.loads(cloud(DEV, "compute", "os-login", "describe-profile", "--format=json"))
+    require(isinstance(profile, dict), "invalid Dev OS Login profile")
+    ssh_keys = profile.get("sshPublicKeys")
+    require(isinstance(ssh_keys, dict), "missing Dev OS Login sshPublicKeys")
+    checked_at = now() if at is None else at
+    at_usec = _utc_epoch_usec(checked_at)
+    saw_expired = False
+    matched_valid = False
+    for entry in ssh_keys.values():
+        if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+            continue
+        try:
+            parsed = parse_public_key_blob(entry["key"].strip())
+        except Error:
+            continue
+        if parsed != pubkey:
+            continue
+        if "expirationTimeUsec" in entry and entry["expirationTimeUsec"] not in (None, ""):
+            raw = entry["expirationTimeUsec"]
+            if isinstance(raw, bool) or not re.fullmatch(r"[0-9]+", str(raw)):
+                continue
+            if int(str(raw)) > at_usec:
+                matched_valid = True
+                break
+            saw_expired = True
+            continue
+        matched_valid = True
+        break
+    if not matched_valid:
+        if saw_expired:
+            raise Error("Dev OS Login SSH key is expired")
+        raise Error("Dev OS Login SSH key is not registered")
+
+    accounts = profile.get("posixAccounts")
+    require(isinstance(accounts, list), "missing Dev OS Login posixAccounts")
+    linux_users = set()
+    primary_user = None
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        os_type = account.get("operatingSystemType")
+        if os_type not in (None, "LINUX"):
+            continue
+        username = account.get("username")
+        if not isinstance(username, str) or not SSH_USER_RE.fullmatch(username):
+            continue
+        linux_users.add(username)
+        if account.get("primary") is True and primary_user is None:
+            primary_user = username
+    if requested_user is not None:
+        require(requested_user in linux_users, "Dev OS Login POSIX account mismatch")
+        return requested_user
+    require(primary_user is not None, "missing primary Dev OS Login POSIX account")
+    return primary_user
+
+
+def run_dev_ssh(user, key_file, pinned_known_hosts, remote_script, data=b"", timeout=600):
+    proxy_cmd = shlex.join([
+        "gcloud", f"--project={DEV}", "--quiet", "compute", "start-iap-tunnel",
+        VM, "22", "--listen-on-stdin", f"--zone={ZONE}",
+    ])
+    with tempfile.TemporaryDirectory(prefix="pantheon-dev-ssh-") as tmpdir:
+        known_hosts_path = Path(tmpdir) / "known_hosts"
+        fd = os.open(known_hosts_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(pinned_known_hosts) + "\n")
+        return subprocess.run(
+            [
+                "ssh",
+                "-F", "/dev/null",
+                "-i", str(key_file),
+                "-T",
+                "-o", "BatchMode=yes",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", f"UserKnownHostsFile={known_hosts_path}",
+                "-o", f"HostKeyAlias={DEV_SSH_HOST}",
+                "-o", "CheckHostIP=no",
+                "-o", "ForwardAgent=no",
+                "-o", "ForwardX11=no",
+                "-o", "PermitLocalCommand=no",
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
+                "-o", "ConnectTimeout=30",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=4",
+                "-o", "LogLevel=ERROR",
+                "-o", f"ProxyCommand={proxy_cmd}",
+                "--",
+                f"{user}@{DEV_SSH_HOST}",
+                "bash -c " + shlex.quote(remote_script),
+            ],
+            input=data, capture_output=True, check=True, timeout=timeout,
+        ).stdout
+
+
+def dev_ssh(command, data=b"", *, config=None):
+    cfg = config if config is not None else resolve_dev_ssh_config()
+    _, key_bytes = _read_private_key_bytes(cfg["key_file"])
+    with tempfile.TemporaryDirectory(prefix="pantheon-dev-key-") as key_dir:
+        staged_key = _write_private_temp_file(key_dir, "id_dev", key_bytes)
+        current_pubkey = read_public_key(staged_key)
+        require(current_pubkey == cfg["public_key"], "Dev SSH key changed")
+        before_meta = dev_metadata_snapshot()
+        if effective_dev_os_login(before_meta):
+            ssh_user = verify_dev_os_login_key(current_pubkey, cfg["user"])
+        else:
+            ssh_user = verify_dev_metadata_ssh_key(before_meta, current_pubkey, cfg["user"])
+        guard = remote_identity_guard(DEV, VM, VM_ID)
+        try:
+            return run_dev_ssh(
+                ssh_user, staged_key, cfg["pinned_known_hosts"], guard + command, data=data
+            )
+        finally:
+            check_dev_metadata_unchanged(before_meta)
+
+
+def dev_schema(*, config=None):
     """Read the same schema-only material for prior review and for the build."""
     check_environment()
-    vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
-    require(vm["selfLink"] == resource_link(DEV, "instances", VM) and vm["id"] == VM_ID
-            and vm["name"] == VM and vm["status"] == "RUNNING", "unexpected Dev instance")
-    return normalized_schema(ssh(DEV, VM, VM_ID, DEV_EXEC + DUMP))
+    return normalized_schema(dev_ssh(DEV_EXEC + DUMP, config=config))
 
 
-def export_dev(args, created):
-    schema = dev_schema()
+def export_dev(args, created, *, config=None):
+    cfg = config if config is not None else resolve_dev_ssh_config(
+        user=args.dev_ssh_user,
+        key_file=args.dev_ssh_key_file,
+        known_hosts_file=args.dev_known_hosts_file,
+    )
+    schema = dev_schema(config=cfg)
     require(digest(schema) == args.schema_sha256, "unreviewed Dev schema")
     sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL TIME ZONE 'UTC';\n"
-    raw = ssh(DEV, VM, VM_ID, DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode())
+    raw = dev_ssh(DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode(), config=cfg)
     catalog, rows = map(json.loads, raw.splitlines())
     require(isinstance(rows, list) and 0 < len(rows) <= 20 and len(canonical(rows)) <= 32768,
             "missing or oversized Dev sample")
@@ -246,6 +688,48 @@ def resources(kind):
     return {row["name"]: row for row in rows}
 
 
+def metadata_map(meta, reason):
+    require(isinstance(meta, dict), reason)
+    raw_items = meta.get("items", [])
+    require(isinstance(raw_items, list), reason)
+    parsed = {}
+    for entry in raw_items:
+        require(isinstance(entry, dict) and isinstance(entry.get("key"), str)
+                and isinstance(entry.get("value"), str), reason)
+        key = entry["key"]
+        require(key not in parsed, reason)
+        parsed[key] = entry["value"]
+    return parsed
+
+
+def verify_builder_vm_metadata(vm):
+    meta = vm.get("metadata")
+    require(isinstance(meta, dict) and isinstance(meta.get("items"), list),
+            "missing builder VM metadata")
+    items = metadata_map(meta, "invalid builder VM metadata")
+    for key, expected in BUILDER_VM_METADATA.items():
+        require(items.get(key) == expected, "unexpected builder VM metadata")
+    require(not any(k.lower() in ("ssh-keys", "sshkeys") for k in items),
+            "unexpected builder VM SSH key metadata")
+
+
+def staging_project_metadata():
+    info = json.loads(cloud(STAGING, "compute", "project-info", "describe", "--format=json"))
+    require(isinstance(info, dict) and info.get("name") == STAGING,
+            "unexpected staging project info")
+    meta = info.get("commonInstanceMetadata")
+    require(isinstance(meta, dict), "missing staging project metadata")
+    fingerprint = meta.get("fingerprint")
+    require(isinstance(fingerprint, str) and bool(fingerprint),
+            "missing staging project metadata fingerprint")
+    items = metadata_map(meta, "invalid staging project metadata")
+    return {"fingerprint": fingerprint, "items": items}
+
+
+def check_staging_project_metadata_unchanged(before):
+    require(staging_project_metadata() == before, "staging project metadata changed")
+
+
 def check_inventory(name):
     snapshots = resources("snapshots")
     require(name not in snapshots and sum(n.startswith(PREFIX) for n in snapshots) < 2,
@@ -259,7 +743,8 @@ class Build:
         self.created = created
 
     def owned(self, kind, name, row):
-        return (row.get("labels", {}).get("seed_build") == self.token
+        return (row.get("name") == name
+                and row.get("labels", {}).get("seed_build") == self.token
                 and row.get("selfLink") == resource_link(STAGING, kind, name)
                 and str(row.get("id")).isdecimal())
 
@@ -309,14 +794,19 @@ class Build:
                     "--image-project=debian-cloud", "--image-family=debian-12")
         check_inventory(name)
         disk = self.create(stack, "disks", data, "--size=100GB", "--type=pd-balanced")
+        metadata_flag = "--metadata=" + ",".join(f"{k}={v}" for k, v in BUILDER_VM_METADATA.items())
         vm = self.create(stack, "instances", self.host, "--machine-type=e2-standard-2",
                          "--network=pantheon-staging", "--subnet=pantheon-staging-asia-east1",
                          "--tags=pantheon-iap", "--no-service-account", "--no-scopes",
+                         metadata_flag,
                          f"--disk=name={boot},boot=yes,auto-delete=no",
                          f"--disk=name={data},device-name=staging-data,auto-delete=no")
-        require(not vm.get("serviceAccounts") and len(vm["disks"]) == 2 and any(
-            d["deviceName"] == "staging-data" and not d["boot"] and d["source"] == disk["selfLink"]
-            for d in vm["disks"]), "unexpected builder attachments")
+        require(vm.get("name") == self.host
+                and vm.get("selfLink") == resource_link(STAGING, "instances", self.host)
+                and not vm.get("serviceAccounts") and len(vm["disks"]) == 2 and any(
+                    d["deviceName"] == "staging-data" and not d["boot"] and d["source"] == disk["selfLink"]
+                    for d in vm["disks"]), "unexpected builder attachments")
+        verify_builder_vm_metadata(vm)
         self.vm_id = vm["id"]
         for attempt in range(24):
             try:
@@ -328,8 +818,8 @@ class Build:
                 time.sleep(5)
 
     def remote(self, script, data=b""):
-        return ssh(STAGING, self.host, self.vm_id,
-                   "sudo -n bash -euo pipefail -c " + shlex.quote(script), data)
+        return staging_ssh(self.host, self.vm_id,
+                           "sudo -n bash -euo pipefail -c " + shlex.quote(script), data)
 
     def populate(self, secret, schema, seed):
         self.remote(f"""
@@ -395,24 +885,37 @@ def live(args, created):
     check_environment()
     require(os.environ.get("STAGING_POSTGRES_PASSWORD_GSM_NAME", args.password_secret) == args.password_secret,
             "conflicting staging password secret")
+    dev_config = resolve_dev_ssh_config(
+        user=args.dev_ssh_user,
+        key_file=args.dev_ssh_key_file,
+        known_hosts_file=args.dev_known_hosts_file,
+    )
     name = args.snapshot_name
     check_inventory(name)
-    schema, seed = export_dev(args, created)
-    build = Build(created)
-    print(f"Staging seed build {build.token}", file=sys.stderr)
-    with ExitStack() as candidate:
-        with ExitStack() as temporary:
-            disk = build.provision(temporary, name)
-            build.populate(args.password_secret, schema, seed)
-            require(resources("disks")[disk["name"]]["id"] == disk["id"], "data disk changed")
-            snapshot = build.create(candidate, "snapshots", name, f"--source-disk={disk['name']}",
-                                    f"--source-disk-zone={ZONE}", "--storage-location=asia-east1",
-                                    ttl=args.retention_days * 86400)
-            require(snapshot["status"] == "READY" and snapshot["sourceDiskId"] == disk["id"]
-                    and snapshot["sourceDisk"] == disk["selfLink"], "invalid snapshot readback")
-        verify(seed, name, schema, now())
-        candidate.pop_all()
-    return seed["metadata"]
+    before_project_meta = staging_project_metadata()
+    metadata_checked_clean = False
+    try:
+        schema, seed = export_dev(args, created, config=dev_config)
+        build = Build(created)
+        print(f"Staging seed build {build.token}", file=sys.stderr)
+        with ExitStack() as candidate:
+            with ExitStack() as temporary:
+                disk = build.provision(temporary, name)
+                build.populate(args.password_secret, schema, seed)
+                require(resources("disks")[disk["name"]]["id"] == disk["id"], "data disk changed")
+                snapshot = build.create(candidate, "snapshots", name, f"--source-disk={disk['name']}",
+                                        f"--source-disk-zone={ZONE}", "--storage-location=asia-east1",
+                                        ttl=args.retention_days * 86400)
+                require(snapshot["status"] == "READY" and snapshot["sourceDiskId"] == disk["id"]
+                        and snapshot["sourceDisk"] == disk["selfLink"], "invalid snapshot readback")
+            verify(seed, name, schema, now())
+            check_staging_project_metadata_unchanged(before_project_meta)
+            metadata_checked_clean = True
+            candidate.pop_all()
+        return seed["metadata"]
+    finally:
+        if not metadata_checked_clean:
+            check_staging_project_metadata_unchanged(before_project_meta)
 
 
 def main(argv=None):

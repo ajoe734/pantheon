@@ -141,7 +141,7 @@ def _event() -> EventEnvelope:
 
 def test_parent_change_before_transaction_aborts_postmortem_publish(pg_case):
     incident = _incident()
-    postmortem = _postmortem("pm-parent-cas", incident)
+    postmortem = replace(_postmortem("pm-parent-cas", incident), status="approved")
     seed = _store(pg_case, bootstrap=True)
     seed.create_incident(incident)
     seed.create_postmortem(postmortem)

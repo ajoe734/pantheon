@@ -1,0 +1,140 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV",
+  "register_class": "RC2-Persona-Tool-Readback",
+  "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "base": "9365502d7bde709737487269ea652c3ea570ae87",
+  "source": {
+    "parent_draft": "90060b4cacbd7c418ec10d4819f9f4185c2e899e",
+    "author": "Antigravity",
+    "import": "e7c40b89750cd645e77d23a5e7a3e9ffb9597399",
+    "verification": "Parent HEAD and its single parent verified in the shared repository. Applied the four-file patch on its base. git diff --exit-code between import and parent draft returned 0. Parent branch and worktree left intact. After rebasing onto #9457, confirmed identical four imported blobs against the draft and all six implementation/test files against the pre-rebase tree.",
+    "implementation": "Codex2",
+    "review": "First full independent review of both implementations required. Neither author nor the Codex family can review. Supervisor manages eligible reviewer capacity.",
+    "tested_base": "7645e7fc6fd4a83641603da3af30683344c15d36",
+    "tested_commit": "cb45f4e80ec60cbb6aa84f785337819473b37eeb"
+  },
+  "registration_replay": {
+    "input": "Enable master, approvals and all activation flags in an isolated map. Use governed_mcp_activation and build_governed_mcp_server_entry for every GOVERNED_MCP_SERVERS key with an empty deny-all violation list.",
+    "before": "On the base, verify_mcp_registration returned registration_readback_malformed. entry_failures rejected the worker --worker-stdio mode and both exact unresolved references on each server.",
+    "after": "Same input passed with zero entry failures. Market and authority use --stdio and the research worker uses --worker-stdio. Active registrations require owner approval, a matching activation and both exact MCP_BROKER_REFS. Flags-only legacy entries remain replaceable by the existing reconciler.",
+    "negative_controls": "Missing and extra fields, non-boolean activation, inactive registration, denied agent, wrong command, path or mode, missing, literal, expanded, redacted and substituted references, and invalid activation flags fail. The report lists registered server IDs only.",
+    "diagnostics": "The adapter emits a fixed 503 code and allowlisted reason with a constant message. Unknown exceptions use readback_unavailable. The probe checks status and code before admitting a reason and ignores untrusted text, exception names, unknown codes, configuration, agent IDs and oversized bodies. Missing and incorrect service credentials return 401."
+  },
+  "governance_residual": {
+    "source": "PR #9441 docs/deployment/evidence/PERSONA-TOOL-R1-MCP-CAPABILITY-READBACK-20261227/evidence.json governance_residual",
+    "tool": "market_data_get_snapshot",
+    "old_digest": "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c9096f4b3df6039d4",
+    "contract_digest": "sha256:da5479fc3d5b048dabca0817689b9c8b036fb8e1feb2bfcbe57f145d9f02438c",
+    "fixtures": [
+      {
+        "digest": "old",
+        "scope": "governed_market_bars",
+        "probe": [
+          "schema_digest_mismatch",
+          "data_entitlement_denied"
+        ],
+        "broker_403": "schema_digest_mismatch"
+      },
+      {
+        "digest": "contract",
+        "scope": "governed_market_bars",
+        "probe": [
+          "data_entitlement_denied"
+        ],
+        "broker_403": "data_entitlement_denied"
+      },
+      {
+        "digest": "old",
+        "scope": "market_daily",
+        "probe": [
+          "schema_digest_mismatch"
+        ],
+        "broker_403": "schema_digest_mismatch"
+      },
+      {
+        "digest": "contract",
+        "scope": "market_daily",
+        "probe": [],
+        "broker_grant_verified": true,
+        "invocation_status": "session_unverified"
+      }
+    ],
+    "layers": "Probe checks Governance, active revision, daily grant, Gateway, snapshot and selected approved_delta. Snapshot pin carries identity and expiry only in the replay. Entitlement is checked on the five scope-bearing layers. Independently stale pins and missing snapshot or delta fail. Explicit cross-tenant reads and Broker tenant mismatches are denied.",
+    "boundary": "Fixture decisions only. No access to hosted data, real grant changes, changes to Broker enforcement, aliases or migrations. Only Governance can decide on reissue."
+  },
+  "runtime_budget": {
+    "trigger": "Existing on-demand GET probes only. No additional calls, jobs, emitters or persistent writers.",
+    "diagnostic_bound": "At most 4097 bytes read per HTTP 503 to enforce a 4096-byte payload cap. No retained diagnostic buffer.",
+    "hosted_added_records": 0,
+    "hosted_added_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "retention_cap_bytes": 0,
+    "cleanup": "Request-local values discarded on return. Isolated test data and build outputs under worker TMPDIR."
+  },
+  "manifest_sync_required": false,
+  "return_to_parent": "After independent approval and integration, parent task verifies persona-tool-mcp-registration-readback and persona-tool-profile-revision-readback on the same exact hosted version and records only de-identified failure reasons. Hosted status remains unverified.",
+  "review_refresh": {
+    "pr": 9459,
+    "previous_head": "7c5e1ac0ebc0ba695180c7cfdb613963b12f7dcc",
+    "previous_ci": "Branch CI Gate 52231688012 attempt 1 passed all 15 jobs. Review 6526400896 reopened for author recusal without a code verdict. Canonical Review Gate 52233549801 attempt 1 job 161526610385 step 4 succeeded in publishing a failing review status for the reopened head. New approval and required checks must bind the refreshed head.",
+    "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "tested_commit": "1232886c4bd55ae4006783a08def789e76ede8ce",
+    "scope": "Merged dev into the previous head and compared all seven blobs with the prior candidate and the test archive. All matched before this evidence update. Original draft author and import retained.",
+    "replay": "The base rejected the three-server payload with registration_readback_malformed. The refreshed probe accepted it. Loopback HTTP 200, known and unknown 503, and 401 returned the expected exit codes and bounded reports.",
+    "rerun": "Fresh archive and plugin build using the validation commands below. All batches exited 0. Probe and registration tests passed 90. Adapter and Broker passed 269 plus 35 subtests with 4 opt-in container skips. Agent sync and profile revisions passed 107."
+  },
+  "validation": {
+    "environment": "Worker provision_python_distribution.py --venv-dir under TMPDIR, Python 3.12, Node 22.23.2. Both final batches exited 0.",
+    "batches": [
+      {
+        "command": "python -m pytest -q -rs --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py",
+        "passed": 107,
+        "context": "Before unrelated #9457 rebase and five runner-only tests."
+      },
+      {
+        "command": "python -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "passed": 359,
+        "subtests_passed": 35,
+        "skipped": 4,
+        "skip_reason": "Opt-in Hindsight and Postgres container probes disabled.",
+        "context": "Fresh git archive of tested commit, compared all six changed files. Ran npm ci --no-audit --no-fund and npm run build in integrations/openclaw/plugins/pantheon-persona-tools before pytest."
+      }
+    ],
+    "earlier_run": "Two Node CLI tests failed with a symlinked dist directory. The entrypoint compares import.meta.url with argv[1]. Reproduced zero output through the symlink and a valid response via the real path. Reran the whole affected suite in the scratch archive without symlinks.",
+    "transport": "Isolated loopback HTTP replay of the registration probe main() with real urllib and fixture credentials. Valid 200 exited 0. Known 503, unknown 503 and 401 each exited 1. No fixture credential, raw message, args or environment in stdout.",
+    "ci": "Exact-head GitHub checks are recorded on the task PR and in handoff after this manifest is committed. Canonical review and supervisor integration are required."
+  },
+  "ci_return": {
+    "pr": 9459,
+    "returned_head": "38eca6d42c7fb089e9c684cf9ce3620ce3106d03",
+    "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "ci": "Branch CI Gate 52265582733 attempt 1 passed 13 of 15 jobs including Smoke acceptance. Shard 1 job 161630100661 reported 332 files passed and one timeout. It passed all 80 persona probe tests. The Service suites aggregate job 161640411003 failed on that one leg. Approval for this returned head cannot transfer.",
+    "residual_finding": {
+      "owner_area": "Taiwan market refresh test runtime and CI test inventory",
+      "path": "scripts/test_dev_tw_market_refresh.py",
+      "observation": "CI runs this file alone under a 600 second limit. Job 161521000525 on the previous candidate passed 297 tests in 506.1 seconds. Job 161630100661 timed out after 600 seconds without an assertion failure. The file, refresh workflow, deploy script, test inventory and Branch CI workflow were unchanged between those candidates.",
+      "local_replay": "On a fresh archive of the returned head, timeout 600 python -m pytest -q -rs --disable-warnings --tb=short --durations=10 scripts/test_dev_tw_market_refresh.py exited 124 with 248 progress dots. This is a timeout, with no full-suite verdict. Separate diagnostic run of collected cases 249 through 297 also exited 124 at 180 seconds. Neither run counts as passing.",
+      "disposition": "Report to coordinator for owner routing. No change to refresh tests or CI limits in this task."
+    },
+    "tested_commit": "982746129763a2b1343b96039e2e13c2705175f9",
+    "retained_grants": "An approved decision can still own an active grant after its original revision becomes superseded. Testing that lineage on the returned head gave four failures. Three invalid grants passed silently and the valid case had no MCP result. Check only retained tools bound to the selected decision against its original approved_delta and the current readbacks. A later regrant is excluded. All eight effective and inherited matrix cases passed after the fix.",
+    "rerun": "Fresh archive of tested_commit, all seven task files compared before evidence update. Provisioned and built the plugin as in validation. The four-file pytest batch passed 363 tests and 35 subtests with four opt-in container skips. Agent sync and profile revisions passed 107 tests. Both batches exited 0. The base rejected the three-server fixture and worker mode. Loopback registration CLI replay passed the 200, known 503, unknown 503 and 401 controls with no raw diagnostic or configuration values in the reports.",
+    "delivery": "Fresh CI and independent review required on the new PR head. No hosted access or grant mutation."
+  },
+  "checkout_timeout_return": {
+    "pr": 9459,
+    "returned_head": "5576e79faf4e9e68a534a8332587db8efa5fdc90",
+    "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "ci": "Branch CI Gate 52271690352 attempt 1 ended cancelled. 13 of 15 jobs succeeded, including Smoke acceptance, runtime and all three sweep shards. Job 161650323720 passed 84 persona probe tests and all 297 Taiwan refresh tests in 518.3 seconds for the latter file.",
+    "residual_finding": {
+      "owner_area": "Branch CI checkout reliability",
+      "observation": "Job 161650323682 reached the 20 minute job limit during actions/checkout@v6. The last command before cancellation was git fetch. Database setup and the postgres test step were skipped. Aggregate job 161661163468 failed. This run provides no postgres test verdict.",
+      "disposition": "Report checkout timeout and earlier market refresh timing to the coordinator. Leave workflow, time limits and service runtime unchanged on this return."
+    },
+    "tested_commit": "a09be466c3e7db15681ddbe0d87a675322018b8b",
+    "validation": "Compared all seven task files in the isolated test tree with tested_commit before this evidence update. Built the plugin and reran both validation batches above. The four-file batch passed 363 tests and 35 subtests with 4 opt-in container skips. Agent sync and profile revisions passed 107 tests. Both exited 0.",
+    "adapter_probe": "The adapter test now replays the actual TestClient responses at the urllib boundary of verify_mcp_registration. All three active servers passed. Missing and incorrect credentials gave 401. An expanded reference gave the fixed invalid_governed_mcp_server reason. Unknown exceptions gave readback_unavailable.",
+    "replay": "On the same three-service fixture origin/dev rejected both the server set and worker mode. The candidate passed. Loopback CLI replay returned exit 0 for HTTP 200 and exit 1 for known 503, unknown 503 and 401. No private text, credential or configuration values appeared.",
+    "delivery": "New head requires fresh checks and independent review. Hosted verification remains with the parent task."
+  }
+}

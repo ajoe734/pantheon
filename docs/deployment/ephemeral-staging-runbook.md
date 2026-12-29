@@ -98,21 +98,146 @@ cat "$scratch/seed/sanitized/snapshot-metadata.json"
 ```
 
 **Authorized refresh only.** Live commands read Dev and create billable staging
-resources. Use an isolated operator session with IAP/OS Login, noninteractive
-sudo, permission to read the staging Postgres secret, and scoped staging GCE
-create/list/delete permissions. Do not grant the builder VM a service account.
+resources. Use an isolated operator session with IAP access on Dev and Staging,
+OS Login on Staging, noninteractive sudo, permission to read the staging Postgres
+secret, and scoped staging GCE create/list/delete permissions. Do not enable OS
+Login on Dev, and do not grant the builder VM a service account.
 Do not run during a staging release. Confirm the [current Dev identity](vm-dev-staging-prod-management-plan.md#31-dev),
 the staging project `pantheon-stg-20260902` and zone `asia-east1-b`. The source
 is fixed to the pinned Dev instance, `pantheon-postgres-1`, local Unix socket,
 database `pantheon` and read-only transactions. No DSN, arbitrary host, file
 or source snapshot can be supplied.
 
-1. Review the schema-only SQL on a protected workstation before authorizing its
-   SHA-256. The following read-only export uses the builder's identity checks
-   and normalizes the random pg_dump restrict key. Inspect for executable code,
-   foreign references, sensitive defaults and credentials. Reject unsafe SQL.
-   Keep the reviewed digest independently and discard the protected scratch
-   copy after review. Do not derive approval from the live build's own output.
+The builder creates its temporary Staging VM with `enable-oslogin=TRUE` and
+`block-project-ssh-keys=TRUE`, reads back the VM identity and metadata before
+its first SSH connection (stopping and cleaning up on any missing or mismatched
+value, or unexpected `ssh-keys`/`sshKeys` VM metadata), passes
+`--tunnel-through-iap` and `--ssh-key-expire-after=30m` on every Staging
+`gcloud compute ssh` call, and compares `pantheon-stg-20260902`
+`commonInstanceMetadata` before and after every run (including failure and
+exception paths) without modifying project metadata.
+
+On Dev (`pantheon-dev-20260902` / `pantheon-dev-deploy`), the builder **never**
+calls `gcloud compute ssh` and **never** passes `--ssh-key-expire-after`,
+because either can register or update keys in metadata. Every Dev connection
+(`dev_schema` preview, schema digest verification, and read-only sample export)
+uses the same single hardened path: system `ssh` with `-F /dev/null`,
+`BatchMode=yes`, `IdentitiesOnly=yes`, `StrictHostKeyChecking=yes`,
+`GlobalKnownHostsFile=/dev/null`, `HostKeyAlias=35.194.154.62`, `CheckHostIP=no`,
+`ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`, `ControlMaster=no`,
+`ControlPath=none`, a transient `0600` pinned `known_hosts` file (written inside
+a temporary directory and removed on exit), and
+`ProxyCommand="gcloud --project=pantheon-dev-20260902 --quiet compute start-iap-tunnel pantheon-dev-deploy 22 --listen-on-stdin --zone=asia-east1-b"`.
+Host identity is verified twice: against the caller-supplied pinned public host
+key(s) matching GitHub variable `DEV_DEPLOY_SSH_KNOWN_HOSTS` (never
+`ssh-keyscan`) and inside the SSH session via GCE metadata (`project/project-id`,
+`instance/name`, and `instance/id`). Immediately before and after **each** Dev
+SSH call (including failure paths), the builder snapshots and compares Dev VM
+metadata (`fingerprint` and items) and Dev project `commonInstanceMetadata`
+(`fingerprint` and items) and fails closed if either changes.
+
+Caller-supplied Dev SSH inputs (via environment variables or matching CLI flags
+for `--live`):
+- `DEV_DEPLOY_SSH_USER` (`--dev-ssh-user`): required when Dev OS Login is
+  disabled; when Dev OS Login is enabled, must match a Linux POSIX account if
+  supplied (otherwise the primary Linux account is used).
+- `DEV_DEPLOY_SSH_KEY_FILE` (`--dev-ssh-key-file`): absolute path to a regular,
+  non-symlink, owner-only (`0600`/`0400`) private key file whose public key is
+  **already registered and unexpired** on Dev. Missing, expired, or mismatched
+  keys stop immediately; the builder never auto-registers keys.
+- `DEV_DEPLOY_SSH_KNOWN_HOSTS` or `DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE`
+  (`--dev-known-hosts-file`): pinned OpenSSH public host key(s) for
+  `35.194.154.62` (exact entries matching GitHub variable
+  `DEV_DEPLOY_SSH_KNOWN_HOSTS`; wildcards, negated patterns, `@revoked`, and
+  `@cert-authority` lines are rejected; when both env text and file are
+  supplied, their extracted pinned entries must match).
+
+How the builder verifies the existing Dev SSH key before calling `ssh`:
+- Before **each** Dev SSH connection, the builder re-validates the key file
+  (`O_NOFOLLOW`, regular, non-empty, owner-only permissions), stages a
+  transient `0600` private copy inside a temporary directory (removed on exit)
+  that is passed directly to `ssh -i`, and verifies the derived public key
+  still matches the initially resolved key so mid-run key replacement stops
+  immediately. Expiration checks use full-precision UTC sampled after reading
+  the remote metadata or OS Login profile and immediately before connecting.
+- When effective Dev OS Login is **disabled** or unset (`enable-oslogin` on VM
+  takes precedence; otherwise project `commonInstanceMetadata`, defaulting to
+  disabled): checks effective `ssh-keys` metadata (VM `ssh-keys`, plus project
+  `ssh-keys` unless VM `block-project-ssh-keys` is `true`) for the exact
+  `DEV_DEPLOY_SSH_USER` and public key blob. For `google-ssh` entries, parses
+  `expireOn` and requires it to be strictly in the future; stops without
+  connecting if missing, malformed, or expired.
+- When effective Dev OS Login is **enabled**: calls read-only
+  `gcloud compute os-login describe-profile --project=pantheon-dev-20260902 --format=json`
+  and requires the exact public key blob to be present and unexpired
+  (`expirationTimeUsec` absent or strictly in the future) plus a matching Linux
+  POSIX account, still connecting via `start-iap-tunnel` + system `ssh` with
+  zero key registration or metadata writes.
+
+Required operator permissions (no credentials stored in this repository):
+- **Staging (`pantheon-stg-20260902`)**: IAP tunnel access
+  (`roles/iap.tunnelResourceAccessor`), OS Login admin
+  (`roles/compute.osAdminLogin`, required for noninteractive `sudo -n`), scoped
+  GCE create/list/delete/describe for instances, disks, and snapshots plus
+  read-only `compute.projects.get` (`gcloud compute project-info describe`;
+  do not grant `compute.projects.setCommonInstanceMetadata`), and Secret Manager
+  accessor (`roles/secretmanager.secretAccessor`) for
+  `pantheon-stg-postgres-password` or `pantheon-staging-postgres-password`.
+  No `iam.serviceAccounts.actAs` is required because the builder VM uses
+  `--no-service-account`.
+- **Dev (`pantheon-dev-20260902`)**: read-only `compute.instances.get`
+  (`gcloud compute instances describe`), read-only `compute.projects.get`
+  (`gcloud compute project-info describe`), IAP tunnel access
+  (`roles/iap.tunnelResourceAccessor`), an existing registered unexpired SSH key
+  with `sudo -n docker exec` for read-only `pg_dump`/`psql`, and (only if Dev
+  OS Login is enabled) read-only `compute.os-login describe-profile` access. Do
+  not grant `compute.projects.setCommonInstanceMetadata` or
+  `compute.instances.setMetadata`. The builder never writes Dev metadata and
+  never enables OS Login on Dev.
+
+On Staging, OS Login stores ephemeral SSH keys on the operator's personal OS
+Login profile (not in staging project metadata) with a 30-minute expiry
+(`--ssh-key-expire-after=30m`) refreshed on each Staging SSH call. Isolate the
+SSH key used for Staging builds (use a dedicated isolated key/session rather
+than reusing a shared operator key): if the same public key is already
+registered on the OS Login profile, `gcloud` updates that existing key's
+expiration timestamp, which can shorten a shared key's lifetime. Expired keys
+are rejected automatically; to inspect or remove residual Staging OS Login keys
+early, check `gcloud compute os-login ssh-keys list` and match the exact
+isolated key fingerprint before deleting so no shared key is removed, then
+verify staging project metadata remained clean:
+
+```bash
+gcloud compute os-login ssh-keys list
+gcloud compute os-login ssh-keys remove --key=<fingerprint-or-key-file>
+gcloud compute project-info describe --project=pantheon-stg-20260902 --format='yaml(commonInstanceMetadata)'
+```
+
+1. Read the GitHub `staging` Environment image and the pinned Dev host keys
+   before exporting the schema. The builder defaults to
+   `postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685`
+   (Debian/glibc). Both `STAGING_POSTGRES_IMAGE` and `--postgres-image`, when
+   supplied, must match this exact pin. Neither overrides the other. Stop if
+   the variable is missing, empty or different. Bootstrap falls back to Alpine
+   when the variable is absent or empty. Restoring a physical PostgreSQL data
+   directory across musl and glibc risks a collation mismatch.
+
+   ```bash
+   STAGING_POSTGRES_IMAGE=$(gh api repos/ajoe734/pantheon/environments/staging/variables/STAGING_POSTGRES_IMAGE --jq '.value')
+   DEV_DEPLOY_SSH_KNOWN_HOSTS=$(gh api repos/ajoe734/pantheon/environments/dev/variables/DEV_DEPLOY_SSH_KNOWN_HOSTS --jq '.value')
+   export STAGING_POSTGRES_IMAGE DEV_DEPLOY_SSH_KNOWN_HOSTS
+   export DEV_DEPLOY_SSH_USER="<existing-registered-dev-ssh-user>"
+   export DEV_DEPLOY_SSH_KEY_FILE="<absolute-path-to-existing-0600-key-file>"
+   ```
+
+   Review the schema-only SQL on a protected workstation before authorizing its
+   SHA-256. The following read-only export uses the builder's Dev IAP+SSH path,
+   pinned host key, key registration/expiry check, before/after Dev metadata
+   fingerprint checks, and normalizes the random pg_dump restrict key. Inspect
+   for executable code, foreign references, sensitive defaults and credentials.
+   Reject unsafe SQL. Keep the reviewed digest independently and discard the
+   protected scratch copy after review. Do not derive approval from the live
+   build's own output.
 
    ```bash
    umask 077
@@ -124,15 +249,17 @@ or source snapshot can be supplied.
    Use the exact `STAGING_POSTGRES_PASSWORD_GSM_NAME` and Postgres image from
    the GitHub `staging` Environment. The allowed secret names are
    `pantheon-stg-postgres-password` and `pantheon-staging-postgres-password`.
-   Use bootstrap's default pinned Postgres 16 Alpine image. Stop on configuration
-   drift. Postgres reads the isolated password from VM tmpfs at initialization.
+   Postgres reads the isolated password from VM tmpfs at initialization.
    The disk contains the PostgreSQL authentication verifier. Refresh the seed
    after any rotation. No raw password goes into the snapshot or command line.
 
    ```bash
    python3 "$builder" --live --snapshot-name "$name" --retention-days 7 \
+     --postgres-image "${STAGING_POSTGRES_IMAGE:?}" \
      --schema-sha256 "${REVIEWED_SCHEMA_SHA256:?}" \
-     --password-secret "${STAGING_POSTGRES_PASSWORD_GSM_NAME:?}"
+     --password-secret "${STAGING_POSTGRES_PASSWORD_GSM_NAME:?}" \
+     --dev-ssh-user "${DEV_DEPLOY_SSH_USER:?}" \
+     --dev-ssh-key-file "${DEV_DEPLOY_SSH_KEY_FILE:?}"
    gcloud compute snapshots describe "$name" --project=pantheon-stg-20260902 \
      --format='yaml(id,name,status,sourceDiskId,creationTimestamp,labels)'
    ```

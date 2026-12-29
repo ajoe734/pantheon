@@ -22,7 +22,10 @@ Usage:
         python3 scripts/verify_e2e_evolution_loop.py
 
 POSTMORTEMS_AUTH_TOKEN (or POSTMORTEMS_AUTH_TOKEN_FILE) and
-POSTMORTEMS_DEFAULT_TENANT_ID authorize the postmortem draft read only.
+POSTMORTEMS_DEFAULT_TENANT_ID authorize the postmortem draft read and the
+draft -> review -> approved -> published steps, and are sent to Postmortems only.
+The token must be signed, carry the tenant claim and hold a review role
+(approver, admin, governance_reviewer, risk_owner or governance_committee).
 """
 from __future__ import annotations
 
@@ -228,7 +231,7 @@ def run_full_cycle_verification(base, token, ctx):
     runtime_manager_url = os.environ.get("RUNTIME_MANAGER_API_URL", "http://localhost:18081")
 
     # Resolved first so that a malformed credential stops the run before anything is injected.
-    postmortems_read_headers = _postmortems_auth_headers()
+    postmortems_headers = _postmortems_auth_headers()
 
     # Step 1: Get active runtime bindings
     print("[1/11] Fetching active runtimes from BFF...")
@@ -359,7 +362,7 @@ def run_full_cycle_verification(base, token, ctx):
         pm_status, pm_payload = _http_request(
             f"{postmortems_url}/api/postmortems?incident_id={incident_id}",
             ctx=ctx,
-            unredirected_headers=postmortems_read_headers,
+            unredirected_headers=postmortems_headers,
         )
         if pm_status in (401, 403):
             # The response body is left out: it could echo the credential.
@@ -376,9 +379,18 @@ def run_full_cycle_verification(base, token, ctx):
 
     # Step 5: Publish postmortem draft -> outbox worker automatically creates evolution proposal
     print("[5/11] Publishing the postmortem draft...")
-    p_status, p_payload = _http_request(f"{postmortems_url}/api/postmortems/{postmortem_id}/status", data={"status": "published"}, method="POST", ctx=ctx)
-    if p_status != 200:
-        raise RuntimeError(f"Postmortem publication failed. Status: {p_status}, Error: {p_payload}")
+    for target in ("review", "approved", "published"):
+        p_status, p_payload = _http_request(
+            f"{postmortems_url}/api/postmortems/{postmortem_id}/status",
+            data={"status": target},
+            method="POST",
+            ctx=ctx,
+            unredirected_headers=postmortems_headers,
+        )
+        if p_status != 200:
+            # An authorization error body is left out: it could echo the credential.
+            detail = "" if p_status in (401, 403) else f", Error: {p_payload}"
+            raise RuntimeError(f"Postmortem publication failed at {target}. Status: {p_status}{detail}")
     print("  Postmortem published. Polling for evolution proposal...")
 
     evo_proposal = None
