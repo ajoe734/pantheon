@@ -256,14 +256,16 @@ def card_fundamental_coverage_gaps(
     market: Mapping[str, Any] | None,
     *,
     dataset: Mapping[str, Any] | None = None,
+    load_mixed: bool = False,
 ) -> list[dict[str, Any]]:
-    """Coverage gaps for fundamental inputs declared in ``strategy_logic.inputs`` against ``market``."""
+    """Check loaded coverage without extra I/O during the controller's post-admission tally."""
     from services.research import template_demand_search as tds
 
     return tds.gate_market_fundamental_coverage_gaps(
         _card_strategy_inputs(entry_or_spec),
         market,
         dataset=dataset,
+        load_mixed=load_mixed,
     )
 
 
@@ -277,7 +279,7 @@ def card_fundamental_coverage_reason(
     from services.research import template_demand_search as tds
 
     return tds.format_fundamental_coverage_reason(
-        card_fundamental_coverage_gaps(entry_or_spec, market, dataset=dataset)
+        card_fundamental_coverage_gaps(entry_or_spec, market, dataset=dataset, load_mixed=True)
     )
 
 
