@@ -58,8 +58,10 @@ class FakeRunner(auto_integrator.CommandRunner):
         branch_ci_runs_total_count: int | None = None,
         branch_ci_runs_paginate: bool = False,
         branch_ci_runs_page_errors: Mapping[int, str] | None = None,
+        branch_ci_jobs: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         super().__init__()
+        self.branch_ci_jobs = [dict(job) for job in branch_ci_jobs or ()]
         self.pr = dict(pr) if pr is not None else None
         self.merged_pr = dict(merged_pr) if merged_pr is not None else None
         self.rebase_returncode = rebase_returncode
@@ -180,6 +182,11 @@ class FakeRunner(auto_integrator.CommandRunner):
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ):
+        if self.branch_ci_jobs and "/attempts/" in str(args[-1]):
+            command = [str(arg) for arg in args]
+            self.commands.append(command)
+            body = {"total_count": len(self.branch_ci_jobs), "jobs": self.branch_ci_jobs}
+            return completed(command, stdout=json.dumps(body))
         del timeout
         command = [str(arg) for arg in args]
         self.commands.append(command)
@@ -9045,6 +9052,178 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
         self.assertFalse(any("/merge" in arg for c in runner.commands for arg in c))
         self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner.commands))
 
+    @staticmethod
+    def _aged(minutes: int) -> str:
+        from datetime import datetime, timedelta, timezone
+
+        moment = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        return moment.isoformat().replace("+00:00", "Z")
+
+    def _failed_run(self, minutes: int, **changes: Any) -> dict[str, Any]:
+        stamp = self._aged(minutes)
+        return self._run(created_at=stamp, updated_at=stamp, **changes)
+
+    def _publish_jobs(self, **conclusions: str) -> list[dict[str, Any]]:
+        return self._jobs(
+            **{
+                "Test sweep (shard 1)": "success",
+                "Service suites": "success",
+                "Publish PR full CI status": "failure",
+                **conclusions,
+            }
+        )
+
+    def _pin_failed_jobs(self) -> list[dict[str, Any]]:
+        jobs = self._jobs(
+            **{
+                "Pin dispatch merge base": "failure",
+                "Smoke acceptance": "skipped",
+                "Test sweep (shard 1)": "skipped",
+            }
+        )
+        jobs[0]["steps"][0]["conclusion"] = "failure"
+        return jobs
+
+    def _recovery_runner(
+        self,
+        *,
+        runs: Any,
+        jobs: Any,
+        pr: Mapping[str, Any] | None = None,
+        blobs: Mapping[str, str] | None = None,
+    ) -> FakeRunner:
+        """Adds the compare/contents reads and the job rerun POST."""
+
+        runner = self._runner(runs=runs, jobs=jobs, pr=pr)
+        healthy = runner.run
+        shas = {"base-tip": "w1", APPROVED_HEAD: "w1", "merge-base": "w1", **(blobs or {})}
+        runner.reruns = []
+
+        def run(args: Sequence[str], **kwargs: Any):
+            command = [str(arg) for arg in args]
+            endpoint = command[-1]
+            if endpoint.endswith("/rerun"):
+                runner.reruns.append(endpoint)
+                body: Any = {}
+            elif "/compare/" in endpoint:
+                body = {
+                    "base_commit": {"sha": "base-tip"},
+                    "merge_base_commit": {"sha": "merge-base"},
+                    "files": [{"filename": "scripts/x.py"}],
+                }
+            elif "/contents/" in endpoint:
+                body = {"sha": shas[endpoint.rsplit("?ref=", 1)[1]]}
+            else:
+                return healthy(args, **kwargs)
+            runner.commands.append(command)
+            return completed(command, stdout=json.dumps(body))
+
+        runner.run = run
+        return runner
+
+    def test_publication_failure_reruns_only_the_publish_job(self) -> None:
+        partial = self._pr()
+        partial["statusCheckRollup"].append(
+            {"context": "Smoke acceptance", "state": "SUCCESS"}
+        )
+        for label, pr in (("all unreported", self._pr()), ("partial", partial)):
+            jobs = self._publish_jobs()
+            for age, expected_reruns in ((1, 0), (30, 1), (1440, 1)):
+                with self.subTest(label, age=age), tempfile.TemporaryDirectory() as tmp:
+                    runner = self._recovery_runner(
+                        runs=[self._failed_run(age)], jobs=jobs, pr=pr
+                    )
+                    result = self._integrate(runner, Path(tmp))
+                    self.assertEqual(result.action, "waiting", result.detail)
+                    self.assertEqual(len(runner.reruns), expected_reruns)
+                    if expected_reruns:
+                        self.assertTrue(
+                            runner.reruns[0].endswith(f"/jobs/{jobs[-1]['id']}/rerun")
+                        )
+                    self._assert_no_write(runner)
+                    self.assertEqual(self._requests(Path(tmp)), [])
+
+    def test_publication_retry_budget_is_bounded(self) -> None:
+        limit = auto_integrator.FULL_CI_PUBLISH_MAX_ATTEMPTS
+        jobs = [{**job, "run_attempt": limit} for job in self._publish_jobs()]
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._recovery_runner(
+                runs=[self._failed_run(30, run_attempt=limit)], jobs=jobs
+            )
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "blocked", result.detail)
+            self.assertIn("budget exhausted", result.detail)
+            self.assertEqual(runner.reruns, [])
+            self.assertEqual(self._requests(Path(tmp)), [])
+            self._assert_no_write(runner)
+
+    def test_publication_failure_without_proof_never_reruns_or_merges(self) -> None:
+        pr = self._pr()
+        pr["mergeStateStatus"] = "CLEAN"
+        for label, jobs in (
+            ("skipped smoke", self._publish_jobs(**{"Smoke acceptance": "skipped"})),
+            ("cancelled suites", self._publish_jobs(**{"Service suites": "cancelled"})),
+            ("truncated", {"total_count": 9, "jobs": self._publish_jobs()}),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                runner = self._recovery_runner(
+                    runs=[self._failed_run(1)], jobs=jobs, pr=pr
+                )
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "waiting", result.detail)
+                self.assertEqual(runner.reruns, [])
+                self.assertEqual(self._requests(Path(tmp)), [])
+                self._assert_no_write(runner)
+
+    def test_publication_failure_with_proven_jobs_passes_the_merge_lock(self) -> None:
+        pr = self._pr()
+        pr["mergeStateStatus"] = "CLEAN"
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._recovery_runner(
+                runs=[self._failed_run(1)], jobs=self._publish_jobs(), pr=pr
+            )
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "merged", result.detail)
+            self.assertEqual(self._requests(Path(tmp)), [])
+            self.assertEqual(runner.reruns, [])
+            self.assertEqual(runner.dispatches, [])
+
+    def test_workflow_drift_returns_the_source_once(self) -> None:
+        drift = {"base-tip": "w2"}
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            for age in (1, 30, 1440):
+                runner = self._recovery_runner(
+                    runs=[self._failed_run(age)],
+                    jobs=self._pin_failed_jobs(),
+                    blobs=drift,
+                )
+                results.append(self._integrate(runner, Path(tmp)))
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                self._assert_no_write(runner)
+            self.assertEqual({r.action for r in results}, {"blocked"})
+            self.assertEqual(len(self._requests(Path(tmp))), 1)
+            self.assertIn("branch-ci.yml drifted", results[0].detail)
+
+    def test_transient_pin_failure_redispatches_after_cooldown_within_budget(
+        self,
+    ) -> None:
+        for age, attempt, action, dispatches in (
+            (1, 1, "waiting", 0),
+            (30, 1, "waiting", 1),
+            (1440, 2, "waiting", 1),
+            (30, auto_integrator.FULL_CI_UNPROVEN_MAX_ATTEMPTS, "blocked", 0),
+        ):
+            jobs = [{**j, "run_attempt": attempt} for j in self._pin_failed_jobs()]
+            with self.subTest(age=age, attempt=attempt), tempfile.TemporaryDirectory() as tmp:
+                runner = self._recovery_runner(
+                    runs=[self._failed_run(age, run_attempt=attempt)], jobs=jobs
+                )
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, action, result.detail)
+                self.assertEqual(len(runner.branch_ci_dispatches), dispatches)
+                self.assertEqual(self._requests(Path(tmp)), [])
+
     def test_proven_failure_returns_the_source_once_across_replays(self) -> None:
         from datetime import datetime, timedelta, timezone
 
@@ -9893,6 +10072,37 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         "Service suites",
         "Pantheon canonical review gate",
     )
+
+    @staticmethod
+    def _bound_runs(*runs: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Complete run records so job evidence can be bound to PR #777."""
+
+        repo = {"full_name": "ajoe734/pantheon"}
+        return [
+            {
+                "run_attempt": 1,
+                "run_started_at": run["created_at"],
+                "path": ".github/workflows/branch-ci.yml",
+                "repository": repo,
+                "head_repository": repo,
+                "pull_requests": [
+                    {
+                        "number": 777,
+                        "head": {"sha": APPROVED_HEAD, "ref": run["head_branch"]},
+                        "base": {"ref": "dev"},
+                    }
+                ],
+                **run,
+            }
+            for run in runs
+        ]
+
+    @staticmethod
+    def _failed_shard_jobs(run_id: int) -> list[dict[str, Any]]:
+        return [
+            {**job, "run_id": run_id}
+            for job in DispatchedFullCiFailureTests._jobs()
+        ]
 
     def _fast_only_rollup(self) -> list[dict[str, Any]]:
         return [
@@ -10982,7 +11192,11 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
                     "created_at": ts(age_m + 5),
                     "updated_at": ts(age_m),
                 }
-                runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_success, own_failure])
+                runner = FakeRunner(
+                    pr=pr,
+                    branch_ci_runs=self._bound_runs(other_pr_success, own_failure),
+                    branch_ci_jobs=self._failed_shard_jobs(77799),
+                )
                 with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
                     result = auto_integrator.integrate_candidate(
                         candidate,
@@ -11085,8 +11299,13 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             with self.subTest(case=label):
                 runner = FakeRunner(
                     pr=pr,
-                    branch_ci_runs=runs,
+                    branch_ci_runs=self._bound_runs(*runs)
+                    if label == "own_failure_masked"
+                    else runs,
                     branch_ci_runs_query_error=query_error,
+                    branch_ci_jobs=self._failed_shard_jobs(77711)
+                    if label == "own_failure_masked"
+                    else None,
                 )
                 with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
                     auto_integrator.revalidate_before_merge(
@@ -11360,7 +11579,8 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         # Paginated full scan finds the 101st failing run -> ci-red / final-ci-red.
         paged_runner = FakeRunner(
             pr=pr,
-            branch_ci_runs=hundred_successes + [newer_failure],
+            branch_ci_runs=self._bound_runs(*hundred_successes, newer_failure),
+            branch_ci_jobs=self._failed_shard_jobs(101),
             branch_ci_runs_total_count=101,
             branch_ci_runs_paginate=True,
         )

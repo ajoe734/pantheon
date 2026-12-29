@@ -217,7 +217,24 @@ with a proven required-job failure on the latest attempt and proven merge tree
 (while `Smoke acceptance` / `Service suites` remain unreported in the PR
 rollup), `auto_integrator.py` returns the source task once via `ci-red` without
 re-dispatching; unproven, running, unknown, other-head, or newer-attempt states
-remain `waiting`. Inside `branch-ci.yml`, the root
+remain `waiting` and never merge. Recovery for a completed failed run is shared
+by both gates (`classify_failed_full_ci_run`) and reads Actions jobs, not the PR
+rollup:
+
+- **Workflow drift** (the Pin job failed and `branch-ci.yml`, or a path-matched
+  `persona-owner-contract.yml`, differs between the head and what merging `dev`
+  would produce): return the source task once via `ci-red`.
+- **Publication failure only** (every required job passed with merge-tree proof
+  and only `Publish PR full CI status` failed): re-run that one job after the
+  10-minute cooldown, at most 3 times (run attempt 4), then report `blocked` for
+  operator action. If GitHub already reports a mergeable state, the job proof is
+  sufficient and nothing is re-run.
+- **Unproven failure** (for example a transient Pin or setup error): dispatch
+  again after the cooldown while the head has used fewer than 3 attempts, then
+  report `blocked` for operator action. No repair task is opened.
+- **Unreadable or unbound evidence**: wait and re-read; no write.
+
+Inside `branch-ci.yml`, the root
 `prepare-merge` job validates the open `dev` PR binding (state, base ref, head
 ref, head SHA), pins a single `base_sha` and `merge_tree` that all 12
 downstream jobs and both docs-only classifiers share even if `dev` advances
