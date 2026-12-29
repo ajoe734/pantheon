@@ -3090,3 +3090,1006 @@ def test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync(
         assert not failures, "\n".join(failures)
         assert types.count("task_dispatch_batch_synced") == 1
         assert observed["task_status"] == "in_progress"
+
+
+# --- SUP-PROMOTION-RUNNER-CLEANUP-20261229: bounded verified drain cleanup ---
+
+
+def _valid_cleanup_marker(worker: dict, digest: str, **overrides) -> dict:
+    marker = {
+        "run_id": worker["run_id"],
+        "task_id": worker["task_id"],
+        "pid": worker["pid"],
+        "status": "promotion_drained",
+        "signal": 15,
+        "exit_code": 143,
+        "finished_at": "2026-12-29T14:20:46Z",
+        "status_command_runtime": worker["status_command_runtime"],
+        "promotion_drain_digest": digest,
+    }
+    marker.update(overrides)
+    return marker
+
+
+def _clock_fixture(monkeypatch: pytest.MonkeyPatch, on_sleep=None):
+    clock = [0.0]
+
+    def monotonic() -> float:
+        return clock[0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+        if on_sleep is not None:
+            on_sleep(clock[0])
+
+    monkeypatch.setattr(promotion.time, "monotonic", monotonic)
+    monkeypatch.setattr(promotion.time, "sleep", sleep)
+    return clock
+
+
+def test_drain_fast_exit_does_not_enter_cleanup_grace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    clock = _clock_fixture(monkeypatch)
+    sent: list[tuple[int, int]] = []
+
+    def signal_worker(pid: int, sig: int) -> None:
+        sent.append((pid, sig))
+        digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+        promotion.write_json_atomic(Path(worker["runner_status_path"]), _valid_cleanup_marker(worker, digest))
+
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock[0] < 0.1)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+
+    result = promotion.qualify_and_drain_incumbent_writers(config)
+
+    assert sent == [(77777, signal.SIGTERM)]
+    assert result["drained_run_ids"] == ["run-1"]
+    assert result["cleanup_grace_run_ids"] == []
+    assert result["cleanup_grace_waited_seconds"] == {}
+    state = promotion.runtime_state.load_runtime_state(config)
+    assert state["promotion"]["receipts"]["run-1"]["status"] == "drained"
+
+
+def test_drain_verified_cleanup_grace_waits_for_exit_with_default_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    seen_statuses: dict[float, str] = {}
+    receipt_digest: list[str] = []
+
+    def on_sleep(now: float) -> None:
+        if now >= 2.0 and not receipt_digest:
+            digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+            receipt_digest.append(digest)
+            promotion.write_json_atomic(Path(worker["runner_status_path"]), _valid_cleanup_marker(worker, digest))
+        for mark in (20.0, 50.0):
+            if mark not in seen_statuses and now >= mark:
+                st = promotion.runtime_state.load_runtime_state(config)
+                seen_statuses[mark] = st["promotion"]["receipts"]["run-1"]["status"]
+
+    clock = _clock_fixture(monkeypatch, on_sleep=on_sleep)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock[0] < 53.8)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+    monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
+
+    result = promotion.qualify_and_drain_incumbent_writers(config)
+
+    assert result["drained_run_ids"] == ["run-1"]
+    assert result["cleanup_grace_run_ids"] == ["run-1"]
+    assert result["cleanup_grace_waited_seconds"]["run-1"] == pytest.approx(38.8, abs=0.25)
+    assert seen_statuses == {20.0: "prepared", 50.0: "prepared"}
+    state = promotion.runtime_state.load_runtime_state(config)
+    receipt = state["promotion"]["receipts"]["run-1"]
+    assert receipt["status"] == "drained"
+    assert promotion.runtime_state.valid_promotion_drain(state, worker) is not None
+
+
+def test_drain_verified_cleanup_grace_exhaustion_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate, status_root = _candidate(tmp_path)
+    live = tmp_path / "runtime" / "live.json"
+    incumbent, identity = promotion.render_v2_config(
+        candidate,
+        status_root=status_root,
+        live_config_path=live,
+        python_executable=Path(sys.executable),
+    )
+    old_identity = {**identity, "head": "a" * 40}
+    incumbent_rt = {"command_root": str(candidate.resolve()), "source_sha": old_identity["head"]}
+    promotion.write_json_atomic(live, incumbent)
+
+    import common
+    rs = promotion.runtime_state
+    state = rs.default_state()
+    marker_path = tmp_path / "runner-status.json"
+    worker = {
+        "run_id": "run-1", "status": "running", "pid": 77777,
+        "pid_start_ticks": 33333, "task_id": "TASK-1", "task_generation": 1,
+        "queue_event_id": "Q-1", "lease_acquired_at": "now",
+        "runner_status_path": str(marker_path),
+        "status_command_runtime": incumbent_rt,
+    }
+    worker["process_generation"] = common.worker_process_generation_id(
+        task_id="TASK-1", worker_run_id="run-1", queue_event_id="Q-1", pid=77777, pid_start_ticks=33333
+    )
+    state["workers"]["run-1"] = worker
+    state["queue"]["events"]["Q-1"] = {"intent": {"event_id": "Q-1"}, "status": "started", "run_id": "run-1"}
+    rs.save_runtime_state(incumbent, state)
+    promotion.write_json_atomic(marker_path, {
+        "run_id": "run-1", "pid": 77777, "status": "running",
+        "status_command_runtime": incumbent_rt,
+    })
+
+    clock = _clock_fixture(monkeypatch)
+    monkeypatch.setattr(promotion, "qualify_incumbent_identity", lambda *a, **k: old_identity)
+    monkeypatch.setattr(promotion, "stop_existing_supervisor", lambda *a, **k: 41)
+    monkeypatch.setattr(promotion, "launch_v2_supervisor", lambda *a, **k: 43)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_worker(_pid: int, _sig: int) -> None:
+        digest = rs.load_runtime_state(incumbent)["promotion"]["receipts"]["run-1"]["digest"]
+        promotion.write_json_atomic(marker_path, _valid_cleanup_marker(worker, digest))
+
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+
+    result = promotion.replace_supervisor(
+        candidate,
+        status_root=status_root,
+        live_config_path=live,
+        python_executable=Path(sys.executable),
+        termination_timeout=15.0,
+    )
+
+    assert result["outcome"] == "failed"
+    assert "did not finish verified drain cleanup within 120s" in result["error"]
+    assert clock[0] == pytest.approx(135.0, abs=0.001)
+    assert result["restarted_pid"] == 43
+    assert result["verified_drain_cleanup_timeout_seconds"] == 120.0
+    final_state = rs.load_runtime_state(incumbent)
+    assert final_state["promotion"]["phase"] == "rolled_back"
+    assert final_state["promotion"]["receipts"] == {}
+
+
+def test_drain_unmarked_worker_gets_no_cleanup_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _worker = _seed_bound_drain_worker(tmp_path)
+    clock = _clock_fixture(monkeypatch)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+    monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
+
+    with pytest.raises(RuntimeError, match="did not stop within 15s"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+
+    assert clock[0] == pytest.approx(15.0, abs=0.001)
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+
+def test_supervisor_and_candidate_stop_timeouts_not_lengthened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_path = tmp_path / "supervisor.pid"
+    pid_path.write_text("123\n", encoding="utf-8")
+    clock = _clock_fixture(monkeypatch)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_process_is_supervisor", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 111)
+    monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
+
+    with pytest.raises(RuntimeError, match="did not stop within 15s"):
+        promotion.stop_existing_supervisor(pid_path, timeout_seconds=15.0)
+    assert clock[0] == pytest.approx(15.0, abs=0.001)
+
+    clock[0] = 0.0
+    with pytest.raises(RuntimeError, match="unaccepted candidate did not stop"):
+        promotion.stop_unaccepted_candidate(123, timeout_seconds=15.0)
+    assert clock[0] == pytest.approx(15.0, abs=0.001)
+
+
+@pytest.mark.parametrize("budget", [-1, float("inf"), float("nan")])
+def test_invalid_cleanup_timeout_fails_before_render_or_stop(tmp_path: Path, budget: float) -> None:
+    with pytest.raises(ValueError, match="cleanup timeout must be finite and non-negative"):
+        promotion.qualify_and_drain_incumbent_writers(None, cleanup_timeout_seconds=budget)
+
+    with mock.patch.object(promotion, "render_v2_config") as render, mock.patch.object(
+        promotion, "stop_existing_supervisor"
+    ) as stop:
+        with pytest.raises(ValueError, match="cleanup timeout must be finite and non-negative"):
+            promotion.replace_supervisor(
+                tmp_path,
+                status_root=tmp_path,
+                live_config_path=tmp_path / "live.json",
+                python_executable=Path(sys.executable),
+                termination_timeout=15.0,
+                cleanup_timeout=budget,
+            )
+    render.assert_not_called()
+    stop.assert_not_called()
+
+
+def test_drain_unreadable_proc_ticks_while_alive_does_not_confirm_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    clock = _clock_fixture(monkeypatch)
+    ticks_calls = [0]
+
+    def fake_ticks(_pid: int):
+        ticks_calls[0] += 1
+        # Valid before drain, unreadable while still alive during wait.
+        return 33333 if ticks_calls[0] <= 2 else None
+
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", fake_ticks)
+    monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
+
+    with pytest.raises(RuntimeError, match="did not stop within 15s"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+    assert clock[0] == pytest.approx(15.0, abs=0.001)
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_marker",
+        "symlink_marker",
+        "malformed_json",
+        "wrong_run_id",
+        "missing_run_id",
+        "wrong_task_id",
+        "wrong_pid",
+        "bool_pid",
+        "missing_digest",
+        "wrong_digest",
+        "wrong_runtime_root",
+        "wrong_runtime_sha",
+        "missing_runtime",
+        "signal_9",
+        "signal_2",
+        "signal_none",
+        "signal_str",
+        "exit_0",
+        "exit_1",
+        "exit_137",
+        "exit_none",
+        "missing_finished_at",
+        "blank_finished_at",
+        "status_running",
+        "status_failed",
+        "status_completed",
+        "status_none",
+        "revoked_flag",
+        "revoked_reason",
+        "revoked_dict",
+        "legacy_no_digest",
+    ],
+)
+def test_drain_cleanup_grace_negative_marker_matrix_fails_at_15s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    clock = _clock_fixture(monkeypatch)
+    marker_path = Path(worker["runner_status_path"])
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_worker(_pid: int, _sig: int) -> None:
+        digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+        marker = _valid_cleanup_marker(worker, digest)
+        if case == "missing_marker":
+            marker_path.unlink()
+            return
+        if case == "symlink_marker":
+            target = tmp_path / "real-marker.json"
+            promotion.write_json_atomic(target, marker)
+            marker_path.unlink()
+            marker_path.symlink_to(target)
+            return
+        if case == "malformed_json":
+            marker_path.write_text("{not-json", encoding="utf-8")
+            return
+        mutations = {
+            "wrong_run_id": {"run_id": "other-run"},
+            "missing_run_id": {"run_id": None},
+            "wrong_task_id": {"task_id": "TASK-OTHER"},
+            "wrong_pid": {"pid": 99999},
+            "bool_pid": {"pid": True},
+            "missing_digest": {"promotion_drain_digest": None},
+            "wrong_digest": {"promotion_drain_digest": "0" * 64},
+            "wrong_runtime_root": {"status_command_runtime": {"command_root": "/other", "source_sha": "a" * 40}},
+            "wrong_runtime_sha": {"status_command_runtime": {"command_root": "/old", "source_sha": "f" * 40}},
+            "missing_runtime": {"status_command_runtime": None},
+            "signal_9": {"signal": 9},
+            "signal_2": {"signal": 2},
+            "signal_none": {"signal": None},
+            "signal_str": {"signal": "15"},
+            "exit_0": {"exit_code": 0},
+            "exit_1": {"exit_code": 1},
+            "exit_137": {"exit_code": 137},
+            "exit_none": {"exit_code": None},
+            "missing_finished_at": {"finished_at": None},
+            "blank_finished_at": {"finished_at": "   "},
+            "status_running": {"status": "running"},
+            "status_failed": {"status": "failed"},
+            "status_completed": {"status": "completed"},
+            "status_none": {"status": None},
+            "revoked_flag": {"dispatch_binding_revoked": True},
+            "revoked_reason": {"revocation_reason": "binding lost"},
+            "revoked_dict": {"dispatch_binding_revocation": {"binding_field": "owner"}},
+        }
+        if case == "legacy_no_digest":
+            marker.pop("promotion_drain_digest", None)
+        else:
+            marker.update(mutations[case])
+        promotion.write_json_atomic(marker_path, marker)
+
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+
+    with pytest.raises(RuntimeError, match="did not stop within 15s"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+
+    assert clock[0] == pytest.approx(15.0, abs=0.001)
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "revoked_flag",
+        "revoked_reason",
+        "revoked_dict",
+        "status_failed",
+        "status_completed",
+        "wrong_task_id",
+        "bool_pid",
+    ],
+)
+def test_drain_fast_exit_rejects_revoked_or_non_drain_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    clock = _clock_fixture(monkeypatch)
+    overrides = {
+        "revoked_flag": {"dispatch_binding_revoked": True},
+        "revoked_reason": {"revocation_reason": "binding lost"},
+        "revoked_dict": {"dispatch_binding_revocation": {"binding_field": "owner"}},
+        "status_failed": {"status": "failed"},
+        "status_completed": {"status": "completed"},
+        "wrong_task_id": {"task_id": "OTHER"},
+        "bool_pid": {"pid": True},
+    }[mutation]
+
+    def signal_worker(_pid: int, _sig: int) -> None:
+        digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+        promotion.write_json_atomic(
+            Path(worker["runner_status_path"]),
+            _valid_cleanup_marker(worker, digest, **overrides),
+        )
+
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock[0] < 0.1)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+
+    with pytest.raises(RuntimeError, match="matching planned SIGTERM"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "phase_ready",
+        "phase_rolled_back",
+        "epoch_changed",
+        "receipt_deleted",
+        "receipt_digest_mutated",
+        "receipt_status_mutated",
+        "worker_status_completed",
+        "worker_status_failed",
+        "worker_generation_mutated",
+        "worker_queue_event_mutated",
+        "worker_ticks_mutated",
+    ],
+)
+def test_drain_concurrent_runtime_update_fails_grace_and_cas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    def apply_mutation(state: dict) -> None:
+        if mutation == "phase_ready":
+            state["promotion"]["phase"] = "ready"
+        elif mutation == "phase_rolled_back":
+            state["promotion"]["phase"] = "rolled_back"
+        elif mutation == "epoch_changed":
+            state["promotion"]["epoch"] = "different-epoch"
+        elif mutation == "receipt_deleted":
+            state["promotion"]["receipts"].pop("run-1", None)
+        elif mutation == "receipt_digest_mutated":
+            state["promotion"]["receipts"]["run-1"]["digest"] = "f" * 64
+        elif mutation == "receipt_status_mutated":
+            state["promotion"]["receipts"]["run-1"]["status"] = "consumed"
+        elif mutation == "worker_status_completed":
+            state["workers"]["run-1"]["status"] = "completed"
+        elif mutation == "worker_status_failed":
+            state["workers"]["run-1"]["status"] = "failed"
+        elif mutation == "worker_generation_mutated":
+            state["workers"]["run-1"]["task_generation"] = 99
+        elif mutation == "worker_queue_event_mutated":
+            state["queue"]["events"]["Q-OTHER"] = {
+                "intent": {"event_id": "Q-OTHER"}, "status": "started", "run_id": "run-1"
+            }
+            state["workers"]["run-1"]["queue_event_id"] = "Q-OTHER"
+        elif mutation == "worker_ticks_mutated":
+            state["workers"]["run-1"]["pid_start_ticks"] = 44444
+
+    # Case 1: mutation occurs before 15s -> no cleanup grace granted.
+    case1_dir = tmp_path / "grace"
+    case1_dir.mkdir()
+    config, worker = _seed_bound_drain_worker(case1_dir)
+    clock = _clock_fixture(monkeypatch)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_and_mutate(_pid: int, _sig: int) -> None:
+        with promotion.runtime_state.runtime_state_update(config) as st:
+            digest = st["promotion"]["receipts"]["run-1"]["digest"]
+            promotion.write_json_atomic(Path(worker["runner_status_path"]), _valid_cleanup_marker(worker, digest))
+            apply_mutation(st)
+
+    monkeypatch.setattr(promotion.os, "kill", signal_and_mutate)
+    with pytest.raises(RuntimeError, match="did not stop within 15s"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+    assert clock[0] == pytest.approx(15.0, abs=0.001)
+
+    # Case 2: worker exits quickly, mutation occurs before final CAS -> CAS fails.
+    case2_dir = tmp_path / "cas"
+    case2_dir.mkdir()
+    config2, worker2 = _seed_bound_drain_worker(case2_dir)
+    clock2 = _clock_fixture(monkeypatch)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock2[0] < 0.1)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_and_mutate2(_pid: int, _sig: int) -> None:
+        with promotion.runtime_state.runtime_state_update(config2) as st:
+            digest = st["promotion"]["receipts"]["run-1"]["digest"]
+            promotion.write_json_atomic(Path(worker2["runner_status_path"]), _valid_cleanup_marker(worker2, digest))
+            apply_mutation(st)
+
+    monkeypatch.setattr(promotion.os, "kill", signal_and_mutate2)
+    with pytest.raises(RuntimeError, match="stale promotion drain receipt CAS"):
+        promotion.qualify_and_drain_incumbent_writers(config2)
+
+
+def test_drain_marker_revoked_mid_cleanup_grace_aborts_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    marker_path = Path(worker["runner_status_path"])
+    digest_holder: list[str] = []
+
+    def on_sleep(now: float) -> None:
+        if now >= 20.0 and digest_holder:
+            promotion.write_json_atomic(
+                marker_path,
+                _valid_cleanup_marker(worker, digest_holder[0], dispatch_binding_revoked=True),
+            )
+            digest_holder.clear()
+
+    clock = _clock_fixture(monkeypatch, on_sleep=on_sleep)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+
+    def signal_worker(_pid: int, _sig: int) -> None:
+        digest = promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+        digest_holder.append(digest)
+        promotion.write_json_atomic(marker_path, _valid_cleanup_marker(worker, digest))
+
+    monkeypatch.setattr(promotion.os, "kill", signal_worker)
+
+    with pytest.raises(RuntimeError, match="lost verified planned drain binding during cleanup"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+
+    assert clock[0] == pytest.approx(20.0, abs=0.25)
+    assert promotion.runtime_state.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+
+
+def test_drain_pid_generation_mismatch_before_signal_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _worker = _seed_bound_drain_worker(tmp_path)
+    ticks = iter([33333, 99999])
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: next(ticks))
+    monkeypatch.setattr(promotion.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+
+    with pytest.raises(RuntimeError, match="process generation changed before drain"):
+        promotion.qualify_and_drain_incumbent_writers(config)
+    assert sent == []
+
+
+def _seed_drain_promotion_env(tmp_path: Path, *, with_runtimes: bool = False):
+    """Shared fixture builder for drain-cleanup promotion and TaskStore recovery tests."""
+    import common
+    from rewrite.task_state_store import append_state_commit
+
+    repo_root = Path(__file__).resolve().parents[1]
+    old_root = new_root = workspace = None
+    if with_runtimes:
+        runtime_parent = tmp_path / "command-runtimes"
+        runtime_parent.mkdir(exist_ok=True)
+
+        def init_runtime(stage_name: str) -> Path:
+            src = tmp_path / stage_name
+            src.mkdir()
+            (src / ".orchestrator").mkdir()
+            (src / "scripts").mkdir()
+            (src / ".orchestrator" / "config.json").write_bytes(
+                (repo_root / ".orchestrator" / "config.json").read_bytes()
+            )
+            (src / ".orchestrator" / "supervisor.py").write_text(
+                "def promotion_launch_guard(): pass\n", encoding="utf-8"
+            )
+            (src / ".orchestrator" / "worker_runner.py").write_text(
+                "def planned_drain_digest(): pass\n", encoding="utf-8"
+            )
+            for name in ("run-supervisor-watchdog.sh", "promote-supervisor-runtime.sh"):
+                p = src / "scripts" / name
+                p.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+                p.chmod(0o755)
+            _git(src, "init", "-b", "dev")
+            _git(src, "config", "user.email", "test@example.invalid")
+            _git(src, "config", "user.name", "Pantheon Test")
+            _git(src, "add", ".")
+            _git(src, "commit", "-m", stage_name)
+            _git(src, "remote", "add", "origin", "https://github.com/ajoe734/pantheon.git")
+            _git(src, "update-ref", "refs/remotes/origin/dev", "HEAD")
+            dst = runtime_parent / _git(src, "rev-parse", "HEAD")
+            src.rename(dst)
+            return dst
+
+        old_root = init_runtime("incumbent-stage")
+        new_root = init_runtime("candidate-stage")
+
+    central = tmp_path / "central"
+    central.mkdir()
+    git_dirs = [central]
+    if with_runtimes:
+        workspace = tmp_path / "task-worktree"
+        workspace.mkdir()
+        git_dirs.append(workspace)
+        for r in git_dirs:
+            _git(r, "init", "-b", "dev")
+            _git(r, "config", "user.email", "test@example.invalid")
+            _git(r, "config", "user.name", "Pantheon Test")
+            (r / "README.md").write_text("fixture\n", encoding="utf-8")
+            _git(r, "add", ".")
+            _git(r, "commit", "-m", "init")
+            _git(r, "remote", "add", "origin", "https://github.com/ajoe734/pantheon.git")
+            _git(r, "update-ref", "refs/remotes/origin/dev", "HEAD")
+
+    orch = central / ".orchestrator"
+    (orch / "worker-runtime" / "status").mkdir(parents=True, exist_ok=True)
+    (orch / "worker-runtime" / "heartbeats").mkdir(parents=True, exist_ok=True)
+    (orch / "config.json").write_bytes((repo_root / ".orchestrator" / "config.json").read_bytes())
+    (orch / "worker-runtime" / "approval-queue.json").write_text(
+        '{"version": 2, "pending": [], "history": []}\n', encoding="utf-8"
+    )
+    task = {
+        "id": "OPS-PRIV-001", "title": "Drain cleanup fixture",
+        "owner": "Codex2", "reviewer": "Codex", "target_repo": "pantheon",
+        "generation": 1, "status": "in_progress",
+    }
+    status_doc = {"tasks": [task], "agents": [], "handoffs": [], "blockers": []}
+    (central / "ai-status.json").write_text(json.dumps(status_doc) + "\n", encoding="utf-8")
+    event_log = tmp_path / "runtime" / "task-state" / "events.jsonl"
+    event_log.parent.mkdir(parents=True, exist_ok=True)
+    append_state_commit(event_log, status_doc, source="drain-cleanup-seed")
+    ts_identity = common.canonical_task_state_identity_for_paths(
+        status_root=central, event_log=event_log
+    )
+    return {
+        "repo_root": repo_root,
+        "old_root": old_root,
+        "new_root": new_root,
+        "central": central,
+        "workspace": workspace,
+        "orch": orch,
+        "task": task,
+        "status_doc": status_doc,
+        "event_log": event_log,
+        "ts_identity": ts_identity,
+    }
+
+
+@pytest.mark.parametrize("cleanup_timeout", [0.0, 5.0])
+def test_replace_supervisor_real_worker_runner_cleanup_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_timeout: float
+) -> None:
+    """Real worker_runner.py SIGTERM + slow finally temp cleanup -> rollback (0s) or single continuation (5s)."""
+    import common
+    import supervisor
+    from rewrite.task_state_store import load_snapshot
+
+    env = _seed_drain_promotion_env(tmp_path, with_runtimes=True)
+    repo_root = env["repo_root"]
+    old_root = env["old_root"]
+    new_root = env["new_root"]
+    central = env["central"]
+    workspace = env["workspace"]
+    orch = env["orch"]
+    task = env["task"]
+    event_log = env["event_log"]
+    ts_identity = env["ts_identity"]
+    live_config = tmp_path / "runtime" / "live.json"
+    temp_root = tmp_path / "worker-temp"
+    temp_root.mkdir()
+
+    def render_with_store(*args, **kwargs):
+        cfg, ident = orig_render(*args, **kwargs)
+        cfg["task_state_store"] = {"mode": "authoritative", "event_log": str(event_log)}
+        return cfg, ident
+
+    orig_render = promotion.render_v2_config
+    incumbent_cfg, _ = orig_render(
+        old_root, status_root=central, live_config_path=live_config, python_executable=Path(sys.executable)
+    )
+    incumbent_cfg["task_state_store"] = {"mode": "authoritative", "event_log": str(event_log)}
+    promotion.write_json_atomic(live_config, incumbent_cfg)
+
+    run_id = "codex-20261229T140000Z-grace001"
+    hb_path = orch / "worker-runtime" / "heartbeats" / f"{run_id}.json"
+    st_path = orch / "worker-runtime" / "status" / f"{run_id}.json"
+    effect = workspace / "provider-effect"
+    cleanup_done = tmp_path / "cleanup-done"
+    child_env = {
+        **os.environ,
+        "PANTHEON_COMMAND_ROOT": str(old_root.resolve()),
+        "PANTHEON_COMMAND_RUNTIME_SHA": old_root.name,
+        "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
+        "PANTHEON_COMMAND_BASE_REF": "origin/dev",
+        "PANTHEON_STATUS_ROOT": str(central.resolve()),
+        "PANTHEON_WORKTREE_ROOT": str(workspace.resolve()),
+        "ORCH_WORKSPACE_PATH": str(workspace.resolve()),
+        "PANTHEON_TASK_STATE_STORE_MODE": "authoritative",
+        "PANTHEON_TASK_STATE_EVENT_LOG": str(event_log),
+        "PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON": json.dumps(ts_identity),
+        "PANTHEON_WORKER_TEMP_ROOT": str(temp_root),
+    }
+    cmd = [sys.executable, "-c", "from pathlib import Path; import time; Path('provider-effect').touch(); time.sleep(60)"]
+    harness = (
+        f"import sys, time; from pathlib import Path\n"
+        f"sys.path.insert(0, {str(repo_root / '.orchestrator')!r})\n"
+        f"import worker_runner as wr\n"
+        f"from rewrite import worker_workspace as ww\n"
+        f"wr.bind_worker_sandbox = lambda command, **kwargs: command\n"
+        f"orig_rm = ww.remove_worker_temp_dir\n"
+        f"def slow_rm(path, root=None):\n"
+        f"    time.sleep(3.0)\n"
+        f"    res = orig_rm(path, root=root)\n"
+        f"    Path({str(cleanup_done)!r}).write_text('done')\n"
+        f"    return res\n"
+        f"ww.remove_worker_temp_dir = slow_rm\n"
+        f"sys.exit(wr.main(sys.argv[1:]))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", harness, "--run-id", run_id,
+         "--heartbeat-path", str(hb_path), "--status-path", str(st_path),
+         "--heartbeat-interval-seconds", "1", "--", *cmd],
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stat_payload = Path(f"/proc/{proc.pid}/stat").read_text(encoding="utf-8")
+        ticks = int(stat_payload[stat_payload.rfind(")") + 2 :].split()[19])
+        worker = {
+            "run_id": run_id, "task_id": task["id"], "queue_event_id": "fixture-dispatch",
+            "pid": proc.pid, "pid_start_ticks": ticks,
+            "process_generation": common.worker_process_generation_id(
+                task_id=task["id"], worker_run_id=run_id, queue_event_id="fixture-dispatch",
+                pid=proc.pid, pid_start_ticks=ticks,
+            ),
+            "lease_acquired_at": common.utc_now(),
+            "status": "running", "lease_expires_at": "2099-01-01T00:00:00Z",
+            "command": cmd, "workspace_path": str(workspace.resolve()),
+            "workspace_source_root": str(central.resolve()),
+            "heartbeat_path": str(hb_path), "runner_status_path": str(st_path),
+            "status_command_runtime": common.status_command_runtime_record_from_env(child_env),
+            "task_state_identity": ts_identity,
+            "task_generation": 1, "agent_id": "codex2", "logical_agent_id": "codex2",
+            "request_snapshot": {
+                "task_id": task["id"], "task_generation": 1, "agent_id": "codex2",
+                "reason": "owned_in_progress_dispatch", "metadata": {"task_generation": 1},
+            },
+        }
+        st = promotion.runtime_state.default_state()
+        st["workers"][run_id] = worker
+        st["queue"] = {"version": 2, "events": {"fixture-dispatch": {
+            "intent": {"event_id": "fixture-dispatch", "task_id": task["id"]},
+            "status": "started", "run_id": run_id,
+        }}}
+        promotion.runtime_state.save_runtime_state(incumbent_cfg, st)
+        deadline = time.monotonic() + 10
+        while not effect.exists() and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                pytest.fail(f"worker exited early rc={proc.returncode}: {err}\n{out}")
+            time.sleep(0.05)
+        assert effect.exists()
+
+        monkeypatch.setattr(promotion, "render_v2_config", render_with_store)
+        monkeypatch.setattr(promotion, "stop_existing_supervisor", lambda *a, **k: 41)
+        monkeypatch.setattr(promotion, "launch_v2_supervisor", lambda *a, **k: 42)
+        monkeypatch.setattr(promotion.auto_integrator_install, "rebind_installed_cron", lambda *a, **k: True)
+
+        result = promotion.replace_supervisor(
+            new_root,
+            status_root=central,
+            live_config_path=live_config,
+            python_executable=Path(sys.executable),
+            termination_timeout=2.0,
+            cleanup_timeout=cleanup_timeout,
+        )
+        final_state = promotion.runtime_state.load_runtime_state(incumbent_cfg)
+        marker = json.loads(st_path.read_text(encoding="utf-8"))
+        assert marker["status"] == "promotion_drained"
+        assert marker["signal"] == 15
+        assert marker["exit_code"] == 143
+        assert marker["promotion_drain_digest"]
+
+        if cleanup_timeout == 0.0:
+            assert result["outcome"] == "failed"
+            assert "did not stop within 2s" in result["error"]
+            assert result["restarted_pid"] == 42
+            assert final_state["promotion"]["phase"] == "rolled_back"
+            assert final_state["promotion"]["receipts"] == {}
+            assert proc.wait(timeout=10) == 143
+        else:
+            assert result["outcome"] == "launched", result.get("error")
+            assert result["storage_migration"]["migrated"] is False
+            assert result["writer_drain"]["drained_run_ids"] == [run_id]
+            assert result["writer_drain"]["cleanup_grace_run_ids"] == [run_id]
+            assert cleanup_done.exists()
+            # promotion._pid_alive reaps our direct child via waitpid(WNOHANG),
+            # so Popen.poll() observes ChildProcessError -> 0 rather than 143;
+            # marker["exit_code"] == 143 is asserted above.
+            assert not promotion._pid_alive(proc.pid)
+            assert final_state["promotion"]["phase"] == "ready"
+            assert list(final_state["promotion"]["receipts"]) == [run_id]
+            assert final_state["promotion"]["receipts"][run_id]["status"] == "drained"
+
+            # Verify supervisor recovery emits exactly one worker_promotion_drained continuation.
+            cand_env = {
+                "PANTHEON_COMMAND_ROOT": str(new_root.resolve()),
+                "PANTHEON_COMMAND_RUNTIME_SHA": new_root.name,
+                "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
+                "PANTHEON_COMMAND_BASE_REF": "origin/dev",
+                "PANTHEON_STATUS_ROOT": str(central.resolve()),
+                "PANTHEON_TASK_STATE_STORE_MODE": "authoritative",
+                "PANTHEON_TASK_STATE_EVENT_LOG": str(event_log),
+                "PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON": json.dumps(ts_identity),
+            }
+            cand_cfg = json.loads(live_config.read_text(encoding="utf-8"))
+            with mock.patch.object(supervisor, "status_command_runtime_env", return_value=cand_env), \
+                 mock.patch.object(supervisor, "sync_status_pipeline", return_value=None), \
+                 mock.patch.dict(os.environ, cand_env):
+                recovered = supervisor.recover_lost_worker_lease(
+                    cand_cfg,
+                    final_state,
+                    final_state["workers"][run_id],
+                    reason_kind="promotion_drained",
+                    reason="Planned runtime promotion drain.",
+                )
+            assert recovered is True
+            canonical = load_snapshot(event_log)["state"]
+            receipts = list(canonical.get(supervisor.WORKER_RECOVERY_RECEIPTS_KEY, {}).values())
+            assert len(receipts) == 1
+            assert receipts[0]["type"] == "worker_promotion_drained"
+            assert receipts[0]["reason_kind"] == "promotion_drained"
+            assert final_state["promotion"]["receipts"][run_id]["status"] == "consumed"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_drain_cleanup_grace_with_concurrent_task_generation_advance_consumes_without_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent canonical task.generation advance consumes the drained receipt with 0 continuations."""
+    import common
+    import supervisor
+    from rewrite.task_state_store import append_state_commit, load_snapshot
+
+    env = _seed_drain_promotion_env(tmp_path)
+    central = env["central"]
+    event_log = env["event_log"]
+    task = env["task"]
+    ts_identity = env["ts_identity"]
+
+    rs = promotion.runtime_state
+    config = {
+        "paths": {
+            "status_file": str(central / "ai-status.json"),
+            "state_file": str(central / ".orchestrator" / "worker-runtime" / "state.json"),
+            "activity_log": str(central / "ai-activity-log.jsonl"),
+        },
+        "task_state_store": {"mode": "authoritative", "event_log": str(event_log)},
+    }
+    marker_path = tmp_path / "terminal.json"
+    worker = {
+        "run_id": "run-1", "status": "running", "pid": 77777,
+        "pid_start_ticks": 33333, "task_id": task["id"], "task_generation": 1,
+        "queue_event_id": "Q-1", "lease_acquired_at": "now",
+        "runner_status_path": str(marker_path),
+        "status_command_runtime": {"command_root": "/old", "source_sha": "a" * 40},
+        "agent_id": "codex2", "logical_agent_id": "codex2",
+        "request_snapshot": {
+            "task_id": task["id"], "task_generation": 1, "agent_id": "codex2",
+            "reason": "owned_in_progress_dispatch", "metadata": {"task_generation": 1},
+        },
+    }
+    worker["process_generation"] = common.worker_process_generation_id(
+        task_id=task["id"], worker_run_id="run-1", queue_event_id="Q-1",
+        pid=77777, pid_start_ticks=33333,
+    )
+    state = rs.default_state()
+    state["workers"]["run-1"] = worker
+    state["queue"]["events"]["Q-1"] = {
+        "intent": {"event_id": "Q-1", "task_id": task["id"]},
+        "status": "started", "run_id": "run-1",
+    }
+    rs.begin_promotion(state, worker["status_command_runtime"], {"root": "/new", "head": "b" * 40})
+    rs.save_runtime_state(config, state)
+    promotion.write_json_atomic(marker_path, {
+        "run_id": "run-1", "pid": 77777, "status": "running",
+        "status_command_runtime": worker["status_command_runtime"],
+    })
+
+    digest_holder: list[str] = []
+
+    def on_sleep(now: float) -> None:
+        if now >= 2.0 and not digest_holder:
+            digest = rs.load_runtime_state(config)["promotion"]["receipts"]["run-1"]["digest"]
+            digest_holder.append(digest)
+            promotion.write_json_atomic(marker_path, _valid_cleanup_marker(worker, digest))
+
+    clock = _clock_fixture(monkeypatch, on_sleep=on_sleep)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock[0] < 20.0)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+    monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
+
+    drain_result = promotion.qualify_and_drain_incumbent_writers(config)
+    assert drain_result["drained_run_ids"] == ["run-1"]
+    assert drain_result["cleanup_grace_run_ids"] == ["run-1"]
+
+    # Mark promotion ready for candidate runtime, then simulate concurrent canonical generation bump.
+    with rs.runtime_state_update(config) as st:
+        rs.finish_promotion(st, st["promotion"]["epoch"])
+        assert st["promotion"]["receipts"]["run-1"]["status"] == "drained"
+
+    advanced_doc = {"tasks": [{**task, "generation": 2}], "agents": [], "handoffs": [], "blockers": []}
+    append_state_commit(event_log, advanced_doc, source="coordinator-concurrent-bump")
+    (central / "ai-status.json").write_text(json.dumps(advanced_doc) + "\n", encoding="utf-8")
+
+    cand_env = {
+        "PANTHEON_COMMAND_ROOT": "/new",
+        "PANTHEON_COMMAND_RUNTIME_SHA": "b" * 40,
+        "PANTHEON_COMMAND_REMOTE": "ajoe734/pantheon",
+        "PANTHEON_COMMAND_BASE_REF": "origin/dev",
+        "PANTHEON_STATUS_ROOT": str(central.resolve()),
+        "PANTHEON_TASK_STATE_STORE_MODE": "authoritative",
+        "PANTHEON_TASK_STATE_EVENT_LOG": str(event_log),
+        "PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON": json.dumps(ts_identity),
+    }
+    latest_state = rs.load_runtime_state(config)
+    with mock.patch.object(supervisor, "status_command_runtime_env", return_value=cand_env), \
+         mock.patch.object(supervisor, "sync_status_pipeline", return_value=None), \
+         mock.patch.dict(os.environ, cand_env):
+        recovered = supervisor.recover_lost_worker_lease(
+            config,
+            latest_state,
+            latest_state["workers"]["run-1"],
+            reason_kind="promotion_drained",
+            reason="Planned runtime promotion drain.",
+        )
+    assert recovered is True
+    receipt = latest_state["promotion"]["receipts"]["run-1"]
+    assert receipt["status"] == "consumed"
+    assert receipt["resolution"] == "canonical_task_generation_advanced"
+    canonical = load_snapshot(event_log)["state"]
+    assert canonical.get(supervisor.WORKER_RECOVERY_RECEIPTS_KEY, {}) == {}
+
+
+@pytest.mark.parametrize("case", ["exit_53_8s", "exhaust_135s", "state_mutated_20s", "marker_revoked_20s"])
+def test_drain_cleanup_grace_large_state_read_count_and_wall_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """At live state.json scale (>=5,183,833 bytes), stat-token gating keeps reads O(1) and bounded."""
+    rs = promotion.runtime_state
+    config, worker = _seed_bound_drain_worker(tmp_path)
+    state_path = Path(config["paths"]["state_file"])
+    with rs.runtime_state_update(config) as st:
+        st["queue"]["events"]["Q-PAD"] = {
+            "intent": {"event_id": "Q-PAD", "task_id": "HIST-1"},
+            "status": "completed", "run_id": "hist-1",
+        }
+        st["workers"]["hist-1"] = {
+            "run_id": "hist-1", "status": "completed", "queue_event_id": "Q-PAD",
+            "pad": "a" * 5_200_000,
+        }
+    assert state_path.stat().st_size >= 5_183_833
+
+    real_load = rs.load_runtime_state
+    read_count = [0]
+
+    def counting_load(cfg):
+        read_count[0] += 1
+        return real_load(cfg)
+
+    monkeypatch.setattr(rs, "load_runtime_state", counting_load)
+
+    marker_path = Path(worker["runner_status_path"])
+    digest_holder: list[str] = []
+    mutated = [False]
+
+    def on_sleep(now: float) -> None:
+        if now >= 2.0 and not digest_holder:
+            digest = real_load(config)["promotion"]["receipts"]["run-1"]["digest"]
+            digest_holder.append(digest)
+            promotion.write_json_atomic(marker_path, _valid_cleanup_marker(worker, digest))
+        if now >= 20.0 and not mutated[0] and digest_holder:
+            if case == "state_mutated_20s":
+                mutated[0] = True
+                with rs.runtime_state_update(config) as st:
+                    st["workers"]["run-1"]["task_generation"] = 99
+            elif case == "marker_revoked_20s":
+                mutated[0] = True
+                promotion.write_json_atomic(
+                    marker_path,
+                    _valid_cleanup_marker(worker, digest_holder[0], dispatch_binding_revoked=True),
+                )
+
+    clock = _clock_fixture(monkeypatch, on_sleep=on_sleep)
+    monkeypatch.setattr(promotion, "_pid_alive", lambda _pid: clock[0] < 53.8 if case == "exit_53_8s" else True)
+    monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
+    monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
+
+    t0 = time.perf_counter()
+    if case == "exit_53_8s":
+        result = promotion.qualify_and_drain_incumbent_writers(config)
+        wall = time.perf_counter() - t0
+        assert result["cleanup_grace_run_ids"] == ["run-1"]
+        assert read_count[0] == 1
+        assert wall < 3.0
+        assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "drained"
+    elif case == "exhaust_135s":
+        with pytest.raises(RuntimeError, match="did not finish verified drain cleanup within 120s"):
+            promotion.qualify_and_drain_incumbent_writers(config)
+        wall = time.perf_counter() - t0
+        assert clock[0] == pytest.approx(135.0, abs=0.001)
+        assert read_count[0] == 1
+        assert wall < 3.0
+        assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+    elif case == "state_mutated_20s":
+        with pytest.raises(RuntimeError, match="lost verified planned drain binding during cleanup"):
+            promotion.qualify_and_drain_incumbent_writers(config)
+        wall = time.perf_counter() - t0
+        assert clock[0] == pytest.approx(20.0, abs=0.25)
+        assert read_count[0] == 2
+        assert wall < 3.0
+        assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
+    else:
+        with pytest.raises(RuntimeError, match="lost verified planned drain binding during cleanup"):
+            promotion.qualify_and_drain_incumbent_writers(config)
+        wall = time.perf_counter() - t0
+        assert clock[0] == pytest.approx(20.0, abs=0.25)
+        assert read_count[0] == 1
+        assert wall < 3.0
+        assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"

@@ -1,0 +1,254 @@
+{
+  "task_id": "SUP-PROMOTION-RUNNER-CLEANUP-20261229",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "in_review_candidate",
+  "base_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
+  "host_modified": false,
+  "live_runtime_modified": false,
+  "journal_modified": false,
+  "manual_redispatch_performed": false,
+  "permissions_or_checks_relaxed": false,
+  "incident_20261229": {
+    "source_evidence_path": "~/pantheon-acceptance-evidence/SUP-PROMOTION-RUNNER-CLEANUP-20261229-rollback-1421.json",
+    "source_evidence_sha256": "27d216e05b502a4a560b0032655dadb594afeda1f205ea28457fc0c133f55b18",
+    "coordinator_isolated_replay_path": "~/pantheon-acceptance-evidence/SUP-PROMOTION-RUNNER-CLEANUP-20261229-isolated-1428.json",
+    "coordinator_isolated_replay_sha256": "acf3bee6208e8a8d6a1f3a754ab9e88c6b130d5e6af5222d65cb880a4703c74a",
+    "related_work_packages": [
+      "WP4.3 NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226 (#9384)",
+      "WP3.5 DEV-WORKER-TEMP-DIR-BOUND-20261117 (#7538)"
+    ],
+    "incumbent_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+    "candidate_sha": "4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8",
+    "wait_started_utc": "2026-12-29T13:59:43.283386Z",
+    "promotion_request_utc": "2026-12-29T14:15:19.864805Z",
+    "admission_started_utc": "2026-12-29T14:20:44Z",
+    "worker_task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
+    "worker_run_id": "claude-20261229T123932Z-eba4154d",
+    "marker": {
+      "status": "promotion_drained",
+      "signal": 15,
+      "exit_code": 143,
+      "finished_at": "2026-12-29T14:20:46Z",
+      "written_utc": "2026-12-29T14:20:47.088229Z",
+      "digest_present": true
+    },
+    "observed_prepared_at_utc": [
+      "2026-12-29T14:20:50Z",
+      "2026-12-29T14:21:17Z"
+    ],
+    "incumbent_restarted_approx_utc": "2026-12-29T14:21:00Z",
+    "temp_mtime_utc": "2026-12-29T14:21:38.867374Z",
+    "change_after_marker_seconds": 51.779,
+    "admission_end_utc": "2026-12-29T14:21:38Z",
+    "outcome": "rolled_back",
+    "hold_exit_code": 1,
+    "confirmed_receipts": 0,
+    "subsequent_recovery": {
+      "type": "worker_lost_lease",
+      "status": "reassigned",
+      "fence_generation": 18,
+      "recovery_role": "owner"
+    },
+    "evidentiary_limits": "Directory mtime (51.779s after marker write) is supporting evidence of late activity only, not an attributable PID exit timestamp. Native exit text was not retained. Mechanism was verified through isolated reproduction with real worker_runner.py and corroborated by coordinator replay isolated-1428.json."
+  },
+  "isolated_reproduction": {
+    "script": "$TMPDIR/repro_baseline.py (uncommitted temporary harness using real .orchestrator/worker_runner.py and delayed finally: remove_worker_temp_dir)",
+    "baseline_unmodified_code": {
+      "termination_timeout_seconds": 15.0,
+      "cleanup_delay_seconds": 16.0,
+      "replace_elapsed_seconds": 15.444,
+      "total_until_pid_exit_seconds": 16.988,
+      "runner_exit_code": 143,
+      "outcome": "failed",
+      "error": "RuntimeError: worker process 563 (codex-20261229T140000Z-repro001) did not stop within 15s",
+      "restarted_pid": 42,
+      "promotion_phase": "rolled_back",
+      "confirmed_receipts": 0,
+      "marker_status": "promotion_drained",
+      "marker_signal": 15,
+      "marker_exit_code": 143,
+      "marker_digest_present": true,
+      "cleanup_marker_present_after_exit": true
+    },
+    "post_fix_real_wall_clock": {
+      "termination_timeout_seconds": 15.0,
+      "cleanup_delay_seconds": 16.0,
+      "replace_elapsed_seconds": 17.368,
+      "total_until_pid_exit_seconds": 17.38,
+      "runner_exit_code": 0,
+      "outcome": "launched",
+      "error": null,
+      "restarted_pid": null,
+      "promotion_phase": "ready",
+      "confirmed_receipts": 1,
+      "marker_status": "promotion_drained",
+      "marker_signal": 15,
+      "marker_exit_code": 143,
+      "marker_finished_at": "2026-12-29T15:05:08Z",
+      "marker_digest_present": true,
+      "cleanup_marker_present_after_exit": true,
+      "cleanup_grace_run_ids": [
+        "codex-20261229T140000Z-repro001"
+      ],
+      "cleanup_grace_waited_seconds": {
+        "codex-20261229T140000Z-repro001": 2.008
+      }
+    }
+  },
+  "large_state_overhead_measurement": {
+    "live_state_reference_bytes": 5183833,
+    "poll_interval_seconds": 0.25,
+    "mechanism": "os.lstat regular-file token (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) guards both state.json and marker_file; load_runtime_state runs once on cleanup-grace entry and re-runs only if state.json stat token changes; marker-only changes re-read only marker_file against the cached prepared binding; final exit always re-reads marker_file and performs authoritative runtime_state_update CAS.",
+    "measured_cases": {
+      "exit_53_8s": {
+        "state_bytes": 5203587,
+        "simulated_seconds": 54.0,
+        "load_runtime_state_calls": 1,
+        "stat_token_calls": 314,
+        "wall_seconds": 0.15,
+        "outcome": "drained"
+      },
+      "exhaust_135s": {
+        "state_bytes": 5203589,
+        "simulated_seconds": 135.0,
+        "load_runtime_state_calls": 1,
+        "stat_token_calls": 962,
+        "wall_seconds": 0.1289,
+        "outcome": "raised",
+        "error": "worker process 77777 (run-1) did not finish verified drain cleanup within 120s (after 15s termination timeout)"
+      },
+      "state_mutated_20s": {
+        "state_bytes": 5203594,
+        "simulated_seconds": 20.0,
+        "load_runtime_state_calls": 2,
+        "stat_token_calls": 44,
+        "wall_seconds": 0.1121,
+        "outcome": "raised",
+        "error": "worker process 77777 (run-1) lost verified planned drain binding during cleanup"
+      },
+      "marker_revoked_20s": {
+        "state_bytes": 5203595,
+        "simulated_seconds": 20.0,
+        "load_runtime_state_calls": 1,
+        "stat_token_calls": 44,
+        "wall_seconds": 0.107,
+        "outcome": "raised",
+        "error": "worker process 77777 (run-1) lost verified planned drain binding during cleanup"
+      }
+    }
+  },
+  "fix_summary": {
+    "file": "scripts/promote_supervisor_runtime.py",
+    "default_verified_drain_cleanup_timeout_seconds": 120.0,
+    "cleanup_poll_interval_seconds": 0.25,
+    "shared_helpers": [
+      "_regular_file_stat_token",
+      "_validated_prepared_drain_binding",
+      "_marker_matches_prepared_receipt"
+    ],
+    "behavior": "After the initial 15s termination_timeout expires, grant one bounded per-worker cleanup grace (default 120.0s, 250ms poll) only while a regular non-symlink promotion_drained marker (no revocation keys, signal 15, exit 143/-15, non-boolean int pid/signal/exit_code, non-empty finished_at, matching run_id, optional matching task_id, matching status_command_runtime and promotion_drain_digest), live runtime state (promotion.phase=='draining', unchanged epoch, unchanged worker binding and conflict status, valid process identity, prepared receipt digest match, valid_promotion_drain(..., terminal=True) probe without mutation), and pinned Linux /proc start ticks remain valid. Stat-token gating keeps full state.json reads O(1) unless state.json changes. Receipt stays 'prepared' during cleanup and transitions to 'drained' only after confirmed real exit and final runtime-state CAS.",
+    "unchanged_15s_budgets": [
+      "stop_existing_supervisor",
+      "stop_unaccepted_candidate",
+      "readiness wait",
+      "task-state store lock drain",
+      "unmarked workers",
+      "legacy workers without promotion_drain_digest",
+      "revoked workers",
+      "invalid/mismatched markers"
+    ],
+    "preserved_invariants": [
+      "runtime admission lock",
+      "sealed command runtime",
+      "non-migrating storage on ordinary promotion",
+      "live-state CAS before confirming drained receipt",
+      "fail-closed rollback on expiration, missing/invalid/revoked marker, or concurrent runtime mutation",
+      "cross-family independent review requirement"
+    ],
+    "additive_result_fields": [
+      "writer_drain.cleanup_grace_run_ids",
+      "writer_drain.cleanup_grace_waited_seconds",
+      "verified_drain_cleanup_timeout_seconds"
+    ]
+  },
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_services": 0,
+    "new_queues": 0,
+    "new_persistent_writers": 0,
+    "storage_impact": "Zero new files, directories, tables, or caches. In-memory stat-token-gated polling inside existing qualify_and_drain_incumbent_writers and 3 additive scalar/list fields in the existing promotion evidence JSON.",
+    "manifest_sync_required": false
+  },
+  "separate_evidence_tracks": {
+    "source_and_isolated_verification": {
+      "status": "passed",
+      "tested_blobs": {
+        "scripts/promote_supervisor_runtime.py": "dd2ed8bd76727d982ae1ca7c212687bcefe05fcb",
+        "scripts/test_promote_supervisor_runtime.py": "4c87603310d96d33388fda338ecf4cda4b977958",
+        "docs/operations/supervisor-runtime-promotion-drain.md": "d053ed1bfec9c92f1c3e2bce1a82d6d439c6600c",
+        "docs/operations/problem-register.md": "8fb18efb5d392ec041cfd62bd886f1cadd04b189"
+      },
+      "commands": [
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"not test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync\"",
+          "exit_code": 0,
+          "summary": "169 passed, 3 deselected in 54.34s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync\"",
+          "exit_code": 0,
+          "summary": "3 passed, 169 deselected in 174.85s (0:02:54)"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_runtime_state.py -k \"promotion or drain\"",
+          "exit_code": 0,
+          "summary": "4 passed, 40 deselected, 4 subtests passed in 2.82s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_supervisor.py -k \"promotion or drain\"",
+          "exit_code": 0,
+          "summary": "14 passed, 504 deselected, 11 subtests passed in 35.56s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/native_rollout/test_rollout.py",
+          "exit_code": 0,
+          "summary": "25 passed, 67 subtests passed in 5.82s"
+        },
+        {
+          "command": "PANTHEON_WORKER_TEMP_ROOT=\"$TMPDIR/test-worker-temp\" .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_worker_runner_heartbeat.py -k \"promotion or drain\"",
+          "exit_code": 0,
+          "summary": "3 passed, 82 deselected in 12.18s",
+          "note": "PANTHEON_WORKER_TEMP_ROOT set to writable subdir inside worker sandbox where parent /tmp/pantheon-worker-temp is mounted read-only."
+        },
+        {
+          "command": "git diff --check",
+          "exit_code": 0,
+          "summary": "clean"
+        }
+      ]
+    },
+    "independent_review": {
+      "status": "pending_codex_review",
+      "reviewer": "Codex",
+      "review_focus": "Verify 5.18 MB large-state read counts (1/1/2/1), stat-token gating, exit-only confirmation, final CAS, and time bounds."
+    },
+    "ci_checks": {
+      "status": "pending_pr_ci"
+    },
+    "native_promotion_activation": {
+      "status": "pending_coordinator_activation"
+    },
+    "post_activation_automatic_continuation": {
+      "status": "pending_post_activation"
+    }
+  },
+  "residual_risks": [
+    "If synchronous worker temp cleanup ever exceeds the 120s cleanup grace budget, promotion still fails closed and rolls back with zero confirmed receipts (intentional upper bound to prevent indefinite hangs).",
+    "In the 2026-12-29 rollback incident, native exit text was not retained and temp directory mtime (51.779s) is indirect evidence rather than an attributable PID exit timestamp.",
+    "Live activation requires merge through the canonical integrator followed by coordinator-owned native promotion; a source merge alone does not update the running supervisor.",
+    "worker_runner_heartbeat tests run inside a worker sandbox require a writable PANTHEON_WORKER_TEMP_ROOT because /tmp/pantheon-worker-temp is mounted read-only."
+  ]
+}
