@@ -3079,7 +3079,8 @@ def test_scored_seed_match_keeps_its_family_through_search_and_registrar(tmp_pat
 
 # --- POOL-REFILL-DISCOVERY-SEARCH-ORDER-20261229: the search starts after this cycle's discovery ---
 
-def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True):
+def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True, old_research=False, run_budget=1,
+                   templates=('alpha101:#12', 'qlib_alpha158:CORD10')):
     """Real cycle and Research demand routes and run records; only the child interpreter runs in process."""
     from services.persona import test_persona_demand_discovery as discovery
 
@@ -3089,7 +3090,7 @@ def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True):
     world.registry_specs = [discovery._news_ticket('same', ['tw_price_daily.close', 'tw_price_daily.volume'])]
     gate, registrar = _PassGate(passed=passed), _Registrar()
     context = {'dataset': attested_view(history_days=120), 'universe': ['2330.TW', '0050.TW'],
-               'templates': entries('alpha101:#12', 'qlib_alpha158:CORD10')}
+               'templates': entries(*templates)}
     launches, waiting = [], []
 
     def launch(request):
@@ -3103,7 +3104,7 @@ def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True):
                 return service.research_demand_store.record_template_search(
                     tenant, demand_id, {**record, 'search_id': request['search_id']}, **kwargs)
 
-        TemplateDemandSearch(store=Store(), gate=gate, registrar=registrar, run_budget=1,
+        TemplateDemandSearch(store=Store(), gate=gate, registrar=registrar, run_budget=run_budget,
                              context_loader=lambda _: context, lock_path=tmp_path / 'search.lock',
                              cgroup_memory_max_path=tmp_path / 'no-cgroup-memory.max').run(
                                  service._search_demand(request))
@@ -3121,6 +3122,8 @@ def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True):
 
     def transport(method, service_name, path, tenant, body=None):
         if path.endswith('/persona-demands/reconcile'):
+            if old_research:  # the previous route never reads the flag and never confirms a hold
+                body = {k: v for k, v in body.items() if k != 'search'}
             return service.reconcile_persona_research_demands(body, tenant_id=tenant)
         if path.endswith('/actions'):
             return service.record_persona_research_demand_discovery(path.split('/')[-2], body, tenant_id=tenant)
@@ -3199,3 +3202,28 @@ def test_reconcile_without_the_search_flag_still_searches(tmp_path, monkeypatch,
     assert env.launches == [] and env.service.store.list_runs() == []
     env.service.reconcile_persona_research_demands(body, tenant_id=demand['tenant_id'])
     assert env.launches == [demand['demand_id']]
+
+
+@pytest.mark.parametrize('old_research', [False, True], ids=['new-research', 'old-research'])
+def test_a_failed_first_read_searches_the_open_demand_once_and_keeps_its_error(
+        tmp_path, monkeypatch, configured_owners, old_research):
+    from services.research import query_plan
+
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False, old_research=old_research)
+    demand = _open_cycle_demand(env, 'no_live_members')
+    monkeypatch.setattr(query_plan, 'QUERY_VOCABULARY_PATH', tmp_path / 'missing-vocabulary.json')
+    out = env.run()
+    assert (out['status'], out['step']) == ('failed', 'observe'), out
+    assert '503' in out['reason']
+    assert env.launches == [demand['demand_id']]
+
+
+@pytest.mark.parametrize('queued', [False, True], ids=['immediate', 'queued'])
+def test_a_research_that_ignores_the_flag_gets_no_extra_search(tmp_path, monkeypatch, configured_owners, queued):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=queued, old_research=True, passed=False,
+                         templates=('alpha101:#12', 'qlib_alpha158:CORD10', 'qlib_alpha158:KMID',
+                                    'qlib_alpha158:ROC5'))
+    _open_cycle_demand(env, 'no_live_members')
+    assert env.run()['status'] == 'completed'
+    # one per cycle read, as before this change; a queued run waiting for the slot absorbs the second
+    assert len(env.launches) == len(env.service.store.list_runs()) == (1 if queued else 2)

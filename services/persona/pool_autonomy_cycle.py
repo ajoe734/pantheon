@@ -291,8 +291,8 @@ def _registration_trace(persona, demands, candidates):
     return trace
 
 
-# Set while the cycle reads demands before this cycle's discovery is recorded.
-_DEFER_DEMAND_SEARCH: ContextVar[bool] = ContextVar("pool_cycle_defer_demand_search", default=False)
+# While the cycle reads demands before recording discovery: collects Research's "I held the search back" answers.
+_HELD_SEARCHES: ContextVar[list | None] = ContextVar("pool_cycle_held_searches", default=None)
 
 
 class PoolAutonomyCycle:
@@ -330,8 +330,8 @@ class PoolAutonomyCycle:
                        for ref in sorted(observed_live - {m["artifact_ref"] for m in pool["members"] if m["stage"] != "removed"})]
         memory_errors: list[str] = []
         self._learn(persona, pre_learned, packet_id, memory_errors)
-        demands = self._read_demands(persona, pool["members"])
         with self._demand_search_after_discovery(persona, pool["members"]):
+            demands = ports.reconcile_demands(persona, pool["members"])
             candidates = ports.candidates(persona, pool)
             failed_families = ({str(f).lower() for f in ports.recall_tried_families(persona)}
                                | {str(e["family"]).lower() for e in pre_learned if e.get("family")})
@@ -376,29 +376,29 @@ class PoolAutonomyCycle:
                 "learn": {"memory_entries": [e["outcome"] for e in learned], "memory_write_errors": memory_errors,
                 "tried_families": sorted({str(e["family"]) for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
 
-    def _read_demands(self, persona, members):
-        """Reconcile without starting a template search, when the ports can hold it back."""
-        with getattr(self.ports, "defer_demand_search", nullcontext)():
-            return self.ports.reconcile_demands(persona, members)
-
     @contextmanager
     def _demand_search_after_discovery(self, persona, members):
         """Start Research's template search once, after this cycle's match requests are recorded.
 
         A search started by an earlier reconcile could read the demand before the requests were saved and spend
         its budget elsewhere. The trigger is one ordinary reconcile, so it also covers a demand opened in this
-        cycle. A failed cycle still triggers it, with whatever is already durable.
+        cycle, and a failed cycle still triggers it. It is owed only when Research said it held a search back:
+        a Research that ignores the flag has already started it.
         """
-        deferred = hasattr(self.ports, "defer_demand_search")
+        held: list = []
+
+        def trigger():
+            if held:
+                self.ports.reconcile_demands(persona, members)
+
         try:
-            yield
+            with getattr(self.ports, "defer_demand_search", lambda: nullcontext(held))() as held:
+                yield
         except Exception:
-            if deferred:
-                with suppress(Exception):  # the cycle's own failure is the one to report
-                    self.ports.reconcile_demands(persona, members)
+            with suppress(Exception):  # the cycle's own failure is the one to report
+                trigger()
             raise
-        if deferred:
-            self.ports.reconcile_demands(persona, members)
+        trigger()
 
     def _request_regime_fit(self, persona: Mapping[str, Any]) -> dict[str, Any]:
         """Ask the research owner to fit regime models when due; never raises or blocks the cycle."""
@@ -439,7 +439,7 @@ class PoolAutonomyCycle:
         if not hasattr(ports, "discover_for_demand"):
             return []
         out: list[dict[str, Any]] = []
-        for demand in self._read_demands(persona, pool["members"]):
+        for demand in ports.reconcile_demands(persona, pool["members"]):
             if demand.get("status") != "open":
                 continue
             entry: dict[str, Any] = {"demand_id": demand["demand_id"]}
@@ -977,17 +977,29 @@ class HttpPoolCyclePorts(PoolPublishPort):
 
     @contextmanager
     def defer_demand_search(self):
-        """Within this block ``reconcile_demands`` asks Research not to start template searches."""
-        token = _DEFER_DEMAND_SEARCH.set(True)
+        """Within this block ``reconcile_demands`` asks Research not to start template searches.
+
+        Yields a list that is non-empty once Research confirmed it held one back.
+        """
+        held: list = []
+        token = _HELD_SEARCHES.set(held)
         try:
-            yield
+            yield held
         finally:
-            _DEFER_DEMAND_SEARCH.reset(token)
+            _HELD_SEARCHES.reset(token)
 
     def reconcile_demands(self, persona, members):
-        out = self._call("POST", "research", "/api/research/persona-demands/reconcile", persona,
-                         {"persona_id": persona["persona_id"], "members": members,
-                          **({"search": False} if _DEFER_DEMAND_SEARCH.get() else {})})
+        held = _HELD_SEARCHES.get()
+        try:
+            out = self._call("POST", "research", "/api/research/persona-demands/reconcile", persona,
+                             {"persona_id": persona["persona_id"], "members": members,
+                              **({} if held is None else {"search": False})})
+        except Exception as exc:  # an error answer after the demands were saved carries the same confirmation
+            if held is not None and (getattr(exc, "headers", None) or {}).get("X-Template-Search") == "deferred":
+                held.append(True)
+            raise
+        if held is not None and out.get("search") == "deferred":
+            held.append(True)
         if any(d.get("tenant_id") != persona["tenant_id"] or d.get("persona_id") != persona["persona_id"]
                for d in out["demands"]):
             raise RuntimeError("research_demand_scope_mismatch")
