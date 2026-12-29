@@ -1061,7 +1061,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         try:
             sources = self.discovery_loader(persona, **continuation)
             # A tenant-filtered window can contain zero rows and still have a next page.
-            seeds = sources["seeds"]
+            seeds = sources.get("seeds", [])
             following = getattr(seeds, "continuation", {})
             if getattr(seeds, "tenant_id", tenant) != tenant or following.get("page_token_tenant_id", tenant) != tenant:
                 raise ValueError("seed_cursor_scope_mismatch")
