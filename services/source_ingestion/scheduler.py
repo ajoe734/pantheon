@@ -1984,10 +1984,10 @@ class IngestionScheduler:
         )
         self.store.upsert_run(run)
         starting_watermark = self.store.get_watermark(connector_id)
-        last_error: Exception | None = None
+        message = "scheduled ingest failed"
         last_typed_failure: Mapping[str, Any] | None = None
 
-        for attempt in range(1, self.max_attempts + 1):
+        for _ in range(self.max_attempts):
             try:
                 fetched = fetch_batch(starting_watermark.value if starting_watermark else None)
                 batch = fetched if isinstance(fetched, IngestBatch) else IngestBatch(records=tuple(fetched))
@@ -2032,7 +2032,19 @@ class IngestionScheduler:
                     rejected_audit_actions.append(audit_action)
                 if run.status == IngestRunStatus.FETCHING:
                     run.transition(IngestRunStatus.NORMALIZING, message="Scheduled source records fetched")
-                if run.raw_count > 0 and run.normalized_count == 0 and run.rejected_count == run.raw_count:
+                all_rejected = run.raw_count > 0 and run.rejected_count == run.raw_count
+                commit_now = not defer_commit and not (delivery and any(
+                    r.source_type != connector.source_type for r in batch.records))
+                # Keep acknowledgement failures retryable. NORMALIZING can
+                # still transition to REJECTED or FAILED on a later attempt.
+                if not all_rejected and commit_now and delivery:
+                    delivery.acknowledge()
+            except Exception as exc:  # noqa: BLE001 - scheduler must DLQ final governed failures.
+                message = str(exc)
+                last_typed_failure = typed_failure_for_exception(exc)
+            else:
+                # Never replay a successful acknowledgement on a storage error.
+                if all_rejected:
                     run.transition(IngestRunStatus.REJECTED, message="Scheduled source records rejected and routed to DLQ")
                     self.store.upsert_run(run)
                     return ScheduledIngestResult(
@@ -2050,8 +2062,7 @@ class IngestionScheduler:
                             "retryable": False,
                         },
                     )
-                if run.status == IngestRunStatus.NORMALIZING:
-                    run.transition(IngestRunStatus.INDEXING, message="Scheduled source records normalized")
+                run.transition(IngestRunStatus.INDEXING, message="Scheduled source records normalized")
                 run.transition(IngestRunStatus.COMPLETED, message="Scheduled source records ready for indexing")
                 self.store.upsert_run(run)
                 watermark = SourceWatermark(
@@ -2063,10 +2074,7 @@ class IngestionScheduler:
                     else str(run.finished_at),
                     last_ingest_run_id=run.ingest_run_id,
                 )
-                if not defer_commit and not (delivery and any(
-                        r.source_type != connector.source_type for r in batch.records)):
-                    if delivery:
-                        delivery.acknowledge()
+                if commit_now:
                     self.store.update_watermark(watermark)
                     self.store.clear_failure_repeat(connector_id)
                 return ScheduledIngestResult(
@@ -2078,13 +2086,12 @@ class IngestionScheduler:
                     frontier_id=frontier_id,
                     collector_delivery=delivery,
                 )
-            except Exception as exc:  # noqa: BLE001 - scheduler must DLQ final governed failures.
-                last_error = exc
-                last_typed_failure = typed_failure_for_exception(exc)
-                if attempt < self.max_attempts:
-                    continue
+            finally:
+                # The next fetch may need the same lock. Drop every scheduler
+                # reference before retry or DLQ, leaving any returned result
+                # in charge of its delivery. Never retain an exception traceback.
+                fetched = batch = delivery = None
 
-        message = str(last_error or "scheduled ingest failed")
         self.manager.fail_run(run.ingest_run_id, message=message)
         self.store.upsert_run(run)
         trace = TraceContext(
