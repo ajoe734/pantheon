@@ -39,7 +39,8 @@ def test_write_run_dual_writes_and_keeps_current_stores(tmp_path):
     assert (tmp_path / "raw" / "twse-daily" / "tw_price_daily" / "date=2026-11-13" / "run-1.jsonl").is_file()
     assert (tmp_path / "normalized" / "tw_price_daily" / "date=2026-11-13" / "run-1.jsonl").is_file()
     assert set(manifest) == {"schema_version", "ingest_run_id", "created_at", "raw_refs", "normalized_refs",
-                             "feature_refs", "summary"}
+                             "feature_refs", "summary", "keyed_receipts"}  # the last one: tw_index_daily is keyed
+    assert [(r["dataset"], r["status"]) for r in manifest["keyed_receipts"]] == [("tw_index_daily", "written")]
     # and the daily bars store also holds exactly the two daily rows (other dataset not included)
     got = DailyBarsReader(tmp_path).read_range(["2330.TW", "2317.TW"], "2026-11-13", "2026-11-13")
     assert [len(v) for v in got.values()] == [1, 1] and got["2330.TW"][0]["close"] == 900.0
