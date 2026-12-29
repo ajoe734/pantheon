@@ -133,6 +133,7 @@ from services.control_plane.bff.management_read_models.trading_performance impor
 from services.control_plane.bff.ports.persona_training import OwnerReadUnconfiguredError
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source
+from services.execution.lean_runtime.performance_telemetry import is_portfolio_mark_fresh
 from services.execution.market_snapshot_admission import TAIPEI_TZ
 from services.control_plane.bff.core.display_names import _persona_label
 
@@ -2744,7 +2745,9 @@ def _pulse_paused_book_is_proven(
     book's own time cannot be ordered against it, so it counts as uncovered.
     Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
     then the last valued sample stays visible but is not current proof. An open
-    book also needs every holding marked, adding up to the valuation's equity.
+    book also needs every holding marked, adding up to the valuation's equity,
+    and every mark sourced and still current at the snapshot: a served summary
+    keeps the ``market_value`` it computed when the mark was fresh.
     """
     ctx = row.get("performance_context") or {}
     book = raw.get("ledger_book")
@@ -2829,7 +2832,15 @@ def _pulse_paused_book_is_proven(
             quantity, multiplier, entry = (
                 _pulse_number(item.get(k)) for k in ("quantity", "multiplier", "average_price"))
             worth = None if None in (quantity, multiplier, entry) else worth - quantity * multiplier * entry
-        if worth is None:
+        # Same symbol key, age and provenance rule Telemetry ages marks with.
+        instrument = str(item.get("instrument_id") or "")
+        marked_at = _parse_time(item.get("mark_as_of"))
+        if (worth is None or marked_at == unknown or not item.get("mark_source_ref")
+                or not is_portfolio_mark_fresh(
+                    symbol=instrument if instrument.startswith("ssf:") else item.get("symbol"),
+                    mark_as_of=marked_at, now_dt=_parse_time(ctx.get("snapshot_at")),
+                    observed_at=item.get("mark_observed_at"), lineage=item.get("mark_lineage"),
+                    calendar_evidence=item.get("mark_calendar_evidence"))):
             return False
         holdings += worth
     # Rows round average entry to six places; a cent absorbs that on futures.

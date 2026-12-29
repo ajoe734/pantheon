@@ -224,5 +224,18 @@
       "test_ci_test_inventory.py + test_meetings_views.py": "110 passed",
       "ci_test_inventory.py check, check_test_wall_clock.py check": "exit 0"
     }
+  },
+  "review_round_12": {
+    "reviewed_head": "dcd79a7f90fbbf0190ad454040e83e2b549b743b",
+    "findings": [
+      "An open paused book kept the market_value computed while its mark was fresh, so the formal list read (no now, no rebuild) summed a previous-close mark as a 3/3 total."
+    ],
+    "change": "The paused-book proof requires every open holding to carry a mark source and time that is_portfolio_mark_fresh accepts at the Pulse snapshot, with the same futures symbol key, observed_at, lineage and calendar evidence.",
+    "controls": "TelemetryIngestService.list_runtime_summaries(tenant_id='pantheon-dev') with a 06:13Z clock, then a full pulse read: the 12-28 close gives B/C 1316.522438 TWD and total_pnl null; the 12-29 close sums 3/3. With the production file at the reviewed head, that negative and 4 missing source/time/lineage/receipt cases fail.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "216 passed",
+      "trading pulse, ranking evidence composition, quarterly read latency, portfolio book contract": "233 passed",
+      "cross-page probe, management cockpit, ledger book": "159 passed, 4 subtests passed"
+    }
   }
 }

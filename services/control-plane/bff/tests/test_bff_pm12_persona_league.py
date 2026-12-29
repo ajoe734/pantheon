@@ -2210,7 +2210,7 @@ def test_close_pause_fresh_heartbeat_cannot_total_an_unbooked_fill(late_fill_at,
 _HEARTBEATS = ["2026-12-29T05:30:00Z", "2026-12-29T06:12:58Z"]
 
 
-def _close_projected_events(alive_at, *events, positions=(), fills=None):
+def _close_projected_events(alive_at, *events, positions=(), fills=None, closed=None, read=None):
     """close-a as one whole projection: ``fills``, book, valuation, ``events`` and a heartbeat."""
     def apply(store):
         from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
@@ -2220,8 +2220,8 @@ def _close_projected_events(alive_at, *events, positions=(), fills=None):
         held = store.summaries["rt-close-a"]["ledger_book"]["account_facts"]["positions"]
         # With nothing after it, an open book is valued at today's close; otherwise
         # during the session at 05:29, on the previous close.
-        closed = bool(held) and not events
-        _, sample = _close_valuation(_CLOSE_PNL["close-a"], held, mark_day="2026-12-29" if closed else "2026-12-28")
+        at_close = bool(held) and not events if closed is None else closed
+        _, sample = _close_valuation(_CLOSE_PNL["close-a"], held, mark_day="2026-12-29" if at_close else "2026-12-28")
         base = {"runtime_id": "rt-close-a", "binding_id": "rb-close-a", "capital_pool_id": "pool-close-a",
                 "tenant_id": "pantheon-dev", "deployment_stage": "paper", "environment": "paper"}
         valued = {**base, "created_at": "2026-12-29T05:29:00Z"}
@@ -2232,16 +2232,52 @@ def _close_projected_events(alive_at, *events, positions=(), fills=None):
             **valued, "event_id": "book", "event_type": "runtime_state_snapshot", "metrics": {"state_snapshot": 1},
             "metadata": {"account_facts": store.summaries["rt-close-a"]["ledger_book"]["account_facts"]}})
         projection.project_event({
-            **valued, **({"created_at": "2026-12-29T05:30:00Z"} if closed else {}), "event_id": "valuation",
-            "event_type": "pnl_snapshot", "pnl_as_of": "2026-12-29T05:30:00Z" if closed else valued["created_at"],
+            **valued, **({"created_at": "2026-12-29T05:30:00Z"} if at_close else {}), "event_id": "valuation",
+            "event_type": "pnl_snapshot", "pnl_as_of": "2026-12-29T05:30:00Z" if at_close else valued["created_at"],
             **sample})
         for number, event in enumerate(events):
             projection.project_event({**base, "event_id": f"extra-{number}", **event})
         projection.project_event({**base, "event_id": "alive", "event_type": "heartbeat", "created_at": alive_at,
                                   "metrics": {"heartbeat": 1}, "metadata": {}})
-        store.summaries["rt-close-a"] = projection.get(
+        store.summaries["rt-close-a"] = read(projection) if read else projection.get(
             "rt-close-a", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
     return apply
+
+
+def _close_listed(tmp_path, monkeypatch):
+    """The production list read: no ``now``, so holdings are not rebuilt at read time."""
+    from services.telemetry import runtime_summary
+    from services.telemetry.ingest_svc import TelemetryIngestService
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(_CLOSE_SNAP.replace("Z", "+00:00"))
+
+    def read(projection):
+        service = TelemetryIngestService(
+            storage_dir=str(tmp_path), buffer_backend="memory", runtime_summary_store=projection)
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_summary, "datetime", _Clock)
+            summary, = service.list_runtime_summaries(tenant_id="pantheon-dev")
+        return summary
+    return read
+
+
+@pytest.mark.parametrize("closed, covered", [(False, 2), (True, 3)], ids=["previous_close", "today_close"])
+def test_close_pause_listed_open_book_is_summed_only_on_a_current_mark(closed, covered, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[1], positions=("2330",), closed=closed,
+                            read=_close_listed(tmp_path, monkeypatch))(store)
+    holding, = store.summaries["rt-close-a"]["positions"]
+    # The served row keeps its amount either way; only the mark's age tells them apart.
+    assert holding["market_value"] == pytest.approx(10 * _CLOSE_MARK)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
+    expected = sum(_CLOSE_PNL.values()) - (_CLOSE_PNL["close-a"] if covered == 2 else 0)
+    assert group["value"] == pytest.approx(expected)
+    assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
 
 
 def _close_refusal(alive_at):
@@ -2357,10 +2393,15 @@ def _close_edit_holding(**changes):
     (_close_edit_holding(market_value=None), 2),
     (_close_edit_holding(market_value=1.0), 2),
     (lambda s: s.update(positions=[]), 2),
+    (_close_edit_holding(mark_source_ref=None), 2),
+    (_close_edit_holding(mark_as_of=None), 2),
+    (_close_edit_holding(mark_lineage=None), 2),
+    (_close_edit_holding(mark_observed_at=None), 2),
     # A future adds its gain over entry to equity, not its notional.
     (_close_edit_holding(kind="stock_future", multiplier=1.0, average_price=2140.0, market_value=43_400.0), 3),
     (_close_edit_holding(kind="stock_future", multiplier=1.0, average_price=None), 2),
-], ids=["unmarked", "mark_disagrees_with_equity", "holding_not_listed", "future", "future_without_entry"])
+], ids=["unmarked", "mark_disagrees_with_equity", "holding_not_listed", "no_mark_source", "undated_mark",
+        "no_mark_lineage", "no_mark_receipt", "future", "future_without_entry"])
 def test_close_pause_sums_an_open_book_only_with_every_holding_valued(change, covered):
     store = _ClosePauseStore()
     _close_then(partial(_close_projected_events, positions=("2330",)), _HEARTBEATS[1], change)(store)
