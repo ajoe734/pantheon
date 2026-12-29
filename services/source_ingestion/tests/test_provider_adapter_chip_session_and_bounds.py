@@ -350,7 +350,7 @@ def test_request_ceiling_with_frontier_retry(tmp_path, monkeypatch, ssf):
 
 def test_dateless_margin_needs_calendar_and_cannot_verify_null_against_null(tmp_path, monkeypatch):
     provider = chip_profile_provider("tw-official-twse-margin-balances")
-    payload = [{"Code": "2330"}]
+    payload = [{"Code": "2330", "融資今日餘額": "100", "融券今日餘額": "50"}]
     call = scheduled(provider, "tw_margin_short_balance", payload, venues=["TWSE"])
     pin_clock(monkeypatch, "2040-12-25T08:25:00+08:00")
     with pytest.raises(SourceEvidenceError):

@@ -123,7 +123,8 @@ def test_first_load_only_when_previous_holds_legacy_rows_and_gap_fails_closed(tm
     _write(tmp_path, "2026-11-18", TWSE, _rows(3, None))  # stored before PR 7655: fetch-date partition, date ''
     assert lookup(TWSE, date(2026, 11, 18)) is None
     adapter_kwargs = margin_chain_wiring(TWSE, root=tmp_path)
-    assert verify_margin_session_chain(TWSE, date(2026, 11, 19), _payload(3), lookup(TWSE, date(2026, 11, 18)),
+    first_load = [{**row, "margin_balance": 100, "short_balance": 50} for row in _payload(3)]
+    assert verify_margin_session_chain(TWSE, date(2026, 11, 19), first_load, lookup(TWSE, date(2026, 11, 18)),
                                        accept_first_load=adapter_kwargs["accept_first_load"])["first_load_accepted"] is True
     with pytest.raises(ChipSessionUndecidable, match="gap"):  # later missing previous session
         lookup(TWSE, date(2026, 11, 17))
