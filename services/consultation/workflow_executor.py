@@ -1959,11 +1959,13 @@ class _HttpMeetingStoreProxy:
                 if isinstance(a, Mapping) else a
                 for a in meeting.get("prior_actions") or []
             ]
-            if isinstance(meeting.get("actions"), list):
-                meeting["actions"] = [
+            for key in ("actions", "in_round_actions"):
+                if not isinstance(meeting.get(key), list):
+                    continue
+                meeting[key] = [
                     {k: v for k, v in a.items() if k not in _detail_only_action_keys}
                     if isinstance(a, Mapping) else a
-                    for a in meeting["actions"]
+                    for a in meeting[key]
                 ]
             if isinstance(meeting.get("synthesis"), Mapping) and isinstance(meeting["synthesis"].get("actions"), list):
                 synth_copy = dict(meeting["synthesis"])

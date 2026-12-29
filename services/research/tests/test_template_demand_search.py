@@ -2573,6 +2573,67 @@ def _attempted(row):
     return [r['template_id'] for r in row['discovery']['template_search']['attempts'].values()]
 
 
+@pytest.mark.parametrize('legacy_start', [False, True])
+def test_volume_variants_share_each_round_and_resume_across_restarts(tmp_path, legacy_start):
+    volume = [view for view in entries()
+              if (tpl := view['entry']['metadata']['alpha_template'])['origin']['library'] == 'qlib_alpha158'
+              and tpl['family'] == 'volume' and tpl['scope'] == 'time_series']
+    assert len(volume) == 40
+    family = 'template:qlib_alpha158:volume'
+    formulas = ['CORD', 'CORR', 'VMA', 'VSTD', 'VSUMD', 'VSUMN', 'VSUMP', 'WVMA']
+    windows = [10, 20, 30, 5, 60]  # registry-id order within each formula
+    if legacy_start:
+        # Reproduce the ten attempts already on disk before this ordering change.
+        prior = sorted(volume, key=lambda view: view['entry']['registry_id'])[:10]
+        search, _, demand, _ = setup_search(tmp_path, templates=prior)
+        assert set(_attempted(search.run(demand))) == {
+            f'qlib_alpha158:{name}{d}' for name in formulas[:2] for d in windows}
+        formulas = formulas[2:]
+
+    expected = [f'qlib_alpha158:{name}{d}' for d in windows for name in formulas]
+    for start in range(0, len(expected) + 1, RUN_BUDGET):
+        # Reload both stores, alternating catalog order even across partial rounds.
+        catalog = volume if start % (2 * RUN_BUDGET) == 0 else volume[::-1]
+        search, _, demand, _ = setup_search(tmp_path, templates=catalog)
+        record = search.run(demand)['discovery']['template_search']
+        batch = [record['attempts'][aid]['template_id'] for aid in record['run_attempt_ids']]
+        assert batch == expected[start:start + RUN_BUDGET]
+        assert record['templates_attempted'] == len(batch)
+        assert search.gate.get_family_total_trial_count(family) == len(record['attempts'])
+    assert len(record['attempts']) == 40
+    assert {r['template_id'] for r in record['attempts'].values()} == {
+        view['entry']['metadata']['alpha_template']['template_id'] for view in volume}
+
+
+def test_variant_rotation_preserves_other_library_and_family_slots_and_refusals(tmp_path):
+    # Opaque ids put a different family and another library between siblings.
+    names = ['KMID', 'VSTD5', 'VSTD10', 'VSTD20', 'VMA10', 'ROC5', 'VMA20', 'VMA30', 'VSTD30']
+    catalog = {t['template_id']: t for t in load_library_templates()}
+    views = []
+    for i, name in enumerate(names):
+        tpl = copy.deepcopy(catalog['qlib_alpha158:' + name])
+        tpl['template_id'] = f'test:item{i}'
+        if i == 7:
+            tpl['origin']['library'] = 'other'
+        rid, payload = build_alpha_template_registry_payload(tpl)
+        views.append({'entry': {'registry_id': rid, 'artifact_type': 'alpha_template',
+                                'owner_tenant': 'tenant-a', 'checksum': payload.checksum,
+                                'metadata': payload.metadata}})
+    views[1]['entry']['owner_tenant'] = 'tenant-b'
+    views[2]['entry']['checksum'] = 'sha256:' + '0' * 64
+    views[3]['entry']['metadata']['alpha_template']['status'] = 'retired'
+    gate = _PassGate(passed=False)
+    search, store, demand, _ = setup_search(tmp_path, templates=views[::-1], gate=gate)
+    _request_match(store, demand, ['volume', 'momentum'])
+    row = search.run(demand)
+    # Only slots 6 and 8 swap. The unrequested kbar follows both requested families.
+    assert _attempted(row) == [f'test:item{i}' for i in (4, 5, 8, 7, 6, 0)]
+    assert gate.counts == {'template:qlib_alpha158:volume': 3, 'template:other:volume': 1,
+                           'template:qlib_alpha158:momentum': 1, 'template:qlib_alpha158:kbar': 1}
+    assert row['discovery']['template_search']['excluded_by_reason'] == {
+        'template_tenant_mismatch': 1, 'template_checksum_mismatch': 1, 'template_ineligible': 1}
+
+
 def test_one_search_evaluates_ten_new_templates_and_the_next_one_continues(tmp_path):
     gate = _PassGate(passed=False)
     search, store, demand, _ = setup_search(tmp_path, gate=gate, templates=entries())

@@ -1116,6 +1116,7 @@ def shape_meeting_list_item(
     shaped = _strip_private_fields(dict(raw)) or {}
     shaped.pop("conclusion_counts", None)
     shaped.pop("wait_state", None)
+    shaped.pop("in_round_actions", None)
     wait_state = _project_safe_wait_state(
         raw,
         is_operator=is_operator,
@@ -1576,6 +1577,7 @@ def shape_meeting_detail(
     review_cause = _resolve_meeting_review_cause(raw)
     operator_review = _normalize_operator_review(raw.get("operator_review"), default_cause=review_cause)
     synthesis: Dict[str, Any] = _strip_private_fields(dict(raw_synthesis)) or {}
+    synthesis.pop("in_round_actions", None)
     synthesis.update({
         "proposals": shaped_proposals,
         "tally": raw_synthesis.get("tally"),
@@ -1628,7 +1630,22 @@ def shape_meeting_detail(
     action_fields.setdefault("actions", [])
     action_fields.setdefault("prior_actions", [])
     action_fields.setdefault("participant_capabilities", [])
-    has_actions = bool(action_fields["actions"] or action_fields["prior_actions"])
+    # Only Consultation's enriched detail proves an issued round-two ticket.
+    # Older owners also return raw executor checkpoints, including active waits.
+    receipts = raw.get("in_round_actions")
+    wait = raw.get("wait_state")
+    if (raw.get("status") == "closed" and raw.get("tenant_id")
+            and (not tenant_id or tenant_id == raw["tenant_id"])
+            and isinstance(wait, Mapping) and not _is_private_memory_item(wait)
+            and wait.get("status") in ("resumed", "timed_out") and wait.get("resumed_once") is True
+            and wait.get("meeting_id") == meeting_id and wait.get("tenant_id", raw["tenant_id"]) == raw["tenant_id"]
+            and isinstance(receipts, list) and len(receipts) == 1 and isinstance(receipts[0], Mapping)):
+        row = receipts[0]
+        tid = row.get("ticket_id")
+        if (isinstance(tid, str) and tid and tid == row.get("action_id") == wait.get("ticket_id")
+                and isinstance(row.get("live_owner_status"), Mapping)):
+            action_fields["in_round_actions"] = visible_action_data(receipts)
+    has_actions = any(action_fields.get(key) for key in ("actions", "prior_actions", "in_round_actions"))
     action_fields.setdefault("action_read", {
         "status": "unavailable" if has_actions else "not_recorded", "source": "consultation",
         "reason": "live_action_owner_status_not_recorded" if has_actions else "meeting_actions_not_recorded",
@@ -1742,16 +1759,14 @@ def shape_meeting_detail(
             if isinstance(visible_ref, dict) and shape_failed_chair_review_ref(visible_ref) is not None:
                 act["last_failed_chair_review"] = visible_ref
 
-    if isinstance(action_fields["actions"], list):
-        for act in action_fields["actions"]:
+    for key in ("actions", "in_round_actions", "prior_actions"):
+        if not isinstance(action_fields.get(key), list):
+            continue
+        for act in action_fields[key]:
             if isinstance(act, dict):
-                _reconcile_action_failed_review(act, is_issuing=True)
-        if "actions" in synthesis:
-            synthesis["actions"] = action_fields["actions"]
-    if isinstance(action_fields["prior_actions"], list):
-        for pa in action_fields["prior_actions"]:
-            if isinstance(pa, dict):
-                _reconcile_action_failed_review(pa, is_issuing=False)
+                _reconcile_action_failed_review(act, is_issuing=key != "prior_actions")
+    if "actions" in synthesis and isinstance(action_fields["actions"], list):
+        synthesis["actions"] = action_fields["actions"]
 
     # 6. Writebacks: never expose private memory text, only ids/status
     raw_writebacks = raw.get("writebacks") if isinstance(raw.get("writebacks"), list) else []
