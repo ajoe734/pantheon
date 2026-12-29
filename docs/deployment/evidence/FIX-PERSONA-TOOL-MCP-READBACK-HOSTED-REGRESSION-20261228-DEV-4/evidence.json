@@ -233,5 +233,60 @@
       "note": "AST/regex audit verified every exact/prefix profile failure (excluding f-string placeholder {layer}_missing_v3_tools whose three concrete layers are listed) and every MCP general/layer code is present in the allowlists."
     }
   },
+  "dev_refresh": {
+    "synced_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
+    "merge_commit": "7e233b207f1886ad18ba79c2c0d6f659a8b47075",
+    "runtime_and_test_code_unchanged_since": "1b3e1836f36028c9926b4dfb4eef7cd20a514037",
+    "prior_head_ci_audit": {
+      "pr": 9490,
+      "head": "1b3e1836f36028c9926b4dfb4eef7cd20a514037",
+      "passed": [
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Python packaging provision",
+        "Service suites (postgres)",
+        "Service suites (heavy installs)",
+        "Service suites (runtime)",
+        "Service suites (misc)",
+        "Test inventory guard",
+        "Test sweep (shard 0)",
+        "Test sweep (shard 2)",
+        "Research suite",
+        "Pantheon canonical review gate"
+      ],
+      "in_progress_at_return": "Smoke acceptance (job 162376796020); must be verified green on the new head.",
+      "failed": "Service suites (job 162391504963) solely due to Test sweep (shard 1) (job 162376798977)."
+    },
+    "reruns": {
+      "batch_1": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py",
+        "result": "431 passed, 11 warnings, 35 subtests passed in 43.58s",
+        "exit_code": 0
+      },
+      "batch_2": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+        "result": "519 passed, 1 warning in 372.72s (0:06:12)",
+        "exit_code": 0
+      },
+      "batch_3": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py",
+        "result": "107 passed, 5 warnings in 49.33s",
+        "exit_code": 0
+      }
+    }
+  },
+  "residual_findings": [
+    {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52486135555/job/162376798977",
+      "finding": "On PR #9490 head 1b3e1836f36028c9926b4dfb4eef7cd20a514037, Test sweep (shard 1) reported 333 passed and 1 failure: scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, causing Service suites (162391504963) to fail.",
+      "blob_identity_vs_origin_dev_544f6ac577": {
+        "scripts/test_dev_tw_market_refresh.py": "e4c03dd64b6f54b6c3c4d38327c0036cea651881",
+        "scripts/deploy_nonprod_vm.sh": "d52580d334cd241f2eb8dfca2e6a6a726adc943d",
+        "scripts/ci_test_inventory.py": "0ce3fe78430a826bab00034cb2ea7568987fb8f8",
+        ".github/workflows/branch-ci.yml": "c377be0c3cd7d5f9c1d005673586023548ee2289"
+      },
+      "follow_up": "Tracked under PR #9453 (TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2; shard-1 job 162390756590 passed at a687595be2). This PR leaves TW market refresh tests and CI thresholds unchanged."
+    }
+  ],
   "return_to_parent": "After Claude2 cross-family exact-head review, required CI checks, and supervisor merge into dev, return PR/merge SHA and this evidence to FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228. Parent retains Governance disposition for old grant-bound revisions, value-free change attribution for hosted broker_refs drift, original branch preservation, and authoritative hosted rerun of both read-only probes on the exact served pair. No hosted verdict is claimed by this child task."
 }
