@@ -543,11 +543,19 @@ def ready(active, sha, *, record_wait=False):
             require(not dest.exists() and not dest.is_symlink() and dest.resolve() == dest,
                     "candidate path collision")
     runtime = read(RUNTIME)
-    active_runtime = {"command_root": str(active), "source_sha": active.name}
+    active_runtime = expected_runtime_identity(active.name)
+    require(str(active) == active_runtime["command_root"], "wrong dev runtime binding")
+    require(isinstance(runtime, dict), "wrong dev runtime binding")
     sup = runtime.get("supervisor")
     health = sup.get("command_runtime_health") if isinstance(sup, dict) else None
-    if isinstance(health, dict) and "runtime" in health:
-        require(promotion_runtime(health.get("runtime")) == active_runtime, "wrong dev runtime binding")
+    health_runtime = health.get("runtime") if isinstance(health, dict) else None
+    require(
+        isinstance(health_runtime, dict)
+        and health_runtime.get("command_root") == active_runtime["command_root"]
+        and health_runtime.get("source_sha") == active_runtime["source_sha"],
+        "wrong dev runtime binding",
+    )
+    require(health.get("healthy") is True, "native health or projection not current")
     return guards(runtime, active.name, sha, record_wait=record_wait, active_runtime=active_runtime)
 
 
