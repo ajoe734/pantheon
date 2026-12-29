@@ -271,70 +271,9 @@
   "blob": "a7f9aaf5e46b9ddcf7eb34be9b9ae2a880a56d98",
   "summary": "r30-r33: an older writer's heartbeat or rollover refuses peak, drawdown and ladder because account-only reads were outside the inventory. r34 gap: the six hosted-shape cases upgraded with 0/20 utilisation."
  },
- "r38": {
-  "fixes": [
-   "A stored ladder limit must be the one in force on its day (the closing valuation's, else a read of the latest day up to it that states a policy); an equal limit read earlier is no proof. Never-filled rewrites and silent late days need a later read.",
-   "A legacy flat-cash row written more often than the day has listed events had an unlisted read.",
-   "A valuation row must match the closing valuation's equity, initial cash, cash and gross/net/top-name notional.",
-   "_pre_quarantine_policy keeps only capped policy id/version/digest, limits and revision; an oversize claim is kept as {\"oversize\": true} and refuses replay adoption.",
-   "The account journal is indexed once per verdict instead of re-parsing times per row."
-  ],
-  "persisted_state": {
-   "field": "_pool_risk_snapshot_rows[]._pre_quarantine_policy",
-   "writer": "existing runtime summary projection (no new writer)",
-   "bytes_per_row_hosted_shaped": 318,
-   "bytes_per_row_max": 451,
-   "rows_cap_per_pool": 400,
-   "max_bytes_per_pool": 180400,
-   "hosted_estimate_bytes": 23214,
-   "daily_increment_bytes": 0,
-   "cleanup": "removed when the row is reconciled or leaves 400-day retention",
-   "measurement": "json indent=2 of the single key; hosted-shaped, hosted itself not inspected",
-   "note": "Per-row sizes superseded by r40.persisted_state."
-  },
-  "manifest_sync_required": true,
-  "manifest_proposal": {
-   "state": "runtime summary projection: _pre_quarantine_policy",
-   "max_bytes_per_pool": 180400,
-   "daily_increment_bytes": 0,
-   "retention": "with its snapshot row, 400 trading days",
-   "superseded_by": "r40.manifest_proposal"
-  },
-  "verification": [
-   {
-    "command": "pytest -q -n 8 services/telemetry",
-    "result": "1865 passed, 7 skipped, 320 subtests passed"
-   },
-   {
-    "command": "pytest -q services/control-plane/persona/test_pool_policy.py services/capital/test_risk_policy.py acceptance/test_pool_risk_snapshot_day.py",
-    "result": "123 passed"
-   }
-  ],
-  "open": [
-   "CI 'Service suites (runtime)': telemetry exceeds the unchanged 480s bound (dev runs take 217-341s; this branch's added tests roughly double the suite). Not resolvable inside the current artifacts without cutting assertions; artifact request for .github/workflows/branch-ci.yml to run the pool-risk files as their own bounded suite.",
-   "Test sweep (shard 1) at a3dcbb606d failed only on scripts/test_dev_tw_market_refresh.py (600s timeout), a file this branch does not change."
-  ]
- },
- "r39": {
-  "change": "Merged origin/dev 6aa9322798 (includes #9399). No telemetry, workflow or test change authored by this task.",
-  "ci_fd0f9664ee": {
-   "run": 52525937736,
-   "job": 162511217179,
-   "result": "success",
-   "telemetry": "exit 0, 394s (< 480s bound); 1865 passed, 7 skipped, 49 warnings, 320 subtests passed in 392.26s",
-   "source": "coordinator report 2026-12-29 13:19Z",
-   "not_confirmed": "Smoke acceptance of this run still showed pending at 13:45Z."
-  },
-  "r38_open_items": "Runtime suite timeout: condition for the granted branch-ci.yml / test_ci_runtime_suite_bounds.py change did not occur, so both are unchanged by this task.",
-  "speedup_lead_not_applied": "2026-12-29: trying the hit candidate first in _R31_RECIPES took test_round22 [06] from 39.2s to 5.6s in an isolated run. Optional; no source change.",
-  "verification": [
-   {
-    "command": "pytest telemetry -n 8; reader file; policy and acceptance files; ci_fast_checks",
-    "result": "1865 passed, 7 skipped, 320 subtests; 84 passed; 123 passed; ok (local, offline)"
-   }
-  ],
-  "ci_new_head": "Per #9399 only fast checks run before review; full Branch CI is dispatched once after exact-head approval and must pass before merge.",
-  "manifest_sync_required": true
+ "earlier_entries_r38_r39": {
+  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under r38 and r39.",
+  "blob": "2d8108a095203f5eb46c983d79835a27708ef020"
  },
  "earlier_entries_r34_r37": {
   "note": "r34-r37 are verbatim in this blob (git cat-file -p <blob>): fixes, tests, inventory contract, lift rule, read cost, persisted state, limits and the CI residual.",
