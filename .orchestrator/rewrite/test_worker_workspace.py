@@ -2029,6 +2029,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 "activity_log": str(self.root / "ai-activity-log.jsonl"),
             },
             "worker_worktrees": {"path": str(self.root / "worktrees")},
+            "worker_worktree_cleanup": {"archive_root": str(self.root / "archive")},
             "coordination": {"repositories": {"pantheon": {"local_path": str(self.repo), "default_branch": "dev"}}},
         }
         (self.root / "ai-status.json").write_text("{}", encoding="utf-8")
@@ -2225,6 +2226,145 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             config, task, "Claude2", state={"worker_worktrees": {"leases": {}}}
         )
         self.assertEqual(launches, [])
+
+    # -- exited same-owner writer (no reopen or scope amendment) -------------
+
+    def _exited_fixture(self):
+        config, task = self._resume_fixture()
+        task = {k: v for k, v in task.items() if k != "review_requeue_intent"}
+
+        def event(status="failed", **extra):
+            return {"status": status, "intent": {
+                "task_id": self.task_id, "task_generation": 1, "target_agent": "Claude2",
+                "reason": worker_workspace.REASON_OWNED_IN_PROGRESS,
+            }, **extra}
+
+        state = {
+            "workers": {},
+            "queue": {"events": {
+                "evt-0": event(
+                    lease_owner="run-0", lease_released_at="2026-12-29T00:00:00Z",
+                    lease_expires_at="2026-12-29T00:00:00Z",
+                ),
+                "evt-1": event("queued"),
+            }},
+            "worker_worktrees": {"leases": {self.task_id: {
+                "task_id": self.task_id, "workspace_task_id": self.task_id,
+                "repository_id": "pantheon", "branch": self.source_branch,
+                "path": str(self.worktree), "source_root": str(self.repo),
+                "base_ref": "origin/dev", "last_target_agent": "Claude2",
+                "last_queue_event_id": "evt-0",
+            }}},
+        }
+        self._dirty_owned_wip()
+        self._git(self.worktree, "add", "scoped_service.py")
+        (self.worktree / "scoped_service.py").write_text("unstaged\n", encoding="utf-8")
+        (self.worktree / "docs" / "evidence" / "raw.bin").write_bytes(b"\xff\r\n\x00")
+        return config, task, state
+
+    def _full_snapshot(self):
+        return {**self._snapshot(), "index": self._git(self.worktree, "ls-files", "--stage")}
+
+    def _assert_exit_resume_refused(self, config, task, state, agent="Claude2"):
+        before = self._full_snapshot()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        (ok, error), _ = self._prepare(config, task, agent, state=state)
+        self.assertFalse(ok, error)
+        self.assertEqual(self._full_snapshot(), before)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+        self.assertFalse(list(self.root.rglob("manifest.json")))
+
+    def test_exited_owner_wip_is_preserved_then_resumed_once_per_content(self) -> None:
+        config, task, state = self._exited_fixture()
+        before = self._full_snapshot()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        self.assertEqual(self._full_snapshot(), before)
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        self.assertEqual(lease["last_queue_event_id"], "evt-1")
+        archive = Path(lease["wip_resume"]["archive"])
+        self.assertEqual((archive / "files" / "scoped_service.py").read_text(), "unstaged\n")
+        self.assertIn("return 'wip'", (archive / "diff-staged.patch").read_text())
+        self.assertEqual(
+            (archive / "files" / "docs" / "evidence" / "raw.bin").read_bytes(), b"\xff\r\n\x00"
+        )
+        # Admitted but never launched: the same delivery is admitted again
+        # without piling up archives of identical bytes.
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+        # Once that delivery is running, it is the only writer.
+        state["queue"]["events"]["evt-1"]["status"] = "started"
+        (ok, _), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok)
+        self.assertEqual(self._full_snapshot(), before)
+
+    def test_dead_terminal_worker_record_proves_exit_for_a_queued_retry(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["queue"]["events"]["evt-0"] = {
+            **state["queue"]["events"]["evt-0"], "status": "queued", "lease_released_at": None,
+        }
+        state["workers"]["run-0"] = {
+            "task_id": self.task_id, "queue_event_id": "evt-0",
+            "status": "retry_queued", "pid": None,
+        }
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+
+    def test_live_or_unproven_writer_keeps_dirty_refusal(self) -> None:
+        config, task, state = self._exited_fixture()
+        events = state["queue"]["events"]
+        finalized = dict(events["evt-0"])
+        # Same card, same branch, expired lease: expiry is not proof of exit.
+        events["evt-0"] = {**finalized, "status": "started", "lease_released_at": None}
+        self._assert_exit_resume_refused(config, task, state)
+        events["evt-0"] = {**finalized, "status": "queued", "lease_released_at": None}
+        self._assert_exit_resume_refused(config, task, state)
+        events["evt-0"] = finalized
+        for worker in (
+            {"status": "running"}, {"status": "stalled"}, {"status": "retry_backoff"},
+            {"status": "failed", "pid": os.getpid()},
+        ):
+            state["workers"] = {"run-0": {
+                "task_id": self.task_id, "queue_event_id": "evt-0", **worker,
+            }}
+            self._assert_exit_resume_refused(config, task, state)
+        state["workers"] = {}
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.worktree)
+        try:
+            self._assert_exit_resume_refused(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_exit_resume_refuses_other_owner_scope_branch_or_git_state(self) -> None:
+        config, task, state = self._exited_fixture()
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        self._assert_exit_resume_refused(config, task, state, agent="Codex")
+        for change in (
+            {"generation": 2}, {"waiting_for": "Human/Ops"}, {"artifacts": ["docs/evidence/"]},
+        ):
+            self._assert_exit_resume_refused(config, {**task, **change}, state)
+        for field, value in (("branch", "task/OTHER"), ("last_target_agent", "Codex")):
+            original, lease[field] = lease[field], value
+            self._assert_exit_resume_refused(config, task, state)
+            lease[field] = original
+        gitdir = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+        for marker in ("MERGE_HEAD", "index.lock"):
+            (gitdir / marker).write_text(self.source_head + "\n", encoding="utf-8")
+            self._assert_exit_resume_refused(config, task, state)
+            (gitdir / marker).unlink()
+        with mock.patch.object(worker_workspace, "_archive_dirty_worktree", return_value=None):
+            self._assert_exit_resume_refused(config, task, state)
+        self._git(self.worktree, "checkout", "-q", "-b", "wrong-branch")
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_process_queue_launches_exited_owner_once_through_block_guard(self) -> None:
+        config, task, state = self._exited_fixture()
+        before = self._full_snapshot()
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+        self.assertEqual(self._full_snapshot(), before)
 
     # -- real planner -> reservation -> process_queue reopen regression ------
 

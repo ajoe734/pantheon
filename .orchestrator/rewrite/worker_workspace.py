@@ -1445,29 +1445,13 @@ def _engineering_resume_refusal(
     """
     supervisor = _supervisor_module()
     task_id = str(task.get("id") or "")
-    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
-    lease = leases.get(task_id)
-    if not isinstance(lease, Mapping):
-        return "lease"
-    for field, expected in (
-        ("task_id", task_id), ("workspace_task_id", task_id),
-        ("repository_id", repository_id), ("base_ref", base_ref),
-    ):
-        if str(lease.get(field) or "") != expected:
-            return f"lease.{field}"
-    if not task_branch_matches(str(lease.get("branch") or ""), branch):
-        return "lease.branch"
-    for field, expected_path in (("path", worktree_path), ("source_root", source_root)):
-        if not lease.get(field) or Path(str(lease[field])).resolve() != expected_path.resolve():
-            return f"lease.{field}"
-    if supervisor.canonical_agent_name(config, str(lease.get("last_target_agent") or "")) != actor:
-        return "lease.last_target_agent"
-    if any(
-        key != task_id and isinstance(other, Mapping) and other.get("path")
-        and _paths_overlap(worktree_path, Path(str(other["path"])))
-        for key, other in leases.items()
-    ):
-        return "conflicting_lease"
+    refusal = _owner_lease_refusal(
+        config, state, task_id=task_id, actor=actor, repository_id=repository_id,
+        branch=branch, worktree_path=worktree_path, source_root=source_root, base_ref=base_ref,
+    )
+    if refusal:
+        return refusal
+    lease = state["worker_worktrees"]["leases"][task_id]
     active_statuses = set(ready_dispatch_settings(config).get("active_worker_statuses", []))
     if any(
         str(worker.get("task_id") or "") == task_id
@@ -1556,6 +1540,194 @@ def _engineering_resume_refusal(
     return "history.incomplete"
 
 
+def _owner_lease_refusal(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    *,
+    task_id: str,
+    actor: str,
+    repository_id: str,
+    branch: str,
+    worktree_path: Path,
+    source_root: Path,
+    base_ref: str,
+) -> str | None:
+    """Return why the runtime lease does not attribute this checkout to actor."""
+    supervisor = _supervisor_module()
+    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
+    lease = leases.get(task_id)
+    if not isinstance(lease, Mapping):
+        return "lease"
+    for field, expected in (
+        ("task_id", task_id), ("workspace_task_id", task_id),
+        ("repository_id", repository_id), ("base_ref", base_ref),
+    ):
+        if str(lease.get(field) or "") != expected:
+            return f"lease.{field}"
+    if not task_branch_matches(str(lease.get("branch") or ""), branch):
+        return "lease.branch"
+    for field, expected_path in (("path", worktree_path), ("source_root", source_root)):
+        if not lease.get(field) or Path(str(lease[field])).resolve() != expected_path.resolve():
+            return f"lease.{field}"
+    if supervisor.canonical_agent_name(config, str(lease.get("last_target_agent") or "")) != actor:
+        return "lease.last_target_agent"
+    if any(
+        key != task_id and isinstance(other, Mapping) and other.get("path")
+        and _paths_overlap(worktree_path, Path(str(other["path"])))
+        for key, other in leases.items()
+    ):
+        return "conflicting_lease"
+    return None
+
+
+# Worker statuses that can never write again once their process is gone. A
+# retry parent stays "retry_queued"; its queued delivery is the successor.
+_EXITED_WORKER_STATUSES = frozenset(
+    {"completed", "failed", "reassigned", "retried", "superseded", "retry_queued"}
+)
+
+
+def _exited_owner_resume_refusal(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+    *,
+    actor: str,
+    repository_id: str,
+    branch: str,
+    worktree_path: Path,
+    source_root: Path,
+    base_ref: str,
+    queue_event_id: str | None,
+) -> str | None:
+    """Return why the previous same-owner writer is not proven to have exited.
+
+    The lease attributes the checkout; its queue event must belong to this
+    assignment generation and show that it ended: a released (finalized)
+    delivery, or only exited worker records. A delivery admitted here but
+    never launched is carried on the lease as ``wip_resume``. An expired
+    lease or a missing worker record alone proves nothing.
+    """
+    supervisor = _supervisor_module()
+    task_id = str(task.get("id") or "")
+    refusal = _owner_lease_refusal(
+        config, state, task_id=task_id, actor=actor, repository_id=repository_id,
+        branch=branch, worktree_path=worktree_path, source_root=source_root, base_ref=base_ref,
+    )
+    if refusal:
+        return refusal
+    if task.get("waiting_for"):
+        return "task.waiting_for"
+    lease = state["worker_worktrees"]["leases"][task_id]
+    event_id = str(lease.get("last_queue_event_id") or "")
+    events = (state.get("queue") or {}).get("events") or {}
+    record = events.get(event_id)
+    intent = record.get("intent") if isinstance(record, Mapping) else None
+    if not isinstance(intent, Mapping):
+        return "lease.last_queue_event_id"
+    if (
+        intent.get("task_id") != task_id
+        or intent.get("task_generation") != task_generation(task)
+        or intent.get("reason") not in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}
+        or supervisor.canonical_agent_name(config, str(intent.get("target_agent") or "")) != actor
+    ):
+        return "queue.intent"
+    in_flight = {"started", "waiting_approval", "suspended_approval"}
+    if (events.get(queue_event_id) or {}).get("status") in in_flight or any(
+        key != queue_event_id and isinstance(other, Mapping)
+        and (other.get("intent") or {}).get("task_id") == task_id
+        and other.get("status") in in_flight
+        for key, other in events.items()
+    ):
+        return "queue.in_flight"
+    workers = [
+        worker for worker in (state.get("workers") or {}).values()
+        if worker.get("task_id") == task_id
+        or worker.get("workspace_path") == str(worktree_path)
+    ]
+    if any(
+        str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
+        or pid_is_alive(worker.get("pid"))
+        for worker in workers
+    ):
+        return "active_worker"
+    released = bool(
+        record.get("status") in {"completed", "failed"}
+        and record.get("lease_released_at") and record.get("lease_owner")
+    )
+    exited = any(worker.get("queue_event_id") == event_id for worker in workers)
+    carried = (lease.get("wip_resume") or {}).get("event_id") == event_id
+    if not (released or exited or carried):
+        return "writer_exit_unproven"
+    return None
+
+
+def _worktree_has_live_process(worktree_path: Path) -> bool:
+    """True if a visible process runs in, names or holds open this checkout."""
+    root = str(worktree_path.resolve())
+
+    def inside(value: str) -> bool:
+        return value == root or value.startswith(root + "/")
+
+    try:
+        processes = list(Path("/proc").iterdir())
+    except OSError:
+        return True
+    for process in processes:
+        if not process.name.isdigit() or int(process.name) == os.getpid():
+            continue
+        try:
+            if inside(os.readlink(process / "cwd")) or any(
+                inside(os.fsdecode(arg))
+                for arg in (process / "cmdline").read_bytes().split(b"\0")
+            ):
+                return True
+            for descriptor in (process / "fd").iterdir():
+                if inside(os.readlink(descriptor)):
+                    return True
+        except OSError:
+            continue  # exited, or another user's process
+    return False
+
+
+def _owner_wip_digest(worktree_path: Path) -> str:
+    """Identify the exact index entries and every dirty file's bytes and mode."""
+    digest = hashlib.sha256(_index_git(worktree_path, "ls-files", "--stage", "-z").encode())
+    for entry in sorted(_git_dirty_entries(worktree_path), key=lambda item: item["path"]):
+        path = worktree_path / entry["path"]
+        payload, mode = b"", 0
+        if os.path.lexists(path):
+            payload, info = read_regular_file_snapshot(path, source="owner WIP")
+            mode = stat.S_IMODE(info.st_mode)
+        header = f"\0{entry['status']}\0{entry['path']}\0{mode}\0{len(payload)}\0"
+        digest.update(header.encode("utf-8", "surrogateescape") + payload)
+    return digest.hexdigest()
+
+
+def _preserve_owner_wip(
+    config: dict[str, Any], lease: Mapping[str, Any], worktree_path: Path,
+) -> dict[str, str] | None:
+    """Archive WIP before a new writer gets it; unchanged bytes are kept once."""
+    try:
+        digest = _owner_wip_digest(worktree_path)
+        previous = lease.get("wip_resume") or {}
+        if (
+            previous.get("digest") == digest
+            and (Path(str(previous.get("archive") or "")) / "manifest.json").is_file()
+        ):
+            return {"digest": digest, "archive": str(previous["archive"])}
+        archive = _archive_dirty_worktree(
+            worktree_path, _worktree_archive_root(config),
+            reason="owner_wip_resume_preserve",
+            max_file_bytes=int(worktree_cleanup_settings(config)["archive_max_file_bytes"]),
+        )
+        if archive is None or _owner_wip_digest(worktree_path) != digest:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return {"digest": digest, "archive": str(archive)}
+
+
 def _same_owner_reopen_wip_may_resume(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -1568,16 +1740,19 @@ def _same_owner_reopen_wip_may_resume(
     target_agent: str | None,
     source_root: Path,
     base_ref: str,
+    queue_event_id: str | None = None,
 ) -> bool:
     """Allow the original owner to continue its own dirty task-artifact WIP.
 
     Exact canonical facts must agree: an in-progress task with a canonical
     review-requeue record (or, with none, a committed engineering scope
-    amendment and resume) for the same generation/owner/reviewer, a dispatch
-    to that owner (never the reviewer), the task's own branch and a lease (if
-    any) for this very path, no other active worker on the path, and every
-    dirty path covered by the task's declared artifacts. Nothing is committed,
-    stashed, reset or removed; any ambiguity fails closed.
+    amendment and resume, or a leased same-owner writer proven to have exited,
+    whose WIP is archived first) for the same generation/owner/reviewer, a
+    dispatch to that owner (never the reviewer), the task's own branch and a
+    lease (if any) for this very path, no other active worker or process on the
+    path, no conflict or unfinished git operation, and every dirty path covered
+    by the task's declared artifacts. Nothing is committed, stashed, reset or
+    removed; any ambiguity fails closed.
     """
 
     if not task_id or str(request.task_id or "") != task_id:
@@ -1656,6 +1831,15 @@ def _same_owner_reopen_wip_may_resume(
             return False
         if not _task_artifact_covers(artifacts, entry["path"]):
             return False
+    try:
+        gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
+        _check_index_operation(gitdir)
+        if _index_git(worktree_path, "ls-files", "-u"):
+            return False
+    except (OSError, RuntimeError):
+        return False
+    if _worktree_has_live_process(worktree_path):
+        return False
     if record is None:
         # Last, so history is read only for an otherwise admissible dirty tree.
         refusal = _engineering_resume_refusal(
@@ -1664,8 +1848,21 @@ def _same_owner_reopen_wip_may_resume(
             source_root=source_root, base_ref=base_ref,
         )
         if refusal:
-            request.metadata["owner_wip_resume_refusal"] = refusal
-            return False
+            exit_refusal = _exited_owner_resume_refusal(
+                config, state, task, actor=actor, repository_id=repository_id,
+                branch=branch, worktree_path=worktree_path, source_root=source_root,
+                base_ref=base_ref, queue_event_id=queue_event_id,
+            )
+            preserved = None if exit_refusal else _preserve_owner_wip(
+                config, state["worker_worktrees"]["leases"][task_id], worktree_path,
+            )
+            if preserved is None:
+                request.metadata["owner_wip_resume_refusal"] = refusal
+                request.metadata["exited_owner_resume_refusal"] = (
+                    exit_refusal or "wip_preservation_failed"
+                )
+                return False
+            request.metadata["owner_wip_preserved"] = {**preserved, "event_id": queue_event_id}
     return True
 
 
@@ -2263,6 +2460,8 @@ def prepare_worker_workspace(
     # policy. Only a brand-new branch created at the pinned base needs no merge.
     request.metadata.pop("owner_wip_resume_admitted", None)
     request.metadata.pop("owner_wip_resume_refusal", None)
+    request.metadata.pop("exited_owner_resume_refusal", None)
+    request.metadata.pop("owner_wip_preserved", None)
     if reused or creation_origin != "base_snapshot":
         if reused and not recovery_workspace and _same_owner_reopen_wip_may_resume(
             config, state, request,
@@ -2273,6 +2472,7 @@ def prepare_worker_workspace(
             target_agent=target_agent,
             source_root=repo_root,
             base_ref=base_ref,
+            queue_event_id=queue_event_id,
         ):
             refresh_ok, refresh_status = _resume_owner_wip_worktree(
                 worktree_path, base_sha
@@ -2311,6 +2511,9 @@ def prepare_worker_workspace(
             "refresh_status": refresh_status,
             **({"resume_refusal": request.metadata["owner_wip_resume_refusal"]}
                if "owner_wip_resume_refusal" in request.metadata else {}),
+            **({key: request.metadata[key]
+                for key in ("exited_owner_resume_refusal", "owner_wip_preserved")
+                if key in request.metadata}),
         })
         if not refresh_ok and refresh_status != "skipped_non_fast_forward":
             return False, (
@@ -2367,6 +2570,8 @@ def prepare_worker_workspace(
         "last_used_at": utc_now(),
         "materialized_context_files": materialized_context_files,
     }
+    if preserved := request.metadata.get("owner_wip_preserved"):
+        leases[workspace_task_id]["wip_resume"] = preserved
     if recovery_receipt_id := str(
         request.metadata.get("recovery_receipt_id") or ""
     ).strip():
