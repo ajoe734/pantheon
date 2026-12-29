@@ -121,7 +121,7 @@
       "An open book with unresolved marks_unavailable was summed, and the fresh_open fixture had 10 shares with no mark and cash equal to equity."
     ],
     "change": "The paused-book proof also refuses any record carrying Telemetry's _valuation_failure (kept until a later attempt succeeds), and requires every open holding to be listed with a current market_value (a future: gain over average entry) adding up with cash to the valuation equity. The valued row, its pnl and as-of stay readable. Active rows are not affected.",
-    "controls": "Full projections with stale and fresh heartbeats: invalid_ledger, invalid_drawdown_series and marks_unavailable after the 05:29 valuation give B/C 1316.522438 TWD and total_pnl null; a later successful attempt restores 3/3 17978.114634 TWD. Open-book positive now uses a governed TWSE calendar, official lineage and the 12-29 close. Before the fix 10 new cases failed (5 of them a test import error); the flat failure cases and fresh open failure were among the real failures.",
+    "controls": "Full projections with stale and fresh heartbeats: invalid_ledger, invalid_drawdown_series and marks_unavailable after the 05:29 valuation give B/C 1316.522438 TWD and total_pnl null; a later successful attempt restores 3/3 17978.114634 TWD. Open-book positive now uses a governed TWSE calendar, official lineage and the 12-29 close. On an export of 525e507f4e with the new tests 9 fail (four flat failed-attempt cases, the fresh open marks_unavailable case, four open-book holding guards); with the fix all pass. The stale open book was already excluded.",
     "tests_at_fix": {
       "test_bff_pm12_persona_league.py": "132 passed, 77s",
       "test_bff_b3_trading_pulse.py": "104 passed, 22s",
