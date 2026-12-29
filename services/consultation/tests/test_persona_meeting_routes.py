@@ -2100,3 +2100,98 @@ def test_store_get_meeting_failed_chair_reviews_preserves_history_after_subseque
     assert detail["prior_action_review_failures"] == own_before
     prior_row, = [a for a in detail["prior_actions"] if a["action_id"] == _CHENGCHUAN_TICKET]
     assert "last_failed_chair_review" not in prior_row
+
+
+def test_meeting_routes_wait_state_filters_pagination_isolation_and_zero_external_reads(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.consultation import main, meeting_outputs
+
+    def _forbid_action_read(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("list route must not perform per-row external Research reads")
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", _forbid_action_read)
+
+    def _make_wait(mid: str, created_at: str, *, tenant: str = TENANT, status: str = "waiting_for_evidence") -> dict[str, Any]:
+        return {
+            "meeting_id": mid,
+            "meeting_type": "MT-1",
+            "tenant_id": tenant,
+            "topic": f"Wait route {mid}",
+            "status": status,
+            "chair_persona_id": "persona-alpha",
+            "convened_by": {"kind": "persona", "id": "persona-alpha"},
+            "participants": [{"persona_id": "persona-alpha", "role": "chair", "origin": "institutional"}],
+            "round": 2,
+            "rounds": [
+                {"round": 1, "positions": [{"persona_id": "persona-alpha", "label": "A", "summary": "r1"}]},
+                {"round": 2, "positions": [{"persona_id": "persona-alpha", "label": "A", "summary": "r2"}]},
+            ],
+            "created_at": created_at,
+            "closed_at": created_at if status == "closed" else None,
+            "wait_state": {
+                "status": "waiting" if status == "waiting_for_evidence" else "resumed",
+                "meeting_id": mid,
+                "ticket_id": f"rt-{mid}",
+                "assignee": "persona-beta",
+                "question": f"Supply evidence for {mid}",
+                "deadline_at": "2026-12-30T08:00:00Z",
+                "completed_rounds": [1, 2],
+                "resumed_once": status != "waiting_for_evidence",
+                "calls_made": 4,
+            },
+        }
+
+    main.store.put_meeting(_make_wait("mtg-w-live-1", "2026-12-29T01:00:00Z"))
+    main.store.put_meeting(_make_wait("mtg-w-live-2", "2026-12-29T02:00:00Z"))
+    main.store.put_meeting(_make_wait("mtg-w-dead", "2026-12-29T03:00:00Z"))
+    main.store.put_meeting(_make_wait("mtg-w-closed", "2026-12-29T04:00:00Z", status="closed"))
+    main.store.put_meeting(_make_wait("mtg-w-other", "2026-12-29T05:00:00Z", tenant="other-tenant"))
+
+    main.workflow_state.ensure_request(tenant_id=TENANT, request_id="mtg-w-dead")
+    for _ in range(3):
+        claim = main.workflow_state.claim_next(tenant_id=TENANT, lease_owner="w1", lease_seconds=60)
+        assert claim is not None
+        main.workflow_state.block(claim, reason="boom", max_blocked_attempts=3, retry_after_seconds=0)
+
+    # Filter waiting_for_evidence hides dead-lettered row and counts it accurately.
+    r_p1 = client.get("/api/consult/meetings?status=waiting_for_evidence&limit=1", headers=_headers())
+    assert r_p1.status_code == 200, r_p1.text
+    p1 = r_p1.json()
+    assert [it["meeting_id"] for it in p1["items"]] == ["mtg-w-live-1"]
+    assert p1["next_cursor"] == "1"
+    assert p1["summary"]["dead_letter_count"] == 1
+    assert p1["items"][0]["wait_state"] == {
+        "ticket_id": "rt-mtg-w-live-1",
+        "assignee": "persona-beta",
+        "question": "Supply evidence for mtg-w-live-1",
+        "deadline_at": "2026-12-30T08:00:00Z",
+    }
+
+    r_p2 = client.get("/api/consult/meetings?status=waiting_for_evidence&limit=1&cursor=1", headers=_headers())
+    assert r_p2.status_code == 200
+    assert [it["meeting_id"] for it in r_p2.json()["items"]] == ["mtg-w-live-2"]
+    assert r_p2.json()["next_cursor"] is None
+
+    # include_failed=true and status=execution_failed never expose wait_state on dead row.
+    r_inc = client.get("/api/consult/meetings?status=open&include_failed=true", headers=_headers())
+    inc_by_id = {it["meeting_id"]: it for it in r_inc.json()["items"]}
+    assert set(inc_by_id.keys()) == {"mtg-w-live-1", "mtg-w-live-2", "mtg-w-dead"}
+    assert inc_by_id["mtg-w-dead"]["effective_status"] == "execution_failed"
+    assert "wait_state" not in inc_by_id["mtg-w-dead"]
+
+    r_fail = client.get("/api/consult/meetings?status=execution_failed", headers=_headers())
+    assert [it["meeting_id"] for it in r_fail.json()["items"]] == ["mtg-w-dead"]
+    assert "wait_state" not in r_fail.json()["items"][0]
+
+    # Detail preserves internal execution wait_state for executor recovery.
+    r_det = client.get("/api/consult/meetings/mtg-w-live-1", headers=_headers())
+    assert r_det.status_code == 200
+    det_ws = r_det.json()["wait_state"]
+    assert det_ws["resumed_once"] is False and det_ws["completed_rounds"] == [1, 2] and det_ws["calls_made"] == 4
+
+    # Cross-tenant isolation on list and detail.
+    r_other_list = client.get("/api/consult/meetings?status=waiting_for_evidence", headers=_headers(tenant="other-tenant"))
+    assert [it["meeting_id"] for it in r_other_list.json()["items"]] == ["mtg-w-other"]
+    assert client.get("/api/consult/meetings/mtg-w-live-1", headers=_headers(tenant="other-tenant")).status_code == 404

@@ -100,9 +100,15 @@ def check_viewer_negative(viewer: Fetch, report: dict[str, Any], scope: tuple) -
 
 LEGACY_W47_MEETING_ID = "mtg-0f7fa4993625ca47"
 MEETING_PATH = "/bff/management/meetings/{}"
+MEETINGS_WAIT_LIST_PATH = "/bff/management/meetings?status=waiting_for_evidence&limit=50"
 TICKET_PATH = "/api/v1/research/tickets/{}"
 PACKET_PATH = "/bff/ooda/packets/{}"
 MAX_ACTIONS, MAX_PACKETS = 24, 12
+WAIT_STATE_SAFE_KEYS = frozenset({"ticket_id", "assignee", "question", "deadline_at"})
+WAIT_STATE_TICKET_ID_MAX_CHARS = 256
+WAIT_STATE_ASSIGNEE_MAX_CHARS = 256
+WAIT_STATE_QUESTION_MAX_CHARS = 500
+WAIT_STATE_DEADLINE_MAX_CHARS = 64
 EVIDENCE_STATES = {"submitted", "accepted", "returned"}
 OPEN_STATES = {"open", "in_progress", "waiting_for_input", "returned"}
 # Provenance the Consultation owner compares when one item_id is recorded again.
@@ -142,6 +148,364 @@ def read(fetch, path):
     except Exception as exc:
         code = str(exc)
         return {}, code if code in {f"http_{n}" for n in (401, 403, 404, 429, 500, 502, 503, 504)} else "read_unavailable"
+
+
+def _read_raw(fetch: Fetch, path: str) -> tuple[dict[str, Any], str | None]:
+    """Read raw JSON envelope without unwrapping data; never echo exception bodies."""
+    try:
+        body = fetch(path)
+        return (body, None) if isinstance(body, dict) else ({}, "malformed_response")
+    except Exception as exc:
+        code = str(exc)
+        return {}, code if code in {f"http_{n}" for n in (401, 403, 404, 429, 500, 502, 503, 504)} else "read_unavailable"
+
+
+def _validate_safe_wait_state(ws: Any) -> tuple[bool, str | None]:
+    if not isinstance(ws, dict):
+        return False, "wait_state_not_object"
+    keys = set(ws.keys())
+    if keys != WAIT_STATE_SAFE_KEYS:
+        extra = sorted(keys - WAIT_STATE_SAFE_KEYS)
+        missing = sorted(WAIT_STATE_SAFE_KEYS - keys)
+        if extra:
+            return False, "wait_state_unexpected_keys"
+        if missing:
+            return False, "wait_state_missing_keys"
+    for k in WAIT_STATE_SAFE_KEYS:
+        if not isinstance(ws.get(k), str):
+            return False, f"wait_state_{k}_not_string"
+    tid = ws["ticket_id"]
+    if (
+        not tid.strip()
+        or tid != tid.strip()
+        or len(tid) > WAIT_STATE_TICKET_ID_MAX_CHARS
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in tid)
+    ):
+        return False, "wait_state_ticket_id_invalid"
+    assignee = ws["assignee"]
+    if (
+        not assignee.strip()
+        or assignee != assignee.strip()
+        or len(assignee) > WAIT_STATE_ASSIGNEE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in assignee)
+    ):
+        return False, "wait_state_assignee_invalid"
+    question = ws["question"]
+    if not question.strip() or len(question) > WAIT_STATE_QUESTION_MAX_CHARS:
+        return False, "wait_state_question_invalid"
+    deadline = ws["deadline_at"]
+    if (
+        not deadline.strip()
+        or deadline != deadline.strip()
+        or len(deadline) > WAIT_STATE_DEADLINE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in deadline)
+        or ("T" not in deadline and " " not in deadline)
+        or _time(deadline) is None
+    ):
+        return False, "wait_state_deadline_invalid"
+    return True, None
+
+
+def check_wait_evidence_readback(
+    operator_fetch: Fetch,
+    meeting_id: str | None,
+    *,
+    expected_scope: tuple | None = None,
+    expected_ticket_id: str | None = None,
+    viewer_fetch: Fetch | None = None,
+    list_path: str = MEETINGS_WAIT_LIST_PATH,
+    detail_path_template: str = MEETING_PATH,
+    evidence_mode: str = "hosted_live",
+) -> dict[str, Any]:
+    """GET-only verifier for safe wait_state parity and viewer withholding.
+
+    Never echoes question prose, tokens or response bodies — only IDs, lengths,
+    digests, counts and reason codes.
+    """
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    report: dict[str, Any] = {
+        "passed": False,
+        "pending": False,
+        "failed": [],
+        "unavailable": [],
+        "pending_observations": [],
+        "meeting": meeting_id,
+    }
+    fails, unavailable, pending = (
+        report[k] for k in ("failed", "unavailable", "pending_observations")
+    )
+
+    def finish() -> dict[str, Any]:
+        report["denied"] = [
+            s for s in unavailable if s.endswith((":http_401", ":http_403"))
+        ]
+        report["pending"] = bool(pending) and not fails and not unavailable
+        report["passed"] = not (fails or unavailable or pending)
+        report["verdict"] = (
+            "violation"
+            if fails
+            else "denied"
+            if report["denied"]
+            else "unavailable"
+            if unavailable
+            else "pending"
+            if pending
+            else "passed"
+        )
+        report["verification_boundary"] = build_verification_boundary(
+            report["verdict"],
+            evidence_mode=evidence_mode,
+            pending_observations=pending,
+        )
+        return report
+
+    if not meeting_id or not str(meeting_id).strip():
+        pending.append("waiting_meeting_not_yet_observed")
+        return finish()
+    clean_mid = str(meeting_id).strip()
+    report["meeting"] = clean_mid
+    if (
+        not expected_scope
+        or len(expected_scope) != 3
+        or not all(isinstance(v, str) and v.strip() for v in expected_scope)
+    ):
+        unavailable.append("Operator:expected_tenant_type_series_required")
+        return finish()
+    me, err = read(operator_fetch, "/bff/me")
+    if err:
+        unavailable.append(f"BFF:authenticated_actor:{err}")
+        return finish()
+    actor = me.get("operator_id")
+    if (
+        not actor
+        or "operator" not in (me.get("roles") or [])
+        or me.get("tenant_id") != expected_scope[0]
+    ):
+        fails.append("authenticated_operator_or_tenant_mismatch")
+        return finish()
+    report["reader"] = {
+        "actor_id": actor,
+        "role": "operator",
+        "tenant_id": me["tenant_id"],
+    }
+
+    def _item_id(row: Mapping[str, Any]) -> tuple[str, bool]:
+        raw_mid = row.get("meeting_id")
+        raw_id = row.get("id")
+        if (raw_mid is not None and not isinstance(raw_mid, str)) or (
+            raw_id is not None and not isinstance(raw_id, str)
+        ):
+            return "", False
+        mid = raw_mid.strip() if isinstance(raw_mid, str) else ""
+        alt = raw_id.strip() if isinstance(raw_id, str) else ""
+        if mid and alt and mid != alt:
+            return mid, False
+        return (mid or alt), True
+
+    def _item_statuses(row: Mapping[str, Any]) -> tuple[str, str]:
+        raw_status = row.get("status")
+        raw_eff = row.get("effective_status")
+        status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+        if raw_eff is None or (isinstance(raw_eff, str) and not raw_eff.strip()):
+            eff = status
+        elif isinstance(raw_eff, str):
+            eff = raw_eff.strip().lower()
+        else:
+            eff = ""
+        return status, eff
+
+    list_env, err = _read_raw(operator_fetch, list_path)
+    if err:
+        unavailable.append(f"BFF:meetings_list:{err}")
+        return finish()
+    top_items = list_env.get("items")
+    data_env = list_env.get("data") if isinstance(list_env.get("data"), dict) else {}
+    data_items = data_env.get("items")
+    if not isinstance(top_items, list) or not isinstance(data_items, list):
+        fails.append("meetings_list_envelope_invalid")
+        return finish()
+    if len(top_items) != len(data_items):
+        fails.append("meetings_list_items_data_mismatch")
+    matching_list_idx: int | None = None
+    matching_list_item: dict[str, Any] | None = None
+    for idx, row in enumerate(top_items):
+        if not isinstance(row, dict):
+            _append_unique(fails, "meetings_list_item_not_object")
+            continue
+        rid, rid_ok = _item_id(row)
+        r_status, r_eff = _item_statuses(row)
+        if "wait_state" in row:
+            if r_status != "waiting_for_evidence" or r_eff != "waiting_for_evidence":
+                fails.append(f"non_waiting_list_item_exposes_wait_state:{rid}")
+            else:
+                ok, reason = _validate_safe_wait_state(row.get("wait_state"))
+                if not ok:
+                    fails.append(f"list_item_{reason}:{rid}")
+        alt_id = row.get("id").strip() if isinstance(row.get("id"), str) else ""
+        if rid == clean_mid or alt_id == clean_mid:
+            if not rid_ok or rid != clean_mid:
+                _append_unique(fails, "list_item_id_inconsistent")
+            if rid == clean_mid:
+                if matching_list_item is not None:
+                    _append_unique(fails, "duplicate_target_meeting_in_list")
+                matching_list_idx = idx
+                matching_list_item = row
+    data_target_count = 0
+    for d_row in data_items:
+        if not isinstance(d_row, dict):
+            _append_unique(fails, "meetings_list_data_item_not_object")
+            continue
+        d_rid, d_rid_ok = _item_id(d_row)
+        d_status, d_eff = _item_statuses(d_row)
+        if "wait_state" in d_row:
+            if d_status != "waiting_for_evidence" or d_eff != "waiting_for_evidence":
+                _append_unique(fails, f"non_waiting_data_list_item_exposes_wait_state:{d_rid}")
+            else:
+                ok, reason = _validate_safe_wait_state(d_row.get("wait_state"))
+                if not ok:
+                    _append_unique(fails, f"data_list_item_{reason}:{d_rid}")
+        d_alt_id = d_row.get("id").strip() if isinstance(d_row.get("id"), str) else ""
+        if d_rid == clean_mid or d_alt_id == clean_mid:
+            data_target_count += 1
+            if not d_rid_ok or d_rid != clean_mid:
+                _append_unique(fails, "list_items_and_data_items_id_mismatch")
+    if data_target_count > 1:
+        _append_unique(fails, "duplicate_target_meeting_in_data_list")
+    if matching_list_item is not None and matching_list_idx is not None:
+        if matching_list_idx >= len(data_items):
+            _append_unique(fails, "meetings_list_items_data_mismatch")
+        elif not isinstance(data_items[matching_list_idx], dict):
+            _append_unique(fails, "meetings_list_data_item_not_object")
+        else:
+            matching_data_item = data_items[matching_list_idx]
+            d_rid, d_rid_ok = _item_id(matching_data_item)
+            if not d_rid_ok or d_rid != clean_mid:
+                _append_unique(fails, "list_items_and_data_items_id_mismatch")
+            if _item_statuses(matching_list_item) != _item_statuses(matching_data_item):
+                _append_unique(fails, "list_items_and_data_items_status_mismatch")
+            if matching_list_item.get("wait_state") != matching_data_item.get("wait_state"):
+                fails.append("list_items_and_data_items_wait_state_mismatch")
+            if ("wait_state" in matching_list_item) != ("wait_state" in matching_data_item):
+                fails.append("list_items_and_data_items_wait_state_presence_mismatch")
+    elif data_target_count > 0:
+        _append_unique(fails, "list_items_and_data_items_id_mismatch")
+
+    detail_env, err = _read_raw(
+        operator_fetch, detail_path_template.format(quote(clean_mid, safe=""))
+    )
+    if err:
+        unavailable.append(f"BFF:meeting_detail:{err}")
+        return finish()
+    detail_data = detail_env.get("data") if isinstance(detail_env.get("data"), dict) else None
+    if detail_data is None:
+        fails.append("meeting_detail_data_missing")
+        return finish()
+    if (
+        str(detail_env.get("meeting_id") or "") != clean_mid
+        or str(detail_data.get("meeting_id") or "") != clean_mid
+    ):
+        fails.append("meeting_detail_id_mismatch")
+    detail_tenant = detail_data.get("tenant_id", detail_env.get("tenant_id"))
+    if detail_tenant is not None and detail_tenant != expected_scope[0]:
+        fails.append("meeting_tenant_mismatch")
+    detail_type = detail_data.get("meeting_type", detail_env.get("meeting_type"))
+    if detail_type is not None and detail_type != expected_scope[1]:
+        fails.append("meeting_type_mismatch")
+    detail_series = detail_data.get("series_subject_ref", detail_env.get("series_subject_ref"))
+    if detail_series is not None and detail_series != expected_scope[2]:
+        fails.append("meeting_series_mismatch")
+
+    stored = str(detail_data.get("status") or "").strip().lower()
+    effective = str(detail_data.get("effective_status") or detail_data.get("status") or "").strip().lower()
+    actively_waiting = stored == "waiting_for_evidence" and effective == "waiting_for_evidence"
+    if actively_waiting:
+        if matching_list_item is None:
+            fails.append("waiting_meeting_missing_from_list")
+        elif _item_statuses(matching_list_item) != ("waiting_for_evidence", "waiting_for_evidence"):
+            _append_unique(fails, "list_and_detail_status_mismatch")
+        if "wait_state" not in detail_env or "wait_state" not in detail_data:
+            fails.append("detail_wait_state_missing")
+        else:
+            ok_top, r_top = _validate_safe_wait_state(detail_env.get("wait_state"))
+            ok_data, r_data = _validate_safe_wait_state(detail_data.get("wait_state"))
+            if not ok_top:
+                fails.append(f"detail_{r_top}")
+            if not ok_data:
+                fails.append(f"detail_data_{r_data}")
+            if detail_env.get("wait_state") != detail_data.get("wait_state"):
+                fails.append("detail_top_and_data_wait_state_mismatch")
+            ws_detail = detail_data.get("wait_state")
+            if matching_list_item is not None:
+                if "wait_state" not in matching_list_item:
+                    fails.append("list_wait_state_missing")
+                elif matching_list_item.get("wait_state") != ws_detail:
+                    fails.append("list_and_detail_wait_state_mismatch")
+            if ok_data and isinstance(ws_detail, dict):
+                if expected_ticket_id and ws_detail["ticket_id"] != expected_ticket_id:
+                    fails.append("wait_state_ticket_id_mismatch")
+                report["wait_state_summary"] = {
+                    "ticket_id": ws_detail["ticket_id"],
+                    "deadline_at": ws_detail["deadline_at"],
+                    "question_chars": len(ws_detail["question"]),
+                    "digest": _digest(ws_detail),
+                }
+    else:
+        if "wait_state" in detail_env or "wait_state" in detail_data:
+            fails.append("non_waiting_detail_exposes_wait_state")
+        if matching_list_item is not None and "wait_state" in matching_list_item:
+            fails.append("non_waiting_list_item_exposes_wait_state")
+        pending.append("meeting_not_actively_waiting")
+
+    if viewer_fetch is not None:
+        v_me, err = read(viewer_fetch, "/bff/me")
+        if err:
+            unavailable.append(f"BFF:viewer_identity:{err}")
+        elif (
+            v_me.get("tenant_id") != expected_scope[0]
+            or not v_me.get("operator_id")
+            or v_me.get("operator_id") == actor
+            or set(v_me.get("roles") or []) != {"viewer"}
+        ):
+            fails.append("viewer_not_unrelated_same_tenant")
+        else:
+            v_list, err = _read_raw(viewer_fetch, list_path)
+            if err:
+                unavailable.append(f"BFF:viewer_meetings_list:{err}")
+            else:
+                v_top = v_list.get("items")
+                v_data_env = v_list.get("data") if isinstance(v_list.get("data"), dict) else {}
+                v_data_items = v_data_env.get("items")
+                if not isinstance(v_top, list) or not isinstance(v_data_items, list):
+                    fails.append("viewer_meetings_list_envelope_invalid")
+                else:
+                    for row in v_top + v_data_items:
+                        if not isinstance(row, dict):
+                            _append_unique(fails, "viewer_meetings_list_item_not_object")
+                        elif "wait_state" in row:
+                            fails.append("viewer_list_exposes_wait_state")
+                            break
+            v_detail, err = _read_raw(
+                viewer_fetch, detail_path_template.format(quote(clean_mid, safe=""))
+            )
+            if err:
+                unavailable.append(f"BFF:viewer_meeting_detail:{err}")
+            else:
+                v_detail_data = (
+                    v_detail.get("data") if isinstance(v_detail.get("data"), dict) else {}
+                )
+                if "wait_state" in v_detail or "wait_state" in v_detail_data:
+                    fails.append("viewer_detail_exposes_wait_state")
+            report["viewer_negative"] = {
+                "actor_id": v_me["operator_id"],
+                "role": "viewer",
+                "wait_state_withheld": not any(
+                    f.startswith("viewer_") for f in fails
+                )
+                and not any(u.startswith("BFF:viewer_") for u in unavailable),
+            }
+
+    return finish()
 
 
 def _series(meeting):
@@ -2064,6 +2428,19 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
         if ((in_round_mid is not None and not isinstance(in_round_mid, str))
                 or (in_round_ticket is not None and not isinstance(in_round_ticket, Mapping))):
             return invalid("invalid_bundle_contract", source=source)
+    wait_cfg = bundle.get("wait_evidence_readback")
+    if wait_cfg is not None:
+        if not isinstance(wait_cfg, Mapping):
+            return invalid("invalid_bundle_contract", source=source)
+        w_mid = wait_cfg.get("meeting_id")
+        w_tid = wait_cfg.get("expected_ticket_id")
+        w_list_path = wait_cfg.get("list_path")
+        if (
+            (w_mid is not None and not isinstance(w_mid, str))
+            or (w_tid is not None and not isinstance(w_tid, str))
+            or (w_list_path is not None and (not isinstance(w_list_path, str) or not w_list_path.strip()))
+        ):
+            return invalid("invalid_bundle_contract", source=source)
 
     try:
         operator_fetch = _replay_fetch(operator_docs)
@@ -2098,6 +2475,34 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
             if inround.get("pending") and report.get("passed"):
                 report["passed"], report["pending"] = False, True
             elif not inround.get("passed") and not inround.get("pending"):
+                report["passed"], report["pending"] = False, False
+        if wait_cfg is not None:
+            wait_report = check_wait_evidence_readback(
+                operator_fetch,
+                wait_cfg.get("meeting_id"),
+                expected_scope=scope,
+                expected_ticket_id=wait_cfg.get("expected_ticket_id"),
+                viewer_fetch=_replay_fetch(viewer_docs) if viewer_docs is not None else None,
+                list_path=(
+                    wait_cfg["list_path"].strip()
+                    if isinstance(wait_cfg.get("list_path"), str) and wait_cfg["list_path"].strip()
+                    else MEETINGS_WAIT_LIST_PATH
+                ),
+                evidence_mode="deterministic_replay",
+            )
+            report["wait_evidence_readback"] = wait_report
+            report["failed"] = list(report.get("failed") or []) + [
+                f"wait_evidence_readback:{x}" for x in wait_report.get("failed") or []
+            ]
+            report["unavailable"] = list(report.get("unavailable") or []) + [
+                f"wait_evidence_readback:{x}" for x in wait_report.get("unavailable") or []
+            ]
+            if wait_report.get("pending"):
+                if not report["failed"] and not report["unavailable"]:
+                    report["passed"], report["pending"] = False, True
+                else:
+                    report["passed"], report["pending"] = False, False
+            elif not wait_report.get("passed"):
                 report["passed"], report["pending"] = False, False
         report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403"))]
         report["verdict"] = (

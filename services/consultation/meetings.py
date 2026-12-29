@@ -6605,6 +6605,142 @@ def _meeting_conclusion_counts(meeting: Mapping[str, Any]) -> Optional[Dict[str,
     }
 
 
+WAIT_STATE_TICKET_ID_MAX_CHARS = 256
+WAIT_STATE_ASSIGNEE_MAX_CHARS = 256
+WAIT_STATE_QUESTION_MAX_CHARS = 500
+WAIT_STATE_DEADLINE_MAX_CHARS = 64
+_WAIT_PRIVATE_SCOPES = frozenset(
+    {"persona_private", "private", "private_user", "user_private"}
+)
+_WAIT_PRIVATE_KINDS = frozenset(
+    {
+        "private_memory",
+        "persona_private",
+        "persona_private_memory",
+        "memory:persona_private",
+    }
+)
+_WAIT_NON_ACTIVE_EXECUTION_STATUSES = frozenset(
+    {"dead_letter", "failed", "cancelled", "canceled"}
+)
+
+
+def _is_private_wait_state(wait: Mapping[str, Any]) -> bool:
+    for key in (
+        "relevance_scope",
+        "memory_layer",
+        "scope",
+        "visibility_scope",
+        "memory_scope",
+    ):
+        val = str(wait.get(key) or "").strip().lower()
+        if val in _WAIT_PRIVATE_SCOPES:
+            return True
+    if wait.get("is_private") is True or wait.get("private") is True:
+        return True
+    for key in ("kind", "memory_type", "type", "owner"):
+        val = str(wait.get(key) or "").strip().lower()
+        if val in _WAIT_PRIVATE_KINDS:
+            return True
+    return False
+
+
+def _parse_wait_deadline_iso(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    clean = value.strip()
+    if (
+        not clean
+        or len(clean) > WAIT_STATE_DEADLINE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in clean)
+        or ("T" not in clean and " " not in clean)
+    ):
+        return None
+    try:
+        parsed = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return clean
+
+
+def _project_safe_wait_state_for_list(
+    meeting: Mapping[str, Any],
+    *,
+    tenant_id: str,
+    execution_state: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, str]]:
+    meeting_id = str(meeting.get("meeting_id") or "").strip()
+    if not meeting_id:
+        return None
+    if type(meeting.get("round")) is not int or meeting.get("round") != 2:
+        return None
+    if meeting.get("canceled_at") or meeting.get("cancelled_at"):
+        return None
+    synthesis = meeting.get("synthesis")
+    if synthesis is not None and not isinstance(synthesis, Mapping):
+        return None
+    minutes = meeting.get("minutes")
+    if minutes is not None and not isinstance(minutes, Mapping):
+        return None
+    if not is_parked_chair_wait(meeting, tenant_id, meeting_id):
+        return None
+    if _effective_status(meeting, execution_state) != "waiting_for_evidence":
+        return None
+    if isinstance(execution_state, Mapping):
+        es_status = str(execution_state.get("status") or "").strip().lower()
+        if es_status in _WAIT_NON_ACTIVE_EXECUTION_STATUSES:
+            return None
+    wait = meeting.get("wait_state")
+    if not isinstance(wait, Mapping) or _is_private_wait_state(wait):
+        return None
+    if wait.get("resumed_at"):
+        return None
+    if wait.get("tenant_id") is not None:
+        wait_tenant = str(wait.get("tenant_id") or "").strip()
+        if wait_tenant != tenant_id:
+            return None
+    raw_tid = wait.get("ticket_id")
+    if not isinstance(raw_tid, str):
+        return None
+    tid = raw_tid.strip()
+    if (
+        not tid
+        or len(tid) > WAIT_STATE_TICKET_ID_MAX_CHARS
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in tid)
+    ):
+        return None
+    raw_assignee = wait.get("assignee")
+    if not isinstance(raw_assignee, str):
+        return None
+    assignee = raw_assignee.strip()
+    if (
+        not assignee
+        or len(assignee) > WAIT_STATE_ASSIGNEE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in assignee)
+    ):
+        return None
+    raw_question = wait.get("question")
+    if not isinstance(raw_question, str):
+        return None
+    q_clean = raw_question.strip()
+    if not q_clean:
+        return None
+    question = q_clean[:WAIT_STATE_QUESTION_MAX_CHARS].rstrip()
+    if not question:
+        return None
+    deadline_at = _parse_wait_deadline_iso(wait.get("deadline_at"))
+    if deadline_at is None:
+        return None
+    return {
+        "ticket_id": tid,
+        "assignee": assignee,
+        "question": question,
+        "deadline_at": deadline_at,
+    }
+
+
 def list_meetings_view(
     store: Any,
     *,
@@ -6708,34 +6844,41 @@ def list_meetings_view(
 
     items = []
     for m in sliced:
+        exec_state = exec_states.get(str(m["meeting_id"]))
         cause = _resolve_meeting_review_cause(m)
         op_review = _normalize_operator_review(m.get("operator_review"), default_cause=cause)
-        items.append(
-            {
-                "execution_state": exec_states.get(str(m["meeting_id"])),
-                "effective_status": _effective_status(m, exec_states.get(str(m["meeting_id"]))),
-                "meeting_id": str(m["meeting_id"]),
-                "meeting_type": str(m["meeting_type"]),
-                "topic": str(m.get("topic") or ""),
-                "status": str(m.get("status") or "convened"),
-                "outcome": m.get("outcome"),
-                "conclusion_counts": _meeting_conclusion_counts(m),
-                "synthesis_unreadable_reason": cause,
-                "unreadable_reason": cause,
-                "operator_review": op_review,
-                "evidence_refs": _collect_meeting_evidence_refs(m),
-                "chair_persona_id": str(m.get("chair_persona_id") or ""),
-                "convened_by": dict(m.get("convened_by") or {}),
-                "subject_ref": m.get("subject_ref"),
-                "attribution_record_id": m.get("attribution_record_id"),
-                "participants": [
-                    _format_participant_summary(p) for p in (m.get("participants") or [])
-                ],
-                "round": int(m.get("round") or 0),
-                "created_at": m.get("created_at"),
-                "closed_at": m.get("closed_at"),
-            }
+        safe_wait = _project_safe_wait_state_for_list(
+            m,
+            tenant_id=tenant_id,
+            execution_state=exec_state,
         )
+        item = {
+            "execution_state": exec_state,
+            "effective_status": _effective_status(m, exec_state),
+            "meeting_id": str(m["meeting_id"]),
+            "meeting_type": str(m["meeting_type"]),
+            "topic": str(m.get("topic") or ""),
+            "status": str(m.get("status") or "convened"),
+            "outcome": m.get("outcome"),
+            "conclusion_counts": _meeting_conclusion_counts(m),
+            "synthesis_unreadable_reason": cause,
+            "unreadable_reason": cause,
+            "operator_review": op_review,
+            "evidence_refs": _collect_meeting_evidence_refs(m),
+            "chair_persona_id": str(m.get("chair_persona_id") or ""),
+            "convened_by": dict(m.get("convened_by") or {}),
+            "subject_ref": m.get("subject_ref"),
+            "attribution_record_id": m.get("attribution_record_id"),
+            "participants": [
+                _format_participant_summary(p) for p in (m.get("participants") or [])
+            ],
+            "round": int(m.get("round") or 0),
+            "created_at": m.get("created_at"),
+            "closed_at": m.get("closed_at"),
+        }
+        if safe_wait is not None:
+            item["wait_state"] = safe_wait
+        items.append(item)
     return {
         "items": items,
         "next_cursor": next_cursor,

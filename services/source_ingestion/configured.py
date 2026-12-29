@@ -9,6 +9,7 @@ import threading
 import urllib.parse
 import urllib.request
 import urllib.error
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -43,7 +44,7 @@ from .intraday_backfill import DEFAULT_UNIVERSE_SIZE, POST_CLOSE_OUTCOME_SCHEMA,
 from .intraday_store import IntradayStore
 from .provider_adapters import execute_provider_owned_adapter, validate_provider_adapter_token
 from .process_lock import exclusive_file_lock
-from .scheduler import IngestBatch
+from .scheduler import IngestBatch, release_collector_delivery
 
 FINMIND_KBAR_ADAPTER_TOKEN = "FinMindTaiwanKBarAdapter.records_from_kbar_payload"
 
@@ -683,6 +684,20 @@ class ConfiguredConnectorFetcher:
         trace_id: str = "",
         job_parameters: Mapping[str, Any] | None = None,
     ) -> IngestBatch:
+        # Keep ownership through outcome recording and batch construction.
+        with ExitStack() as pending:
+            batch = self._fetch_batch(connector_id, watermark, trace_id, job_parameters, pending)
+            pending.pop_all()
+            return batch
+
+    def _fetch_batch(
+        self,
+        connector_id: str,
+        watermark: str | None,
+        trace_id: str,
+        job_parameters: Mapping[str, Any] | None,
+        pending: ExitStack,
+    ) -> IngestBatch:
         config = self.store.get_config(connector_id)
         if config is None:
             raise SourceEvidenceError(f"Connector fetch is not configured: {connector_id}")
@@ -798,6 +813,8 @@ class ConfiguredConnectorFetcher:
                                 job_parameters=job_parameters,
                                 preserve_collector_outcome=True,
                             )
+                            if isinstance(result, CollectorPullResult):
+                                pending.callback(release_collector_delivery, result.delivery)
                         if isinstance(result, CollectorPullResult):
                             collector_result = result
                             records = result.records
