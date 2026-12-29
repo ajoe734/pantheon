@@ -251,6 +251,40 @@ def _bare_tw_symbol(value: Any) -> str:
     return text
 
 
+_BROKER_DATE_KEYS = ("date", "mdate", "trade_date", "Date")
+_BROKER_SYMBOL_KEYS = ("stock_id", "data_id", "symbol", "stock_code")
+
+
+def _broker_holders(value: Any) -> list[Mapping[str, Any]]:
+    """A broker row or envelope with its nested ``raw_row`` levels; every level states the same identity."""
+    holders: list[Mapping[str, Any]] = []
+    while isinstance(value, Mapping):
+        holders.append(value)
+        value = value.get("raw_row")
+    return holders
+
+
+def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:
+    """True when a date or stock code stated above the broker rows contradicts the request or a row."""
+    if not isinstance(payload, Mapping):
+        return False
+    holders = _broker_holders(payload) + _broker_holders(payload.get("data"))
+    rows = _rows_from_payload(payload) if isinstance(payload.get("data"), list) else ()
+    for keys, parse, wanted in (
+        (_BROKER_DATE_KEYS, parse_strict_finmind_broker_date, trade_date),
+        (_BROKER_SYMBOL_KEYS, _bare_tw_symbol, symbol),
+    ):
+        stated = {parse(h[k]) or "?" for h in holders for k in keys if _text(h.get(k))}
+        if not stated:
+            continue
+        known = {parse(x) for h in rows for n in _broker_holders(h) for k in keys if (x := n.get(k))}
+        if wanted:
+            known.add(parse(wanted))
+        if len(stated | (known - {None, ""})) != 1:
+            return True
+    return False
+
+
 def validate_broker_row_identity(
     row: Mapping[str, Any],
     *,
@@ -260,11 +294,9 @@ def validate_broker_row_identity(
     """Validate strict date, date-alias consistency, and symbol match for one broker row."""
     if not isinstance(row, Mapping):
         return None
+    holders = _broker_holders(row)
     parsed_dates: set[str] = set()
-    for key in ("date", "mdate", "trade_date", "Date"):
-        if key not in row:
-            continue
-        raw = row.get(key)
+    for raw in (h.get(key) for h in holders for key in _BROKER_DATE_KEYS):
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             continue
         parsed = parse_strict_finmind_broker_date(raw)
@@ -279,8 +311,7 @@ def validate_broker_row_identity(
         if expected_day is None or row_date != expected_day:
             return None
     row_symbols: set[str] = set()
-    for key in ("stock_id", "data_id", "symbol", "stock_code"):
-        raw = row.get(key)
+    for raw in (h.get(key) for h in holders for key in _BROKER_SYMBOL_KEYS):
         bare = _bare_tw_symbol(raw)
         if bare:
             row_symbols.add(bare)
@@ -602,6 +633,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         if trade_date is not None and _text(trade_date):
             if parse_strict_finmind_broker_date(trade_date) is None:
                 return ()
+        if broker_envelope_conflicts(payload, symbol=symbol, trade_date=trade_date):
+            return ()
         raw_items = _rows_from_payload(payload)
         validated_items: list[tuple[dict[str, Any], str, str]] = []
         for row in raw_items:

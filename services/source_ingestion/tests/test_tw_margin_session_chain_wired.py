@@ -80,8 +80,9 @@ def test_gap_bridge_through_adapter_path(tmp_path: Path, connector: str, venue: 
     from services.source_ingestion.connectors import SourceEvidenceError
 
     fetch = datetime(2026, 11, 19, 10, 50, tzinfo=timezone.utc)  # inferred session 2026-11-18, previous 11/17
-    _write(tmp_path, "2026-11-12", connector, [{"symbol": f"{1000 + i}", "date": "2026-11-12", "margin_balance": 100 + i,
-                                               "short_balance": 50 + i} for i in range(20)])
+    stored = [{"symbol": f"{1000 + i}", "date": "2026-11-16", "margin_balance": 100 + i,
+               "short_balance": 50 + i} for i in range(20)]
+    _write(tmp_path, "2026-11-16", connector, stored)  # only 11/17 is missing
     adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=connector, **margin_chain_wiring(connector, root=tmp_path))
 
     def run(payload):
@@ -89,8 +90,8 @@ def test_gap_bridge_through_adapter_path(tmp_path: Path, connector: str, venue: 
 
     recs = run(_margin_payload(900, 950))  # unrelated to the compared session: bridged, nothing invented
     chain = recs[0].metadata["normalized_row"]["session_chain"]
-    assert chain["status"] == "gap_bridged" and chain["compared_session"] == "2026-11-12"
-    assert chain["missing_sessions"] == ["2026-11-13", "2026-11-16", "2026-11-17"]
+    assert chain["status"] == "gap_bridged" and chain["compared_session"] == "2026-11-16"
+    assert chain["missing_sessions"] == ["2026-11-17"]
     assert {r.metadata["date"] for r in recs} == {"2026-11-18"}
     with pytest.raises(SourceEvidenceError, match="earlier session"):  # payload previous == compared session
         run(_margin_payload(100, 950))
@@ -100,7 +101,11 @@ def test_gap_bridge_through_adapter_path(tmp_path: Path, connector: str, venue: 
     far = TaiwanOfficialMarketDatasetAdapter(connector_id=connector, **margin_chain_wiring(connector, root=tmp_path))
     _write(tmp_path, "2026-10-01", TPEX if connector == TWSE else TWSE, _rows(2, "2026-10-01"))
     import shutil
-    shutil.rmtree(tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-11-12")
+    shutil.rmtree(tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-11-16")
+    _write(tmp_path, "2026-11-13", connector, [{**row, "date": "2026-11-13"} for row in stored])
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):  # 11/16 and 11/17 missing
+        run(_margin_payload(900, 950))
+    shutil.rmtree(tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-11-13")
     with pytest.raises(SourceEvidenceError, match="gap"):
         far.records_from_payload("tw_margin_short_balance", venue, _margin_payload(900, 950), fetch_time=fetch, trace_id="t")
 

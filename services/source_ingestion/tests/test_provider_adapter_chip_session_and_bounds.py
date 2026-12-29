@@ -244,7 +244,7 @@ def test_margin_chain_requires_comparable_previous_balances_and_overlap(tmp_path
         payload[0] = row
         with pytest.raises(SourceEvidenceError):
             execute_provider_owned_adapter(**call)
-    payload[0] = {"Code": "2330", "融資前日餘額": "100", "融券前日餘額": "20"}
+    payload[0] = {"Code": "2330", "融資前日餘額": "100", "融券前日餘額": "20", "融資今日餘額": "110", "融券今日餘額": "20"}
     record, = write_and_check(tmp_path, call, TARGET, 1)
     assert record.metadata["normalized_row"]["session_chain"]["status"] == "chain_verified"
 

@@ -1021,3 +1021,56 @@ def test_r10_first_load_of_an_undated_margin_batch_needs_balances(with_balance, 
     else:
         with pytest.raises(ChipSessionUndecidable, match="refusing to store"):
             verify_margin_session_chain(*args, accept_first_load=True)
+
+
+def _r11_margin(previous: int, own: int | None, n: int = 10, *, blank: int = 0, one_sided: bool = False) -> list[dict]:
+    rows = [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}", "融資前日餘額": str(previous + i),
+             "融資今日餘額": "" if own is None else str(own + i), "融券前日餘額": str(50 + i),
+             "融券今日餘額": "" if one_sided else str(50 + i)} for i in range(n)]
+    for row in rows[:blank]:
+        row["融資今日餘額"] = row["融券今日餘額"] = ""
+    return rows
+
+
+def _r11_margin_run(root: Path, payload: list[dict], fetch_day: int):
+    """Official adapter at 08:25 Taipei on December ``fetch_day``, then the isolated writer."""
+    from types import SimpleNamespace
+    from services.source_ingestion.chip_publication_schedule import margin_chain_wiring
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=root))
+    records = adapter.records_from_payload("tw_margin_short_balance", "TWSE", payload,
+                                           fetch_time=datetime(2026, 12, fetch_day, 8, 25, tzinfo=TAIPEI_TZ), trace_id="r11")
+    MarketDataStorageWriter(root).write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=f"r11-{fetch_day}")),
+        connector=adapter.connector())
+    return records
+
+
+def test_r11_margin_batch_across_two_missing_sessions_is_not_dated_by_exclusion(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    _r11_margin_run(tmp_path, _r11_margin(200, 210), 22)  # stores 12/21; 12/22 and 12/23 are never stored
+    with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
+        _r11_margin_run(tmp_path, _r11_margin(220, 230), 25)  # a late 12/23 batch is not 12/24
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
+
+
+@pytest.mark.parametrize("payload,stored", [
+    (_r11_margin(230, 240, blank=10), False),
+    (_r11_margin(230, 240, blank=9), False),
+    (_r11_margin(230, 240, blank=1), True),
+    (_r11_margin(230, 240, one_sided=True), True),
+    (_r11_margin(230, -9), True),  # includes a legitimate zero balance
+])
+@pytest.mark.parametrize("anchor_day", [24, 23])  # chain verified against 12/23; bridged from 12/22
+def test_r11_undated_margin_batch_needs_current_balances(tmp_path: Path, monkeypatch, payload, stored, anchor_day) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    _r11_margin_run(tmp_path, _r11_margin(220, 230) if anchor_day == 24 else _r11_margin(210, 220), anchor_day)
+    target = tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24"
+    if stored:
+        records = _r11_margin_run(tmp_path, payload, 25)
+        assert {r.metadata["date"] for r in records} == {"2026-12-24"} and target.exists()
+    else:
+        with pytest.raises(SourceEvidenceError, match="refusing to store"):
+            _r11_margin_run(tmp_path, payload, 25)
+        assert not target.exists()

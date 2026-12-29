@@ -654,3 +654,46 @@ def test_r10_duplicate_json_keys_are_never_stored_as_a_complete_market(tmp_path,
         assert result["status"] != "complete" and result.get("partition_row_count", 0) == 0, result
         assert second["status"] != "already_complete" and not probe["passed"], (second, probe)
         assert 0 < first.calls <= 1000, first.calls
+
+
+class _NestedBody(_RawBody):
+    """The R10 wire body with an extra envelope field or nested ``raw_row``."""
+
+    def __init__(self, envelope=None, nested=None):
+        super().__init__(None)
+        self.envelope, self.nested = envelope, nested
+
+    def _get_raw(self, url, *, token, max_bytes=None):
+        raw, meta = super()._get_raw(url, token=token, max_bytes=max_bytes)
+        body = json.loads(raw)
+        symbol = body["data"][0]["stock_id"]
+        fill = lambda extra: {k: symbol if v == "same" else v for k, v in extra.items()}
+        body.update(fill(self.envelope or {}))
+        if self.nested:
+            for row in body["data"]:
+                row["raw_row"] = fill(self.nested)
+        return json.dumps(body).encode(), meta
+
+
+@pytest.mark.parametrize("kwargs,accepted", [
+    ({"envelope": {"trade_date": "2026-12-24", "stock_id": "same"}}, True),
+    ({"nested": {"date": "2026-12-24", "stock_id": "same"}}, True),
+    ({"envelope": {"trade_date": "2026-12-23"}}, False),
+    ({"envelope": {"stock_id": "9999"}}, False),
+    ({"nested": {"date": "2026-12-23"}}, False),
+    ({"nested": {"stock_id": "9999"}}, False),
+])
+def test_r11_broker_outer_and_inner_identity_must_agree(tmp_path, monkeypatch, kwargs, accepted):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
+    now, symbols = datetime(2026, 12, 26, 12, 25, tzinfo=timezone.utc), {str(2000 + i) for i in range(1000)}
+    clock = Clock()
+    result = fbb.run_whole_market_session(
+        market_data_root=tmp_path, trade_date="2026-12-24", fetcher=_NestedBody(**kwargs), expected_symbols=symbols,
+        now=lambda: now, monotonic=clock.monotonic, sleep=clock.sleep, max_wall_seconds=2400)
+    probe = fbb.verify_whole_market_session(tmp_path, "2026-12-24", expected_symbols=symbols)
+    if accepted:
+        assert (result["status"], result["rows"]) == ("complete", 2000), result
+        assert probe["passed"], probe
+    else:
+        assert result["status"] != "complete" and result.get("partition_row_count", 0) == 0, result
+        assert not probe["passed"], probe

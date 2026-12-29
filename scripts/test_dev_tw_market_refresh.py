@@ -1414,6 +1414,8 @@ def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
         nr["snapshot_contract_underlyings"] = {
             family: own if family == own_family or not others else others.pop(0)
             for family in sorted(stated("snapshot_contracts"), key=lambda f: f != own_family)}
+    nr.setdefault("date", day)
+    meta.setdefault("date", day)
     meta["normalized_row"] = nr
 
     refs = _storage_refs("taifex_ssf_contracts", run_id, count, day)
@@ -10519,3 +10521,84 @@ def test_r10_ssf_scope_session_and_partition_evidence_is_mandatory(
     else:
         assert proc.returncode != 0, proc.stdout
         assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("tamper", [
+    "none", "relisted_group", "relisted_record_raw", "summary_rows", "ref_counts", "present_and_absent", "no_date",
+    "no_record_date",
+])
+def test_r11_ssf_contradicting_evidence_is_not_complete(tmp_path: Path, monkeypatch, tamper: str) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def split(entries: list) -> None:
+        first = entries[0]
+        entries[:] = [{**first, "row_count": 100}, {**first, "row_count": 5}]
+
+    def change(meta: dict, stored: dict) -> None:
+        nrow = meta["normalized_row"]
+        if tamper == "relisted_group":
+            split(stored["stores"]["normalized"])
+        elif tamper == "relisted_record_raw":
+            split(meta["raw_storage_refs"])
+        elif tamper == "summary_rows":
+            stored["summary"]["normalized_row_count"] = 100
+        elif tamper == "ref_counts":
+            stored["ref_counts"]["normalized"] = 0
+        elif tamper == "present_and_absent":
+            for holder in (meta, nrow):
+                if "snapshot_absent_contracts" in holder or holder is nrow:
+                    holder["snapshot_absent_contracts"] = [nrow["contract"]]
+        elif tamper == "no_date":
+            meta.pop("date")
+            nrow.pop("date")
+        elif tamper == "no_record_date":
+            meta.pop("date")
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols=",".join(f"{2000 + i}.TW" for i in range(21)), tamper=change)
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0, proc.stdout
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("target", ["ssf_market", "ssf_margin", "ssf_envelope", "tx_row", "tx_envelope"])
+def test_r11_outer_and_inner_taifex_dates_must_agree(target: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import (
+        taifex_ssf_normalized_rows, taifex_tx_daily_normalized_rows,
+    )
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    payload = ssf_call(1, 5000)["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    tx = {"DailyMarketReportFut": [dict(_R8_TX_ROW)]}
+
+    def run():
+        return taifex_tx_daily_normalized_rows(tx) if target.startswith("tx") else taifex_ssf_normalized_rows(payload)
+
+    def nest(day: str) -> None:
+        if target.endswith("envelope"):
+            (tx if target.startswith("tx") else payload)["Date"] = day
+            return
+        rows = {"ssf_market": payload["DailyMarketReportFut"], "ssf_margin": payload["SingleStockFuturesMargining"],
+                "tx_row": tx["DailyMarketReportFut"]}[target]
+        rows[0]["raw_row"] = {"Date": day}
+
+    nest("20261224")
+    assert run()
+    nest("20261223")
+    with pytest.raises(SourceEvidenceError):
+        run()

@@ -2027,7 +2027,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 f"{sorted({r['date'] for r in out})!r}"
             )
         if inferred_rows and dataset == "tw_margin_short_balance" and self.previous_session_lookup is not None:
-            from ..chip_publication_schedule import previous_chip_session, verify_margin_session_chain
+            from ..chip_publication_schedule import (
+                previous_chip_session, refuse_unbalanced_margin_batch, verify_margin_session_chain,
+            )
 
             inferred = date.fromisoformat(session_cache[""])
             try:
@@ -2083,6 +2085,8 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                     accept_first_load=self.accept_first_load,
                     **bridge,
                 )
+                # The write gate: whichever way the session was proven, the next one must be checkable against it.
+                refuse_unbalanced_margin_batch(self.connector_id, inferred, inferred_rows)
             except ChipSessionUndecidable as exc:
                 raise SourceEvidenceError(f"{self.connector_id} {dataset}: {exc}") from exc
             out = [{**r, "session_chain": evidence} if is_inf else r
@@ -2960,13 +2964,13 @@ def _taifex_text_rows(value: Any) -> tuple[dict[str, Any], ...]:
             except csv.Error:
                 return tuple()
     if isinstance(value, Mapping):
-        return (dict(value),)
+        return (_merge_nested_raw_row(value),)
     if not hasattr(value, "__iter__"):
         return tuple()
     items = tuple(value)
     if any(not isinstance(item, Mapping) for item in items):
         raise OfficialBodyNotParseable("TAIFEX response contains a non-object row; refusing to drop it")
-    return tuple(dict(item) for item in items)
+    return tuple(_merge_nested_raw_row(item) for item in items)
 
 
 def _taifex_csv_rows(reader: csv.DictReader) -> tuple[dict[str, Any], ...]:
@@ -3163,7 +3167,7 @@ def _ssf_payload_rows(
         raise OfficialBodyNotParseable(
             f"{dataset_name}: row sequence contains non-object element"
         )
-    return tuple(dict(item) for item in value)
+    return tuple(_merge_nested_raw_row(item) for item in value)
 
 
 def parse_taifex_stock_lists_units(page: str) -> dict[str, dict[str, Any]]:
@@ -3504,6 +3508,7 @@ def taifex_ssf_normalized_rows(
             f"DailyMarketReportFut mixed regular-session SSF dates: {sorted(ssf_regular_dates)!r}"
         )
     ssf_market_date = next(iter(ssf_regular_dates))
+    _refuse_envelope_date_conflict(payload, {ssf_market_date})
     margin_dates = {m["margin_date"] for m in margins.values()}
     if margin_dates - {""} and margin_dates != {ssf_market_date}:
         raise SourceEvidenceError(
@@ -3694,10 +3699,23 @@ def _tx_daily_canonical_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _refuse_envelope_date_conflict(payload: Mapping[str, Any], row_days: set[str]) -> None:
+    """A date stated above the rows must be the rows' date; it is never silently dropped."""
+    for key, value in _extract_payload_raw_dates(payload).items():
+        parsed = _parse_strict_tw_date(value)
+        if parsed is None or row_days - {parsed.isoformat()}:
+            raise SourceEvidenceError(f"response {key} {value!r} contradicts the row dates {sorted(row_days)!r}")
+
+
 def _tx_daily_source_rows(payload: Any) -> tuple[dict[str, Any], ...]:
+    envelope: Mapping[str, Any] = {}
     if isinstance(payload, Mapping) and "DailyMarketReportFut" in payload:
-        payload = payload["DailyMarketReportFut"]
-    return tuple(_tx_daily_canonical_row(r) for r in _taifex_text_rows(payload))
+        envelope, payload = payload, payload["DailyMarketReportFut"]
+    rows = tuple(_tx_daily_canonical_row(r) for r in _taifex_text_rows(payload))
+    if envelope:
+        _refuse_envelope_date_conflict(envelope, {
+            _extract_strict_chip_raw_date(r, connector_id="TX row", dataset="DailyMarketReportFut") for r in rows} - {""})
+    return rows
 
 
 def _parse_tx_daily_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:

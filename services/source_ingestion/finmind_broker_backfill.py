@@ -56,6 +56,7 @@ from .connectors.finmind_taiwan import (
     sanitize_finmind_message,
     _bare_tw_symbol,
     parse_strict_finmind_broker_date,
+    broker_envelope_conflicts,
     validate_broker_row_identity,
     _quota_pause_until,
     FinMindTaiwanBrokerDailyReportAdapter,
@@ -1201,8 +1202,10 @@ def run_whole_market_session(
             next_request = monotonic() + receipt["min_interval_seconds"]
             pause_until = _quota_pause_until(meta, stamp.timestamp())
             data_rows = payload.get("data") or []
+            # Judged before the envelope is dropped; a conflicting one leaves the symbol pending.
+            conflicting = broker_envelope_conflicts(payload, symbol=symbol, trade_date=trade_date)
             if data_rows:
-                valid_batch = all(
+                valid_batch = not conflicting and all(
                     isinstance(r, Mapping)
                     and validate_broker_row_identity(r, expected_symbol=symbol, expected_trade_date=trade_date) is not None
                     for r in data_rows
@@ -1220,7 +1223,7 @@ def run_whole_market_session(
             else:
                 rows = ()
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
-            if not data_rows or rows:
+            if (not data_rows and not conflicting) or rows:
                 attempted.add(symbol)
             if not is_retry:
                 cursor["after_symbol"] = symbol

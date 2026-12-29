@@ -1106,9 +1106,15 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     def pd(v):
         try:return v if isinstance(v,str) and len(v)==10 and date.fromisoformat(v).isoformat()==v else None
         except ValueError:return None
+    if any("snapshot_absent_contracts" in s for s in(m,row)):
+        ab,er=gl("snapshot_absent_contracts",sl)
+        held,_=gl("snapshot_contracts",sl)
+        named={x.split(":")[1] for x in cids if x.count(":")==2}|(held or set())|{str(s["contract"]).strip() for s in(m,row) if str(s.get("contract") or "").strip()}
+        if er or ab&named:return er or e(f"contracts {sorted(ab&named)} are both present and absent")
     mdi,er=gl("snapshot_market_date",pd)
     rs=record_session.isoformat() if hasattr(record_session,"isoformat") else str(record_session or "").strip()[:10]
     if er or(rs and mdi!=rs) or any(str(s.get(k) or "").strip()[:10] not in("",mdi) for s in(m,row) for k in("date","price_date","as_of_date")):return er or e(f"snapshot_market_date {mdi!r}!={rs!r}")
+    if any(str(s.get("date") or "")[:10]!=mdi for s in(m,row)):return e(f"normalized date is missing or differs from {mdi!r}")
     tv=[s["tombstone"] for s in(m,row) if "tombstone" in s]
     kv={str(s["kind"]).strip().lower() for s in(m,row) if "kind" in s and str(s["kind"] or "").strip()}
     if any(type(v) is not bool for v in tv) or len(set(tv))>1 or len(kv)>1:return e(f"bad tombstone={tv!r} kind={sorted(kv)}")
@@ -1200,7 +1206,7 @@ def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str |
         ok = chain.get("first_load_accepted") is True and matched == mismatched == 0
     elif status == "gap_bridged":
         compared = str(chain.get("compared_session") or "")
-        ok = matched == mismatched == 0 and bool(compared) and compared < day
+        ok = matched == mismatched == 0 and bool(compared) and compared < day and len(chain.get("missing_sessions") or ()) <= 1
     else:
         ok = False
     return None if ok else bad
@@ -1294,6 +1300,24 @@ def _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, *, require_
     multi = dataset in MULTI_SESSION_CHIP_DATASETS
     if refs.get("unlisted_ref_count"):
         return e("manifest has unlisted refs")
+    # Stated totals must agree with the lists they total.
+    summary = refs.get("summary") if isinstance(refs.get("summary"), dict) else {}
+    ref_counts = refs.get("ref_counts") if isinstance(refs.get("ref_counts"), dict) else {}
+    for label in ("raw", "normalized"):
+        if compact:
+            groups = [x for x in (refs.get("stores") or {}).get(label) or () if isinstance(x, dict)]
+            inline = list((refs.get("inline_refs") or {}).get(label) or ())
+            everything, total = groups + inline, sum(x.get("count") or 0 for x in groups) + len(inline)
+        else:
+            everything = list(refs.get(f"{label}_refs") or ())
+            total = len(everything)
+        for stated, actual in (
+            (ref_counts.get(label), total), (summary.get(f"{label}_ref_count"), total),
+            (summary.get("normalized_row_count") if label == "normalized" else None,
+             sum(x.get("row_count") or 0 for x in everything if isinstance(x, dict))),
+        ):
+            if stated is not None and stated != actual:
+                return e(f"stated {label} count {stated!r} != listed {actual!r}")
     checked = []
     # The record lists each partition of the run; a compact receipt only groups them, so it goes first.
     if require_record_raw or "raw_storage_refs" in meta or (multi and compact):
@@ -1331,6 +1355,10 @@ def _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, *, require_
                 listed[first] = listed.get(first, 0) + x["row_count"]
         if not mine or rows != count:
             return e(f"{label} refs hold {rows} rows, expected {count}")
+        # One run writes one file per partition, so a partition listed twice is not additional rows.
+        uris = [str(x.get("uri") or x.get("uri_pattern")) for x in mine]
+        if len(set(uris)) != len(uris) or (not multi and len(mine) != 1):
+            return e(f"{label} refs list a partition more than once: {uris!r}")
         if not multi:
             continue
         if any("uri_pattern" in x for x in mine):
@@ -1648,15 +1676,7 @@ def verify_margin_session_chain(
     """
     if not stored_previous:
         if accept_first_load:
-            numbered = sum(
-                1 for row in rows
-                if any(_numeric_balance(row.get(key)) is not None for key in ("margin_balance", "short_balance"))
-            )
-            if not numbered or numbered < MARGIN_CHAIN_MIN_MATCH_RATIO * len(rows):
-                raise ChipSessionUndecidable(
-                    f"{connector_id}: first load of {inferred_session.isoformat()} has balances on only {numbered} "
-                    f"of {len(rows)} rows; refusing to store an undated batch"
-                )
+            refuse_unbalanced_margin_batch(connector_id, inferred_session, rows, first_load=True)
             return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "first_load_accepted",
                     "matched_count": 0, "mismatched_count": 0, "first_load_accepted": True}
         raise ChipSessionUndecidable(
@@ -1700,6 +1720,21 @@ def verify_margin_session_chain(
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
             "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
             "mismatched_symbols": mismatched_symbols}
+
+
+def refuse_unbalanced_margin_batch(
+    connector_id: str, inferred_session: date, rows: Sequence[Mapping[str, Any]], *, first_load: bool = False
+) -> None:
+    """Refuse an undated batch without current balances: the next session's chain could not be checked against it."""
+    numbered = sum(
+        1 for row in rows
+        if any(_numeric_balance(row.get(key)) is not None for key in ("margin_balance", "short_balance"))
+    )
+    if not numbered or numbered < MARGIN_CHAIN_MIN_MATCH_RATIO * len(rows):
+        raise ChipSessionUndecidable(
+            f"{connector_id}: {'first load of ' if first_load else ''}{inferred_session.isoformat()} has balances on "
+            f"only {numbered} of {len(rows)} rows; refusing to store an undated batch"
+        )
 
 
 def _refuse_replayed_batch(
@@ -1825,6 +1860,13 @@ def _verify_gap_bridge(
                 f"{anc_label} (payload predates stored session {anc_session.isoformat()}: own vs stored previous matched {m}, mismatched {ms}); "
                 "refusing to store"
             )
+    # Differing from an old anchor excludes only that anchor: across several unstored sessions the batch may belong
+    # to any of them, so without provider date evidence it is refused.
+    if len(missing_sessions) > 1:
+        raise ChipSessionUndecidable(
+            f"{label} (sessions {[d.isoformat() for d in missing_sessions]} are not stored; the batch cannot be "
+            "dated without provider date evidence); refusing to store"
+        )
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "gap_bridged",
             "compared_session": compared_session.isoformat(),
             "compared_sessions": [compared_session.isoformat(), *(s.isoformat() for s, _ in earlier_sessions)],
