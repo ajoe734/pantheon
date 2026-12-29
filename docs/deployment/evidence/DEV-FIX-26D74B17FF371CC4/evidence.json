@@ -1,0 +1,83 @@
+{
+  "task_id": "DEV-FIX-26D74B17FF371CC4",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "origin_task": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+  "manifest_sync_required": false,
+  "observation": {
+    "pr": 9399,
+    "head_sha": "e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f",
+    "run": "52053256628/1",
+    "run_event": "workflow_dispatch",
+    "failed_required_job": {
+      "name": "Service suites",
+      "id": 161017751496
+    },
+    "failed_leg": {
+      "name": "Test sweep (shard 1)",
+      "id": 160982179274
+    },
+    "rollup": "5 successful entries; Smoke acceptance and Service suites unreported"
+  },
+  "root_cause": "Check runs of the workflow_dispatch full CI run do not appear in the PR statusCheckRollup, so a completed failure was read as an unreported required check and the integrator waited on every pass.",
+  "change": {
+    "entry": "_integrate_candidate_body, existing pending/empty exit",
+    "functions": [
+      "missing_required_only",
+      "confirmed_full_ci_failure"
+    ],
+    "return_path": "existing open_unblock_task ci-red (idempotent request per task/reason/head)",
+    "queries": "Only when unreported required contexts alone keep the PR pending: one runs list; one jobs list when the latest run is a bound failure. None on an unchanged observation-cache hit.",
+    "not_changed": [
+      "CI dispatch",
+      "workflows",
+      "branch protection",
+      "required checks",
+      "merge revalidation",
+      "PR #9399 candidate"
+    ]
+  },
+  "waits_when": [
+    "no run, truncated, malformed or failed query",
+    "any run for the head not completed, or latest run_started_at tied or unparsable",
+    "latest run not bound to the same repository, PR number (run title and pull_requests), branch, head and dev base",
+    "latest run or required job not failure/timed_out",
+    "Pin dispatch merge base job or its validate-and-pin step not success",
+    "any job of another run id, attempt or head, not completed, or a duplicated job name",
+    "no failed required job has its own merge tree proof: a successful Prepare merged PR tree step, or for Service suites at least one exactly named known failed leg with that step",
+    "only Service suites failed, with no known failed leg (unknown, renamed or out-of-matrix leg names prove nothing)",
+    "any raw rollup entry still unfinished, including one superseded by a newer same-name run",
+    "pin or tree step not both status=completed and conclusion=success, or two jobs sharing a job id"
+  ],
+  "limits": [
+    "The run API does not expose the pinned base SHA or merge tree. Coverage is proven only by the pin step and the failed jobs' Prepare merged PR tree steps; the failure is not re-evaluated against a later dev tip (dev protection is strict=false).",
+    "Job and step names mirror the #9399 branch-ci.yml. A renamed job, step, new Service suites leg or changed Test sweep matrix (currently 0, 1, 2) is not accepted as proof.",
+    "A partial re-run whose job list still carries an earlier run_attempt keeps waiting.",
+    "The PR binding relies on the run-name format introduced by the #9399 workflow. A dispatched run without it keeps waiting.",
+    "Hosted recheck of #9399 by the native integrator, the single return receipt and original-branch takeover are pending merge and runtime promotion; not verified here."
+  ],
+  "compose_with_pr_9399": {
+    "overlap": "The #9399 candidate adds inspect_full_ci_dispatch_state plus a PR-bound dispatch block before the pending exit in scripts/git/auto_integrator.py.",
+    "compose_rule": "This helper covers only unreported required contexts. The #9399 candidate branch for a green rollup with a failed full CI run is not replaced by it (missing is empty there), so keep that handling. Do not delete it outright: merge only the overlapping pending-rollup judgement, running confirmed_full_ci_failure before the candidate re-dispatches.",
+    "behaviour_gap_in_candidate": "With checks pending, a failed run older than its cooldown is classified not_dispatched and re-dispatched instead of returned."
+  },
+  "verification": [
+    {
+      "command": "python3 -m unittest scripts.git.test_auto_integrator",
+      "result": "215 tests OK"
+    },
+    {
+      "command": "DispatchedFullCiFailureTests against auto_integrator.py at f1c30bc537",
+      "result": "9 subtests fail (review findings reproduced)"
+    },
+    {
+      "command": "confirmed_full_ci_failure on read-only PR #9399 run/job responses, plus shard 99, running pin step, running and failed leg tree step, shared job id mutations",
+      "result": "actual data: run 52053256628/1 failed required Service suites (job 161017751496); every mutation waits"
+    },
+    {
+      "command": "new DispatchedFullCiFailureTests against origin/dev auto_integrator.py (first review round, before this revision)",
+      "result": "3 of 6 fail (reproduces the repeated pending)"
+    }
+  ],
+  "judgement": "Queries start only for unreported required contexts. Within a bound run every required context's job is judged on its own, including contexts the rollup reports green from PR fast CI; one proven failure returns the source once per head."
+}
