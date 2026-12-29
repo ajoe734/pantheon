@@ -3533,3 +3533,71 @@ def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
         assert env["daily"] == (expected,) and env["earnings"] == (5,)
         assert closes and closes[-1] != expected
     assert _measure_pit_history(resolved, artifact)[:2] == (11, 10)
+
+
+@pytest.mark.parametrize("ds,field", [(INDEX, "close"), (VALUATION, "pe_ratio")])
+def test_mixed_admission_loads_only_requested_series_once_and_preserves_boundary(mixed_store, tmp_path, ds, field):
+    from services.research.alpha_replication.admission import card_fundamental_coverage_gaps
+
+    root, dataset = mixed_store
+    # The first session starts at 2026-05-31 16:00 UTC. Neither a later
+    # publication nor a future event with an earlier stamp can cover it.
+    late = "2026-06-01T00:00:00+08:00"
+    if ds == INDEX:
+        rows = [_index_row(100, available=late), _index_row(200, date="2026-06-01"),
+                _index_row(300, name="電子類指數"), _index_row(400, market="US"),
+                _index_row(500, venue="TPEX"), _index_row(None, high=777),
+                _index_row(0), _index_row(True), _index_row(200, available=None)]
+        expected = "0/2:uncovered=2317.TW,2330.TW"
+    else:
+        rows = [_filing(ds, "2330.TWSE", pe_ratio=10), _filing(ds, "2317.TW", pe_ratio=20, available_time=late),
+                _filing(ds, "2317.TW", pe_ratio=10, event="2026-06-01"), _filing(ds, "2317.TW", pb_ratio=5),
+                _filing(ds, "2317.TW", venue="TPEx", pe_ratio=20), _filing(ds, "2317.TPEX", pe_ratio=15),
+                _filing(ds, "2317", pe_ratio=10), _filing(ds, "2317.TW", pe_ratio=0),
+                _filing(ds, "2317.TW", pe_ratio=10, available_time="2026-05-20"),
+                _filing(ds, "2317.TW", pe_ratio=10, ingest_time="invalid")]
+        expected = "1/2:uncovered=2317.TW"
+    _write(root, ds, "2026-06-10", *rows)
+    draft = _draft_card_entry("mixed", _mixed_artifact(ds, field))
+    registrar, calls = _recording_registrar()
+    with mock.patch.object(feed, "_partitions", wraps=feed._partitions) as scans:
+        market = tds.market_from_dataset(dataset, root=root)
+        assert card_fundamental_coverage_reason(_draft_card_entry("eps", _statements_card_artifact("eps")),
+                                                market, dataset=dataset) is None
+        card_fundamental_coverage_gaps(draft, market, dataset=dataset)  # post-admission in-memory tally
+        assert not [c for c in scans.call_args_list if c.args[1] in (INDEX, VALUATION)]
+        owner = CardSpecAdmissionOwner(
+            registrar=registrar, store=ReplicationAdmissionStore(tmp_path / "adm"), matcher=lambda *_: True,
+            readiness=lambda entry, _: card_fundamental_coverage_reason(entry, market, dataset=dataset),
+        )
+        demands = [{"tenant_id": "tenant-a", "demand_id": "d", "persona_id": "p"}]
+        outcome = owner.admit(draft, demands)
+        assert outcome["status"] == "draft" and not calls
+        assert outcome["reason"] == f"needs_data:{ds}.{field}:coverage={expected}"
+        assert card_fundamental_coverage_reason(draft, market, dataset=dataset) == outcome["reason"]
+        assert [c for c in scans.call_args_list if c.args[1] in (INDEX, VALUATION)] == [mock.call(root, ds)]
+
+    _write(root, ds, "2026-06-11", _index_row(20100) if ds == INDEX else _filing(ds, "2317.TWSE", pe_ratio=20))
+    market = tds.market_from_dataset(dataset, root=root)
+    assert owner.admit(draft, demands)["status"] == "admitted"
+    assert card_fundamental_coverage_reason(draft, dict(market), dataset=dataset)  # unverified inline payload
+
+
+def test_mixed_daily_coverage_includes_non_filers_and_corruption_fails_probe(mixed_store, tmp_path):
+    from scripts import probe_gate_market_fundamentals as probe
+
+    root, dataset = mixed_store
+    _write_listing(tmp_path, ["2330.TW", "2317.TW", "0050.TW"], cfi={"0050": "CEOGEU"})
+    dataset["records"].extend(_daily_dataset(["0050.TW"], ["2026-06-01"])["records"])
+    _write(root, VALUATION, "2026-05-20", *(_filing(VALUATION, s, pe_ratio=10) for s in ("2330.TW", "2317.TW")))
+    _write(root, INDEX, "2026-05-20", _index_row(22000))
+    _write(root, INDEX, "2026-05-21").write_bytes(b"invalid gzip")
+    cards = [_draft_card_entry(ds, _mixed_artifact(ds, fld)) for ds, fld in
+             [(INDEX, "close"), (VALUATION, "pe_ratio")]]
+    path = tmp_path / "cards.json"
+    path.write_text(json.dumps(cards))
+    with mock.patch.object(probe.governed, "load_settled_market_dataset", return_value=dataset):
+        code, report = probe.run_probe(store_root=root, cards_file=path)
+    assert code == 1 and any(INDEX in error and "BadGzipFile" in error for error in report["errors"])
+    assert report["cards"][0]["reason"].startswith(f"needs_data:{INDEX}.close:coverage=0/3")
+    assert report["cards"][1]["reason"] == f"needs_data:{VALUATION}.pe_ratio:coverage=2/3:uncovered=0050.TW"
