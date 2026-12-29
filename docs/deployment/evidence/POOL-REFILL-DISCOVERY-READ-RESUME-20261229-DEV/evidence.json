@@ -1,0 +1,57 @@
+{
+  "task_id": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229-DEV",
+  "development_for": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229",
+  "work_packages": ["RC2 WP2.1", "RC3 WP3.4"],
+  "scope": "Local deterministic background seed client replay only. No hosted operations, cycle changes, new search order or persistent state.",
+  "baseline": {
+    "commit": "9a78b17e7147b69678ee31b104ef312634ec3782",
+    "method": "Before the client change, call background list_all twice on new clients with an isolated urlopen owner selecting pages by the URL page_token. The consecutive page assertion failed at request 51, page 0 instead of 50 (zero-based).",
+    "observed_windows": [
+      {"pages": 50, "rows": 5000, "seed_range": [0, 4999], "stop_reason": "page_cap"},
+      {"pages": 50, "rows": 5000, "seed_range": [0, 4999], "stop_reason": "page_cap"}
+    ]
+  },
+  "read_budget": {
+    "trigger": "Existing persona discovery request, no schedule change",
+    "persona_options": {"page_size": 100, "max_pages": 50, "page_timeout_seconds": 10, "budget_seconds": 60},
+    "client_default_max_pages": 20,
+    "time_semantics": "Positive budgets allow the first page. Check elapsed time before each subsequent page. An in-flight page keeps its own timeout. A zero time or page limit issues no requests.",
+    "per_persona_window_max_requests": 50,
+    "per_persona_window_max_rows": 5000,
+    "interactive_timeout_seconds_tested": 2,
+    "projection": "fields=match",
+    "cursor_storage": "Only the caller supplies the continuation. Per-call cycle detection tracks at most one input cursor per requested page. No shared cursor cache.",
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_persistent_writes_per_day": 0,
+    "new_storage_bytes_per_day": 0,
+    "manifest_sync_required": false
+  },
+  "replay": {
+    "test": "test_background_seed_read_resumes_across_rebuilt_clients",
+    "source": "100 pages of 100 rows. The isolated owner selects each page by its opaque cursor, verifies GET, tenant, caller authorization, fields, size and timeout. The production discover_for_demand scorer looks for ohlcv.",
+    "windows": [
+      {"pages": 50, "rows": 5000, "seed_range": [0, 4999], "resumed": false, "partial": true, "exhausted": false, "stop_reason": "page_cap", "matches": []},
+      {"pages": 50, "rows": 5000, "seed_range": [5000, 9999], "resumed": true, "partial": true, "exhausted": true, "stop_reason": "resumed_tail", "matches": ["9876"]}
+    ],
+    "coverage": "Exactly 100 ordered requests and 10000 distinct seed IDs across two newly constructed clients.",
+    "sparse": "With a 0.0001 s budget and a 0.001 s clock step, the first empty page yields time_budget with a cursor. Zero budgets preserve that cursor. One-page reads return the late row then the empty resumed tail. Starting again reads all three pages and one row as a complete scan.",
+    "failure_cases": "Missing auth, cross-tenant or unbound continuation, credential-shaped or repeated cursors, malformed pages, connection failure, owner HTTP 401/403/422/503 both mid-window and on resume. No silent restart or successful empty fallback."
+  },
+  "verification": {
+    "base": "37fe496a5a4a444551a401916353fcb6220b3f74",
+    "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
+    "command": "python -m pytest -q services/control-plane/bff/test_datastrat_seed_review_bff.py services/source_ingestion/tests/test_management_strategy_seeds.py services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py --tb=short --disable-warnings",
+    "result": "191 passed, 155 warnings in 128.75s, exit 0",
+    "review_replay": "python -m pytest -q services/control-plane/bff/test_datastrat_seed_review_bff.py -k background_seed_read"
+  },
+  "parent_integration": {
+    "after": "SEARCH-ORDER release and independent review, CI and dev merge of this client",
+    "entry": "services/control-plane/persona/main.py _seed_store_reads via _source_ingest_read, background_seed_read and list_all",
+    "contract": "Keep read.continuation (page_token and page_token_tenant_id) together in existing tenant and demand state. Pass both back unchanged with the existing limits. The source position itself has no tenant binding. Exhaustion returns an empty continuation for the next head scan. Only a full head-to-end read has partial=false.",
+    "remaining": "Parent owns spec continuation, same-tenant fairness, full restart and external acceptance.",
+    "residual_findings": [
+      "services/persona/pool_autonomy_cycle.py HttpPoolCyclePorts.discover_for_demand uses sources.get('seeds') or []. That drops SeedMatchRead metadata for empty capped windows or empty resumed tails. Preserve the empty result object when integrating the parent."
+    ]
+  }
+}
