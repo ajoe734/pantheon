@@ -469,7 +469,7 @@ def test_lifespan_daily_loader_resolves_reference_shaped_persona_policy_and_bloc
     assert surface.tenants == [TENANT]
     demand = {"demand_id": "d1", "persona_id": "p-mom", "tenant_id": TENANT, "status": "open", "missing_families": [],
               "missing_datasets": [], "tried_families": [], "reasons": ["too_few_independent_bets"]}
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     result = ports.discover_for_demand(referenced, demand)
     assert not result.get("matches")
 
@@ -487,7 +487,7 @@ def test_lifespan_daily_loader_fails_closed_when_referenced_policy_owner_is_unav
 def test_lifespan_daily_loader_without_the_policy_would_have_recommended_the_blocked_seed(monkeypatch, tmp_path):
     referenced = {**PERSONA, "route_policy_id": "rp-open"}
     ports = _boot_lifespan(monkeypatch, tmp_path, _Surface(policy={"policy_id": "rp-open", "persona_id": "p-mom"}))
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     demand = {"demand_id": "d1", "persona_id": "p-mom", "tenant_id": TENANT, "status": "open", "missing_families": [],
               "missing_datasets": [], "tried_families": [], "reasons": ["too_few_independent_bets"]}
     assert ports.discover_for_demand(referenced, demand).get("matches")
@@ -513,7 +513,7 @@ def test_lifespan_loader_resolves_shared_policy_by_policy_id_through_real_read_s
     surface = _real_surface([{"policy_id": "rp-block-qlib", "blocked_backends": ["qlib"]}])  # shared: no persona_id
     ports = _boot_lifespan(monkeypatch, tmp_path, surface)
     assert ports.discovery_loader(referenced)["route_policy"]["blocked_backends"] == ["qlib"]
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     assert not ports.discover_for_demand(referenced, _demand()).get("matches")
 
 
@@ -523,7 +523,7 @@ def test_lifespan_loader_ignores_stale_persona_scoped_row_and_uses_the_reference
                              {"policy_id": "rp-block-qlib", "blocked_backends": ["qlib"]}])
     ports = _boot_lifespan(monkeypatch, tmp_path, surface)
     assert ports.discovery_loader(referenced)["route_policy"]["policy_id"] == "rp-block-qlib"
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     assert not ports.discover_for_demand(referenced, _demand()).get("matches")
 
 

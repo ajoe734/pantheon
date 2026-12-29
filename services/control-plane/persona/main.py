@@ -397,9 +397,10 @@ async def persona_lifespan(app):
                 selected_tenant.reset(tenant_mark)
                 authorization.reset(auth_mark)
 
-        def _seed_store_reads(persona) -> list:
+        def _seed_store_reads(persona, *, page_token=None, page_token_tenant_id=None) -> list:
             # Bounded background read (own per-page and total budget, not the 2 s interactive limit).
             return _source_ingest_read(persona, lambda client: client.list_all(), background_seed_read={
+                "page_token": page_token, "page_token_tenant_id": page_token_tenant_id,
                 "page_size": int(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_SIZE", "100")),
                 "max_pages": int(os.getenv("PERSONA_DISCOVERY_SEED_MAX_PAGES", "50")),
                 "page_timeout_seconds": float(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_TIMEOUT_SECONDS", "10")),

@@ -464,8 +464,9 @@ class PoolAutonomyCycle:
                 # ticket opened before this field existed is re-matched, not stranded). Research evaluates them
                 # through its template gate and registrar; the ticket stays an audit record only.
                 record["match_requests"] = self._match_requests(found["matches"])
-                if found.get("spec_read"):
-                    record["spec_read"] = found["spec_read"]
+                for key in ("seed_read", "spec_read", "read_resume"):
+                    if found.get(key):
+                        record[key] = found[key]
                 if found.get("partial"):
                     record.update(partial=True, **{k: found[k] for k in (
                         "seeds_seen", "seed_pages", "partial_reason", "specs_seen", "spec_pages", "spec_partial_reason")
@@ -884,10 +885,29 @@ def governed_discovery_loader(*, seeds: Callable[[Mapping], list], specs: Callab
 
     Each source is an owner read; one that raises makes the demand's discovery fail closed with that reason.
     """
-    def load(persona: Mapping) -> dict:
-        return {"seeds": seeds(persona), "specs": specs(persona) if specs else None, "route_policy": route_policy(persona) or {},
+    def load(persona: Mapping, **continuation) -> dict:
+        return {"seeds": seeds(persona, **continuation), "specs": specs(persona) if specs else None,
+                "route_policy": route_policy(persona) or {},
                 "capability_snapshot": capability_snapshot(persona) or {}}
     return load
+
+
+def _page_token(value):
+    # Only bounded, opaque positions from the two paging contracts belong in last_run.
+    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_+./=-]{1,1024}", value)
+                              or value.count(".") >= 2):
+        raise ValueError("invalid_discovery_cursor")
+    return value
+
+
+def _read_resume(persona, demand, seed=None, spec=None):
+    if seed is None and spec is None:
+        return {}
+    scope = [persona["tenant_id"], persona["persona_id"], demand["demand_id"]]
+    if any(demand.get(k) != persona[k] for k in ("tenant_id", "persona_id")):
+        raise ValueError("discovery_cursor_scope_mismatch")
+    return {"scope": hashlib.sha256(json.dumps(scope).encode()).hexdigest(),
+            "seed": _page_token(seed), "spec": _page_token(spec)}
 
 
 class StrategySpecRead(list):
@@ -942,7 +962,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         self.data_needs_loader = data_needs_loader
         self._entries: dict[tuple[str, str], Mapping] = {}
         self.spec_clock = spec_clock or time.monotonic
-        self._spec_reads: dict[str, tuple[float, StrategySpecRead]] = {}
+        self._spec_reads: dict[str, tuple[float, str | None, StrategySpecRead]] = {}
         self._spec_cursor: dict[str, str] = {}
 
     def _urllib(self, method, service, path, tenant, body=None):
@@ -1029,15 +1049,44 @@ class HttpPoolCyclePorts(PoolPublishPort):
             raise RuntimeError("discovery_sources_unconfigured")
         import importlib
         module = importlib.import_module("services.control_plane.persona.persona_strategy_discovery")
-        sources = self.discovery_loader(persona)
-        # Negative memory is the seed store's own verdict (carried on each seed); the persona's
-        # own failed families arrive through the demand's tried_families.
-        seeds = sources.get("seeds") or []
-        specs = self.read_strategy_specs(persona) if sources.get("specs") is None else sources["specs"]
+        last = (demand.get("discovery") or {}).get("last_run") or {}
+        resume = last.get("read_resume", {})
+        if not isinstance(resume, dict) or resume != _read_resume(persona, demand, resume.get("seed"), resume.get("spec")):
+            raise ValueError("discovery_cursor_scope_mismatch")
+        tenant = persona["tenant_id"]
+        continuation = {"page_token": resume["seed"], "page_token_tenant_id": tenant} if resume.get("seed") else {}
+        source = "seed"
+        try:
+            sources = self.discovery_loader(persona, **continuation)
+            # A tenant-filtered window can contain zero rows and still have a next page.
+            seeds = sources.get("seeds", [])
+            following = getattr(seeds, "continuation", {})
+            if following and following.get("page_token_tenant_id") != tenant:
+                raise ValueError("seed_cursor_scope_mismatch")
+            source = "spec"
+            specs = self.read_strategy_specs(persona, resume=resume) if sources.get("specs") is None else sources["specs"]
+        except Exception as exc:  # No scoring occurred. Retry both positions unless the owner rejected a cursor.
+            cause = exc.__cause__ or exc
+            status = getattr(cause, "status_code", None) or getattr(cause, "code", None)
+            retry = dict(resume)
+            if status in (400, 422):
+                retry.pop(source, None)
+            detail = f"{source}_read_unavailable:{type(cause).__name__}"
+            if source == "spec":
+                detail = f"strategy_spec_read_unavailable:pages=0:specs=0:{type(cause).__name__}"
+            if isinstance(status, int):
+                detail += f":http_{status}"
+            return {"matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
+                    "reason": f"discovery_unavailable:{type(exc).__name__}: {detail}",
+                    "read_resume": _read_resume(persona, demand, retry.get("seed"), retry.get("spec"))}
         found = module.discover_for_demand(
             persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
             strategy_seeds=seeds, strategy_specs=specs,
             created_at=self.now_iso(), discovery_session_id="psd-demand-" + demand["demand_id"])
+        found["read_resume"] = _read_resume(persona, demand, following.get("page_token"), getattr(specs, "next_token", None))
+        if hasattr(seeds, "continuation"):
+            found["seed_read"] = {"seeds_seen": len(seeds), "pages": seeds.pages, "partial": seeds.partial,
+                                  "stop_reason": seeds.stop_reason, "resumed": seeds.resumed}
         if isinstance(specs, StrategySpecRead):
             found = {**found, "spec_read": specs.summary()}
         if getattr(seeds, "partial", False):
@@ -1060,7 +1109,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
     def now_iso():
         return _now()
 
-    def read_strategy_specs(self, persona) -> "StrategySpecRead":
+    def read_strategy_specs(self, persona, *, resume=None) -> "StrategySpecRead":
         """StrategySpec candidates from the registry owner, one bounded page at a time.
 
         Reads ``view=discovery_candidates`` (retired/rejected excluded by the owner, five entry
@@ -1076,9 +1125,13 @@ class HttpPoolCyclePorts(PoolPublishPort):
         cfg = self.spec_read_limits()
         now = self.spec_clock()
         cached = self._spec_reads.get(tenant)
+        # Standalone readers still advance in memory. For a demand even an empty
+        # checkpoint is authoritative: never borrow a different demand's tail.
         if cached is not None and now - cached[0] < cfg["reuse_seconds"]:
-            return cached[1]
-        start_token = self._spec_cursor.pop(tenant, None)
+            if resume is None or cached[1] == resume.get("spec"):
+                return cached[2]
+        start_token = self._spec_cursor.get(tenant) if resume is None else resume.get("spec")
+        seen = set()
         read = StrategySpecRead(resumed=start_token is not None, limits=cfg)
         token, started = start_token, now
         while True:
@@ -1094,26 +1147,37 @@ class HttpPoolCyclePorts(PoolPublishPort):
             try:
                 page = self._call("GET", "registry", "/api/registry/strategy-specs?" + urlencode(query), persona)
                 items = page["items"]
-                if not isinstance(items, list):
-                    raise TypeError("discovery_candidates items is not a list")
+                if not isinstance(items, list) or not all(isinstance(item, Mapping) and
+                                                           isinstance(item.get("entry"), Mapping) for item in items):
+                    raise TypeError("invalid discovery_candidates items")
+                seen.add(token)
+                following = _page_token(page["next_page_token"])
+                if following is not None:
+                    from services.service_token_file import configured_service_token
+                    if following in seen or following == configured_service_token(self.TOKEN_VARIABLE["registry"], self.env):
+                        raise ValueError("invalid_registry_cursor")
             except Exception as exc:  # noqa: BLE001 - an unreadable owner is never an empty registry
                 if not read.pages:
-                    raise RuntimeError(f"strategy_spec_read_unavailable:pages=0:specs=0:{type(exc).__name__}: "
-                                       f"{str(exc)[:120]}") from exc
-                read.stop(f"page_failed:{type(exc).__name__}", None)
+                    raise RuntimeError(f"strategy_spec_read_unavailable:pages=0:specs=0:{type(exc).__name__}") from exc
+                rejected = getattr(exc, "code", None) in (400, 422)
+                read.stop(f"page_failed:{type(exc).__name__}", None if rejected else token)
                 break
             read.pages += 1
             read.bytes_read += len(json.dumps(page, default=str))
             read.extend(spec for spec in (self._spec_from_view(view) for view in items) if spec is not None)
-            token = page.get("next_page_token")
+            token = following
             if not token:
                 if start_token is not None:
                     read.stop("resumed_tail", None)  # saw only the tail; the next read starts from the beginning
                 break
-        if read.next_token:
-            self._spec_cursor[tenant] = read.next_token
+        if resume is None:
+            if read.next_token:
+                self._spec_cursor[tenant] = read.next_token
+            else:
+                self._spec_cursor.pop(tenant, None)
         read.seconds = round(self.spec_clock() - started, 3)
-        self._spec_reads[tenant] = (now, read)
+        if not (read.stop_reason or "").startswith("page_failed"):
+            self._spec_reads[tenant] = (now, start_token, read)
         return read
 
     # Only what ``persona_strategy_discovery`` reads from a StrategySpec (``_candidate_from_strategy_spec``
