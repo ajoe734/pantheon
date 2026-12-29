@@ -12,6 +12,7 @@ A clean check with no grant-bound revision still skips the P1-B grant verdict.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
@@ -305,3 +306,284 @@ def verify_profile_revision_readback(
             failures.extend(f"{tool}:{reason}" for reason in check["reasons"])
     report["passed"] = not failures
     return report
+
+
+# Mirrors scripts/dev_acceptance_stage.DETAIL_LIMIT without widening global clipping.
+PROFILE_REVISION_DETAIL_LIMIT = 2000
+PROFILE_REVISION_SUMMARY_BUDGET = 1700
+PROFILE_FAILURE_EXACT_CODES = frozenset({
+    "tenant_and_persona_required",
+    "tool_profile_scope_mismatch",
+    "active_revision_missing_from_lineage",
+    "active_revision_not_effective",
+    "active_revision_missing_tool_search_mode",
+    "action_capability_scope_mismatch",
+    "action_capability_revision_mismatch",
+    "gateway_profile_missing",
+    "gateway_profile_scope_mismatch",
+    "gateway_profile_revision_mismatch",
+    "gateway_missing_tool_search_mode",
+    "decision_revision_not_found",
+    "governance_decision_id_mismatch",
+    "governance_tenant_mismatch",
+    "governance_persona_mismatch",
+    "governance_target_type_mismatch",
+    "governance_target_id_mismatch",
+    "governance_digest_mismatch",
+    "revoked_grant_still_in_effective_tools",
+    "revoked_grant_still_in_gateway_allow",
+    "approved_grant_missing_from_effective_tools",
+    "approved_grant_missing_from_gateway_allow",
+    "effective_revision_without_approved_governance_decision",
+    "request_decision_binding_mismatch",
+    "request_governance_digest_mismatch",
+})
+PROFILE_FAILURE_PREFIX_CODES = frozenset({
+    "persona_tool_profile_read_failed",
+    "action_capability_read_failed",
+    "gateway_profile_read_failed",
+    "governance_readback_failed",
+    "request_readback_failed",
+    "active_revision_missing_v3_tools",
+    "daily_cycle_missing_v3_tools",
+    "gateway_missing_v3_tools",
+})
+MCP_GENERAL_REASON_CODES = frozenset({
+    "governance_grant_missing",
+    "broker_contract_unavailable",
+    "connector_unavailable",
+    "owner_not_executable",
+    "tool_not_offered",
+})
+MCP_REASON_LAYERS = ("governance", "revision", "daily", "gateway", "snapshot", "approved_delta")
+MCP_LAYER_REASON_CODES = frozenset({
+    "grant_missing",
+    "grant_binding_mismatch",
+    "server_identity_mismatch",
+    "tool_version_mismatch",
+    "schema_digest_mismatch",
+    "data_entitlement_denied",
+    "data_classes_mismatch",
+    "read_write_behavior_mismatch",
+    "capability_expired",
+    "expiry_unverified",
+})
+PROFILE_SKIP_REASONS = frozenset({
+    "no_grant_bound_revision",
+    "no_applicable_persona_evidence",
+    "probe_env_incomplete",
+})
+
+
+def _classify_profile_failure(raw: Any) -> str:
+    if isinstance(raw, str):
+        if raw in PROFILE_FAILURE_EXACT_CODES:
+            return raw
+        prefix, sep, _ = raw.partition(":")
+        if sep and prefix in PROFILE_FAILURE_PREFIX_CODES:
+            return prefix
+    return "unknown_profile_failure"
+
+
+def _classify_skip_reason(raw: Any) -> str:
+    return raw if isinstance(raw, str) and raw in PROFILE_SKIP_REASONS else "unknown_skip_reason"
+
+
+def _classify_mcp_reasons(mcp_tools: Any) -> dict[str, list[str]]:
+    buckets: dict[str, set[str]] = {}
+    for check in _mapping(mcp_tools).values():
+        if not isinstance(check, Mapping):
+            continue
+        reasons = check.get("reasons")
+        if not isinstance(reasons, list):
+            continue
+        for reason in reasons:
+            if not isinstance(reason, str):
+                buckets.setdefault("general", set()).add("unknown_mcp_reason")
+                continue
+            if reason in MCP_GENERAL_REASON_CODES:
+                buckets.setdefault("general", set()).add(reason)
+                continue
+            layer, sep, code = reason.partition(":")
+            if sep and layer in MCP_REASON_LAYERS and code in MCP_LAYER_REASON_CODES:
+                buckets.setdefault(layer, set()).add(code)
+            elif sep and layer in MCP_REASON_LAYERS:
+                buckets.setdefault(layer, set()).add("unknown_mcp_reason")
+            else:
+                buckets.setdefault("general", set()).add("unknown_mcp_reason")
+    ordered_keys = ("general", *MCP_REASON_LAYERS)
+    return {key: sorted(buckets[key]) for key in ordered_keys if key in buckets}
+
+
+def _summary_size(summary: Mapping[str, Any]) -> int:
+    return len(json.dumps({"summary": summary}, sort_keys=True, separators=(",", ":")))
+
+
+def _trim_one_reason(entry: dict[str, Any]) -> bool:
+    candidates: list[tuple[int, str, str | None]] = []
+    profile_list = entry.get("profile")
+    if isinstance(profile_list, list) and profile_list:
+        candidates.append((len(profile_list), "profile", None))
+    mcp = entry.get("mcp")
+    if isinstance(mcp, dict):
+        for layer, codes in mcp.items():
+            if isinstance(codes, list) and codes:
+                candidates.append((len(codes), "mcp", layer))
+    if not candidates:
+        return False
+    _, bucket, layer = max(candidates, key=lambda item: (item[0], item[1], item[2] or ""))
+    if bucket == "profile":
+        profile_list.pop()
+        if not profile_list:
+            del entry["profile"]
+    else:
+        assert layer is not None
+        mcp[layer].pop()
+        if not mcp[layer]:
+            del mcp[layer]
+        if not mcp:
+            del entry["mcp"]
+    return True
+
+
+def _clone_persona_summary(entry: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    if "profile" in out:
+        out["profile"] = list(out["profile"])
+    if "mcp" in out:
+        out["mcp"] = {layer: list(codes) for layer, codes in out["mcp"].items()}
+    return out
+
+
+def build_profile_revision_summary(
+    report: Mapping[str, Any],
+    *,
+    max_chars: int = PROFILE_REVISION_SUMMARY_BUDGET,
+) -> dict[str, Any]:
+    """Build a bounded, allowlist-only summary safe to keep in the clipped report tail."""
+    raw_reports = report.get("reports")
+    reports = [r for r in raw_reports if isinstance(r, Mapping)] if isinstance(raw_reports, list) else []
+    full_personas: list[dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    skipped = 0
+    profile_failed = 0
+    mcp_failed = 0
+    for idx, item in enumerate(reports):
+        if item.get("not_applicable"):
+            skipped += 1
+            full_personas.append({
+                "i": idx,
+                "status": "skipped",
+                "skip_reason": _classify_skip_reason(item.get("reason")),
+            })
+            continue
+        if item.get("passed") is True:
+            passed += 1
+            full_personas.append({"i": idx, "status": "passed"})
+            continue
+        failed += 1
+        mcp_tools = _mapping(item.get("mcp_tools"))
+        mcp_failure_strings = {
+            f"{tool}:{reason}"
+            for tool, check in mcp_tools.items()
+            if isinstance(check, Mapping)
+            for reason in (check.get("reasons") if isinstance(check.get("reasons"), list) else [])
+            if isinstance(reason, str)
+        }
+        raw_failures = item.get("failures") if isinstance(item.get("failures"), list) else []
+        profile_codes = sorted({
+            _classify_profile_failure(f)
+            for f in raw_failures
+            if not (isinstance(f, str) and f in mcp_failure_strings)
+        })
+        mcp_summary = _classify_mcp_reasons(mcp_tools)
+        profile_ok = item.get("profile_readback_passed") is True
+        if not profile_ok or profile_codes:
+            profile_failed += 1
+        if mcp_summary:
+            mcp_failed += 1
+        entry: dict[str, Any] = {
+            "i": idx,
+            "status": "failed",
+            "profile_readback_passed": profile_ok,
+        }
+        if profile_codes:
+            entry["profile"] = profile_codes
+        if mcp_summary:
+            entry["mcp"] = mcp_summary
+        full_personas.append(entry)
+
+    overall_status = (
+        "skipped" if report.get("status") == "skipped"
+        else ("passed" if report.get("passed") is True else "failed")
+    )
+    summary: dict[str, Any] = {
+        "cohort": len(reports),
+        "applicable": passed + failed,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "profile_failed": profile_failed,
+        "mcp_failed": mcp_failed,
+        "status": overall_status,
+        "incomplete": False,
+        "detail_truncated": False,
+        "personas": full_personas,
+    }
+    if overall_status == "skipped":
+        summary["skip_reason"] = _classify_skip_reason(report.get("reason"))
+    if _summary_size(summary) <= max_chars:
+        return summary
+
+    priority = {"failed": 0, "skipped": 1, "passed": 2}
+    ordered = sorted(full_personas, key=lambda row: (priority.get(row["status"], 3), row["i"]))
+    base: dict[str, Any] = {**summary, "incomplete": True, "personas": []}
+    kept: list[dict[str, Any]] = []
+    omitted_reasons = 0
+    for row in ordered:
+        candidate_entry = _clone_persona_summary(row)
+        trimmed_here = 0
+        while True:
+            trial_personas = sorted([*kept, candidate_entry], key=lambda item: item["i"])
+            omitted_personas = len(full_personas) - len(trial_personas)
+            trial: dict[str, Any] = {
+                **base,
+                "personas": trial_personas,
+                "omitted_personas": omitted_personas,
+            }
+            if omitted_reasons + trimmed_here > 0:
+                trial["omitted_reasons"] = omitted_reasons + trimmed_here
+            if _summary_size(trial) <= max_chars:
+                kept.append(candidate_entry)
+                omitted_reasons += trimmed_here
+                break
+            if candidate_entry["status"] != "failed" or not _trim_one_reason(candidate_entry):
+                break
+            trimmed_here += 1
+
+    final_personas = sorted(kept, key=lambda item: item["i"])
+    summary = {
+        **base,
+        "personas": final_personas,
+        "omitted_personas": len(full_personas) - len(final_personas),
+    }
+    if omitted_reasons > 0:
+        summary["omitted_reasons"] = omitted_reasons
+    return summary
+
+
+def format_profile_revision_output(
+    report: Mapping[str, Any],
+    *,
+    detail_limit: int = PROFILE_REVISION_DETAIL_LIMIT,
+    summary_budget: int = PROFILE_REVISION_SUMMARY_BUDGET,
+) -> str:
+    """Serialize one JSON report with a bounded allowlist summary sorted to the tail."""
+    summary = build_profile_revision_summary(report, max_chars=summary_budget)
+    payload = {**report, "summary": summary}
+    rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    if len(rendered) > detail_limit:
+        summary["detail_truncated"] = True
+        rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return rendered

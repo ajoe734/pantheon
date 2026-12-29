@@ -433,10 +433,19 @@ def test_devb_rejects_wrong_mode_path_command_and_extra_fields(sid):
 
 
 @pytest.mark.parametrize("sid", GOVERNED_MCP_SERVERS)
-@pytest.mark.parametrize("key", MCP_BROKER_REFS)
-@pytest.mark.parametrize("bad", [None, "http://expanded.invalid", "__OPENCLAW_REDACTED__", "literal-secret",
-                                 "${OTHER_REFERENCE}", "true"])
-def test_devb_only_accepts_exact_broker_references(sid, key, bad):
+@pytest.mark.parametrize("key,field_code", [
+    ("PERSONA_TOOL_BROKER_URL_SECRET", "broker_url"),
+    ("PERSONA_TOOL_BROKER_TOKEN", "broker_token"),
+])
+@pytest.mark.parametrize("bad,state", [
+    (None, "missing"),
+    ("http://expanded.invalid", "mismatch"),
+    ("__OPENCLAW_REDACTED__", "redacted"),
+    ("literal-secret", "mismatch"),
+    ("${OTHER_REFERENCE}", "mismatch"),
+    ("true", "mismatch"),
+])
+def test_devb_only_accepts_exact_broker_references(sid, key, field_code, bad, state):
     body = _registration()
     env = body["registered"][sid]["env"]
     if bad is None:
@@ -444,7 +453,7 @@ def test_devb_only_accepts_exact_broker_references(sid, key, bad):
     else:
         env[key] = bad
     report = _devb(body)
-    assert report["failures"] == [f"{sid}:invalid_broker_refs"]
+    assert report["failures"] == [f"{sid}:invalid_broker_refs:{field_code}={state}"]
     assert "env" not in json.dumps(report) and key not in json.dumps(report)
     assert bad in (None, "true") or bad not in json.dumps(report)
 
@@ -502,6 +511,54 @@ def test_devb_503_shape_labels_come_only_from_fixed_sets(reason, server_id, shap
         f"gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:{reason}{suffix}"
     ]
     assert "private" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("sid", GOVERNED_MCP_SERVERS)
+@pytest.mark.parametrize("issues,suffix", [
+    ({"broker_url": "missing"}, ":broker_url=missing"),
+    ({"broker_token": "redacted"}, ":broker_token=redacted"),
+    ({"broker_url": "mismatch", "broker_token": "missing"}, ":broker_url=mismatch,broker_token=missing"),
+    ({"broker_url": "redacted", "broker_token": "redacted"}, ":broker_url=redacted,broker_token=redacted"),
+    ({}, ""),
+    (None, ""),
+    (["broker_url=missing"], ""),
+    ("broker_url=missing", ""),
+    ({"private_key": "missing"}, ""),
+    ({"broker_url": "private_state"}, ""),
+    ({"broker_url": "redacted", "private_key": "missing"}, ""),
+    ({"broker_url": 123}, ""),
+])
+def test_devb_503_broker_ref_issues_whitelist(sid, issues, suffix):
+    payload = {
+        "error_code": "GOVERNED_MCP_READBACK_FAILED",
+        "reason": "invalid_governed_mcp_server",
+        "server_id": sid,
+        "shape": "broker_refs",
+    }
+    if issues is not None:
+        payload["broker_ref_issues"] = issues
+    error = HTTPError("http://private.invalid", 503, "private", {}, io.BytesIO(json.dumps(payload).encode()))
+    report = mcp_check.verify_mcp_registration(_routes({"/api/openclaw-adapter/agents/mcp/governed-servers": error}))
+    assert not report["passed"] and not report.get("not_applicable")
+    assert report["failures"] == [
+        f"gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server:{sid}:broker_refs{suffix}"
+    ]
+    assert "private" not in json.dumps(report)
+
+
+def test_devb_503_ignores_broker_ref_issues_for_other_shapes():
+    payload = {
+        "error_code": "GOVERNED_MCP_READBACK_FAILED",
+        "reason": "invalid_governed_mcp_server",
+        "server_id": MARKET_SERVER,
+        "shape": "args",
+        "broker_ref_issues": {"broker_url": "missing"},
+    }
+    error = HTTPError("http://private.invalid", 503, "private", {}, io.BytesIO(json.dumps(payload).encode()))
+    report = mcp_check.verify_mcp_registration(_routes({"/api/openclaw-adapter/agents/mcp/governed-servers": error}))
+    assert report["failures"] == [
+        f"gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server:{MARKET_SERVER}:args"
+    ]
 
 
 def test_devb_untrusted_errors_and_oversized_diagnostics():
@@ -724,3 +781,291 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected, in
             pins[layer]["governance_decision_id"] = D
     del profile["mcp_contracts"]
     assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
+
+
+def _extract_tail_summary(tail: str) -> dict:
+    marker = ',"summary":'
+    pos = tail.rfind(marker)
+    assert pos != -1, f"missing summary marker in tail: {tail[:120]}"
+    assert tail.endswith("}"), tail[-40:]
+    raw_summary = tail[pos + len(marker):-1]
+    return json.loads(raw_summary)
+
+
+def test_p1b_cli_three_persona_clipped_tail_preserves_summary_and_strips_private(monkeypatch, capsys):
+    from acceptance import persona_tool_profile_revision_check as p1b_check
+    from scripts import dev_acceptance_stage as stage
+
+    probe = _load("persona-tool-profile-revision-readback")
+    tenant = "tenant-fictional"
+    p0, p1, p2 = "persona-alpha-001", "persona-beta-002", "persona-gamma-003"
+    dec, req = "toolcap-fictional-001", "tcr-fictional-001"
+    rev_id = "persona-tool-profile-v3:long-revision-label-" + "a" * 30
+    snap_id = "snap-" + p0 + "-" + "b" * 30
+    identity = {"server_id": "pantheon-market-data-mcp", "tool_version": "1.0.0", "schema_digest": STALE}
+    grant = {**identity, "data_classes": ["governed_market_bars"], "read_write_behavior": "read_only"}
+    pin = {**grant, "governance_decision_id": dec, "expires_at": "2099-01-01T00:00:00Z"}
+    rev0 = {
+        "state": "effective",
+        "revision_id": rev_id,
+        "allowed_tools": [MARKET],
+        "grant_binding": {"decision_id": dec, "request_id": req, "content_digest": DIGEST},
+        "approved_delta": {"added_tools": [MARKET], "tool_pins": {MARKET: dict(pin)}},
+        "active_grants": {MARKET: dict(pin)},
+    }
+    daily0 = {
+        "tenant_id": tenant, "persona_id": p0, "snapshot_id": snap_id,
+        "active_profile_revision": rev_id, "effective_tools": [MARKET], "executable": True,
+        "active_grants": {MARKET: dict(pin)},
+        "tool_pins": {MARKET: {**identity, "governance_decision_id": dec, "expires_at": pin["expires_at"]}},
+    }
+    gov0 = {
+        "decision_id": dec, "tenant_id": tenant, "persona_id": p0,
+        "target_type": "tool_capability_request", "target_id": req,
+        "proposal_content_digest": DIGEST, "decision_state": "decided", "decision": "approved",
+        "metadata": {"grant_scope": {**grant, "granted_tools": [MARKET]}},
+    }
+    gw0 = {
+        "profile": {
+            "tenant_id": tenant, "agent_id": p0,
+            "profile_revision": "persona-tool-profile-v3:stale-gateway-label-" + "c" * 30,
+            "tools": {"allow": [MARKET]},
+            "pantheon_tool_grants": {MARKET: dict(pin)},
+            "mcp_contracts": {MARKET: {
+                **identity, "schema_digest": CURRENT,
+                "required_any_scope": ["market_daily", "tw_price_daily"],
+                "prohibited_scopes": ["revoked"], "connector_enabled": True,
+            }},
+        }
+    }
+
+    class PrivateRequestError(RuntimeError):
+        pass
+
+    def persona_get(path):
+        base = path.split("?")[0]
+        if base == f"/api/personas/{p0}/tool-profile":
+            return {"tenant_id": tenant, "persona_id": p0, "active_revision": rev_id, "revisions": [rev0]}
+        if base == f"/api/personas/{p0}/action-capability":
+            return daily0
+        if base == f"/api/personas/{p0}/tool-capability-requests/{req}":
+            raise PrivateRequestError("private-upstream-detail")
+        for p in (p1, p2):
+            if base == f"/api/personas/{p}/tool-profile":
+                return {"tenant_id": tenant, "persona_id": p, "active_revision": "persona-tool-profile-v3:skip",
+                        "revisions": [{"revision_id": "persona-tool-profile-v3:skip", "state": "effective"}]}
+            if base == f"/api/personas/{p}/action-capability":
+                return {"tenant_id": tenant, "persona_id": p, "snapshot_id": "cap-advisory-" + p,
+                        "active_profile_revision": "persona-tool-profile-v3:skip", "effective_tools": []}
+        raise KeyError(path)
+
+    env = {
+        "PANTHEON_PERSONA_READ_TOKEN": "tok-persona-secret",
+        "PANTHEON_GOVERNANCE_READ_TOKEN": "tok-gov-secret",
+        "PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL": "http://adapter.invalid",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "tok-adapter-secret",
+        "PANTHEON_PROBE_TENANT_ID": tenant,
+        "PANTHEON_PROBE_PERSONA_ID": f"{p0},{p1},{p2}",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(probe, "persona_getter", lambda _cfg: persona_get)
+    monkeypatch.setattr(probe, "governance_getter", lambda _cfg: (lambda _p: gov0))
+    monkeypatch.setattr(probe, "adapter_getter", lambda _cfg: (
+        lambda path: gw0 if p0 in path else {"profile": {"tenant_id": tenant, "agent_id": p1 if p1 in path else p2,
+                                                          "profile_revision": "persona-tool-profile-v3:skip",
+                                                          "tools": {"allow": []}}}
+    ))
+    assert probe.main() == 1
+    raw = capsys.readouterr().out.strip()
+    assert len(raw) > stage.DETAIL_LIMIT == p1b_check.PROFILE_REVISION_DETAIL_LIMIT
+    parsed = json.loads(raw)
+    assert len(parsed["reports"]) == 3
+    tail = stage._clip(stage.redact(raw, env))
+    assert len(tail) <= stage.DETAIL_LIMIT
+    tail_summary = _extract_tail_summary(tail)
+    assert tail_summary == parsed["summary"]
+    assert tail_summary["cohort"] == 3
+    assert tail_summary["applicable"] == 1
+    assert tail_summary["passed"] == 0
+    assert tail_summary["failed"] == 1
+    assert tail_summary["skipped"] == 2
+    assert tail_summary["profile_failed"] == 1
+    assert tail_summary["mcp_failed"] == 1
+    assert tail_summary["status"] == "failed"
+    assert tail_summary["incomplete"] is False
+    assert tail_summary["detail_truncated"] is True
+    assert tail_summary["personas"][0] == {
+        "i": 0,
+        "status": "failed",
+        "profile_readback_passed": False,
+        "profile": ["gateway_profile_revision_mismatch", "request_readback_failed"],
+        "mcp": {
+            "governance": ["data_entitlement_denied", "schema_digest_mismatch"],
+            "revision": ["data_entitlement_denied", "schema_digest_mismatch"],
+            "daily": ["data_entitlement_denied", "schema_digest_mismatch"],
+            "gateway": ["data_entitlement_denied", "schema_digest_mismatch"],
+            "snapshot": ["schema_digest_mismatch"],
+            "approved_delta": ["data_entitlement_denied", "schema_digest_mismatch"],
+        },
+    }
+    assert tail_summary["personas"][1] == {"i": 1, "status": "skipped", "skip_reason": "no_grant_bound_revision"}
+    assert tail_summary["personas"][2] == {"i": 2, "status": "skipped", "skip_reason": "no_grant_bound_revision"}
+    summary_text = json.dumps(tail_summary)
+    for forbidden in (p0, p1, p2, tenant, dec, req, snap_id, rev_id, "PrivateRequestError", "private", "tok-"):
+        assert forbidden not in summary_text
+
+
+def test_p1b_cli_missing_env_and_all_skipped_and_all_passed(monkeypatch, capsys):
+    from scripts import dev_acceptance_stage as stage
+
+    probe = _load("persona-tool-profile-revision-readback")
+    for key in ("PANTHEON_PERSONA_READ_TOKEN", "PANTHEON_GOVERNANCE_READ_TOKEN", "PANTHEON_PROBE_TENANT_ID",
+                "PERSONA_SERVICE_TOKEN", "PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_GOVERNANCE_SERVICE_TOKEN",
+                "PERSONA_DEFAULT_TENANT_ID", "PANTHEON_TENANT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    assert probe.main() == support.SKIP_EXIT
+    missing_out = capsys.readouterr().out.strip()
+    missing_parsed = json.loads(missing_out)
+    assert missing_parsed["status"] == "skipped"
+    assert missing_parsed["summary"]["skip_reason"] == "probe_env_incomplete"
+    assert missing_parsed["summary"]["cohort"] == 0
+    assert missing_parsed["summary"]["detail_truncated"] is False
+
+    monkeypatch.setenv("PANTHEON_PERSONA_READ_TOKEN", "tok-p")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_READ_TOKEN", "tok-g")
+    monkeypatch.setenv("PANTHEON_PROBE_TENANT_ID", T)
+    monkeypatch.setenv("PANTHEON_PROBE_PERSONA_ID", "p-a,p-b,p-c")
+    monkeypatch.setattr(probe, "persona_getter", lambda _cfg: _routes({
+        f"/api/personas/{pid}/tool-profile": {"tenant_id": T, "persona_id": pid, "active_revision": "r1",
+                                              "revisions": [{"revision_id": "r1", "state": "effective"}]}
+        for pid in ("p-a", "p-b", "p-c")
+    }))
+    monkeypatch.setattr(probe, "governance_getter", lambda _cfg: (lambda _p: {}))
+    monkeypatch.setattr(probe, "adapter_getter", lambda _cfg: None)
+    assert probe.main() == support.SKIP_EXIT
+    skipped_parsed = json.loads(capsys.readouterr().out.strip())
+    assert skipped_parsed["summary"]["cohort"] == 3
+    assert skipped_parsed["summary"]["applicable"] == 0
+    assert skipped_parsed["summary"]["skipped"] == 3
+    assert skipped_parsed["summary"]["skip_reason"] == "no_applicable_persona_evidence"
+    assert skipped_parsed["summary"]["personas"] == [
+        {"i": 0, "status": "skipped", "skip_reason": "no_grant_bound_revision"},
+        {"i": 1, "status": "skipped", "skip_reason": "no_grant_bound_revision"},
+        {"i": 2, "status": "skipped", "skip_reason": "no_grant_bound_revision"},
+    ]
+
+    from acceptance.persona_tool_profile_revision_check import format_profile_revision_output
+    ok_code, ok_report = support.run_per_persona(
+        "persona-tool-profile-revision-readback",
+        {"persona_ids": ["p-a", "p-b", "p-c"]},
+        lambda pid: {
+            "probe": "persona-tool-profile-revision-readback", "passed": True, "tenant_id": T, "persona_id": pid,
+            "failures": [], "profile_readback_passed": True, "mcp_tools": {},
+        },
+    )
+    assert ok_code == 0
+    ok_out = format_profile_revision_output(ok_report)
+    ok_tail = _extract_tail_summary(stage._clip(ok_out))
+    assert ok_tail == {
+        "cohort": 3, "applicable": 3, "passed": 3, "failed": 0, "skipped": 0,
+        "profile_failed": 0, "mcp_failed": 0, "status": "passed",
+        "incomplete": False, "detail_truncated": False,
+        "personas": [{"i": 0, "status": "passed"}, {"i": 1, "status": "passed"}, {"i": 2, "status": "passed"}],
+    }
+
+
+def test_p1b_summary_distinguishes_unknowns_cross_tenant_v3_and_overflow_bounds():
+    from acceptance import persona_tool_profile_revision_check as p1b_check
+    from scripts import dev_acceptance_stage as stage
+
+    mixed = {
+        "probe": "persona-tool-profile-revision-readback",
+        "passed": False,
+        "reports": [
+            {
+                "passed": False,
+                "profile_readback_passed": False,
+                "failures": [
+                    "tool_profile_scope_mismatch",
+                    "active_revision_missing_v3_tools:tool_call,tool_search",
+                    "totally_unknown_failure:secret-value",
+                    "market_data_get_snapshot:private_layer:secret-token",
+                ],
+                "mcp_tools": {
+                    "market_data_get_snapshot": {
+                        "reasons": [
+                            "private_layer:secret-token",
+                            "snapshot:grant_missing",
+                            "approved_delta:private_reason",
+                        ]
+                    }
+                },
+            },
+            {
+                "passed": False,
+                "not_applicable": True,
+                "reason": "private_skip_reason",
+            },
+            {
+                "passed": False,
+                "profile_readback_passed": True,
+                "failures": ["market_data_get_snapshot:revision:capability_expired"],
+                "mcp_tools": {"market_data_get_snapshot": {"reasons": ["revision:capability_expired"]}},
+            },
+        ],
+    }
+    summary = p1b_check.build_profile_revision_summary(mixed)
+    assert summary["cohort"] == 3 and summary["applicable"] == 2 and summary["failed"] == 2 and summary["skipped"] == 1
+    assert summary["profile_failed"] == 1 and summary["mcp_failed"] == 2
+    assert summary["personas"][0]["profile"] == [
+        "active_revision_missing_v3_tools",
+        "tool_profile_scope_mismatch",
+        "unknown_profile_failure",
+    ]
+    assert summary["personas"][0]["mcp"] == {
+        "general": ["unknown_mcp_reason"],
+        "snapshot": ["grant_missing"],
+        "approved_delta": ["unknown_mcp_reason"],
+    }
+    assert summary["personas"][1] == {"i": 1, "status": "skipped", "skip_reason": "unknown_skip_reason"}
+    assert summary["personas"][2] == {
+        "i": 2,
+        "status": "failed",
+        "profile_readback_passed": True,
+        "mcp": {"revision": ["capability_expired"]},
+    }
+    assert "secret" not in json.dumps(summary)
+    assert "private" not in json.dumps(summary)
+
+    # Overflow: many failing personas with all profile and MCP reasons must remain bounded and parseable.
+    all_profile = sorted(p1b_check.PROFILE_FAILURE_EXACT_CODES)
+    all_mcp_reasons = [
+        *(f"{layer}:{code}" for layer in p1b_check.MCP_REASON_LAYERS for code in sorted(p1b_check.MCP_LAYER_REASON_CODES))
+    ]
+    huge = {
+        "probe": "persona-tool-profile-revision-readback",
+        "passed": False,
+        "reports": [
+            {
+                "passed": False,
+                "persona_id": f"persona-overflow-{i}",
+                "profile_readback_passed": False,
+                "failures": [*all_profile, *(f"{MARKET}:{r}" for r in all_mcp_reasons)],
+                "mcp_tools": {MARKET: {"reasons": list(all_mcp_reasons)}},
+            }
+            for i in range(6)
+        ],
+    }
+    out = p1b_check.format_profile_revision_output(huge)
+    tail = stage._clip(out)
+    assert len(tail) <= stage.DETAIL_LIMIT
+    tail_summary = _extract_tail_summary(tail)
+    encoded_summary = json.dumps({"summary": tail_summary}, sort_keys=True, separators=(",", ":"))
+    assert len(encoded_summary) <= p1b_check.PROFILE_REVISION_SUMMARY_BUDGET
+    assert tail_summary["cohort"] == 6 and tail_summary["applicable"] == 6 and tail_summary["failed"] == 6
+    assert tail_summary["incomplete"] is True and tail_summary["detail_truncated"] is True
+    assert tail_summary["omitted_personas"] > 0
+    assert tail_summary.get("omitted_reasons", 0) > 0
+    assert [row["i"] for row in tail_summary["personas"]] == sorted(row["i"] for row in tail_summary["personas"])
+    assert "persona-overflow" not in json.dumps(tail_summary)
