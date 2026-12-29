@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from services.source_ingestion import provider_adapters
+from services.source_ingestion.connector_definitions import collector_host
 from services.source_ingestion.connectors import collector_bundle
 from services.source_ingestion.connectors.base import SourceEvidenceError
 from services.source_ingestion.connectors.collector_bundle import deferred_collector_acknowledgement
@@ -39,7 +41,7 @@ from services.source_ingestion.tests.test_intraday_volume_basis import (
     _store,
     _write_jsonl,
 )
-from services.source_ingestion.connectors.collector_bundle import LocalDirectoryBundleTransport
+from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter, LocalDirectoryBundleTransport
 from services.source_ingestion.tests.test_collector_priority_latest_boundary_verify import (
     _make_price_bundle,
     _PriceWorld,
@@ -3870,3 +3872,59 @@ def test_a_damaged_queue_does_not_hold_back_a_verified_prefix(tmp_path, monkeypa
     transport.cost = 0
     assert world.run_tick().run.raw_count > 0
     assert queue.read_text(encoding="utf-8") == damaged
+
+
+# ---- a failure between the adapter pull and the handover releases the delivery ---------------------
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_a_failure_after_the_pull_releases_the_components_store(tmp_path, monkeypatch, cadence):
+    root, host, _, cursor = _setup_after_price(tmp_path, monkeypatch)
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(root))
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport",
+                        lambda self: LocalDirectoryBundleTransport(host))
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    config = {"source_id": adapter.source_id, "source_type": adapter.source_type, "dataset": adapter.dataset,
+              "attribution_required": True, "cadence_seconds": cadence, "max_records": 200}
+    pulled = []
+    pull = CollectorBundleAdapter.pull
+
+    def spy(self, **kwargs):
+        pulled.append(pull(self, **kwargs))
+        return pulled[-1]
+
+    monkeypatch.setattr(CollectorBundleAdapter, "pull", spy)
+
+    def run():
+        with deferred_collector_acknowledgement():
+            return provider_adapters.execute_provider_owned_adapter(
+                connector=adapter.connector(),
+                fetch={"adapter": collector_bundle.COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+                       "adapter_config": {**config, "host": collector_host()},
+                       "request": {"cursor": cursor}, "max_records": 200},
+                trace_id="attach-failure", preserve_collector_outcome=True)
+
+    failure = SourceEvidenceError("attach failed")
+
+    def fail(record, **kwargs):
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider_adapters, "_attach_run_metadata", fail)
+        with pytest.raises(SourceEvidenceError) as caught:  # keeps the traceback, and with it the pull
+            run()
+    assert caught.value is failure and caught.traceback
+    lock = collector_bundle.lock_volume_components(root)
+    assert lock is not None
+    lock.close()
+    assert not _stored(root)
+
+    retry = run()
+    MarketDataStorageWriter(root).write_run(
+        result=SimpleNamespace(records=retry.records, run=SimpleNamespace(ingest_run_id="retry")),
+        connector=adapter.connector())
+    retry.delivery.acknowledge()
+
+    assert [(r.source_id, r.content_ref) for r in retry.records] == [
+        (r.source_id, r.content_ref) for r in pulled[0].records]
+    assert _stored(root) == _expected("0050", "2330")
