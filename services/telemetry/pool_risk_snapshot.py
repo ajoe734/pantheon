@@ -2200,14 +2200,15 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 _LEGACY_SEARCH_STEPS = 100000  # per day; past it only the in-order and reversed arrivals prove a row
 _LEGACY_SEARCH_KINDS = 64  # distinct writes of one day; more are not reordered
 _LEGACY_STARTS = 32  # distinct states a day can start from; past it that day and later ones cannot refute
-_LEGACY_LATE = 8  # distinct writes of the previous day tried as delivered late; more are not tried
+_LEGACY_LATE = 8  # distinct late writes tried, of the previous day or of earlier ones; more are not tried
 _LEGACY_START = (None, -1, None, None, None, None, None, None, None)  # see _legacy_apply
 
 
 def _untimed_publications(steps: Sequence[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
-    """``steps`` with the publication times no order can tell apart made equal, so repeats cost their count.
+    """``steps`` with the publications no order can tell apart made equal, so repeats cost their count.
 
-    A time only decides which of two books of one revision stands, or how it ranks against a refusal.
+    Without a refusal, all a book changes is whether it is flat. Neighbouring revisions that agree on that
+    are one revision, and a time only decides between two books of one revision that disagree.
     """
     publications = [step[5] for step in steps if step[5] is not None]
     if any(refused_at is not None for _, _, refused_at in publications):
@@ -2218,9 +2219,15 @@ def _untimed_publications(steps: Sequence[tuple[Any, ...]]) -> list[tuple[Any, .
         if book is not None:
             flats.setdefault(book[0], set()).add(book[2])
             times[book[0]] = min(book[1], times.get(book[0], book[1]))
+    same: dict[int, int] = {}  # revision -> the highest of its run
+    top: Optional[int] = None
+    for revision in sorted(flats, reverse=True):
+        if top is None or len(flats[revision]) > 1 or flats[revision] != flats[top]:
+            top = revision
+        same[revision] = top
     return [
         step if step[5] is None or step[5][1] is None or len(flats[step[5][1][0]]) > 1 else
-        (*step[:5], (step[5][0], (step[5][1][0], times[step[5][1][0]], step[5][1][2]), None), *step[6:])
+        (*step[:5], (step[5][0], (same[step[5][1][0]], times[same[step[5][1][0]]], step[5][1][2]), None), *step[6:])
         for step in steps
     ]
 
@@ -2232,7 +2239,7 @@ def _legacy_row_revisions(
 
     Returns ``(in_order, any_order, end_states)``. Delivery order was not retained, so ``end_states(day)`` gives
     ``(state, revision)`` over the arrival orders of that day's events, and whether that is all of them. One read
-    or policy of the previous listed day may also arrive during this one; those ends only add to what a row can be.
+    or policy of an earlier listed day may also arrive during this one; those ends only add to what a row can be.
     ``any_order(day, pair, needed)`` is the highest flat-row revision of an order ending on ``pair``. Only a
     judgement that replaces no amount may rely on it: a possible arrival order is not evidence that an amount
     was overwritten.
@@ -2255,6 +2262,7 @@ def _legacy_row_revisions(
     pending = sorted(by_day)
     # (in-day starts, all of them, starts only a late delivery leaves, the previous day's (starts, writes))
     carried: list[Any] = [(frozenset({_LEGACY_START}), True, frozenset(), None)]
+    older: dict[tuple[Any, ...], tuple[Any, ...]] = {}  # what days before the previous one can deliver late
 
     def search(day: str) -> None:
         starts, known, late_starts, previous = carried[0]
@@ -2272,6 +2280,17 @@ def _legacy_row_revisions(
         late = set(_day_end_states(late_starts, writes)[0]) if late_starts else set()
         if previous is not None:
             late |= _late_end_states(*previous, writes)
+        # From further back only the policy read is carried: the account and book it came with are long replaced.
+        if len(older) <= _LEGACY_LATE:
+            for arrived in older.values():
+                added = dict(writes)
+                added[arrived] = added.get(arrived, 0) + 1
+                late |= _day_end_states(starts, tuple(sorted(added.items(), key=repr)))[0]
+        if previous is not None:
+            for step, _ in previous[1]:
+                if (step[2] is not None or step[3] is not None) and _only_moves_policy(step, previous[1]):
+                    claim = step[7][0] if step[7] else None
+                    older[(step[2], step[3], claim)] = (step[0], False, *step[2:4], None, None, None, step[7])
         searched[day] = (ends | late, known and complete)
         following = sorted({_next_day(end[0]) for end in ends}, key=repr)
         bounded = len(following) <= _LEGACY_STARTS
@@ -2333,7 +2352,9 @@ def _only_moves_policy(step: tuple[Any, ...], writes: Sequence[tuple[tuple[Any, 
         return True
     _, book, refused_at = publication
     return refused_at is None and (
-        book is None or any(s[5] and s[5][1] and book[0] < s[5][1][0] for s in others)
+        book is None or any(
+            s[5] and s[5][1] and (book[0] < s[5][1][0] or (book[0], book[2]) == (s[5][1][0], s[5][1][2]))
+            for s in others)
     )
 
 
@@ -3717,9 +3738,23 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
     The returned function gives ``(exact, unexplained)`` for an older writer's row: ``exact`` when one order
     ends on its amounts, policy (a missing limit included), revision and both its digests; ``unexplained``
     when no order searched does, except a flat row of a fully searched day that was written once or holds
-    amounts the day never leaves.
+    amounts the day never leaves, and whose content and replaced row the listed values can both spell.
     """
     end_states = _legacy_row_revisions(events)[2]
+    steps = [step for ev in events for step in _legacy_steps(ev)]
+    # Every listed amount, over-limit reads included: the older writer had no bound on them.
+    pairs = {_account_pair((ev.get("metadata") or {}).get("account_facts")) for ev in events} - {None}
+    stated = {None} | {value for step in steps for value in step[2:4] if value is not None}
+
+    def spelled(row: Mapping[str, Any], pair: tuple[float, float], written: Any, replaced: Any) -> bool:
+        """Whether listed amounts and policies can spell a flat row and the one it replaced, in any order.
+
+        Deliveries across days are not all searched, but none can bring a value no listed event carries.
+        """
+        if pair not in pairs or not any(written in _flat_row_digests(row, pair, fields) for fields in stated):
+            return False
+        return replaced is None or any(
+            replaced in _flat_row_digests(row, other, fields) for other in pairs for fields in stated)
 
     def reached(day: str, rank: int) -> tuple[set[tuple[Any, ...]], bool]:
         states, complete = end_states(day)
@@ -3777,9 +3812,12 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
             )
             for state in states
         )
-        # Other days' deliveries are not modelled. They decide what a row first holds, not what the day's own
-        # writes replaced: a row written once, or with an amount the day never leaves, is for the callers' checks.
-        return exact, not exact and (not complete or (revision > 1 and any(state[0] == facts for state in states)))
+        # Other days' deliveries are not all modelled. They decide what a row first holds, not what the day's own
+        # writes replaced: a row written once, or with an amount the day never leaves, is for the callers' checks
+        # as long as every value in it, and in the row it replaced, is one the list carries.
+        return exact, not exact and (
+            not complete or (revision > 1 and any(state[0] == facts for state in states))
+            or not spelled(row, facts, written, replaced))
 
     return verdict
 

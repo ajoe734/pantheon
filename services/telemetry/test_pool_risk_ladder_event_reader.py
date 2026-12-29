@@ -1379,6 +1379,118 @@ def test_r46_one_order_explains_a_flat_row_and_both_its_digests(
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
 
 
+def _r47_cases():
+    """Codex's #9452 @ee73829525 findings: ``(arrivals, omitted, passes)``; no omission is a complete list."""
+    def put(events, a, day):
+        at = events.index(a)
+        return events[:at] + day + events[at + 1:]
+
+    def foreign_amount(carried):
+        events, a = _r38_history(True)
+        x = _r38_again(a, "07:00", "x")
+        _no_limit(x)
+        y = _r42_beat(a, "06:50", "y", risk_policy_facts=dict(a["metadata"]["risk_policy_facts"]))
+        first = copy.deepcopy(a)
+        b = _r38_again(a, "06:10", "b")
+        prior = next(e for e in events if e["created_at"].startswith("2026-12-17"))
+        for event in (first, b):
+            facts = event["metadata"]["account_facts"]
+            facts.update(cash=99000.0, realized_pnl=-1000.0)
+            if carried:
+                facts["ledger_revision"] = prior["metadata"]["account_facts"]["ledger_revision"] - 1
+            else:
+                facts.pop("ledger_revision")
+        return put(events, a, [first, b, x, y]), [x], False
+
+    def foreign_digest():
+        events, a = _r38_history(True)
+        x, y = _r38_again(a, "07:00", "x"), _r38_again(a, "06:50", "y")
+        _no_limit(x)
+        x["metadata"]["account_facts"]["ledger_revision"] += 1
+        x["metadata"]["account_facts"]["positions"] = [{"symbol": "2330", "quantity": 1, "notional": 1000}]
+        y["metadata"]["account_facts"]["ledger_revision"] += 2
+        y["metadata"]["risk_policy_facts"]["gross_limit"] = 1.5
+        return put(events, a, [x, a, y]), [x, y], False
+
+    def late_day(day, unlisted=False):
+        events, a = _r38_history(True)
+        prior = next(e for e in events if e["created_at"].startswith(day))
+        delayed = copy.deepcopy(prior)
+        delayed.update(event_id="delayed", created_at=f"{day}T05:31:00Z")
+        delayed["metadata"]["account_facts"]["ledger_revision"] -= 1
+        _v4(delayed)
+        arrivals = put(events, a, [_r42_beat(a, "05:31", "beat-1"), delayed, _r42_beat(a, "05:45", "beat-2"), a])
+        return arrivals, [delayed] if unlisted else [], True
+
+    def alternating(count):
+        events, a = _r38_history(True)
+        copies = [_r38_again(a, f"06:{n:02d}", f"a{n}") for n in range(count)]
+        for n, event in enumerate(copies):
+            event["metadata"]["account_facts"]["ledger_revision"] += n
+            if n >= count // 2:
+                _v4(event)
+        day = [copies[i] for pair in zip(range(count // 2), range(count // 2, count)) for i in pair]
+        return put(events, a, day), [], True
+
+    return {
+        "foreign_amount": lambda: foreign_amount(False),
+        "foreign_amount_carried_revision": lambda: foreign_amount(True),
+        "foreign_digest": foreign_digest,
+        **{f"late_from_{d[-2:]}_unlisted": (lambda d=d: late_day(d, True))
+           for d in ("2026-12-15", "2026-12-16")},
+        **{f"late_from_{d[-2:]}": (lambda d=d: late_day(d)) for d in ("2026-12-15", "2026-12-16", "2026-12-17")},
+        **{f"alternating_{n}": (lambda n=n: alternating(n)) for n in (6, 10, 12, 14)},
+    }
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", sorted(_r47_cases()))
+def test_r47_stored_rows_and_digests_need_a_reachable_order(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    arrivals, omitted, passes = _r47_cases()[case]()
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    listed = [e for e in events if e not in omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(listed), None, None)
+    if omitted:
+        _assert_refused_then_recovered(
+            postgres, tmp_path, monkeypatch, events, path, listed, passes=passes)
+        return
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[::-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=passes)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", ["foreign_amount", "foreign_amount_carried_revision", "foreign_digest"])
+def test_r47_the_same_day_without_the_unlisted_write_is_accepted(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    arrivals, omitted, _ = _r47_cases()[case]()
+    arrivals = [e for e in arrivals if e not in omitted]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(events), None, None)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[::-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
 # The largest claim one row can keep, as the store writes it; 400 retained rows per pool.
 _R45_CLAIM_BYTES_PER_ROW = 696
 
