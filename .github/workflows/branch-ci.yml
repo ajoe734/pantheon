@@ -1713,3 +1713,96 @@ jobs:
         timeout-minutes: 25
         run: |
           "$RUNNER_TEMP/research-venv/bin/python" -m pytest -q -n 4 --dist=loadfile services/research
+
+  # Publish the two full-CI required commit statuses ("Smoke acceptance" and
+  # "Service suites") on dev PR workflow_dispatch runs so both GitHub's PR
+  # statusCheckRollup and the live command runtime observe them without ever
+  # running PR code under statuses: write.
+  publish-dispatch-status:
+    name: Publish PR full CI status
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    needs:
+      - prepare-merge
+      - smoke
+      - service-suites
+    steps:
+      - name: Publish Smoke acceptance and Service suites commit statuses
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          HEAD_SHA: ${{ github.sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PREPARE_RESULT: ${{ needs.prepare-merge.result }}
+          SMOKE_RESULT: ${{ needs.smoke.result }}
+          SUITES_RESULT: ${{ needs.service-suites.result }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "expected_head_sha must be a full lowercase commit SHA; refusing to publish statuses" >&2
+            exit 1
+          fi
+          if [[ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]]; then
+            echo "dispatch head mismatch: expected ${EXPECTED_HEAD_SHA}, got ${HEAD_SHA}; refusing to publish statuses" >&2
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "pr_number must be numeric, got ${PR_NUMBER}; refusing to publish statuses" >&2
+            exit 1
+          fi
+          if [[ "$BASE_REF" != "dev" ]]; then
+            echo "PR full-CI dispatch base_ref must be dev, got ${BASE_REF}; refusing to publish statuses" >&2
+            exit 1
+          fi
+          if [[ "$PREPARE_RESULT" != "success" ]]; then
+            echo "prepare-merge result is ${PREPARE_RESULT:-<empty>}; refusing to publish statuses for an unbound dispatch" >&2
+            exit 1
+          fi
+          base_sleep="${STATUS_RETRY_SLEEP_SECONDS:-2}"
+          target_url="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+          post_status() {
+            local context="$1"
+            local state="$2"
+            local desc="PR #${PR_NUMBER} full Branch CI run ${RUN_ID} (${state})"
+            desc="${desc:0:140}"
+            local attempt
+            for attempt in 1 2 3; do
+              if gh api --method POST "repos/${REPO}/statuses/${EXPECTED_HEAD_SHA}" \
+                -f "state=${state}" \
+                -f "context=${context}" \
+                -f "description=${desc}" \
+                -f "target_url=${target_url}"; then
+                echo "Published ${context}=${state} for PR #${PR_NUMBER} (${EXPECTED_HEAD_SHA})"
+                return 0
+              fi
+              if (( attempt < 3 )); then
+                sleep "$(( attempt * base_sleep ))"
+              fi
+            done
+            echo "::error::Failed to publish commit status ${context}=${state} for ${EXPECTED_HEAD_SHA} after 3 attempts" >&2
+            return 1
+          }
+          publish_for_job() {
+            local context="$1"
+            local result="$2"
+            case "$result" in
+              success)
+                post_status "$context" "success"
+                ;;
+              failure)
+                post_status "$context" "failure"
+                ;;
+              *)
+                echo "Skipping status publication for ${context} (result=${result:-<empty>})"
+                ;;
+            esac
+          }
+          publish_for_job "Smoke acceptance" "$SMOKE_RESULT"
+          publish_for_job "Service suites" "$SUITES_RESULT"

@@ -417,7 +417,7 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
     downstream = [
         jid
         for jid in wf["jobs"]
-        if jid not in {"prepare-merge", "service-suites", "persona-owner-contract"}
+        if jid not in {"prepare-merge", "service-suites", "persona-owner-contract", "publish-dispatch-status"}
     ]
     assert len(downstream) == 12
     for jid in downstream:
@@ -426,6 +426,13 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
         prep_step = next(s for s in job["steps"] if s.get("name") == "Prepare merged PR tree")
         for flag in ("--pinned-base-sha", "--expected-merge-tree", "--require-pinned-base"):
             assert flag in prep_step["run"], f"{jid} missing {flag}"
+
+    assert wf["permissions"] == {"contents": "read"}
+    status_job = wf["jobs"]["publish-dispatch-status"]
+    assert status_job["permissions"] == {"statuses": "write"}
+    assert status_job["needs"] == ["prepare-merge", "smoke", "service-suites"]
+    for step in status_job["steps"]:
+        assert "checkout" not in str(step.get("uses") or "").lower()
 
     caller = wf["jobs"]["persona-owner-contract"]
     assert caller["uses"] == "./.github/workflows/persona-owner-contract.yml"

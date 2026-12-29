@@ -735,6 +735,7 @@ def _evaluate_job_event_if(
         results.update(needs_results)
     py_expr = cleaned
     py_expr = py_expr.replace("!cancelled()", "True")
+    py_expr = py_expr.replace("always()", "True")
     py_expr = py_expr.replace("github.event_name", repr(event_name))
     py_expr = py_expr.replace("github.base_ref", repr(base_ref))
     py_expr = py_expr.replace("inputs.pr_number", repr(pr_number))

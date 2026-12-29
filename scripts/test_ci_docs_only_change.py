@@ -251,7 +251,8 @@ def branch_jobs() -> dict:
 
 def test_every_branch_ci_job_is_classified(branch_jobs):
     assert set(branch_jobs) == (REQUIRED_UNGUARDED | TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES
-                                | {"prepare-merge", "persona-owner-contract", "docs-only", "service-suites", "smoke"})
+                                | {"prepare-merge", "persona-owner-contract", "docs-only", "service-suites", "smoke",
+                                   "publish-dispatch-status"})
 
 
 def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
@@ -472,3 +473,181 @@ def test_service_suites_enforces_persona_owner_contract_step_when_matched(
     }
     rc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True).returncode
     assert rc == expected_rc
+
+
+def test_publish_dispatch_status_job_contract_and_least_privilege(branch_jobs):
+    wf = load_workflow(BRANCH_CI)
+    assert wf["permissions"] == {"contents": "read"}
+    job = branch_jobs["publish-dispatch-status"]
+    assert job["name"] == "Publish PR full CI status"
+    assert job["if"] == "${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}"
+    assert job["permissions"] == {"statuses": "write"}
+    assert job["needs"] == ["prepare-merge", "smoke", "service-suites"]
+    for step in job["steps"]:
+        assert "checkout" not in str(step.get("uses") or "").lower()
+    assert job["timeout-minutes"] == 5
+
+
+@pytest.mark.parametrize(
+    "prepare_result,smoke_result,suites_result,expected_rc,expected_posts",
+    [
+        (
+            "success",
+            "success",
+            "success",
+            0,
+            [("Smoke acceptance", "success"), ("Service suites", "success")],
+        ),
+        (
+            "success",
+            "success",
+            "failure",
+            0,
+            [("Smoke acceptance", "success"), ("Service suites", "failure")],
+        ),
+        (
+            "success",
+            "skipped",
+            "failure",
+            0,
+            [("Service suites", "failure")],
+        ),
+        ("success", "cancelled", "cancelled", 0, []),
+        ("failure", "skipped", "failure", 1, []),
+    ],
+)
+def test_publish_dispatch_status_script_posts_only_verified_results(
+    branch_jobs, tmp_path, prepare_result, smoke_result, suites_result, expected_rc, expected_posts
+):
+    step = branch_jobs["publish-dispatch-status"]["steps"][0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "gh_calls.log"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "{log_file}"
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    head = "a" * 40
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GH_TOKEN": "fake",
+        "REPO": "ajoe734/pantheon",
+        "SERVER_URL": "https://github.com",
+        "RUN_ID": "52053256628",
+        "HEAD_SHA": head,
+        "EXPECTED_HEAD_SHA": head,
+        "PR_NUMBER": "9399",
+        "BASE_REF": "dev",
+        "PREPARE_RESULT": prepare_result,
+        "SMOKE_RESULT": smoke_result,
+        "SUITES_RESULT": suites_result,
+        "STATUS_RETRY_SLEEP_SECONDS": "0",
+    }
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == expected_rc, proc.stderr
+    lines = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+    assert len(lines) == len(expected_posts), lines
+    for line, (context, state) in zip(lines, expected_posts):
+        assert f"repos/ajoe734/pantheon/statuses/{head}" in line
+        assert f"context={context}" in line
+        assert f"state={state}" in line
+        assert "https://github.com/ajoe734/pantheon/actions/runs/52053256628" in line
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"HEAD_SHA": "b" * 40},
+        {"EXPECTED_HEAD_SHA": "bad-sha"},
+        {"PR_NUMBER": "not-numeric"},
+        {"BASE_REF": "master"},
+    ],
+)
+def test_publish_dispatch_status_refuses_mismatched_inputs(branch_jobs, tmp_path, overrides):
+    step = branch_jobs["publish-dispatch-status"]["steps"][0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "gh_calls.log"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{log_file}"
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    head = "a" * 40
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GH_TOKEN": "fake",
+        "REPO": "ajoe734/pantheon",
+        "SERVER_URL": "https://github.com",
+        "RUN_ID": "52053256628",
+        "HEAD_SHA": head,
+        "EXPECTED_HEAD_SHA": head,
+        "PR_NUMBER": "9399",
+        "BASE_REF": "dev",
+        "PREPARE_RESULT": "success",
+        "SMOKE_RESULT": "success",
+        "SUITES_RESULT": "success",
+        "STATUS_RETRY_SLEEP_SECONDS": "0",
+        **overrides,
+    }
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert not log_file.exists()
+
+
+@pytest.mark.parametrize("fail_count,expected_rc", [(1, 0), (3, 1)])
+def test_publish_dispatch_status_retries_transient_errors_and_fails_loudly(
+    branch_jobs, tmp_path, fail_count, expected_rc
+):
+    step = branch_jobs["publish-dispatch-status"]["steps"][0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    counter_file = tmp_path / "attempts"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+if [[ -f "{counter_file}" ]]; then n="$(cat "{counter_file}")"; fi
+n=$(( n + 1 ))
+echo "$n" > "{counter_file}"
+if (( n <= {fail_count} )); then
+  echo "HTTP 502 Bad Gateway" >&2
+  exit 1
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    head = "a" * 40
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GH_TOKEN": "fake",
+        "REPO": "ajoe734/pantheon",
+        "SERVER_URL": "https://github.com",
+        "RUN_ID": "52053256628",
+        "HEAD_SHA": head,
+        "EXPECTED_HEAD_SHA": head,
+        "PR_NUMBER": "9399",
+        "BASE_REF": "dev",
+        "PREPARE_RESULT": "success",
+        "SMOKE_RESULT": "success",
+        "SUITES_RESULT": "success",
+        "STATUS_RETRY_SLEEP_SECONDS": "0",
+    }
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == expected_rc, proc.stderr
+    attempts = int(counter_file.read_text(encoding="utf-8").strip())
+    if fail_count == 1:
+        assert attempts == 3  # 2 for Smoke (1 fail + 1 pass) + 1 for Service suites
+    else:
+        assert attempts == 3  # 3 failed attempts on Smoke -> abort non-zero

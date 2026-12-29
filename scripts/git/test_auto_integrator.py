@@ -9331,7 +9331,7 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             **{"Service suites": "success", "Test sweep (shard 1)": "success"}
         )
 
-        # (1) 5 pre-review checks green + full CI run succeeded, but Smoke/Service still unreported -> wait.
+        # (1) 5 pre-review checks green + BLOCKED + full CI run succeeded -> wait (never merge while BLOCKED).
         with tempfile.TemporaryDirectory() as tmp:
             wait_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=self._pr())
             wait_res = self._integrate(wait_runner, Path(tmp))
@@ -9341,13 +9341,9 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             self.assertEqual(self._requests(Path(tmp)), [])
             self._assert_no_write(wait_runner)
 
-        # (2) Full rollup green + confirmed succeeded PR-bound full CI run -> passes revalidation & merges.
-        full_green_pr = self._pr()
-        full_green_pr["mergeStateStatus"] = "CLEAN"
-        full_green_pr["statusCheckRollup"] = full_green_pr["statusCheckRollup"] + [
-            {"name": "Smoke acceptance", "conclusion": "SUCCESS", "status": "COMPLETED"},
-            {"name": "Service suites", "conclusion": "SUCCESS", "status": "COMPLETED"},
-        ]
+        # (2) 5 pre-review checks green + CLEAN + confirmed succeeded PR-bound full CI jobs -> passes BOTH gates & merges.
+        five_clean_pr = self._pr()
+        five_clean_pr["mergeStateStatus"] = "CLEAN"
         candidate = auto_integrator.TaskCandidate(
             task_id="ABC-001",
             title="Ready",
@@ -9361,6 +9357,50 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             },
         )
         gate = approved_gate()
+        prior_decision = gate.decide(candidate, five_clean_pr, auto_integrator.Settings())
+        five_reval_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=five_clean_pr)
+        _, _, five_checks = auto_integrator.revalidate_before_merge(
+            candidate,
+            auto_integrator.Settings(),
+            five_reval_runner,
+            root=REPO_ROOT,
+            status_root=REPO_ROOT,
+            canonical_state_file=None,
+            prior_gate=gate,
+            prior_decision=prior_decision,
+            prior_pr_number=44,
+            config=self.CONFIG,
+        )
+        self.assertEqual(five_checks.state, "green")
+        self.assertTrue(any("/attempts/1/jobs" in q for q in self._actions_queries(five_reval_runner)))
+
+        five_merge_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=five_clean_pr)
+        with tempfile.TemporaryDirectory() as tmp:
+            five_merge_res = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(
+                    status_identity_sha256="d" * 64,
+                    command_runtime_sha="b" * 40,
+                ),
+                five_merge_runner,
+                status_root=Path(tmp),
+                execute=False,
+                gate=gate,
+                config=self.CONFIG,
+            )
+            self.assertEqual(five_merge_res.action, "would_merge", five_merge_res.detail)
+            self.assertEqual(five_merge_runner.branch_ci_dispatches, [])
+            self.assertEqual(self._requests(Path(tmp)), [])
+            jobs_queries = [q for q in self._actions_queries(five_merge_runner) if "/attempts/1/jobs" in q]
+            self.assertEqual(len(jobs_queries), 2)
+
+        # (3) Full 7-item StatusContext rollup green + CLEAN + confirmed succeeded PR-bound full CI run -> merges.
+        full_green_pr = self._pr()
+        full_green_pr["mergeStateStatus"] = "CLEAN"
+        full_green_pr["statusCheckRollup"] = full_green_pr["statusCheckRollup"] + [
+            {"__typename": "StatusContext", "context": "Smoke acceptance", "state": "SUCCESS"},
+            {"__typename": "StatusContext", "context": "Service suites", "state": "SUCCESS"},
+        ]
         prior_decision = gate.decide(candidate, full_green_pr, auto_integrator.Settings())
         reval_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=full_green_pr)
         _, _, fresh_checks = auto_integrator.revalidate_before_merge(
@@ -9394,6 +9434,368 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             self.assertEqual(merge_res.action, "would_merge", merge_res.detail)
             self.assertEqual(merge_runner.branch_ci_dispatches, [])
             self.assertEqual(self._requests(Path(tmp)), [])
+
+    def test_five_item_rollup_clean_advances_and_merges_with_strict_job_proof(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        green_run = self._run(
+            status="completed",
+            conclusion="success",
+            created_at=ts(20),
+            updated_at=ts(5),
+        )
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch=self.BRANCH,
+            repository_slug=self.REPO,
+            raw_task={
+                "generation": 1,
+                "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD},
+            },
+        )
+        gate = approved_gate()
+        settings = auto_integrator.Settings(
+            status_identity_sha256="d" * 64,
+            command_runtime_sha="b" * 40,
+        )
+
+        # (a) Non-docs-only PR: execute=True emits exact-head PUT /pulls/44/merge, querying jobs in BOTH gates.
+        five_clean_pr = self._pr()
+        five_clean_pr["mergeStateStatus"] = "CLEAN"
+        standard_jobs = self._jobs(
+            **{"Service suites": "success", "Test sweep (shard 1)": "success"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(runs=[green_run], jobs=standard_jobs, pr=five_clean_pr)
+            res = self._integrate(runner, Path(tmp))
+            self.assertEqual(res.action, "merged", res.detail)
+            self.assertEqual(runner.branch_ci_dispatches, [])
+            self.assertEqual(self._requests(Path(tmp)), [])
+            jobs_queries = [q for q in self._actions_queries(runner) if "/attempts/1/jobs" in q]
+            self.assertEqual(len(jobs_queries), 2)
+            merge_cmds = [
+                c
+                for c in runner.commands
+                if c[:4] == ["gh", "api", "--method", "PUT"]
+                and f"repos/{self.REPO}/pulls/44/merge" in c
+            ]
+            self.assertEqual(len(merge_cmds), 1)
+            self.assertIn(f"sha={APPROVED_HEAD}", merge_cmds[0])
+
+        # (b) Docs-only PR: core legs skipped + Classify docs-only change proven -> advances/merges.
+        docs_jobs = self._jobs(
+            **{
+                "Service suites": "success",
+                "Test sweep (shard 1)": "skipped",
+                "Classify docs-only change": "success",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_runner = self._runner(runs=[green_run], jobs=docs_jobs, pr=five_clean_pr)
+            docs_res = self._integrate(docs_runner, Path(tmp))
+            self.assertEqual(docs_res.action, "merged", docs_res.detail)
+
+        # (c) Non-docs-only PR with unmatched Persona Owner Contract skipped + shard 1 succeeded -> advances/merges.
+        poc_unmatched_jobs = self._jobs(
+            **{
+                "Service suites": "success",
+                "Test sweep (shard 1)": "success",
+                "Persona Owner Contract / Persona provisioning owner contracts": "skipped",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            poc_runner = self._runner(
+                runs=[green_run], jobs=poc_unmatched_jobs, pr=five_clean_pr
+            )
+            poc_res = self._integrate(poc_runner, Path(tmp))
+            self.assertEqual(poc_res.action, "merged", poc_res.detail)
+
+        # (d) Real 7-item StatusContext rollup (publish-dispatch-status output): SUCCESS merges; FAILURE blocks ci-red.
+        status_green_pr = self._pr()
+        status_green_pr["mergeStateStatus"] = "CLEAN"
+        status_green_pr["statusCheckRollup"] = status_green_pr["statusCheckRollup"] + [
+            {"__typename": "StatusContext", "context": "Smoke acceptance", "state": "SUCCESS"},
+            {"__typename": "StatusContext", "context": "Service suites", "state": "SUCCESS"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            sg_runner = self._runner(runs=[green_run], jobs=standard_jobs, pr=status_green_pr)
+            sg_res = auto_integrator.integrate_candidate(
+                candidate, settings, sg_runner, status_root=Path(tmp), execute=True, gate=gate, config=self.CONFIG
+            )
+            self.assertEqual(sg_res.action, "merged", sg_res.detail)
+
+        status_red_pr = self._pr()
+        status_red_pr["mergeStateStatus"] = "BLOCKED"
+        status_red_pr["statusCheckRollup"] = status_red_pr["statusCheckRollup"] + [
+            {"__typename": "StatusContext", "context": "Smoke acceptance", "state": "SUCCESS"},
+            {"__typename": "StatusContext", "context": "Service suites", "state": "FAILURE"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            sr_runner = self._runner(runs=[green_run], jobs=standard_jobs, pr=status_red_pr)
+            sr_res = auto_integrator.integrate_candidate(
+                candidate, settings, sr_runner, status_root=Path(tmp), execute=True, gate=gate, config=self.CONFIG
+            )
+            self.assertEqual(sr_res.action, "blocked", sr_res.detail)
+            self.assertIn("Service suites", sr_res.detail)
+            self.assertEqual(len(self._requests(Path(tmp))), 1)
+            self._assert_no_write(sr_runner)
+
+    def test_five_item_rollup_negative_counterexamples_never_merge(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        other = "f" * 40
+        foreign = {"full_name": "someone/pantheon"}
+
+        def green_run(**changes: Any) -> dict[str, Any]:
+            base_run = {
+                "status": "completed",
+                "conclusion": "success",
+                "created_at": ts(20),
+                "updated_at": ts(5),
+            }
+            base_run.update(changes)
+            return self._run(**base_run)
+
+        bound = self._run()["pull_requests"][0]
+
+        def green_jobs(**changes: str) -> list[dict[str, Any]]:
+            return self._jobs(
+                **{"Service suites": "success", "Test sweep (shard 1)": "success", **changes}
+            )
+
+        def job_override(name: str, **changes: Any) -> list[dict[str, Any]]:
+            return [
+                {**j, **changes} if j["name"] == name else j for j in green_jobs()
+            ]
+
+        def step_override(job_name: str, step_name: str, **changes: Any) -> list[dict[str, Any]]:
+            out = []
+            for j in green_jobs():
+                if j["name"] == job_name:
+                    steps = [
+                        {**s, **changes} if s["name"] == step_name else s
+                        for s in j["steps"]
+                    ]
+                    out.append({**j, "steps": steps})
+                else:
+                    out.append(j)
+            return out
+
+        def with_extra_step(job_name: str, step: dict[str, Any]) -> list[dict[str, Any]]:
+            out = []
+            for j in green_jobs():
+                if j["name"] == job_name:
+                    out.append({**j, "steps": [*j["steps"], step]})
+                else:
+                    out.append(j)
+            return out
+
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch=self.BRANCH,
+            repository_slug=self.REPO,
+            raw_task={
+                "generation": 1,
+                "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD},
+            },
+        )
+        gate = approved_gate()
+
+        # Non-mergeable mergeStateStatus with all jobs green must never merge.
+        for bad_state in ("BLOCKED", "UNKNOWN", "BEHIND", "DIRTY"):
+            pr = self._pr()
+            pr["mergeStateStatus"] = bad_state
+            prior_decision = gate.decide(candidate, pr, auto_integrator.Settings())
+            with self.subTest(merge_state=bad_state), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(runs=[green_run()], jobs=green_jobs(), pr=pr)
+                res = self._integrate(runner, Path(tmp))
+                self.assertEqual(res.action, "waiting", res.detail)
+                self._assert_no_write(runner)
+                reval_runner = self._runner(runs=[green_run()], jobs=green_jobs(), pr=pr)
+                with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+                    auto_integrator.revalidate_before_merge(
+                        candidate,
+                        auto_integrator.Settings(),
+                        reval_runner,
+                        root=REPO_ROOT,
+                        status_root=REPO_ROOT,
+                        canonical_state_file=None,
+                        prior_gate=gate,
+                        prior_decision=prior_decision,
+                        prior_pr_number=44,
+                        config=self.CONFIG,
+                    )
+                self.assertEqual(ctx.exception.reason, "final-ci-not-green")
+                self.assertTrue(ctx.exception.waiting)
+
+        clean_pr = self._pr()
+        clean_pr["mergeStateStatus"] = "CLEAN"
+        clean_decision = gate.decide(candidate, clean_pr, auto_integrator.Settings())
+
+        cases: dict[str, dict[str, Any]] = {
+            "unrun_no_runs": {"runs": [], "jobs": green_jobs()},
+            "smoke_skipped": {"runs": [green_run()], "jobs": green_jobs(**{"Smoke acceptance": "skipped"})},
+            "smoke_missing": {
+                "runs": [green_run()],
+                "jobs": [j for j in green_jobs() if j["name"] != "Smoke acceptance"],
+            },
+            "smoke_unprepared_tree": {
+                "runs": [green_run()],
+                "jobs": step_override("Smoke acceptance", "Prepare merged PR tree", conclusion="skipped"),
+            },
+            "suites_skipped": {"runs": [green_run()], "jobs": green_jobs(**{"Service suites": "skipped"})},
+            "suites_missing": {
+                "runs": [green_run()],
+                "jobs": [j for j in green_jobs() if j["name"] != "Service suites"],
+            },
+            "suites_aggregate_step_skipped": {
+                "runs": [green_run()],
+                "jobs": step_override("Service suites", "Require every leg to succeed", conclusion="skipped"),
+            },
+            "suites_poc_step_skipped": {
+                "runs": [green_run()],
+                "jobs": with_extra_step(
+                    "Service suites",
+                    {
+                        "name": "Require Persona Owner Contract when path-matched",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                    },
+                ),
+            },
+            "shard1_skipped_without_docs_only": {
+                "runs": [green_run()],
+                "jobs": green_jobs(**{"Test sweep (shard 1)": "skipped"}),
+            },
+            "shard1_failed_despite_run_success": {
+                "runs": [green_run()],
+                "jobs": green_jobs(**{"Test sweep (shard 1)": "failure"}),
+            },
+            "shard1_unprepared_tree": {
+                "runs": [green_run()],
+                "jobs": step_override("Test sweep (shard 1)", "Prepare merged PR tree", conclusion="failure"),
+            },
+            "pin_failed": {"runs": [green_run()], "jobs": green_jobs(**{"Pin dispatch merge base": "failure"})},
+            "pin_skipped": {"runs": [green_run()], "jobs": green_jobs(**{"Pin dispatch merge base": "skipped"})},
+            "pin_step_skipped": {
+                "runs": [green_run()],
+                "jobs": step_override("Pin dispatch merge base", "Validate PR and pin merge base", conclusion="skipped"),
+            },
+            "wrong_head": {"runs": [green_run(head_sha=other)], "jobs": green_jobs()},
+            "wrong_pr_number": {
+                "runs": [green_run(display_title=f"Branch CI Gate PR#45 {APPROVED_HEAD}")],
+                "jobs": green_jobs(),
+            },
+            "wrong_branch": {"runs": [green_run(head_branch="task/OTHER")], "jobs": green_jobs()},
+            "wrong_base": {
+                "runs": [green_run(pull_requests=[{**bound, "base": {"ref": "master"}}])],
+                "jobs": green_jobs(),
+            },
+            "wrong_repo": {"runs": [green_run(repository=foreign)], "jobs": green_jobs()},
+            "pull_request_event": {"runs": [green_run(event="pull_request")], "jobs": green_jobs()},
+            "empty_pull_requests": {"runs": [green_run(pull_requests=[])], "jobs": green_jobs()},
+            "two_pull_requests": {
+                "runs": [green_run(pull_requests=[bound, {**bound, "number": 45}])],
+                "jobs": green_jobs(),
+            },
+            "jobs_from_earlier_attempt": {"runs": [green_run(run_attempt=2)], "jobs": green_jobs()},
+            "job_from_other_run": {"runs": [green_run()], "jobs": job_override("Service suites", run_id=self.RUN_ID + 1)},
+            "job_from_other_head": {"runs": [green_run()], "jobs": job_override("Smoke acceptance", head_sha=other)},
+            "job_still_running": {
+                "runs": [green_run()],
+                "jobs": job_override("Smoke acceptance", status="in_progress", conclusion=None),
+            },
+            "truncated_runs": {"runs": {"total_count": 2, "workflow_runs": [green_run()]}, "jobs": green_jobs()},
+            "truncated_jobs": {"runs": [green_run()], "jobs": {"total_count": 9, "jobs": green_jobs()}},
+            "malformed_jobs": {"runs": [green_run()], "jobs": {"total_count": 0}},
+            "tied_run_started_at": {"runs": [green_run(), green_run(id=self.RUN_ID + 1)], "jobs": green_jobs()},
+            "other_run_still_running": {
+                "runs": [
+                    green_run(),
+                    green_run(
+                        id=self.RUN_ID + 1,
+                        run_started_at=ts(2),
+                        status="in_progress",
+                        conclusion=None,
+                    ),
+                ],
+                "jobs": green_jobs(),
+            },
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(pr=clean_pr, **kwargs)
+                res = self._integrate(runner, Path(tmp))
+                self.assertEqual(res.action, "waiting", f"{label}: {res.detail}")
+                self._assert_no_write(runner)
+                reval_runner = self._runner(pr=clean_pr, **kwargs)
+                with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+                    auto_integrator.revalidate_before_merge(
+                        candidate,
+                        auto_integrator.Settings(),
+                        reval_runner,
+                        root=REPO_ROOT,
+                        status_root=REPO_ROOT,
+                        canonical_state_file=None,
+                        prior_gate=gate,
+                        prior_decision=clean_decision,
+                        prior_pr_number=44,
+                        config=self.CONFIG,
+                    )
+                self.assertEqual(ctx.exception.reason, "final-ci-not-green", label)
+                self.assertTrue(ctx.exception.waiting, label)
+
+        # API 502 error on /jobs fails closed in both gates.
+        def make_502_runner() -> FakeRunner:
+            r = self._runner(runs=[green_run()], jobs=green_jobs(), pr=clean_pr)
+            healthy = r.run
+
+            def run(args: Sequence[str], **kw: Any):
+                if "/attempts/" in str(args[-1]) and "/jobs" in str(args[-1]):
+                    raise auto_integrator.CommandFailure(args, 1, "HTTP 502 Bad Gateway")
+                return healthy(args, **kw)
+
+            r.run = run
+            return r
+
+        with tempfile.TemporaryDirectory() as tmp:
+            err_runner = make_502_runner()
+            err_res = self._integrate(err_runner, Path(tmp))
+            self.assertEqual(err_res.action, "waiting", err_res.detail)
+            self._assert_no_write(err_runner)
+            with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+                auto_integrator.revalidate_before_merge(
+                    candidate,
+                    auto_integrator.Settings(),
+                    make_502_runner(),
+                    root=REPO_ROOT,
+                    status_root=REPO_ROOT,
+                    canonical_state_file=None,
+                    prior_gate=gate,
+                    prior_decision=clean_decision,
+                    prior_pr_number=44,
+                    config=self.CONFIG,
+                )
+            self.assertEqual(ctx.exception.reason, "final-ci-not-green")
+            self.assertTrue(ctx.exception.waiting)
 
     def test_standalone_confirmed_full_ci_failure_without_pre_fetched_runs(self) -> None:
         runner = self._runner()

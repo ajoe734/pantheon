@@ -196,7 +196,23 @@ source task via `ci-red` (refresh from `dev`, push a new head, re-handoff)
 instead of looping on invalid requests while transient errors remain retryable
 in `waiting`; and a failed run for
 this PR+head blocks via `ci-red`/`final-ci-red` even if another PR left green
-rollup checks. When a dispatched full CI run for the exact PR head completes
+rollup checks. On `dev` PR `workflow_dispatch` runs, the least-privilege
+`publish-dispatch-status` (`Publish PR full CI status`) job in
+`branch-ci.yml` (`permissions: { statuses: write }`, no `actions/checkout`,
+gated on `prepare-merge == success`, exact SHA, numeric `pr_number`, and
+`base_ref == dev`) posts `Smoke acceptance` and `Service suites` commit
+statuses (`StatusContext`, `app_id: 15368`, never posting `success` for
+`skipped`/`cancelled` or `failure` for `cancelled`) with 3-attempt retry so
+both PR #9399 and the live command runtime observe both required checks in
+`statusCheckRollup`. As defense in depth, when a PR's 5-item rollup omits
+`Smoke acceptance` / `Service suites`, both `auto_integrator.py` evaluation
+and locked `revalidate_before_merge` also strictly verify the latest unique
+same-PR/head/attempt `workflow_dispatch` run, required job success (never
+`skipped` or `run.conclusion == "success"` alone), merge-tree step proof
+(requiring `Classify docs-only change` with merge-tree proof if any core
+aggregate leg is skipped), and GitHub mergeable `mergeStateStatus`
+(`CLEAN`, `HAS_HOOKS`, or `UNSTABLE`, never `BLOCKED`/`UNKNOWN`/`BEHIND`/`DIRTY`).
+When a dispatched full CI run for the exact PR head completes
 with a proven required-job failure on the latest attempt and proven merge tree
 (while `Smoke acceptance` / `Service suites` remain unreported in the PR
 rollup), `auto_integrator.py` returns the source task once via `ci-red` without
