@@ -289,20 +289,27 @@ def _one_time_existing_owner_worker_recovery(
     reconcile_fn=sync.ensure_governed_mcp_servers,
 ):
     """Exact one-time existing-owner recovery & failure rollback documented in 09_DEPLOYMENT_AND_ROLLBACK.md."""
+    def _read_release_pair(unavailable_reason: str):
+        try:
+            return get_release_pair()
+        except Exception as exc:  # noqa: BLE001
+            raise RecoveryRefusal(unavailable_reason, rolled_back=False) from exc
+
     if not provenance_verified:
         raise RecoveryRefusal("provenance_unverified")
     if not code_digests_verified:
         raise RecoveryRefusal("code_digests_unverified")
-    if get_release_pair() != expected_release_pair:
+    if _read_release_pair("release_pair_unavailable") != expected_release_pair:
         raise RecoveryRefusal("release_pair_mismatch")
 
     with sync.agent_registry_lock():
         servers, agents = _parse_raw_openclaw_config(read_raw_config)
-        if get_release_pair() != expected_release_pair:
+        if _read_release_pair("release_pair_unavailable") != expected_release_pair:
             raise RecoveryRefusal("release_pair_mismatch")
         if _canonical_sha256(servers) != pre_servers_sha256 or _canonical_sha256(agents) != pre_agents_sha256:
             raise RecoveryRefusal("concurrent_config_change")
-        if sync.governed_mcp_activation(env) != {sid: True for sid in sync.GOVERNED_MCP_SERVERS}:
+        expected_active = {sid: True for sid in sync.GOVERNED_MCP_SERVERS}
+        if sync.governed_mcp_activation(env) != expected_active:
             raise RecoveryRefusal("activation_policy_mismatch")
         if set(servers) != set(sync.GOVERNED_MCP_SERVERS):
             raise RecoveryRefusal("governed_set_mismatch")
@@ -331,53 +338,144 @@ def _one_time_existing_owner_worker_recovery(
         staged_servers[WORKER_SERVER_ID]["env"]["PERSONA_TOOL_BROKER_TOKEN"] = (
             sync.MCP_BROKER_REFS["PERSONA_TOOL_BROKER_TOKEN"]
         )
-        write_proc = raw_runner([
-            "openclaw", "config", "set", "mcp.servers",
-            json.dumps(staged_servers, sort_keys=True, separators=(",", ":")),
-            "--strict-json", "--replace",
-        ])
-        if write_proc.returncode != 0:
-            still_servers, _ = _parse_raw_openclaw_config(read_raw_config)
-            if _canonical_sha256(still_servers) != pre_servers_sha256:
-                raise RecoveryRefusal("recovery_write_partial_state")
-            raise RecoveryRefusal("recovery_write_failed", rolled_back=False)
 
-        def _rollback(reason: str) -> None:
-            rb_proc = raw_runner([
-                "openclaw", "config", "set", "mcp.servers",
-                json.dumps(previous_servers, sort_keys=True, separators=(",", ":")),
-                "--strict-json", "--replace",
-            ])
+        def _verify_attributable_locked_state(*, attributable_servers, read_error_reason: str):
+            try:
+                live_servers, live_agents = _parse_raw_openclaw_config(read_raw_config)
+                live_pair = get_release_pair()
+            except Exception as exc:  # noqa: BLE001
+                raise RecoveryRefusal(read_error_reason, rolled_back=False) from exc
+            try:
+                current_activation = sync.governed_mcp_activation(env)
+                current_expected = {
+                    sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS
+                }
+            except Exception as exc:  # noqa: BLE001
+                raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False) from exc
+            if (
+                live_pair != expected_release_pair
+                or current_activation != expected_active
+                or current_expected != expected
+                or _canonical_sha256(live_agents) != pre_agents_sha256
+                or sync.deny_all_agent_violations(live_agents) != []
+                or not any(live_servers == candidate for candidate in attributable_servers)
+            ):
+                raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+            return live_servers, live_agents
+
+        def _guarded_rollback(reason: str, *, attributable_servers) -> None:
+            _verify_attributable_locked_state(
+                attributable_servers=attributable_servers,
+                read_error_reason="rollback_skipped_state_unknown",
+            )
+            try:
+                rb_proc = raw_runner([
+                    "openclaw", "config", "set", "mcp.servers",
+                    json.dumps(previous_servers, sort_keys=True, separators=(",", ":")),
+                    "--strict-json", "--replace",
+                ])
+            except Exception as exc:  # noqa: BLE001
+                raise RecoveryRefusal("rollback_failed", rolled_back=False) from exc
             if rb_proc.returncode != 0:
                 raise RecoveryRefusal("rollback_failed", rolled_back=False)
-            restored_servers, _ = _parse_raw_openclaw_config(read_raw_config)
-            if _canonical_sha256(restored_servers) != pre_servers_sha256:
+            try:
+                restored_servers, restored_agents = _parse_raw_openclaw_config(read_raw_config)
+                restored_pair = get_release_pair()
+            except Exception as exc:  # noqa: BLE001
+                raise RecoveryRefusal("rollback_failed", rolled_back=False) from exc
+            if (
+                restored_servers != previous_servers
+                or _canonical_sha256(restored_servers) != pre_servers_sha256
+                or _canonical_sha256(restored_agents) != pre_agents_sha256
+                or sync.deny_all_agent_violations(restored_agents) != []
+                or restored_pair != expected_release_pair
+            ):
                 raise RecoveryRefusal("rollback_failed", rolled_back=False)
             raise RecoveryRefusal(reason, rolled_back=True)
 
+        write_failure = None
         try:
-            staged_readback, _ = _parse_raw_openclaw_config(read_raw_config)
-            sync.checked_mcp_servers(staged_readback)
-            if staged_readback != staged_servers:
-                _rollback("recovery_stage_readback_mismatch")
+            write_proc = raw_runner([
+                "openclaw", "config", "set", "mcp.servers",
+                json.dumps(staged_servers, sort_keys=True, separators=(",", ":")),
+                "--strict-json", "--replace",
+            ])
+        except subprocess.TimeoutExpired:
+            write_failure = "recovery_write_timeout"
+        except Exception:  # noqa: BLE001
+            write_failure = "recovery_write_failed"
+        else:
+            if write_proc.returncode != 0:
+                write_failure = "recovery_write_failed"
+
+        if write_failure is not None:
+            try:
+                live_servers, _ = _parse_raw_openclaw_config(read_raw_config)
+                _ = get_release_pair()
+            except Exception as exc:  # noqa: BLE001
+                raise RecoveryRefusal("post_write_state_unknown", rolled_back=False) from exc
+            if live_servers == previous_servers:
+                raise RecoveryRefusal(write_failure, rolled_back=False)
+            _guarded_rollback(write_failure, attributable_servers=(staged_servers,))
+
+        try:
+            staged_live, staged_agents = _parse_raw_openclaw_config(read_raw_config)
+            staged_pair = get_release_pair()
+        except Exception as exc:  # noqa: BLE001
+            raise RecoveryRefusal("post_stage_readback_unavailable", rolled_back=False) from exc
+        if (
+            staged_pair != expected_release_pair
+            or sync.governed_mcp_activation(env) != expected_active
+            or {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS} != expected
+            or _canonical_sha256(staged_agents) != pre_agents_sha256
+            or sync.deny_all_agent_violations(staged_agents) != []
+        ):
+            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+        if staged_live == previous_servers:
+            raise RecoveryRefusal("recovery_stage_readback_mismatch", rolled_back=False)
+        if staged_live != staged_servers:
+            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+        try:
+            sync.checked_mcp_servers(staged_live)
+        except Exception:  # noqa: BLE001
+            _guarded_rollback("recovery_stage_readback_mismatch", attributable_servers=(staged_servers,))
+
+        def guarded_reconcile_runner(args):
+            if args[:3] == ["openclaw", "config", "set"]:
+                _verify_attributable_locked_state(
+                    attributable_servers=(staged_servers, expected),
+                    read_error_reason="post_write_state_unknown",
+                )
+            return raw_runner(args)
+
+        try:
+            receipt = reconcile_fn(guarded_reconcile_runner, env=env)
         except RecoveryRefusal:
             raise
         except Exception:  # noqa: BLE001
-            _rollback("recovery_stage_readback_mismatch")
+            _guarded_rollback("post_recovery_reconcile_failed", attributable_servers=(staged_servers, expected))
 
         try:
-            receipt = reconcile_fn(raw_runner, env=env)
-        except Exception:  # noqa: BLE001
-            _rollback("post_recovery_reconcile_failed")
-
-        post_servers, post_agents = _parse_raw_openclaw_config(read_raw_config)
+            post_servers, post_agents = _parse_raw_openclaw_config(read_raw_config)
+            post_pair = get_release_pair()
+        except Exception as exc:  # noqa: BLE001
+            raise RecoveryRefusal("post_reconcile_readback_unavailable", rolled_back=False) from exc
         if (
-            post_servers != expected
+            post_pair != expected_release_pair
+            or sync.governed_mcp_activation(env) != expected_active
+            or {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS} != expected
             or _canonical_sha256(post_agents) != pre_agents_sha256
             or sync.deny_all_agent_violations(post_agents) != []
-            or get_release_pair() != expected_release_pair
         ):
-            _rollback("post_recovery_invariant_violation")
+            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+        if post_servers == staged_servers:
+            _guarded_rollback("post_recovery_invariant_violation", attributable_servers=(staged_servers,))
+        if post_servers != expected:
+            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+        try:
+            sync.checked_mcp_servers(post_servers)
+        except Exception:  # noqa: BLE001
+            _guarded_rollback("post_recovery_invariant_violation", attributable_servers=(expected,))
 
         return {
             "recovered": True,
@@ -592,6 +690,43 @@ def test_one_time_existing_owner_recovery_and_failure_rollback_on_real_openclaw(
     assert adapter_main.readback_governed_mcp_servers_http().status_code == 503
     assert sidecar_path.read_bytes() == sidecar_before
 
+    # Failure rollback check 3 (real pinned OpenClaw): external server inserted after reconcile write
+    # and before exception stops rollback with 0 rollback writes and preserves the external entry.
+    real_concurrent_writes = []
+    real_concurrent_cli = _make_mcp_runner(gateway, sample, raw_read=True, write_log=real_concurrent_writes)
+    foreign_entry = {"command": "node", "args": ["foreign.js"], "env": {}}
+
+    def reconcile_then_foreign_insert(runner, *, env):
+        sync.ensure_governed_mcp_servers(runner, env=env)
+        cur = json.loads(_read_raw_config_text(gateway))
+        cur["mcp"]["servers"]["unmanaged-extra"] = copy.deepcopy(foreign_entry)
+        _write_config(gateway, cur)
+        raise RuntimeError("injected_post_reconcile_failure")
+
+    with pytest.raises(RecoveryRefusal, match="^rollback_skipped_concurrent_change$") as exc3:
+        _one_time_existing_owner_worker_recovery(
+            read_raw_config=lambda: _read_raw_config_text(gateway),
+            raw_runner=real_concurrent_cli,
+            env=env,
+            provenance_verified=True,
+            code_digests_verified=True,
+            expected_release_pair=pair,
+            get_release_pair=lambda: dict(pair),
+            pre_servers_sha256=pre_servers_sha,
+            pre_agents_sha256=pre_agents_sha,
+            reconcile_fn=reconcile_then_foreign_insert,
+        )
+    assert exc3.value.rolled_back is False
+    assert len(real_concurrent_writes) == 2
+    after_concurrent = json.loads(_read_raw_config_text(gateway))
+    assert after_concurrent["mcp"]["servers"]["unmanaged-extra"] == foreign_entry
+    for sid, entry in expected_three.items():
+        assert after_concurrent["mcp"]["servers"][sid] == entry
+    assert _canonical_sha256(after_concurrent["agents"]["list"]) == pre_agents_sha
+    assert sidecar_path.read_bytes() == sidecar_before
+    # Restore poisoned baseline before the real happy-path recovery.
+    _write_config(gateway, pre_cfg)
+
     # Real one-time existing-owner recovery using unmodified ensure_governed_mcp_servers.
     outcome = _one_time_existing_owner_worker_recovery(
         read_raw_config=lambda: _read_raw_config_text(gateway),
@@ -792,3 +927,272 @@ def test_one_time_owner_recovery_refuses_untrusted_or_changed_states(tmp_path, m
     assert writes == []
     assert cfg_path.read_bytes() == before
     assert not any(v in str(caught.value) for v in sample.values())
+
+
+def _make_local_file_mcp_runner(cfg_path: Path, sample_env, *, write_log, on_set=None):
+    set_calls = 0
+
+    def cli(args):
+        nonlocal set_calls
+        if args[:3] == ["openclaw", "config", "get"] and len(args) >= 4:
+            path = args[3]
+            raw = cfg_path.read_text(encoding="utf-8")
+            assert not any(v in raw for v in sample_env.values())
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or "$include" in parsed:
+                raise RuntimeError("gateway_mcp_raw_config_unavailable")
+            if path == "mcp.servers":
+                mcp = parsed.get("mcp", {})
+                if not isinstance(mcp, dict) or "$include" in mcp:
+                    raise RuntimeError("gateway_mcp_raw_config_unavailable")
+                servers = sync.checked_mcp_servers(mcp.get("servers", {}))
+                if "$include" in servers:
+                    raise RuntimeError("gateway_mcp_raw_config_unavailable")
+                return subprocess.CompletedProcess(args, 0, json.dumps(servers), "")
+            if path == "agents.list":
+                agents = parsed.get("agents", {})
+                if not isinstance(agents, dict) or "$include" in agents:
+                    raise RuntimeError("agents_list_unreadable")
+                return subprocess.CompletedProcess(args, 0, json.dumps(agents.get("list", [])), "")
+            raise AssertionError(f"unexpected config get path: {path}")
+        if args[:3] == ["openclaw", "config", "set"] and args[3] == "mcp.servers":
+            set_calls += 1
+            write_log.append(list(args))
+
+            def _apply():
+                parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+                parsed.setdefault("mcp", {})["servers"] = json.loads(args[4])
+                tmp = cfg_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(parsed, indent=2) + "\n", encoding="utf-8")
+                tmp.replace(cfg_path)
+
+            if on_set is not None:
+                outcome = on_set(set_calls, args, cfg_path, _apply)
+                if outcome is not None:
+                    return outcome
+            _apply()
+            return subprocess.CompletedProcess(args, 0, "", "")
+        raise AssertionError(f"unexpected runner command: {args}")
+
+    return cli
+
+
+POST_WRITE_FAULT_CASES = (
+    "foreign_server_inserted_before_stage_readback",
+    "foreign_server_inserted_before_reconcile_write",
+    "foreign_server_inserted_after_reconcile_write_before_exception",
+    "foreign_server_inserted_after_reconcile_before_post_check",
+    "release_pair_changed_before_stage_readback",
+    "release_pair_changed_after_reconcile_before_post_check",
+    "release_pair_changed_before_rollback",
+    "agents_changed_before_rollback",
+    "activation_changed_before_rollback",
+    "stage_readback_oserror",
+    "post_reconcile_readback_oserror",
+    "pre_rollback_read_oserror",
+    "stage_write_timeout_without_mutation",
+    "stage_write_timeout_after_mutation_rolls_back",
+    "stage_write_timeout_after_mutation_with_foreign_server",
+    "stage_write_oserror_without_mutation",
+    "reconcile_write_timeout_after_mutation_rolls_back",
+    "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes",
+    "rollback_write_timeout",
+    "rollback_write_oserror",
+    "rollback_post_read_oserror",
+)
+
+
+@pytest.mark.parametrize("case_name", POST_WRITE_FAULT_CASES)
+def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkeypatch, case_name):
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    for key, val in ALL_THREE_MCP_ENV.items():
+        monkeypatch.setenv(key, val)
+    sample = _fictional_sample_env()
+    env = {**ALL_THREE_MCP_ENV, **sample}
+    expected_three = {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS}
+    previous_servers = {sid: _flags_only_entry(sid, env) for sid in HISTORICAL_TWO_SERVERS}
+    poisoned_worker = copy.deepcopy(expected_three[WORKER_SERVER_ID])
+    poisoned_worker["env"]["PERSONA_TOOL_BROKER_TOKEN"] = REDACTED_MARKER
+    previous_servers[WORKER_SERVER_ID] = poisoned_worker
+    staged_servers = copy.deepcopy(previous_servers)
+    staged_servers[WORKER_SERVER_ID]["env"]["PERSONA_TOOL_BROKER_TOKEN"] = (
+        sync.MCP_BROKER_REFS["PERSONA_TOOL_BROKER_TOKEN"]
+    )
+    agents = [{"id": "main"}, {"id": "consult-test", "tools": {"allow": [], "deny": ["*"]}}]
+    pair = {"frontend": "fe-fix", "backend": "be-fix", "pair": "pair-fix"}
+    live_pair = dict(pair)
+    foreign_entry = {"command": "node", "args": ["foreign.js"], "env": {}}
+    concurrent_agent = {"id": "concurrent-agent"}
+
+    cfg_path = tmp_path / "openclaw.json"
+    cfg_path.write_text(
+        json.dumps({"agents": {"list": agents}, "meta": dict(MCP_SEED_META), "mcp": {"servers": previous_servers}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    pre_servers_sha = _canonical_sha256(previous_servers)
+    pre_agents_sha = _canonical_sha256(agents)
+
+    def _mutate_cfg(fn):
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        fn(doc)
+        cfg_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    read_calls = 0
+    fail_on_read = None
+    if case_name == "stage_readback_oserror":
+        fail_on_read = 2
+    elif case_name == "pre_rollback_read_oserror":
+        fail_on_read = 3
+    elif case_name in ("post_reconcile_readback_oserror", "rollback_post_read_oserror"):
+        fail_on_read = 4
+
+    def read_raw_config():
+        nonlocal read_calls
+        read_calls += 1
+        if fail_on_read is not None and read_calls == fail_on_read:
+            raise OSError("injected_read_failure")
+        return cfg_path.read_text(encoding="utf-8")
+
+    def on_set(call_index, args, _path, apply_write):
+        if call_index == 1:
+            if case_name == "foreign_server_inserted_before_stage_readback":
+                apply_write()
+                _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if case_name == "release_pair_changed_before_stage_readback":
+                apply_write()
+                live_pair["backend"] = "be-moved"
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if case_name == "stage_write_timeout_without_mutation":
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_after_mutation_rolls_back":
+                apply_write()
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_timeout_after_mutation_with_foreign_server":
+                apply_write()
+                _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "stage_write_oserror_without_mutation":
+                raise OSError("injected_write_oserror")
+        if call_index == 2:
+            if case_name == "reconcile_write_timeout_after_mutation_rolls_back":
+                apply_write()
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes":
+                return subprocess.CompletedProcess(args, 1, "", "injected_rollback_failure")
+            if case_name == "rollback_write_timeout":
+                raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "rollback_write_oserror":
+                raise OSError("injected_rollback_oserror")
+        return None
+
+    write_log = []
+    runner = _make_local_file_mcp_runner(cfg_path, sample, write_log=write_log, on_set=on_set)
+
+    reconcile_fn = sync.ensure_governed_mcp_servers
+    if case_name == "foreign_server_inserted_before_reconcile_write":
+        def reconcile_fn(r, *, env):
+            _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+            return sync.ensure_governed_mcp_servers(r, env=env)
+    elif case_name == "foreign_server_inserted_after_reconcile_write_before_exception":
+        def reconcile_fn(r, *, env):
+            sync.ensure_governed_mcp_servers(r, env=env)
+            _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+            raise RuntimeError("injected_post_reconcile_failure")
+    elif case_name == "foreign_server_inserted_after_reconcile_before_post_check":
+        def reconcile_fn(r, *, env):
+            receipt = sync.ensure_governed_mcp_servers(r, env=env)
+            _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+            return receipt
+    elif case_name == "release_pair_changed_after_reconcile_before_post_check":
+        def reconcile_fn(r, *, env):
+            receipt = sync.ensure_governed_mcp_servers(r, env=env)
+            live_pair["backend"] = "be-moved"
+            return receipt
+    elif case_name == "release_pair_changed_before_rollback":
+        def reconcile_fn(_r, *, env):
+            live_pair["backend"] = "be-moved"
+            raise RuntimeError("injected_reconcile_failure")
+    elif case_name == "agents_changed_before_rollback":
+        def reconcile_fn(_r, *, env):
+            _mutate_cfg(lambda d: d["agents"]["list"].append(copy.deepcopy(concurrent_agent)))
+            raise RuntimeError("injected_reconcile_failure")
+    elif case_name == "activation_changed_before_rollback":
+        def reconcile_fn(_r, *, env):
+            env["PERSONA_RESEARCH_WORKER_MCP_ENABLED"] = "false"
+            raise RuntimeError("injected_reconcile_failure")
+    elif case_name in (
+        "pre_rollback_read_oserror",
+        "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes",
+        "rollback_write_timeout",
+        "rollback_write_oserror",
+        "rollback_post_read_oserror",
+    ):
+        def reconcile_fn(_r, *, env):
+            raise RuntimeError("injected_reconcile_failure")
+
+    expectations = {
+        "foreign_server_inserted_before_stage_readback": ("rollback_skipped_concurrent_change", False, 1, {**staged_servers, "unmanaged-extra": foreign_entry}, agents, None),
+        "foreign_server_inserted_before_reconcile_write": ("rollback_skipped_concurrent_change", False, 1, {**staged_servers, "unmanaged-extra": foreign_entry}, agents, None),
+        "foreign_server_inserted_after_reconcile_write_before_exception": ("rollback_skipped_concurrent_change", False, 2, {**expected_three, "unmanaged-extra": foreign_entry}, agents, None),
+        "foreign_server_inserted_after_reconcile_before_post_check": ("rollback_skipped_concurrent_change", False, 2, {**expected_three, "unmanaged-extra": foreign_entry}, agents, None),
+        "release_pair_changed_before_stage_readback": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "release_pair_changed_after_reconcile_before_post_check": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "release_pair_changed_before_rollback": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "agents_changed_before_rollback": ("rollback_skipped_concurrent_change", False, 1, staged_servers, [*agents, concurrent_agent], 200),
+        "activation_changed_before_rollback": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "stage_readback_oserror": ("post_stage_readback_unavailable", False, 1, staged_servers, agents, 200),
+        "post_reconcile_readback_oserror": ("post_reconcile_readback_unavailable", False, 2, expected_three, agents, 200),
+        "pre_rollback_read_oserror": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "stage_write_timeout_without_mutation": ("recovery_write_timeout", False, 1, previous_servers, agents, 503),
+        "stage_write_timeout_after_mutation_rolls_back": ("recovery_write_timeout", True, 2, previous_servers, agents, 503),
+        "stage_write_timeout_after_mutation_with_foreign_server": ("rollback_skipped_concurrent_change", False, 1, {**staged_servers, "unmanaged-extra": foreign_entry}, agents, None),
+        "stage_write_oserror_without_mutation": ("recovery_write_failed", False, 1, previous_servers, agents, 503),
+        "reconcile_write_timeout_after_mutation_rolls_back": ("post_recovery_reconcile_failed", True, 3, previous_servers, agents, 503),
+        "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes": ("rollback_failed", False, 2, staged_servers, agents, 200),
+        "rollback_write_timeout": ("rollback_failed", False, 2, staged_servers, agents, 200),
+        "rollback_write_oserror": ("rollback_failed", False, 2, staged_servers, agents, 200),
+        "rollback_post_read_oserror": ("rollback_failed", False, 2, previous_servers, agents, 503),
+    }
+    exp_reason, exp_rolled_back, exp_writes, exp_servers, exp_agents, exp_http = expectations[case_name]
+
+    with pytest.raises(RecoveryRefusal, match=f"^{exp_reason}$") as caught:
+        _one_time_existing_owner_worker_recovery(
+            read_raw_config=read_raw_config,
+            raw_runner=runner,
+            env=env,
+            provenance_verified=True,
+            code_digests_verified=True,
+            expected_release_pair=pair,
+            get_release_pair=lambda: dict(live_pair),
+            pre_servers_sha256=pre_servers_sha,
+            pre_agents_sha256=pre_agents_sha,
+            reconcile_fn=reconcile_fn,
+        )
+
+    assert caught.value.rolled_back is exp_rolled_back
+    assert len(write_log) == exp_writes
+    final_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert final_doc["mcp"]["servers"] == exp_servers
+    assert final_doc["agents"]["list"] == exp_agents
+    assert not any(v in str(caught.value) for v in sample.values())
+    assert not any(v in cfg_path.read_text(encoding="utf-8") for v in sample.values())
+
+    if exp_http is not None:
+        adapter_main = _load_adapter_main()
+        clean_runner = _make_local_file_mcp_runner(cfg_path, sample, write_log=[])
+        monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", clean_runner)
+        resp = adapter_main.readback_governed_mcp_servers_http()
+        assert resp.status_code == exp_http
+        assert not any(v in resp.body.decode("utf-8") for v in sample.values())
+
+    if case_name in (
+        "stage_readback_oserror",
+        "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes",
+    ):
+        second_writes = []
+        second_runner = _make_local_file_mcp_runner(cfg_path, sample, write_log=second_writes)
+        receipt = sync.ensure_governed_mcp_servers(second_runner, env=dict(env))
+        assert len(second_writes) == 1
+        assert set(receipt["registered"]) == set(HISTORICAL_TWO_SERVERS)
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"] == expected_three

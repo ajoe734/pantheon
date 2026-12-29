@@ -53,34 +53,33 @@
 
 在既有 `openclaw-gateway-adapter` 容器內，於既有共享鎖 `with agent_registry_lock():` 保護下執行：
 
-1. **鎖內重讀與並行 CAS 覆核**：重新讀取原始 `openclaw.json` 與目前 release pair，確認 `pre_servers_sha256`、`pre_agents_sha256`、release pair、完整三項結構、啟用政策與 `deny_all_agent_violations == []` 仍完全相符；任一不符立即中止且零寫入。
-2. **記憶體快照**：僅於記憶體深拷貝 `previous_servers = copy.deepcopy(servers)`，供失敗回復使用，不寫入磁碟或日誌。
+1. **鎖內重讀與並行 CAS 覆核**：重新讀取原始 `openclaw.json` 與目前 release pair（讀取失敗回報 `release_pair_unavailable` 或寫入前 `raw_config_unavailable`），確認 `pre_servers_sha256`、`pre_agents_sha256`、release pair、完整三項結構、啟用政策與 `deny_all_agent_violations == []` 仍完全相符；任一不符立即中止且零寫入。
+2. **記憶體快照**：僅於記憶體深拷貝 `previous_servers = copy.deepcopy(servers)`，供有條件失敗回復使用，不寫入磁碟或日誌。
 3. **單欄暫存還原**：建立 `staged_servers = copy.deepcopy(servers)`，**僅**將 `staged_servers["pantheon-research-worker-gateway-mcp"]["env"]["PERSONA_TOOL_BROKER_TOKEN"]` 設回未展開引用 `"${PERSONA_TOOL_BROKER_TOKEN}"`，兩舊項維持原 flags-only 狀態。
-4. **釘選 CLI 原子寫回**：執行 `openclaw config set mcp.servers <canonical staged_json> --strict-json --replace`。若 exit code 非 0，重驗原始 `mcp.servers` SHA-256 仍等於 `pre_servers_sha256` 並回報 `recovery_write_failed`（無須回復）。
-5. **暫存 readback 驗證**：立即重讀原始 `openclaw.json`，確認 `mcp.servers == staged_servers` 且 `checked_mcp_servers` 通過；否則執行下方「執行中失敗回復」並回報 `recovery_stage_readback_mismatch`。
-6. **正式 Owner Reconcile**：在同一個 re-entrant `agent_registry_lock()` 內呼叫**未修改的既有** `ensure_governed_mcp_servers(_gateway_state_agent_runner, env=env)`，將兩個 flags-only 舊項升級補齊雙引用並完成既有 readback 與 deny-all 驗證。若拋出任何例外，執行「執行中失敗回復」並回報 `post_recovery_reconcile_failed`。
-7. **後驗不變式**：確認三項在原始 `openclaw.json` 與 `build_governed_mcp_server_entry(sid, env)` 完全相等、`agents.list` SHA-256 仍等於 `pre_agents_sha256`、`deny_all_agent_violations == []`、既有 grants／governance sidecar 未變、且 release pair 未變；任一不符執行「執行中失敗回復」並回報 `post_recovery_invariant_violation`。
-8. **完成後唯讀對帳**：
-   - 再執行一次正常 `ensure_governed_mcp_servers`，確認冪等（0 次寫入、`registered == []`、`removed == []`、`unchanged` 含全部三項）。
-   - 呼叫 `GET /api/openclaw-adapter/agents/mcp/governed-servers`，確認 HTTP 200、`desired_active` 三項全 `true`、`registered` 三項與預期一致、`deny_all_violations == []`。
-   - 執行 `openclaw config validate` 確認 exit code 0。
-   - 確認輸出僅含布林、計數、固定類別標籤與雜湊，無任何憑證值。
+4. **釘選 CLI 單欄寫回與異常處理**：執行 `openclaw config set mcp.servers <canonical staged_json> --strict-json --replace`。若逾時（`recovery_write_timeout`）、拋出 I/O 例外或 exit code 非 0（`recovery_write_failed`），必須先重讀原始 `openclaw.json` 與 release pair；若寫後狀態不可讀或不明，立即停止寫入並回報 `post_write_state_unknown`（`rolled_back=False`）。若 `mcp.servers` 仍逐欄等於 `previous_servers`，回報原失敗分類（零回復寫入、`rolled_back=False`）；僅當能確認目前狀態精確等於可歸屬的 `staged_servers` 且 release pair、`agents.list`、啟用政策與 expected builder 皆未變動時，才進入「有條件失敗回復」。
+5. **暫存 readback 驗證**：立即重讀原始 `openclaw.json` 與 release pair；若讀取／解析／`$include` 或 release pair 失敗，立即停止寫入並回報 `post_stage_readback_unavailable`（`rolled_back=False`，不與寫前 `raw_config_unavailable` 混用）。若 release pair、啟用政策／expected builder、`agents.list` SHA-256 或 `deny_all_agent_violations == []` 變動，或 `mcp.servers` 出現非預期／外部項，立即停止寫入並回報 `rollback_skipped_concurrent_change`（`rolled_back=False`）。若仍等於 `previous_servers`（寫入未生效），回報 `recovery_stage_readback_mismatch`（零回復寫入、`rolled_back=False`）。僅在精確等於 `staged_servers` 但 `checked_mcp_servers` 失敗時，才進入「有條件失敗回復」。
+6. **鎖內每次寫入前重驗與正式 Owner Reconcile**：在同一個 re-entrant `agent_registry_lock()` 內以守衛 runner 包裝**未修改的既有** `ensure_governed_mcp_servers(..., env=env)`，於每次後續 `openclaw config set` 前再次核對 release pair、`agents.list` SHA-256、`deny_all_agent_violations == []`、啟用政策／expected builder 及 `mcp.servers` 必須精確等於可歸屬狀態（`staged_servers` 或 `expected`）；讀取不明回報 `post_write_state_unknown`，並行變動回報 `rollback_skipped_concurrent_change`（均停止寫入、`rolled_back=False`）。若 reconcile 拋出其他例外（含寫後逾時），進入「有條件失敗回復」並於回復驗證通過後才回報 `post_recovery_reconcile_failed`（`rolled_back=True`）。
+7. **後驗不變式**：重讀原始 `openclaw.json` 與 release pair；讀取失敗回報 `post_reconcile_readback_unavailable`（零回復寫入、`rolled_back=False`）。若 release pair、啟用政策／expected builder、`agents.list` SHA-256 或 `deny_all_agent_violations == []` 變動，或 `mcp.servers` 不等於 `staged_servers` 亦不等於 `expected`（例如插入外部項），立即停止寫入並保留外部資料，回報 `rollback_skipped_concurrent_change`（`rolled_back=False`）。若仍停留於 `staged_servers`（未升級完成）或 `checked_mcp_servers` 未通過，才進入「有條件失敗回復」並於驗證後回報 `post_recovery_invariant_violation`。確認三項等於 `build_governed_mcp_server_entry(sid, env)` 且既有 grants／governance sidecar 未變。
+8. **完成後對帳（區分唯讀與可寫入檢查）**：
+   - **唯讀檢查**：呼叫 `GET /api/openclaw-adapter/agents/mcp/governed-servers` 確認 HTTP 200、`desired_active` 三項全 `true`、`registered` 三項與預期一致、`deny_all_violations == []`；執行 `openclaw config validate` 確認 exit code 0；確認輸出僅含布林、計數、固定類別標籤與雜湊，無任何憑證值。
+   - **可寫入的冪等覆核**：再次執行正常 `ensure_governed_mcp_servers` **不是唯讀操作**。只有當目前狀態已完全等於 `expected` 且啟用開關未變時才是 0 次寫入（`registered == []`、`removed == []`、`unchanged` 含全部三項）；若前次中斷於 `staged_servers` 或狀態／開關發生漂移，第二次 reconcile **仍可能寫入** `mcp.servers`。
 
 ### 拒絕條件（0 寫入，交原 Owner 處置）
 
 下列任一條件成立時，**不得覆寫** `mcp.servers`，必須保留現場並以固定標籤交由原 owner 處置：
 
 - 來源未核實（`provenance_unverified`）或部署程式摘要不符（`code_digests_unverified`）。
-- release pair 變動（`release_pair_mismatch`）或鎖內重讀發現並行修改（`concurrent_config_change`）。
+- release pair 無法讀取（`release_pair_unavailable`）、release pair 變動（`release_pair_mismatch`）或鎖內重讀發現並行修改（`concurrent_config_change`）。
 - `mcp.servers` 含額外或缺少 server（`governed_set_mismatch`）。
 - 任一受管項存在額外頂層鍵如 `cwd`、額外 `env` 鍵、command 或 args 差異（`legacy_entry_mismatch` / `worker_shape_mismatch`）。
 - 非預期遮罩或引用錯誤：worker URL 與 token **同時**遮罩（counterfactual）、僅 URL 遮罩、token 被展開為實體值、token 被替換為其他 `${...}` 引用、或另兩舊項出現遮罩／引用差異。
 - 啟用政策非三項全開（`activation_policy_mismatch`）或 flags 與啟用開關不符。
 - 存在任何會診／deny-all 違規（`deny_all_violation_present`）。
-- 原始 `openclaw.json` 含 `$include`、不可讀或非物件（`raw_config_unavailable`）。
+- 寫入前原始 `openclaw.json` 含 `$include`、不可讀或非物件（`raw_config_unavailable`）。
+- 寫後或回復前狀態不可讀（`post_write_state_unknown` / `post_stage_readback_unavailable` / `post_reconcile_readback_unavailable` / `rollback_skipped_state_unknown`）或偵測到並行變更／外部項目／版本或 `agents.list` 或啟用政策漂移（`rollback_skipped_concurrent_change`）：全部停止後續寫入、`rolled_back=False`，不得覆寫或刪除外部資料。
 
-### 失敗回復、安全撤回與跨版降版防呆
+### 有條件失敗回復、安全撤回與跨版降版防呆
 
-- **執行中失敗回復**：在同一個 `agent_registry_lock()` 內以 `openclaw config set mcp.servers <canonical previous_servers> --strict-json --replace` 寫回步驟 2 的 `previous_servers`，立即重讀原始 `openclaw.json` 並驗證 `mcp.servers` SHA-256 等於 `pre_servers_sha256`（`rolled_back=True`）。若回復寫入或 readback 驗證失敗，明確回報 `rollback_failed`，保持自動 reconcile 與 readback HTTP 503 fail-closed 狀態，交由原 owner 處置。
+- **有條件失敗回復（不保證每次失敗皆自動回復，亦不保證回復失敗時 HTTP 必為 503）**：在同一個 `agent_registry_lock()` 內，**只有在寫回前重驗確認** release pair、`agents.list` SHA-256、`deny_all_agent_violations == []`、啟用政策與 expected builder 皆未變動，且目前 `mcp.servers` 精確等於本次可歸屬狀態（`staged_servers` 或 `expected`）時，才可執行 `openclaw config set mcp.servers <canonical previous_servers> --strict-json --replace`。若預檢不可讀，停止寫入並回報 `rollback_skipped_state_unknown`；若偵測到外部項或並行變更，停止寫入並回報 `rollback_skipped_concurrent_change`（皆 `rolled_back=False`）。回復寫入發生非零、逾時或例外，或回復後重讀原始 `openclaw.json`／release pair 失敗或與 `previous_servers`、`pre_servers_sha256`、`pre_agents_sha256`、`deny_all == []`、`expected_release_pair` 任一不符，統一回報 `rollback_failed`（`rolled_back=False`），不得宣稱已回復。只有回復寫入與後驗皆通過，才可標記 `rolled_back=True`。若中斷或回復失敗／跳過後磁碟上仍留有 `staged_servers` 或 `expected`，`GET /api/openclaw-adapter/agents/mcp/governed-servers` **可能回傳 HTTP 200**（僅在仍留有受污染項目或設定不可讀／非法時才為 HTTP 503），且此時若再執行 `ensure_governed_mcp_servers` 可能會產生寫入；原 owner 必須依固定分類與現場實際終態判斷後續處置。
 - **復原後安全撤回**：如需撤回 worker MCP 登錄，只需將 `PERSONA_RESEARCH_WORKER_MCP_ENABLED=false`（或關閉主開關 `PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED=false`）並執行正常 `ensure_governed_mcp_servers`；僅停用項目會被移除，其餘受管項保留完整未展開引用。
 - **跨版降版防呆**：未來若必須回滾到僅辨認較少受管 server、或仍使用 CLI `openclaw config get` 讀取的舊版 adapter，**必須先在具備 raw read 的新版上**停用新增 server 並經 readback 確認移除後，再執行降版，避免舊版把新 server 誤判為外部項並寫回 CLI 遮罩。
