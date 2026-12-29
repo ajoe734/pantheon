@@ -193,6 +193,7 @@ def test_served_payload_is_bounded_and_row_is_about_one_kb(tmp_path):
     assert len(json.dumps(served["pool_risk_snapshots"])) < 50_000
 
 
+@functools.lru_cache(maxsize=None)  # the root conftest purges it per test; recompiling it dominated CI time
 def _pool_health_module():
     path = str(Path(__file__).resolve().parents[1] / "control-plane" / "persona")
     sys.path.insert(0, path)

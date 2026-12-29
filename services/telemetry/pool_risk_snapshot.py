@@ -17,6 +17,8 @@ write, so replays, duplicates, out-of-order events and restarts converge on the 
 from __future__ import annotations
 
 import hashlib
+import bisect
+import functools
 import json
 import logging
 import math
@@ -54,9 +56,17 @@ def _finite(value: Any) -> Optional[float]:
     return value if math.isfinite(value) else None
 
 
+# A full journal is compared with every retained row, so the same few hundred strings are read
+# millions of times per pass. Results are immutable and depend on the string alone.
+_TIME_CACHE_SIZE = 8192
+
+
 def _parse(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str):
-        return None
+    return _parse_text(value) if isinstance(value, str) else None
+
+
+@functools.lru_cache(maxsize=_TIME_CACHE_SIZE)
+def _parse_text(value: str) -> Optional[datetime]:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -1149,6 +1159,11 @@ _POLICY_FACT_KEYS = (
 
 
 def _taipei_date(created_at: Any) -> Optional[date]:
+    return _taipei_date_text(created_at) if isinstance(created_at, str) else None
+
+
+@functools.lru_cache(maxsize=_TIME_CACHE_SIZE)
+def _taipei_date_text(created_at: str) -> Optional[date]:
     created = _parse(created_at)
     if created is None:
         return None
@@ -3358,7 +3373,7 @@ def _preclose_cash(current: Mapping[str, Any], binding_id: Any, day_iso: str) ->
     earlier = [r for r in journal if _ts_compare(r[0], at) == -1]
     if _journal_accepted([*earlier, held])[-1] is held:
         return read["cash"]
-    for accepted in reversed(_journal_accepted([r for r in journal if _read_day(r) <= day_iso])):
+    for accepted in reversed(_journal_accepted(_reads_through(journal, day_iso))):
         closed = _taipei_day_after_close(accepted[0])
         if (
             _read_day(accepted) == day_iso and accepted[4] is not None
@@ -5555,8 +5570,18 @@ def _earliest_governed_calendar_day(
 
 
 def _read_day(read: Sequence[Any]) -> str:
-    day = _taipei_date(read[0])
+    return _day_text(read[0]) if isinstance(read[0], str) else ""
+
+
+@functools.lru_cache(maxsize=_TIME_CACHE_SIZE)
+def _day_text(at: str) -> str:
+    day = _taipei_date(at)
     return day.isoformat() if day is not None else ""
+
+
+def _reads_through(journal: Sequence[Sequence[Any]], day_iso: str) -> Sequence[Sequence[Any]]:
+    """The journal's reads of ``day_iso`` or earlier: a prefix, since journals are kept in time order."""
+    return journal[:bisect.bisect_right(journal, day_iso, key=_read_day)]
 
 
 def _journal_winner(reads: Sequence[Sequence[Any]]) -> Optional[Sequence[Any]]:
@@ -5655,22 +5680,33 @@ def _journal_live_read(
 
 def _journal_verdict(
     journal: Sequence[Sequence[Any]], day_iso: str, pair: Optional[tuple[float, float]], at: Any, order: Any,
+    winners: Optional[dict[int, Any]] = None,
 ) -> Optional[Sequence[Any]]:
-    """The journal read that replaces the held reading ``(pair, at, order)`` at ``day_iso``, if any."""
-    reads = [r for r in journal if _read_day(r) <= day_iso]
+    """The journal read that replaces the held reading ``(pair, at, order)`` at ``day_iso``, if any.
+
+    ``winners`` shares one verdict per prefix length between calls on the same unchanged ``journal``.
+    """
+    reads = _reads_through(journal, day_iso)
+    winners = {} if winners is None else winners
+
+    def winner_of() -> Optional[Sequence[Any]]:
+        if len(reads) not in winners:
+            winners[len(reads)] = _journal_winner(reads)
+        return winners[len(reads)]
+
     if reads and pair is not None and _parse(at) is None:
-        winner = _journal_winner(reads)  # an undated reading cannot be shown newer than a non-equity one
+        winner = winner_of()  # an undated reading cannot be shown newer than a non-equity one
         return winner if winner[4] is None else None
     if not reads or pair is None:
         return None
     if any(r[3] == pair[0] and r[4] in (pair[1], None) and _ts_compare(r[0], at) == 0 for r in journal):
-        return _journal_winner(reads)
+        return winner_of()
     # A reading the journal never saw (an older writer's) competes with it instead of being dropped.
     if isinstance(order, list) and len(order) == 2 and _ledger_count(order[0]) is not None:
         held = [at, order[0], order[1], *pair]
         winner = _journal_winner([*reads, held])
         return None if winner is held else winner
-    winner = _journal_winner(reads)
+    winner = winner_of()
     return None if winner is None or _ts_compare(at, winner[0]) == 1 else winner
 
 
@@ -5692,9 +5728,11 @@ def _seed_closed_days(current: dict[str, Any], rows: list[dict[str, Any]], pool_
         }
         for day in sorted(closed):
             day_iso = day.isoformat()
-            accepted = _journal_accepted([r for r in reads if _read_day(r) <= day_iso])
+            if day_iso in held:
+                continue
+            accepted = _journal_accepted(_reads_through(reads, day_iso))
             # Before the ledger's first equity there is no window yet for the day to be missing from.
-            if day_iso in held or all(r[4] is None for r in accepted):
+            if all(r[4] is None for r in accepted):
                 continue
             if len(held) >= RETENTION_TRADING_DAYS and day_iso < min(held):
                 _mark_ladder_history_truncated(current, pool_str)  # beyond the cap, not missing
@@ -5744,6 +5782,7 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
         ]
         changed = [day for day in changed if day not in dropped]
         _mark_ladder_history_truncated(current, pool_str)
+    winners: dict[str, dict[int, Any]] = {}  # the journal does not change during this pass
     for row in rows:
         basis = row.get("equity_basis")
         if (
@@ -5753,9 +5792,10 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
         ):
             continue
         day_iso = str(row.get("as_of") or "")
-        reads = journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or []
+        bid = str(row.get("_runtime_binding_id") or cur_binding)
+        reads = journal.get(bid) or []
         if basis == "flat_never_filled_initial_cash":
-            winner = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            winner = _journal_winner(_reads_through(reads, day_iso))
             if winner is None or winner[1] <= 0:
                 continue
             # The ledger had filled by this day, so the initial cash is not evidence of it.
@@ -5763,19 +5803,20 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
             changed.append(day_iso)
         if row.get(_NON_EQUITY_REFUSAL):
             # The amounts shown were never this day's equity, so they do not compete with the journal.
-            read = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            read = _journal_winner(_reads_through(reads, day_iso))
             if read is None:
                 continue
         else:
             read = _journal_verdict(
                 reads, day_iso, _account_pair(row),
                 row.get("_measurement_observed_at"), row.get("_measurement_order"),
+                winners.setdefault(bid, {}),
             )
         if read is not None and read[4] is None:
             # The ledger's reading of this day is not an equity: nothing measures the day.
             # Show the last equity the ledger had, never the cash of the reading that is not one.
             last = next((
-                r for r in reversed(_journal_accepted([r for r in reads if _read_day(r) <= day_iso]))
+                r for r in reversed(_journal_accepted(_reads_through(reads, day_iso)))
                 if r[4] is not None
             ), None)
             amounts = dict.fromkeys(("initial_cash", "cash", "equity"))
@@ -5799,7 +5840,7 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
             # in place of another journaled one. An amount the journal never saw stays shown.
             if not any((r[3], r[4]) == _account_pair(row) for r in reads):
                 continue
-            read = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            read = _journal_winner(_reads_through(reads, day_iso))
             closed = None if read is None else _taipei_day_after_close(read[0])
             if (
                 read is None or read[4] is None or _read_day(read) != day_iso
@@ -5827,7 +5868,7 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
         # account-only reading and stands.
         day_iso = str(row.get("as_of") or "")
         reads = journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or []
-        if any(r[4] == high and _read_day(r) <= day_iso for r in reads):
+        if any(r[4] == high for r in _reads_through(reads, day_iso)):
             row[_REFUSED_PEAK] = high
             changed.append(day_iso)
     account = current.get(ACCOUNT_KEY)
