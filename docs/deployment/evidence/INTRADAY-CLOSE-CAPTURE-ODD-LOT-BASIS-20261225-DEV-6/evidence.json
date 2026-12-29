@@ -242,5 +242,22 @@
     "regressions": "30 cases through _runtime_world in test_intraday_volume_bounds.py; the 24 reproductions of the two findings failed before the fix.",
     "local": "bounds, basis and retention 649 passed; the other collector_bundle test files 1850 passed, 6 skipped (split batches; two combined runs hit 590s and are not counted); hosted probes and retention dry run 652 passed.",
     "hosted": "Not run."
+  },
+  "review_findings_ee15cfd005": [
+    "P1: an unresolved later price run (empty or nonempty partial, paused) left a failed components bundle before it unread for good.",
+    "P1: with any price run waiting, unstored components at or behind the cursor were never replayed."
+  ],
+  "verification_ee15cfd005_fixes": {
+    "head_tested": "4027c62bf3 (origin/dev 44893e242c, unchanged); only this evidence entry added afterwards",
+    "fix": "When an unresolved price run leaves the pull unable to move the cursor, the held failed reads and the unstored consumed components before it are read in the same pull, within the existing reread cap and read deadline. Nothing past that price run is read, and the replays never move the cursor.",
+    "results": [
+      "32 new cases through _runtime_world (both cursor sides, fetch_failed, no_data_for_date, nonempty partial, paused; with and without restart; max_records 1 and 500): 24 failed without the fix, all passed with it",
+      "test_intraday_volume_* and test_collector_*, eight shards: 1262 passed, 4 skipped",
+      "test files naming collector_bundle outside those, and test_retention.py, eight shards: 1318 passed, 3 skipped",
+      "acceptance intraday_hosted and retention dry run, intraday reconcile, pending official recheck, retention sessions: 926 passed",
+      "one unsharded run hit its 590s bound and is not counted; rerun sharded above",
+      "deploy/collector/tests not rerun: no collector file changed in this fix"
+    ],
+    "hosted": "Not run."
   }
 }
