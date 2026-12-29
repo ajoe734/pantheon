@@ -29,6 +29,7 @@ from integrations.openclaw.persona_agent_sync import (
 from integrations.openclaw.persona_ooda_runtime import run_persona_ooda_turn
 from persona_tool_runtime_schema_probe import (
     PINNED_OPENCLAW_IMAGE as IMAGE,
+    _validate_session_snapshot,
     PLUGIN_DIR,
     _free_port,
     _http_json,
@@ -63,7 +64,7 @@ STEPS = [
 ]
 
 
-def _delegating_parent(child_returned, found, yields):
+def _delegating_parent(child_returned, found, yields, discovery):
     """Find sessions_spawn, spawn, maybe yield, wait for the child's own answer, read its artifact, propose."""
     def tool_call(target, args):
         return "tool_call", {"id": target, "args": args}
@@ -71,7 +72,27 @@ def _delegating_parent(child_returned, found, yields):
     yield "tool_search", {"query": "spawn a research child session"}
     messages = yield "tool_search", {"query": "yield until the child returns"}
     found += [json.dumps(m["content"]) for m in messages if m["role"] == "tool"]
-    messages = yield tool_call(SPAWN, {"agentId": CHILD, "task": "Check momentum", "label": "momentum"})
+
+    def read(messages):
+        content = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+        return json.loads(content[0]["text"] if isinstance(content, list) else content)
+
+    snapshot = "openclaw:pantheon-persona-tools:persona_capability_snapshot"
+    messages = yield tool_call(snapshot, {"query": "sessions_spawn"})
+    before = read(messages)["result"]["details"]
+    discovery.append(before)
+    hint = before["unknown_or_degraded"][0]["discovery"]
+    messages = yield "tool_describe", hint["tool_describe"]
+    discovery.append(read(messages))
+    messages = yield tool_call(snapshot, hint["recheck"])
+    after = read(messages)["result"]["details"]
+    discovery.append(after)
+    spawn = next((e for e in after["effective"] if e["capability_id"] == "sessions_spawn"), None)
+    if not spawn:
+        for target, args in STEPS[:2]:
+            yield tool_call(target, args)
+        return
+    messages = yield tool_call(SPAWN, {"agentId": spawn["approved_child_agent_id"], "task": "Check momentum", "label": "momentum"})
     if yields:
         messages = yield tool_call(YIELD, {})
     for _ in range(25):
@@ -292,6 +313,23 @@ def _formal_sync_agents(tmp_path, monkeypatch, *, grants=None, effective=None):
     return config["agents.list"]
 
 
+def _gateway_reader(tmp_path, monkeypatch):
+    # Generate an ephemeral fixture identity for the adapter's normal operator.read batch.
+    device = tmp_path / "device.json"
+    subprocess.run(["node", "-e", """
+        const crypto = require("node:crypto");
+        const {privateKey, publicKey} = crypto.generateKeyPairSync("ed25519");
+        const raw = publicKey.export({type:"spki", format:"der"}).subarray(-32);
+        require("node:fs").writeFileSync(process.argv[1], JSON.stringify({
+          deviceId: crypto.createHash("sha256").update(raw).digest("hex"),
+          privateKeyPem: privateKey.export({type:"pkcs8", format:"pem"}),
+          publicKeyPem: publicKey.export({type:"spki", format:"pem"}),
+        }), {mode:0o600});
+    """, str(device)], check=True, timeout=10)
+    monkeypatch.setenv("OPENCLAW_DEVICE_IDENTITY_PATH", str(device))
+    monkeypatch.setenv("OPENCLAW_NODE_BIN", shutil.which("node"))
+
+
 def _broker(tmp_path, memory_url, agent_lookup, **kwargs):
     config = BrokerConfig(
         enabled=True, token=uuid.uuid4().hex, state_path=str(tmp_path / "broker.db"),
@@ -370,10 +408,20 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     def child_returned():
         return any(name == "correlate_native_child_end" for name, _ in events)
 
-    model = _scripted_model(offered, _delegating_parent(child_returned, found, yields))
+    discovery = []
+    _gateway_reader(tmp_path, monkeypatch)
+
+    def capability(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+        assert persona_id == AGENT and tenant_id == "tenant-dev"
+        return {"persona_id": AGENT, "tenant_id": tenant_id, "status": "allowed", "executable": True,
+                "run_purpose": run_purpose, "snapshot_id": snapshot_id or "fixture-snapshot",
+                "effective_tools": adapter._persona_agent_registry_lookup(AGENT)["tools"]["allow"]}
+
+    model = _scripted_model(offered, _delegating_parent(child_returned, found, yields, discovery))
     with _serve(memory.app) as memory_url, _serve(model) as model_url:
         config, broker = _broker(tmp_path, memory_url, adapter._persona_agent_registry_lookup,
-                                 action_evidence_get=owner_read)
+                                 action_evidence_get=owner_read, capability_get=capability,
+                                 gateway_catalog_get=adapter._persona_gateway_catalog_get)
         hooks = _observe_hooks(broker, monkeypatch)
         for name in ("correlate_native_child_spawn", "correlate_native_child_end"):
             def record(_original=getattr(broker, name), _name=name, **event):
@@ -387,6 +435,9 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
                                                 turn_runner=runner, tool_broker=broker)
             controller.owners = SimpleNamespace(
                 run_capability_binding=lambda persona, run_purpose: {"tenant_id": "tenant-dev"})
+            monkeypatch.setattr(adapter._OPENCLAW_AGENT_PROVIDER, "_token", runner.gateway_token)
+            monkeypatch.setattr(adapter._OPENCLAW_AGENT_PROVIDER, "_gateway_url", runner.gateway_url)
+            assert adapter._can_use_direct_gateway_ws_batch()
             # One finished child from 31 days ago: the next spawn's store write must remove its files.
             stale = str(uuid.uuid4())
             entry = {"sessionId": stale, "updatedAt": int((time.time() - 31 * 86400) * 1000), "spawnDepth": 1}
@@ -398,11 +449,27 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
                 pytest.fail(f"{exc.reason}, refused={[(h['params'].get('id'), why) for h, why in hooks if why]}")
             files = _in_child_sessions(runner.container, "find . -type f -printf '%s %f\\n'").splitlines()
 
+    before, described, after = discovery
+    assert all(row == ["tool_call", "tool_describe", "tool_search"] for row in offered)
+    assert before["run_ref"] == after["run_ref"] == use["run_ref"]
+    assert before["snapshot_id"] == after["snapshot_id"] == "fixture-snapshot"
+    assert not before["effective"] and before["unknown_or_degraded"][0]["reason"] == "runtime_identity_unverified"
+    assert described["id"] == SPAWN and described["sourceName"] == "core"
+    lookup = after["schema_lookup"]
+    assert lookup["schema"] == described["parameters"], after["degraded_reasons"]
+    assert lookup["schema_digest"] == ptb._schema_digest(described["parameters"])
+    assert lookup["server_id"] == "openclaw-gateway-core"
+    assert lookup["version"] == after["runtime"]["deployed_version"] == "2026.7.1"
+    assert lookup["schema_provenance"] == "tool_describe_observed"
+    assert {"runtime_identity_unverified:read", "runtime_identity_unverified:sessions_yield"} <= set(after["degraded_reasons"])
+    summary, failures = _validate_session_snapshot(
+        after, expected_persona_id=AGENT, expected_tenant_id="tenant-dev", expected_run_ref=use["run_ref"])
+    assert not failures and summary["effective_tools"] == ["sessions_spawn"]
     assert [(h["params"].get("id", h["tool"]), why) for h, why in hooks if why] == (
         [(YIELD, "forbidden_tool_target")] if yields else [])
     assert "sessions_yield" not in [h["tool"] for h, _ in hooks]
     assert SPAWN in found[0] and YIELD in found[1]
-    spawns = [h for h, _ in hooks if h["tool"] == "sessions_spawn" or h["params"].get("id") == SPAWN]
+    spawns = [h for h, _ in hooks if h["tool"] == "sessions_spawn" or (h["tool"] == "tool_call" and h["params"].get("id") == SPAWN)]
     outer, inner = (h["tool_call_id"] for h in spawns)
     assert re.fullmatch(rf"tool_search_code:{outer}:sessions_spawn:\d+", inner)
 
@@ -418,6 +485,7 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     counters = {k: use[k] for k in ("child_spawn", "child_completion", "child_artifact_readback_ok")}
     assert counters == {"child_spawn": 1, "child_completion": 1, "child_artifact_readback_ok": 1}
     assert [p["kind"] for p in broker.run_record(use["run_ref"])["proposals"]] == ["no_action"]
+    assert use["child_announce"] == 1
     assert use["proposals_recorded"] == 1 and use["tool_call_by_target"]["sessions_spawn"] == 1
     assert sum(name.endswith(".trajectory.jsonl") for name in files) == 1
     assert not any(name.endswith((f"{stale}.jsonl", f"{stale}.trajectory.jsonl")) for name in files)
@@ -554,20 +622,7 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
                 "snapshot_id": snapshot_id or "fixture-snapshot", "profile_revision": "ptp-alpha-r3",
                 "effective_tools": sorted(set(lookup(AGENT)["tools"]["allow"]) | {tool}), "tool_pins": {tool: pin}}
 
-    # Generate an ephemeral fixture identity for the adapter's normal operator.read batch.
-    device = tmp_path / "device.json"
-    subprocess.run(["node", "-e", """
-        const crypto = require("node:crypto");
-        const {privateKey, publicKey} = crypto.generateKeyPairSync("ed25519");
-        const raw = publicKey.export({type:"spki", format:"der"}).subarray(-32);
-        require("node:fs").writeFileSync(process.argv[1], JSON.stringify({
-          deviceId: crypto.createHash("sha256").update(raw).digest("hex"),
-          privateKeyPem: privateKey.export({type:"pkcs8", format:"pem"}),
-          publicKeyPem: publicKey.export({type:"spki", format:"pem"}),
-        }), {mode:0o600});
-    """, str(device)], check=True, timeout=10)
-    monkeypatch.setenv("OPENCLAW_DEVICE_IDENTITY_PATH", str(device))
-    monkeypatch.setenv("OPENCLAW_NODE_BIN", shutil.which("node"))
+    _gateway_reader(tmp_path, monkeypatch)
     offered, observed, use = [], [], {}
     market_args = {}
     config_args = {"research_backtest_connector_enabled": True, "quantlib_pricing_connector_enabled": True}
