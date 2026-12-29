@@ -4460,7 +4460,9 @@ def reconcile_persona_research_demands(
     if not persona_id:
         raise HTTPException(status_code=422, detail="persona_id is required")
     rows = research_demand_store.reconcile(tenant_id, persona_id, list(body.get("members") or []))
-    _search_demand_templates(rows)
+    # The persona cycle reads with ``search: false`` until it has recorded this cycle's discovery.
+    if body.get("search") is not False:
+        _search_demand_templates(rows)
     _refresh_collector_query_plan(tenant_id)
     return {"demands": rows, "count": len(rows)}
 

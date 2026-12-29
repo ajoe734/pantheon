@@ -36,6 +36,8 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlencode
@@ -289,6 +291,10 @@ def _registration_trace(persona, demands, candidates):
     return trace
 
 
+# Set while the cycle reads demands before this cycle's discovery is recorded.
+_DEFER_DEMAND_SEARCH: ContextVar[bool] = ContextVar("pool_cycle_defer_demand_search", default=False)
+
+
 class PoolAutonomyCycle:
     def __init__(self, ports: Any, *, now: Callable[[], str] = _now) -> None:
         self.ports, self.now = ports, now
@@ -324,31 +330,32 @@ class PoolAutonomyCycle:
                        for ref in sorted(observed_live - {m["artifact_ref"] for m in pool["members"] if m["stage"] != "removed"})]
         memory_errors: list[str] = []
         self._learn(persona, pre_learned, packet_id, memory_errors)
-        demands = ports.reconcile_demands(persona, pool["members"])
-        candidates = ports.candidates(persona, pool)
-        failed_families = ({str(f).lower() for f in ports.recall_tried_families(persona)}
-                           | {str(e["family"]).lower() for e in pre_learned if e.get("family")})
-        member_families = {str(f).lower() for f in (ports.family(persona, m["artifact_ref"]) for m in pool["members"]) if f}
-        tried = sorted(failed_families | member_families)
-        orient = {"pool_version": pool["pool_version"], "health": health,
-                  "short_measures": short_measures(pool, health), "open_demands": [d["demand_id"] for d in demands if d["status"] == "open"],
-                  "candidate_count": len(candidates), "tried_families": tried}
-        if orient["open_demands"]:
-            orient["registration_trace"] = _registration_trace(persona, demands, candidates)
-        # Decide
-        self._step = "decide"
-        decision = decide(pool=pool, health=health, open_demands=demands,
-                          candidates=[c for c in candidates if not c.get("family") or str(c["family"]).lower() not in failed_families],
-                          tried=tried, now_day=self.now())
-        # Act
-        self._step = "act"
-        receipts, learned = self._act(persona, pool, observe, health, decision, tried, packet_id)
-        # Regime model fit: ask the research owner if a fit is due (design R11/R12); never waits or fails the cycle.
-        self._step = "regime_fit"
-        regime_fit = self._request_regime_fit(persona)
-        # Discovery: each open demand drives the existing persona strategy discovery (design 6.6)
-        self._step = "discover"
-        discovery = self._discover(persona, pool)
+        demands = self._read_demands(persona, pool["members"])
+        with self._demand_search_after_discovery(persona, pool["members"]):
+            candidates = ports.candidates(persona, pool)
+            failed_families = ({str(f).lower() for f in ports.recall_tried_families(persona)}
+                               | {str(e["family"]).lower() for e in pre_learned if e.get("family")})
+            member_families = {str(f).lower() for f in (ports.family(persona, m["artifact_ref"]) for m in pool["members"]) if f}
+            tried = sorted(failed_families | member_families)
+            orient = {"pool_version": pool["pool_version"], "health": health,
+                      "short_measures": short_measures(pool, health), "open_demands": [d["demand_id"] for d in demands if d["status"] == "open"],
+                      "candidate_count": len(candidates), "tried_families": tried}
+            if orient["open_demands"]:
+                orient["registration_trace"] = _registration_trace(persona, demands, candidates)
+            # Decide
+            self._step = "decide"
+            decision = decide(pool=pool, health=health, open_demands=demands,
+                              candidates=[c for c in candidates if not c.get("family") or str(c["family"]).lower() not in failed_families],
+                              tried=tried, now_day=self.now())
+            # Act
+            self._step = "act"
+            receipts, learned = self._act(persona, pool, observe, health, decision, tried, packet_id)
+            # Regime model fit: ask the research owner if a fit is due (design R11/R12); never waits or fails the cycle.
+            self._step = "regime_fit"
+            regime_fit = self._request_regime_fit(persona)
+            # Discovery: each open demand drives the existing persona strategy discovery (design 6.6)
+            self._step = "discover"
+            discovery = self._discover(persona, pool)
         # Publish: every applied pool version that changes what runs goes through the owner chain (R6).
         self._step = "publish"
         publication = self._publish(persona, packet_id)
@@ -368,6 +375,30 @@ class PoolAutonomyCycle:
                         "regime_fit": regime_fit},
                 "learn": {"memory_entries": [e["outcome"] for e in learned], "memory_write_errors": memory_errors,
                 "tried_families": sorted({str(e["family"]) for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
+
+    def _read_demands(self, persona, members):
+        """Reconcile without starting a template search, when the ports can hold it back."""
+        with getattr(self.ports, "defer_demand_search", nullcontext)():
+            return self.ports.reconcile_demands(persona, members)
+
+    @contextmanager
+    def _demand_search_after_discovery(self, persona, members):
+        """Start Research's template search once, after this cycle's match requests are recorded.
+
+        A search started by an earlier reconcile could read the demand before the requests were saved and spend
+        its budget elsewhere. The trigger is one ordinary reconcile, so it also covers a demand opened in this
+        cycle. A failed cycle still triggers it, with whatever is already durable.
+        """
+        deferred = hasattr(self.ports, "defer_demand_search")
+        try:
+            yield
+        except Exception:
+            if deferred:
+                with suppress(Exception):  # the cycle's own failure is the one to report
+                    self.ports.reconcile_demands(persona, members)
+            raise
+        if deferred:
+            self.ports.reconcile_demands(persona, members)
 
     def _request_regime_fit(self, persona: Mapping[str, Any]) -> dict[str, Any]:
         """Ask the research owner to fit regime models when due; never raises or blocks the cycle."""
@@ -408,7 +439,7 @@ class PoolAutonomyCycle:
         if not hasattr(ports, "discover_for_demand"):
             return []
         out: list[dict[str, Any]] = []
-        for demand in ports.reconcile_demands(persona, pool["members"]):
+        for demand in self._read_demands(persona, pool["members"]):
             if demand.get("status") != "open":
                 continue
             entry: dict[str, Any] = {"demand_id": demand["demand_id"]}
@@ -944,9 +975,19 @@ class HttpPoolCyclePorts(PoolPublishPort):
     def current_pool(self, persona):
         return self.pool_store.current(persona["persona_id"], persona["tenant_id"])
 
+    @contextmanager
+    def defer_demand_search(self):
+        """Within this block ``reconcile_demands`` asks Research not to start template searches."""
+        token = _DEFER_DEMAND_SEARCH.set(True)
+        try:
+            yield
+        finally:
+            _DEFER_DEMAND_SEARCH.reset(token)
+
     def reconcile_demands(self, persona, members):
         out = self._call("POST", "research", "/api/research/persona-demands/reconcile", persona,
-                         {"persona_id": persona["persona_id"], "members": members})
+                         {"persona_id": persona["persona_id"], "members": members,
+                          **({"search": False} if _DEFER_DEMAND_SEARCH.get() else {})})
         if any(d.get("tenant_id") != persona["tenant_id"] or d.get("persona_id") != persona["persona_id"]
                for d in out["demands"]):
             raise RuntimeError("research_demand_scope_mismatch")
