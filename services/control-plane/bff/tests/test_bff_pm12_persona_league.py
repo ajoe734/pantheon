@@ -2572,6 +2572,25 @@ def test_close_pause_sums_a_newer_valuation_that_is_wholly_accepted(alive_at):
     assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
 
 
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("counts, covered", [
+    ((1, 2), 2), ((2, 1), 2), ((None, 2), 2), ((2, None), 2), ((2, 2), 3),
+])
+def test_close_pause_checks_every_latest_valuation_fill_count(alive_at, counts, covered):
+    """Valuations sharing the latest time cannot be settled by their arrival order."""
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, *[
+        _close_later_valuation("2026-12-29T05:29:50Z", metrics={"fill_count": n}) for n in counts])(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
+    if covered == 2:
+        assert group["value"] == pytest.approx(1316.522438)
+        assert pulse["summary"]["total_pnl"] is None
+    else:
+        assert pulse["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
 def _close_edit_sample(**changes):
     def apply(store):
         _close_history_only(store, "close-a")

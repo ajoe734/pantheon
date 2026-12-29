@@ -183,5 +183,18 @@
       "trading pulse, ranking evidence composition, quarterly read latency, portfolio book contract, cross-page probe, ledger book, management cockpit": "392 passed, 4 subtests passed",
       "trading performance lineage and ledger book, pulse session scope and snapshot freshness": "86 passed"
     }
+  },
+  "review_round_10": {
+    "reviewed_head": "2af36671dbbe5c759d55f2400bba78e212ef4a96",
+    "findings": [
+      "Valuations sharing the latest time were checked for fill count only on the last one, so arrival order decided whether the book was summed."
+    ],
+    "change": "Every latest retained valuation must carry an integer fill_count equal to the paused book's fill_count.",
+    "controls": "Full projections and pulse reads, stale and fresh heartbeats: counts (1,2), (2,1), (None,2), (2,None) give B/C 1316.522438 TWD and total_pnl null; (2,2) sums 3/3. Before the change (1,2) failed at both ages.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "192 passed",
+      "trading pulse, ranking evidence composition, quarterly read latency, portfolio book contract": "233 passed",
+      "cross-page probe, management cockpit, ledger book": "159 passed, 4 subtests passed"
+    }
   }
 }

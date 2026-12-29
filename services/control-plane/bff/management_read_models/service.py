@@ -2673,12 +2673,16 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
-def _pulse_row_matches_one_valuation(raw: Dict[str, Any], row: Dict[str, Any], lineage: List[str]) -> bool:
+def _pulse_row_matches_one_valuation(
+    raw: Dict[str, Any], row: Dict[str, Any], lineage: List[str], book_fills: Any
+) -> bool:
     """One retained owner valuation must back the row's amount, time, currency, method and binding.
 
     The row is assembled from the summary's latest scalars and its newest
     accepted valuation, which can be different samples. Require the newest
     sample to be accepted and every value shown or published to be its own.
+    Every sample sharing that time must count the book's fills, so their
+    arrival order cannot decide the total.
     Failed valuation attempts are not samples; ``_valuation_failure`` covers them.
     """
     ctx, unknown = row["performance_context"], _parse_time(None)
@@ -2702,7 +2706,9 @@ def _pulse_row_matches_one_valuation(raw: Dict[str, Any], row: Dict[str, Any], l
         pnl, equity, capital = (_pulse_number(sample.get(k)) for k in ("pnl", "equity", "initial_cash"))
         currency = _normalize_iso_currency(sample.get("currency"))
         start = _parse_time(sample.get("period_start_at"))
+        fills = sample.get("fill_count")
         if (sample.get("status") != "known" or sample.get("binding_id") not in lineage
+                or type(fills) is not int or fills != book_fills
                 or sample.get("runtime_id") != row.get("runtime_id")
                 or sample.get("valuation_method") != ctx.get("pnl_definition")
                 or None in (pnl, equity, capital, currency) or start == unknown):
@@ -2759,7 +2765,7 @@ def _pulse_paused_book_is_proven(
         return False
     if lineage is not None and (not isinstance(lineage, list) or bid not in lineage or booked_by not in lineage):
         return False
-    if not _pulse_row_matches_one_valuation(raw, row, lineage or [booked_by]):
+    if not _pulse_row_matches_one_valuation(raw, row, lineage or [booked_by], facts.get("fill_count")):
         return False
     positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
     if (not isinstance(positions, list) or not isinstance(open_count, int)
