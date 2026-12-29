@@ -15,7 +15,7 @@
   "ownership": {
     "configured.py": "Register cleanup as soon as the provider returns a CollectorPullResult, before exiting deferred acknowledgement. Cancel only after the batch was constructed. This covers unproven empty, outcome assembly, failed/successful attempt logging errors and record splitting.",
     "scheduler.py": "Acquire each batch before connector/type, proof and derived checks. Release on failed processing, failed acknowledgement, rejection, retry exhaustion or failed deferred result construction. Clear pending ownership on successful direct acknowledgement or completed result transfer. Keep legacy reference cleanup and the #9471 non-retry boundary for post-ack writes.",
-    "pipeline.py": "Release on tenant stamp or replacement failure. A deferred result is owned through classification, both receipts, audit, market persistence, snapshots, evidence and health. Successful acknowledgement ends ownership before the watermark write. Preserve existing receipt failure and watermark rollback behavior."
+    "pipeline.py": "Release on tenant stamp or replacement failure. A deferred result is owned through classification, both receipts, audit, market persistence, snapshots, evidence and health. Successful acknowledgement ends ownership before the watermark write. Preserve existing receipt failure and watermark rollback behavior. Exhaust plain iterators before tenant stamping, retaining the original error order."
   },
   "regression": {
     "command": "python -m pytest -q services/source_ingestion/tests/test_scheduler.py -k collector_delivery --tb=short",
@@ -65,6 +65,12 @@
       "finding": "Before configured receives a result, execute_provider_owned_adapter attaches metadata after the adapter pull. An exception there bypasses caller cleanup. This file is outside the three-file integration scope.",
       "local_reproduction": "Using setup_path and a retained ReleasableDelivery, patch CollectorBundleAdapter.pull to return one social record and force _attach_run_metadata to raise OSError. ConfiguredConnectorFetcher.fetch_batch('conn-truth', 'start') raised the injected error with callback history []. No live components used.",
       "follow_up": "Track the provider-owned interval in the original chain before integrating the component hold."
+    },
+    {
+      "path": "scripts/test_dev_tw_market_refresh.py",
+      "owner_chain": "Branch CI test sweep",
+      "finding": "Whole-file execution exceeded 600s in PR #9473 and locally. All 297 cases passed in four bounded local batches. See revalidation.ci_return.",
+      "follow_up": "Track the whole-file runtime with the CI owner. This delivery leaves sweep configuration unchanged."
     }
   ],
   "integration_deltas": {
@@ -95,36 +101,36 @@
       }
     },
     "services/source_ingestion/pipeline.py": {
-      "tested_blob": "a2c3ed25101dcc108c208ed2d48c67a214dcdaf8",
+      "tested_blob": "5213aecdee49db6d97c4f3c43199827d54e91fee",
       "from_pr_9471": {
         "blob": "3028614cbc6d76eaa51a3b7a47dae574274945e4",
-        "added": 44,
+        "added": 46,
         "removed": 26
       },
       "from_pr_9380": {
         "blob": "3028614cbc6d76eaa51a3b7a47dae574274945e4",
-        "added": 44,
+        "added": 46,
         "removed": 26
       }
     }
   },
   "verification": [
     {
-      "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 timeout -k 15 600 python -m pytest -q -rs --disable-warnings --tb=short --durations=8 -o cache_dir=$TMPDIR/cache-scheduler services/source_ingestion/tests/test_{scheduler,ingest_run,bounded_ingestion,tw_corporate_action_intake,pipeline_snapshot_dataset_isolation,ingest_receipt_snapshot_refs_bounded,ingest_schedule_incremental_replay,provider_adapter_chip_session_and_bounds}.py",
+      "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 timeout -k 15 900 python -m pytest -q -rs --disable-warnings --tb=short --durations=8 -p no:cacheprovider services/source_ingestion/tests/test_{scheduler,ingest_run,bounded_ingestion,tw_corporate_action_intake,pipeline_snapshot_dataset_isolation,ingest_receipt_snapshot_refs_bounded,ingest_schedule_incremental_replay,provider_adapter_chip_session_and_bounds}.py",
       "exit": 0,
-      "summary": "244 passed, 1 warning in 244.97s (0:04:04)",
+      "summary": "248 passed, 1 warning in 369.35s (0:06:09)",
       "skips": []
     },
     {
-      "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 timeout -k 15 1200 python -m pytest -q -rs --disable-warnings --tb=short --durations=8 -o cache_dir=$TMPDIR/cache-scheduled services/source_ingestion/tests/test_scheduled_connector*.py",
+      "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 timeout -k 15 1200 python -m pytest -q -rs --disable-warnings --tb=short --durations=8 -p no:cacheprovider services/source_ingestion/tests/test_scheduled_connector*.py",
       "exit": 0,
-      "summary": "95 passed, 1 warning in 402.25s (0:06:42)",
+      "summary": "95 passed, 1 warning in 546.01s (0:09:06)",
       "skips": []
     },
     {
-      "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 timeout -k 15 1200 python -m pytest -q -rs --disable-warnings --tb=short --durations=8 -o cache_dir=$TMPDIR/cache-collector services/source_ingestion/tests/test_collector_*.py",
+      "command": "PANTHEON_CLOSE_TEST_SEQUENTIAL=1 timeout -k 15 1400 python -m pytest -q -rs --disable-warnings --tb=short --durations=8 -p no:cacheprovider services/source_ingestion/tests/test_collector_*.py",
       "exit": 0,
-      "summary": "581 passed, 4 skipped, 1 warning in 563.67s (0:09:23)",
+      "summary": "581 passed, 4 skipped, 1 warning in 635.07s (0:10:35)",
       "skips": [
         "SKIPPED [1] services/source_ingestion/tests/test_collector_bundle_connector.py:1252: private native RSS pack not provided",
         "SKIPPED [1] services/source_ingestion/tests/test_collector_market_provenance_bound.py:283: set SOURCE_INGEST_TEST_POSTGRES_DSN for real PostgreSQL scale proof",
@@ -134,9 +140,71 @@
     }
   ],
   "verification_total": {
-    "passed": 920,
+    "passed": 924,
     "skipped": 4,
     "failed": 0,
     "note": "Totals cover the three disjoint full batches only. All scheduled connector modes ran, including sequential. Local simulated transport and temporary stores only."
+  },
+  "revalidation": {
+    "tested_source": "0c039acfe9030ed8481ed5a5a5e402b044f9340b",
+    "base_refresh": "Merged #9474 (a1deff5972624b3d3d3487e3b45cc94e5e55a8eb). Only docs/operations/problem-register.md changed upstream. Code, tests, and CI inputs unchanged.",
+    "ci_return": {
+      "pr": 9473,
+      "previous_head": "e2e5f50e43d91042b55d8cbe67cab013f39365cf",
+      "failed_sweep": "https://github.com/ajoe734/pantheon/actions/runs/52448742693/job/162249622477",
+      "summary": "332 files passed. Only scripts/test_dev_tw_market_refresh.py exceeded 600s. Service suites aggregated the failing leg (job 162256291348). #9471 job 162227177546 ran the same file in 460.8s, 297 passed.",
+      "whole_file_replay": {
+        "command": "PYTHONPATH=\".orchestrator${PYTHONPATH:+:$PYTHONPATH}\" timeout -k 15 600 python -m pytest -vv -p no:cacheprovider -rfE --tb=short --durations=10 scripts/test_dev_tw_market_refresh.py",
+        "exit": 124,
+        "detail": "Diagnostic started before the iterator fix. Local timeout with 134 completed cases and test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_session in progress. No pass claimed. Concurrent local suites make wall times load dependent."
+      },
+      "partitioned_replay": {
+        "test_blob": "e4c03dd64b6f54b6c3c4d38327c0036cea651881",
+        "collection": "python -m pytest --collect-only -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+        "command": "PYTHONPATH=\".orchestrator${PYTHONPATH:+:$PYTHONPATH}\" timeout -k 15 900 python -m pytest -q -p no:cacheprovider -rfEs --tb=short --durations=5 --basetemp=\"$(mktemp -d)/tests\" \"${cases[@]}\"",
+        "selection": "cases contains each node ID in the stated inclusive one-based range of the 297 collected tests. Each batch ran after the fix.",
+        "batches": [
+          {
+            "range": "1-80",
+            "exit": 0,
+            "passed": 80,
+            "seconds": 152.51
+          },
+          {
+            "range": "81-103",
+            "exit": 0,
+            "passed": 23,
+            "seconds": 224.23
+          },
+          {
+            "range": "104-273",
+            "exit": 0,
+            "passed": 170,
+            "seconds": 347.17
+          },
+          {
+            "range": "274-297",
+            "exit": 0,
+            "passed": 24,
+            "seconds": 316.28
+          }
+        ],
+        "skipped": 0,
+        "failed": 0,
+        "passed": 297
+      },
+      "disposition": "The refresh tests use local stubs for scheduler execution. All cases passed in batches. No failing Collector assertion was reported. The 600s whole-file limit remains a CI risk. No workflow, refresh or inventory change."
+    },
+    "compatibility_regression": {
+      "command": "timeout -k 10 90 python -m pytest -q -p no:cacheprovider --tb=short services/source_ingestion/tests/test_ingest_run.py -k 'tenant_fetch or owns_deferred'",
+      "before": "exit 1, 1 failed, 16 passed, 7 deselected. Tenant stamping began before a plain iterator finished fetching.",
+      "after": "exit 0, 17 passed, 7 deselected. A late fetch error propagates before stamping. Includes failed tenant batch replacement, pre-ack index preparation and post-ack observed-state failure with watermark rollback."
+    },
+    "post_sync": {
+      "command": "timeout 60 python -m pytest -q -p no:cacheprovider --tb=short services/source_ingestion/tests/test_{scheduler,scheduled_connector,ingest_run}.py -k 'collector_delivery or deferred_delivery or configured_collector_owns or tenant_fetch'",
+      "exit": 0,
+      "passed": 48,
+      "deselected": 116
+    }
   }
 }
