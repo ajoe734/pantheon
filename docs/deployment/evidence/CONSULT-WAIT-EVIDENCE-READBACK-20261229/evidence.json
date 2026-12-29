@@ -68,6 +68,7 @@
     "services/consultation/meetings.py: added WAIT_STATE_*_MAX_CHARS, _is_private_wait_state, _parse_wait_deadline_iso, _project_safe_wait_state_for_list (guarding non-Mapping synthesis/minutes and bool round), and wired optional wait_state into list_meetings_view.",
     "services/control-plane/bff/meetings/client.py: added WAIT_STATE_*_MAX_CHARS, _parse_wait_deadline_iso, _project_safe_wait_state (strict explicit wait_state.tenant_id check requiring non-empty matching eff_tenant), popped raw wait_state in shape_meeting_list_item, added optional tenant_id parameter on shape_meeting_list_item/shape_meeting_list, and attached safe wait_state on list items, detail top-level, and detail data.",
     "acceptance/meeting_action_followthrough.py: added _read_raw, _validate_safe_wait_state, GET-only check_wait_evidence_readback (no question prose echoed; verifies list/detail parity and viewer withholding), and optional wait_evidence_readback support in replay_chain.",
+    "acceptance/meeting_action_followthrough.py (PR #9485 follow-up): tightened check_wait_evidence_readback to validate data.items target ID (meeting_id/id consistency), status/effective_status parity against items and detail, non-object rows in operator items/data.items and viewer lists, and non-waiting wait_state leaks in data.items while preserving legacy id-only and status-only fallbacks and zero writes.",
     "Tests added across services/consultation/tests/test_meeting_list_conclusion.py, services/consultation/tests/test_persona_meeting_routes.py, services/control-plane/bff/meetings/test_client_execution_state.py, services/control-plane/bff/tests/test_meetings_views.py, and acceptance/test_meeting_action_followthrough.py."
   ],
   "verification": {
@@ -85,8 +86,12 @@
         "result": "89 passed, 0 failed (77.59s)"
       },
       {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_meetings_views.py",
+        "result": "44 passed, 0 failed (31.90s)"
+      },
+      {
         "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_meeting_action_followthrough.py",
-        "result": "409 passed, 0 failed (108.07s)"
+        "result": "410 passed, 0 failed (79.50s)"
       },
       {
         "command": "python3 scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-report.json",
@@ -103,7 +108,8 @@
       "Filters (waiting_for_evidence, open, execution_failed, include_failed=true), cursor pagination, and summary counts (open_count, closed_count, dead_letter_count).",
       "Counterexamples: cross-tenant meeting/wait_state, viewer/trader non-operator withholding, raw extra/internal keys, private wait_state, missing/blank/non-string/oversized/whitespace/control fields, date-only/naive/oversized deadline_at, legacy record without wait_state, resumed/timed_out/resumed_once=true/resumed_at, dead_letter/execution_failed, closed/canceled_at, round != 2/bool, truncated rounds, mismatched wait_state.meeting_id, completed_rounds != [1,2], frozen/cutoff/outcome/memo_id/non-Mapping synthesis or minutes.",
       "Real Consultation TestClient -> BFF TestClient integration test verified with both /bff/management/meetings and /bff/meetings and acceptance check_wait_evidence_readback (operator + viewer negative, no question prose echoed).",
-      "Offline replay CLI (--replay) positive and violation paths with hosted_acceptance_claim=false."
+      "Offline replay CLI (--replay) positive and violation paths with hosted_acceptance_claim=false.",
+      "data.items parity regressions: JSON roundtrip mutation of data.items[0].meeting_id (with id present or absent) and data.items[0].id, non-object rows in operator data.items and viewer lists, status/effective_status mismatch, non-waiting data.items wait_state leak, target present only in data.items, and legacy id-only/status-only fallback preservation."
     ]
   },
   "runtime_budget": {

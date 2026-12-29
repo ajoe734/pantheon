@@ -290,6 +290,31 @@ def check_wait_evidence_readback(
         "tenant_id": me["tenant_id"],
     }
 
+    def _item_id(row: Mapping[str, Any]) -> tuple[str, bool]:
+        raw_mid = row.get("meeting_id")
+        raw_id = row.get("id")
+        if (raw_mid is not None and not isinstance(raw_mid, str)) or (
+            raw_id is not None and not isinstance(raw_id, str)
+        ):
+            return "", False
+        mid = raw_mid.strip() if isinstance(raw_mid, str) else ""
+        alt = raw_id.strip() if isinstance(raw_id, str) else ""
+        if mid and alt and mid != alt:
+            return mid, False
+        return (mid or alt), True
+
+    def _item_statuses(row: Mapping[str, Any]) -> tuple[str, str]:
+        raw_status = row.get("status")
+        raw_eff = row.get("effective_status")
+        status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+        if raw_eff is None or (isinstance(raw_eff, str) and not raw_eff.strip()):
+            eff = status
+        elif isinstance(raw_eff, str):
+            eff = raw_eff.strip().lower()
+        else:
+            eff = ""
+        return status, eff
+
     list_env, err = _read_raw(operator_fetch, list_path)
     if err:
         unavailable.append(f"BFF:meetings_list:{err}")
@@ -302,15 +327,14 @@ def check_wait_evidence_readback(
         return finish()
     if len(top_items) != len(data_items):
         fails.append("meetings_list_items_data_mismatch")
+    matching_list_idx: int | None = None
     matching_list_item: dict[str, Any] | None = None
-    matching_data_item: dict[str, Any] | None = None
     for idx, row in enumerate(top_items):
         if not isinstance(row, dict):
-            fails.append("meetings_list_item_not_object")
+            _append_unique(fails, "meetings_list_item_not_object")
             continue
-        rid = str(row.get("meeting_id") or row.get("id") or "")
-        r_status = str(row.get("status") or "").strip().lower()
-        r_eff = str(row.get("effective_status") or row.get("status") or "").strip().lower()
+        rid, rid_ok = _item_id(row)
+        r_status, r_eff = _item_statuses(row)
         if "wait_state" in row:
             if r_status != "waiting_for_evidence" or r_eff != "waiting_for_evidence":
                 fails.append(f"non_waiting_list_item_exposes_wait_state:{rid}")
@@ -318,15 +342,54 @@ def check_wait_evidence_readback(
                 ok, reason = _validate_safe_wait_state(row.get("wait_state"))
                 if not ok:
                     fails.append(f"list_item_{reason}:{rid}")
-        if rid == clean_mid:
-            matching_list_item = row
-            if idx < len(data_items) and isinstance(data_items[idx], dict):
-                matching_data_item = data_items[idx]
-    if matching_list_item is not None and matching_data_item is not None:
-        if matching_list_item.get("wait_state") != matching_data_item.get("wait_state"):
-            fails.append("list_items_and_data_items_wait_state_mismatch")
-        if ("wait_state" in matching_list_item) != ("wait_state" in matching_data_item):
-            fails.append("list_items_and_data_items_wait_state_presence_mismatch")
+        alt_id = row.get("id").strip() if isinstance(row.get("id"), str) else ""
+        if rid == clean_mid or alt_id == clean_mid:
+            if not rid_ok or rid != clean_mid:
+                _append_unique(fails, "list_item_id_inconsistent")
+            if rid == clean_mid:
+                if matching_list_item is not None:
+                    _append_unique(fails, "duplicate_target_meeting_in_list")
+                matching_list_idx = idx
+                matching_list_item = row
+    data_target_count = 0
+    for d_row in data_items:
+        if not isinstance(d_row, dict):
+            _append_unique(fails, "meetings_list_data_item_not_object")
+            continue
+        d_rid, d_rid_ok = _item_id(d_row)
+        d_status, d_eff = _item_statuses(d_row)
+        if "wait_state" in d_row:
+            if d_status != "waiting_for_evidence" or d_eff != "waiting_for_evidence":
+                _append_unique(fails, f"non_waiting_data_list_item_exposes_wait_state:{d_rid}")
+            else:
+                ok, reason = _validate_safe_wait_state(d_row.get("wait_state"))
+                if not ok:
+                    _append_unique(fails, f"data_list_item_{reason}:{d_rid}")
+        d_alt_id = d_row.get("id").strip() if isinstance(d_row.get("id"), str) else ""
+        if d_rid == clean_mid or d_alt_id == clean_mid:
+            data_target_count += 1
+            if not d_rid_ok or d_rid != clean_mid:
+                _append_unique(fails, "list_items_and_data_items_id_mismatch")
+    if data_target_count > 1:
+        _append_unique(fails, "duplicate_target_meeting_in_data_list")
+    if matching_list_item is not None and matching_list_idx is not None:
+        if matching_list_idx >= len(data_items):
+            _append_unique(fails, "meetings_list_items_data_mismatch")
+        elif not isinstance(data_items[matching_list_idx], dict):
+            _append_unique(fails, "meetings_list_data_item_not_object")
+        else:
+            matching_data_item = data_items[matching_list_idx]
+            d_rid, d_rid_ok = _item_id(matching_data_item)
+            if not d_rid_ok or d_rid != clean_mid:
+                _append_unique(fails, "list_items_and_data_items_id_mismatch")
+            if _item_statuses(matching_list_item) != _item_statuses(matching_data_item):
+                _append_unique(fails, "list_items_and_data_items_status_mismatch")
+            if matching_list_item.get("wait_state") != matching_data_item.get("wait_state"):
+                fails.append("list_items_and_data_items_wait_state_mismatch")
+            if ("wait_state" in matching_list_item) != ("wait_state" in matching_data_item):
+                fails.append("list_items_and_data_items_wait_state_presence_mismatch")
+    elif data_target_count > 0:
+        _append_unique(fails, "list_items_and_data_items_id_mismatch")
 
     detail_env, err = _read_raw(
         operator_fetch, detail_path_template.format(quote(clean_mid, safe=""))
@@ -359,6 +422,8 @@ def check_wait_evidence_readback(
     if actively_waiting:
         if matching_list_item is None:
             fails.append("waiting_meeting_missing_from_list")
+        elif _item_statuses(matching_list_item) != ("waiting_for_evidence", "waiting_for_evidence"):
+            _append_unique(fails, "list_and_detail_status_mismatch")
         if "wait_state" not in detail_env or "wait_state" not in detail_data:
             fails.append("detail_wait_state_missing")
         else:
@@ -415,7 +480,9 @@ def check_wait_evidence_readback(
                     fails.append("viewer_meetings_list_envelope_invalid")
                 else:
                     for row in v_top + v_data_items:
-                        if isinstance(row, dict) and "wait_state" in row:
+                        if not isinstance(row, dict):
+                            _append_unique(fails, "viewer_meetings_list_item_not_object")
+                        elif "wait_state" in row:
                             fails.append("viewer_list_exposes_wait_state")
                             break
             v_detail, err = _read_raw(

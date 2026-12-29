@@ -3151,3 +3151,137 @@ def test_check_wait_evidence_readback_positive_and_negatives(tmp_path):
     out_bad = json.loads(proc_bad.stdout)
     assert proc_bad.returncode == 1 and out_bad["verdict"] == "violation"
     assert "wait_evidence_readback:viewer_list_exposes_wait_state" in out_bad["failed"]
+
+
+def test_check_wait_evidence_readback_data_items_id_status_and_legacy_fallback():
+    def _json_roundtrip(docs):
+        return json.loads(json.dumps(docs))
+
+    # 1. Exact JSON roundtrip reproducer: BFF-shaped items have both id and meeting_id;
+    # mutating only data.items[0].meeting_id must be rejected.
+    op_docs, viewer_docs = _wait_readback_docs()
+    op_docs[maf.MEETINGS_WAIT_LIST_PATH]["items"][0]["id"] = "mtg-wait-acc"
+    op_docs[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["id"] = "mtg-wait-acc"
+    op_rt = _json_roundtrip(op_docs)
+    op_rt[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["meeting_id"] = "mtg-other"
+    res = maf.check_wait_evidence_readback(
+        fetch(op_rt), "mtg-wait-acc", expected_scope=SCOPE,
+        expected_ticket_id="rt-wait-acc-1", viewer_fetch=fetch(viewer_docs),
+        evidence_mode="deterministic_replay",
+    )
+    assert res["passed"] is False and res["verdict"] == "violation", res
+    assert "list_items_and_data_items_id_mismatch" in res["failed"], res
+    assert "SENSITIVE_QUESTION_PROSE_NEVER_ECHO" not in json.dumps(res)
+
+    # 2a. Mutate data.items[0].meeting_id when id is absent.
+    op_no_id, v_no_id = _wait_readback_docs()
+    op_no_id = _json_roundtrip(op_no_id)
+    op_no_id[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["meeting_id"] = "mtg-other"
+    res_no_id = maf.check_wait_evidence_readback(
+        fetch(op_no_id), "mtg-wait-acc", expected_scope=SCOPE,
+        viewer_fetch=fetch(v_no_id), evidence_mode="deterministic_replay",
+    )
+    assert res_no_id["passed"] is False and res_no_id["verdict"] == "violation", res_no_id
+    assert "list_items_and_data_items_id_mismatch" in res_no_id["failed"], res_no_id
+
+    # 2b. Mutate only data.items[0].id while meeting_id stays unchanged.
+    op_bad_id, v_bad_id = _wait_readback_docs()
+    op_bad_id[maf.MEETINGS_WAIT_LIST_PATH]["items"][0]["id"] = "mtg-wait-acc"
+    op_bad_id[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["id"] = "mtg-wait-acc"
+    op_bad_id = _json_roundtrip(op_bad_id)
+    op_bad_id[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["id"] = "mtg-other"
+    res_bad_id = maf.check_wait_evidence_readback(
+        fetch(op_bad_id), "mtg-wait-acc", expected_scope=SCOPE,
+        viewer_fetch=fetch(v_bad_id), evidence_mode="deterministic_replay",
+    )
+    assert res_bad_id["passed"] is False and res_bad_id["verdict"] == "violation", res_bad_id
+    assert "list_items_and_data_items_id_mismatch" in res_bad_id["failed"], res_bad_id
+
+    # 3. Non-object data.items[0] must fail instead of being skipped.
+    for bad_row in (None, "not-an-object", 123):
+        op_nonobj, v_nonobj = _wait_readback_docs()
+        op_nonobj = _json_roundtrip(op_nonobj)
+        op_nonobj[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0] = bad_row
+        res_nonobj = maf.check_wait_evidence_readback(
+            fetch(op_nonobj), "mtg-wait-acc", expected_scope=SCOPE,
+            viewer_fetch=fetch(v_nonobj), evidence_mode="deterministic_replay",
+        )
+        assert res_nonobj["passed"] is False and res_nonobj["verdict"] == "violation", (bad_row, res_nonobj)
+        assert "meetings_list_data_item_not_object" in res_nonobj["failed"], (bad_row, res_nonobj)
+
+    # 4. data.items[0] status / effective_status mismatch against items[0].
+    for field, bad_val in (("status", "closed"), ("effective_status", "execution_failed")):
+        op_st, v_st = _wait_readback_docs()
+        op_st = _json_roundtrip(op_st)
+        op_st[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0][field] = bad_val
+        res_st = maf.check_wait_evidence_readback(
+            fetch(op_st), "mtg-wait-acc", expected_scope=SCOPE,
+            viewer_fetch=fetch(v_st), evidence_mode="deterministic_replay",
+        )
+        assert res_st["passed"] is False and res_st["verdict"] == "violation", (field, res_st)
+        assert "list_items_and_data_items_status_mismatch" in res_st["failed"], (field, res_st)
+
+    # 5a. Non-waiting meeting where only data.items[0] leaks wait_state.
+    nw_op, nw_v = _wait_readback_docs(status="closed", include_wait=False)
+    nw_op = _json_roundtrip(nw_op)
+    nw_op[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["wait_state"] = {
+        "ticket_id": "rt-wait-acc-1",
+        "assignee": "persona-beta",
+        "question": "SENSITIVE_QUESTION_PROSE_NEVER_ECHO",
+        "deadline_at": "2026-12-30T10:00:00Z",
+    }
+    res_nw_leak = maf.check_wait_evidence_readback(
+        fetch(nw_op), "mtg-wait-acc", expected_scope=SCOPE,
+        viewer_fetch=fetch(nw_v), evidence_mode="deterministic_replay",
+    )
+    assert res_nw_leak["passed"] is False and res_nw_leak["verdict"] == "violation", res_nw_leak
+    assert "non_waiting_data_list_item_exposes_wait_state:mtg-wait-acc" in res_nw_leak["failed"], res_nw_leak
+
+    # 5b. Target appears only in data.items and not items.
+    op_only_data, v_only_data = _wait_readback_docs()
+    op_only_data = _json_roundtrip(op_only_data)
+    op_only_data[maf.MEETINGS_WAIT_LIST_PATH]["items"][0]["meeting_id"] = "mtg-other"
+    res_only_data = maf.check_wait_evidence_readback(
+        fetch(op_only_data), "mtg-wait-acc", expected_scope=SCOPE,
+        viewer_fetch=fetch(v_only_data), evidence_mode="deterministic_replay",
+    )
+    assert res_only_data["passed"] is False and res_only_data["verdict"] == "violation", res_only_data
+    assert "list_items_and_data_items_id_mismatch" in res_only_data["failed"], res_only_data
+
+    # 6. Legacy fallback preservation: id-only (absent or None meeting_id) and status-only
+    # (absent or None effective_status).
+    for mid_mode in ("absent", "none"):
+        for eff_mode in ("absent", "none"):
+            leg_op, leg_v = _wait_readback_docs()
+            for bucket in (
+                leg_op[maf.MEETINGS_WAIT_LIST_PATH]["items"][0],
+                leg_op[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0],
+                leg_v[maf.MEETINGS_WAIT_LIST_PATH]["items"][0],
+                leg_v[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0],
+            ):
+                bucket["id"] = "mtg-wait-acc"
+                if mid_mode == "absent":
+                    bucket.pop("meeting_id", None)
+                else:
+                    bucket["meeting_id"] = None
+                if eff_mode == "absent":
+                    bucket.pop("effective_status", None)
+                else:
+                    bucket["effective_status"] = None
+            res_leg = maf.check_wait_evidence_readback(
+                fetch(leg_op), "mtg-wait-acc", expected_scope=SCOPE,
+                expected_ticket_id="rt-wait-acc-1", viewer_fetch=fetch(leg_v),
+                evidence_mode="deterministic_replay",
+            )
+            assert res_leg["passed"] is True and res_leg["verdict"] == "passed", (mid_mode, eff_mode, res_leg)
+
+    # 7. Viewer list containing a non-object in data.items must fail.
+    vo_op, vo_v = _wait_readback_docs()
+    vo_v = _json_roundtrip(vo_v)
+    vo_v[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0] = "not-an-object"
+    res_vo = maf.check_wait_evidence_readback(
+        fetch(vo_op), "mtg-wait-acc", expected_scope=SCOPE,
+        viewer_fetch=fetch(vo_v), evidence_mode="deterministic_replay",
+    )
+    assert res_vo["passed"] is False and res_vo["verdict"] == "violation", res_vo
+    assert "viewer_meetings_list_item_not_object" in res_vo["failed"], res_vo
