@@ -4884,7 +4884,10 @@ class CollectorBundleAdapter:
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not derived_records and not feature_rejected
-                           and not unreadable and not component_hold and base_healthy
+                           # A verified step towards a price run is kept past a bundle that cannot be read:
+                           # failing it would leave the cursor, and the idle replay behind it, stuck.
+                           and (not unreadable or (price_behind and next_cursor != cursor))
+                           and not component_hold and base_healthy
                            and (next_cursor != cursor or not stuck))
         if owns_components and sym_status == "no_twse" and has_component_entries:
             observed = {**observed, "health_state": "degraded", "reasons": (

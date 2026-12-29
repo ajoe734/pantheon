@@ -3994,3 +3994,156 @@ def test_a_component_anomaly_never_holds_back_later_prices_and_replays_once(tmp_
         cursor = deliver(cursor, f"repaired-{n}").next_cursor
     assert cursor.endswith("close-2026-12-22-1440-later")
     assert _stored(world.raw_root) == _expected("0050", "2330")  # replayed, and each row once
+
+
+# ---- an unreadable bundle never holds back a verified price cursor, and is collected once repaired --
+
+
+def _break_bundle(host: Path, run_id: str, fault: str):
+    """Damage one components bundle in place; returns what puts it back byte for byte."""
+    index = host / "bundles" / "index.json"
+    if fault == "index":
+        path, intact = index, index.read_bytes()
+        document = json.loads(intact)
+        (entry,) = [e for e in document["bundles"] if e["run_id"] == run_id]
+        entry["finished_at"] = "broken"
+        index.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        (folder,) = [p.parent for p in (host / "bundles").rglob("manifest.json") if p.parent.name == run_id]
+        if fault == "raw":
+            rows = json.loads((folder / "manifest.json").read_text("utf-8"))["items"]
+            path = folder / next(row for row in rows if "-2330-" in row.get("item_id", ""))["raw_path"]
+        else:
+            path = folder / fault
+        intact = path.read_bytes()
+        path.unlink()
+
+    def repair() -> None:
+        path.write_bytes(intact)
+
+    return repair
+
+
+def _scheduled_world(tmp_path, monkeypatch, symbols: str, *, cadence: int, max_records: int, cost: float):
+    monkeypatch.setenv(ENV, symbols)
+    host = tmp_path / "host"
+    reports = _collector_modules()[2]
+    world = _PriceWorld(tmp_path, monkeypatch, reports.SOURCE, cadence_seconds=cadence,
+                        max_records=max_records, max_attempts=2)
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    transport = _ClockedTransport(host, clock)
+    transport.cost = cost
+    world.transport = transport
+    world.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+    return world, host, transport
+
+
+@pytest.mark.parametrize("fault", ["manifest.json", "items.jsonl", "index"])
+def test_an_unreadable_last_backlog_bundle_does_not_stall_a_deadline_cut_walk(tmp_path, monkeypatch, fault):
+    """Nothing is listed, so the walk delivers no row and only the cursor shows progress."""
+    world, host, transport = _scheduled_world(
+        tmp_path, monkeypatch, "9999.TWSE", cadence=600, max_records=1000, cost=0.42)
+    _publish_price(host)
+    world.run_tick()
+    _publish_components_after_price(host)
+    last = _publish_many(host, 19)[-1]
+    _publish_price_again(host)
+    _break_bundle(host, last, fault)
+
+    seen = []
+    for _ in range(4):
+        done = world.run_tick()
+        observed = world.fetch_state()["collector_outcome"]["observed"]
+        seen.append((done.run.status.value, str(done.watermark and done.watermark.value).rpartition("#")[2],
+                     observed["health_state"], observed["reasons"]))
+
+    assert [s for s, *_ in seen[:2]] == ["completed"] * 2, seen
+    assert seen[1][1] == PRICE_RUN + "-later", seen
+    assert seen[0][2] == "degraded", seen
+
+
+def _runtime_world(tmp_path, monkeypatch, *, cadence: int, max_records: int):
+    """The formal pipeline, which stores what a scheduled run delivers before acknowledging it."""
+    from services.source_ingestion.configured import COLLECTOR_BUNDLE_ADAPTER_TOKEN
+    from services.source_ingestion.runtime import create_runtime
+
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    host, root = tmp_path / "host", tmp_path / "data" / "market_data_store"
+    monkeypatch.setattr(collector_bundle.CollectorBundleAdapter, "_transport",
+                        lambda _self: LocalDirectoryBundleTransport(host))
+    runtime = create_runtime(data_dir=tmp_path / "data")
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    connector = adapter.connector()
+    runtime.manager.register_connector(connector)
+    runtime.connector_store.upsert_config(connector, {
+        "mode": "provider_owned_adapter", "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {"source_id": adapter.source_id, "source_type": "market", "dataset": "tw_price_daily",
+                           "attribution_required": True, "cadence_seconds": cadence, "raw_root": str(root),
+                           "max_records": max_records},
+        "max_records": max_records,
+    })
+
+    def tick():
+        done = runtime.pipeline.run_job(
+            connector=connector, trace_id="unreadable", trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="unreadable"))[0]
+        observed = runtime.connector_store.get_fetch_state(connector.connector_id)["collector_outcome"]["observed"]
+        return (done.run.status.value, done.run.raw_count,
+                str(done.watermark and done.watermark.value).rpartition("#")[2], observed["reasons"])
+
+    return host, root, tick
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("fault", [None, "manifest.json", "items.jsonl", "raw", "index"])
+def test_an_unreadable_bundle_is_passed_then_collected_once_after_repair(tmp_path, monkeypatch, fault, restart):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=1)
+    _publish_price(host)
+    tick()
+    tick()
+    run_id = "volume-components-20261222T100100Z"
+    _publish_components(host, _items(), run_id=run_id)
+    _publish_price_again(host)
+    repair = _break_bundle(host, run_id, fault) if fault else None
+
+    if repair:
+        seen = [tick() for _ in range(5)]
+        assert any(mark.startswith(PRICE_RUN + "-later") for _, _, mark, _ in seen), seen
+        assert not _stored(root), seen  # nothing unverified is signed off
+        assert any("volume_components_unreadable" in r for *_, reasons in seen for r in reasons), seen
+        repair()
+    if restart:
+        _restart()
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen  # collected once, never again
+    assert seen[-1][0] == "completed", seen
+
+
+@pytest.mark.parametrize("fault", ["manifest.json", "items.jsonl", "raw", "index"])
+def test_a_bundle_that_breaks_between_its_pages_is_passed_then_finished(tmp_path, monkeypatch, fault):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=1)
+    _publish_price(host)
+    tick()
+    tick()
+    run_id = "volume-components-20261222T100100Z"
+    _publish_components(host, _items(), run_id=run_id)
+    _publish_price_again(host)
+    seen = []
+    for _ in range(5):
+        seen.append(tick())
+        if "|items=" in seen[-1][2]:
+            break
+    assert "|items=" in seen[-1][2] and 0 < len(_lines(root, "normalized")) < 4, seen
+    repair = _break_bundle(host, run_id, fault)
+    _restart()
+
+    seen = [tick() for _ in range(5)]
+    assert any(mark.startswith(PRICE_RUN + "-later") for _, _, mark, _ in seen), seen
+    repair()
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+    assert seen[-1][0] == "completed", seen
