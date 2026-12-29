@@ -485,6 +485,8 @@ def _one_time_existing_owner_worker_recovery(
 
         def _abort_guard(reason: str, cause: Exception | None = None) -> None:
             nonlocal guard_refusal
+            if guard_refusal is not None:
+                raise guard_refusal
             err = RecoveryRefusal(reason, rolled_back=False)
             guard_refusal = err
             if cause is not None:
@@ -493,6 +495,8 @@ def _one_time_existing_owner_worker_recovery(
 
         def guarded_reconcile_runner(args):
             nonlocal reconcile_set_attempted, reconcile_set_succeeded, guard_refusal
+            if guard_refusal is not None:
+                raise guard_refusal
             if args[:3] == ["openclaw", "config", "get"]:
                 if len(args) < 4 or args[3] not in ("mcp.servers", "agents.list"):
                     _abort_guard("rollback_skipped_state_unknown")
@@ -500,8 +504,9 @@ def _one_time_existing_owner_worker_recovery(
                 try:
                     proc = raw_runner(args)
                 except RecoveryRefusal as exc:
-                    guard_refusal = exc
-                    raise
+                    if guard_refusal is None:
+                        guard_refusal = exc
+                    raise guard_refusal
                 except sync.GovernedMcpShapeError as exc:
                     _abort_guard("rollback_skipped_concurrent_change", exc)
                 except RuntimeError as exc:
@@ -560,17 +565,25 @@ def _one_time_existing_owner_worker_recovery(
                         read_error_reason="post_write_state_unknown",
                     )
                 except RecoveryRefusal as exc:
-                    guard_refusal = exc
-                    raise
+                    if guard_refusal is None:
+                        guard_refusal = exc
+                    raise guard_refusal
                 reconcile_set_attempted = True
-                proc = raw_runner(args)
+                try:
+                    proc = raw_runner(args)
+                except RecoveryRefusal as exc:
+                    if guard_refusal is None:
+                        guard_refusal = exc
+                    raise guard_refusal
                 reconcile_set_succeeded = proc.returncode == 0
                 return proc
-            return raw_runner(args)
+            _abort_guard("rollback_skipped_state_unknown")
 
         try:
             receipt = reconcile_fn(guarded_reconcile_runner, env=env)
         except RecoveryRefusal:
+            if guard_refusal is not None:
+                raise guard_refusal
             raise
         except Exception:  # noqa: BLE001
             if guard_refusal is not None:
@@ -1208,7 +1221,9 @@ def test_one_time_owner_recovery_refuses_untrusted_or_changed_states(tmp_path, m
     assert not any(v in str(caught.value) for v in sample.values())
 
 
-def _make_local_file_mcp_runner(cfg_path: Path, sample_env, *, write_log, on_set=None, on_get=None):
+def _make_local_file_mcp_runner(
+    cfg_path: Path, sample_env, *, write_log, get_log=None, on_set=None, on_get=None
+):
     set_calls = 0
     get_calls = 0
 
@@ -1237,6 +1252,8 @@ def _make_local_file_mcp_runner(cfg_path: Path, sample_env, *, write_log, on_set
         nonlocal set_calls, get_calls
         if args[:3] == ["openclaw", "config", "get"] and len(args) >= 4:
             get_calls += 1
+            if get_log is not None:
+                get_log.append(list(args))
             path = args[3]
             if on_get is not None:
                 outcome = on_get(get_calls, path, args, cfg_path, lambda: _default_get(path, args))
@@ -1308,6 +1325,10 @@ POST_WRITE_FAULT_CASES = (
     "reconcile_get1_transient_raw_config_unavailable",
     "reconcile_get1_transient_nonzero_exit",
     "reconcile_get1_transient_invalid_json",
+    "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal",
+    "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal",
+    "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class",
+    "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class",
     "reconcile_get2_transient_command_shape_error",
     "reconcile_get2_transient_redacted_token_shape_error",
     "reconcile_get2_transient_servers_not_object_error",
@@ -1459,6 +1480,17 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
                 raise OSError("injected_rollback_oserror")
         return None
 
+    retry_refusal_cases = {
+        "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal",
+        "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal",
+        "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class",
+        "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class",
+    }
+    adapter_for_retry = None
+    if case_name in retry_refusal_cases:
+        adapter_for_retry = _load_adapter_main()
+        monkeypatch.setattr(adapter_for_retry, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+
     def _run_with_transient_cfg_mutation(mutate_fn, run_default):
         original_text = cfg_path.read_text(encoding="utf-8")
         _mutate_cfg(mutate_fn)
@@ -1467,8 +1499,30 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         finally:
             cfg_path.write_text(original_text, encoding="utf-8")
 
+    def _run_with_transient_raw_text(raw_text, run_default):
+        original_text = cfg_path.read_text(encoding="utf-8")
+        cfg_path.write_text(raw_text, encoding="utf-8")
+        try:
+            return run_default()
+        finally:
+            cfg_path.write_text(original_text, encoding="utf-8")
+
     def on_get(call_index, path, args, _path, run_default):
         if call_index == 1 and path == "mcp.servers":
+            if case_name == "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal":
+                return _run_with_transient_raw_text(
+                    "{not-valid-json",
+                    lambda: adapter_for_retry._DEFAULT_GATEWAY_STATE_AGENT_RUNNER(args),
+                )
+            if case_name in (
+                "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal",
+                "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class",
+                "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class",
+            ):
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"]["servers"][WORKER_SERVER_ID].__setitem__("command", "python3"),
+                    lambda: adapter_for_retry._DEFAULT_GATEWAY_STATE_AGENT_RUNNER(args),
+                )
             if case_name == "reconcile_get_reads_transient_foreign_server_removed_before_set":
                 cur = json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]
                 transient = {**cur, "unmanaged-extra": copy.deepcopy(foreign_entry)}
@@ -1556,10 +1610,53 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         return None
 
     write_log = []
-    runner = _make_local_file_mcp_runner(cfg_path, sample, write_log=write_log, on_set=on_set, on_get=on_get)
+    get_log = []
+    runner = _make_local_file_mcp_runner(
+        cfg_path, sample, write_log=write_log, get_log=get_log, on_set=on_set, on_get=on_get
+    )
 
     reconcile_fn = sync.ensure_governed_mcp_servers
-    if case_name == "foreign_server_inserted_before_reconcile_write":
+    if case_name == "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal":
+        def reconcile_fn(r, *, env):
+            try:
+                sync.ensure_governed_mcp_servers(r, env=env)
+            except RecoveryRefusal as first_exc:
+                assert first_exc.reason == "rollback_skipped_state_unknown"
+                return sync.ensure_governed_mcp_servers(r, env=env)
+            raise AssertionError("expected initial RecoveryRefusal before retry")
+    elif case_name == "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal":
+        def reconcile_fn(r, *, env):
+            try:
+                sync.ensure_governed_mcp_servers(r, env=env)
+            except RecoveryRefusal as first_exc:
+                assert first_exc.reason == "rollback_skipped_concurrent_change"
+                return sync.ensure_governed_mcp_servers(r, env=env)
+            raise AssertionError("expected initial RecoveryRefusal before retry")
+    elif case_name == "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class":
+        def reconcile_fn(r, *, env):
+            try:
+                sync.ensure_governed_mcp_servers(r, env=env)
+            except RecoveryRefusal as first_exc:
+                assert first_exc.reason == "rollback_skipped_concurrent_change"
+                return _run_with_transient_raw_text(
+                    "{not-valid-json",
+                    lambda: sync.ensure_governed_mcp_servers(r, env=env),
+                )
+            raise AssertionError("expected initial RecoveryRefusal before retry")
+    elif case_name == "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class":
+        def reconcile_fn(r, *, env):
+            try:
+                sync.ensure_governed_mcp_servers(r, env=env)
+            except RecoveryRefusal as first_exc:
+                assert first_exc.reason == "rollback_skipped_concurrent_change"
+                try:
+                    sync.ensure_governed_mcp_servers(r, env=env)
+                except RecoveryRefusal as second_exc:
+                    assert second_exc is first_exc
+                    return {}
+                raise AssertionError("expected retry to re-raise first RecoveryRefusal")
+            raise AssertionError("expected initial RecoveryRefusal before retry")
+    elif case_name == "foreign_server_inserted_before_reconcile_write":
         def reconcile_fn(r, *, env):
             _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
             return sync.ensure_governed_mcp_servers(r, env=env)
@@ -1664,6 +1761,10 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         "reconcile_get1_transient_raw_config_unavailable": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
         "reconcile_get1_transient_nonzero_exit": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
         "reconcile_get1_transient_invalid_json": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
         "reconcile_get2_transient_command_shape_error": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
         "reconcile_get2_transient_redacted_token_shape_error": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
         "reconcile_get2_transient_servers_not_object_error": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
@@ -1714,6 +1815,10 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         "reconcile_get1_transient_raw_config_unavailable": 2,
         "reconcile_get1_transient_nonzero_exit": 2,
         "reconcile_get1_transient_invalid_json": 2,
+        "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal": 2,
+        "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal": 2,
+        "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class": 2,
+        "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class": 2,
         "reconcile_get2_transient_command_shape_error": 3,
         "reconcile_get2_transient_redacted_token_shape_error": 3,
         "reconcile_get2_transient_servers_not_object_error": 3,
@@ -1732,6 +1837,14 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
     }
     if case_name in expected_read_calls:
         assert read_calls == expected_read_calls[case_name]
+    expected_get_calls = {
+        "reconcile_get1_unparseable_caught_and_retried_stops_on_first_refusal": 1,
+        "reconcile_get1_command_drift_caught_and_retried_stops_on_first_refusal": 1,
+        "reconcile_get1_command_drift_caught_then_retried_against_unreadable_preserves_first_class": 1,
+        "reconcile_get1_command_drift_caught_retried_and_swallowed_preserves_first_class": 1,
+    }
+    if case_name in expected_get_calls:
+        assert len(get_log) == expected_get_calls[case_name]
     final_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert final_doc["mcp"]["servers"] == exp_servers
     assert final_doc["agents"]["list"] == exp_agents
