@@ -1100,6 +1100,7 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
             "freshness": {
                 "last_success_at": f"{session}T07:30:00Z",
                 "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+                "source_timestamp_status": "valid",
             },
             "latest_source_record": {
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
@@ -1157,6 +1158,7 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
         "freshness": {
             "last_success_at": "2026-11-06T07:30:00Z",
             "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+            "source_timestamp_status": "valid",
         },
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
@@ -1197,6 +1199,7 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
             "freshness": {
                 "last_success_at": last_success_at,
                 "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+                "source_timestamp_status": "valid",
             },
             "latest_source_record": {
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",

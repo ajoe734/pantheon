@@ -2586,6 +2586,7 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
         "freshness": {
             "last_success_at": "2026-11-06T00:10:00Z",
             "latest_receipt": {"ingest_run_id": "run-ssf-fresh", "normalized_count": 1},
+            "source_timestamp_status": "valid",
         },
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
