@@ -161,8 +161,22 @@
         "summary_len": 1871,
         "omitted_personas": 0,
         "omitted_reasons": 442,
-        "profile_counts": [6, 6, 5, 5, 5, 5],
-        "mcp_layers_per_persona": [6, 6, 6, 6, 6, 6]
+        "profile_counts": [
+          6,
+          6,
+          5,
+          5,
+          5,
+          5
+        ],
+        "mcp_layers_per_persona": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ]
       },
       "twenty_five_persona_overflow": {
         "summary_len": 1876,
@@ -277,16 +291,151 @@
   },
   "residual_findings": [
     {
-      "job": "https://github.com/ajoe734/pantheon/actions/runs/52486135555/job/162376798977",
-      "finding": "On PR #9490 head 1b3e1836f36028c9926b4dfb4eef7cd20a514037, Test sweep (shard 1) reported 333 passed and 1 failure: scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, causing Service suites (162391504963) to fail.",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52494857930/job/162402711824",
+      "finding": "On prior PR #9490 head 92f0a7381dc3e9bd34dff0e17049cc5ca5bea95c (and 1b3e1836f3 job 162376798977), Test sweep (shard 1) reported 333 passed and 1 failure: scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, causing Service suites (162424488551) to fail.",
       "blob_identity_vs_origin_dev_544f6ac577": {
         "scripts/test_dev_tw_market_refresh.py": "e4c03dd64b6f54b6c3c4d38327c0036cea651881",
         "scripts/deploy_nonprod_vm.sh": "d52580d334cd241f2eb8dfca2e6a6a726adc943d",
         "scripts/ci_test_inventory.py": "0ce3fe78430a826bab00034cb2ea7568987fb8f8",
         ".github/workflows/branch-ci.yml": "c377be0c3cd7d5f9c1d005673586023548ee2289"
       },
-      "follow_up": "Tracked under PR #9453 (TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2; shard-1 job 162390756590 passed at a687595be2). This PR leaves TW market refresh tests and CI thresholds unchanged."
+      "status": "resolved_upstream",
+      "resolved_by": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230 (PR #9506, merged b6dae1fdb11b3a16699f0e53835b6cd2c9bd0942, status=done); scripts/ci_test_inventory.py blob 1798da9207be563ffc6a1c1ebed33cbaf3a673cb active on synced origin/dev."
+    },
+    {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52494857930/job/162402711822",
+      "finding": "On prior PR #9490 head 92f0a7381dc3e9bd34dff0e17049cc5ca5bea95c, Research suite was cancelled during the 'Run research suite' step.",
+      "follow_up": "Must be verified complete and passing on the refreshed head's post-approval Branch CI Gate run."
     }
   ],
-  "return_to_parent": "After Claude2 cross-family exact-head review, required CI checks, and supervisor merge into dev, return PR/merge SHA and this evidence to FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228. Parent retains Governance disposition for old grant-bound revisions, value-free change attribution for hosted broker_refs drift, original branch preservation, and authoritative hosted rerun of both read-only probes on the exact served pair. No hosted verdict is claimed by this child task."
+  "return_to_parent": "After Claude2 cross-family exact-head review, required CI checks, and supervisor merge into dev, return PR/merge SHA and this evidence to FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228. Parent retains Governance disposition for old grant-bound revisions, value-free change attribution for hosted broker_refs drift, original branch preservation, and authoritative hosted rerun of both read-only probes on the exact served pair. No hosted verdict is claimed by this child task.",
+  "dev_refresh_post_ci_sweep_split": {
+    "prerequisite_verified": {
+      "task_id": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230",
+      "status": "done",
+      "pr": 9506,
+      "merge_commit": "b6dae1fdb11b3a16699f0e53835b6cd2c9bd0942",
+      "reviewed_head": "76258bed7e0e76a8c4935a6c4cdcbd93da413a68",
+      "inventory_blob": "1798da9207be563ffc6a1c1ebed33cbaf3a673cb",
+      "sweep_splits_active": {
+        "scripts/test_dev_tw_market_refresh.py": 3
+      },
+      "inventory_tests_and_check": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "result": "38 passed in 8.06s; test inventory ok",
+        "exit_code": 0
+      }
+    },
+    "synced_dev_sha": "296205e31f1133dfe8048d261037cd99e5ede5fa",
+    "merge_commit": "8b80769335f29535da04036dcc01e7568af1d5ba",
+    "upstream_changes_preserved": true,
+    "runtime_and_test_blobs_identical_to": [
+      "1b3e1836f36028c9926b4dfb4eef7cd20a514037",
+      "92f0a7381dc3e9bd34dff0e17049cc5ca5bea95c"
+    ],
+    "prior_head_92f0a7381d_ci_audit": {
+      "pr": 9490,
+      "branch_ci_run": 52494857930,
+      "canonical_review_gate_run": 52497624747,
+      "passed_jobs": [
+        {
+          "name": "Runtime mirror guard",
+          "job_id": 162401872855
+        },
+        {
+          "name": "Classify docs-only change",
+          "job_id": 162401873188
+        },
+        {
+          "name": "Commit trailers",
+          "job_id": 162401873245
+        },
+        {
+          "name": "Test inventory guard",
+          "job_id": 162402568926
+        },
+        {
+          "name": "Python packaging provision",
+          "job_id": 162402568938
+        },
+        {
+          "name": "Service suites (misc)",
+          "job_id": 162402711699
+        },
+        {
+          "name": "Smoke acceptance",
+          "job_id": 162402711726
+        },
+        {
+          "name": "Service suites (runtime)",
+          "job_id": 162402711795
+        },
+        {
+          "name": "Service suites (heavy installs)",
+          "job_id": 162402711798
+        },
+        {
+          "name": "Test sweep (shard 2)",
+          "job_id": 162402711834
+        },
+        {
+          "name": "Test sweep (shard 0)",
+          "job_id": 162402711864
+        },
+        {
+          "name": "Service suites (postgres)",
+          "job_id": 162402711962
+        }
+      ],
+      "canonical_review_gate": {
+        "job_id": 162411142523,
+        "conclusion": "success"
+      },
+      "failed_jobs": [
+        {
+          "name": "Test sweep (shard 1)",
+          "job_id": 162402711824,
+          "conclusion": "failure",
+          "summary": "333 passed, 1 failed solely due to scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s (now split by PR #9506)."
+        },
+        {
+          "name": "Service suites",
+          "job_id": 162424488551,
+          "conclusion": "failure",
+          "summary": "Aggregate failed due to shard-1 timeout and cancelled Research suite."
+        }
+      ],
+      "cancelled_jobs": [
+        {
+          "name": "Research suite",
+          "job_id": 162402711822,
+          "conclusion": "cancelled",
+          "summary": "Cancelled during 'Run research suite' step; must complete cleanly on the new head's post-approval Branch CI Gate run."
+        }
+      ],
+      "post_approval_requirement": "After Claude2 exact-head approval on the refreshed head, full Branch CI Gate (including Research suite, Test sweep (shard 1) with PR #9506 split, and all required checks) must pass completely."
+    },
+    "reruns": {
+      "batch_1": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py",
+        "result": "431 passed, 11 warnings, 35 subtests passed in 148.37s (0:02:28)",
+        "exit_code": 0
+      },
+      "batch_2": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+        "result": "527 passed, 1 warning in 341.49s (0:05:41)",
+        "exit_code": 0
+      },
+      "batch_3": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py",
+        "result": "107 passed, 5 warnings in 82.65s (0:01:22)",
+        "exit_code": 0
+      },
+      "batch_4": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "result": "38 passed in 8.06s; test inventory ok",
+        "exit_code": 0
+      }
+    }
+  }
 }
