@@ -1379,8 +1379,8 @@ def test_human_owned_action_references_keep_the_ordinary_contract(meetings_stack
     assert shaped['live_owner_status']['ticket'] == action['live_owner_status']['ticket']
 
 
-def test_real_consultation_to_bff_wait_state_readback_and_visibility(tmp_path, monkeypatch):
-    from acceptance import meeting_action_followthrough as maf
+@pytest.fixture
+def consultation_meetings_stack(tmp_path, monkeypatch):
     from services.consultation import main as consultation_main
     from services.consultation.store import ConsultationStore
     from services.consultation.workflow_state import WorkflowStateStore
@@ -1402,6 +1402,40 @@ def test_real_consultation_to_bff_wait_state_readback_and_visibility(tmp_path, m
     monkeypatch.setattr(consultation_main, "auto_run_meetings", False)
     consult_client = TestClient(consultation_main.app)
 
+    upstream_calls: List[Tuple[str, str]] = []
+
+    def bridge_transport(req, timeout=5):
+        u = urlsplit(req.full_url)
+        assert u.hostname == "consultation.real", req.full_url
+        upstream_calls.append((req.method, u.path))
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        path_qs = f"{u.path}?{u.query}" if u.query else u.path
+        resp = consult_client.request(req.method, path_qs, headers=hdrs)
+        if resp.status_code >= 400:
+            raise HTTPError(req.full_url, resp.status_code, "upstream", {}, io.BytesIO(resp.content))
+        res = io.BytesIO(resp.content)
+        res.status = resp.status_code
+        return res
+
+    monkeypatch.setattr("urllib.request.urlopen", bridge_transport)
+    app = build_bff_app()
+    app.include_router(
+        create_meetings_router(
+            extract_identity=extract_identity,
+            require_read_role=require_read_role,
+            require_operator_role=require_operator_role,
+            bff_error=bff_error,
+            utc_now=utc_now,
+        )
+    )
+    bff = TestClient(app)
+    return bff, consult_store, wf_store, upstream_calls
+
+
+def test_real_consultation_to_bff_wait_state_readback_and_visibility(consultation_meetings_stack):
+    from acceptance import meeting_action_followthrough as maf
+
+    bff, consult_store, wf_store, upstream_calls = consultation_meetings_stack
     live_wait = {
         "meeting_id": "mtg-e2e-wait-live",
         "meeting_type": "MT-1",
@@ -1449,33 +1483,6 @@ def test_real_consultation_to_bff_wait_state_readback_and_visibility(tmp_path, m
         assert claim is not None
         wf_store.block(claim, reason="boom", max_blocked_attempts=3, retry_after_seconds=0)
 
-    upstream_calls: List[Tuple[str, str]] = []
-
-    def bridge_transport(req, timeout=5):
-        u = urlsplit(req.full_url)
-        assert u.hostname == "consultation.real", req.full_url
-        upstream_calls.append((req.method, u.path))
-        hdrs = {k.lower(): v for k, v in req.header_items()}
-        path_qs = f"{u.path}?{u.query}" if u.query else u.path
-        resp = consult_client.request(req.method, path_qs, headers=hdrs)
-        if resp.status_code >= 400:
-            raise HTTPError(req.full_url, resp.status_code, "upstream", {}, io.BytesIO(resp.content))
-        res = io.BytesIO(resp.content)
-        res.status = resp.status_code
-        return res
-
-    monkeypatch.setattr("urllib.request.urlopen", bridge_transport)
-    app = build_bff_app()
-    app.include_router(
-        create_meetings_router(
-            extract_identity=extract_identity,
-            require_read_role=require_read_role,
-            require_operator_role=require_operator_role,
-            bff_error=bff_error,
-            utc_now=utc_now,
-        )
-    )
-    bff = TestClient(app)
     expected_ws = {
         "ticket_id": "rt-action-e2e-wait-1",
         "assignee": "persona-beta",
@@ -1551,3 +1558,155 @@ def test_real_consultation_to_bff_wait_state_readback_and_visibility(tmp_path, m
     assert report["viewer_negative"]["wait_state_withheld"] is True
     assert "Provide turnover breakdown" not in json.dumps(report)
     assert consult_store.get_meeting("mtg-e2e-wait-live") == stored_before
+
+
+@pytest.fixture
+def round_meeting():
+    import hashlib
+    from services.consultation import meeting_outputs
+
+    mid, source = "mtg-original", "chair-question"
+    identity = json.dumps(["tenant-a", mid, source], separators=(",", ":"))
+    tid = "rt-action-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    assignment = dict(assignee="persona-beta", assignee_kind="persona", acceptance_criterion="Compare both options")
+    receipt = dict(**assignment, source_action_id=source, action_id=tid, ticket_id=tid, state="open",
+                   deliverable="Options by persona-beta", source_refs=["facts:visible"], dispatch_error=None,
+                   downstream=meeting_outputs._action_ticket_downstream(tid), due_at="2026-12-29T03:00:00Z")
+    return dict(meeting_id=mid, tenant_id="tenant-a", meeting_type="MT-1", status="closed",
+                meeting_series={"meeting_type": "MT-1", "subject_ref": "pool:alpha"},
+                created_at="2026-12-29T01:00:00Z", closed_at="2026-12-29T04:00:00Z",
+                wait_state=dict(**assignment, meeting_id=mid, ticket_id=tid, status="timed_out",
+                                resumed_once=True, completed_rounds=[1, 2], question="internal question"),
+                actions=[], prior_actions=[], synthesis={"actions": [], "no_action_reason": f"Waiting on {tid}"},
+                in_round_actions=[receipt], action_decision_frozen=True,
+                case_file_items=[{"item_id": "facts:visible", "excerpt": "Two options"},
+                                 {"item_id": "facts:private", "scope": "persona_private"}])
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_closed_round_readback(consultation_meetings_stack, round_meeting, monkeypatch, resumed):
+    from services.consultation import meeting_outputs, workflow_executor
+
+    bff, store, _, upstream = consultation_meetings_stack
+    m = round_meeting
+    mid = m["meeting_id"]
+    row, = m["in_round_actions"]
+    tid = row["ticket_id"]
+    if resumed:
+        m["wait_state"]["status"] = "resumed"
+    ticket = dict(row, meeting_id=mid, owner=row["assignee"], state="submitted" if resumed else "open",
+                  revision=int(resumed), evidence_refs=[{"item_id": "facts:private", "excerpt": "hidden"},
+                                                       {"tenant_id": "other", "excerpt": "foreign"}])
+    ref = dict(action_id=tid, origin_meeting_id=mid, reviewing_meeting_id="mtg-next", submitted_revision=1,
+               reason="invalid_review_criterion_or_evidence", detail="criterion_changed")
+    calls = []
+
+    def read(tenant, action_id):
+        calls.append((tenant, action_id))
+        return {"status": "ok", "ticket": ticket}
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", read)
+    monkeypatch.setattr(store, "get_latest_failed_chair_review", lambda **kw: ref)
+    store.put_meeting(copy.deepcopy(m))
+    before = copy.deepcopy(store.get_meeting(mid))
+    base = "/bff/management/meetings"
+    path = f"{base}/{mid}"
+    listed = bff.get(base, headers=make_headers())
+    assert listed.status_code == 200 and "in_round_actions" not in listed.text and not calls
+    assert bff.get(path, headers=make_headers(tenant="other")).status_code == 404 and not calls
+    upstream.clear()
+    detail = bff.get(path, headers=make_headers()).json()
+    assert upstream == [("GET", f"/api/consult/meetings/{mid}")]
+    assert calls == [("tenant-a", tid)]
+    assert detail["in_round_actions"] == detail["data"]["in_round_actions"]
+    projected, = detail["in_round_actions"]
+    assert {k: projected[k] for k in row} == row
+    live = projected["live_owner_status"]["ticket"]
+    assert live["revision"] == int(resumed) and live["state"] == ticket["state"]
+    assert live["evidence_refs"] == []
+    assert projected.get("last_failed_chair_review", {}).get("submitted_revision") == (1 if resumed else None)
+    assert not detail["actions"] and not detail["synthesis"]["actions"]
+    assert "in_round_actions" not in detail["synthesis"] and not detail["prior_actions"]
+    assert "wait_state" not in detail and "wait_state" not in detail["data"]
+    assert "internal question" not in json.dumps(detail)
+    viewer = bff.get(path, headers=make_headers("reader", roles=["viewer"])).json()
+    anon, = viewer["in_round_actions"]
+    assert "persona-beta" not in json.dumps(anon) and "assignee" not in anon
+    assert "owner" not in anon["live_owner_status"]["ticket"]
+    monkeypatch.setattr(workflow_executor, "_api_get", lambda *_: detail)
+    proxy = workflow_executor._HttpMeetingStoreProxy(object(), mid, "trace")
+    assert proxy.get_meeting(mid)["in_round_actions"] == [row]
+    assert store.get_meeting(mid) == before
+
+
+@pytest.mark.parametrize("change", [
+    lambda m: m.pop("in_round_actions"),
+    lambda m: m.pop("wait_state"),
+    lambda m: m["wait_state"].update(tenant_id="other"),
+    lambda m: m["wait_state"].update(meeting_id="other"),
+    lambda m: m["wait_state"].update(ticket_id="older"),
+    lambda m: m["wait_state"].update(resumed_once=False),
+    lambda m: m["wait_state"].update(private=True),
+    lambda m: m["in_round_actions"][0].update(source_action_id="swapped"),
+    lambda m: m["in_round_actions"][0].update(tenant_id="other"),
+    lambda m: m["in_round_actions"][0].update(meeting_id="other"),
+    lambda m: m["in_round_actions"][0].update(dispatch_error="failed"),
+    lambda m: m["in_round_actions"][0].update(action_id="different"),
+    lambda m: m["in_round_actions"][0].pop("deliverable"),
+    lambda m: m["in_round_actions"][0]["downstream"].update(id="older"),
+    lambda m: m["in_round_actions"].append({"ticket_id": "another"}),
+    lambda m: m.update(status="waiting_for_evidence"),
+])
+def test_no_lookup_for_unbound_or_active_wait(round_meeting, change, monkeypatch):
+    from types import SimpleNamespace
+    from services.consultation import meetings, meeting_outputs
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+
+    m = round_meeting
+    change(m)
+    m["prior_actions_source"] = {"status": "ok"}
+    monkeypatch.setattr(meeting_outputs, "read_action_status", lambda *_: pytest.fail("unbound lookup"))
+    view = meetings.get_meeting_detail_view(SimpleNamespace(get_meeting=lambda _: m),
+                                            meeting_id=m["meeting_id"], tenant_id=m["tenant_id"])
+    if m["status"] != "closed":
+        assert view["in_round_actions"] == m["in_round_actions"]
+    result = shape_meeting_detail(view, is_operator=True, caller_user_id="op", snapshot_at="now", tenant_id="tenant-a")
+    assert not result.get("in_round_actions") and not result["data"].get("in_round_actions")
+
+
+@pytest.mark.parametrize("duplicate", ["receipt", "actions", "prior_actions"])
+@pytest.mark.parametrize("outage", ["denied", "unavailable", "wrong_origin"])
+def test_closed_round_reads_once_without_stale_owner_state(
+        consultation_meetings_stack, round_meeting, monkeypatch, duplicate, outage):
+    from services.consultation import meeting_outputs
+
+    bff, store, _, _ = consultation_meetings_stack
+    m = round_meeting
+    row, = m["in_round_actions"]
+    row.update(live_owner_status={"status": "ok", "ticket": {"state": "accepted"}},
+               last_failed_chair_review={"reason": "stale"})
+    if duplicate == "receipt":
+        m["in_round_actions"].append(copy.deepcopy(row))
+    elif duplicate == "actions":
+        m["synthesis"]["actions"] = [row]
+    else:
+        m["prior_actions"] = [row]
+    calls = []
+
+    def read(tenant, tid):
+        calls.append((tenant, tid))
+        if outage == "wrong_origin":
+            return {"status": "ok", "ticket": dict(row, meeting_id="other")}
+        return {"status": outage, "reason": "owner_read_failed"}
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", read)
+    store.put_meeting(m)
+    detail = bff.get("/bff/management/meetings/" + m["meeting_id"], headers=make_headers()).json()
+    assert calls == [("tenant-a", row["ticket_id"])]
+    assert bool(detail.get("in_round_actions")) == (duplicate == "receipt")
+    if duplicate == "receipt":
+        projected, = detail["in_round_actions"]
+        live = projected["live_owner_status"]
+        assert live["status"] == ("unavailable" if outage == "wrong_origin" else outage)
+        assert "ticket" not in live and "last_failed_chair_review" not in projected
+        assert detail["meta"]["surfaces"]["chair_review_readback"]["status"] == "unavailable"

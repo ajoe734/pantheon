@@ -4017,3 +4017,49 @@ def test_shared_action_context_budget_status_bytes_exact_boundary_real_owner(
     else:
         assert by_state["returned"]["evidence_available"] is False
         assert all(r["status"] == "unavailable" and r["reason"] == "shared_action_context_byte_budget" for r in ret_ev)
+
+
+@pytest.mark.parametrize("kind,owner", [("persona", "persona-1"), ("human", "operator")])
+def test_closed_round_original_joins_next_meeting_without_redispatch(world, tmp_path, monkeypatch, kind, owner):
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+    from acceptance.meeting_action_followthrough import check_ticket
+
+    transport, calls = _bridge(world[1])
+    dispatch = mo.dispatch_meeting_actions
+    monkeypatch.setattr(mo, "_active_transport", lambda given: given or transport)
+    monkeypatch.setattr(mo, "dispatch_meeting_actions", lambda meeting: dispatch(
+        meeting, transport=transport, store_path=tmp_path / "dispatch.json"))
+    mid = "mtg-round-issuer"
+    m = dict(meeting_id=mid, tenant_id=TENANT, meeting_series=SERIES, meeting_type="MT-1",
+             participant_action_capabilities=[dict(persona_id="persona-1", status="allowed",
+                 can_receive_persona_action=True, allowed_deliverables=["research_note"])],
+             case_file_items=[{"item_id": "facts:source", "excerpt": "Two alternatives"}])
+    spec = _adopted("compare", owner, kind)
+    if kind == "human":
+        spec["human_requirement"] = "Supply licensed data"
+    wait = meetings._build_in_round_wait_state(
+        meeting=m, chair_decision={"decision": "wait_for_evidence", "wait_for": spec},
+        allowed_case_ids={"facts:source"}, calls_made=4, max_calls=12)
+    assert wait and wait["ticket_id"]
+    tid = wait["ticket_id"]
+    wait.update(status="timed_out", resumed_once=True)
+    m.update(status="closed", closed_at=meetings.utc_now(), wait_state=wait, actions=[],
+             synthesis={"actions": [], "no_action_reason": "No further assignments."})
+    original = copy.deepcopy(m)
+    ticket = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    prior = mo.read_meeting_actions(dict(tenant_id=TENANT, meeting_series=SERIES, meeting_id="mtg-next"))
+    assert [a["ticket_id"] for a in prior["items"]] == [tid]
+    assert sum(method == "POST" for method, _ in calls) == 1
+    calls.clear()
+    view = meetings.get_meeting_detail_view(SimpleNamespace(get_meeting=lambda _: m), tenant_id=TENANT, meeting_id=mid)
+    result = shape_meeting_detail(view, is_operator=True, caller_user_id="op", snapshot_at=meetings.utc_now(),
+                                  tenant_id=TENANT)
+    assert calls == [("GET", f"{URL}/{tid}")] and m == original
+    row, = result["in_round_actions"]
+    assert row["live_owner_status"]["ticket"]["revision"] == ticket["revision"] == 0
+    unavailable = []
+    summary, errors = check_ticket(row, ticket, result, (TENANT, "MT-1", SERIES["subject_ref"]), None, unavailable)
+    assert not errors and not unavailable
+    assert not summary["submitted"] and not summary["accepted"]
