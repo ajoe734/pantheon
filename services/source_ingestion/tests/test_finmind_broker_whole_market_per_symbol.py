@@ -764,3 +764,33 @@ def test_r14_adapter_refuses_two_filled_containers():
     kwargs = {"symbol": "2330", "trade_date": "2026-12-24"}
     assert adapter.records_from_daily_report_payload({"status": 200, "data": rows}, **kwargs)
     assert not adapter.records_from_daily_report_payload({"status": 200, "data": rows, "items": other}, **kwargs)
+
+
+@pytest.mark.parametrize("raw_row", [
+    {"status": 500, "error": "upstream unavailable"},
+    {"data": [{"stock_id": "2000", "date": "2026-12-24"}]},
+    "upstream unavailable",
+])
+def test_nested_wrapper_errors_are_never_an_empty_day(raw_row):
+    assert fm.broker_payload_rows({"status": 200, "data": [], "raw_row": raw_row}) is None
+    row = {"stock_id": "2000", "date": "2026-12-24", "raw_row": raw_row}
+    assert fm.validate_broker_row_identity(row, expected_trade_date="2026-12-24") is None
+
+
+def test_parquet_nested_wrapper_is_judged_before_aggregation_drops_it():
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import io
+
+    from services.source_ingestion import finmind_broker_backfill as backfill
+
+    def body(wrapper):
+        sink = io.BytesIO()
+        pq.write_table(pa.Table.from_pylist([{
+            "date": "2026-06-08", "stock_id": "2000", "securities_trader": "a", "securities_trader_id": "1",
+            "price": 10.0, "buy": 1000, "sell": 0, "raw_row": wrapper}]), sink)
+        return sink.getvalue()
+
+    with pytest.raises(backfill.FinMindFetchError, match="nested row"):
+        backfill.aggregate_branch_rows(body({"date": "2026-06-05", "stock_id": "9999"}),
+                                                 expected_trade_date="2026-06-08")

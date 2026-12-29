@@ -2295,15 +2295,16 @@ if connector_id == "tw-finmind-broker-daily-report":
   # Called for every run record; only those stating the expected session contribute coverage.
   if not finmind_coverage([rec], expected_symbols, accept=lambda _: True, expected_date=_fm_expected_session)[2]:
    return False
-  error = finmind_batch_storage_error(rec, receipts, _fm_expected_session)
+  error = finmind_batch_storage_error(rec, receipts, _fm_expected_session, freshness, latest_record)
   if error:
    _batch_errors.append(error)
   return not error
  seen, missing_syms, covered_syms, _ = finmind_coverage(
  all_records, expected_symbols, accept=_fm_accept, expected_date=_fm_expected_session,
  )
- if _batch_errors:
-  raise SystemExit(_batch_errors[0])
+ _latest_error = finmind_batch_storage_error(latest_record, receipts, _fm_expected_session, freshness, latest_record)
+ if _batch_errors or _latest_error:
+  raise SystemExit((_batch_errors or [_latest_error])[0])
  if not seen or missing_syms:
   raise SystemExit(
   "FinMind bounded refresh status=partial: "
@@ -2498,6 +2499,7 @@ from datetime import date as _sd, datetime as _sdt, timedelta as _std, timezone 
 from services.source_ingestion.chip_publication_schedule import (
 CHIP_PUBLICATION_SCHEDULES as _SCHEDS,
 chip_receipt_storage_error,
+dateless_acquisition_error,
 chip_ssf_scope_error,
 margin_session_chain_error,
 latest_published_chip_session as _slpcs,
@@ -2587,15 +2589,9 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
    if pd != rsd: return None, ep + f"raw date {rv!r} conflicts with session {rsd.isoformat()!r}"
  if dl:
   if not (dr and raw_vals):
-   at_vals = [s(x) for x in (m.get("ingest_time"), row.get("ingest_time"), p.get("ingest_time"), r.get("finished_at"), r.get("created_at"), f.get("last_success_at")) if s(x)]
-   if not at_vals: return None, ep + f"date {rsd.isoformat()!r} is missing acquisition time"
-   for at_raw in at_vals:
-    try:
-     at = _sdt.fromisoformat(at_raw.replace("Z", "+00:00"))
-     if at.tzinfo is None or at.utcoffset() is None: raise ValueError("naive")
-     pub = None if rebuilding(at) else _slpcs(connector_id, at, is_session_day=is_session_day)
-    except ValueError: pub = None
-    if pub != rsd: return None, ep + f"date {rsd.isoformat()!r} mismatches acquisition time {at_raw!r}"
+   at_vals = [m.get("ingest_time"), row.get("ingest_time"), p.get("ingest_time"), r.get("finished_at"), r.get("created_at"), f.get("last_success_at")]
+   problem = dateless_acquisition_error(connector_id, at_vals, rsd, is_session_day)
+   if problem: return None, ep + problem
   for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
    chain_error = margin_session_chain_error(ch, connector_id, rsd.isoformat())
    if chain_error: return None, ep + f"has {chain_error}"
@@ -2645,15 +2641,22 @@ def finmind_record_run_id(record):
  row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
  ids = {str(x.get("source_ingest_run_id") or "").strip() for x in (prov, meta, row)} - {""}
  return ids.pop() if len(ids) == 1 else ""
-def finmind_batch_storage_error(record, receipts, session):
+def finmind_batch_storage_error(record, receipts, session, freshness=None, latest_record=None):
  # A source record is not a stored row: its batch receipt must prove the write of this session.
  rid = finmind_record_run_id(record)
  counts = [r.get("normalized_count") for r in receipts if isinstance(r, dict) and r.get("ingest_run_id") == rid]
  count = counts[-1] if rid and counts else None
- return chip_receipt_storage_error(
- "tw-finmind-broker-daily-report", "tw_broker_top", receipts, rid, session, count, record.get("metadata"),
- {"ingest_run_id": rid, "normalized_count": count, "status": "completed"},
- )
+ state = freshness if isinstance(freshness, dict) else {}
+ latest = state.get("latest_receipt") if isinstance(state.get("latest_receipt"), dict) else {}
+ check = lambda rec, run, fresh: chip_receipt_storage_error(
+ "tw-finmind-broker-daily-report", "tw_broker_top", receipts, rid, session, count, rec.get("metadata"), run, fresh, rec)
+ # The latest batch is judged by the real readback; older batches only have their own receipts.
+ if rid and latest.get("ingest_run_id") == rid:
+  if finmind_record_run_id(latest_record) != rid:
+   return f"latest_source_record is not of the latest batch {rid!r}"
+  run = state.get("latest_run")
+  return check(latest_record, run, freshness) or check(record, run, freshness)
+ return check(record, {"ingest_run_id": rid, "normalized_count": count, "status": "completed"}, None)
 def finmind_coverage(records, expected, *, accept, expected_date=None):
  import re as _fre
  covd,pm,seen=set(),set(),False
@@ -3473,10 +3476,10 @@ if connector_id in CHIP_CONNECTORS:
   _seen, missing_syms, covered_syms, _pm = finmind_coverage(
   all_records, symbols,
   accept=lambda rec: rec.get("connector_id") == connector_id
-  and not finmind_batch_storage_error(rec, batch_receipts, str(session_date)),
+  and not finmind_batch_storage_error(rec, batch_receipts, str(session_date), freshness, latest_record),
   expected_date=str(session_date),
   )
-  if not _seen or missing_syms:
+  if not _seen or missing_syms or finmind_batch_storage_error(latest_record, batch_receipts, str(session_date), freshness, latest_record):
    emit(
    "proceed",
    reason="coverage_incomplete",

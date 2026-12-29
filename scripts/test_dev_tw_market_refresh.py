@@ -10379,10 +10379,15 @@ def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Pat
     assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
 
 
-@pytest.mark.parametrize("mode,failing_batch", [
-    ("dual", None), ("keyed_only", None), ("run_files", None), ("dual", "run-b1"), ("dual", "run-b2"),
+@pytest.mark.parametrize("mode,failing_batch,fault", [
+    ("dual", None, None), ("keyed_only", None, None), ("run_files", None, None), ("dual", "run-b1", None),
+    ("dual", "run-b2", None), ("dual", None, "latest_receipt_count"), ("dual", None, "latest_receipt_status"),
+    ("dual", None, "latest_run_status"), ("dual", None, "record_status"), ("dual", None, "record_trade_date"),
+    ("dual", None, "freshness_time"), ("dual", None, "receipt_rejected"),
 ])
-def test_r9_finmind_broker_every_batch_needs_its_write(tmp_path: Path, monkeypatch, mode: str, failing_batch) -> None:
+def test_r9_finmind_broker_every_batch_needs_its_write(
+    tmp_path: Path, monkeypatch, mode: str, failing_batch, fault
+) -> None:
     """Formal adapter -> isolated writer -> compact receipts -> terminal verifier -> second preflight."""
     from types import SimpleNamespace
 
@@ -10428,11 +10433,26 @@ def test_r9_finmind_broker_every_batch_needs_its_write(tmp_path: Path, monkeypat
     readback = {"connectors": [{
         "connector_id": cid,
         "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_run": {"ingest_run_id": "run-b2", "status": "completed",
+                                     "normalized_count": receipts[-1]["normalized_count"]},
                       "latest_receipt": {"ingest_run_id": "run-b2", "finished_at": finished,
                                          "normalized_count": receipts[-1]["normalized_count"]}},
         "latest_source_record": {"source_id": last["source_id"], "status": "normalized",
                                  "metadata": last["metadata"],
                                  "provenance": {"source_ingest_run_id": "run-b2", "dataset": ds, "trade_date": day}}}]}
+    state, latest_record = readback["connectors"][0]["freshness"], readback["connectors"][0]["latest_source_record"]
+    if fault == "latest_receipt_count":
+        state["latest_receipt"]["normalized_count"] = 0
+    elif fault in {"latest_receipt_status", "latest_run_status"}:
+        state[fault.removesuffix("_status")]["status"] = "failed"
+    elif fault == "record_status":
+        latest_record["status"] = "failed"
+    elif fault == "record_trade_date":
+        latest_record["metadata"] = {**latest_record["metadata"], "trade_date": "2026-12-23"}
+    elif fault == "freshness_time":
+        state["source_timestamp_status"] = "invalid"
+    elif fault == "receipt_rejected":
+        receipts[-1].update(raw_count=receipts[-1]["normalized_count"] + 1, rejected_count=1)
     for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {}),
                           ("records", {"source_records": records})):
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -10450,7 +10470,9 @@ def test_r9_finmind_broker_every_batch_needs_its_write(tmp_path: Path, monkeypat
         False, datetime.fromisoformat("2026-12-26T08:28:00+08:00"),
         _preflight_snapshot(day, calendar_day="2026-12-26"), profile=(cid, ds), readback=readback,
         receipts=receipts, source_records=records, active_symbols="2330.TW,2317.TW")
-    if failing_batch is None:
+    if fault:
+        assert proc.returncode != 0 and pf["status"] == "proceed", (proc.stderr, proc.stdout, pf)
+    elif failing_batch is None:
         assert proc.returncode == 0, proc.stderr
         assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
     else:
@@ -10729,3 +10751,38 @@ def test_r14_nested_raw_row_date_must_be_the_stored_session(tmp_path: Path, monk
         now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
     assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
     assert (preflight["status"], preflight["reason"]) == ("proceed", "coverage_incomplete"), preflight
+
+
+@pytest.mark.parametrize("fault", ["partial_rejection", "latest_run_rejected", "bad_contract_id"])
+def test_r15_refused_rows_or_impossible_contracts_are_not_complete(tmp_path: Path, monkeypatch, fault: str) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def tamper_state(connector: dict, receipts: list) -> None:
+        state = connector["freshness"]
+        holders = (receipts[0], state["latest_receipt"], state["latest_run"])
+        if fault == "bad_contract_id":
+            return
+        for holder in holders if fault == "partial_rejection" else holders[2:]:
+            holder.update(raw_count=holder["normalized_count"] + 5, rejected_count=5)
+
+    def tamper(meta: dict, stored: dict) -> None:
+        if fault == "bad_contract_id":
+            for holder in (meta, meta["normalized_row"]):
+                ids = holder.get("snapshot_contract_ids")
+                if ids:
+                    other = next(i for i, value in enumerate(ids) if value != meta["normalized_row"]["contract_id"])
+                    ids[other] = ids[other].rsplit(":", 1)[0] + ":INVALID"
+
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols=",".join(call["job_parameters"]["symbols"]), tamper=tamper, tamper_state=tamper_state)
+    needle = "outside active scope" if fault == "bad_contract_id" else "storage evidence"
+    assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+    assert preflight["status"] == "proceed", preflight

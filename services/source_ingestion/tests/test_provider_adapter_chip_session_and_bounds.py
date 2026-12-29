@@ -424,7 +424,7 @@ def test_ssf_empty_set_refuses_raw_contract_evidence(key, value):
 
 @pytest.mark.parametrize("raw,refused", [
     ({}, True),
-    ({"payload_raw_dates": {"Date": "1151223"}}, False),
+    ({"payload_raw_dates": {"Date": "1151223"}}, True),  # a wrong chain refutes the row despite a raw date
     ({"session_chain": None}, True),  # dated, no raw date, no chain: the readback refuses it too
     ({"session_chain": None, "raw_row": {"Date": "1151223"}}, False),
 ])
@@ -442,3 +442,22 @@ def test_invalid_stored_chain_cannot_anchor_the_next_margin_session(tmp_path, ra
             lookup(cid, date(2026, 12, 23))
     else:
         assert lookup(cid, date(2026, 12, 23))["2330"]["margin_balance"] == 1
+
+
+@pytest.mark.parametrize("acquired,refused", [
+    (None, True), ("2026-11-17T00:00:00Z", True), ("2026-11-17T17:00:00", True), ("2026-11-18T06:00:00Z", False),
+])
+def test_dateless_previous_row_needs_an_acquisition_time_of_its_session(tmp_path, acquired, refused):
+    cid = "tw-official-twse-margin-balances"
+    row = {"symbol": "2330", "date": "2026-11-17", "margin_balance": 1, "ingest_time": acquired,
+           "session_chain": {"connector_id": cid, "session": "2026-11-17", "status": "chain_verified",
+                             "matched_count": 20, "mismatched_count": 0}}
+    part = tmp_path / "normalized/tw_margin_short_balance/date=2026-11-17"
+    part.mkdir(parents=True)
+    (part / "run.jsonl").write_text(json.dumps({"connector_id": cid, "metadata": {"normalized_row": row}}) + "\n")
+    lookup = stored_margin_session_lookup(tmp_path)
+    if refused:
+        with pytest.raises(ChipSessionUndecidable):
+            lookup(cid, date(2026, 11, 17))
+    else:
+        assert lookup(cid, date(2026, 11, 17))["2330"]["margin_balance"] == 1

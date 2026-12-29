@@ -1069,6 +1069,19 @@ def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] 
     return tuple(_merge_nested_raw_row(row) for row in _source_rows(payload))
 
 
+_ROW_CONTAINERS = ("data", "results", "items")
+
+
+def _refuse_envelope_wrappers(envelope: Mapping[str, Any], *, tables: bool = False) -> None:
+    """Choosing one container must not drop another: ``tables`` envelopes hold their rows under table names."""
+    filled = [key for key in _ROW_CONTAINERS if envelope.get(key) not in (None, "", [], {})]
+    wrapped = envelope.get("raw_row") not in (None, "", [], {}) and (tables or bool(filled))
+    if wrapped or len(filled) > (0 if tables else 1):
+        raise SourceEvidenceError(
+            f"official response has ambiguous containers {filled + (['raw_row'] if wrapped else [])}; "
+            "refusing to drop any of them")
+
+
 def _source_rows(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str) -> tuple[dict[str, Any], ...]:
     if isinstance(payload, str):
         if not payload.strip():
@@ -1079,6 +1092,7 @@ def _source_rows(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str)
         except json.JSONDecodeError:
             return _taifex_csv_rows(csv.DictReader(io.StringIO(payload)))
     if isinstance(payload, Mapping):
+        _refuse_envelope_wrappers(payload)
         fields = payload.get("fields")
         data = payload.get("data")
         if isinstance(fields, Sequence) and not isinstance(fields, (str, bytes)) and isinstance(data, list):
@@ -1095,7 +1109,8 @@ def _source_rows(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str)
                 else:
                     raise SourceEvidenceError("official payload contains a non-object row; refusing to drop it")
             return tuple(rows)
-        for key in ("data", "results", "items"):
+        # A filled container wins over an empty one listed before it.
+        for key in sorted(_ROW_CONTAINERS, key=lambda name: not payload.get(name)):
             value = payload.get(key)
             if isinstance(value, list):
                 return _mapping_rows(value)
@@ -3285,6 +3300,7 @@ def taifex_ssf_normalized_rows(
     margins: dict[str, dict[str, Any]] = {}
     margin_contracts_by_underlying: dict[str, set[str]] = {}
     latest_margin_date = ""
+    _refuse_envelope_wrappers(payload, tables=True)
     if "SingleStockFuturesMargining" not in payload or payload.get("SingleStockFuturesMargining") is None:
         raise SourceEvidenceError("SingleStockFuturesMargining: missing table from payload")
     if "DailyMarketReportFut" not in payload or payload.get("DailyMarketReportFut") is None:
@@ -3694,6 +3710,7 @@ def _tx_daily_source_rows(payload: Any) -> tuple[dict[str, Any], ...]:
     envelope: Mapping[str, Any] = {}
     if isinstance(payload, Mapping) and "DailyMarketReportFut" in payload:
         envelope, payload = payload, payload["DailyMarketReportFut"]
+        _refuse_envelope_wrappers(envelope, tables=True)
     rows = tuple(_tx_daily_canonical_row(r) for r in _taifex_text_rows(payload))
     if envelope:
         _refuse_envelope_date_conflict(envelope, {

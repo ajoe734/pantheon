@@ -731,6 +731,10 @@ def aggregate_branch_rows(raw: bytes, *, expected_trade_date: str | None = None)
         raise FinMindFetchError(f"whole-day parquet lacks required columns: {sorted(names)[:12]}")
     if table.num_rows == 0:
         return []
+    if "raw_row" in names:  # aggregation drops the column, so its errors and identity are judged first
+        for row in table.filter(pc.is_valid(table["raw_row"])).to_pylist():
+            if validate_broker_row_identity(row, expected_trade_date=expected_day) is None:
+                raise FinMindFetchError(f"whole-day parquet contains invalid/conflicting nested row: {row!r}")
     date_cols = [c for c in ("date", "mdate", "trade_date", "Date") if c in names]
     sym_cols = [c for c in ("stock_id", "data_id", "symbol", "stock_code") if c in names]
     all_parsed_dates: set[str] = set()

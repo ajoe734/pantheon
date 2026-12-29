@@ -3796,3 +3796,22 @@ def test_r10_single_session_taifex_response_cannot_mix_days(connector_id, mixed)
             _r10_fetch(connector_id, rows)
     else:
         assert {r.metadata["date"] for r in _r10_fetch(connector_id, rows)} == {"2026-12-24"}
+
+
+@pytest.mark.parametrize("extra", [
+    {"results": [{"Code": "2317", "Date": "1151223"}]},
+    {"items": [{"Code": "2317", "Date": "1151223"}]},
+    {"raw_row": {"Date": "20261223"}},
+])
+def test_response_envelope_never_drops_a_second_container(extra):
+    from services.source_ingestion.connectors import taiwan_official as to
+
+    data = [{"Code": "2330", "Date": "1151224"}]
+    assert len(to._rows_from_payload({"data": data, "results": []})) == 1
+    assert len(to._rows_from_payload({"data": [], "results": data})) == 1
+    with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
+        to._rows_from_payload({"data": data, **extra})
+    with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
+        to._tx_daily_source_rows({"DailyMarketReportFut": [], **extra})
+    with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
+        to.taifex_ssf_normalized_rows({"DailyMarketReportFut": [], **extra})

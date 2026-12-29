@@ -1131,7 +1131,8 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
         return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
     if not(obs and len(cids)==rcnt and c and c in obs):return e(f"u={c!r} obs={sorted(obs)} cids={len(cids)} r={rcnt}")
     parts=[x.split(":") for x in cids]
-    if any(len(p)!=3 or p[0]!="ssf" or not p[1] or not p[2] for p in parts):return e("bad cids")
+    from .connectors.taiwan_official import _SSF_CONTRACT_CODE, _SSF_CONTRACT_MONTH
+    if any(len(p)!=3 or p[0]!="ssf" or not _SSF_CONTRACT_CODE.match(p[1]) or not _SSF_CONTRACT_MONTH.match(p[2]) or not 1<=int(p[2][4:])<=12 for p in parts):return e("bad cids")
     c_cts={p[1] for p in parts}
     if len(obs)>len(c_cts):return e(f"obs={len(obs)}>ct={len(c_cts)}")
     id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}|{f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
@@ -1245,6 +1246,14 @@ def _keyed_receipt_error(refs, dataset, run_id, day, count, content):
     return None
 
 
+def _refused_rows_error(label, state, count):
+    """A run that refused rows, or whose row counts disagree with what it stored, is not complete."""
+    if state.get("rejected_count") not in (None, 0) or state.get("raw_count") not in (None, count):
+        return (f"{label} raw_count={state.get('raw_count')!r} rejected_count={state.get('rejected_count')!r} "
+                f"contradict {count!r} stored rows")
+    return None
+
+
 def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None,
                                freshness=None, record=None):
     # What the run really stored: its own successful receipts, the keyed writer's proof and run/partition/date/count
@@ -1272,6 +1281,9 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         if manifest.get("ingest_run_id") != run_id or receipt.get("normalized_count") != count:
             return e(f"manifest run={manifest.get('ingest_run_id')!r} receipt count="
                      f"{receipt.get('normalized_count')!r} != {count!r}")
+        problem = _refused_rows_error("receipt", receipt, count)
+        if problem:
+            return e(problem)
     if record is not None and record.get("status") not in (None, "", "normalized", "valid"):
         return e(f"latest_source_record status={record.get('status')!r}")
     if freshness is not None:
@@ -1286,14 +1298,26 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             return e(f"latest_receipt {latest.get('ingest_run_id')!r}/{latest.get('status')!r}/"
                      f"{latest.get('normalized_count')!r}/{latest.get('source_timestamp_status')!r} "
                      "is not this successful run")
+        problem = _refused_rows_error("latest_receipt", latest, count)
+        if problem:
+            return e(problem)
     run = latest_run if isinstance(latest_run, dict) else {}
     if run.get("ingest_run_id") != run_id or run.get("normalized_count") != count or run.get("status") != "completed":
         return e(f"latest_run {run.get('ingest_run_id')!r}/{run.get('normalized_count')!r}/{run.get('status')!r} disagrees")
+    problem = _refused_rows_error("latest_run", run, count)
+    if problem:
+        return e(problem)
     meta = metadata if isinstance(metadata, dict) else {}
     row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
     if any(x.get("source_ingest_run_id") not in (None, run_id) for x in (meta, row)):
         return e("record names another source_ingest_run_id")
     day = str(session)[:10]
+    if connector_id == "tw-finmind-broker-daily-report":
+        provenance = record.get("provenance") if isinstance(record, dict) else None
+        stated = {str(x.get(k) or "").strip()[:10] for x in (meta, row, provenance) if isinstance(x, dict)
+                  for k in ("date", "trade_date")} - {"", day}
+        if stated:
+            return e(f"record trade dates {sorted(stated)!r} are not session {day}")
     mode = keyed_datasets_write_mode()
     if mode != "run_files" and dataset in KEYED_DATASETS:
         content: dict[tuple, tuple] = {}
@@ -1536,6 +1560,27 @@ def _has_margin_store(root: str | Path | None) -> bool:
     return (base / "normalized" / MARGIN_DATASET).is_dir() or bool(keyed is not None and keyed.partitions())
 
 
+def dateless_acquisition_error(connector_id: str, acquired: Sequence[Any], day: date,
+                               is_session_day: Callable[[date], bool] | None = governed_chip_session_day) -> str | None:
+    """Why the acquisition times of a row without a provider date do not prove it belongs to session ``day``."""
+    stated = [str(value).strip() for value in acquired if str(value or "").strip()]
+    if not stated:
+        return f"date {day.isoformat()!r} is missing acquisition time"
+    for text in stated:
+        try:
+            at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if at.utcoffset() is None:
+                raise ValueError("naive")
+            rebuilding = is_dateless_chip_rebuild_window(connector_id, at, is_session_day=is_session_day)
+            published = None if rebuilding else latest_published_chip_session(
+                connector_id, at, is_session_day=is_session_day)
+        except ValueError:
+            published = None
+        if published != day:
+            return f"date {day.isoformat()!r} mismatches acquisition time {text!r}"
+    return None
+
+
 def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[str, date], dict[str, dict[str, Any]] | None]:
     """Bounded read of one connector's stored margin rows for one session.
 
@@ -1572,9 +1617,11 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
             day = session.isoformat()
             problem = _raw_session_error(nrow, meta, day)
             chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
-            if problem and not (
-                    chains and problem.startswith("raw provider dates []")
-                    and not any(margin_session_chain_error(c, connector_id, day) for c in chains)):
+            if problem and chains and problem.startswith("raw provider dates []"):
+                problem = dateless_acquisition_error(
+                    connector_id, [meta.get("ingest_time"), nrow.get("ingest_time")], session)
+            # A wrong chain refutes the row even when a raw date is present.
+            if problem or any(margin_session_chain_error(c, connector_id, day) for c in chains):
                 unproven.add(symbol)
                 continue
             out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}

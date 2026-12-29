@@ -264,6 +264,22 @@ def _broker_holders(value: Any) -> list[Mapping[str, Any]]:
     return holders
 
 
+def _broker_wrapper_clean(value: Any) -> bool:
+    """A ``raw_row`` level only restates identity or provider row fields: no error and no row container."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    status, msg = value.get("status"), str(value.get("msg") or "").strip().lower()
+    if status not in (None, "") and str(status).strip() not in ("200", "201"):
+        return False
+    if msg not in ("", "success") or value.get("error") or value.get("errors"):
+        return False
+    if any(value.get(name) is not None for name in ("data", "results", "items")):
+        return False
+    return _broker_wrapper_clean(value.get("raw_row"))
+
+
 def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:
     """True when a date or stock code stated above the broker rows contradicts the request or a row."""
     if not isinstance(payload, Mapping):
@@ -320,7 +336,10 @@ def broker_payload_rows(payload: Mapping[str, Any]) -> tuple[Mapping[str, Any], 
             elif key == "msg":
                 if str(value).strip().lower() != "success":
                     found.append(None)
-            elif key not in _BROKER_DATE_KEYS + _BROKER_SYMBOL_KEYS + ("raw_row",):
+            elif key == "raw_row":
+                if not _broker_wrapper_clean(value):
+                    found.append(None)
+            elif key not in _BROKER_DATE_KEYS + _BROKER_SYMBOL_KEYS:
                 found.append(None)
 
     walk(payload, True)
@@ -339,7 +358,7 @@ def validate_broker_row_identity(
     expected_trade_date: str | None = None,
 ) -> tuple[str, str] | None:
     """Validate strict date, date-alias consistency, and symbol match for one broker row."""
-    if not isinstance(row, Mapping):
+    if not isinstance(row, Mapping) or not _broker_wrapper_clean(row.get("raw_row")):
         return None
     holders = _broker_holders(row)
     parsed_dates: set[str] = set()
