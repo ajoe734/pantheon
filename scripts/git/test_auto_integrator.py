@@ -8690,5 +8690,401 @@ class MakeIntegratorTagLookupTests(unittest.TestCase):
         self.assertEqual(result.status, "api_error")
 
 
+class DispatchedFullCiFailureTests(unittest.TestCase):
+    """A dispatched full CI failure never joins the PR rollup (PR #9399)."""
+
+    REPO = "ajoe734/pantheon"
+    BRANCH = "task/ABC-001"
+    RUN_ID = 52053256628
+    CONFIG = {
+        "review_gate": {"github_review_bridge_required": True},
+        "branch_workflow": {
+            "task_pr": {
+                "required_status_checks": [
+                    "Commit trailers",
+                    "Runtime mirror guard",
+                    "Smoke acceptance",
+                    "Service suites",
+                    "Pantheon canonical review gate",
+                ]
+            }
+        },
+    }
+
+    @staticmethod
+    def _pr() -> dict[str, Any]:
+        pr = green_pr(number=44)
+        pr["mergeStateStatus"] = "BLOCKED"
+        pr["statusCheckRollup"] = [
+            {"name": name, "conclusion": "SUCCESS", "status": "COMPLETED"}
+            for name in (
+                "Publish canonical review status",
+                "Commit trailers",
+                "Runtime mirror guard",
+                "PR fast checks",
+            )
+        ] + [{"context": "Pantheon canonical review gate", "state": "SUCCESS"}]
+        return pr
+
+    def _run(self, **changes: Any) -> dict[str, Any]:
+        repo = {"full_name": self.REPO}
+        return {
+            "id": self.RUN_ID,
+            "run_attempt": 1,
+            "run_started_at": "2026-12-27T03:53:28Z",
+            "event": "workflow_dispatch",
+            "path": ".github/workflows/branch-ci.yml",
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": self.BRANCH,
+            "display_title": f"Branch CI Gate PR#44 {APPROVED_HEAD}",
+            "repository": repo,
+            "head_repository": repo,
+            "pull_requests": [
+                {
+                    "number": 44,
+                    "head": {"sha": APPROVED_HEAD, "ref": self.BRANCH},
+                    "base": {"ref": "dev"},
+                }
+            ],
+            **changes,
+        }
+
+    @classmethod
+    def _jobs(cls, **conclusions: str) -> list[dict[str, Any]]:
+        results = {
+            "Pin dispatch merge base": "success",
+            "Smoke acceptance": "success",
+            "Test sweep (shard 1)": "failure",
+            "Service suites": "failure",
+            **conclusions,
+        }
+        steps = {
+            "Pin dispatch merge base": "Validate PR and pin merge base",
+            "Service suites": "Require every leg to succeed",
+        }
+        return [
+            {
+                "id": 160982179274 + index,
+                "name": name,
+                "status": "completed",
+                "conclusion": conclusion,
+                "head_sha": APPROVED_HEAD,
+                "run_id": cls.RUN_ID,
+                "run_attempt": 1,
+                "steps": [
+                    {
+                        "name": steps.get(name, "Prepare merged PR tree"),
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                ],
+            }
+            for index, (name, conclusion) in enumerate(results.items())
+        ]
+
+    def _runner(
+        self,
+        runs: Any = None,
+        jobs: Any = None,
+        *,
+        pr: Mapping[str, Any] | None = None,
+    ) -> FakeRunner:
+        runs = [self._run()] if runs is None else runs
+        jobs = self._jobs() if jobs is None else jobs
+        runs_path = (
+            f"repos/{self.REPO}/actions/workflows/branch-ci.yml/runs"
+            f"?head_sha={APPROVED_HEAD}&per_page=100"
+        )
+        jobs_path = f"repos/{self.REPO}/actions/runs/{self.RUN_ID}/attempts/"
+
+        class Runner(FakeRunner):
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                endpoint = command[-1]
+                if endpoint == runs_path:
+                    body = runs if isinstance(runs, dict) else {
+                        "total_count": len(runs),
+                        "workflow_runs": runs,
+                    }
+                elif endpoint.startswith(jobs_path):
+                    body = jobs if isinstance(jobs, dict) else {
+                        "total_count": len(jobs),
+                        "jobs": jobs,
+                    }
+                else:
+                    return super().run(args, **kwargs)
+                self.commands.append(command)
+                return completed(command, stdout=json.dumps(body))
+
+        return Runner(pr=pr or self._pr())
+
+    def _integrate(self, runner: FakeRunner, status_root: Path, **kwargs: Any):
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch=self.BRANCH,
+            repository_slug=self.REPO,
+            raw_task={
+                "generation": 1,
+                "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD},
+            },
+        )
+        return auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(
+                status_identity_sha256="d" * 64,
+                command_runtime_sha="b" * 40,
+            ),
+            runner,
+            status_root=status_root,
+            execute=True,
+            gate=approved_gate(),
+            config=self.CONFIG,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _requests(status_root: Path) -> list[Path]:
+        return list((status_root / auto_integrator.UNBLOCK_REQUEST_INBOX).glob("*.json"))
+
+    @staticmethod
+    def _actions_queries(runner: FakeRunner) -> list[str]:
+        return [c[-1] for c in runner.commands if "/actions/" in c[-1]]
+
+    def _assert_no_write(self, runner: FakeRunner) -> None:
+        self.assertEqual(runner.dispatches, [])
+        self.assertFalse(any("/merge" in arg for c in runner.commands for arg in c))
+        self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner.commands))
+
+    def test_proven_failure_returns_the_source_once_across_replays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            for _ in range(3):
+                runner = self._runner()
+                results.append(self._integrate(runner, Path(tmp)))
+                self._assert_no_write(runner)
+                self.assertEqual(len(self._actions_queries(runner)), 2)
+            requests = self._requests(Path(tmp))
+            self.assertEqual(len(requests), 1)
+            request = json.loads(requests[0].read_text(encoding="utf-8"))
+        self.assertEqual({r.action for r in results}, {"blocked"})
+        self.assertEqual(len({r.unblock_task_id for r in results}), 1)
+        self.assertEqual(request["reason"], "ci-red")
+        self.assertEqual(request["head_sha"], APPROVED_HEAD)
+        self.assertIn(f"{self.RUN_ID}/1 failed required Service suites", request["detail"])
+        self.assertIn("Test sweep (shard 1)", request["detail"])
+
+    def test_unproven_evidence_keeps_waiting(self) -> None:
+        other = "f" * 40
+        newer = {"id": self.RUN_ID + 1, "run_started_at": "2026-12-27T05:00:00Z"}
+        foreign = {"full_name": "someone/pantheon"}
+        bound = self._run()["pull_requests"][0]
+
+        def one(**changes: Any) -> dict[str, Any]:
+            return {"runs": [self._run(**changes)]}
+
+        def after(**changes: Any) -> dict[str, Any]:
+            return {"runs": [self._run(), self._run(**newer, **changes)]}
+
+        def job(name: str, **changes: Any) -> dict[str, Any]:
+            return {
+                "jobs": [
+                    {**j, **changes} if j["name"] == name else j for j in self._jobs()
+                ]
+            }
+
+        def step(name: str, conclusion: str, **changes: Any) -> dict[str, Any]:
+            steps = next(j for j in self._jobs() if j["name"] == name)["steps"]
+            return job(name, steps=[{**steps[0], "conclusion": conclusion, **changes}])
+
+        def unknown_leg(name: str) -> dict[str, Any]:
+            jobs = self._jobs(**{"Test sweep (shard 1)": "skipped", name: "failure"})
+            return {"jobs": jobs}
+
+        cases = {
+            "missing run": {"runs": []},
+            "other head": one(head_sha=other),
+            "other PR title": one(display_title=f"Branch CI Gate PR#45 {APPROVED_HEAD}"),
+            "other head title": one(display_title=f"Branch CI Gate PR#44 {other}"),
+            "other PR binding": one(pull_requests=[{**bound, "number": 45}]),
+            "no PR binding": one(pull_requests=[]),
+            "contradicting PR branch": one(
+                pull_requests=[
+                    {**bound, "head": {**bound["head"], "ref": "task/OTHER"}}
+                ]
+            ),
+            "other PR base": one(pull_requests=[{**bound, "base": {"ref": "master"}}]),
+            "jobs of an earlier attempt": one(run_attempt=2),
+            "job of other run": job("Service suites", run_id=self.RUN_ID + 1),
+            "job still running": job(
+                "Smoke acceptance", status="in_progress", conclusion=None
+            ),
+            "duplicate required job": {
+                "jobs": self._jobs()
+                + [{**self._jobs()[-1], "id": 1, "conclusion": "success"}]
+            },
+            "pin step skipped": step("Pin dispatch merge base", "skipped"),
+            "pin step running": step(
+                "Pin dispatch merge base", "success", status="in_progress"
+            ),
+            "leg tree step running": step(
+                "Test sweep (shard 1)", "success", status="in_progress"
+            ),
+            "leg and aggregate share a job id": job(
+                "Service suites", id=self._jobs()[2]["id"]
+            ),
+            "unknown leg with a known prefix": unknown_leg(
+                "Research suite experimental"
+            ),
+            "shard outside the matrix": unknown_leg("Test sweep (shard 99)"),
+            "leg tree not prepared": step("Test sweep (shard 1)", "failure"),
+            "leg without steps": job("Test sweep (shard 1)", steps=[]),
+            "aggregate without failed leg": {
+                "jobs": self._jobs(**{"Test sweep (shard 1)": "success"})
+            },
+            "two PR bindings": one(pull_requests=[bound, {**bound, "number": 45}]),
+            "other repository": one(repository=foreign),
+            "fork head": one(head_repository=foreign),
+            "other branch": one(head_branch="task/OTHER"),
+            "other workflow": one(path=".github/workflows/other.yml"),
+            "not a dispatch": one(event="pull_request"),
+            "running": one(status="in_progress", conclusion=None),
+            "rerun attempt running": one(run_attempt=2, status="queued", conclusion=None),
+            "rerun attempt passed": one(run_attempt=2, conclusion="success"),
+            "cancelled": one(conclusion="cancelled"),
+            "stale failure, newer success": after(conclusion="success"),
+            "newer run running": after(status="in_progress", conclusion=None),
+            "tied start": {"runs": [self._run(), self._run(id=self.RUN_ID + 1)]},
+            "runs truncated": {"runs": {"total_count": 2, "workflow_runs": [self._run()]}},
+            "runs malformed": {"runs": {"total_count": 1}},
+            "jobs truncated": {"jobs": {"total_count": 9, "jobs": self._jobs()}},
+            "jobs malformed": {"jobs": {"total_count": 0}},
+            "merge tree unproven": {"jobs": self._jobs(**{"Pin dispatch merge base": "failure"})},
+            "only optional job failed": {"jobs": self._jobs(**{"Service suites": "success"})},
+            "required job cancelled": {"jobs": self._jobs(**{"Service suites": "cancelled"})},
+            "job of other head": {"jobs": [{**j, "head_sha": other} for j in self._jobs()]},
+            "all success": {
+                "runs": [self._run(conclusion="success")],
+                "jobs": self._jobs(**{"Service suites": "success", "Test sweep (shard 1)": "success"}),
+            },
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(**kwargs)
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "waiting", result.detail)
+                self.assertIn("checks are pending", result.detail)
+                self.assertIsNone(result.unblock_task_id)
+                self.assertEqual(self._requests(Path(tmp)), [])
+                self._assert_no_write(runner)
+
+    def test_each_required_job_is_judged_on_its_own_evidence(self) -> None:
+        skipped = {
+            "Smoke acceptance": "skipped",
+            "Test sweep (shard 1)": "skipped",
+        }
+        unprepared_shard = self._jobs(**{"Smoke acceptance": "failure"})
+        unprepared_shard[2]["steps"][0]["conclusion"] = "failure"
+        second_shard = self._jobs(**{"Test sweep (shard 2)": "failure"})
+        second_shard[-1]["steps"][0]["conclusion"] = "failure"
+        cases = {
+            name: (name, self._jobs(**skipped, **{name: "failure"}))
+            for name in ("Runtime mirror guard", "Commit trailers")
+        }
+        cases["smoke beside unprepared shard"] = ("Smoke acceptance", unprepared_shard)
+        cases["one proven shard of two"] = ("Service suites", second_shard)
+        for label, (failed, jobs) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                for _ in range(2):
+                    runner = self._runner(jobs=jobs)
+                    result = self._integrate(runner, Path(tmp))
+                    self.assertEqual(result.action, "blocked", result.detail)
+                    self.assertIn(f"failed required {failed} (job ", result.detail)
+                    self._assert_no_write(runner)
+                self.assertEqual(len(self._requests(Path(tmp))), 1)
+
+    def test_query_error_waits_as_unknown(self) -> None:
+        runner = self._runner()
+        healthy = runner.run
+
+        def run(args: Sequence[str], **kwargs: Any):
+            if "/actions/workflows/" in str(args[-1]):
+                raise auto_integrator.CommandFailure(args, 1, "HTTP 502 Bad Gateway")
+            return healthy(args, **kwargs)
+
+        runner.run = run
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(self._requests(Path(tmp)), [])
+        self.assertEqual(result.action, "waiting")
+        self.assertIn("state is unknown", result.detail)
+
+    def test_superseded_running_check_is_not_returned(self) -> None:
+        pr = self._pr()
+        for start, state in (("03:00", "IN_PROGRESS"), ("04:00", "COMPLETED")):
+            pr["statusCheckRollup"].append(
+                {
+                    "__typename": "CheckRun",
+                    "workflowName": "PR Fast CI",
+                    "name": "Commit trailers",
+                    "status": state,
+                    "conclusion": "SUCCESS" if state == "COMPLETED" else "",
+                    "startedAt": f"2026-12-27T{start}:00Z",
+                    "detailsUrl": "https://github.com/x/y/actions/runs/7/job/1",
+                }
+            )
+        pr["statusCheckRollup"] = [
+            item
+            for item in pr["statusCheckRollup"]
+            if "__typename" in item or item.get("name") != "Commit trailers"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(pr=pr)
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "waiting", result.detail)
+            self.assertEqual(self._requests(Path(tmp)), [])
+        self.assertEqual(self._actions_queries(runner), [])
+        self._assert_no_write(runner)
+
+    def test_reported_unfinished_check_spends_no_query(self) -> None:
+        for name in ("Service suites (misc)", "Service suites"):
+            pr = self._pr()
+            pr["statusCheckRollup"].append({"name": name, "status": "IN_PROGRESS"})
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(pr=pr)
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "waiting", result.detail)
+                self.assertEqual(self._actions_queries(runner), [])
+
+    def test_unchanged_cache_hit_spends_no_query(self) -> None:
+        pr = self._pr()
+        pr["url"] = f"https://github.com/{self.REPO}/pull/44"
+        cache = auto_integrator.PrObservationCache()
+        queries = []
+        for _ in range(2):
+            runner = self._runner(runs=[], pr=pr)
+            healthy = runner.run
+
+            def run(args: Sequence[str], healthy=healthy, runner=runner, **kwargs: Any):
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "api", "-i"]:
+                    runner.commands.append(command)
+                    if "-H" in command:
+                        return completed(command, stdout="HTTP/2.0 304 Not Modified\n\n", returncode=1)
+                    return GitHubApiQuotaBudgetTests._rest_response_for_pr(command, pr)
+                return healthy(args, **kwargs)
+
+            runner.run = run
+            with tempfile.TemporaryDirectory() as tmp:
+                result = self._integrate(runner, Path(tmp), observation_cache=cache)
+            self.assertEqual(result.action, "waiting", result.detail)
+            queries.append(len(self._actions_queries(runner)))
+        self.assertEqual(queries, [1, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
