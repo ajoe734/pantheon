@@ -6970,8 +6970,12 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
+_ReassignmentAuditCache = dict[str, list[tuple[datetime, dict[str, Any]]]]
+
+
 def reject_stale_reviewer_trailer_at_handoff(
-    task: Mapping[str, Any], binding: Mapping[str, Any]
+    task: Mapping[str, Any], binding: Mapping[str, Any],
+    *, audit_cache: _ReassignmentAuditCache | None = None,
 ) -> None:
     """Refuse a delivered head whose Reviewer trailer names a replaced reviewer.
 
@@ -7004,6 +7008,9 @@ def reject_stale_reviewer_trailer_at_handoff(
         audited = _audited_reassignment_events(
             task_id, source="handoff reviewer trailer admission", unavailable_message=""
         )
+        # Only a complete read can supply evidence for the separate owner walk.
+        if audit_cache is not None:
+            audit_cache[task_id] = audited
         _walk_audited_role_chain(
             audited,
             role="reviewer",
@@ -7191,7 +7198,8 @@ def reviewer_authored_head_message(
 
 
 def reject_owner_trailer_mismatch_at_handoff(
-    task: Mapping[str, Any], binding: Mapping[str, Any]
+    task: Mapping[str, Any], binding: Mapping[str, Any],
+    *, audit_cache: _ReassignmentAuditCache | None = None,
 ) -> None:
     """Refuse a delivered head whose task commits name an agent other than the owner.
 
@@ -7208,7 +7216,8 @@ def reject_owner_trailer_mismatch_at_handoff(
     if not owner:
         return
     # The handoff holds the task lock. Reuse this task's audit for each commit.
-    audit_cache: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
+    if audit_cache is None:
+        audit_cache = {}
     for sha, found, commit_ts in _task_commit_agents(task_id, binding, trailers_only=True):
         if canonical_agent_name(found) == owner:
             continue
@@ -7254,8 +7263,10 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         or not str(manifest.get("path") or "").strip()
     ):
         raise SystemExit(f"{task_id} review admission returned no evidence manifest identity")
-    reject_stale_reviewer_trailer_at_handoff(task, binding)
-    reject_owner_trailer_mismatch_at_handoff(task, binding)
+    # Share validated events only within this locked handoff, never role decisions.
+    audit_cache: _ReassignmentAuditCache = {}
+    reject_stale_reviewer_trailer_at_handoff(task, binding, audit_cache=audit_cache)
+    reject_owner_trailer_mismatch_at_handoff(task, binding, audit_cache=audit_cache)
     conflict = reviewer_authored_head_message(
         {**task, "status": "review", DELIVERY_BINDING_KEY: binding}, to_agent
     )
@@ -7541,6 +7552,16 @@ def _activity_events_across_sources(
             yield event
 
 
+def _assignment_audit_events(
+    *, source: str, unavailable_message: str,
+) -> Generator[dict[str, Any], None, None]:
+    """Translate source failures during iteration without retaining past events."""
+    try:
+        yield from _activity_events_across_sources(LOG_FILE, source=source)
+    except (FileNotFoundError, RuntimeError) as exc:
+        raise SystemExit(unavailable_message) from exc
+
+
 def _audited_reassignment_events(
     task_id: str,
     *,
@@ -7563,13 +7584,8 @@ def _audited_reassignment_events(
     `done`.
     """
 
-    try:
-        events = list(_activity_events_across_sources(LOG_FILE, source=source))
-    except (FileNotFoundError, RuntimeError) as exc:
-        raise SystemExit(unavailable_message) from exc
-
     audited: list[tuple[datetime, dict[str, Any]]] = []
-    for event in events:
+    for event in _assignment_audit_events(source=source, unavailable_message=unavailable_message):
         validated = task_machine.validate_assignment_activity_event(event)
         if validated is None or validated.task_id != task_id or not validated.old_owner:
             continue
@@ -7776,7 +7792,7 @@ def _verified_done_owner_reassignment(
     commit_owner: str,
     current_owner: str,
     commit_timestamp: str,
-    audit_cache: dict[str, list[tuple[datetime, dict[str, Any]]]] | None = None,
+    audit_cache: _ReassignmentAuditCache | None = None,
 ) -> dict[str, Any]:
     """Prove that canonical audited reassignments explain owner drift at done.
 
@@ -7942,13 +7958,8 @@ def _audited_initial_reviewer_assignment(
     digest before being trusted.
     """
 
-    try:
-        events = list(_activity_events_across_sources(LOG_FILE, source=source))
-    except (FileNotFoundError, RuntimeError) as exc:
-        raise SystemExit(unavailable_message) from exc
-
-    candidates: list[tuple[datetime, dict[str, Any]]] = []
-    for event in events:
+    first: tuple[datetime, dict[str, Any]] | None = None
+    for event in _assignment_audit_events(source=source, unavailable_message=unavailable_message):
         if (
             event.get("type") != "assign"
             or str(event.get("task_id") or "").strip() != task_id
@@ -7965,9 +7976,10 @@ def _audited_initial_reviewer_assignment(
         event_timestamp = _parse_utc_timestamp(event.get("ts"))
         if event_timestamp is None:
             continue
-        candidates.append((event_timestamp, {**event, "new_reviewer": new_reviewer}))
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0] if candidates else None
+        # Preserve the stable sort's first-in-source tie break and check the entire tail.
+        if first is None or event_timestamp < first[0]:
+            first = (event_timestamp, {**event, "new_reviewer": new_reviewer})
+    return first
 
 
 def _verified_done_reviewer_reassignment(

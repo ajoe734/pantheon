@@ -26,8 +26,9 @@ TEST_JOBS_AFTER_GATES = {
 TEST_JOBS_WITHOUT_GATES = {"packaging", "test-inventory-guard"}
 # Smoke always starts (the reader guard must run on every pull request); on a
 # docs-only answer only these of its steps run.
-SMOKE_DOCS_ONLY_STEPS = ["actions/checkout@v6", "actions/setup-python@v6", "Classify docs-only change",
-                         "Install test dependencies", "Build-input reader inventory guard"]
+SMOKE_DOCS_ONLY_STEPS = ["actions/checkout@v6", "Prepare merged PR tree", "actions/setup-python@v6",
+                         "Classify docs-only change", "Install test dependencies",
+                         "Build-input reader inventory guard"]
 # Gated on steps.boundary outputs, which are empty when that step is skipped.
 SMOKE_BOUNDARY_STEPS = {"Run tooling smoke gate", "Run tooling integration-authority gate",
                         "Run delivery diagnostics and exit-status regressions"}
@@ -250,35 +251,42 @@ def branch_jobs() -> dict:
 
 def test_every_branch_ci_job_is_classified(branch_jobs):
     assert set(branch_jobs) == (REQUIRED_UNGUARDED | TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES
-                                | {"docs-only", "service-suites", "smoke"})
+                                | {"prepare-merge", "persona-owner-contract", "docs-only", "service-suites", "smoke",
+                                   "publish-dispatch-status"})
 
 
 def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
+    pin = branch_jobs["prepare-merge"]
+    assert "if" not in pin and "needs" not in pin
     for job in REQUIRED_UNGUARDED:
-        assert "if" not in branch_jobs[job] and "needs" not in branch_jobs[job]
+        assert "if" not in branch_jobs[job] and branch_jobs[job]["needs"] == ["prepare-merge"]
 
 
 def test_classifier_job_runs_only_for_pull_requests(branch_jobs):
     job = branch_jobs["docs-only"]
-    assert job["if"] == "github.event_name == 'pull_request'"
+    assert job["if"] == "github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')"
     assert job["outputs"]["docs_only"] == "${{ steps.classify.outputs.docs_only }}"
     run = next(s for s in job["steps"] if s.get("id") == "classify")["run"]
     assert "scripts/ci_docs_only_change.py" in run and '--github-output "$GITHUB_OUTPUT"' in run
+    assert 'EVENT="pull_request"' in run and 'PR_HEAD_SHA="$EXPECTED_HEAD_SHA"' in run
 
 
 @pytest.mark.parametrize("job", sorted(TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES))
 def test_test_jobs_skip_only_on_a_docs_only_answer(branch_jobs, job):
     spec = branch_jobs[job]
+    assert "prepare-merge" in spec["needs"]
     assert "docs-only" in spec["needs"]
     gates = sorted(REQUIRED_UNGUARDED) if job in TEST_JOBS_AFTER_GATES else []
-    assert sorted(n for n in spec["needs"] if n != "docs-only") == gates
-    passed = {"trailers": "success", "generated-files": "success"}
+    assert sorted(n for n in spec["needs"] if n not in {"prepare-merge", "docs-only"}) == gates
+    passed = {"prepare-merge": "success", "trailers": "success", "generated-files": "success"}
     for classifier in ("success", "skipped", "failure"):
         results = dict(passed, **{"docs-only": classifier})
         # an empty output (push, skipped or failed classifier) runs the job
         assert evaluate(spec["if"], results, "") is True
         assert evaluate(spec["if"], results, "false") is True
     assert evaluate(spec["if"], dict(passed, **{"docs-only": "success"}), "true") is False
+    # Failed prepare-merge blocks downstream test jobs so mismatched trees never run.
+    assert evaluate(spec["if"], dict(passed, **{"prepare-merge": "failure", "docs-only": "success"}), "false") is False
     for gate in gates:  # unchanged: a failed gate still skips the tests
         assert evaluate(spec["if"], dict(passed, **{gate: "failure", "docs-only": "success"}),
                         "false") is False
@@ -302,7 +310,7 @@ def test_smoke_starts_on_every_pull_request_so_the_reader_guard_runs(branch_jobs
     from scripts.test_auto_deploy_dev_pair import _reader_guard_placement_errors
 
     smoke = branch_jobs["smoke"]
-    assert "if" not in smoke and smoke["needs"] == ["trailers", "generated-files"]
+    assert "if" not in smoke and smoke["needs"] == ["prepare-merge", "trailers", "generated-files"]
     assert _reader_guard_placement_errors(load_workflow(BRANCH_CI)) == []
 
 
@@ -355,7 +363,7 @@ def run_aggregator(branch_jobs, leg_results: str, docs_only: str) -> int:
 def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
     spec = branch_jobs["service-suites"]
     assert spec["if"] == "${{ always() }}"
-    legs = set(spec["needs"]) - {"docs-only"}
+    legs = set(spec["needs"]) - {"docs-only", "prepare-merge", "persona-owner-contract"}
     leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]
     assert {f"${{{{ needs.{leg}.result }}}}" for leg in legs} <= set(re.findall(r"\$\{\{[^}]+\}\}", leg_expr))
     assert "needs.*" not in leg_expr and "docs-only.result" not in leg_expr
@@ -364,6 +372,9 @@ def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
     assert run_aggregator(branch_jobs, " ".join(success), "") == 0
     assert run_aggregator(branch_jobs, " ".join(skipped), "true") == 0
     assert run_aggregator(branch_jobs, " ".join(["success", *skipped[1:]]), "true") == 0
+    # Counterexample: skipped legs on a non-docs-only PR dispatch (or push) must fail.
+    assert run_aggregator(branch_jobs, " ".join(skipped), "false") == 1
+    assert run_aggregator(branch_jobs, " ".join(skipped), "") == 1
     for bad in ("failure", "cancelled"):
         assert run_aggregator(branch_jobs, " ".join([bad, *skipped[1:]]), "true") == 1
     for answer in ("", "false", "true"):
@@ -376,7 +387,7 @@ def test_dev_pull_requests_run_the_same_jobs_as_dev_pushes(branch_jobs, job):
     """CI-DEV-PR-SAME-JOB-SET-20261212: the condition reads no event or base branch."""
     condition = branch_jobs[job]["if"]
     assert "github." not in condition
-    passed = {"trailers": "success", "generated-files": "success", "docs-only": "success"}
+    passed = {"prepare-merge": "success", "trailers": "success", "generated-files": "success", "docs-only": "success"}
     assert evaluate(condition, passed, "false") is True  # non docs-only dev pull request
     assert evaluate(condition, passed, "true") is False  # docs-only dev pull request
 
@@ -389,7 +400,7 @@ def test_service_suites_fails_when_any_required_leg_does_not_succeed(branch_jobs
     assert leg in spec["needs"]
     leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]
     names = re.findall(r"needs\.([\w-]+)\.result", leg_expr)
-    assert sorted(names) == sorted(set(spec["needs"]) - {"docs-only"})
+    assert sorted(names) == sorted(set(spec["needs"]) - {"docs-only", "prepare-merge", "persona-owner-contract"})
     results = " ".join(result if name == leg else "success" for name in names)
     assert run_aggregator(branch_jobs, results, docs_only) == 1
     assert run_aggregator(branch_jobs, " ".join("success" for _ in names), docs_only) == 0
@@ -403,3 +414,240 @@ def test_stage0_baseline_skips_only_on_a_docs_only_answer():
     assert "scripts/ci_docs_only_change.py" in step["run"]
     assert "--event \"$EVENT\"" in step["run"]
     assert jobs["baseline"]["if"].endswith("&& needs.discover.outputs.docs_only != 'true' }}")
+
+
+def test_prepare_merge_failure_fails_service_suites_and_blocks_old_workflow_green(branch_jobs):
+    docs_job = branch_jobs["docs-only"]
+    assert "prepare-merge" in docs_job["needs"]
+    assert "always()" not in docs_job.get("if", "")
+
+    service_legs = sorted(set(branch_jobs["service-suites"]["needs"]) - {"docs-only", "prepare-merge", "persona-owner-contract"})
+    assert len(service_legs) == 8
+    failed_pin = {
+        "prepare-merge": "failure",
+        "trailers": "skipped",
+        "generated-files": "skipped",
+        "docs-only": "skipped",
+    }
+    for leg in service_legs:
+        assert evaluate(branch_jobs[leg]["if"], failed_pin, "") is False, leg
+
+    assert run_aggregator(branch_jobs, " ".join(["skipped"] * len(service_legs)), "") == 1
+
+
+@pytest.mark.parametrize(
+    "event_name,pr_number,prepare_result,matched,contract_result,expected_rc",
+    [
+        ("workflow_dispatch", "9399", "success", "true", "success", 0),
+        ("workflow_dispatch", "9399", "success", "true", "failure", 1),
+        ("workflow_dispatch", "9399", "success", "true", "cancelled", 1),
+        ("workflow_dispatch", "9399", "success", "true", "skipped", 1),
+        ("workflow_dispatch", "9399", "success", "true", "", 1),
+        ("workflow_dispatch", "9399", "success", "false", "skipped", 0),
+        ("workflow_dispatch", "9399", "success", "false", "success", 0),
+        ("workflow_dispatch", "9399", "success", "false", "failure", 1),
+        ("workflow_dispatch", "9399", "success", "", "skipped", 1),
+        ("workflow_dispatch", "9399", "success", "maybe", "skipped", 1),
+        ("workflow_dispatch", "9399", "failure", "false", "skipped", 1),
+        ("push", "", "success", "", "skipped", 0),
+        ("push", "", "success", "", "failure", 1),
+        ("pull_request", "", "success", "", "skipped", 0),
+        ("workflow_dispatch", "", "success", "", "skipped", 0),
+    ],
+)
+def test_service_suites_enforces_persona_owner_contract_step_when_matched(
+    branch_jobs, event_name, pr_number, prepare_result, matched, contract_result, expected_rc
+):
+    step = next(
+        s
+        for s in branch_jobs["service-suites"]["steps"]
+        if s.get("name") == "Require Persona Owner Contract when path-matched"
+    )
+    env = {
+        "EVENT_NAME": event_name,
+        "PR_NUMBER": pr_number,
+        "PREPARE_RESULT": prepare_result,
+        "MATCHED": matched,
+        "CONTRACT_RESULT": contract_result,
+        "PATH": "/usr/bin:/bin",
+    }
+    rc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True).returncode
+    assert rc == expected_rc
+
+
+def test_publish_dispatch_status_job_contract_and_least_privilege(branch_jobs):
+    wf = load_workflow(BRANCH_CI)
+    assert wf["permissions"] == {"contents": "read"}
+    job = branch_jobs["publish-dispatch-status"]
+    assert job["name"] == "Publish PR full CI status"
+    assert job["if"] == "${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}"
+    assert job["permissions"] == {"statuses": "write"}
+    assert job["needs"] == ["prepare-merge", "smoke", "service-suites"]
+    for step in job["steps"]:
+        assert "checkout" not in str(step.get("uses") or "").lower()
+    assert job["timeout-minutes"] == 5
+
+
+@pytest.mark.parametrize(
+    "prepare_result,smoke_result,suites_result,expected_rc,expected_posts",
+    [
+        (
+            "success",
+            "success",
+            "success",
+            0,
+            [("Smoke acceptance", "success"), ("Service suites", "success")],
+        ),
+        (
+            "success",
+            "success",
+            "failure",
+            0,
+            [("Smoke acceptance", "success"), ("Service suites", "failure")],
+        ),
+        (
+            "success",
+            "skipped",
+            "failure",
+            0,
+            [("Service suites", "failure")],
+        ),
+        ("success", "cancelled", "cancelled", 0, []),
+        ("failure", "skipped", "failure", 1, []),
+    ],
+)
+def test_publish_dispatch_status_script_posts_only_verified_results(
+    branch_jobs, tmp_path, prepare_result, smoke_result, suites_result, expected_rc, expected_posts
+):
+    step = branch_jobs["publish-dispatch-status"]["steps"][0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "gh_calls.log"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "{log_file}"
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    head = "a" * 40
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GH_TOKEN": "fake",
+        "REPO": "ajoe734/pantheon",
+        "SERVER_URL": "https://github.com",
+        "RUN_ID": "52053256628",
+        "HEAD_SHA": head,
+        "EXPECTED_HEAD_SHA": head,
+        "PR_NUMBER": "9399",
+        "BASE_REF": "dev",
+        "PREPARE_RESULT": prepare_result,
+        "SMOKE_RESULT": smoke_result,
+        "SUITES_RESULT": suites_result,
+        "STATUS_RETRY_SLEEP_SECONDS": "0",
+    }
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == expected_rc, proc.stderr
+    lines = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+    assert len(lines) == len(expected_posts), lines
+    for line, (context, state) in zip(lines, expected_posts):
+        assert f"repos/ajoe734/pantheon/statuses/{head}" in line
+        assert f"context={context}" in line
+        assert f"state={state}" in line
+        assert "https://github.com/ajoe734/pantheon/actions/runs/52053256628" in line
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"HEAD_SHA": "b" * 40},
+        {"EXPECTED_HEAD_SHA": "bad-sha"},
+        {"PR_NUMBER": "not-numeric"},
+        {"BASE_REF": "master"},
+    ],
+)
+def test_publish_dispatch_status_refuses_mismatched_inputs(branch_jobs, tmp_path, overrides):
+    step = branch_jobs["publish-dispatch-status"]["steps"][0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "gh_calls.log"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{log_file}"
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    head = "a" * 40
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GH_TOKEN": "fake",
+        "REPO": "ajoe734/pantheon",
+        "SERVER_URL": "https://github.com",
+        "RUN_ID": "52053256628",
+        "HEAD_SHA": head,
+        "EXPECTED_HEAD_SHA": head,
+        "PR_NUMBER": "9399",
+        "BASE_REF": "dev",
+        "PREPARE_RESULT": "success",
+        "SMOKE_RESULT": "success",
+        "SUITES_RESULT": "success",
+        "STATUS_RETRY_SLEEP_SECONDS": "0",
+        **overrides,
+    }
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert not log_file.exists()
+
+
+@pytest.mark.parametrize("fail_count,expected_rc", [(1, 0), (3, 1)])
+def test_publish_dispatch_status_retries_transient_errors_and_fails_loudly(
+    branch_jobs, tmp_path, fail_count, expected_rc
+):
+    step = branch_jobs["publish-dispatch-status"]["steps"][0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    counter_file = tmp_path / "attempts"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+if [[ -f "{counter_file}" ]]; then n="$(cat "{counter_file}")"; fi
+n=$(( n + 1 ))
+echo "$n" > "{counter_file}"
+if (( n <= {fail_count} )); then
+  echo "HTTP 502 Bad Gateway" >&2
+  exit 1
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    head = "a" * 40
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GH_TOKEN": "fake",
+        "REPO": "ajoe734/pantheon",
+        "SERVER_URL": "https://github.com",
+        "RUN_ID": "52053256628",
+        "HEAD_SHA": head,
+        "EXPECTED_HEAD_SHA": head,
+        "PR_NUMBER": "9399",
+        "BASE_REF": "dev",
+        "PREPARE_RESULT": "success",
+        "SMOKE_RESULT": "success",
+        "SUITES_RESULT": "success",
+        "STATUS_RETRY_SLEEP_SECONDS": "0",
+    }
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == expected_rc, proc.stderr
+    attempts = int(counter_file.read_text(encoding="utf-8").strip())
+    if fail_count == 1:
+        assert attempts == 3  # 2 for Smoke (1 fail + 1 pass) + 1 for Service suites
+    else:
+        assert attempts == 3  # 3 failed attempts on Smoke -> abort non-zero

@@ -9,6 +9,7 @@ import io
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -2572,6 +2573,67 @@ def _attempted(row):
     return [r['template_id'] for r in row['discovery']['template_search']['attempts'].values()]
 
 
+@pytest.mark.parametrize('legacy_start', [False, True])
+def test_volume_variants_share_each_round_and_resume_across_restarts(tmp_path, legacy_start):
+    volume = [view for view in entries()
+              if (tpl := view['entry']['metadata']['alpha_template'])['origin']['library'] == 'qlib_alpha158'
+              and tpl['family'] == 'volume' and tpl['scope'] == 'time_series']
+    assert len(volume) == 40
+    family = 'template:qlib_alpha158:volume'
+    formulas = ['CORD', 'CORR', 'VMA', 'VSTD', 'VSUMD', 'VSUMN', 'VSUMP', 'WVMA']
+    windows = [10, 20, 30, 5, 60]  # registry-id order within each formula
+    if legacy_start:
+        # Reproduce the ten attempts already on disk before this ordering change.
+        prior = sorted(volume, key=lambda view: view['entry']['registry_id'])[:10]
+        search, _, demand, _ = setup_search(tmp_path, templates=prior)
+        assert set(_attempted(search.run(demand))) == {
+            f'qlib_alpha158:{name}{d}' for name in formulas[:2] for d in windows}
+        formulas = formulas[2:]
+
+    expected = [f'qlib_alpha158:{name}{d}' for d in windows for name in formulas]
+    for start in range(0, len(expected) + 1, RUN_BUDGET):
+        # Reload both stores, alternating catalog order even across partial rounds.
+        catalog = volume if start % (2 * RUN_BUDGET) == 0 else volume[::-1]
+        search, _, demand, _ = setup_search(tmp_path, templates=catalog)
+        record = search.run(demand)['discovery']['template_search']
+        batch = [record['attempts'][aid]['template_id'] for aid in record['run_attempt_ids']]
+        assert batch == expected[start:start + RUN_BUDGET]
+        assert record['templates_attempted'] == len(batch)
+        assert search.gate.get_family_total_trial_count(family) == len(record['attempts'])
+    assert len(record['attempts']) == 40
+    assert {r['template_id'] for r in record['attempts'].values()} == {
+        view['entry']['metadata']['alpha_template']['template_id'] for view in volume}
+
+
+def test_variant_rotation_preserves_other_library_and_family_slots_and_refusals(tmp_path):
+    # Opaque ids put a different family and another library between siblings.
+    names = ['KMID', 'VSTD5', 'VSTD10', 'VSTD20', 'VMA10', 'ROC5', 'VMA20', 'VMA30', 'VSTD30']
+    catalog = {t['template_id']: t for t in load_library_templates()}
+    views = []
+    for i, name in enumerate(names):
+        tpl = copy.deepcopy(catalog['qlib_alpha158:' + name])
+        tpl['template_id'] = f'test:item{i}'
+        if i == 7:
+            tpl['origin']['library'] = 'other'
+        rid, payload = build_alpha_template_registry_payload(tpl)
+        views.append({'entry': {'registry_id': rid, 'artifact_type': 'alpha_template',
+                                'owner_tenant': 'tenant-a', 'checksum': payload.checksum,
+                                'metadata': payload.metadata}})
+    views[1]['entry']['owner_tenant'] = 'tenant-b'
+    views[2]['entry']['checksum'] = 'sha256:' + '0' * 64
+    views[3]['entry']['metadata']['alpha_template']['status'] = 'retired'
+    gate = _PassGate(passed=False)
+    search, store, demand, _ = setup_search(tmp_path, templates=views[::-1], gate=gate)
+    _request_match(store, demand, ['volume', 'momentum'])
+    row = search.run(demand)
+    # Only slots 6 and 8 swap. The unrequested kbar follows both requested families.
+    assert _attempted(row) == [f'test:item{i}' for i in (4, 5, 8, 7, 6, 0)]
+    assert gate.counts == {'template:qlib_alpha158:volume': 3, 'template:other:volume': 1,
+                           'template:qlib_alpha158:momentum': 1, 'template:qlib_alpha158:kbar': 1}
+    assert row['discovery']['template_search']['excluded_by_reason'] == {
+        'template_tenant_mismatch': 1, 'template_checksum_mismatch': 1, 'template_ineligible': 1}
+
+
 def test_one_search_evaluates_ten_new_templates_and_the_next_one_continues(tmp_path):
     gate = _PassGate(passed=False)
     search, store, demand, _ = setup_search(tmp_path, gate=gate, templates=entries())
@@ -3074,3 +3136,196 @@ def test_scored_seed_match_keeps_its_family_through_search_and_registrar(tmp_pat
     if status == "registered":
         assert search.registrar.calls == outcome["registered"]
         assert row["attempts"][outcome["registered"][0]]["match_ids"] == [requests[0]["match_id"]]
+
+
+# --- POOL-REFILL-DISCOVERY-SEARCH-ORDER-20261229: the search starts after this cycle's discovery ---
+
+def _ordered_cycle(tmp_path, monkeypatch, *, queued, passed=True, old_research=False, run_budget=1,
+                   templates=('alpha101:#12', 'qlib_alpha158:CORD10')):
+    """Real cycle and Research demand routes and run records; only the child interpreter runs in process."""
+    from services.persona import test_persona_demand_discovery as discovery
+
+    service = _load_service_module(data_dir=str(tmp_path / 'research'))
+    world = discovery.World(tmp_path, [])
+    world.demands = service.research_demand_store
+    world.registry_specs = [discovery._news_ticket('same', ['tw_price_daily.close', 'tw_price_daily.volume'])]
+    gate, registrar = _PassGate(passed=passed), _Registrar()
+    context = {'dataset': attested_view(history_days=120), 'universe': ['2330.TW', '0050.TW'],
+               'templates': entries(*templates)}
+    launches, waiting = [], []
+
+    def launch(request):
+        launches.append(request['demand_id'])
+
+        class Store:
+            def __getattr__(self, name):
+                return getattr(service.research_demand_store, name)
+
+            def record_template_search(self, tenant, demand_id, record, **kwargs):
+                return service.research_demand_store.record_template_search(
+                    tenant, demand_id, {**record, 'search_id': request['search_id']}, **kwargs)
+
+        TemplateDemandSearch(store=Store(), gate=gate, registrar=registrar, run_budget=run_budget,
+                             context_loader=lambda _: context, lock_path=tmp_path / 'search.lock',
+                             cgroup_memory_max_path=tmp_path / 'no-cgroup-memory.max').run(
+                                 service._search_demand(request))
+
+    def execute(run_id, params):
+        try:
+            service._execute_template_search(run_id, params)
+        except service._RetrainFinished:
+            service._retrain_record(run_id, status='completed')
+
+    monkeypatch.setattr(service, '_launch_template_search', launch)
+    monkeypatch.setattr(service, '_trigger_retrain_execution',
+                        # like the real trigger, a run already waiting for the slot is not started twice
+                        (lambda *run: run in waiting or waiting.append(run)) if queued else execute)
+
+    def transport(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            if old_research:  # the previous route never reads the flag and never confirms a hold
+                body = {k: v for k, v in body.items() if k != 'search'}
+            return service.reconcile_persona_research_demands(body, tenant_id=tenant)
+        if path.endswith('/actions'):
+            return service.record_persona_research_demand_discovery(path.split('/')[-2], body, tenant_id=tenant)
+        return world.transport(method, service_name, path, tenant, body)
+
+    world.ports.transport = transport
+
+    def run(packet='pk1'):
+        out = world.run(packet)
+        while waiting:
+            execute(*waiting.pop(0))
+        return out
+
+    return SimpleNamespace(world=world, service=service, run=run, launches=launches, gate=gate,
+                           registrar=registrar, discovery=discovery)
+
+
+def _open_cycle_demand(env, measure, tenant=None, persona=None):
+    return env.service.research_demand_store.open(tenant or env.discovery.TENANT, dict(
+        persona_id=persona or env.discovery.PERSONA['persona_id'], mandate='TW equity', missing_datasets=[],
+        tried_families=[], short_measure=measure, pool_version=1))
+
+
+@pytest.mark.parametrize('queued', [False, True], ids=['immediate', 'queued'])
+@pytest.mark.parametrize('existing', [False, True], ids=['new-demand', 'existing-demand'])
+@pytest.mark.parametrize('passed', [True, False], ids=['registered', 'gate-rejected'])
+def test_cycle_match_is_recorded_before_the_search_picks_its_template(
+        tmp_path, monkeypatch, configured_owners, queued, existing, passed):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=queued, passed=passed)
+    if existing:
+        _open_cycle_demand(env, 'no_live_members')
+    out = env.run()
+    assert out['status'] == 'completed', out
+    row, = env.service.research_demand_store.list(env.discovery.TENANT)
+    match, = row['discovery']['last_run']['match_requests']
+    assert match['families'] == ['volume']
+    search = row['discovery']['template_search']
+    attempt, = search['attempts'].values()
+    assert attempt['template_id'] == 'qlib_alpha158:CORD10'  # not the registry-order alpha101:#12
+    assert attempt['match_ids'] == [match['match_id']]
+    assert search['match_evaluations'][match['match_id']]['status'] == ('registered' if passed else 'gate_rejected')
+    assert bool(env.registrar.calls) is passed
+    assert env.launches == [row['demand_id']]
+    assert len(env.service.store.list_runs()) == 1
+
+
+@pytest.mark.parametrize('broken', [None, 'sources', 'record', 'regime_or_candidates'])
+def test_cycle_searches_each_open_demand_once_and_only_in_its_scope(tmp_path, monkeypatch, configured_owners, broken):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    mine = {_open_cycle_demand(env, m)['demand_id'] for m in ('no_live_members', 'effective_bets')}
+    others = [_open_cycle_demand(env, 'no_live_members', tenant='t2'),
+              _open_cycle_demand(env, 'no_live_members', persona='p-other')]
+    if broken == 'sources':
+        env.world.loader_fails = True
+    elif broken == 'record':
+        monkeypatch.setattr(env.world.ports, 'record_discovery', Mock(side_effect=ConnectionError('down')))
+    elif broken:
+        monkeypatch.setattr(env.world.ports, 'candidates', Mock(side_effect=ConnectionError('owner down')))
+    for cycle, packet in enumerate(('pk1', 'pk2'), 1):
+        out = env.run(packet)
+        assert out['status'] == ('failed' if broken == 'regime_or_candidates' else 'completed'), out
+        if out['status'] == 'failed':
+            assert 'owner down' in out['reason']
+        assert sorted(env.launches) == sorted(list(mine) * cycle)
+    store = env.service.research_demand_store
+    for other in others:
+        row, = [r for r in store.list(other['tenant_id']) if r['demand_id'] == other['demand_id']]
+        assert 'discovery' not in row
+
+
+def test_reconcile_without_the_search_flag_still_searches(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    demand = _open_cycle_demand(env, 'no_live_members')
+    body = {'persona_id': demand['persona_id'], 'members': []}
+    env.service.reconcile_persona_research_demands({**body, 'search': False}, tenant_id=demand['tenant_id'])
+    assert env.launches == [] and env.service.store.list_runs() == []
+    env.service.reconcile_persona_research_demands(body, tenant_id=demand['tenant_id'])
+    assert env.launches == [demand['demand_id']]
+
+
+@pytest.mark.parametrize('old_research', [False, True], ids=['new-research', 'old-research'])
+def test_a_failed_first_read_searches_the_open_demand_once_and_keeps_its_error(
+        tmp_path, monkeypatch, configured_owners, old_research):
+    from services.research import query_plan
+
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False, old_research=old_research)
+    demand = _open_cycle_demand(env, 'no_live_members')
+    monkeypatch.setattr(query_plan, 'QUERY_VOCABULARY_PATH', tmp_path / 'missing-vocabulary.json')
+    out = env.run()
+    assert (out['status'], out['step']) == ('failed', 'observe'), out
+    assert '503' in out['reason']
+    assert env.launches == [demand['demand_id']]
+
+
+@pytest.mark.parametrize('queued', [False, True], ids=['immediate', 'queued'])
+def test_a_research_that_ignores_the_flag_gets_no_extra_search(tmp_path, monkeypatch, configured_owners, queued):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=queued, old_research=True, passed=False,
+                         templates=('alpha101:#12', 'qlib_alpha158:CORD10', 'qlib_alpha158:KMID',
+                                    'qlib_alpha158:ROC5'))
+    _open_cycle_demand(env, 'no_live_members')
+    assert env.run()['status'] == 'completed'
+    # one per cycle read, as before this change; a queued run waiting for the slot absorbs the second
+    assert len(env.launches) == len(env.service.store.list_runs()) == (1 if queued else 2)
+
+
+def test_no_open_demand_adds_no_read_before_a_pending_publication(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    env.world.members = [{'stage': 'active', 'artifact_ref': 'existing'}]
+    reads, published, transport = [], [], env.world.ports.transport
+
+    def two_reads_only(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            reads.append(path)
+            if len(reads) > 2:
+                raise TimeoutError('a read with no search work')
+        return transport(method, service_name, path, tenant, body)
+
+    env.world.ports.transport = two_reads_only
+    env.world.ports.propose_evolution = lambda *_: {'status': 'proposed'}
+    env.world.ports.publication_state = lambda _: {'published': {'2': {'status': 'dispatched', 'pool_version': 2}}}
+    env.world.ports.publish_pool = lambda _, version: published.append(version) or {'status': 'dispatched'}
+    persona = env.discovery.PERSONA
+    out = env.world.cycle.run(persona, {'pool': env.world.current(persona['persona_id'], persona['tenant_id']),
+                                        'pool_health': {'demand_reasons': []}, 'unavailable': []}, 'pk1')
+    assert out['status'] == 'completed', out
+    assert len(reads) == 2 and published == [2] and env.launches == []
+
+
+def test_a_new_demand_is_searched_when_the_read_after_it_gets_no_answer(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    reads, transport = [], env.world.ports.transport
+
+    def lose_second_read(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            reads.append(path)
+            if len(reads) == 2:
+                raise TimeoutError('no answer')
+        return transport(method, service_name, path, tenant, body)
+
+    env.world.ports.transport = lose_second_read
+    out = env.run()
+    assert (out['status'], out['step']) == ('failed', 'discover'), out
+    row, = env.service.research_demand_store.list(env.discovery.TENANT)
+    assert env.launches == [row['demand_id']]

@@ -1948,5 +1948,1496 @@ class GitHubReviewBridgeTests(unittest.TestCase):
                     )
 
 
+class FullCiDispatchAfterApprovalTests(unittest.TestCase):
+    """Verify full Branch CI Gate is dispatched once per (PR, head) with tri-state safety."""
+
+    class _FullCiFakeRunner(FakeRunner):
+        def __init__(
+            self,
+            *,
+            include_branch_ci: bool = True,
+            branch_ci_dispatch_error: str = "",
+            branch_ci_runs_query_error: str = "",
+            initial_branch_ci_runs: list[dict[str, Any]] | None = None,
+        ) -> None:
+            super().__init__()
+            self.include_branch_ci = include_branch_ci
+            self.branch_ci_dispatch_error = branch_ci_dispatch_error
+            self.branch_ci_runs_query_error = branch_ci_runs_query_error
+            self.branch_ci_dispatches: list[dict[str, Any]] = []
+            self.branch_ci_runs: list[dict[str, Any]] = list(initial_branch_ci_runs or [])
+            self.branch_ci_workflow_id = 999111222
+            self._next_run_id = 5000
+
+        def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+            joined = " ".join(str(arg) for arg in args)
+            if joined == f"gh api repos/{REPOSITORY}/actions/workflows?per_page=100":
+                workflows = [
+                    {
+                        "id": self.workflow_id,
+                        "name": self.workflow_name,
+                        "path": self.workflow_path,
+                        "state": "active",
+                    }
+                ]
+                if self.include_branch_ci:
+                    workflows.append(
+                        {
+                            "id": self.branch_ci_workflow_id,
+                            "name": "Branch CI Gate",
+                            "path": ".github/workflows/branch-ci.yml",
+                            "state": "active",
+                        }
+                    )
+                return {"total_count": len(workflows), "workflows": workflows}
+            if (
+                f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined
+                or f"repos/{REPOSITORY}/actions/runs?" in joined
+            ):
+                if self.branch_ci_runs_query_error:
+                    raise bridge.GitHubReviewBridgeError(self.branch_ci_runs_query_error)
+                return {"workflow_runs": list(self.branch_ci_runs)}
+            if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/dispatches" in joined:
+                if self.branch_ci_dispatch_error:
+                    raise bridge.GitHubReviewBridgeError(self.branch_ci_dispatch_error)
+                assert payload is not None
+                self.branch_ci_dispatches.append(dict(payload))
+                inputs = payload.get("inputs") or {}
+                self._next_run_id += 1
+                self.branch_ci_runs.append(
+                    {
+                        "id": self._next_run_id,
+                        "head_sha": inputs.get("expected_head_sha"),
+                        "head_branch": payload.get("ref"),
+                        "display_title": (
+                            f"Branch CI Gate PR#{inputs.get('pr_number')} "
+                            f"{inputs.get('expected_head_sha')}"
+                        ),
+                        "status": "queued",
+                        "conclusion": None,
+                        "created_at": bridge._utc_now(),
+                    }
+                )
+                return None
+            return super().run_json(args, payload=payload)
+
+    def test_approve_dispatches_branch_ci_on_exact_head_branch(self) -> None:
+        runner = self._FullCiFakeRunner()
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved fast checks.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertTrue(result.full_ci_dispatched)
+        self.assertEqual(result.full_ci_dispatch_error, "")
+        self.assertEqual(
+            runner.branch_ci_dispatches,
+            [
+                {
+                    "ref": "task/AUDIT-001",
+                    "inputs": {
+                        "expected_head_sha": HEAD,
+                        "pr_number": "4269",
+                        "base_ref": "dev",
+                    },
+                }
+            ],
+        )
+
+    def test_approve_replay_same_binding_and_intent_dispatches_only_once(self) -> None:
+        runner = self._FullCiFakeRunner()
+        intent_nonce = "a" * 32
+        first = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved fast checks.",
+            binding=binding(),
+            intent_nonce=intent_nonce,
+            runner=runner,
+        )
+        second = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved fast checks.",
+            binding=binding(),
+            intent_nonce=intent_nonce,
+            runner=runner,
+        )
+        self.assertTrue(first.full_ci_dispatched)
+        self.assertTrue(second.full_ci_dispatched)
+        self.assertEqual(len(runner.reviews), 1)
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+    def test_operator_accept_replay_dispatches_only_once(self) -> None:
+        runner = self._FullCiFakeRunner()
+        intent_nonce = "b" * 32
+        first = bridge.bridge_operator_acceptance(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Human/Ops",
+            message="Operator accepted exact head.",
+            binding=binding(),
+            intent_nonce=intent_nonce,
+            runner=runner,
+        )
+        second = bridge.bridge_operator_acceptance(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Human/Ops",
+            message="Operator accepted exact head.",
+            binding=binding(),
+            intent_nonce=intent_nonce,
+            runner=runner,
+        )
+        self.assertTrue(first.get("full_ci_dispatched"))
+        self.assertTrue(second.get("full_ci_dispatched"))
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+    def test_dedup_is_scoped_by_pr_number_and_head_sha(self) -> None:
+        runner = self._FullCiFakeRunner(
+            initial_branch_ci_runs=[
+                {
+                    "id": 4999,
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "queued",
+                    "conclusion": None,
+                    "created_at": bridge._utc_now(),
+                }
+            ]
+        )
+        same_pr = bridge.dispatch_branch_ci_if_needed(
+            runner,
+            repository=REPOSITORY,
+            binding={**binding(), "pr": 4269},
+        )
+        self.assertEqual(same_pr.status, "dispatched")
+        self.assertTrue(same_pr.dispatched)
+        self.assertEqual(len(runner.branch_ci_dispatches), 0)
+
+        other_pr = bridge.dispatch_branch_ci_if_needed(
+            runner,
+            repository=REPOSITORY,
+            binding={**binding(), "pr": 4270},
+        )
+        self.assertEqual(other_pr.status, "dispatched_now")
+        self.assertTrue(other_pr.dispatched)
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+        self.assertEqual(runner.branch_ci_dispatches[0]["inputs"]["pr_number"], "4270")
+
+    def test_runs_query_failure_is_unknown_and_never_dispatches(self) -> None:
+        runner = self._FullCiFakeRunner(branch_ci_runs_query_error="HTTP 503 Service Unavailable")
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertFalse(result.full_ci_dispatched)
+        self.assertIn("HTTP 503", result.full_ci_dispatch_error)
+        self.assertEqual(runner.branch_ci_dispatches, [])
+        self.assertIn(f"refs/tags/pantheon-review/approve/{HEAD}", runner.tag_refs)
+
+    def test_reopen_never_dispatches_full_branch_ci(self) -> None:
+        runner = self._FullCiFakeRunner()
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="reopen",
+            message="Needs changes.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertIsNone(result.full_ci_dispatched)
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_operator_accept_dispatches_branch_ci(self) -> None:
+        runner = self._FullCiFakeRunner()
+        result = bridge.bridge_operator_acceptance(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Human/Ops",
+            message="Operator accepted exact head.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertTrue(result.get("full_ci_dispatched"))
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+    def test_branch_ci_dispatch_failure_is_visible_and_retries_cleanly(self) -> None:
+        runner = self._FullCiFakeRunner(branch_ci_dispatch_error="HTTP 503 Service Unavailable")
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertFalse(result.full_ci_dispatched)
+        self.assertIn("HTTP 503", result.full_ci_dispatch_error)
+        self.assertIn(f"refs/tags/pantheon-review/approve/{HEAD}", runner.tag_refs)
+        self.assertEqual(runner.branch_ci_runs, [])
+
+        # Once the transient dispatch error clears, retry sees not_dispatched and posts once.
+        runner.branch_ci_dispatch_error = ""
+        retry = bridge.dispatch_branch_ci_if_needed(
+            runner,
+            repository=REPOSITORY,
+            binding=binding(),
+        )
+        self.assertEqual(retry.status, "dispatched_now")
+        self.assertTrue(retry.dispatched)
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+    def test_replayed_approval_never_reruns_a_finished_full_ci(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        runner = self._FullCiFakeRunner()
+        kwargs = dict(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            intent_nonce="a" * 32,
+            runner=runner,
+        )
+        bridge.bridge_review_decision(**kwargs)
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+        for conclusion in ("failure", "cancelled", "startup_failure", "stale"):
+            for minutes in (30, 1440):
+                stamp = (
+                    datetime.now(timezone.utc) - timedelta(minutes=minutes)
+                ).isoformat()
+                runner.branch_ci_runs[0].update(
+                    status="completed",
+                    conclusion=conclusion,
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                with self.subTest(conclusion, minutes=minutes):
+                    replay = bridge.bridge_review_decision(**kwargs)
+                    self.assertTrue(replay.full_ci_dispatched)
+                    self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+    def test_dispatch_full_ci_cli_dedups_repeated_labeled_and_reports_errors(self) -> None:
+        import io
+        import contextlib
+        from unittest import mock
+
+        runner = self._FullCiFakeRunner()
+        argv = [
+            "dispatch-full-ci",
+            "--repository",
+            REPOSITORY,
+            "--pr",
+            "4269",
+            "--head-sha",
+            HEAD,
+            "--head-branch",
+            "task/AUDIT-001",
+            "--base",
+            "dev",
+        ]
+        with mock.patch.object(bridge, "GhJsonRunner", return_value=runner):
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                rc1 = bridge.main(argv)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = bridge.main(argv)
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads(buf1.getvalue())["status"], "dispatched_now")
+        self.assertEqual(json.loads(buf2.getvalue())["status"], "dispatched")
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+        err_runner = self._FullCiFakeRunner(branch_ci_runs_query_error="HTTP 502")
+        with mock.patch.object(bridge, "GhJsonRunner", return_value=err_runner):
+            buf3 = io.StringIO()
+            stderr3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3), contextlib.redirect_stderr(stderr3):
+                rc3 = bridge.main(argv)
+        self.assertEqual(rc3, 1)
+        self.assertEqual(json.loads(buf3.getvalue())["status"], "unknown")
+        self.assertEqual(err_runner.branch_ci_dispatches, [])
+
+        post_err_runner = self._FullCiFakeRunner(branch_ci_dispatch_error="HTTP 500")
+        with mock.patch.object(bridge, "GhJsonRunner", return_value=post_err_runner):
+            buf4 = io.StringIO()
+            stderr4 = io.StringIO()
+            with contextlib.redirect_stdout(buf4), contextlib.redirect_stderr(stderr4):
+                rc4 = bridge.main(argv)
+        self.assertEqual(rc4, 1)
+        self.assertEqual(json.loads(buf4.getvalue())["status"], "dispatch_failed")
+
+    def test_absent_branch_ci_workflow_is_skipped_cleanly(self) -> None:
+        runner = self._FullCiFakeRunner(include_branch_ci=False)
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertIsNone(result.full_ci_dispatched)
+        self.assertEqual(result.full_ci_dispatch_error, "")
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_manual_active_run_dedups_at_and_beyond_90_minutes_on_approve(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+        for status in ("queued", "pending", "in_progress", "requested", "waiting"):
+            for age_minutes in (89, 90, 100, 170):
+                with self.subTest(status=status, age_minutes=age_minutes):
+                    created_at = (
+                        datetime.fromtimestamp(now, tz=timezone.utc)
+                        - timedelta(minutes=age_minutes)
+                    ).isoformat().replace("+00:00", "Z")
+                    runner = self._FullCiFakeRunner(
+                        initial_branch_ci_runs=[
+                            {
+                                "id": 6000 + age_minutes,
+                                "head_sha": HEAD,
+                                "head_branch": "task/AUDIT-001",
+                                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                                "status": status,
+                                "conclusion": None,
+                                "created_at": created_at,
+                            }
+                        ]
+                    )
+                    state = bridge.inspect_branch_ci_dispatch_state(
+                        runner,
+                        repository=REPOSITORY,
+                        binding=binding(),
+                        now=now,
+                    )
+                    self.assertEqual(state.status, "dispatched")
+                    result = bridge.bridge_review_decision(
+                        repository=REPOSITORY,
+                        task_id="AUDIT-001",
+                        actor="Codex2",
+                        decision="approve",
+                        message="Approved.",
+                        binding=binding(),
+                        runner=runner,
+                    )
+                    self.assertTrue(result.full_ci_dispatched)
+                    self.assertEqual(result.full_ci_dispatch_error, "")
+                    self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_approve_operator_accept_and_labeled_replays_dedup_beyond_90_minutes(self) -> None:
+        import contextlib
+        import io
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        for age_minutes in (100, 170):
+            for status in ("queued", "in_progress"):
+                with self.subTest(age_minutes=age_minutes, status=status):
+                    old_ts = (
+                        datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
+                    ).isoformat().replace("+00:00", "Z")
+                    runner = self._FullCiFakeRunner(
+                        initial_branch_ci_runs=[
+                            {
+                                "id": 7000 + age_minutes,
+                                "head_sha": HEAD,
+                                "head_branch": "task/AUDIT-001",
+                                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                                "status": status,
+                                "conclusion": None,
+                                "created_at": old_ts,
+                            }
+                        ]
+                    )
+                    approve_nonce = "c" * 32
+                    first_approve = bridge.bridge_review_decision(
+                        repository=REPOSITORY,
+                        task_id="AUDIT-001",
+                        actor="Codex2",
+                        decision="approve",
+                        message="Approved.",
+                        binding=binding(),
+                        intent_nonce=approve_nonce,
+                        runner=runner,
+                    )
+                    second_approve = bridge.bridge_review_decision(
+                        repository=REPOSITORY,
+                        task_id="AUDIT-001",
+                        actor="Codex2",
+                        decision="approve",
+                        message="Approved.",
+                        binding=binding(),
+                        intent_nonce=approve_nonce,
+                        runner=runner,
+                    )
+                    self.assertTrue(first_approve.full_ci_dispatched)
+                    self.assertTrue(second_approve.full_ci_dispatched)
+                    self.assertEqual(runner.branch_ci_dispatches, [])
+
+                    op_nonce = "d" * 32
+                    first_op = bridge.bridge_operator_acceptance(
+                        repository=REPOSITORY,
+                        task_id="AUDIT-001",
+                        actor="Human/Ops",
+                        message="Accepted.",
+                        binding=binding(),
+                        intent_nonce=op_nonce,
+                        runner=runner,
+                    )
+                    second_op = bridge.bridge_operator_acceptance(
+                        repository=REPOSITORY,
+                        task_id="AUDIT-001",
+                        actor="Human/Ops",
+                        message="Accepted.",
+                        binding=binding(),
+                        intent_nonce=op_nonce,
+                        runner=runner,
+                    )
+                    self.assertTrue(first_op.get("full_ci_dispatched"))
+                    self.assertTrue(second_op.get("full_ci_dispatched"))
+                    self.assertEqual(runner.branch_ci_dispatches, [])
+
+                    argv = [
+                        "dispatch-full-ci",
+                        "--repository",
+                        REPOSITORY,
+                        "--pr",
+                        "4269",
+                        "--head-sha",
+                        HEAD,
+                        "--head-branch",
+                        "task/AUDIT-001",
+                        "--base",
+                        "dev",
+                    ]
+                    with mock.patch.object(bridge, "GhJsonRunner", return_value=runner):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = bridge.main(argv)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(json.loads(buf.getvalue())["status"], "dispatched")
+                    self.assertEqual(runner.branch_ci_dispatches, [])
+
+        # Dispatch once, then backdate the resulting queued run past 100m and 170m.
+        fresh_runner = self._FullCiFakeRunner()
+        initial = bridge.dispatch_branch_ci_if_needed(
+            fresh_runner, repository=REPOSITORY, binding=binding()
+        )
+        self.assertEqual(initial.status, "dispatched_now")
+        self.assertEqual(len(fresh_runner.branch_ci_dispatches), 1)
+        for age_minutes in (100, 170):
+            fresh_runner.branch_ci_runs[0]["created_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+            replay = bridge.dispatch_branch_ci_if_needed(
+                fresh_runner, repository=REPOSITORY, binding=binding()
+            )
+            self.assertEqual(replay.status, "dispatched")
+            self.assertEqual(len(fresh_runner.branch_ci_dispatches), 1)
+
+    def test_unconfirmed_or_non_terminal_run_status_is_unknown_and_terminal_failure_retries(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        # Unconfirmed/non-terminal run states and missing terminal timestamps fail closed as unknown.
+        unknown_runs = [
+            ("empty_status", {"status": "", "conclusion": None, "created_at": ts(120)}),
+            ("action_required_status", {"status": "action_required", "conclusion": None, "created_at": ts(120)}),
+            ("completed_empty_conclusion", {"status": "completed", "conclusion": "", "created_at": ts(120)}),
+            ("completed_neutral_conclusion", {"status": "completed", "conclusion": "neutral", "created_at": ts(120)}),
+            ("completed_failure_no_timestamps", {"status": "completed", "conclusion": "failure"}),
+        ]
+        for label, extra in unknown_runs:
+            with self.subTest(case=label):
+                runner = self._FullCiFakeRunner(
+                    initial_branch_ci_runs=[
+                        {
+                            "id": 8001,
+                            "head_sha": HEAD,
+                            "head_branch": "task/AUDIT-001",
+                            "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                            **extra,
+                        }
+                    ]
+                )
+                state = bridge.inspect_branch_ci_dispatch_state(
+                    runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(state.status, "unknown")
+                outcome = bridge.dispatch_branch_ci_if_needed(
+                    runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(outcome.status, "unknown")
+                self.assertFalse(outcome.dispatched)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+
+        # Truncated runs list (total_count > len(workflow_runs)) fails closed as unknown.
+        class _TruncatedRunner(self._FullCiFakeRunner):
+            def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+                joined = " ".join(str(arg) for arg in args)
+                if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined:
+                    return {"total_count": 150, "workflow_runs": list(self.branch_ci_runs)}
+                return super().run_json(args, payload=payload)
+
+        truncated_runner = _TruncatedRunner()
+        truncated_state = bridge.inspect_branch_ci_dispatch_state(
+            truncated_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(truncated_state.status, "unknown")
+        self.assertIn("150", truncated_state.detail)
+        self.assertEqual(truncated_runner.branch_ci_dispatches, [])
+
+        # If one run is unconfirmed/failed AND another matching run is in_progress (170m old), dispatched wins.
+        mixed_runner = self._FullCiFakeRunner(
+            initial_branch_ci_runs=[
+                {
+                    "id": 8010,
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "created_at": ts(200),
+                    "updated_at": ts(190),
+                },
+                {
+                    "id": 8011,
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "action_required",
+                    "conclusion": None,
+                    "created_at": ts(180),
+                },
+                {
+                    "id": 8012,
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "created_at": ts(170),
+                },
+            ]
+        )
+        mixed_state = bridge.inspect_branch_ci_dispatch_state(
+            mixed_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(mixed_state.status, "dispatched")
+        self.assertEqual(mixed_state.run_id, 8012)
+
+        # Confirmed terminal failure inside cooldown (updated_at=2m ago even if created_at=120m ago) -> dispatched.
+        cooldown_runner = self._FullCiFakeRunner(
+            initial_branch_ci_runs=[
+                {
+                    "id": 8020,
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "created_at": ts(120),
+                    "updated_at": ts(2),
+                }
+            ]
+        )
+        self.assertEqual(
+            bridge.inspect_branch_ci_dispatch_state(
+                cooldown_runner, repository=REPOSITORY, binding=binding(), now=now
+            ).status,
+            "dispatched",
+        )
+        self.assertEqual(cooldown_runner.branch_ci_dispatches, [])
+
+        # Confirmed terminal retryable conclusions past cooldown (>10m) -> not_dispatched, retry POSTs once.
+        for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "stale"):
+            with self.subTest(conclusion=conclusion):
+                retry_runner = self._FullCiFakeRunner(
+                    initial_branch_ci_runs=[
+                        {
+                            "id": 8030,
+                            "head_sha": HEAD,
+                            "head_branch": "task/AUDIT-001",
+                            "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                            "status": "completed",
+                            "conclusion": conclusion,
+                            "created_at": ts(120),
+                            "updated_at": ts(15),
+                        }
+                    ]
+                )
+                self.assertEqual(
+                    bridge.inspect_branch_ci_dispatch_state(
+                        retry_runner, repository=REPOSITORY, binding=binding(), now=now
+                    ).status,
+                    "not_dispatched",
+                )
+                replay = bridge.dispatch_branch_ci_if_needed(
+                    retry_runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(replay.status, "dispatched")
+                self.assertEqual(retry_runner.branch_ci_dispatches, [])
+                retry = bridge.dispatch_branch_ci_if_needed(
+                    retry_runner,
+                    repository=REPOSITORY,
+                    binding=binding(),
+                    now=now,
+                    recover=True,
+                )
+                self.assertEqual(retry.status, "dispatched_now")
+                self.assertEqual(len(retry_runner.branch_ci_dispatches), 1)
+
+    def test_pr_head_matching_rejects_non_dispatch_missing_pr_and_other_pr_runs(self) -> None:
+        now = 1_800_000_000.0
+        ts = lambda age_m: (
+            __import__("datetime").datetime.fromtimestamp(now - age_m * 60, tz=__import__("datetime").timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        non_matching_runs = [
+            (
+                "push_with_pr_title",
+                {
+                    "id": 9101,
+                    "event": "push",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "push_without_pr_title",
+                {
+                    "id": 9102,
+                    "event": "push",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": "Branch CI Gate",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "pull_request_event",
+                {
+                    "id": 9103,
+                    "event": "pull_request",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_missing_pr_number",
+                {
+                    "id": 9104,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_other_pr_same_sha",
+                {
+                    "id": 9105,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#8888 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_mismatched_title_sha",
+                {
+                    "id": 9106,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {'b' * 40}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+        ]
+        for label, run_payload in non_matching_runs:
+            with self.subTest(case=label):
+                runner = self._FullCiFakeRunner(initial_branch_ci_runs=[run_payload])
+                state = bridge.inspect_branch_ci_dispatch_state(
+                    runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(state.status, "not_dispatched")
+                self.assertFalse(state.is_succeeded)
+
+        # Positive control: exact PR# + SHA + workflow_dispatch matches and reports is_succeeded.
+        ok_runner = self._FullCiFakeRunner(
+            initial_branch_ci_runs=[
+                {
+                    "id": 9107,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                }
+            ]
+        )
+        ok_state = bridge.inspect_branch_ci_dispatch_state(
+            ok_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(ok_state.status, "dispatched")
+        self.assertTrue(ok_state.is_succeeded)
+        self.assertEqual(ok_state.run_status, "completed")
+        self.assertEqual(ok_state.run_conclusion, "success")
+
+    def test_is_succeeded_and_multi_run_recency_ordering(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        def mk_run(run_id: int, status: str, conclusion: str | None, age_m: int) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "event": "workflow_dispatch",
+                "head_sha": HEAD,
+                "head_branch": "task/AUDIT-001",
+                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                "status": status,
+                "conclusion": conclusion,
+                "created_at": ts(age_m + 5),
+                "updated_at": ts(age_m),
+            }
+
+        # Queued / in_progress -> dispatched but NOT succeeded.
+        for active_status in ("queued", "in_progress"):
+            with self.subTest(active=active_status):
+                st = bridge.inspect_branch_ci_dispatch_state(
+                    self._FullCiFakeRunner(
+                        initial_branch_ci_runs=[mk_run(1, active_status, None, 2)]
+                    ),
+                    repository=REPOSITORY,
+                    binding=binding(),
+                    now=now,
+                )
+                self.assertEqual(st.status, "dispatched")
+                self.assertFalse(st.is_succeeded)
+                self.assertEqual(st.run_status, active_status)
+
+        # Older failure + newer success -> is_succeeded=True.
+        st_recovered = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(10, "completed", "failure", 60),
+                    mk_run(11, "completed", "success", 10),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertTrue(st_recovered.is_succeeded)
+        self.assertEqual(st_recovered.run_id, 11)
+
+        # Older success + newer failure inside cooldown -> dispatched, NOT succeeded.
+        st_regressed_recent = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(20, "completed", "success", 60),
+                    mk_run(21, "completed", "failure", 2),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_regressed_recent.status, "dispatched")
+        self.assertFalse(st_regressed_recent.is_succeeded)
+        self.assertEqual(st_regressed_recent.run_conclusion, "failure")
+        self.assertEqual(st_regressed_recent.run_id, 21)
+
+        # Older success + newer failure past cooldown -> not_dispatched, run_conclusion=failure.
+        st_regressed_old = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(30, "completed", "success", 90),
+                    mk_run(31, "completed", "failure", 20),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_regressed_old.status, "not_dispatched")
+        self.assertFalse(st_regressed_old.is_succeeded)
+        self.assertEqual(st_regressed_old.run_conclusion, "failure")
+        self.assertEqual(st_regressed_old.run_id, 31)
+
+        # Older success + newer in_progress -> dispatched, NOT succeeded.
+        st_rerun_active = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(40, "completed", "success", 60),
+                    mk_run(41, "in_progress", None, 1),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_rerun_active.status, "dispatched")
+        self.assertFalse(st_rerun_active.is_succeeded)
+        self.assertEqual(st_rerun_active.run_id, 41)
+
+        # Older success + newer action_required -> unknown, NOT succeeded.
+        st_rerun_unknown = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(50, "completed", "success", 60),
+                    mk_run(51, "action_required", None, 5),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_rerun_unknown.status, "unknown")
+        self.assertFalse(st_rerun_unknown.is_succeeded)
+        self.assertEqual(st_rerun_unknown.run_id, 51)
+
+    def test_incompatible_legacy_branch_ci_422_vs_retryable_errors(self) -> None:
+        import io
+        from unittest import mock
+
+        incompatible_errors = [
+            (
+                "unexpected_inputs",
+                'gh: Unexpected inputs provided: ["pr_number", "base_ref"] (HTTP 422)',
+            ),
+            (
+                "required_legacy_promote_pr_number",
+                "gh: Required input 'promote_pr_number' not provided (HTTP 422)",
+            ),
+            (
+                "missing_workflow_dispatch_trigger",
+                "gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)",
+            ),
+        ]
+        for label, err_msg in incompatible_errors:
+            with self.subTest(incompatible=label):
+                self.assertTrue(bridge._is_incompatible_branch_ci_dispatch_error(err_msg))
+                runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                outcome = bridge.dispatch_branch_ci_if_needed(
+                    runner, repository=REPOSITORY, binding=binding()
+                )
+                self.assertEqual(outcome.status, bridge.FULL_CI_OUTCOME_INCOMPATIBLE_HEAD)
+                self.assertFalse(outcome.dispatched)
+                self.assertIn("refresh", outcome.detail.lower())
+                self.assertIn("re-handoff", outcome.detail.lower())
+                self.assertIn("HTTP 422", outcome.detail)
+
+                with self.assertRaises(bridge.IncompatibleBranchCiWorkflowError):
+                    bridge._dispatch_branch_ci_workflow(
+                        runner, repository=REPOSITORY, binding=binding(), required=True
+                    )
+                self.assertFalse(
+                    bridge._dispatch_branch_ci_workflow(
+                        runner, repository=REPOSITORY, binding=binding(), required=False
+                    )
+                )
+
+                # bridge_review_decision and bridge_operator_acceptance keep recording proof
+                # while surfacing full_ci_dispatched=False and the deterministic error.
+                rev_runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                rev_result = bridge.bridge_review_decision(
+                    repository=REPOSITORY,
+                    task_id="AUDIT-001",
+                    actor="Codex2",
+                    decision="approve",
+                    message="Approved fast checks.",
+                    binding=binding(),
+                    runner=rev_runner,
+                )
+                self.assertFalse(rev_result.full_ci_dispatched)
+                self.assertIn("incompatible legacy", rev_result.full_ci_dispatch_error)
+
+                op_runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                op_result = bridge.bridge_operator_acceptance(
+                    repository=REPOSITORY,
+                    task_id="AUDIT-001",
+                    actor="Human/Ops",
+                    message="Accepted exact head.",
+                    binding=binding(),
+                    runner=op_runner,
+                )
+                self.assertFalse(op_result["full_ci_dispatched"])
+                self.assertIn("incompatible legacy", op_result["full_ci_dispatch_error"])
+
+                # CLI dispatch-full-ci exits 1 and prints ::error:: for incompatible_head.
+                cli_runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(bridge, "GhJsonRunner", return_value=cli_runner),
+                    mock.patch.object(sys, "stdout", stdout_buf),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                ):
+                    rc = bridge.main(
+                        [
+                            "dispatch-full-ci",
+                            "--repository",
+                            REPOSITORY,
+                            "--pr",
+                            "4269",
+                            "--head-sha",
+                            HEAD,
+                            "--head-branch",
+                            "task/AUDIT-001",
+                            "--base",
+                            "dev",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    json.loads(stdout_buf.getvalue())["status"],
+                    bridge.FULL_CI_OUTCOME_INCOMPATIBLE_HEAD,
+                )
+                self.assertIn("::error::", stderr_buf.getvalue())
+
+        retryable_errors = [
+            ("http_503", "HTTP 503 Service Unavailable"),
+            ("http_502", "HTTP 502 Bad Gateway"),
+            ("http_429", "HTTP 429 API rate limit exceeded"),
+            ("timeout", "GitHub review bridge timed out after 15s"),
+            ("no_ref_422", "gh: No ref found for: task/AUDIT-001 (HTTP 422)"),
+            ("disabled_422", "gh: Workflow is disabled (HTTP 422)"),
+            ("bare_422", "gh: Unprocessable Entity (HTTP 422)"),
+            ("http_500_with_text", "Unexpected inputs provided (HTTP 500)"),
+        ]
+        for label, err_msg in retryable_errors:
+            with self.subTest(retryable=label):
+                self.assertFalse(bridge._is_incompatible_branch_ci_dispatch_error(err_msg))
+                runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                outcome = bridge.dispatch_branch_ci_if_needed(
+                    runner, repository=REPOSITORY, binding=binding()
+                )
+                self.assertEqual(outcome.status, "dispatch_failed")
+                self.assertFalse(outcome.dispatched)
+                with self.assertRaises(bridge.GitHubReviewBridgeError) as ctx:
+                    bridge._dispatch_branch_ci_workflow(
+                        runner, repository=REPOSITORY, binding=binding(), required=True
+                    )
+                self.assertNotIsInstance(ctx.exception, bridge.IncompatibleBranchCiWorkflowError)
+
+    def test_branch_ci_runs_pagination_and_early_truncation_fail_closed(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        def mk_run(run_id: int, status: str, conclusion: str | None, age_m: int) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "event": "workflow_dispatch",
+                "head_sha": HEAD,
+                "head_branch": "task/AUDIT-001",
+                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                "status": status,
+                "conclusion": conclusion,
+                "created_at": ts(age_m + 5),
+                "updated_at": ts(age_m),
+            }
+
+        class _PaginatedRunner(self._FullCiFakeRunner):
+            def __init__(
+                self,
+                *,
+                pages: Mapping[int, Any],
+                total_count: int | None = None,
+                ignore_page: bool = False,
+                page_errors: Mapping[int, str] | None = None,
+            ) -> None:
+                super().__init__()
+                self.pages = dict(pages)
+                self.total_count = total_count
+                self.ignore_page = ignore_page
+                self.page_errors = dict(page_errors or {})
+                self.requested_endpoints: list[str] = []
+
+            def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+                joined = " ".join(str(arg) for arg in args)
+                if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined:
+                    endpoint = str(args[-1])
+                    self.requested_endpoints.append(endpoint)
+                    if self.ignore_page:
+                        page = 1
+                    else:
+                        match = re.search(r"[?&]page=(\d+)", endpoint)
+                        page = int(match.group(1)) if match else 1
+                    if page in self.page_errors:
+                        raise bridge.GitHubReviewBridgeError(self.page_errors[page])
+                    body: dict[str, Any] = {"workflow_runs": list(self.pages.get(page, []))}
+                    if self.total_count is not None:
+                        body["total_count"] = self.total_count
+                    return body
+                return super().run_json(args, payload=payload)
+
+        hundred_successes = [mk_run(i, "completed", "success", 200 - i) for i in range(1, 101)]
+        newer_failure = mk_run(101, "completed", "failure", 1)
+
+        # Case 1: total_count=101, page 1 = 100 successes, page 2 = newer failure -> fetches page 2, detects failure.
+        paged_runner = _PaginatedRunner(
+            pages={1: hundred_successes, 2: [newer_failure]},
+            total_count=101,
+        )
+        state = bridge.inspect_branch_ci_dispatch_state(
+            paged_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(len(paged_runner.requested_endpoints), 2)
+        self.assertIn("&page=2", paged_runner.requested_endpoints[1])
+        self.assertEqual(state.run_id, 101)
+        self.assertEqual(state.run_conclusion, "failure")
+        self.assertFalse(state.is_succeeded)
+
+        # Case 2: page-unaware mock returns same 100 successes on every page -> stops cleanly, fails closed unknown.
+        unaware_runner = _PaginatedRunner(
+            pages={1: hundred_successes},
+            total_count=101,
+            ignore_page=True,
+        )
+        unaware_state = bridge.inspect_branch_ci_dispatch_state(
+            unaware_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(unaware_state.status, "unknown")
+        self.assertFalse(unaware_state.is_succeeded)
+        self.assertEqual(len(unaware_runner.requested_endpoints), 2)
+        self.assertEqual(
+            bridge.dispatch_branch_ci_if_needed(
+                unaware_runner, repository=REPOSITORY, binding=binding(), now=now
+            ).status,
+            "unknown",
+        )
+        self.assertEqual(unaware_runner.branch_ci_dispatches, [])
+
+        # Case 3: truncation wins BEFORE active_matches and success (page 2 HTTP 502 or empty).
+        active_page1 = hundred_successes[:99] + [mk_run(100, "in_progress", None, 2)]
+        for label, pages, page_errors in (
+            ("page2_502", {1: active_page1}, {2: "HTTP 502 Bad Gateway"}),
+            ("page2_empty", {1: active_page1, 2: []}, {}),
+        ):
+            with self.subTest(truncated=label):
+                trunc_runner = _PaginatedRunner(
+                    pages=pages,
+                    total_count=101,
+                    page_errors=page_errors,
+                )
+                trunc_state = bridge.inspect_branch_ci_dispatch_state(
+                    trunc_runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(trunc_state.status, "unknown")
+                self.assertFalse(trunc_state.is_succeeded)
+                self.assertEqual(
+                    bridge.dispatch_branch_ci_if_needed(
+                        trunc_runner, repository=REPOSITORY, binding=binding(), now=now
+                    ).status,
+                    "unknown",
+                )
+                self.assertEqual(trunc_runner.branch_ci_dispatches, [])
+
+        # Case 4: hitting FULL_CI_RUNS_MAX_PAGES cap with total_count=1001 fails closed as unknown.
+        many_pages = {
+            p: [
+                mk_run((p - 1) * 100 + i, "completed", "success", 2000 - ((p - 1) * 100 + i))
+                for i in range(1, 101)
+            ]
+            for p in range(1, bridge.FULL_CI_RUNS_MAX_PAGES + 1)
+        }
+        cap_runner = _PaginatedRunner(pages=many_pages, total_count=1001)
+        cap_state = bridge.inspect_branch_ci_dispatch_state(
+            cap_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(cap_state.status, "unknown")
+        self.assertFalse(cap_state.is_succeeded)
+        self.assertEqual(len(cap_runner.requested_endpoints), bridge.FULL_CI_RUNS_MAX_PAGES)
+        self.assertIn("1001", cap_state.detail)
+        self.assertEqual(cap_runner.branch_ci_dispatches, [])
+
+    def test_inspect_branch_ci_dispatch_state_exposes_fetched_runs_only_when_complete(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        def mk_run(run_id: int, status: str, conclusion: str | None, age_m: int) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "event": "workflow_dispatch",
+                "head_sha": HEAD,
+                "head_branch": "task/AUDIT-001",
+                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                "status": status,
+                "conclusion": conclusion,
+                "created_at": ts(age_m + 5),
+                "updated_at": ts(age_m),
+            }
+
+        class _SnapRunner(self._FullCiFakeRunner):
+            def __init__(
+                self,
+                *,
+                pages: Mapping[int, Any],
+                total_count: int | None = None,
+                error: str = "",
+            ) -> None:
+                super().__init__()
+                self.pages = dict(pages)
+                self.total_count = total_count
+                self.error = error
+
+            def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+                joined = " ".join(str(arg) for arg in args)
+                if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined:
+                    if self.error:
+                        raise bridge.GitHubReviewBridgeError(self.error)
+                    match = re.search(r"[?&]page=(\d+)", str(args[-1]))
+                    page = int(match.group(1)) if match else 1
+                    body = self.pages.get(page, {"workflow_runs": []})
+                    if isinstance(body, dict) and "workflow_runs" not in body:
+                        return body
+                    result: dict[str, Any] = {"workflow_runs": list(body)}
+                    if self.total_count is not None:
+                        result["total_count"] = self.total_count
+                    return result
+                return super().run_json(args, payload=payload)
+
+        hundred = [mk_run(i, "completed", "success", 200 - i) for i in range(1, 101)]
+        latest = mk_run(101, "completed", "failure", 1)
+
+        complete = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={1: hundred, 2: [latest]}, total_count=101),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertIsNotNone(complete.fetched_runs)
+        assert complete.fetched_runs is not None
+        self.assertEqual(len(complete.fetched_runs), 101)
+        self.assertEqual(complete.fetched_runs[-1]["id"], 101)
+
+        errored = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={}, error="HTTP 502 Bad Gateway"),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(errored.status, "unknown")
+        self.assertIsNone(errored.fetched_runs)
+
+        malformed = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={1: {"total_count": 1}}),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(malformed.status, "unknown")
+        self.assertIsNone(malformed.fetched_runs)
+
+        truncated = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={1: hundred, 2: []}, total_count=101),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(truncated.status, "unknown")
+        self.assertIsNone(truncated.fetched_runs)
+
+
+class PreDispatchConfirmationTests(unittest.TestCase):
+    """A POST needs the repository runs view to agree there is nothing to reuse.
+
+    Run ids, heads and branches are the historical #9497 / #9505 duplicates of
+    2026-12-29. The omitted or untitled first answers are offline
+    reproductions: what GitHub returned at the second dispatch was not kept.
+    """
+
+    WORKFLOW_ID = 278205246
+    SAMPLES = (
+        (
+            9497,
+            "d1751e2c0a7972204c9a3737a410a383937b9d13",
+            "task/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
+            52571193334,
+            "in_progress",
+        ),
+        (
+            9505,
+            "acd401edfe1f7a377b02edfce47d690cde0bb1c6",
+            "task/TEMPLATE-SEARCH-RUN-BUDGET-20261224-DEV-1",
+            52576555760,
+            "queued",
+        ),
+    )
+
+    def _run(self, sample=None, **overrides: Any) -> dict[str, Any]:
+        pr, head, branch, run_id, status = sample or self.SAMPLES[0]
+        return {
+            "id": run_id,
+            "workflow_id": self.WORKFLOW_ID,
+            "run_attempt": 1,
+            "event": "workflow_dispatch",
+            "head_sha": head,
+            "head_branch": branch,
+            "display_title": f"Branch CI Gate PR#{pr} {head}",
+            "status": status,
+            "conclusion": None,
+            "created_at": "2026-12-29T17:07:49Z",
+            "updated_at": "2026-12-29T17:20:00Z",
+            **overrides,
+        }
+
+    def _dispatch(
+        self,
+        *,
+        workflow_view: list[dict[str, Any]],
+        repository_view: Any,
+        sample=None,
+        recover: bool = True,
+        now: float | None = None,
+    ) -> tuple[Any, int]:
+        pr, head, branch, _, _ = sample or self.SAMPLES[0]
+        workflow_id = self.WORKFLOW_ID
+        posts: list[Any] = []
+
+        class Runner:
+            def run_json(self, args, *, payload=None):
+                endpoint = " ".join(args)
+                if endpoint.endswith("/actions/workflows?per_page=100"):
+                    return {
+                        "workflows": [
+                            {"id": workflow_id, "name": "Branch CI Gate", "state": "active"}
+                        ]
+                    }
+                if endpoint.endswith("/dispatches --input -"):
+                    posts.append(payload)
+                    return None
+                if f"/actions/workflows/{workflow_id}/runs?" in endpoint:
+                    return {"workflow_runs": workflow_view}
+                assert f"/actions/runs?event=workflow_dispatch&head_sha={head}" in endpoint
+                if isinstance(repository_view, Exception):
+                    raise repository_view
+                if isinstance(repository_view, list):
+                    return {"workflow_runs": repository_view}
+                return repository_view
+
+        outcome = bridge.dispatch_branch_ci_if_needed(
+            Runner(),
+            repository=REPOSITORY,
+            binding={"pr": pr, "head_sha": head, "head_branch": branch, "base": "dev"},
+            recover=recover,
+            now=now,
+        )
+        return outcome, len(posts)
+
+    def test_historical_duplicates_are_not_redispatched(self) -> None:
+        for sample in self.SAMPLES:
+            for state in ({}, {"status": "completed", "conclusion": "success"}):
+                live = self._run(sample, **state)
+                untitled = {**live, "display_title": "Branch CI Gate"}
+                for label, first in (("omitted", []), ("untitled", [untitled])):
+                    with self.subTest(pr=sample[0], first=label, state=state):
+                        outcome, posts = self._dispatch(
+                            sample=sample, workflow_view=first, repository_view=[live]
+                        )
+                        self.assertEqual(posts, 0)
+                        self.assertEqual(outcome.status, "dispatched")
+                        self.assertEqual(outcome.run_id, sample[3])
+
+    def test_untitled_first_answer_not_resolved_by_id_never_dispatches(self) -> None:
+        for sample in self.SAMPLES:
+            manual = self._run(sample, id=1, display_title=f"Branch CI Gate {sample[1]}")
+            for state in ({}, {"status": "completed", "conclusion": "success"}):
+                untitled = self._run(sample, display_title="Branch CI Gate", **state)
+                ended = {**untitled, "status": "completed", "conclusion": "failure"}
+                for label, second in (("omitted", []), ("manual_only", [manual]), ("ended", [ended])):
+                    with self.subTest(pr=sample[0], second=label, state=state):
+                        outcome, posts = self._dispatch(
+                            sample=sample, workflow_view=[untitled], repository_view=second
+                        )
+                        self.assertEqual((outcome.status, posts), ("unknown", 0), outcome.detail)
+
+    def test_untitled_run_later_titled_as_someone_else_still_dispatches(self) -> None:
+        head = self.SAMPLES[0][1]
+        untitled = self._run(display_title="Branch CI Gate")
+        for label, title in (("other_pr", f"Branch CI Gate PR#1 {head}"), ("manual", f"Branch CI Gate {head}")):
+            with self.subTest(label):
+                outcome, posts = self._dispatch(
+                    workflow_view=[untitled],
+                    repository_view=[{**untitled, "display_title": title}],
+                )
+                self.assertEqual((outcome.status, posts), ("dispatched_now", 1), outcome.detail)
+
+    def test_unconfirmable_second_view_never_dispatches(self) -> None:
+        failed = self._run(status="completed", conclusion="failure")
+        rerun = {**failed, "run_attempt": 2, "status": "waiting_for_something_new"}
+        untitled = self._run(display_title="Branch CI Gate")
+        unnamed = {**untitled, "status": "completed", "conclusion": "failure"}
+        bare = {**failed, "display_title": "Branch CI Gate"}
+        cases = {
+            "known_id_untitled_same_attempt": ([failed], [bare]),
+            "known_id_untitled_attempt_1_to_2": ([failed], [{**bare, "run_attempt": 2}]),
+            "known_id_untitled_attempt_2_to_3": (
+                [{**failed, "run_attempt": 2}],
+                [{**bare, "run_attempt": 3}],
+            ),
+            "untitled_failure_only_in_first_view": ([unnamed], []),
+            "untitled_failure_only_in_second_view": ([], [unnamed]),
+            "untitled_failure_in_both": ([unnamed], [unnamed]),
+            "query_failed": ([], bridge.GitHubReviewBridgeError("HTTP 503")),
+            "malformed": ([], {}),
+            "truncated": ([], {"total_count": 2, "workflow_runs": [failed]}),
+            "untitled_in_both": ([untitled], [untitled]),
+            "failure_only_in_second_view": ([], [failed]),
+            "failure_missing_from_second_view": ([failed], []),
+            "newer_attempt_in_second_view": ([failed], [rerun]),
+        }
+        for label, (first, second) in cases.items():
+            with self.subTest(label):
+                outcome, posts = self._dispatch(workflow_view=first, repository_view=second)
+                self.assertEqual(posts, 0)
+                self.assertEqual(outcome.status, "unknown", outcome.detail)
+
+    def test_views_must_agree_on_the_time_that_starts_the_cooldown(self) -> None:
+        now = bridge._parse_iso_timestamp("2026-12-29T17:50:00Z")
+        failed = self._run(
+            status="completed", conclusion="failure", created_at="2026-12-29T17:00:00Z"
+        )
+        old, recent = "2026-12-29T17:10:00Z", "2026-12-29T17:49:00Z"
+        cases = {
+            "old_then_recent": (old, recent, "unknown", 0),
+            "missing_then_recent": (None, recent, "unknown", 0),
+            "recent_then_old": (recent, old, "dispatched", 0),
+            "old_then_missing": (old, None, "unknown", 0),
+            "both_recent": (recent, recent, "dispatched", 0),
+            "both_old": (old, old, "dispatched_now", 1),
+            "same_instant_other_format": (old, "2026-12-29T17:10:00+00:00", "dispatched_now", 1),
+            "both_fall_back_to_created": (None, None, "dispatched_now", 1),
+        }
+        for label, (first, second, status, expected_posts) in cases.items():
+            with self.subTest(label):
+                outcome, posts = self._dispatch(
+                    workflow_view=[{**failed, "updated_at": first}],
+                    repository_view=[{**failed, "updated_at": second}],
+                    now=now,
+                )
+                self.assertEqual((outcome.status, posts), (status, expected_posts), outcome.detail)
+        with self.subTest("no_usable_time_in_second_view"):
+            outcome, posts = self._dispatch(
+                workflow_view=[failed],
+                repository_view=[{**failed, "created_at": None, "updated_at": None}],
+                now=now,
+            )
+            self.assertEqual((outcome.status, posts), ("unknown", 0), outcome.detail)
+
+    def test_rerun_in_progress_in_second_view_is_not_redispatched(self) -> None:
+        failed = self._run(status="completed", conclusion="failure")
+        outcome, posts = self._dispatch(
+            workflow_view=[failed],
+            repository_view=[{**failed, "run_attempt": 2, "status": "in_progress", "conclusion": None}],
+        )
+        self.assertEqual((outcome.status, posts), ("dispatched", 0))
+
+    def test_first_dispatch_and_bounded_recovery_still_post_exactly_once(self) -> None:
+        pr, head, _, _, _ = self.SAMPLES[0]
+        failed = self._run(status="completed", conclusion="failure")
+        older_green = self._run(
+            id=1, status="completed", conclusion="success", updated_at="2026-12-29T17:10:00Z"
+        )
+        cases = {
+            "no_run": ([], []),
+            "other_pr": ([], [self._run(display_title=f"Branch CI Gate PR#1 {head}")]),
+            "other_head": ([], [self._run(head_sha="f" * 40, display_title=f"Branch CI Gate PR#{pr} {'f' * 40}")]),
+            "other_branch": ([], [self._run(head_branch="task/OTHER")]),
+            "other_workflow": ([], [self._run(workflow_id=1)]),
+            "manual_without_pr_number": ([], [self._run(display_title=f"Branch CI Gate {head}")]),
+            "known_failure": ([failed], [failed]),
+            "known_older_green_and_newer_failure": ([older_green, failed], [older_green, failed]),
+        }
+        for label, (first, second) in cases.items():
+            with self.subTest(label):
+                outcome, posts = self._dispatch(workflow_view=first, repository_view=second)
+                self.assertEqual((outcome.status, posts), ("dispatched_now", 1), outcome.detail)
+
+
 if __name__ == "__main__":
     unittest.main()

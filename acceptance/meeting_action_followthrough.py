@@ -85,7 +85,7 @@ def check_viewer_negative(viewer: Fetch, report: dict[str, Any], scope: tuple) -
             report["unavailable"].append("Research:viewer_list_read")
         report["viewer_negative"] = {"actor_id": me["operator_id"], "role": "viewer", "denied_ticket_ids": denied}
     if report["failed"] or report["unavailable"]:
-        report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403"))]
+        report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403", ":denied"))]
         report.update(passed=False, pending=False, verdict="violation" if report["failed"] else
                       "denied" if report["denied"] else "unavailable")
         if (isinstance(report.get("verification_boundary"), dict)
@@ -1089,11 +1089,12 @@ def _evidence(ticket, refs, actor, fails, unavailable, fetch, *,
 
 
 def check_ticket(action, t, meeting, scope, fetch, unavailable):
-    """Join adoption, deterministic ticket identity, owner, series and citations."""
+    """Join the assignment, deterministic ticket identity, owner, series and citations."""
     aid, mid = action.get("action_id"), meeting.get("meeting_id")
     fails = []
     origin = t.get("meeting_action") or {}
-    if not aid or t.get("ticket_id") != aid or t.get("action_id") != aid or action.get("ticket_id") != aid:
+    if (not isinstance(origin, Mapping) or not aid or t.get("ticket_id") != aid
+            or t.get("action_id") != aid or action.get("ticket_id") != aid):
         return {}, ["ticket_not_canonical"]
     if t.get("tenant_id") != scope[0]:
         fails.append(f"ticket_wrong_tenant:{aid}")
@@ -2233,7 +2234,7 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     fails, unavailable, pending = (report[k] for k in ("failed", "unavailable", "pending_observations"))
 
     def finish():
-        report["denied"] = [s for s in unavailable if s.endswith((":http_401", ":http_403"))]
+        report["denied"] = [s for s in unavailable if s.endswith((":http_401", ":http_403", ":denied"))]
         report["pending"] = bool(pending) and not fails and not unavailable
         report["passed"] = not (fails or unavailable or pending)
         report["verdict"] = ("violation" if fails else "denied" if report["denied"] else
@@ -2277,9 +2278,41 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     if m1.get("status") != "closed":
         pending.append("m1_not_closed")
     actions = _rows(m1.get("actions"))
+    # Round-two work was issued before synthesis. Check the same Research
+    # contract and subsequent opportunity without treating it as an adoption.
+    in_round = m1.get("in_round_actions", [])
+    if not isinstance(in_round, list) or len(in_round) > 1 or (in_round and not isinstance(in_round[0], dict)):
+        fails.append("m1_invalid_in_round_actions")
+        return finish()
+    if in_round:
+        row = in_round[0]
+        tid = row.get("ticket_id")
+        pointer = row.get("downstream")
+        if (m1.get("status") != "closed" or not isinstance(tid, str) or not tid.strip()
+                or row.get("action_id") != tid or row.get("dispatch_error")
+                or not isinstance(row.get("state"), str) or row["state"] not in OPEN_STATES | EVIDENCE_STATES
+                or row.get("tenant_id", expected_scope[0]) != expected_scope[0]
+                or row.get("meeting_id", m1_id) != m1_id
+                or not isinstance(pointer, Mapping) or pointer.get("id") != tid
+                or pointer.get("target") != "research_tickets" or pointer.get("href") != TICKET_PATH.format(tid)):
+            fails.append("m1_invalid_in_round_receipt")
+            return finish()
+        live = row.get("live_owner_status")
+        if not isinstance(live, Mapping) or live.get("status") != "ok":
+            denied = isinstance(live, Mapping) and live.get("status") == "denied"
+            unavailable.append(f"Research:live_owner_status:{tid}:" + ("denied" if denied else "unavailable"))
+        else:
+            ticket = live.get("ticket")
+            if (not isinstance(ticket, Mapping) or ticket.get("ticket_id") != tid or ticket.get("action_id") != tid
+                    or ticket.get("meeting_id") != m1_id or ticket.get("tenant_id", expected_scope[0]) != expected_scope[0]):
+                fails.append("m1_in_round_live_ticket_mismatch")
+        actions.extend(in_round)
     if not actions:
         fails.append("m1_has_no_adopted_actions")
-    if len(actions) > MAX_ACTIONS or len({a.get("action_id") for a in actions}) != len(actions):
+    if any(not isinstance(a.get("action_id"), str) or not a["action_id"].strip() for a in actions):
+        fails.append("ticket_not_canonical")
+        return finish()
+    if len(actions) > MAX_ACTIONS or len({a["action_id"] for a in actions}) != len(actions):
         fails.append("m1_duplicate_or_excess_actions")
         return finish()
     tickets = []
@@ -2504,7 +2537,7 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
                     report["passed"], report["pending"] = False, False
             elif not wait_report.get("passed"):
                 report["passed"], report["pending"] = False, False
-        report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403"))]
+        report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403", ":denied"))]
         report["verdict"] = (
             "violation" if report["failed"]
             else "denied" if report["denied"]

@@ -4017,3 +4017,123 @@ def test_shared_action_context_budget_status_bytes_exact_boundary_real_owner(
     else:
         assert by_state["returned"]["evidence_available"] is False
         assert all(r["status"] == "unavailable" and r["reason"] == "shared_action_context_byte_budget" for r in ret_ev)
+
+
+@pytest.mark.parametrize("kind,owner", [("persona", "persona-1"), ("human", "operator")])
+def test_closed_round_original_joins_next_meeting_without_redispatch(world, tmp_path, monkeypatch, kind, owner):
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+    from acceptance.meeting_action_followthrough import check_ticket
+
+    transport, calls = _bridge(world[1])
+    dispatch = mo.dispatch_meeting_actions
+    monkeypatch.setattr(mo, "_active_transport", lambda given: given or transport)
+    monkeypatch.setattr(mo, "dispatch_meeting_actions", lambda meeting: dispatch(
+        meeting, transport=transport, store_path=tmp_path / "dispatch.json"))
+    mid = "mtg-round-issuer"
+    m = dict(meeting_id=mid, tenant_id=TENANT, meeting_series=SERIES, meeting_type="MT-1",
+             participant_action_capabilities=[dict(persona_id="persona-1", status="allowed",
+                 can_receive_persona_action=True, allowed_deliverables=["research_note"])],
+             case_file_items=[{"item_id": "facts:source", "excerpt": "Two alternatives"}])
+    spec = _adopted("compare", owner, kind)
+    if kind == "human":
+        spec["human_requirement"] = "Supply licensed data"
+    wait = meetings._build_in_round_wait_state(
+        meeting=m, chair_decision={"decision": "wait_for_evidence", "wait_for": spec},
+        allowed_case_ids={"facts:source"}, calls_made=4, max_calls=12)
+    assert wait and wait["ticket_id"]
+    tid = wait["ticket_id"]
+    wait.update(status="timed_out", resumed_once=True)
+    m.update(status="closed", closed_at=meetings.utc_now(), wait_state=wait, actions=[],
+             synthesis={"actions": [], "no_action_reason": "No further assignments."})
+    original = copy.deepcopy(m)
+    ticket = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    prior = mo.read_meeting_actions(dict(tenant_id=TENANT, meeting_series=SERIES, meeting_id="mtg-next"))
+    assert [a["ticket_id"] for a in prior["items"]] == [tid]
+    assert sum(method == "POST" for method, _ in calls) == 1
+    calls.clear()
+    view = meetings.get_meeting_detail_view(SimpleNamespace(get_meeting=lambda _: m), tenant_id=TENANT, meeting_id=mid)
+    result = shape_meeting_detail(view, is_operator=True, caller_user_id="op", snapshot_at=meetings.utc_now(),
+                                  tenant_id=TENANT)
+    assert calls == [("GET", f"{URL}/{tid}")] and m == original
+    row, = result["in_round_actions"]
+    assert row["live_owner_status"]["ticket"]["revision"] == ticket["revision"] == 0
+    unavailable = []
+    summary, errors = check_ticket(row, ticket, result, (TENANT, "MT-1", SERIES["subject_ref"]), None, unavailable)
+    assert not errors and not unavailable
+    assert not summary["submitted"] and not summary["accepted"]
+
+
+@pytest.fixture
+def round_stack(tmp_path, monkeypatch, request):
+    # Let pytest collect the other module with its own isolated adapter imports.
+    from services.consultation.tests import test_persona_meetings as cases
+
+    monkeypatch.setattr(cases, "TENANT", TENANT)
+    yield from cases.stack.__wrapped__(tmp_path, monkeypatch, request)
+
+
+def test_new_round_ticket_returned_before_close_preserves_executor_snapshot(world, monkeypatch, round_stack):
+    from dataclasses import replace
+    from services.consultation import workflow_executor
+    from services.consultation.tests import test_persona_meetings as cases
+
+    ctx = round_stack
+    transport, calls = _bridge(world[1])
+    send = mo._action_request
+
+    def research(*args, **kwargs):
+        kwargs["transport"] = transport
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", research)
+    obtain = cases.HttpContributionProvider.obtain
+
+    def ask_human(self, *, request, **kwargs):
+        reply = obtain(self, request=request, **kwargs)
+        meeting = request.get("meeting") or {}
+        if (meeting.get("round") != 2 or meeting.get("phase") == "synthesis"
+                or request["participant"]["persona_id"] != "persona-alpha"):
+            return reply
+        wait = _adopted("compare", "operator", "human", source_refs=["facts:mt1:base"],
+                        human_requirement="Supply licensed data", wait_seconds=600)
+        decision = dict(decision="wait_for_evidence", reason="Need a comparison", wait_for=wait)
+        return replace(reply, event_content=dict(reply.event_content or {}, chair_decision=decision))
+
+    monkeypatch.setattr(cases.HttpContributionProvider, "obtain", ask_human)
+    app = cases.consultation_main
+    mid = cases._open_chair_timing_meeting(ctx, new_evidence=[])
+    assert cases._tick(ctx)["waiting"] == 1
+    tid = app.store.get_meeting(mid)["wait_state"]["ticket_id"]
+    original = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    submitted = advance(command(world, original, "submit", actor="staff", roles=("operator",),
+                                evidence_note={"title": "Comparison", "body": "A had two samples, B had one."}))
+    assert submitted["revision"] == 1 and app.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid)
+    assert cases._tick(ctx)["completed"] == 1
+    stored = copy.deepcopy(app.store.get_meeting(mid))
+    assert stored["status"] == "closed" and stored["wait_state"]["status"] == "resumed"
+    snapshot, = stored["prior_actions"]
+    assert (snapshot["meeting_id"], snapshot["ticket_id"], snapshot["revision"]) == (mid, tid, 1)
+    assert calls.count(("POST", URL)) == 1
+    calls.clear()
+    detail = ctx["client"].get_meeting(mid)
+    assert calls == [("GET", f"{URL}/{tid}")]
+    assert not detail["actions"] and not detail["prior_actions"] and not detail["synthesis"]["actions"]
+    row, = detail["in_round_actions"]
+    assert row["ticket_id"] == tid and row["state"] == "open"
+    assert row["live_owner_status"]["ticket"]["state"] == "submitted"
+    assert app.store.get_meeting(mid) == stored
+    # Replay the executor's HTTP load/sync after close. The submitted revision
+    # is still needed to retry a chair review and must survive the round trip.
+    proxy = workflow_executor._HttpMeetingStoreProxy(ctx["cfg"], mid, "retry")
+    retry = proxy.get_meeting(mid)
+    assert retry["prior_actions"] == [snapshot]
+    proxy.put_meeting(retry)
+    after = app.store.get_meeting(mid)
+    for key in ("prior_actions", "in_round_actions", "synthesis"):
+        assert after[key] == stored[key]
+    page = mo.read_meeting_actions(dict(tenant_id=TENANT, meeting_id="mtg-next", meeting_series=stored["meeting_series"]))
+    prior, = page["items"]
+    assert (prior["ticket_id"], prior["state"], prior["revision"]) == (tid, "submitted", 1)
+    assert all(method == "GET" for method, _ in calls)

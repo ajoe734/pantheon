@@ -43,6 +43,8 @@ import uuid
 from services.persona import consult_triggers
 
 from .meeting_outputs import (
+    ACTION_STATES,
+    _action_ticket_downstream,
     action_assignment_budget_error,
     action_source_identity_error,
     action_source_refs_error,
@@ -6886,12 +6888,54 @@ def list_meetings_view(
     }
 
 
+def _closed_round_receipt(
+    detail: Mapping[str, Any], tenant_id: str, meeting_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Only the round-two dispatch receipt proves issuance. A wait can name older work."""
+    wait = detail.get("wait_state")
+    rows = detail.get("in_round_actions")
+    if (not detail.get("closed_at") or detail.get("meeting_id") != meeting_id
+            or detail.get("tenant_id") != tenant_id or not meeting_id or not tenant_id
+            or not isinstance(wait, Mapping) or _is_private_wait_state(wait)
+            or wait.get("status") not in ("timed_out", "resumed") or wait.get("resumed_once") is not True
+            or wait.get("completed_rounds") != [1, 2] or wait.get("meeting_id") != meeting_id
+            or wait.get("tenant_id", tenant_id) != tenant_id
+            or not isinstance(rows, list) or not rows or not isinstance(rows[0], dict)):
+        return None
+    row = rows[0]
+    # The chair can issue just one ticket. Identical repeated receipts count once.
+    if any(other != row for other in rows[1:]):
+        return None
+    source = row.get("source_action_id")
+    refs = row.get("source_refs")
+    if (action_source_identity_error(source, detail)
+            or row.get("tenant_id", tenant_id) != tenant_id or row.get("meeting_id", meeting_id) != meeting_id
+            or _is_private_wait_state(row) or row.get("dispatch_error")
+            or not isinstance(row.get("state"), str) or row["state"] not in ACTION_STATES
+            or row.get("assignee_kind") not in ("persona", "human")
+            or not _parse_wait_deadline_iso(row.get("due_at"))
+            or any(not isinstance(row.get(k), str) or not row[k].strip()
+                   for k in ("assignee", "deliverable", "acceptance_criterion"))
+            or any(row[k] != wait.get(k) for k in ("assignee", "assignee_kind", "acceptance_criterion"))
+            or not isinstance(refs, list) or not 1 <= len(refs) <= 8
+            or any(not isinstance(ref, str) or not ref.strip() for ref in refs)):
+        return None
+    # Research keys the original ticket by authenticated tenant, meeting and chair source.
+    identity = json.dumps([tenant_id, meeting_id, source], separators=(",", ":"))
+    tid = "rt-action-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    if (row.get("ticket_id") != tid or row.get("action_id") != tid or wait.get("ticket_id") != tid
+            or row.get("downstream") != _action_ticket_downstream(tid)):
+        return None
+    return row
+
+
 def get_meeting_detail_view(
     store: Any,
     *,
     tenant_id: str,
     meeting_id: str,
     workflow_state: Any = None,
+    executor_snapshot: bool = False,
 ) -> Optional[Dict[str, Any]]:
     m = store.get_meeting(meeting_id)
     if not m or str(m.get("tenant_id") or "default") != tenant_id:
@@ -6949,10 +6993,42 @@ def get_meeting_detail_view(
     synth["proposals"] = proposals
     current_actions = list(synth.get("actions") or [])
     prior_actions = list(detail.get("prior_actions") or [])
-    for action in current_actions + prior_actions:
-        if isinstance(action, dict) and action.get("ticket_id"):
-            from .meeting_outputs import read_action_status
-            action["live_owner_status"] = read_action_status(tenant_id, str(action["ticket_id"]))
+    # A timely return is frozen in prior_actions for round three and review retries.
+    # Keep that executor input intact, but display the issuing receipt only once.
+    receipt = None
+    if not executor_snapshot and detail.get("status") == "closed" and "in_round_actions" in detail:
+        receipt = _closed_round_receipt(detail, tenant_id, meeting_id)
+        if receipt:
+            tid = receipt["ticket_id"]
+            if detail["wait_state"]["status"] == "resumed":
+                prior_actions = [
+                    a for a in prior_actions
+                    if not (isinstance(a, Mapping) and a.get("meeting_id") == meeting_id
+                            and a.get("tenant_id", tenant_id) == tenant_id
+                            and a.get("ticket_id") == a.get("action_id") == tid)
+                ]
+            if any(isinstance(a, Mapping) and tid in (a.get("ticket_id"), a.get("action_id"))
+                   for a in current_actions + prior_actions):
+                receipt = None
+        detail["in_round_actions"] = [receipt] if receipt else []
+    for action in current_actions + prior_actions + ([receipt] if receipt else []):
+        if not isinstance(action, dict) or not action.get("ticket_id"):
+            continue
+        from .meeting_outputs import read_action_status
+
+        live = read_action_status(tenant_id, str(action["ticket_id"]))
+        if action is receipt:
+            receipt.pop("last_failed_chair_review", None)
+            if live.get("status") == "ok":
+                ticket = live.get("ticket")
+                fields = ("ticket_id", "action_id", "assignee", "assignee_kind", "acceptance_criterion", "due_at")
+                if (not isinstance(ticket, Mapping) or ticket.get("meeting_id") != meeting_id
+                        or ticket.get("tenant_id", tenant_id) != tenant_id
+                        or ticket.get("owner") != receipt["assignee"]
+                        or any(ticket.get(k) != receipt[k] for k in fields)
+                        or (not ticket.get("deliverable_omitted") and ticket.get("deliverable") != receipt["deliverable"])):
+                    live = {"status": "unavailable", "reason": "research_owner_assignment_mismatch"}
+        action["live_owner_status"] = live
     # Frozen snapshots remain intact; live owner progress is explicitly separate.
     detail["actions"] = current_actions
     detail["prior_actions"] = prior_actions
