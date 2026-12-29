@@ -2,7 +2,7 @@
   "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
   "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
   "register_class": "RC2",
-  "base": "6aa9322798c95c8e382999be75a9efb4d64669e3",
+  "base": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
   "delivery_state": "ready_for_review",
   "hosted_mutation_performed": false,
   "input_evidence": {
@@ -46,9 +46,9 @@
     },
     "automatic_reconcile_changed": false,
     "checked_mcp_servers_relaxed": false,
-    "recovery_method": "Under existing agent_registry_lock(), CAS re-verify raw mcp.servers/agents.list SHA-256, release pair, provenance, code digests, 3-server active policy, exact 3-entry shape (2 flags-only + worker differing only in PERSONA_TOOL_BROKER_TOKEN=__OPENCLAW_REDACTED__), and 0 deny-all violations; stage single-field restore of ${PERSONA_TOOL_BROKER_TOKEN} via pinned openclaw config set --strict-json --replace; before every subsequent write (staged, reconcile, and rollback) re-verify release pair, agents.list SHA-256, deny-all == 0, activation/expected builder, and exact attributable mcp.servers state (staged_servers or expected). Stop writing without overwriting on concurrent change (rollback_skipped_concurrent_change) or unreadable post-write/pre-rollback state (post_write_state_unknown, post_stage_readback_unavailable, post_reconcile_readback_unavailable, rollback_skipped_state_unknown). Conditional rollback runs and reports rolled_back=True only after verified post-rollback readback of mcp.servers, agents.list, deny-all == 0, and release pair; rollback write/timeout/non-zero or post-rollback read failure reports rollback_failed (rolled_back=False). Staged or full entries left on disk may still return HTTP 200 on readback, and a second ensure_governed_mcp_servers call is write-capable if state/activation drifted or aborted at staged.",
-    "refusal_cases_verified": 19,
-    "post_write_fault_cases_verified": 21,
+    "recovery_method": "Under existing agent_registry_lock(), validate fixed and live release pair objects have exact non-empty trimmed string keys (frontend, backend, pair; None/{}/missing/blank/extra fail with release_pair_unavailable and 0 writes), CAS re-verify raw mcp.servers/agents.list SHA-256, provenance, code digests, all 7 historical activation flags independently (closing the research-authority any() gap when QUANTLIB_PRICING or RESEARCH_BACKTEST is disabled), exact 3-entry shape against the independent all-enabled historical baseline (2 flags-only + worker differing only in PERSONA_TOOL_BROKER_TOKEN=__OPENCLAW_REDACTED__), and 0 deny-all violations; stage single-field restore of ${PERSONA_TOOL_BROKER_TOKEN} via pinned openclaw config set --strict-json --replace; during reconcile, wrap unmodified ensure_governed_mcp_servers with per-stage get/set guards tracking reconcile_set_attempted and reconcile_set_succeeded (verifying mcp.servers get output matches the current stage, agents.list get keeps pre_agents_sha256 and 0 deny-all violations, allowing at most one reconcile set whose payload exactly equals expected from locked staged_servers source only). Attributable rollback states follow actual write phase: (staged_servers,) before reconcile set attempt, (staged_servers, expected) only while reconcile set outcome is uncertain, and (expected,) after reconcile set succeeded. Stop writing without overwriting on concurrent change (rollback_skipped_concurrent_change) or unreadable/invalid post-write/pre-rollback state (post_write_state_unknown, post_stage_readback_unavailable, post_reconcile_readback_unavailable, rollback_skipped_state_unknown). Conditional rollback runs and reports rolled_back=True only after verified post-rollback readback of mcp.servers, agents.list, deny-all == 0, and complete release pair; rollback write/timeout/non-zero or post-rollback read failure reports rollback_failed (rolled_back=False). Staged or full entries left on disk may still return HTTP 200 on readback, and a second ensure_governed_mcp_servers call is write-capable if state/activation drifted or aborted at staged.",
+    "refusal_cases_verified": 27,
+    "post_write_fault_cases_verified": 29,
     "refusal_labels": [
       "provenance_unverified",
       "code_digests_unverified",
@@ -82,34 +82,29 @@
     },
     "adjacent_mcp_and_adapter": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py -k \"governed_mcp or mcp_servers or readback\"",
-      "result": "61 passed, 144 deselected, 9 warnings in 16.16s",
+      "result": "61 passed, 144 deselected, 9 warnings in 22.35s",
       "exit_code": 0
     },
-    "compose_contract_and_sync": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_persona_tool_mcp_runtime_compose_contract.py integrations/openclaw/test_persona_agent_sync.py",
-      "result": "81 passed in 9.48s",
-      "exit_code": 0
-    },
-    "persona_tool_probes": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short acceptance/test_persona_tool_probes.py",
-      "result": "116 passed, 2 warnings in 9.76s",
+    "compose_contract_sync_and_probes": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_persona_tool_mcp_runtime_compose_contract.py integrations/openclaw/test_persona_agent_sync.py acceptance/test_persona_tool_probes.py",
+      "result": "197 passed, 2 warnings in 41.81s",
       "exit_code": 0
     },
     "refusal_and_post_write_fault_cases": {
       "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py -k \"refuses_untrusted or post_write_and_rollback_faults\"",
-      "result": "40 passed, 4 deselected, 64 warnings in 27.71s",
+      "result": "56 passed, 4 deselected, 96 warnings in 49.93s",
       "exit_code": 0
     },
     "full_real_openclaw_suite": {
       "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
-      "result": "44 passed, 72 warnings in 271.77s (0:04:31) (0 skipped)",
+      "result": "60 passed, 104 warnings in 522.67s (0:08:42) (0 skipped)",
       "exit_code": 0
     }
   },
   "uncovered_and_limits": [
     "No hosted dev read/write, grant change, pilot reopen, or deployment was executed by this task.",
     "Byte deltas alone do not prove the content of hosted fields; live owner execution still requires pre-flight raw-shape, provenance, release-pair, and lease verification.",
-    "Automatic rollback is conditional on locked pre-rollback proof of attributable state (staged_servers or expected) with unchanged release pair, agents.list, and activation policy; concurrent changes or unreadable state stop writing with rolled_back=False.",
+    "Automatic rollback is conditional on locked pre-rollback proof of write-phase attributable state ((staged_servers,) before reconcile set attempt, (staged_servers, expected) while reconcile set outcome is uncertain, (expected,) after reconcile set succeeded) with complete valid unchanged release pair, agents.list, and all 7 historical activation flags; concurrent changes or unreadable/invalid state stop writing with rolled_back=False.",
     "Failed or skipped rollback does not guarantee HTTP 503: valid staged or full entries left on disk return HTTP 200 on readback.",
     "A second ensure_governed_mcp_servers call is write-capable and may write if state or activation drifted or recovery aborted in staged state.",
     "Separate Governance grant schema digest mismatch and data_entitlement_denied on persona-2448c7053e33ea48da47 remain untouched.",

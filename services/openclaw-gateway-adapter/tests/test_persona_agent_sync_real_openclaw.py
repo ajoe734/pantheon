@@ -34,6 +34,20 @@ ALL_THREE_MCP_ENV = {
     "PERSONA_QUANTLIB_PRICING_ENABLED": "true",
     "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true",
 }
+REQUIRED_RELEASE_PAIR_KEYS = ("frontend", "backend", "pair")
+REQUIRED_HISTORICAL_MCP_FLAGS = tuple(
+    sorted(
+        {
+            sync.MCP_REGISTRATION_ENABLED_ENV,
+            *(
+                key
+                for spec in sync.GOVERNED_MCP_SERVERS.values()
+                for key in (*spec["activation_envs"], spec["owner_approval_env"])
+            ),
+        }
+    )
+)
+_TRUE_FLAG_VALUES = frozenset({"1", "true", "yes", "on"})
 MCP_SEED_META = {"lastTouchedVersion": "2026.7.1", "lastTouchedAt": "2026-12-27T18:00:00.000Z"}
 
 IMAGE = (
@@ -275,6 +289,22 @@ def _parse_raw_openclaw_config(read_raw_config):
     return servers, agents
 
 
+def _validated_release_pair(value, *, invalid_reason: str) -> dict[str, str]:
+    if not isinstance(value, dict) or set(value.keys()) != set(REQUIRED_RELEASE_PAIR_KEYS):
+        raise RecoveryRefusal(invalid_reason, rolled_back=False)
+    out: dict[str, str] = {}
+    for key in REQUIRED_RELEASE_PAIR_KEYS:
+        raw = value.get(key)
+        if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+            raise RecoveryRefusal(invalid_reason, rolled_back=False)
+        out[key] = raw
+    return out
+
+
+def _historical_all_flags_enabled(env) -> bool:
+    return all(str(env.get(key) or "").strip().lower() in _TRUE_FLAG_VALUES for key in REQUIRED_HISTORICAL_MCP_FLAGS)
+
+
 def _one_time_existing_owner_worker_recovery(
     *,
     read_raw_config,
@@ -289,35 +319,47 @@ def _one_time_existing_owner_worker_recovery(
     reconcile_fn=sync.ensure_governed_mcp_servers,
 ):
     """Exact one-time existing-owner recovery & failure rollback documented in 09_DEPLOYMENT_AND_ROLLBACK.md."""
-    def _read_release_pair(unavailable_reason: str):
+    def _read_release_pair(unavailable_reason: str) -> dict[str, str]:
         try:
-            return get_release_pair()
+            raw_pair = get_release_pair()
         except Exception as exc:  # noqa: BLE001
             raise RecoveryRefusal(unavailable_reason, rolled_back=False) from exc
+        return _validated_release_pair(raw_pair, invalid_reason=unavailable_reason)
 
     if not provenance_verified:
         raise RecoveryRefusal("provenance_unverified")
     if not code_digests_verified:
         raise RecoveryRefusal("code_digests_unverified")
-    if _read_release_pair("release_pair_unavailable") != expected_release_pair:
+    expected_pair = _validated_release_pair(expected_release_pair, invalid_reason="release_pair_unavailable")
+    if _read_release_pair("release_pair_unavailable") != expected_pair:
         raise RecoveryRefusal("release_pair_mismatch")
 
     with sync.agent_registry_lock():
         servers, agents = _parse_raw_openclaw_config(read_raw_config)
-        if _read_release_pair("release_pair_unavailable") != expected_release_pair:
+        if _read_release_pair("release_pair_unavailable") != expected_pair:
             raise RecoveryRefusal("release_pair_mismatch")
         if _canonical_sha256(servers) != pre_servers_sha256 or _canonical_sha256(agents) != pre_agents_sha256:
             raise RecoveryRefusal("concurrent_config_change")
         expected_active = {sid: True for sid in sync.GOVERNED_MCP_SERVERS}
-        if sync.governed_mcp_activation(env) != expected_active:
+        historical_expected = {
+            sid: sync.build_governed_mcp_server_entry(sid, ALL_THREE_MCP_ENV) for sid in sync.GOVERNED_MCP_SERVERS
+        }
+        historical_legacy = {sid: _flags_only_entry(sid, ALL_THREE_MCP_ENV) for sid in HISTORICAL_TWO_SERVERS}
+        if sync.governed_mcp_activation(env) != expected_active or not _historical_all_flags_enabled(env):
+            raise RecoveryRefusal("activation_policy_mismatch")
+        try:
+            env_expected = {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS}
+        except Exception as exc:  # noqa: BLE001
+            raise RecoveryRefusal("activation_policy_mismatch") from exc
+        if env_expected != historical_expected:
             raise RecoveryRefusal("activation_policy_mismatch")
         if set(servers) != set(sync.GOVERNED_MCP_SERVERS):
             raise RecoveryRefusal("governed_set_mismatch")
 
-        expected = {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS}
+        expected = historical_expected
         for sid in HISTORICAL_TWO_SERVERS:
             if (
-                servers[sid] != _flags_only_entry(sid, env)
+                servers[sid] != historical_legacy[sid]
                 or sync.governed_mcp_shape_mismatches(sid, servers[sid]) != []
             ):
                 raise RecoveryRefusal("legacy_entry_mismatch")
@@ -342,19 +384,25 @@ def _one_time_existing_owner_worker_recovery(
         def _verify_attributable_locked_state(*, attributable_servers, read_error_reason: str):
             try:
                 live_servers, live_agents = _parse_raw_openclaw_config(read_raw_config)
-                live_pair = get_release_pair()
+                live_pair = _validated_release_pair(get_release_pair(), invalid_reason=read_error_reason)
+            except RecoveryRefusal as exc:
+                if exc.reason == read_error_reason:
+                    raise
+                raise RecoveryRefusal(read_error_reason, rolled_back=False) from exc
             except Exception as exc:  # noqa: BLE001
                 raise RecoveryRefusal(read_error_reason, rolled_back=False) from exc
             try:
                 current_activation = sync.governed_mcp_activation(env)
+                all_flags_on = _historical_all_flags_enabled(env)
                 current_expected = {
                     sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS
                 }
             except Exception as exc:  # noqa: BLE001
                 raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False) from exc
             if (
-                live_pair != expected_release_pair
+                live_pair != expected_pair
                 or current_activation != expected_active
+                or not all_flags_on
                 or current_expected != expected
                 or _canonical_sha256(live_agents) != pre_agents_sha256
                 or sync.deny_all_agent_violations(live_agents) != []
@@ -380,7 +428,7 @@ def _one_time_existing_owner_worker_recovery(
                 raise RecoveryRefusal("rollback_failed", rolled_back=False)
             try:
                 restored_servers, restored_agents = _parse_raw_openclaw_config(read_raw_config)
-                restored_pair = get_release_pair()
+                restored_pair = _validated_release_pair(get_release_pair(), invalid_reason="rollback_failed")
             except Exception as exc:  # noqa: BLE001
                 raise RecoveryRefusal("rollback_failed", rolled_back=False) from exc
             if (
@@ -388,7 +436,7 @@ def _one_time_existing_owner_worker_recovery(
                 or _canonical_sha256(restored_servers) != pre_servers_sha256
                 or _canonical_sha256(restored_agents) != pre_agents_sha256
                 or sync.deny_all_agent_violations(restored_agents) != []
-                or restored_pair != expected_release_pair
+                or restored_pair != expected_pair
             ):
                 raise RecoveryRefusal("rollback_failed", rolled_back=False)
             raise RecoveryRefusal(reason, rolled_back=True)
@@ -411,7 +459,7 @@ def _one_time_existing_owner_worker_recovery(
         if write_failure is not None:
             try:
                 live_servers, _ = _parse_raw_openclaw_config(read_raw_config)
-                _ = get_release_pair()
+                _validated_release_pair(get_release_pair(), invalid_reason="post_write_state_unknown")
             except Exception as exc:  # noqa: BLE001
                 raise RecoveryRefusal("post_write_state_unknown", rolled_back=False) from exc
             if live_servers == previous_servers:
@@ -420,12 +468,13 @@ def _one_time_existing_owner_worker_recovery(
 
         try:
             staged_live, staged_agents = _parse_raw_openclaw_config(read_raw_config)
-            staged_pair = get_release_pair()
+            staged_pair = _validated_release_pair(get_release_pair(), invalid_reason="post_stage_readback_unavailable")
         except Exception as exc:  # noqa: BLE001
             raise RecoveryRefusal("post_stage_readback_unavailable", rolled_back=False) from exc
         if (
-            staged_pair != expected_release_pair
+            staged_pair != expected_pair
             or sync.governed_mcp_activation(env) != expected_active
+            or not _historical_all_flags_enabled(env)
             or {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS} != expected
             or _canonical_sha256(staged_agents) != pre_agents_sha256
             or sync.deny_all_agent_violations(staged_agents) != []
@@ -440,12 +489,63 @@ def _one_time_existing_owner_worker_recovery(
         except Exception:  # noqa: BLE001
             _guarded_rollback("recovery_stage_readback_mismatch", attributable_servers=(staged_servers,))
 
+        reconcile_set_attempted = False
+        reconcile_set_succeeded = False
+        expected_canonical_json = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+
         def guarded_reconcile_runner(args):
+            nonlocal reconcile_set_attempted, reconcile_set_succeeded
+            if args[:3] == ["openclaw", "config", "get"] and len(args) >= 4:
+                proc = raw_runner(args)
+                if proc.returncode == 0:
+                    path = args[3]
+                    if path == "mcp.servers":
+                        try:
+                            seen_servers = json.loads((proc.stdout or "").strip())
+                        except Exception:  # noqa: BLE001
+                            return proc
+                        if isinstance(seen_servers, dict):
+                            if reconcile_set_attempted and not reconcile_set_succeeded:
+                                if seen_servers not in (staged_servers, expected):
+                                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+                            else:
+                                expected_seen = expected if reconcile_set_succeeded else staged_servers
+                                if seen_servers != expected_seen:
+                                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+                    elif path == "agents.list":
+                        try:
+                            seen_agents = json.loads((proc.stdout or "").strip())
+                        except Exception:  # noqa: BLE001
+                            return proc
+                        if isinstance(seen_agents, list) and (
+                            _canonical_sha256(seen_agents) != pre_agents_sha256
+                            or sync.deny_all_agent_violations(seen_agents) != []
+                        ):
+                            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+                return proc
             if args[:3] == ["openclaw", "config", "set"]:
+                if (
+                    reconcile_set_attempted
+                    or len(args) != 7
+                    or args[3] != "mcp.servers"
+                    or args[5:] != ["--strict-json", "--replace"]
+                    or args[4] != expected_canonical_json
+                ):
+                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+                try:
+                    target_servers = json.loads(args[4])
+                except Exception as exc:  # noqa: BLE001
+                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False) from exc
+                if target_servers != expected:
+                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
                 _verify_attributable_locked_state(
-                    attributable_servers=(staged_servers, expected),
+                    attributable_servers=(staged_servers,),
                     read_error_reason="post_write_state_unknown",
                 )
+                reconcile_set_attempted = True
+                proc = raw_runner(args)
+                reconcile_set_succeeded = proc.returncode == 0
+                return proc
             return raw_runner(args)
 
         try:
@@ -453,23 +553,36 @@ def _one_time_existing_owner_worker_recovery(
         except RecoveryRefusal:
             raise
         except Exception:  # noqa: BLE001
-            _guarded_rollback("post_recovery_reconcile_failed", attributable_servers=(staged_servers, expected))
+            if not reconcile_set_attempted:
+                attributable = (staged_servers,)
+            elif not reconcile_set_succeeded:
+                attributable = (staged_servers, expected)
+            else:
+                attributable = (expected,)
+            _guarded_rollback("post_recovery_reconcile_failed", attributable_servers=attributable)
 
         try:
             post_servers, post_agents = _parse_raw_openclaw_config(read_raw_config)
-            post_pair = get_release_pair()
+            post_pair = _validated_release_pair(get_release_pair(), invalid_reason="post_reconcile_readback_unavailable")
         except Exception as exc:  # noqa: BLE001
             raise RecoveryRefusal("post_reconcile_readback_unavailable", rolled_back=False) from exc
         if (
-            post_pair != expected_release_pair
+            post_pair != expected_pair
             or sync.governed_mcp_activation(env) != expected_active
+            or not _historical_all_flags_enabled(env)
             or {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS} != expected
             or _canonical_sha256(post_agents) != pre_agents_sha256
             or sync.deny_all_agent_violations(post_agents) != []
         ):
             raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
-        if post_servers == staged_servers:
-            _guarded_rollback("post_recovery_invariant_violation", attributable_servers=(staged_servers,))
+        if not reconcile_set_attempted:
+            if post_servers == staged_servers:
+                _guarded_rollback("post_recovery_invariant_violation", attributable_servers=(staged_servers,))
+            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+        if not reconcile_set_succeeded:
+            if post_servers in (staged_servers, expected):
+                _guarded_rollback("post_recovery_invariant_violation", attributable_servers=(staged_servers, expected))
+            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
         if post_servers != expected:
             raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
         try:
@@ -870,6 +983,46 @@ def _refusal_case_setup(case_name, env, sample):
     elif case_name == "raw_config_unreadable":
         raw_override = "{not-valid-json"
         expected_reason = "raw_config_unavailable"
+    elif case_name == "release_pair_both_none":
+        kwargs["expected_release_pair"] = None
+        kwargs["get_release_pair"] = lambda: None
+        expected_reason = "release_pair_unavailable"
+    elif case_name == "release_pair_both_empty":
+        kwargs["expected_release_pair"] = {}
+        kwargs["get_release_pair"] = lambda: {}
+        expected_reason = "release_pair_unavailable"
+    elif case_name == "release_pair_both_missing_backend":
+        incomplete = {"frontend": "fe-fix", "pair": "pair-fix"}
+        kwargs["expected_release_pair"] = dict(incomplete)
+        kwargs["get_release_pair"] = lambda: dict(incomplete)
+        expected_reason = "release_pair_unavailable"
+    elif case_name == "release_pair_blank_field":
+        blank = {"frontend": "fe-fix", "backend": "   ", "pair": "pair-fix"}
+        kwargs["expected_release_pair"] = dict(blank)
+        kwargs["get_release_pair"] = lambda: dict(blank)
+        expected_reason = "release_pair_unavailable"
+    elif case_name == "release_pair_live_missing_backend":
+        kwargs["get_release_pair"] = lambda: {"frontend": "fe-fix", "pair": "pair-fix"}
+        expected_reason = "release_pair_unavailable"
+    elif case_name == "release_pair_live_error":
+        def _pair_error():
+            raise RuntimeError("release_pair_source_down")
+        kwargs["get_release_pair"] = _pair_error
+        expected_reason = "release_pair_unavailable"
+    elif case_name == "activation_quantlib_pricing_disabled_with_matching_legacy_shape":
+        kwargs["env"]["PERSONA_QUANTLIB_PRICING_ENABLED"] = "false"
+        assert sync.governed_mcp_activation(kwargs["env"]) == {sid: True for sid in sync.GOVERNED_MCP_SERVERS}
+        for sid in HISTORICAL_TWO_SERVERS:
+            servers[sid] = _flags_only_entry(sid, kwargs["env"])
+        kwargs["pre_servers_sha256"] = _canonical_sha256(servers)
+        expected_reason = "activation_policy_mismatch"
+    elif case_name == "activation_research_backtest_disabled_with_matching_legacy_shape":
+        kwargs["env"]["PERSONA_RESEARCH_BACKTEST_ENABLED"] = "false"
+        assert sync.governed_mcp_activation(kwargs["env"]) == {sid: True for sid in sync.GOVERNED_MCP_SERVERS}
+        for sid in HISTORICAL_TWO_SERVERS:
+            servers[sid] = _flags_only_entry(sid, kwargs["env"])
+        kwargs["pre_servers_sha256"] = _canonical_sha256(servers)
+        expected_reason = "activation_policy_mismatch"
     else:
         raise AssertionError(f"unknown refusal case: {case_name}")
     cfg_text = raw_override if raw_override is not None else json.dumps(
@@ -899,6 +1052,14 @@ REFUSAL_CASES = (
     "deny_all_violation_present",
     "raw_config_include_directive",
     "raw_config_unreadable",
+    "release_pair_both_none",
+    "release_pair_both_empty",
+    "release_pair_both_missing_backend",
+    "release_pair_blank_field",
+    "release_pair_live_missing_backend",
+    "release_pair_live_error",
+    "activation_quantlib_pricing_disabled_with_matching_legacy_shape",
+    "activation_research_backtest_disabled_with_matching_legacy_shape",
 )
 
 
@@ -929,13 +1090,19 @@ def test_one_time_owner_recovery_refuses_untrusted_or_changed_states(tmp_path, m
     assert not any(v in str(caught.value) for v in sample.values())
 
 
-def _make_local_file_mcp_runner(cfg_path: Path, sample_env, *, write_log, on_set=None):
+def _make_local_file_mcp_runner(cfg_path: Path, sample_env, *, write_log, on_set=None, on_get=None):
     set_calls = 0
+    get_calls = 0
 
     def cli(args):
-        nonlocal set_calls
+        nonlocal set_calls, get_calls
         if args[:3] == ["openclaw", "config", "get"] and len(args) >= 4:
+            get_calls += 1
             path = args[3]
+            if on_get is not None:
+                outcome = on_get(get_calls, path, args, cfg_path)
+                if outcome is not None:
+                    return outcome
             raw = cfg_path.read_text(encoding="utf-8")
             assert not any(v in raw for v in sample_env.values())
             parsed = json.loads(raw)
@@ -999,6 +1166,14 @@ POST_WRITE_FAULT_CASES = (
     "rollback_write_timeout",
     "rollback_write_oserror",
     "rollback_post_read_oserror",
+    "reconcile_get_reads_transient_foreign_server_removed_before_set",
+    "reconcile_set_payload_with_foreign_server_rejected_on_staged_disk",
+    "other_writer_restores_expected_before_reconcile_get_oserror",
+    "other_writer_restores_expected_before_reconcile_get_succeeds",
+    "other_writer_reverts_to_staged_after_reconcile_set_succeeded_before_exception",
+    "release_pair_invalid_before_stage_readback",
+    "release_pair_invalid_before_rollback",
+    "quantlib_pricing_disabled_before_rollback",
 )
 
 
@@ -1063,6 +1238,10 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
                 apply_write()
                 live_pair["backend"] = "be-moved"
                 return subprocess.CompletedProcess(args, 0, "", "")
+            if case_name == "release_pair_invalid_before_stage_readback":
+                apply_write()
+                live_pair.pop("backend", None)
+                return subprocess.CompletedProcess(args, 0, "", "")
             if case_name == "stage_write_timeout_without_mutation":
                 raise subprocess.TimeoutExpired(args, timeout=120)
             if case_name == "stage_write_timeout_after_mutation_rolls_back":
@@ -1086,18 +1265,45 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
                 raise OSError("injected_rollback_oserror")
         return None
 
+    def on_get(call_index, path, args, _path):
+        if call_index == 1 and path == "mcp.servers":
+            if case_name == "reconcile_get_reads_transient_foreign_server_removed_before_set":
+                cur = json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]
+                transient = {**cur, "unmanaged-extra": copy.deepcopy(foreign_entry)}
+                return subprocess.CompletedProcess(args, 0, json.dumps(transient), "")
+            if case_name == "other_writer_restores_expected_before_reconcile_get_oserror":
+                _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(expected_three)))
+                raise OSError("injected_get_oserror")
+            if case_name == "other_writer_restores_expected_before_reconcile_get_succeeds":
+                _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(expected_three)))
+                return None
+        return None
+
     write_log = []
-    runner = _make_local_file_mcp_runner(cfg_path, sample, write_log=write_log, on_set=on_set)
+    runner = _make_local_file_mcp_runner(cfg_path, sample, write_log=write_log, on_set=on_set, on_get=on_get)
 
     reconcile_fn = sync.ensure_governed_mcp_servers
     if case_name == "foreign_server_inserted_before_reconcile_write":
         def reconcile_fn(r, *, env):
             _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
             return sync.ensure_governed_mcp_servers(r, env=env)
+    elif case_name == "reconcile_set_payload_with_foreign_server_rejected_on_staged_disk":
+        def reconcile_fn(r, *, env):
+            poisoned_target = {**staged_servers, "unmanaged-extra": copy.deepcopy(foreign_entry)}
+            return r([
+                "openclaw", "config", "set", "mcp.servers",
+                json.dumps(poisoned_target, sort_keys=True, separators=(",", ":")),
+                "--strict-json", "--replace",
+            ])
     elif case_name == "foreign_server_inserted_after_reconcile_write_before_exception":
         def reconcile_fn(r, *, env):
             sync.ensure_governed_mcp_servers(r, env=env)
             _mutate_cfg(lambda d: d["mcp"]["servers"].__setitem__("unmanaged-extra", copy.deepcopy(foreign_entry)))
+            raise RuntimeError("injected_post_reconcile_failure")
+    elif case_name == "other_writer_reverts_to_staged_after_reconcile_set_succeeded_before_exception":
+        def reconcile_fn(r, *, env):
+            sync.ensure_governed_mcp_servers(r, env=env)
+            _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(staged_servers)))
             raise RuntimeError("injected_post_reconcile_failure")
     elif case_name == "foreign_server_inserted_after_reconcile_before_post_check":
         def reconcile_fn(r, *, env):
@@ -1113,6 +1319,10 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         def reconcile_fn(_r, *, env):
             live_pair["backend"] = "be-moved"
             raise RuntimeError("injected_reconcile_failure")
+    elif case_name == "release_pair_invalid_before_rollback":
+        def reconcile_fn(_r, *, env):
+            live_pair.pop("backend", None)
+            raise RuntimeError("injected_reconcile_failure")
     elif case_name == "agents_changed_before_rollback":
         def reconcile_fn(_r, *, env):
             _mutate_cfg(lambda d: d["agents"]["list"].append(copy.deepcopy(concurrent_agent)))
@@ -1120,6 +1330,10 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
     elif case_name == "activation_changed_before_rollback":
         def reconcile_fn(_r, *, env):
             env["PERSONA_RESEARCH_WORKER_MCP_ENABLED"] = "false"
+            raise RuntimeError("injected_reconcile_failure")
+    elif case_name == "quantlib_pricing_disabled_before_rollback":
+        def reconcile_fn(_r, *, env):
+            env["PERSONA_QUANTLIB_PRICING_ENABLED"] = "false"
             raise RuntimeError("injected_reconcile_failure")
     elif case_name in (
         "pre_rollback_read_oserror",
@@ -1153,6 +1367,14 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         "rollback_write_timeout": ("rollback_failed", False, 2, staged_servers, agents, 200),
         "rollback_write_oserror": ("rollback_failed", False, 2, staged_servers, agents, 200),
         "rollback_post_read_oserror": ("rollback_failed", False, 2, previous_servers, agents, 503),
+        "reconcile_get_reads_transient_foreign_server_removed_before_set": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_set_payload_with_foreign_server_rejected_on_staged_disk": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "other_writer_restores_expected_before_reconcile_get_oserror": ("rollback_skipped_concurrent_change", False, 1, expected_three, agents, 200),
+        "other_writer_restores_expected_before_reconcile_get_succeeds": ("rollback_skipped_concurrent_change", False, 1, expected_three, agents, 200),
+        "other_writer_reverts_to_staged_after_reconcile_set_succeeded_before_exception": ("rollback_skipped_concurrent_change", False, 2, staged_servers, agents, 200),
+        "release_pair_invalid_before_stage_readback": ("post_stage_readback_unavailable", False, 1, staged_servers, agents, 200),
+        "release_pair_invalid_before_rollback": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "quantlib_pricing_disabled_before_rollback": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
     }
     exp_reason, exp_rolled_back, exp_writes, exp_servers, exp_agents, exp_http = expectations[case_name]
 
