@@ -9,6 +9,7 @@ Four steps, each through an existing owner and each failing closed with a record
                  policy, live) and non-paper candidates are never touched: they keep human endorsement.
 * ``merge``    - (part of ``govern``) a paper lesson that is already ``endorsed`` is sent to Memory's existing
                  ``merge`` route, which checks the receipt, current risk verdict and journal evidence.
+                 Only a missing verdict triggers a risk turn and, on approval, one retry of that same merge.
 * ``stage``    - the agent's ``memory_candidates`` become ordinary lesson candidates in Memory through the
                  same registrar. They are never written as canonical memory.
 * ``convert``  - a harness proposal of the cycle that cites merged/endorsed lessons of its own case file is
@@ -139,29 +140,50 @@ class LessonCycle:
             out["results"].append(result)
             if candidate.get("tenant_id") != tenant or candidate.get("persona_id") != pid:
                 result.update(status="skipped", reason="foreign_candidate")
-            elif candidate.get("review_state") == "endorsed":
+                continue
+            endorsed = candidate.get("review_state") == "endorsed"
+            if endorsed:
                 # Never "skipped"/"deferred": those count as candidates still waiting for endorsement.
                 result["step"] = "merge"
                 if is_expired(candidate, self.now()):
                     result.update(status="merge_waiting", reason="candidate_expired")
-                elif candidate.get("target_env", "paper") != "paper":
+                    continue
+                if candidate.get("target_env") != "paper":
                     result.update(status="merge_waiting", reason="not_paper_target")
-                elif merges >= MAX_MERGES_PER_CYCLE:
+                    continue
+                if merges >= MAX_MERGES_PER_CYCLE:
                     result.update(status="merge_waiting", reason="merge_budget_exhausted")
-                else:
-                    merges += 1
-                    result.update(self._merge_endorsed(candidate, tenant))
+                    continue
+                merges += 1
+                merge = self._merge_endorsed(candidate, tenant)
+                if not merge.get("risk_review_missing"):
+                    result.update(merge)
+                    continue
             elif is_expired(candidate, self.now()):
                 result.update(status="skipped", reason="candidate_expired")
+                continue
             elif candidate.get("target_env", "paper") != "paper" or not is_paper_only_eligible(candidate):
                 result.update(status="skipped", reason="human_endorsement_required")
+                continue
             elif len(set(candidate.get("trade_episode_ids") or [])) < supporting_episode_minimum(candidate):
                 result.update(status="skipped", reason="insufficient_supporting_episodes")
-            elif reviews >= MAX_REVIEWS_PER_CYCLE:
-                result.update(status="deferred", reason="review_budget_exhausted")
+                continue
+
+            if reviews >= MAX_REVIEWS_PER_CYCLE:
+                result.update(status="merge_waiting" if endorsed else "deferred", reason="review_budget_exhausted")
+                continue
+            reviews += 1
+            review = self._review(candidate, tenant)
+            if review["status"] != "approved":
+                result.update(review)
+            elif not endorsed:
+                result.update(self._paper_endorse(cid, tenant, review["review_id"]))
+            elif merges >= MAX_MERGES_PER_CYCLE:
+                # The recorded approval will be read on the next pass.
+                result.update(status="merge_waiting", reason="merge_budget_exhausted", review_id=review["review_id"])
             else:
-                reviews += 1
-                result.update(self._review_and_endorse(candidate, tenant))
+                merges += 1
+                result.update(self._merge_endorsed(candidate, tenant), review_id=review["review_id"])
         return out
 
     def _merge_endorsed(self, candidate: Mapping[str, Any], tenant: str) -> dict[str, Any]:
@@ -179,9 +201,15 @@ class LessonCycle:
             if done.get("target_env", "paper") != "paper":
                 return {"status": "merge_waiting", "reason": "merge_response_mismatch:target_env"}
             return {"status": "merged"}
-        return {"status": "merge_waiting", "reason": f"http_{code}:{_detail(done)}"}
+        failure = {"status": "merge_waiting", "reason": f"http_{code}:{_detail(done)}"}
+        detail = done.get("detail") if isinstance(done, dict) else None
+        if code == 422 and isinstance(detail, dict) and detail.get("error") == "merge_failed":
+            message = detail.get("message")
+            if isinstance(message, str) and message.partition(":")[0] == "risk_review_missing":
+                return {**failure, "risk_review_missing": True}
+        return failure
 
-    def _review_and_endorse(self, candidate: Mapping[str, Any], tenant: str) -> dict[str, Any]:
+    def _review(self, candidate: Mapping[str, Any], tenant: str) -> dict[str, Any]:
         cid = candidate["lesson_candidate_id"]
         try:
             turn = self.turn_runner(RISK_PERSONA_ID, self._risk_prompt(candidate))
@@ -196,18 +224,25 @@ class LessonCycle:
             code, review = self._memory("POST", f"/api/memory/trade-lessons/{quote(cid, safe='')}/risk-review", tenant,
                                         roles=("memory-writer", "risk"), subject=RISK_PERSONA_ID,
                                         body={"verdict": verdict.verdict})
-            if code != 201 or not isinstance(review, dict) or not review.get("review_id"):
+            if (code != 201 or not isinstance(review, dict) or not review.get("review_id")
+                    or review.get("verdict") != verdict.verdict):
                 return {"status": "risk_review_not_recorded", "reason": f"risk_review_http_{code}:{_detail(review)}"}
             if verdict.verdict == "reject":
                 return {"status": "rejected", "review_id": review["review_id"], "reason": verdict.reason[:300]}
+            return {"status": "approved", "review_id": review["review_id"]}
+        except Exception as exc:
+            return {"status": "memory_owner_unavailable", "reason": type(exc).__name__}
+
+    def _paper_endorse(self, cid: str, tenant: str, review_id: str) -> dict[str, Any]:
+        try:
             code, done = self._memory("POST", f"/api/memory/trade-lessons/{quote(cid, safe='')}/paper-endorse", tenant,
                                       roles=("persona-svc",), subject=None,
-                                      body={"risk_review": {"review_id": review["review_id"]}})
+                                      body={"risk_review": {"review_id": review_id}})
         except Exception as exc:
             return {"status": "memory_owner_unavailable", "reason": type(exc).__name__}
         if code == 200 and isinstance(done, dict):
-            return {"status": done.get("review_state", "merged"), "review_id": review["review_id"]}
-        return {"status": "endorse_refused", "review_id": review["review_id"], "reason": f"http_{code}:{_detail(done)}"}
+            return {"status": done.get("review_state", "merged"), "review_id": review_id}
+        return {"status": "endorse_refused", "review_id": review_id, "reason": f"http_{code}:{_detail(done)}"}
 
     # -- 2. memory_candidates -> lesson candidates ---------------------------
     def stage(self, persona: Mapping[str, Any], packet_id: str, output: Any) -> list[dict[str, Any]]:
