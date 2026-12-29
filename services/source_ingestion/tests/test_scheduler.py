@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
+import gc
 import importlib
 import json
 import os
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +177,7 @@ def test_operator_stop_preservation_blocks_schedule_enable(client) -> None:
     assert "disabled by explicit operator stop" in failed[0]["error"]
 
 
-def _failing_scheduler(tmp_path):
+def _failing_scheduler(tmp_path, max_attempts=1):
     from services.foundation import DeadLetterQueue
     from services.source_ingestion.connectors.base import SourceConnector
     from services.source_ingestion.ingest_manager import IngestManager
@@ -185,7 +188,85 @@ def _failing_scheduler(tmp_path):
     store = JsonlIngestScheduleStore(tmp_path / 'ingest_schedule.jsonl')
     dlq = DeadLetterQueue(tmp_path / 'source_ingest_dlq.jsonl')
     dlq.load_from_spill()
-    return IngestionScheduler(manager=manager, store=store, dead_letter_queue=dlq, max_attempts=1)
+    return IngestionScheduler(manager=manager, store=store, dead_letter_queue=dlq, max_attempts=max_attempts)
+
+
+@pytest.fixture
+def delivery_lock(tmp_path):
+    """The delivery owns a real exclusive lock until acknowledged or dropped."""
+    path = tmp_path / "delivery.lock"
+
+    def acquire():
+        handle = path.open("a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise RuntimeError("store_busy") from None
+        return handle
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield acquire
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("failure", ["validate", "process", "acknowledge"])
+@pytest.mark.parametrize("recover", [True, False])
+def test_collector_delivery_retry(tmp_path, delivery_lock, failure, recover):
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import CollectorDelivery
+    from services.source_ingestion.scheduler import IngestBatch, SourceWatermark
+
+    scheduler = _failing_scheduler(tmp_path, max_attempts=3)
+    initial = SourceWatermark("repeat-poller", "macro", "start", "2026-12-22T00:00:00Z")
+    scheduler.store.update_watermark(initial)
+    attempts, acknowledgements = [], []
+    records = (SourceRecord("row", "repeat-poller", "macro", "title", "ref"),)
+
+    def fetch(cursor):
+        lock = delivery_lock()
+        attempts.append(cursor)
+        attempt = len(attempts)
+        fail = not recover or attempt == 1
+
+        def acknowledge():
+            if fail and failure == "acknowledge":
+                raise OSError("acknowledgement failed")
+            acknowledgements.append(attempt)
+            lock.close()
+
+        rows = () if fail and failure == "process" else records
+        expected = () if fail and failure == "validate" else rows
+        delivery = CollectorDelivery(expected, acknowledge)
+        weakref.finalize(delivery, lock.close)
+        return IngestBatch(records=rows, next_watermark="next", collector_delivery=delivery)
+
+    result = scheduler.run_once(connector_id="repeat-poller", trace_id="retry", fetch_batch=fetch)
+    assert attempts == ["start"] * (2 if recover else 3), result.run.events[-1].message
+    delivery_lock().close()
+    if recover:
+        assert result.run.status.value == "completed"
+        assert acknowledgements == [2]
+        assert scheduler.store.get_watermark("repeat-poller").value == "next"
+        assert not result.dlq_entries and result.typed_failure is None
+    else:
+        assert result.run.status.value == "failed"
+        assert not acknowledgements and result.collector_delivery is None
+        assert result.watermark == scheduler.store.get_watermark("repeat-poller") == initial
+        entry, = result.dlq_entries
+        assert entry.event.payload["attempts"] == 3
+        assert entry.reason == result.run.events[-1].message == {
+            "validate": "collector delivery record coverage mismatch",
+            "process": "scheduled ingest returned zero rows without explicit no-new-data marker",
+            "acknowledge": "acknowledgement failed",
+        }[failure]
+        assert result.typed_failure["code"] == (
+            "network_transport_failure" if failure == "acknowledge" else "source_evidence_rejected"
+        )
 
 
 def _fail_repeat(scheduler, error='parse blocked', frontier='frontier-one'):
