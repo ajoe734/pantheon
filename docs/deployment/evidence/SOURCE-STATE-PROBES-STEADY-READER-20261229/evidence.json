@@ -1,0 +1,108 @@
+{
+  "task_id": "SOURCE-STATE-PROBES-STEADY-READER-20261229",
+  "scope": "Local deterministic replay of Source state probe dispatch. No hosted operation or deployment.",
+  "incident": {
+    "state_run": "52513099108",
+    "refresh_run": "52511131755",
+    "baseline": "25a7571191d02cd8e22b711d2074089319c66560",
+    "reproduction": "Before editing, discover_probes and load_state_probes via _repo_probes, split_probes and run_state with a fixed local served pair and the generated shell command against a Docker shim listing only persona.",
+    "before": {
+      "daily-bars-volume": [
+        253,
+        "probe_container_unavailable"
+      ],
+      "source-retention-dry-run": [
+        253,
+        "probe_container_unavailable"
+      ]
+    }
+  },
+  "state_probes": {
+    "reader": "persona",
+    "compose_environment": "SOURCE_INGEST_API_URL",
+    "default_url": "http://source-ingest:8097",
+    "daily-bars-volume": {
+      "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125",
+      "get": [
+        "/api/source-ingest/health"
+      ]
+    },
+    "source-retention-dry-run": {
+      "owner": "SOURCE-RETENTION-PINS-WIRED-20261224",
+      "get": [
+        "/api/source-ingest/retention",
+        "/health"
+      ]
+    },
+    "transport": "Real executables and acceptance helpers streamed on stdin to a temporary workspace. Local Docker shim and loopback HTTP responses. No runner override, Authorization header or fallback.",
+    "cases": [
+      "Only persona running, both pass with exit 0 and exactly the three listed GETs.",
+      "Only scheduler running, both fail with exit 253 probe_container_unavailable and no HTTP.",
+      "No Source URL, both skip with exit 77, state pending and no HTTP.",
+      "HTTP 503, both fail with exit 1.",
+      "Empty volume and invalid retention date, both fail with exit 1.",
+      "Completion failure and snapshot mismatch, both fail with exit 1."
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "Unchanged dev state runs at 11:30 UTC Monday through Friday, eligible successful manual dev deployments and manual state runs. Neither probe runs at the release gate.",
+    "read_only_invocations_per_state_run": 2,
+    "normal_get_requests_per_state_run": 3,
+    "probe_timeout_seconds": 300,
+    "http_timeout_seconds": 60,
+    "additional_jobs": 0,
+    "additional_persistent_writes": 0,
+    "additional_persistent_bytes": 0,
+    "additional_bytes_per_day": 0,
+    "additional_storage_cap_bytes": 0,
+    "cleanup": "No new retained objects. Stdin payloads end with each process. Existing state verdict retention is unchanged."
+  },
+  "manifest_sync_required": false,
+  "verification": [
+    {
+      "command": "timeout 900 python -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short --durations=10",
+      "passed": 527,
+      "exit": 0,
+      "warnings": [
+        "Starlette TestClient httpx deprecation"
+      ]
+    },
+    {
+      "command": "python -m pytest -q acceptance/test_retention_dry_run.py acceptance/test_daily_bars_volume.py services/source_ingestion/tests/test_retention_sessions.py --tb=short --durations=3",
+      "passed": 136,
+      "exit": 0,
+      "warnings": [
+        "Starlette TestClient httpx deprecation"
+      ]
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py::test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes services/source_ingestion/tests/test_daily_bars_store.py::test_volume_health_marks_day_unexamined_after_normal_write_changes_manifest --tb=short --durations=3",
+      "passed": 51,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_retention.py -k 'dry_run_is_the_default or source_ingest_health_payload or compose_keeps_retention_report_only or no_run_for_two_trading_days' --tb=short --durations=5",
+      "passed": 4,
+      "deselected": 32,
+      "exit": 0,
+      "warnings": [
+        "Starlette TestClient httpx deprecation"
+      ]
+    },
+    {
+      "command": "timeout 180 python -m pytest -q acceptance/test_retention_dry_run.py acceptance/test_daily_bars_volume.py services/source_ingestion/tests/test_retention.py services/source_ingestion/tests/test_retention_sessions.py services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py --tb=short",
+      "exit": 124,
+      "result": "Timed out in the full service retention suite. Excluded from pass counts."
+    },
+    {
+      "command": "timeout 300 python -m pytest -q acceptance/test_retention_dry_run.py acceptance/test_daily_bars_volume.py services/source_ingestion/tests/test_retention_sessions.py services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py --tb=short --durations=5",
+      "exit": 124,
+      "result": "Timed out during storage budget testing. Excluded from pass counts."
+    }
+  ],
+  "residual_findings": [
+    "acceptance/README.md lines 431 and 504 still name the scheduler. Coordinate the update with SOURCE-RETENTION-ENABLE-ENFORCE-20261226, which owns this file.",
+    "Existing acceptance.daily_bars_volume.evaluate({'unexpected': True}, DEFAULT_SINCE) returned True with examined None of None stored days. Nonempty objects missing expected fields need separate validation review by the volume owner. This delivery preserves existing criteria."
+  ],
+  "hosted_follow_up": "Coordinator to check the actual deployed pair and both formal state receipts after normal deployment."
+}
