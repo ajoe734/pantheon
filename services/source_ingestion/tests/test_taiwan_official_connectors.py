@@ -1920,7 +1920,9 @@ def test_taifex_ssf_completeness_fields_and_tombstone_requires_market_date() -> 
     mixed = adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=["2330", "9999"])
     assert mixed
     assert all(r["snapshot_scope"] == ["2330", "9999"] for r in mixed)
-    assert all(r["snapshot_observed_underlyings"] == ["2330"] for r in mixed)
+    # Observed underlyings and contract mapping are derived (scope - empty), not repeated on every record.
+    assert not any("snapshot_observed_underlyings" in r or "snapshot_contract_underlyings" in r for r in mixed)
+    assert {r["underlying_code"] for r in mixed} == {"2330"}
     assert all(r["snapshot_empty_underlyings"] == ["9999"] for r in mixed)
     assert all(r["snapshot_record_count"] == len(mixed) for r in mixed)
     assert all(r["snapshot_market_date"] == "2026-11-06" for r in mixed)
@@ -3637,3 +3639,49 @@ def test_malformed_official_rows_are_refused_not_dropped(dataset: str, venue: st
         with pytest.raises(SourceEvidenceError):
             adapter.records_from_payload(dataset, venue, payload)
     assert adapter.records_from_payload(dataset, venue, []) == ()
+
+
+@pytest.mark.parametrize("table,extra", [
+    ("SingleStockFuturesMargining", {"契約代號": "BBF"}),
+    ("SingleStockFuturesMargining", {"標的證券代號": "9999"}),
+    ("DailyMarketReportFut", {"契約代號": "BBF"}),
+    ("DailyMarketReportFut", {"結算價": "1"}),
+])
+def test_taifex_ssf_conflicting_column_aliases_are_refused(table: str, extra: dict) -> None:
+    payload = _synthetic_ssf_payload(["2300"], ["202701"])
+    payload[table] = [{**payload[table][0], **extra}]
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+    with pytest.raises(SourceEvidenceError, match="conflicting"):
+        adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=["2300"])
+
+
+@pytest.mark.parametrize("underlyings,contracts,rows", [(76, True, 380), (2, False, 1)])
+def test_taifex_ssf_snapshot_is_stored_in_the_keyed_partition(tmp_path, monkeypatch, underlyings, contracts, rows) -> None:
+    """The whole snapshot, and a legitimately empty one, must fit and persist in the keyed-only store."""
+    from types import SimpleNamespace
+
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "keyed_only")
+    scope = [str(2300 + i) for i in range(underlyings)]
+    payload = _synthetic_ssf_payload(scope, [f"20270{m}" for m in range(1, 6)], include_contracts=contracts)
+    if not contracts:
+        payload["stockLists"] = {"ZZ": {"underlying_code": "9999", "unit": 2000, "is_etf": False}}
+        payload["DailyMarketReportFut"][0]["Contract"] = "ZZF"
+    adapter = _tw_official.TaifexDerivativesChipAdapter(
+        connector_id="tw-taifex-futures-options-chip", dataset="taifex_ssf_contracts", contracts=tuple(scope))
+    records = execute_provider_owned_adapter(
+        connector=adapter.connector(),
+        fetch={**adapter.fetch_config(),
+               "request": {"dataset": "taifex_ssf_contracts", "contracts": scope, "payload": payload}},
+        trace_id="keyed", job_parameters={"dataset": "taifex_ssf_contracts", "contracts": scope, "run_date": "2026-12-24"},
+    )
+    writer = MarketDataStorageWriter(tmp_path)
+    manifest = writer.write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id="run-1")),
+        connector=adapter.connector())
+    assert "keyed_rejections" not in manifest.to_dict() and writer.keyed_counters["rejected_no_key"] == 0
+    stored = keyed_dataset_store(tmp_path, "taifex_ssf_contracts").read_manifest("2026-12-24")
+    assert stored["row_count"] == rows and stored["bytes"] < 100_000, stored

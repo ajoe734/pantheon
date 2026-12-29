@@ -774,6 +774,8 @@ def _float(value: Any) -> float | None:
 
 
 _STRICT_TW_DATE_RE = re.compile(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))")
+_FULL_MARKET_SYMBOL_COLUMNS = ("股票代號", "SecuritiesCompanyCode", "Code", "證券代號", "symbol")
+
 _CHIP_RAW_DATE_SQUASHED_KEYS = frozenset(
     {"date", "日期", "資料日期", "tradedate", "tradingdate", "publicationdate"}
 )
@@ -1765,6 +1767,13 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             trade_date = _roc_date_to_iso(
                 _first(payload, "date", "Date", "日期", "資料日期", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date")
             )
+        if full_market:
+            # A row naming no security cannot be counted or excluded by rule: refuse, never drop it silently.
+            for raw in _rows_from_payload(payload):
+                if not _text(_first(raw, *_FULL_MARKET_SYMBOL_COLUMNS)):
+                    raise SourceEvidenceError(
+                        f"{self.connector_id} {dataset}: row has no security code: {sorted(map(str, raw))[:8]}"
+                    )
         normalized_rows = self.normalized_rows_from_payload(
             dataset,
             venue,
@@ -1777,6 +1786,13 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         whole_market_profile = self._is_company_profile(dataset)
         provider_listed_count = 0
         if full_market:
+            unique: dict[str, Mapping[str, Any]] = {}
+            for row in normalized_rows:
+                if unique.setdefault(str(row["symbol"]), row) != row:
+                    raise SourceEvidenceError(
+                        f"{self.connector_id} {dataset}: conflicting rows for security {row['symbol']}"
+                    )
+            normalized_rows = tuple(unique.values())
             normalized_rows = self._stamp_full_market_sessions(
                 dataset,
                 normalized_rows,
@@ -1948,6 +1964,12 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 try:
                     stored_previous = self.previous_session_lookup(self.connector_id, previous)
                     history = getattr(self.previous_session_lookup, "earlier_sessions_lookup", None)
+                    if not stored_previous and history is not None and history(
+                        self.connector_id, previous, is_session_day=_is_session_day
+                    ):
+                        raise ChipSessionUndecidable(
+                            f"{self.connector_id}: {previous.isoformat()} holds only undated rows"
+                        )
                     if stored_previous and history is not None:
                         older = history(self.connector_id, previous, is_session_day=_is_session_day)
                         bridge = {"earlier_sessions": tuple(item for item in older if item[0] < previous)}

@@ -1115,15 +1115,39 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
     keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate"}
     chain = nrow.get("session_chain")
     values = [chain.get("session")] if isinstance(chain, Mapping) else []
-    for source in (meta, nrow, meta.get("raw_row"), nrow.get("raw_row")):
+    for source in (meta, nrow, meta.get("raw_row"), nrow.get("raw_row"),
+                   meta.get("payload_raw_dates"), nrow.get("payload_raw_dates")):
         if isinstance(source, Mapping):
             values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
+    values += [str(source.get("event_time") or "")[:10] for source in (meta, nrow)]
     bad = sorted({str(v) for v in values if str(v or "").strip() and _parse_strict_tw_date(v) != session})
     if bad:
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"
         )
     return True
+
+
+def _stored_margin_rows(root: str | Path | None, session: date) -> list[Mapping[str, Any]]:
+    """Stored margin rows of one session: the run files and the keyed partition (keyed_only writes only the latter)."""
+    from .daily_bars_store import keyed_dataset_store
+    from .market_data_storage import _iter_normalized_rows
+
+    base = Path(root) if root is not None else _margin_store_root()
+    part = base / "normalized" / MARGIN_DATASET / f"date={session.isoformat()}"
+    rows: list[Mapping[str, Any]] = []
+    for path in sorted(part.glob("*.jsonl*")) if part.is_dir() else ():
+        rows.extend(_iter_normalized_rows(path))
+    keyed = keyed_dataset_store(base, MARGIN_DATASET)
+    return rows + (keyed.records(session.isoformat()) if keyed is not None else [])
+
+
+def _has_margin_store(root: str | Path | None) -> bool:
+    from .daily_bars_store import keyed_dataset_store
+
+    base = Path(root) if root is not None else _margin_store_root()
+    keyed = keyed_dataset_store(base, MARGIN_DATASET)
+    return (base / "normalized" / MARGIN_DATASET).is_dir() or bool(keyed is not None and keyed.partitions())
 
 
 def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[str, date], dict[str, dict[str, Any]] | None]:
@@ -1135,36 +1159,32 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
     (fetch-date partitions, date '') so the first load can be accepted explicitly; raises ``ChipSessionUndecidable``
     when the partition does not exist although the dataset has stored rows (a gap), which fails closed.
     """
-    from .market_data_storage import _iter_normalized_rows
 
     def lookup(connector_id: str, session: date) -> dict[str, dict[str, Any]] | None:
-        base = (Path(root) if root is not None else _margin_store_root()) / "normalized" / MARGIN_DATASET
-        part = base / f"date={session.isoformat()}"
-        files = sorted(part.glob("*.jsonl*")) if part.is_dir() else []
-        if not files and not base.is_dir():
+        rows = _stored_margin_rows(root, session)
+        if not rows and not _has_margin_store(root):
             return None  # nothing was ever stored for the dataset: the governed first load of a fresh store
-        if not files:
+        if not rows:
             raise ChipSessionUndecidable(
                 f"{connector_id}: previous session {session.isoformat()} has no stored margin partition (gap); "
                 "refusing to accept it as a first load"
             )
         out: dict[str, dict[str, Any]] = {}
         saw_connector = False
-        for path in files:
-            for row in _iter_normalized_rows(path):
-                if row.get("connector_id") != connector_id:
-                    continue
-                saw_connector = True
-                meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-                nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                if not _stored_row_is_of_session(connector_id, meta, nrow, session):
-                    continue
-                symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
-                if symbol:
-                    out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
-                    out[symbol].update(
-                        {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
-                    )
+        for row in rows:
+            if row.get("connector_id") != connector_id:
+                continue
+            saw_connector = True
+            meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+            nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+            if not _stored_row_is_of_session(connector_id, meta, nrow, session):
+                continue
+            symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+            if symbol:
+                out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
+                out[symbol].update(
+                    {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
+                )
         if out:
             return out
         if saw_connector:
@@ -1185,31 +1205,24 @@ def stored_margin_earlier_session_lookup(
     the connector with a recorded session equal to the partition. Returns ``(session, {symbol: balances})`` or
     ``None`` when none is stored in the window (the caller fails closed).
     """
-    from .market_data_storage import _iter_normalized_rows
-
     def lookup(connector_id: str, start: date, *, is_session_day: Callable[[date], bool] | None = None,
                max_sessions: int = MARGIN_CHAIN_GAP_LOOKBACK_SESSIONS):
-        base = (Path(root) if root is not None else _margin_store_root()) / "normalized" / MARGIN_DATASET
         session = start
         for index in range(max_sessions):
             if index:
                 session = previous_chip_session(session, is_session_day=is_session_day)
-            part = base / f"date={session.isoformat()}"
-            if not part.is_dir():
-                continue
             out: dict[str, dict[str, Any]] = {}
-            for path in sorted(part.glob("*.jsonl*")):
-                for row in _iter_normalized_rows(path):
-                    if row.get("connector_id") != connector_id:
-                        continue
-                    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-                    nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                    if not _stored_row_is_of_session(connector_id, meta, nrow, session):
-                        continue
-                    symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
-                    if symbol:
-                        out[symbol] = {"margin_balance": nrow.get("margin_balance"),
-                                       "short_balance": nrow.get("short_balance")}
+            for row in _stored_margin_rows(root, session):
+                if row.get("connector_id") != connector_id:
+                    continue
+                meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+                nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+                if not _stored_row_is_of_session(connector_id, meta, nrow, session):
+                    continue
+                symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+                if symbol:
+                    out[symbol] = {"margin_balance": nrow.get("margin_balance"),
+                                   "short_balance": nrow.get("short_balance")}
             if out:
                 return session, out
         return None
@@ -1221,38 +1234,31 @@ def stored_margin_earlier_sessions_lookup(
     root: str | Path | None = None,
 ) -> Callable[..., tuple[tuple[date, dict[str, dict[str, Any]]], ...]]:
     """All stored sessions of one connector within ``max_sessions`` backwards from ``start``, newest first."""
-    from .market_data_storage import _iter_normalized_rows
-
     def lookup(connector_id: str, start: date, *, is_session_day: Callable[[date], bool] | None = None,
                max_sessions: int = MARGIN_CHAIN_GAP_LOOKBACK_SESSIONS):
-        base = (Path(root) if root is not None else _margin_store_root()) / "normalized" / MARGIN_DATASET
         session = start
         found: list[tuple[date, dict[str, dict[str, Any]]]] = []
         for index in range(max_sessions):
             if index:
                 session = previous_chip_session(session, is_session_day=is_session_day)
-            part = base / f"date={session.isoformat()}"
-            if not part.is_dir():
-                continue
             out: dict[str, dict[str, Any]] = {}
-            for path in sorted(part.glob("*.jsonl*")):
-                for row in _iter_normalized_rows(path):
-                    if row.get("connector_id") != connector_id:
-                        continue
-                    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-                    nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                    if not _stored_row_is_of_session(connector_id, meta, nrow, session):
-                        continue
-                    symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
-                    if symbol:
-                        entry: dict[str, Any] = {
-                            "margin_balance": nrow.get("margin_balance"),
-                            "short_balance": nrow.get("short_balance"),
-                        }
-                        if "margin_previous_balance" in nrow or "short_previous_balance" in nrow:
-                            entry["margin_previous_balance"] = nrow.get("margin_previous_balance")
-                            entry["short_previous_balance"] = nrow.get("short_previous_balance")
-                        out[symbol] = entry
+            for row in _stored_margin_rows(root, session):
+                if row.get("connector_id") != connector_id:
+                    continue
+                meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+                nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+                if not _stored_row_is_of_session(connector_id, meta, nrow, session):
+                    continue
+                symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+                if symbol:
+                    entry: dict[str, Any] = {
+                        "margin_balance": nrow.get("margin_balance"),
+                        "short_balance": nrow.get("short_balance"),
+                    }
+                    if "margin_previous_balance" in nrow or "short_previous_balance" in nrow:
+                        entry["margin_previous_balance"] = nrow.get("margin_previous_balance")
+                        entry["short_previous_balance"] = nrow.get("short_previous_balance")
+                    out[symbol] = entry
             if out:
                 found.append((session, out))
         return tuple(found)
@@ -1301,6 +1307,23 @@ def _compare_balance_pair(
     return (not m_both or rm == pm) and (not s_both or rs == ps)
 
 
+# Listed symbols barely change between sessions, so a batch that shares few symbols with its anchor proves nothing.
+MARGIN_CHAIN_MIN_OVERLAP_RATIO = 0.50
+
+
+def _refuse_thin_overlap(label: str, rows: Sequence[Mapping[str, Any]], stored: Mapping[str, Any]) -> int:
+    """Refuse a batch sharing too few symbols with ``stored``; return the outside rows carrying no balance at all."""
+    symbols = [str(row.get("symbol") or "").strip().upper() for row in rows]
+    shared = sum(1 for symbol in symbols if symbol in stored)
+    if 0 < shared < MARGIN_CHAIN_MIN_OVERLAP_RATIO * min(len(rows), len(stored)):
+        raise ChipSessionUndecidable(
+            f"{label} shares only {shared} of {len(rows)} payload / {len(stored)} stored symbols; refusing to store"
+        )
+    keys = ("margin_balance", "short_balance", "margin_previous_balance", "short_previous_balance")
+    return sum(1 for symbol, row in zip(symbols, rows)
+               if symbol not in stored and all(_numeric_balance(row.get(key)) is None for key in keys))
+
+
 def verify_margin_session_chain(
     connector_id: str,
     inferred_session: date,
@@ -1332,7 +1355,10 @@ def verify_margin_session_chain(
     if compared_session is not None:
         return _verify_gap_bridge(connector_id, inferred_session, rows, stored_previous, compared_session,
                                   missing_sessions, earlier_sessions=earlier_sessions)
-    matched = mismatched = uncomparable = 0
+    matched = mismatched = 0
+    uncomparable = _refuse_thin_overlap(
+        f"{connector_id}: inferred session {inferred_session.isoformat()}", rows, stored_previous
+    )
     mismatched_symbols: list[str] = []
     for row in rows:
         symbol = str(row.get("symbol") or "").strip().upper()
@@ -1441,11 +1467,13 @@ def _verify_gap_bridge(
 ):
     """The session before the inferred one is not stored: compare with all stored earlier sessions in window."""
     label = f"{connector_id}: inferred session {inferred_session.isoformat()} vs stored {compared_session.isoformat()}"
+    unnumbered = _refuse_thin_overlap(label, rows, stored)
     for kind, keys, why in (
         ("previous", ("margin_previous_balance", "short_previous_balance"), "payload is an earlier session"),
         ("own", ("margin_balance", "short_balance"), "payload repeats the stored session"),
     ):
         matched, mismatched, uncomparable = _balance_match(rows, stored, *keys)
+        uncomparable += unnumbered
         comparable = matched + mismatched
         if comparable == 0:
             raise ChipSessionUndecidable(

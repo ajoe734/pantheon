@@ -9837,3 +9837,69 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
         assert proc.returncode != 0 and "2330" in proc.stderr, (label, proc.stderr)
         pf = _run_preflight_script(False, now_tpe, snap, profile=(fm_cid, fm_ds), readback=fm_rb, source_records=recs, active_symbols="2330.TW,2317.TW")
         assert (pf["status"], pf["missing_symbols"]) == ("proceed", ["2330"]), (label, pf)
+
+
+@pytest.mark.parametrize("tamper", [
+    "none", "keyed_rejection", "raw_count", "raw_date", "normalized_count", "normalized_date", "record_raw_ref",
+    "latest_run_count", "record_run_id", "no_ingest_job", "raw_contract", "no_manifest",
+])
+def test_r6_ssf_success_and_skip_need_matching_storage_evidence(tmp_path: Path, tamper: str) -> None:
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    now = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started = "2026-12-26T00:25:00Z"
+    meta = {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", "date": "2026-12-24",
+            "underlying_code": "2330", "normalized_row": {
+                "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+                "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_empty_underlyings": [],
+                "snapshot_contract_ids": ["ssf:QFF:202701"], "snapshot_contracts": ["QFF"],
+                "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24"}}
+    meta, refs = _ssf_evidence(meta, "run-ssf-1", 1)
+    latest_run = {"ingest_run_id": "run-ssf-1", "normalized_count": 1, "status": "completed"}
+    if tamper == "keyed_rejection":
+        refs["keyed_rejections"] = [{"dataset": ds, "partition": "2026-12-24", "bytes": 102720, "day_budget_bytes": 100000}]
+    elif tamper in {"raw_count", "normalized_count"}:
+        refs[f"{tamper.split('_')[0]}_refs"][0]["row_count"] = 100
+    elif tamper in {"raw_date", "normalized_date"}:
+        refs[f"{tamper.split('_')[0]}_refs"][0]["date"] = "2026-12-23"
+    elif tamper == "record_raw_ref":
+        meta["raw_storage_refs"] = [{**meta["raw_storage_refs"][0], "row_count": 100}]
+    elif tamper == "latest_run_count":
+        latest_run["normalized_count"] = 100
+    elif tamper == "record_run_id":
+        meta["source_ingest_run_id"] = "run-other"
+    elif tamper == "no_ingest_job":
+        del meta["ingest_job"]
+    elif tamper == "raw_contract":
+        meta["normalized_row"]["raw_market_row"]["Contract"] = "ZZF"
+    elif tamper == "no_manifest":
+        refs = {}
+    finished = "2026-12-26T00:27:00Z"
+    receipt = {"connector_id": cid, "ingest_run_id": "run-ssf-1", "normalized_count": 1, "status": "completed",
+               "typed_failure": None, "source_timestamp": finished, "source_timestamp_status": "valid",
+               "created_at": finished, "finished_at": finished, "storage_refs": refs}
+    readback = {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_run": latest_run,
+                      "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished, "normalized_count": 1}},
+        "latest_source_record": {
+            "source_id": f"tw-taifex:{ds}:QFF:202701:abc", "status": "normalized", "metadata": meta,
+            "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds,
+                           "schema_hash": "tw_taifex_ssf_contracts.v1"}}}]}
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+    pf = _run_preflight_script(False, now, snap, profile=(cid, ds), readback=readback, receipts=[receipt],
+                               active_symbols="2330.TW")
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    for name, payload in (("receipts", {"receipts": [receipt]}), ("readback", readback), ("projection", {})):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    proc = _exec_embedded_python(
+        body, [cid, started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+               str(tmp_path / "projection.json"), "2330.TW", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script)}, label="verify-r6")
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf

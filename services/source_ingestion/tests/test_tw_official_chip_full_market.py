@@ -6,6 +6,9 @@ from datetime import date, datetime
 
 import pytest
 
+from types import SimpleNamespace
+from services.source_ingestion.chip_publication_schedule import margin_chain_wiring
+from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 from services.source_ingestion.chip_publication_schedule import (
     ChipSessionUndecidable,
     FULL_MARKET_CHIP_CONNECTORS,
@@ -846,8 +849,8 @@ def test_replay_of_an_older_stored_batch_is_refused_beside_the_previous_anchor(t
     records, write, fetch = _stored_1223(tmp_path, previous)
     stored = [r.metadata for r in records]
     write("2026-12-23", stored)
-    write("2026-12-22", [{**m, "date": "2026-12-22", "raw_row": {}, "normalized_row": {
-        **m["normalized_row"], "date": "2026-12-22", "raw_row": {}, "session_chain": {},
+    write("2026-12-22", [{**m, "date": "2026-12-22", "event_time": "2026-12-22", "raw_row": {}, "normalized_row": {
+        **m["normalized_row"], "date": "2026-12-22", "event_time": "2026-12-22", "raw_row": {}, "session_chain": {},
         "margin_previous_balance": int(row["融資前日餘額"]), "margin_balance": int(row["融資今日餘額"])}}
         for m, row in zip(stored, older)])
     with pytest.raises(SourceEvidenceError, match="replays the stored previous batch"):
@@ -867,3 +870,75 @@ def test_stored_anchor_with_a_contradicting_date_field_is_refused(tmp_path, conf
                          for r in records])
     with pytest.raises(SourceEvidenceError, match="conflict"):
         fetch(payload)
+
+
+@pytest.mark.parametrize("extra", [
+    {"payload_raw_dates": {"Date": "1151222"}}, {"event_time": "2026-12-22"},
+])
+def test_stored_anchor_normalized_row_date_fields_are_checked(tmp_path, extra) -> None:
+    payload = _balances(20, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [{**r.metadata, "normalized_row": {**r.metadata["normalized_row"], **extra}} for r in records])
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        fetch([{**row, "融資前日餘額": row["融資今日餘額"]} for row in payload])
+
+
+def test_thin_overlap_cannot_hide_rows_without_balances(tmp_path) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [r.metadata for r in records])
+    following = [{**payload[0], "融資前日餘額": payload[0]["融資今日餘額"], "融資今日餘額": "500"}]
+    following += [{"股票代號": f"{2000 + i}", "股票名稱": f"N{i}"} for i in range(9)]
+    with pytest.raises(SourceEvidenceError, match="shares only 1"):
+        fetch(following)
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+def test_scheduled_replay_of_a_dateless_batch_is_refused_in_both_store_modes(tmp_path, monkeypatch, mode) -> None:
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    adapter = TaiwanOfficialMarketDatasetAdapter(
+        connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=tmp_path))
+    payload = _balances(10, unchanged=0)
+
+    def fetch(day):
+        return adapter.records_from_payload("tw_margin_short_balance", "TWSE", payload,
+                                            fetch_time=datetime(2026, 12, day, 8, 25, tzinfo=TAIPEI_TZ), trace_id="t")
+
+    MarketDataStorageWriter(tmp_path).write_run(
+        result=SimpleNamespace(records=fetch(24), run=SimpleNamespace(ingest_run_id="run-1")),
+        connector=adapter.connector())
+    with pytest.raises(SourceEvidenceError, match="refusing"):
+        fetch(25)
+
+
+def test_undated_previous_partition_is_compared_with_stored_history(tmp_path) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    stored = [r.metadata for r in records]
+    write("2026-12-22", [{**m, "date": "2026-12-22", "event_time": "2026-12-22", "normalized_row": {
+        **m["normalized_row"], "date": "2026-12-22", "event_time": "2026-12-22", "session_chain": {}}} for m in stored])
+    write("2026-12-23", [{**m, "date": "", "normalized_row": {**m["normalized_row"], "date": ""}} for m in stored])
+    with pytest.raises(SourceEvidenceError, match="repeats the stored session"):
+        fetch(payload)
+
+
+@pytest.mark.parametrize("connector_id,venue,dataset,code", [
+    (TWSE_MARGIN, "TWSE", "tw_margin_short_balance", "股票代號"),
+    ("tw-official-tpex-margin-balances", "TPEx", "tw_margin_short_balance", "SecuritiesCompanyCode"),
+    ("tw-official-tpex-institutional-flow", "TPEx", "tw_institutional_flow", "SecuritiesCompanyCode"),
+])
+def test_full_market_rows_need_an_identity_and_cannot_conflict(connector_id, venue, dataset, code) -> None:
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=connector_id)
+    row = {code: "2330", "Date": "1151224", "MarginPurchaseBalance": "10"}
+
+    def parse(rows):
+        return adapter.records_from_payload(dataset, venue, rows, trace_id="t",
+                                            fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ))
+
+    with pytest.raises(SourceEvidenceError, match="no security code"):
+        parse([row, {"Date": "1151224"}])
+    other = {**row, "MarginPurchaseBalance": "11", "Foreign Investors include Mainland Area Investors "
+             "(Foreign Dealers excluded)-Total Buy": "9"}
+    with pytest.raises(SourceEvidenceError, match="conflicting rows"):
+        parse([row, other])
+    assert {r.metadata["provider_listed_count"] for r in parse([row, dict(row)])} == {len(parse([row]))}
