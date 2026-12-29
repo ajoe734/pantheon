@@ -269,5 +269,21 @@
       "diff_budget": "exit 0; net production +277, test +975"
     },
     "residual_for_coordinator": "Reviewer reproduced that Telemetry keeps only the last currency label when one instrument fills in USD then TWD. That is in the Telemetry writer, outside this task's artifacts."
+  },
+  "review_round_15": {
+    "reviewed_head": "07350accd83b7db6a589c6a0e614e1775e1e3fcc",
+    "findings": [
+      "A flat book returned before reading the valuation's mark_refs, so a latest valuation that still priced a holding was summed.",
+      "An open book's market_value was not checked against quantity, multiplier and quote, nor holding kind and multiplier against the book."
+    ],
+    "change": "A flat book needs every latest sample's mark_refs to be an empty list. Each open holding must have the booked kind and multiplier and market_value equal to quantity x multiplier x mark_price. The future positive case now uses a consistent stock_future book.",
+    "controls": "Full projection and pulse reads: quoted flat valuation alone or in either same-time order, stale and fresh, requoted 2100 with value 22000, and kind or multiplier mismatches give B/C 1316.522438 TWD and total_pnl null. 9 of the new cases fail with the production file at the reviewed head.",
+    "tests_at_fix": {
+      "merged_dev": "6ae498cccd",
+      "persona league, trading pulse, ranking evidence composition": "356 passed",
+      "quarterly read latency, portfolio book contract, cross-page probe, ledger book": "246 passed, 4 subtests passed",
+      "test_bff_management_cockpit.py": "37 passed"
+    },
+    "hosted": "not checked"
   }
 }
