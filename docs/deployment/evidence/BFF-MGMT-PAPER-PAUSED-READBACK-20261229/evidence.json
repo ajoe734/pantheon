@@ -1,6 +1,6 @@
 {
   "task_id": "BFF-MGMT-PAPER-PAUSED-READBACK-20261229",
-  "owner": "Claude",
+  "owner": "Claude2",
   "reviewer": "Codex",
   "recorded_at": "2026-12-29",
   "regression": {
@@ -39,7 +39,8 @@
     "history_only_control": "Positive: two of three books without scalar pnl, cash or portfolio_value pass the unchanged probe checks. Negative: the same shape with ledger_book.refusal stays out of the total."
   },
   "unverified": [
-    "Hosted summaries are assumed to publish ledger_book with position_count=0 for the three paused books. If they do not, pnl stays unavailable by design; the coordinator's hosted read must confirm."
+    "Hosted summaries are assumed to publish ledger_book with position_count=0 for the three paused books. If they do not, pnl stays unavailable by design; the coordinator's hosted read must confirm.",
+    "Hosted books are assumed to carry no unresolved _valuation_failure, and any open paused book a current mark for every holding. Otherwise the total stays null by design; the coordinator's hosted read must confirm."
   ],
   "owner_reads_added": 0,
   "new_persistent_outputs": [],
@@ -112,5 +113,28 @@
       "test_bff_pm12_portfolio_book_contract.py": "88 passed",
       "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed"
     }
+  },
+  "review_round_6": {
+    "reviewed_head": "525e507f4e8ec3b8776502d174a24f35100e0245",
+    "findings": [
+      "An unresolved invalid_ledger attempt after the valuation still summed a flat book, at either heartbeat age.",
+      "An open book with unresolved marks_unavailable was summed, and the fresh_open fixture had 10 shares with no mark and cash equal to equity."
+    ],
+    "change": "The paused-book proof also refuses any record carrying Telemetry's _valuation_failure (kept until a later attempt succeeds), and requires every open holding to be listed with a current market_value (a future: gain over average entry) adding up with cash to the valuation equity. The valued row, its pnl and as-of stay readable. Active rows are not affected.",
+    "controls": "Full projections with stale and fresh heartbeats: invalid_ledger, invalid_drawdown_series and marks_unavailable after the 05:29 valuation give B/C 1316.522438 TWD and total_pnl null; a later successful attempt restores 3/3 17978.114634 TWD. Open-book positive now uses a governed TWSE calendar, official lineage and the 12-29 close. Before the fix 10 new cases failed (5 of them a test import error); the flat failure cases and fresh open failure were among the real failures.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "132 passed, 77s",
+      "test_bff_b3_trading_pulse.py": "104 passed, 22s",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed, 53s",
+      "test_quarterly_ranking_read_latency.py": "36 passed, 49s",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed, 58s",
+      "test_probe_management_cross_page_invariants.py": "100 passed, 30s",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed",
+      "test_bff_management_cockpit.py": "37 passed",
+      "strategy truth, pulse freshness and session scope, trading performance ledger/lineage, cockpit pnl_today, flat exposure": "149 passed"
+    },
+    "broad_timeouts": "No hang found: the five named files take about 260s of pytest time together on this host (over 300s wall with startup), above the 180s-300s limits used before. Per-file runs all finish.",
+    "preexisting_failures": "10 tests in promotion review governance, management delta routes, architecture boundaries, strategy ranking router, main composition seam and postmortem owner read fail the same on an export of origin/dev. test_cockpit_composition_completes_after_slow_contributor_read is intermittent and failed on origin/dev too. The 92 other files that mention management read models were not all completed locally.",
+    "ci_at_reviewed_head": "no failed check on 525e507f4e"
   }
 }

@@ -2682,11 +2682,14 @@ def _pulse_paused_book_is_proven(
     dated no later than the snapshot, covering every observed fill, and a
     valuation that does not contradict its capital or cash. A fill stamped at the
     book's own time cannot be ordered against it, so it counts as uncovered.
+    Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
+    then the last valued sample stays visible but is not current proof. An open
+    book also needs every holding marked, adding up to the valuation's equity.
     """
     ctx = row.get("performance_context") or {}
     book = raw.get("ledger_book")
     if (ctx.get("pnl_definition") != "fill_cash_ledger_mark_to_market"
-            or "pnl" in (ctx.get("metric_reasons") or {})
+            or "pnl" in (ctx.get("metric_reasons") or {}) or raw.get("_valuation_failure")
             or raw.get("positions_source") != "ledger_book" or not isinstance(book, dict)
             or book.get("refusal") is not None):
         return False
@@ -2727,7 +2730,23 @@ def _pulse_paused_book_is_proven(
         return False
     if max(abs(book_cash - cash), abs(book_initial - initial), abs(value - initial - pnl)) > 1e-5:
         return False
-    return bool(positions) or abs(cash - value) <= 1e-5
+    if not positions:
+        return abs(cash - value) <= 1e-5
+    held = raw.get("positions")
+    if not isinstance(held, list) or len(held) != open_count:
+        return False
+    holdings = 0.0
+    for item in held:
+        worth = _pulse_number(item.get("market_value"))
+        if worth is not None and item.get("kind") == "stock_future":
+            quantity, multiplier, entry = (
+                _pulse_number(item.get(k)) for k in ("quantity", "multiplier", "average_price"))
+            worth = None if None in (quantity, multiplier, entry) else worth - quantity * multiplier * entry
+        if worth is None:
+            return False
+        holdings += worth
+    # Rows round average entry to six places; a cent absorbs that on futures.
+    return abs(value - cash - holdings) <= 0.01
 
 
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timezone, timedelta
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -1859,22 +1860,53 @@ _CLOSE_SNAP = "2026-12-29T06:13:00Z"
 _CLOSE_PNL = {"close-a": 16661.592196249985, "close-b": 1905.277125, "close-c": -588.754687}
 
 
+_CLOSE_MARK = 2200.0
+def _close_calendar():
+    """The governed TWSE calendar covering 2026-12-29, as a mark carries it."""
+    from services.execution.market_snapshot_admission import TW_GOVERNED_CALENDAR_PINS
+    from services.source_ingestion.connectors import taiwan_official as tw
+
+    payload = tw._TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_PAYLOAD
+    return {**payload, "checksum": TW_GOVERNED_CALENDAR_PINS[payload["version"]],
+            "fetched_at": tw.TWSE_2026_2027_YEAR_BOUNDARY_CALENDAR_FETCHED_AT}
+
+
+def _close_mark(symbol, day):
+    """An official TWSE close; it stays current until the next session closes."""
+    return {"symbol": symbol, "price": _CLOSE_MARK, "as_of": f"{day}T05:30:00Z", "observed_at": f"{day}T05:30:00Z",
+            "source_ref": f"quote:{symbol}", "calendar_evidence": _close_calendar(),
+            "lineage": {"source_ids": [f"tw-official:tw_price_daily:TWSE:2330:{day}"],
+                        "connector_ids": ["tw-twse-tpex-official-market"],
+                        "content_refs": [f"tw-official://tw_price_daily/TWSE/2330/{day}/9691b8ad1b066a80"],
+                        "ingest_run_ids": ["ingest-e53a86463995"]}}
+
+
+def _close_valuation(pnl, positions=(), *, mark_day="2026-12-29"):
+    """A valuation whose equity is cash plus every holding at its quoted mark."""
+    cash = 1_000_000.0 + pnl - sum(row["quantity"] * _CLOSE_MARK for row in positions)
+    refs = [_close_mark(row["symbol"], mark_day) for row in positions]
+    return cash, {
+        "metrics": {"pnl": pnl, "pnl_currency": "TWD", "portfolio_value": 1_000_000.0 + pnl, "cash": cash,
+                    "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
+                    "valuation_mark_count": len(refs), "fill_count": 2},
+        "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": refs},
+    }
+
+
 def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0):
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
     from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
 
-    binding_id, cash = f"rb-{name}", 1_000_000.0 + pnl
+    binding_id = f"rb-{name}"
+    cash, sample = _close_valuation(pnl, positions)
     published = facts(5, cash=cash, rows=positions, binding_lineage=(binding_id,))
     published.update(fill_count=2, initial_cash=book_initial_cash, total_costs=0.0,
-                     realized_pnl=cash - (book_initial_cash or 1_000_000.0))
+                     realized_pnl=0.0 if positions else cash - (book_initial_cash or 1_000_000.0))
     beat = heartbeat(published, binding=binding_id, at="2026-12-29T05:30:00Z")
     beat.update(runtime_id=f"rt-{name}", capital_pool_id=f"pool-{name}", tenant_id="pantheon-dev")
     valuation = {
         **beat, "event_id": f"valuation-{name}", "event_type": "pnl_snapshot", "pnl_as_of": beat["created_at"],
-        "metrics": {"pnl": pnl, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
-                    "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
-                    "valuation_mark_count": 0, "fill_count": 2},
-        "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []},
+        **sample,
     }
     projection = RuntimeSummaryProjectionStore(None)
     projection.project_event(beat)
@@ -2128,8 +2160,11 @@ def _close_projected_events(alive_at, *events, positions=()):
 
         if positions:
             _close_open_book(store)
-        pnl = _CLOSE_PNL["close-a"]
-        cash = 1_000_000.0 + pnl
+        held = store.summaries["rt-close-a"]["ledger_book"]["account_facts"]["positions"]
+        # With nothing after it, an open book is valued at today's close; otherwise
+        # during the session at 05:29, on the previous close.
+        closed = bool(held) and not events
+        _, sample = _close_valuation(_CLOSE_PNL["close-a"], held, mark_day="2026-12-29" if closed else "2026-12-28")
         base = {"runtime_id": "rt-close-a", "binding_id": "rb-close-a", "capital_pool_id": "pool-close-a",
                 "tenant_id": "pantheon-dev", "deployment_stage": "paper", "environment": "paper"}
         valued = {**base, "created_at": "2026-12-29T05:29:00Z"}
@@ -2138,11 +2173,9 @@ def _close_projected_events(alive_at, *events, positions=()):
             **valued, "event_id": "book", "event_type": "runtime_state_snapshot", "metrics": {"state_snapshot": 1},
             "metadata": {"account_facts": store.summaries["rt-close-a"]["ledger_book"]["account_facts"]}})
         projection.project_event({
-            **valued, "event_id": "valuation", "event_type": "pnl_snapshot", "pnl_as_of": valued["created_at"],
-            "metrics": {"pnl": pnl, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
-                        "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
-                        "valuation_mark_count": 0, "fill_count": 2},
-            "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []}})
+            **valued, **({"created_at": "2026-12-29T05:30:00Z"} if closed else {}), "event_id": "valuation",
+            "event_type": "pnl_snapshot", "pnl_as_of": "2026-12-29T05:30:00Z" if closed else valued["created_at"],
+            **sample})
         for number, event in enumerate(events):
             projection.project_event({**base, "event_id": f"extra-{number}", **event})
         projection.project_event({**base, "event_id": "alive", "event_type": "heartbeat", "created_at": alive_at,
@@ -2211,7 +2244,69 @@ def test_close_pause_sums_a_proven_book(alive_at, positions, covered):
     assert bool(store.summaries["rt-close-a"]["position_count"]) == bool(positions)
     pulse = _close_pulse(store)
     assert sum(g["covered_runtime_count"] for g in pulse["summary"]["pnl_groups"]) == covered
-    assert (pulse["summary"]["total_pnl"] is not None) == (covered == 3)
+    assert pulse["summary"]["total_pnl"] == (pytest.approx(sum(_CLOSE_PNL.values())) if covered == 3 else None)
+
+
+def _close_attempt(status, at="2026-12-29T05:29:50Z", **details):
+    """A state snapshot reporting the runtime's latest valuation attempt."""
+    return {"event_type": "runtime_state_snapshot", "created_at": at, "metrics": {"state_snapshot": 1},
+            "metadata": {"performance_telemetry": {"status": status, "attempted_at": at, **details}}}
+
+
+_FAILED_ATTEMPTS = {
+    "flat_invalid_ledger": ((), _close_attempt("invalid_ledger", code="performance_ledger_load_failed")),
+    "flat_invalid_drawdown": ((), _close_attempt("invalid_drawdown_series")),
+    "open_marks_unavailable": (("2330",), _close_attempt(
+        "marks_unavailable", code="missing_market_marks", missing_symbols=["2330.TW"], fill_count=2)),
+}
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("name", list(_FAILED_ATTEMPTS))
+def test_close_pause_keeps_an_unresolved_valuation_failure_out_of_the_total(name, alive_at):
+    positions, failed = _FAILED_ATTEMPTS[name]
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, failed, positions=positions)(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(1316.522438)
+    assert pulse["summary"]["total_pnl"] is None
+    row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
+    # The last valued sample stays readable with its own time; it is just not current proof.
+    assert row["telemetry_summary"]["metrics"]["pnl"] == pytest.approx(_CLOSE_PNL["close-a"])
+    assert row["performance_context"]["pnl_at"] == "2026-12-29T05:29:00Z"
+    assert "pnl_carry_basis" not in row["performance_context"]
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+def test_close_pause_sums_a_book_valued_after_a_failed_attempt(alive_at):
+    store = _ClosePauseStore()
+    _close_projected_events(
+        alive_at, _FAILED_ATTEMPTS["flat_invalid_ledger"][1],
+        _close_attempt("emitted", at="2026-12-29T05:29:55Z"))(store)
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def _close_edit_holding(**changes):
+    def change(summary):
+        summary["positions"][0].update(changes)
+    return change
+
+
+@pytest.mark.parametrize("change, covered", [
+    (_close_edit_holding(market_value=None), 2),
+    (_close_edit_holding(market_value=1.0), 2),
+    (lambda s: s.update(positions=[]), 2),
+    # A future adds its gain over entry to equity, not its notional.
+    (_close_edit_holding(kind="stock_future", multiplier=1.0, average_price=2140.0, market_value=43_400.0), 3),
+    (_close_edit_holding(kind="stock_future", multiplier=1.0, average_price=None), 2),
+], ids=["unmarked", "mark_disagrees_with_equity", "holding_not_listed", "future", "future_without_entry"])
+def test_close_pause_sums_an_open_book_only_with_every_holding_valued(change, covered):
+    store = _ClosePauseStore()
+    _close_then(partial(_close_projected_events, positions=("2330",)), _HEARTBEATS[1], change)(store)
+    group, = _close_pulse(store)["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
 
 
 def test_active_binding_does_not_use_the_paused_book_proof():
