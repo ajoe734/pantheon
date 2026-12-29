@@ -355,7 +355,7 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "tests_verified_on_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc (code head; afterwards only this evidence file and docs/operations/problem-register.md)",
+ "tests_verified_on_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc (code head; afterwards only this evidence file, docs/operations/problem-register.md, and a dev merge to 44893e242c touching consultation files and the problem register, no source-ingestion or refresh code)",
  "earlier_review_rounds": {
   "full_text_blob": "ce50f9ac723f75ea1df9e95273c8fd9ba7b36979",
   "rounds_1_to_8": "rejection fix narratives: git history of this file at 6669ad29642a, a687595be2 and PR #9453",
