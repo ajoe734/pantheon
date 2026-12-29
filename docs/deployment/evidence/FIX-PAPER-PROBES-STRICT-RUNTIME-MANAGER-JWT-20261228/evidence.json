@@ -1,0 +1,44 @@
+{
+  "task_id": "FIX-PAPER-PROBES-STRICT-RUNTIME-MANAGER-JWT-20261228",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "problem_register_class": "RC4",
+  "scope": "Local deterministic verification for the two paper state probes affected in runs 52125219649 and 52212066308. No hosted acceptance claim.",
+  "behavior": [
+    "GET /api/runtime-bindings uses resolve_runtime_manager_auth to mint a viewer-only JWT lasting 120 seconds. Its tenant and allowed_tenants match X-Tenant-Id. The probes ignore inherited operator roles, token seeds and token files. Missing signing configuration fails before HTTP.",
+    "Telemetry runtime summary and paper account history GETs retain their own service bearer and tenant. Both routes admit service under strict telemetry auth. Optional parked records use the existing Redis reader. Offline replay does not require manager credentials."
+  ],
+  "validation": [
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=short acceptance/test_paper_{ledger_published_positions,risk_journey}.py -k 'strict_runtime_manager or explicit_blank_snapshot'",
+      "before_fix": "Exit 1 with 2 failed and 1 passed. Reproduced paper_ledger_published_positions_unreadable and paper_corporate_action_probe_audit_failed.",
+      "after_fix": "Both probes returned 0 on fixture data. The strict mock uses validate_request_auth and rejects the legacy control with HTTP 401 AUTH_TOKEN_FORMAT. resolve_telemetry_authority accepted each sibling request as a service. Removing the signing key caused zero HTTP reads and exit 1.",
+      "passed": 3,
+      "exit": 0
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=short acceptance/test_paper_*.py",
+      "passed": 318,
+      "warnings": 1,
+      "note": "Includes the focused selection. Starlette emitted an httpx deprecation warning in test_paper_submission_at_target.py.",
+      "exit": 0
+    },
+    {
+      "method": "Isolated Flask test client for services/runtime-manager/main.py in strict mode with a two-tenant list_all stub and an ephemeral signing configuration. Routed both probes' urllib binding GETs to the actual Flask endpoint, with an inherited operator role, legacy token and nonexistent token file.",
+      "result": "Legacy control returned 401 AUTH_TOKEN_FORMAT. Both probe readers returned HTTP 200 with only the admitted tenant.",
+      "exit": 0
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Unchanged. One in-memory JWT per existing binding catalog GET.",
+    "additional_hosted_objects": 0,
+    "additional_hosted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No retained state. Request headers are discarded after the read."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": []
+}

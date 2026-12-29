@@ -1160,7 +1160,7 @@ services:
 
   openclaw-gateway:
     profiles: ["management-ai", "openclaw", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_OPENCLAW_GATEWAY:-1280m}
+    mem_limit: ${DEV_MEM_LIMIT_OPENCLAW_GATEWAY:-2g}
     # Governed OpenClaw gateway image with Claude Code and Gemini CLIs.
     build:
       context: .
@@ -3492,6 +3492,11 @@ services:
     build:
       context: .
       dockerfile: services/research/Dockerfile
+    # PERSONA-TOOL-R1-STATS-MCP-ISOLATION-20261226: Moby seccomp/v0.2.3 default profile plus only
+    # unshare(CLONE_NEWUSER|CLONE_NEWNET) == 0x50000000 so sandbox.py unshare --user --map-current-user --net
+    # succeeds without CAP_SYS_ADMIN, privileged, or unconfined seccomp/AppArmor.
+    security_opt:
+      - seccomp=./services/research-worker-gateway/seccomp-compute-sandbox.json
     restart: unless-stopped
     command: ["sh", "-c", "exec uvicorn main:app --app-dir services/research-worker-gateway --host 0.0.0.0 --port ${PORT:-8103}"]
     environment:
@@ -3504,6 +3509,9 @@ services:
       PANTHEON_STATSMODELS_BACKEND: ${PANTHEON_STATSMODELS_BACKEND:-}
       RESEARCH_WORKER_GATEWAY_AUTH_TOKEN: ${RESEARCH_WORKER_GATEWAY_AUTH_TOKEN:-}
       RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB: ${RESEARCH_WORKER_GATEWAY_COMPUTE_SANDBOX_MEMORY_MB:-1024}
+      # PERSONA-TOOL-R1-STATS-MCP-ISOLATION-20261226: read-only governed market store subpath only
+      # (excludes source-ingest controller_token and all other non-market files at the volume root).
+      GOVERNED_MARKET_STORE_ROOT: ${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}
       RESEARCH_ORCHESTRATOR_URL: http://research-orchestrator-svc:8101
       DATABASE_URL: ${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       PANTHEON_PERSISTENCE_POSTURE: ${PANTHEON_PERSISTENCE_POSTURE:-dev}
@@ -3511,6 +3519,12 @@ services:
       RESEARCH_WORKER_GATEWAY_EVENT_STORE_DSN: ${RESEARCH_WORKER_GATEWAY_EVENT_STORE_DSN:-}
     volumes:
       - research-worker-gateway-compute-data:/data/research-worker-gateway
+      - type: volume
+        source: source-ingest-data
+        target: /data/source-ingest/market_data_store
+        read_only: true
+        volume:
+          subpath: market_data_store
     depends_on:
       postgres:
         condition: service_healthy

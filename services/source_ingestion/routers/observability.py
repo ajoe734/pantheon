@@ -6,6 +6,7 @@ health-usage snapshot, coverage matrix, source alerts, and market data gap repor
 
 from __future__ import annotations
 
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Header, HTTPException
@@ -20,6 +21,7 @@ from ..connector_coverage_matrix import build_coverage_matrix, build_source_aler
 from ..financial_source_catalog import financial_data_source_catalog_payload
 from ..gap_report import generate_market_data_gap_report, render_gap_report_markdown
 from ..retirement_engine import RecommendationType, compute_recommendations
+from ..security_listing import listing_session_day, trading_sessions_between
 from ..source_health import (
     SourceHealth,
     SourceHealthError,
@@ -45,6 +47,7 @@ def _retention_sweeper(runtime: Any) -> Any:
             snapshot_store=runtime.latest_market_snapshot_store,
             pin_source=PinSource.from_env(run_files_root=runtime.MARKET_DATA_STORAGE_ROOT),
             keyed_root=runtime.MARKET_DATA_STORAGE_ROOT,
+            trading_days_between=trading_sessions_between,
         )
         runtime._retention_sweeper = sweeper
     return sweeper
@@ -65,7 +68,11 @@ def create_observability_router(runtime: SourceIngestionRuntime) -> APIRouter:
     def run_retention(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         """Controller cadence entry: runs the retention sweeper when it has not run today (dry run unless enabled)."""
         runtime._require_controller_authorization(authorization, operation="retention sweep")
-        return _retention_sweeper(runtime).run_if_due()
+        sweeper = _retention_sweeper(runtime)
+        today = sweeper._today()
+        if not listing_session_day(date.fromisoformat(today)):
+            return {"ran": False, "reason": "not_a_trading_day", "run_date": today}
+        return sweeper.run_if_due()
 
     @router.get("/api/source-ingest/retention")
     def retention_health() -> dict[str, Any]:

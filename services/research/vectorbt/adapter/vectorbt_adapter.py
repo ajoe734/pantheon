@@ -1108,7 +1108,7 @@ class VectorbtBackend:
                 # A factor-rule FLAT decision also closes the actual inventory. It is
                 # not a signed quantity: a partial/rejected entry must never turn
                 # its later close into an undeclared short (or reverse a short cover).
-                close_idx = [i for i, size in enumerate(sizes) if size == 0.0] if _is_intraday(dataset) else []
+                close_idx = [i for i, size in enumerate(sizes) if size == 0.0]
                 for fi in close_idx:
                     size_types.iloc[fi] = 3  # SizeType.TargetAmount
 
@@ -1796,7 +1796,10 @@ def _artifact_action_sequence(
     dataset: PreparedVectorbtDataset, artifact: Mapping[str, Any],
     *, close_actions: dict[str, set[int]] | None = None,
 ) -> dict[str, list[str | None]]:
-    """Per-bar evaluated actions (BUY/SELL/HOLD or None on warmup bars) from the Registry interpreter."""
+    """Per-bar evaluated actions (BUY/SELL/HOLD or None on warmup bars) from the Registry interpreter.
+
+    ``close_actions`` collects the bars whose BUY/SELL closes to FLAT (screened and intraday factor rules).
+    """
     _require_artifact_frequency(dataset, artifact)
     from services.registry.portfolio_envelope import uses_target_positions
     if uses_target_positions(artifact):
@@ -1806,8 +1809,13 @@ def _artifact_action_sequence(
                     {"view": {"action": "HOLD"}})["view"]["action"] for bar in replay["bars"]]
                 for inst in dataset.instruments}
     if "screen" in artifact.get("strategy_logic", {}):
-        return {inst: [v["action"] for v in views]
-                for inst, views in _screened_artifact_view_sequence(dataset, artifact).items()}
+        replayed = _screened_artifact_view_sequence(dataset, artifact)
+        if close_actions is not None:
+            for inst, views in replayed.items():
+                close_actions[inst] = {
+                    i for i, v in enumerate(views)
+                    if v["action"] in {"BUY", "SELL"} and v.get("target_direction") == "FLAT"}
+        return {inst: [v["action"] for v in views] for inst, views in replayed.items()}
 
     from services.execution.shioaji_adapter import normalize_taiwan_symbol
     from services.registry.factor_rule import (
@@ -1946,7 +1954,7 @@ def _artifact_order_sizes(
     dataset: PreparedVectorbtDataset, artifact: Mapping[str, Any], *, gross_budget=100_000.0,
     fill_convention: str = FILL_CONVENTION, gaps: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, list[float]]:
-    """Amount orders; intraday zero denotes a target-zero close, never a zero-size fill."""
+    """Amount orders; zero denotes a target-zero close (intraday and screened next-open), never a zero-size fill."""
     from services.registry.portfolio_envelope import uses_target_positions
     if uses_target_positions(artifact):
         replay = _portfolio_target_sequence(dataset, artifact, gross_budget, fill_convention=fill_convention)
@@ -1979,6 +1987,9 @@ def _artifact_order_sizes(
         if fill_convention == LEGACY_FILL_CONVENTION:
             sizes[instrument] = orders
             continue
+        # A FLAT exit settles whatever actually filled; the legacy convention above keeps its recorded sizes.
+        for index in close_actions.get(instrument, ()):
+            orders[index] = 0.0
         sizes[instrument], found = _shift_daily_orders_to_next_open(
             orders, dataset.ohlcv_by_instrument[instrument], dataset.dates_by_instrument[instrument])
         if gaps is not None:

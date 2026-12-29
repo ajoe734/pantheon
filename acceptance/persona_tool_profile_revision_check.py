@@ -4,16 +4,19 @@ Pure read-only verification over injected GET callables. It FAILS (never passes 
   * an approved, unrevoked Governance grant is missing from the persona's effective tools
     (the daily ``ensure`` reset grants to baseline), or from the active profile lineage;
   * the live Gateway agent profile (adapter readback) lacks the active revision or the granted tools;
-  * a revoked grant is still effective in either the owner snapshot or the Gateway profile.
+  * a revoked grant is still effective in either the owner snapshot or the Gateway profile,
+  * a granted MCP tool conflicts with the running Broker's identity or licensed scopes.
 V3 cohorts must retain the baseline in the revision, daily offer and configured Gateway.
 A clean check with no grant-bound revision still skips the P1-B grant verdict.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 from integrations.openclaw.persona_agent_sync import (
+    MCP_TOOL_SERVERS,
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_NATIVE_AGENT_TOOL_PROFILE,
     persona_native_v3_enabled_for_persona,
@@ -28,6 +31,87 @@ APPROVED_OUTCOMES = frozenset({"approved", "approved_with_conditions"})
 def _grant_bound(revisions: list[Any]) -> list[Mapping[str, Any]]:
     return [r for r in revisions if isinstance(r, Mapping) and isinstance(r.get("grant_binding"), Mapping)
             and str(r["grant_binding"].get("decision_id") or "").strip()]
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _mcp_readback(tool, decision_id, scope, revision, daily, gateway, delta):
+    """Compare four independent reads with the running Broker's requirements.
+
+    A GET can disprove callability. A match still needs a session snapshot.
+    """
+    reasons = []
+    contract = _mapping(_mapping(gateway.get("mcp_contracts")).get(tool))
+    specific = _mapping(_mapping(scope.get("tool_pins")).get(tool))
+    identity = ("server_id", "tool_version", "schema_digest")
+    approved = {key: specific.get(key) or scope.get(key) for key in identity}
+    approved["data_classes"] = scope.get("data_classes")
+    approved["read_write_behavior"] = scope.get("read_write_behavior")
+    approved["governance_decision_id"] = decision_id
+    if tool not in (scope.get("granted_tools") or []):
+        reasons.append("governance_grant_missing")
+    if (not contract or not all(contract.get(k) and contract[k] != "unknown" for k in identity)
+            or not isinstance(contract.get("required_any_scope"), list)
+            or not isinstance(contract.get("prohibited_scopes"), list)):
+        reasons.append("broker_contract_unavailable")
+    if contract.get("connector_enabled") is not True:
+        reasons.append("connector_unavailable")
+    if (tool in (daily.get("revoked_tools") or []) or decision_id in (daily.get("revoked_decisions") or [])
+            or daily.get("kill_switch_active") or daily.get("executable") is not True):
+        reasons.append("owner_not_executable")
+    if (tool not in (revision.get("allowed_tools") or []) or tool in (revision.get("denied_tools") or [])
+            or tool not in (daily.get("effective_tools") or []) or tool in _mapping(gateway.get("unpublished_mcp"))
+            or tool not in (_mapping(gateway.get("tools")).get("allow") or [])
+            or {tool, "*"} & set(_mapping(gateway.get("tools")).get("deny") or [])):
+        reasons.append("tool_not_offered")
+
+    def scopes(pin):
+        raw = pin.get("data_classes")
+        return {s.strip().lower() for s in raw if isinstance(s, str)} if isinstance(raw, list) else set()
+
+    layers = {
+        "governance": approved,
+        "revision": _mapping(_mapping(revision.get("active_grants")).get(tool)),
+        "daily": _mapping(_mapping(daily.get("active_grants")).get(tool)),
+        "gateway": _mapping(_mapping(gateway.get("pantheon_tool_grants")).get(tool)),
+    }
+    # Bound pins have an identity and expiry, scopes live in the current grant.
+    layers["snapshot"] = _mapping(_mapping(daily.get("tool_pins")).get(tool))
+    # Check the selected decision's delta even when a later revision is active.
+    layers["approved_delta"] = _mapping(_mapping(delta.get("tool_pins")).get(tool))
+    for source, pin in layers.items():
+        if not pin:
+            reasons.append(f"{source}:grant_missing")
+            continue
+        if pin.get("pin_conflict") or pin.get("governance_decision_id") != decision_id:
+            reasons.append(f"{source}:grant_binding_mismatch")
+        for key, reason in zip(identity, ("server_identity_mismatch", "tool_version_mismatch", "schema_digest_mismatch")):
+            if not pin.get(key) or pin[key] != contract.get(key):
+                reasons.append(f"{source}:{reason}")
+        if source != "snapshot" or "data_classes" in pin:
+            classes = scopes(pin)
+            if (not classes.intersection(contract.get("required_any_scope") or [])
+                    or classes.intersection(contract.get("prohibited_scopes") or [])):
+                reasons.append(f"{source}:data_entitlement_denied")
+            if classes != scopes(approved):
+                reasons.append(f"{source}:data_classes_mismatch")
+        if source != "snapshot" or "read_write_behavior" in pin:
+            allowed = {"read_only", "draft_write"} if tool == "research_run_backtest" else {"read_only"}
+            if pin.get("read_write_behavior") not in allowed or pin.get("read_write_behavior") != approved["read_write_behavior"]:
+                reasons.append(f"{source}:read_write_behavior_mismatch")
+        if source != "governance":
+            try:
+                expiry = datetime.fromisoformat(str(pin.get("expires_at")))
+                if expiry <= datetime.now(timezone.utc):
+                    reasons.append(f"{source}:capability_expired")
+            except (ValueError, TypeError):
+                reasons.append(f"{source}:expiry_unverified")
+    return {"approved": {k: approved[k] for k in (*identity, "data_classes")},
+            "broker": {k: contract.get(k) for k in (*identity, "required_any_scope")},
+            "contract_matches": not reasons, "invocable": False if reasons else None,
+            "invocation_status": "unavailable" if reasons else "session_unverified", "reasons": reasons}
 
 
 def verify_profile_revision_readback(
@@ -45,6 +129,7 @@ def verify_profile_revision_readback(
         "persona_id": persona_id, "active_revision": None, "pending_revision": None,
         "decision_id": decision_id, "request_id": None, "snapshot_id": None,
         "gateway_checked": gateway_get is not None, "failures": failures,
+        "profile_readback_passed": False, "mcp_tools": {},
     }
     if not tenant_id or not persona_id:
         failures.append("tenant_and_persona_required")
@@ -57,6 +142,7 @@ def verify_profile_revision_readback(
         return report
     if profile_state.get("tenant_id") != tenant_id or profile_state.get("persona_id") != persona_id:
         failures.append("tool_profile_scope_mismatch")
+        return report
     active_rev_id = str(profile_state.get("active_revision") or "").strip()
     report["active_revision"] = active_rev_id or None
     report["pending_revision"] = profile_state.get("pending_revision")
@@ -93,6 +179,9 @@ def verify_profile_revision_readback(
     except Exception as exc:
         failures.append(f"action_capability_read_failed:{type(exc).__name__}")
         return report
+    if action_cap.get("tenant_id", tenant_id) != tenant_id or action_cap.get("persona_id", persona_id) != persona_id:
+        failures.append("action_capability_scope_mismatch")
+        return report
     report["snapshot_id"] = action_cap.get("snapshot_id")
     if str(action_cap.get("active_profile_revision") or "") != active_rev_id:
         failures.append("action_capability_revision_mismatch")
@@ -118,6 +207,9 @@ def verify_profile_revision_readback(
                 failures.append("gateway_profile_missing")
     gw_allow: set[str] = set()
     if gateway_profile is not None:
+        if gateway_profile.get("tenant_id", tenant_id) != tenant_id or gateway_profile.get("agent_id", persona_id) != persona_id:
+            failures.append("gateway_profile_scope_mismatch")
+            return report
         tools = gateway_profile.get("tools") if isinstance(gateway_profile.get("tools"), Mapping) else {}
         gw_allow = {str(t) for t in (tools.get("allow") or [])}
         if str(gateway_profile.get("profile_revision") or "") != active_rev_id:
@@ -163,6 +255,8 @@ def verify_profile_revision_readback(
                              ("target_type", "tool_capability_request", "governance_target_type_mismatch")):
         if gov.get(key) != want:
             failures.append(label)
+    if gov.get("tenant_id") != tenant_id or gov.get("persona_id") != persona_id:
+        return report
     if request_id and gov.get("target_id") != request_id:
         failures.append("governance_target_id_mismatch")
     if binding.get("content_digest") and gov.get("proposal_content_digest") != binding.get("content_digest"):
@@ -195,5 +289,19 @@ def verify_profile_revision_readback(
         except Exception as exc:
             failures.append(f"request_readback_failed:{type(exc).__name__}")
 
+    report["profile_readback_passed"] = not failures
+    if approved and target_rev.get("state") in ("effective", "superseded"):
+        scope = _mapping(_mapping(gov.get("metadata")).get("grant_scope"))
+        # A superseded revision can still supply grants to the active revision.
+        # Only check its retained pins, never tools since granted by another decision.
+        candidates = {name for name, pin in _mapping(active_rev.get("active_grants")).items()
+                      if _mapping(pin).get("governance_decision_id") == decision_id}
+        if target_rev.get("state") == "effective":
+            # A re-grant can change a pin without adding a new name to the allow list.
+            candidates.update(added, _mapping(delta.get("tool_pins")), scope.get("granted_tools") or [])
+        for tool in sorted(candidates.intersection(MCP_TOOL_SERVERS)):
+            check = _mcp_readback(tool, decision_id, scope, active_rev, action_cap, gateway_profile or {}, delta)
+            report["mcp_tools"][tool] = check
+            failures.extend(f"{tool}:{reason}" for reason in check["reasons"])
     report["passed"] = not failures
     return report

@@ -1009,10 +1009,8 @@ def test_corporate_action_probe_requires_pinned_valid_as_of_for_deterministic_re
     assert out_h2["verification_boundary"]["hosted_acceptance_claim"] is False
 
 
-def test_corporate_action_probe_rejects_explicit_blank_snapshot_under_populated_env(
-    tmp_path, monkeypatch, capsys
-):
-    """Regression: explicit blank --snapshot must fail closed before any owner reads."""
+@pytest.fixture
+def corporate_action_inputs(tmp_path, monkeypatch):
     from datetime import datetime as real_datetime, timezone as real_tz
     from importlib.machinery import SourceFileLoader
     from importlib.util import module_from_spec, spec_from_loader
@@ -1141,6 +1139,15 @@ def test_corporate_action_probe_rejects_explicit_blank_snapshot_under_populated_
     monkeypatch.setenv("PANTHEON_TELEMETRY_URL", "https://tel.invalid")
     monkeypatch.setenv("PANTHEON_PERFORMANCE_STATE_ROOT", str(state_root))
     monkeypatch.delenv("SIGNAL_STORE_URL", raising=False)
+    monkeypatch.setattr(paper_runtime_mod, "resolve_corporate_action_store_root", lambda: ca_root)
+    return ca_mod, ca_root, snapshot_path, snapshot
+
+
+def test_corporate_action_probe_rejects_explicit_blank_snapshot_under_populated_env(
+    corporate_action_inputs, monkeypatch, capsys
+):
+    """Regression: explicit blank --snapshot must fail closed before any owner reads."""
+    ca_mod, ca_root, snapshot_path, _ = corporate_action_inputs
 
     def _forbid_http(*_args, **_kwargs):
         raise AssertionError("unexpected real HTTP")
@@ -1149,15 +1156,11 @@ def test_corporate_action_probe_rejects_explicit_blank_snapshot_under_populated_
 
     owner_reads = []
 
-    def _fake_owner_json(url, _token, _tenant):
+    def _forbid_owner_json(url, _token, _tenant):
         owner_reads.append(url)
-        if url.endswith("/api/runtime-bindings"):
-            return {"bindings": snapshot["bindings"]}
-        if "/api/telemetry/paper-accounts/" in url and "/history?" in url:
-            return snapshot["histories"][binding["runtime_id"]]
         raise AssertionError(f"unexpected owner URL: {url}")
 
-    monkeypatch.setattr(ca_mod, "_owner_json", _fake_owner_json)
+    monkeypatch.setattr(ca_mod, "_owner_json", _forbid_owner_json)
 
     def call_main(argv):
         rc = ca_mod.main(argv)
@@ -1211,23 +1214,45 @@ def test_corporate_action_probe_rejects_explicit_blank_snapshot_under_populated_
     assert out_valid["verification_boundary"]["evidence_mode"] == "deterministic_replay"
     assert out_valid["verification_boundary"]["hosted_acceptance_claim"] is False
 
+
+def test_corporate_action_probe_with_strict_runtime_manager(corporate_action_inputs, monkeypatch, capsys):
+    from test_paper_ledger_published_positions import strict_owner_reads
+
+    ca_mod, ca_root, _, snapshot = corporate_action_inputs
+    binding = snapshot["bindings"][0]
+    history_url = (f"https://tel.invalid/api/telemetry/paper-accounts/{binding['runtime_id']}"
+                   f"/history?binding_id={binding['binding_id']}")
+    owner_reads = strict_owner_reads(
+        monkeypatch, binding["tenant_id"], snapshot["bindings"], history_url,
+        snapshot["histories"][binding["runtime_id"]],
+    )
+    expected_reads = ["https://rm.invalid/api/runtime-bindings", history_url]
+
+    def call_main(argv):
+        rc = ca_mod.main(argv)
+        return rc, json.loads(capsys.readouterr().out)
+
     # Omitted --snapshot preserves hosted_live behavior with flags.
-    owner_reads.clear()
     rc_hosted_flags, out_hosted_flags = call_main(["--corporate-action-root", str(ca_root)])
     assert rc_hosted_flags == 0, out_hosted_flags
-    assert len(owner_reads) == 2
+    assert owner_reads == expected_reads
     assert out_hosted_flags["status"] == "passed"
     assert "input_source" not in out_hosted_flags
     assert out_hosted_flags["verification_boundary"]["evidence_mode"] == "hosted_live"
     assert out_hosted_flags["verification_boundary"]["hosted_acceptance_claim"] is True
 
     # Omitted --snapshot preserves hosted_live no-flag path (argv=[]).
-    monkeypatch.setattr(paper_runtime_mod, "resolve_corporate_action_store_root", lambda: ca_root)
     owner_reads.clear()
     rc_hosted_noflag, out_hosted_noflag = call_main([])
     assert rc_hosted_noflag == 0, out_hosted_noflag
-    assert len(owner_reads) == 2
+    assert owner_reads == expected_reads
     assert out_hosted_noflag["status"] == "passed"
     assert "input_source" not in out_hosted_noflag
     assert out_hosted_noflag["verification_boundary"]["evidence_mode"] == "hosted_live"
     assert out_hosted_noflag["verification_boundary"]["hosted_acceptance_claim"] is True
+
+    owner_reads.clear()
+    monkeypatch.delenv("PANTHEON_RUNTIME_JWT_SECRET")
+    rc, out = call_main([])
+    assert rc == 1 and out["code"] == "paper_corporate_action_probe_audit_failed"
+    assert owner_reads == []

@@ -8,6 +8,7 @@ still owns.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import sys
 import json
@@ -17,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -28,6 +30,27 @@ import worker_workspace
 
 
 class WorkerWorkspaceModuleTests(unittest.TestCase):
+    def probe_disposable_index_users(self):
+        """Explicit unittest target for the Supervisor's unfiltered host PID view."""
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory) / "checkout"
+            checkout.mkdir()
+            index = Path(directory) / "metadata" / "index"
+            index.parent.mkdir()
+            files = (index, index.with_name("index.lock"))
+            for path in files:
+                path.touch()
+            before = [worker_workspace._index_identity(path) for path in files]
+            print("euid", os.geteuid(), "pid1", Path("/proc/1/comm").read_text().strip(),
+                  "namespace", os.readlink("/proc/self/ns/pid"))
+            for _ in range(2):
+                with ExitStack() as guards:
+                    leases = worker_workspace._check_index_users(checkout, index, guards)
+                    print("kernel leases", len(leases))
+                    for fd in leases:
+                        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK)
+                self.assertEqual([worker_workspace._index_identity(path) for path in files], before)
+
     def test_module_imports_with_no_circular_dependency(self) -> None:
         # supervisor.py imports this module at its own top level; importing
         # supervisor here (a second, independent path into the same
@@ -156,6 +179,49 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             publish_archive=publish_archive,
             existing_archive=existing_archive,
         )
+
+    def _check_split_refresh(self, old_tree, *, scratch=False):
+        head = self._git(self.worktree, "rev-parse", "HEAD")
+        self._git(self.worktree, "read-tree", old_tree)
+        index = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir")) / "index"
+        original = index.read_bytes()
+        lock = index.with_name("index.lock")
+        lock.touch()
+        ok, status = worker_workspace._refresh_reused_worker_worktree(self.worktree, self.base_sha)
+        self.assertFalse(ok, status)
+        self.assertIn("index_split_unrelated_wip" if scratch else "index_lock_not_parent_split", status)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(lock.read_bytes(), b"")
+        lock.unlink()
+        ok, status = worker_workspace._refresh_reused_worker_worktree(self.worktree, self.base_sha)
+        self.assertTrue(ok, status)
+        self.assertTrue(status.endswith("+scratch_restored+index_restored" if scratch else "+index_restored"), status)
+        self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
+
+    def test_split_refresh_with_managed_scratch(self):
+        scratch = self.worktree / ".orchestrator/reviews/note"
+        scratch.parent.mkdir(parents=True)
+        scratch.write_text("tracked")
+        self._git(self.worktree, "add", ".")
+        self._git(self.worktree, "commit", "-m", "tracked review note")
+        (self.worktree / "source.txt").write_text("candidate")
+        self._git(self.worktree, "commit", "-am", "candidate")
+        scratch.write_text("regenerated")
+        self._check_split_refresh("HEAD^", scratch=True)
+        self.assertEqual(scratch.read_text(), "tracked")
+
+    def test_split_refresh_two_commits_behind(self):
+        (self.worktree / "source.txt").write_text("second change")
+        self._git(self.worktree, "commit", "-am", "another task change")
+        self._check_split_refresh("HEAD~2")
+
+    def test_split_refresh_from_merge_parent(self):
+        (self.repo / "other.txt").write_text("dev change")
+        self._git(self.repo, "add", "other.txt")
+        self._git(self.repo, "commit", "-m", "other change")
+        self._git(self.worktree, "merge", "--no-edit", "dev")
+        self._check_split_refresh("HEAD^2")
 
     def test_refresh_rejects_missing_base_instead_of_classifying_it_as_diverged(self) -> None:
         before = self._snapshot()
@@ -693,6 +759,449 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
 
                 with mock.patch.object(worker_workspace.subprocess, "run", side_effect=fail_ancestry):
                     self._assert_changed_head_retry_rejected(binding)
+
+
+class ReviewIndexLockTests(unittest.TestCase):
+    """Real linked index, canonical delivery, and the supervisor lease entry."""
+
+    def setUp(self):
+        import test_supervisor as integration
+
+        self.module = integration.worker_workspace
+        self.fixture = integration.LostLeaseWorkspaceRecoveryTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="review lock ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.repo, self.task, self.state, self.workspace = self.fixture._started_workspace(self.root)
+        self.config = self.fixture.config
+        (self.workspace / "中文路徑").write_bytes(b"unchanged")
+        self.git("add", ".")
+        self.git("commit", "-m", "parent with Unicode path")
+        self.source = self.workspace / "AI_COLLABORATION_GUIDE.md"
+        self.source.write_bytes(b"candidate\n")
+        (self.workspace / "new file").write_bytes(b"new\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "candidate")
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("read-tree", "HEAD^")
+        self.index = Path(self.git("rev-parse", "--absolute-git-dir")) / "index"
+        self.original = self.index.read_bytes()
+        self.lock = self.index.with_name("index.lock")
+        self.lock.touch()
+        self.task.update(status="review", delivery_binding=integration.review_admission_binding(
+            head_sha=self.head,
+        ))
+        self.task["delivery_binding"]["base_sha"] = self.git("rev-parse", "HEAD^")
+        self.fixture._seed_status(self.config, self.task)
+        self.event = "evt-review"
+        self.state["queue"]["events"][self.event] = {
+            "status": "pending",
+            "intent": {
+                "task_id": self.task["id"], "task_generation": self.task["generation"],
+                "reason": self.module.REASON_REVIEW_READY, "target_agent": "codex2",
+                "metadata": {"task": self.task},
+            },
+        }
+        self.leases = self.state["worker_worktrees"]["leases"]
+
+        # Exercise the real proc entries of this process and all its children.
+        # Unrelated runner services may deny cwd access even for the same uid.
+        # The separate host probe above intentionally has no such boundary.
+        iterdir = Path.iterdir
+
+        def fixture_iterdir(path):
+            if path != Path("/proc"):
+                return iterdir(path)
+            children = Path("/proc/thread-self/children").read_text().split()
+            return (path / pid for pid in [str(os.getpid()), *children])
+
+        self.enterContext(mock.patch.object(Path, "iterdir", fixture_iterdir))
+
+    def git(self, *args):
+        return self.fixture._git(self.workspace, *args)
+
+    def prepare(self):
+        return self.fixture._prepare(
+            self.config, self.state, self.task, agent_id="codex2",
+            reason=self.module.REASON_REVIEW_READY, queue_event_id=self.event,
+        )
+
+    def refused(self, reason, *, locked=True):
+        before = self.index.read_bytes()
+        lock_stat = self.lock.lstat() if locked else None
+        previous = dict(self.leases[self.task["id"]])
+        ok, error, request = self.prepare()
+        self.assertFalse(ok, error)
+        self.assertIn(reason, error)
+        self.assertNotIn("workspace_path", request.metadata)
+        self.assertEqual(self.leases[self.task["id"]], previous)
+        self.assertEqual(self.index.read_bytes(), before)
+        if lock_stat:
+            self.assertEqual(self.lock.lstat().st_ino, lock_stat.st_ino)
+        else:
+            self.assertFalse(self.lock.exists())
+
+    def test_review_recovers_once_after_repeated_refusals(self):
+        with self.lock.open("rb"):
+            for _ in range(2):
+                self.refused("index_lock_in_use")
+        self.assertFalse((self.root / "archive").exists())
+        ok, error, request = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.source.read_bytes(), b"candidate\n")
+        self.assertFalse(self.lock.exists())
+        self.state["queue"]["events"][self.event].update(status="started", lease_owner="review-worker")
+        with mock.patch.object(self.module, "materialize_worker_context_files") as materialize:
+            ok, error, _ = self.prepare()
+            self.assertFalse(ok)
+            self.assertIn("review_workspace_already_leased", error)
+            materialize.assert_not_called()
+        archive, = (self.root / "archive").iterdir()
+        self.assertEqual((archive / "index").read_bytes(), self.original)
+        self.assertEqual((archive / "index.lock").read_bytes(), b"")
+        self.assertEqual(json.loads((archive / "manifest.json").read_text())["source_head"], self.head)
+
+    def test_archive_is_bounded_deduplicated_and_swept(self):
+        archive = self.module._archive_review_index
+
+        def fail_after_archive(*args):
+            archive(*args)
+            raise OSError("injected archive interruption")
+
+        with mock.patch.object(self.module, "_archive_review_index", fail_after_archive):
+            for _ in range(2):
+                self.refused("injected archive interruption")
+        snapshot, = (self.root / "archive").iterdir()
+        (snapshot / "index").write_bytes(b"corrupt archive")
+        self.refused("index_lock_archive_mismatch")
+        self.module.host_storage.sweep_worktree_archives(
+            snapshot.parent, retention_seconds=14 * 86400, max_total_bytes=20 * 1024**3,
+            now=time.time() + 15 * 86400,
+        )
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(self.lock.read_bytes(), b"")
+
+    def test_mode_change_and_index_flags_fail_closed(self):
+        self.git("config", "core.filemode", "false")
+        self.source.chmod(0o755)
+        self.refused("index_lock_worktree_changed")
+        self.source.chmod(0o644)
+        self.lock.unlink()
+        self.git("update-index", "--assume-unchanged", ".gitignore")
+        self.lock.touch()
+        self.refused("index_lock_not_parent_split")
+
+    def test_branch_changed_to_same_head_after_archive(self):
+        alternate = "refs/heads/task/TASK-1-v2"
+        self.git("update-ref", alternate, self.head)
+        original = self.module._archive_review_index
+
+        def race(*args):
+            archive = original(*args)
+            self.git("symbolic-ref", "HEAD", alternate)
+            return archive
+
+        with mock.patch.object(self.module, "_archive_review_index", race):
+            self.refused("index_lock_review_binding_mismatch")
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), alternate)
+
+    def test_clean_locked_index_is_not_a_split(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        self.lock.touch()
+        self.refused("index_lock_no_parent_split")
+
+    def test_interrupted_release_preserves_archive_and_does_not_guess_lock_ownership(self):
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.lock:
+                raise OSError("release interrupted")
+            return unlink(path, *args, **kwargs)
+
+        previous = dict(self.leases[self.task["id"]])
+        with mock.patch.object(Path, "unlink", interrupt):
+            ok, error, request = self.prepare()
+        self.assertFalse(ok)
+        self.assertIn("release interrupted", error)
+        self.assertIn("index_lock_release_failed: index published", error)
+        self.assertNotIn("workspace_path", request.metadata)
+        self.assertEqual(self.leases[self.task["id"]], previous)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.refused("index_lock_no_parent_split")
+        archive, = (self.root / "archive").iterdir()
+        self.assertEqual((archive / "index").read_bytes(), self.original)
+        self.assertEqual(self.lock.read_bytes(), b"")
+
+    def test_only_failed_identical_review_can_precede_reviewer_retry(self):
+        lease = self.leases[self.task["id"]]
+        lease["last_target_agent"] = "codex2"
+        events = self.state["queue"]["events"]
+        intent = dict(events[self.event]["intent"])
+        prior = events[lease["last_queue_event_id"]] = {"status": "started", "intent": intent}
+        self.refused("index_lock_lease_mismatch")
+        prior.update(status="failed", pid=os.getpid())
+        self.refused("index_lock_active_lease")
+        prior.pop("pid")
+        for change in ({"task_generation": 0}, {"metadata": {}}, {"target_agent": "codex"}):
+            with self.subTest(change=change), mock.patch.dict(intent, change):
+                self.refused("index_lock_lease_mismatch")
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertFalse(self.lock.exists())
+
+    def test_lock_free_split_and_clean_reuse(self):
+        self.lock.unlink()
+        for _ in range(2):
+            ok, error, _request = self.prepare()
+            self.assertTrue(ok, error)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertFalse((self.root / "archive").exists())
+
+    def test_process_outside_worktree_holding_lock_or_inside_checkout(self):
+        for cwd, hold_lock in (
+            (self.root, True),
+            (self.workspace, False),
+            (self.root, False),
+        ):
+            code = "held = open(sys.argv[1], 'ab')" if hold_lock else "held = None"
+            with self.subTest(cwd=cwd, hold_lock=hold_lock), subprocess.Popen(
+                [sys.executable, "-c", f"import sys; {code}; print('ready', flush=True); sys.stdin.read()",
+                 *([str(self.lock.relative_to(cwd))] if hold_lock else [])],
+                cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as child:
+                process = Path("/proc") / str(child.pid)
+                try:
+                    self.assertEqual(child.stdout.readline().strip(), "ready")
+                    if hold_lock or cwd == self.workspace:
+                        self.refused("index_lock_in_use")
+                    readlink = os.readlink
+
+                    def deny_cwd(path, *args, **kwargs):
+                        if path == process / "cwd":
+                            raise PermissionError(13, "Permission denied", str(path))
+                        return readlink(path, *args, **kwargs)
+
+                    # EACCES alone cannot classify even an unrelated child.
+                    with mock.patch.object(os, "readlink", deny_cwd):
+                        self.refused("index_lock_process_view_unknown: [Errno 13]")
+                finally:
+                    child.communicate(timeout=5)
+
+    @contextmanager
+    def nondumpable(self, *fds, git=False):
+        # Inherit descriptors without leaking the target path via argv or cwd.
+        executable = Path(sys.executable)
+        if git:
+            # A bare argv[0] of "git" makes Python resolve its library prefix
+            # relative to the runner's system Git instead of its own toolchain.
+            executable = self.root / "git"
+            executable.symlink_to(sys.executable)
+        code = (
+            "import ctypes, sys; "
+            "assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0; "  # PR_SET_DUMPABLE
+            "print('ready', flush=True); sys.stdin.read()"
+        )
+        with subprocess.Popen(
+            [executable, "-c", code], pass_fds=fds, cwd="/",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                process = Path("/proc") / str(child.pid)
+                self.assertEqual(process.stat().st_uid, os.geteuid())
+                self.assertIn(process, Path("/proc").iterdir())
+                if git:
+                    argv0 = (process / "cmdline").read_bytes().split(b"\0", 1)[0]
+                    self.assertEqual(os.path.basename(argv0), b"git")
+                with self.assertRaises(PermissionError):
+                    os.readlink(process / "cwd")
+                yield
+            finally:
+                child.communicate(timeout=5)
+
+    def test_nondumpable_bystander_does_not_prevent_review(self):
+        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", wraps=fcntl.fcntl) as calls:
+            ok, error, _ = self.prepare()
+            self.assertTrue(ok, error)
+            # Both inodes must be leased at both checks, even on a CI runner.
+            self.assertEqual(sum(c.args[1:] == (fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                                 for c in calls.call_args_list), 4)
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+            self.assertFalse(self.lock.exists())
+
+    def test_nondumpable_holder_preserves_checkout(self):
+        for path in (self.lock, self.index):
+            with self.subTest(path=path), path.open("rb") as held:
+                with self.nondumpable(held.fileno()):
+                    held.close()
+                    for _ in range(2):
+                        self.refused("index_lock_in_use")
+        self.assertFalse((self.root / "archive").exists())
+
+    def test_nondumpable_unknown_or_git_process_preserves_checkout(self):
+        with self.nondumpable(git=True):
+            self.refused("index_lock_process_view_unknown")
+        real = fcntl.fcntl
+
+        def unsupported(fd, command, *args):
+            if command == fcntl.F_SETLEASE:
+                raise OSError("leases unavailable")
+            return real(fd, command, *args)
+
+        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", unsupported):
+            self.refused("index_lock_process_view_unknown: leases unavailable")
+
+    def test_nondumpable_bystander_lease_break_before_publication(self):
+        check = self.module._check_index_users
+
+        def contend(*args):
+            leases = check(*args)
+            if (self.root / "archive").exists():
+                with self.assertRaises(BlockingIOError):
+                    os.close(os.open(self.lock, os.O_RDONLY | os.O_NONBLOCK))
+            return leases
+
+        with self.nondumpable(), mock.patch.object(self.module, "_check_index_users", contend):
+            self.refused("index_lock_in_use: lease break requested")
+        self.assertEqual(self.lock.read_bytes(), b"")
+
+    def test_unknown_process_visibility_is_not_absence(self):
+        real = Path.iterdir
+
+        def fail(path):
+            if path == Path("/proc"):
+                raise PermissionError("injected process scan failure")
+            return real(path)
+
+        with mock.patch.object(Path, "iterdir", fail):
+            self.refused("index_lock_process_view_unknown")
+
+    def test_nonempty_symlink_hardlink_and_in_progress_git(self):
+        self.lock.write_bytes(b"live index")
+        self.refused("index_lock_nonempty")
+        self.assertEqual(self.lock.read_bytes(), b"live index")
+        self.lock.unlink()
+        self.lock.symlink_to(self.source)
+        self.refused("index_unsafe_file")
+        self.lock.unlink()
+        self.lock.touch()
+        extra = self.root / "extra"
+        os.link(self.lock, extra)
+        self.refused("index_unsafe_file")
+        extra.unlink()
+        (self.index.parent / "MERGE_HEAD").write_text(self.head)
+        self.refused("index_lock_git_operation_in_progress")
+
+    def test_worker_or_unexpired_lease_excludes_review(self):
+        for record in (
+            {"status": "running"}, {"status": "completed", "pid": os.getpid()},
+            {"lease_expires_at": "2999-01-01T00:00:00Z"}, {"lease_expires_at": "unknown"},
+        ):
+            with self.subTest(record=record):
+                self.state["workers"]["busy"] = {"task_id": self.task["id"], **record}
+                self.refused("index_lock_active_lease")
+        self.state["workers"].clear()
+        self.leases["elsewhere"] = {"path": str(self.workspace)}
+        self.refused("index_lock_conflicting_lease")
+        self.leases.pop("elsewhere")
+        self.leases[self.task["id"]]["source_root"] = str(self.root)
+        self.refused("index_lock_lease_mismatch")
+
+    def test_unknown_or_wrong_delivery_never_unlocks(self):
+        for binding in (None, dict(self.task["delivery_binding"], head_sha=self.git("rev-parse", "HEAD^"))):
+            self.fixture._seed_status(self.config, dict(self.task, delivery_binding=binding))
+            self.refused("index_lock_review_binding_mismatch")
+
+    def test_real_staged_content_even_with_matching_worktree_is_preserved(self):
+        self.lock.unlink()
+        self.source.write_bytes(b"actual staged WIP\n")
+        self.git("add", self.source.name)
+        self.source.write_bytes(b"candidate\n")
+        self.lock.touch()
+        self.refused("index_lock_not_parent_split")
+        self.lock.unlink()
+        ok, error, _ = self.prepare()
+        self.assertFalse(ok)
+        self.assertIn("skipped_dirty_worktree", error)
+        self.assertEqual(self.git("show", ":" + self.source.name), "actual staged WIP")
+
+    def test_unrelated_tracked_and_untracked_wip_blocks_before_publication(self):
+        for path in (self.workspace / ".gitignore", self.workspace / "draft"):
+            before = path.read_bytes() if path.exists() else None
+            path.write_bytes(b"real WIP\n")
+            self.refused("index_split_unrelated_wip")
+            self.assertEqual(path.read_bytes(), b"real WIP\n")
+            if before is None:
+                path.unlink()
+            else:
+                path.write_bytes(before)
+        self.assertFalse((self.root / "archive").exists())
+
+    def test_git_probe_or_restore_failure_preserves_original_diagnostics(self):
+        real = subprocess.run
+        for locked in (True, False):
+            if not locked:
+                self.lock.unlink()
+            for command in ("diff", "ls-files", "hash-object", "restore"):
+                def fail(args, **kwargs):
+                    if args[:2] == ["git", command]:
+                        return subprocess.CompletedProcess(args, 128, "", "injected git error")
+                    return real(args, **kwargs)
+
+                reason = f"index_git_{command}_failed (128): injected git error"
+                with self.subTest(locked=locked, command=command), mock.patch.object(subprocess, "run", fail):
+                    self.refused(reason, locked=locked)
+
+    def test_late_changes_after_archive_do_not_publish(self):
+        original = self.module._archive_review_index
+        for change in ("worker", "lease", "worktree", "authority", "lock", "index", "head"):
+            def race(*args):
+                archive = original(*args)
+                if change == "worker":
+                    self.state["workers"]["late"] = {"task_id": self.task["id"], "status": "running"}
+                elif change == "lease":
+                    self.leases[self.task["id"]]["last_queue_event_id"] = "late"
+                elif change == "worktree":
+                    self.source.write_bytes(b"late edit")
+                elif change == "authority":
+                    self.fixture._seed_status(self.config, dict(self.task, status="in_progress"))
+                elif change == "head":
+                    self.git("update-ref", "HEAD", "HEAD^")
+                else:
+                    path = self.lock if change == "lock" else self.index
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.replace(path)
+                    self.replaced = path.lstat().st_ino
+                return archive
+
+            with self.subTest(change=change), mock.patch.object(self.module, "_archive_review_index", race):
+                ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                if change in {"lock", "index"}:
+                    path = self.lock if change == "lock" else self.index
+                    self.assertEqual(path.lstat().st_ino, self.replaced)
+                if change == "head":
+                    self.assertNotEqual(self.git("rev-parse", "HEAD"), self.head)
+                if change == "worktree":
+                    self.assertEqual(self.source.read_bytes(), b"late edit")
+                self.state["workers"].clear()
+                self.leases[self.task["id"]]["last_queue_event_id"] = "evt-lost-1"
+                self.source.write_bytes(b"candidate\n")
+                self.fixture._seed_status(self.config, self.task)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):

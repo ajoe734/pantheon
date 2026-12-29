@@ -1259,7 +1259,7 @@ def _run_lease_step(
 
     steps = {s.get("id"): s for s in _steps() if s.get("id")}
     lease_run = steps["lease"]["run"]
-    assert "40b2926c4ef34a780e0cd4ff761de9966fdc1829" in lease_run
+    assert "6619ff9c08273afc72fbf1984106b488ba9b2741" in lease_run
     assert "sha256sum --check --strict" in lease_run
     # Execute the exact post-pin lease admission lines from the workflow YAML.
     body = lease_run.split("sha256sum --check --strict\n", 1)[1]
@@ -2236,8 +2236,8 @@ def test_lease_step_uses_job_token_no_new_secret_and_isolates_token_from_pinned_
         "PANTHEON_COLLECTOR_BUNDLE_TOKEN",
     }
     # Confirm pinned lease controller commit and SHA256 verification remain untouched.
-    assert "40b2926c4ef34a780e0cd4ff761de9966fdc1829" in lease_step["run"]
-    assert "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43" in lease_step["run"]
+    assert "6619ff9c08273afc72fbf1984106b488ba9b2741" in lease_step["run"]
+    assert "81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6" in lease_step["run"]
     assert "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9" in lease_step["run"]
     # Confirm GITHUB_TOKEN is stripped from the pinned lease CLI subprocess environment.
     details: dict[str, Any] = {}

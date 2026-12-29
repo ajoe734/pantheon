@@ -1395,6 +1395,7 @@ async def memory_health():
         "service": "memory",
         "hindsight_configured": hs.get_hindsight_client() is not None,
         "llm_layers": hs.llm_layers(),
+        "capabilities": {"retrieve_read_only": True},
         "pending_resync_count": mirror_snap["pending_resync_count"],
         "pending_resync_bytes": mirror_snap["pending_resync_bytes"],
         "counts": mirror_snap["counts"],
@@ -1643,8 +1644,10 @@ async def retrieve_memory(
     tags: Optional[List[str]] = Query(default=None),
     subject_anchors: Optional[List[str]] = Query(default=None),
     limit: int = Query(default=10, ge=1, le=100),
+    read_only: bool = Query(default=False),
     authorization: Optional[str] = Header(default=None),
 ):
+    effective_read_only = read_only is True
     _ctx, _roles, tenant_id, persona_relevance_scope, decision = _authorize_memory_read(
         authorization, actor_id=actor_id, actor_roles=actor_roles, session_id=session_id,
         scope=scope, persona_id=persona_id, session_persona_id=session_persona_id)
@@ -1667,6 +1670,7 @@ async def retrieve_memory(
                 _store(), client=client, query=query, tenant_id=tenant_id, knowledge_type=knowledge_type,
                 scope_filter=scope_filter, tags=tag_values, subject_anchors=anchor_values, limit=limit,
                 diagnostics=diagnostics, review_required=review_required,
+                read_only=effective_read_only,
             )
         ]
         return hits, diagnostics
@@ -1683,6 +1687,7 @@ async def retrieve_memory(
                     memory_type=memory_type, relevance_scope=persona_relevance_scope,
                     tags=tag_values, subject_anchors=anchor_values, limit=limit, diagnostics=diagnostics,
                     review_required=review_required,
+                    read_only=effective_read_only,
                 )
             ]
         except PersonaMemoryError as exc:
@@ -1712,7 +1717,9 @@ async def retrieve_memory(
     institutional_store = None
     persona_store = None
     for hit_type, relevance_score, _written_at, _entry_id, entry in selected_hits:
-        if hit_type == "institutional":
+        if effective_read_only:
+            updated = entry
+        elif hit_type == "institutional":
             if institutional_store is None:
                 institutional_store = _store()
             updated = institutional_store.mark_reused(entry.entry_id)
@@ -1732,6 +1739,7 @@ async def retrieve_memory(
         "hits": response_hits,
         "count": len(response_hits),
         "scope": scope,
+        "read_only": effective_read_only,
         "retrieval_mode": "keyword_fallback" if any(
             d["retrieval_mode"] == "keyword_fallback" for d in retrieval_details.values()) else "hindsight",
         "fallback_reason": ";".join(sorted({d["fallback_reason"] for d in retrieval_details.values() if d.get("fallback_reason")})) or None,

@@ -990,3 +990,1052 @@ def test_queue_cap_resolved_window_advances_past_active_redrive(tmp_path):
     queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
     assert queue.prune(batch=1)["dead_letters"] == 1
     assert queue.list_dead_letters(include_resolved=True)[0]["redrive_count"] == 1
+
+
+def test_queue_cap_460mb_wave_convergence_and_retention_aging(tmp_path):
+    """Replay convergence from >=459.7 MB (benchmark) or >100 MB (CI) to <=100 MB."""
+    clock = [20_000_000.0]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    full = os.environ.get("PANTHEON_RUN_COMPACTION_BENCHMARK") == "1"
+    if full:
+        expired_count, recent_done_count, body = 1500, 1000, 184320
+        dl_count, dl_body = 50, 102400
+    else:
+        expired_count, recent_done_count, body = 600, 500, 106496
+        dl_count, dl_body = 20, 65536
+
+    with queue._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        payload = json.dumps({"body": "x" * body})
+        total = expired_count + recent_done_count
+        conn.executemany(
+            "INSERT INTO distillation_source_versions VALUES (?, ?, 'v', ?, 1)",
+            ((f"s{i}", f"d{i}", payload) for i in range(total)),
+        )
+        conn.executemany(
+            """INSERT INTO distillation_outbox
+                (job_id,event_id,source_id,source_digest,event_version,idempotency_key,
+                 status,enqueued_at,processed_at,available_at,max_attempts,updated_at,
+                 tenant_id,source_type)
+               VALUES (?,?,?,?,'v',?,?,1,?,1,3,1,'archive','internal_note')""",
+            (
+                (
+                    f"j{i}", f"e{i}", f"s{i}", f"d{i}", f"k{i}", "done",
+                    (clock[0] - 10 * 86400) if i < expired_count else (clock[0] - 1 * 86400),
+                )
+                for i in range(total)
+            ),
+        )
+        dl_payload = json.dumps({"dl": "z" * dl_body})
+        conn.executemany(
+            """INSERT INTO distillation_dead_letters
+                (job_id,event_id,source_id,source_digest,payload_json,attempts,
+                 reason,created_at,redrive_count,resolved_at)
+               VALUES (?,?,?,?,?,1,'resolved_test',1,1,?)""",
+            (
+                (f"dl{i}", f"dle{i}", f"dls{i}", f"dld{i}", dl_payload, clock[0] - 5 * 86400)
+                for i in range(dl_count)
+            ),
+        )
+
+    pruned_real = _tenant_src("old_real", "archive")
+    old_real_job = queue.enqueue_source_record(pruned_real)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (clock[0] - 10 * 86400, old_real_job.job_id),
+        )
+
+    for name in ("retry", "leased", "dead", "pending"):
+        queue.enqueue_source_record(_tenant_src(name, "live"))
+        if name != "pending":
+            job = queue.claim_due(worker_id="owner", lease_seconds=3600, limit=1)[0]
+            job = queue.begin_job(job, lease_seconds=3600)
+            if name != "leased":
+                queue.mark_retry_or_dead_letter(
+                    job,
+                    error=storage.DEFERRAL_ATTEMPTS_DEFERRED,
+                    base_delay_seconds=3600,
+                    permanent=(name == "dead"),
+                )
+    live = {name: queue.get(name) for name in ("pending", "leased", "retry", "dead")}
+    assert [j.status for j in live.values()] == ["pending", "leased", "retry_wait", "dead_letter"]
+
+    before = _queue_footprint(queue)
+    assert before["file_bytes"] > (459_673_600 if full else 100_000_000)
+    # Emulate a post-first-wave packed DB (last_packed_bytes == file_bytes > cap)
+    with queue._connect() as conn:
+        conn.execute("UPDATE distillation_compaction SET packed_bytes = ?", (before["file_bytes"],))
+
+    # Wave 1: drain already-expired (>7d) terminal backlog without dropping unexpired rows
+    for _ in range((expired_count // storage.PRUNE_BATCH) + 2):
+        _maintenance(queue, remaining=150)
+    after_wave1 = _queue_footprint(queue)
+    assert after_wave1["file_bytes"] < before["file_bytes"]
+    assert (
+        after_wave1["pruned_bytes"] < storage.COMPACT_AFTER_PRUNED_BYTES
+        or after_wave1["file_bytes"] > storage.QUEUE_CAP_BYTES
+    )
+    # Unexpired 7d done rows and unexpired 30d resolved DLQ rows are still intact
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_outbox WHERE status='done' AND pruned_at IS NULL"
+        ).fetchone()[0] == recent_done_count
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_dead_letters WHERE resolved_at IS NOT NULL"
+        ).fetchone()[0] == dl_count
+
+    # Advance 8 days so recent_done crosses the 7d retention window
+    clock[0] += 8 * 86400
+    for _ in range((recent_done_count // storage.PRUNE_BATCH) + 2):
+        _maintenance(queue, remaining=150)
+    after_7d = _queue_footprint(queue)
+    assert after_7d["file_bytes"] <= after_wave1["file_bytes"]
+    assert after_7d["file_bytes"] <= storage.QUEUE_CAP_BYTES
+    if full:
+        assert after_7d["file_bytes"] < after_wave1["file_bytes"]
+        assert after_7d["freelist_count"] == 0
+    else:
+        assert after_7d["pruned_bytes"] < storage.COMPACT_AFTER_PRUNED_BYTES
+
+    # Advance 25 days (total +33d) so resolved dead letters cross the 30d retention window
+    clock[0] += 25 * 86400
+    for _ in range(3):
+        _maintenance(queue, remaining=150)
+    final = _queue_footprint(queue)
+    assert final["file_bytes"] <= storage.QUEUE_CAP_BYTES
+    assert final["wal_bytes"] == 0
+    # Once well below cap and below the 64 MiB hysteresis, vacuum_due skips redundant VACUUM.
+    assert final["free_bytes"] < storage.COMPACT_AFTER_PRUNED_BYTES or final["freelist_count"] == 0
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_dead_letters WHERE resolved_at IS NOT NULL"
+        ).fetchone()[0] == 0
+
+    # Protected work and permanent idempotency identities all survive
+    assert queue.count() == total + 1 + len(live)
+    assert queue.get("s0", "d0").idempotency_key == "k0"
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT payload_json FROM distillation_source_versions WHERE source_id=? AND source_digest=?",
+            (pruned_real.source_id, old_real_job.source_digest),
+        ).fetchone()[0] == storage.PRUNED_PAYLOAD_JSON
+    re_enqueued = queue.enqueue_source_record(pruned_real)
+    assert re_enqueued.job_id == old_real_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+    assert queue.count() == total + 1 + len(live)
+    for name, job in live.items():
+        assert queue.get(name) == job
+        assert queue.source_for_job(job).source_id == name
+    assert [d["job_id"] for d in queue.list_dead_letters()] == [live["dead"].job_id]
+    lease = live["leased"]
+    queue.mark_done(lease.job_id, seed_id="saved", claim_token=lease.lease_token)
+    assert queue.get("leased").status == "done"
+
+
+def test_queue_cap_wal_sidecar_over_cap_triggers_checkpoint_only(tmp_path, monkeypatch):
+    """When file_bytes <= cap and WAL >= 8 MiB pushes total > cap, checkpoint_only runs."""
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    calls: list[bool] = []
+    cap = 100_000_000
+    wal = 10 * 1024 * 1024  # 10 MiB >= 8 MiB
+    file_b = 95 * 1024 * 1024  # 95 MB <= 100 MB, 95 MB + 10 MiB > 100 MB
+    monkeypatch.setattr(
+        queue,
+        "prune",
+        lambda **kwargs: {"payloads": 0, "inbox": 0, "dead_letters": 0, "bytes": 0},
+    )
+    monkeypatch.setattr(
+        queue,
+        "compaction_status",
+        lambda: {
+            "file_bytes": file_b,
+            "wal_bytes": wal if not calls else 0,
+            "page_bytes": file_b,
+            "free_bytes": 0,
+            "pruned_bytes": 0,
+            "batches": 0,
+            "last_packed_bytes": file_b,
+            "cap_bytes": cap,
+        },
+    )
+    monkeypatch.setattr(
+        queue,
+        "compact",
+        lambda *, checkpoint_only=False, deadline=None, monotonic=None: calls.append(checkpoint_only),
+    )
+
+    result = _maintenance(queue, remaining=30)
+    assert calls == [True]
+    assert result["compacted"] is False
+    assert result["queue_storage"]["wal_bytes"] == 0
+
+
+def test_queue_cap_wal_sidecar_over_cap_defers_under_pinned_reader_then_checkpoints(
+    tmp_path, monkeypatch
+):
+    """Real SQLite pinned reader defers >=8 MiB WAL combined-over-cap checkpoint, then converges."""
+    import time
+
+    monkeypatch.setattr(storage, "QUEUE_CAP_BYTES", 13_000_000)
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    # Seed ~4 MB base DB (<= 13 MB cap) and checkpoint cleanly so file_bytes == page_bytes.
+    _seed_queue_pages(queue, 200, 20_000)
+    with queue._connect() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        file_b = queue.path.stat().st_size
+        conn.execute("UPDATE distillation_compaction SET packed_bytes = ?", (file_b,))
+
+    # Protected live jobs + one real done record for permanent deduplication verification.
+    pruned_real = _tenant_src("old_real_wal", "archive")
+    old_real_job = queue.enqueue_source_record(pruned_real)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (time.time() - 10 * 86400, old_real_job.job_id),
+        )
+    for name in ("retry", "leased", "dead", "pending"):
+        queue.enqueue_source_record(_tenant_src(name, "live"))
+        if name != "pending":
+            job = queue.claim_due(worker_id="owner", lease_seconds=3600, limit=1)[0]
+            job = queue.begin_job(job, lease_seconds=3600)
+            if name != "leased":
+                queue.mark_retry_or_dead_letter(
+                    job,
+                    error=storage.DEFERRAL_ATTEMPTS_DEFERRED,
+                    base_delay_seconds=3600,
+                    permanent=(name == "dead"),
+                )
+    live = {name: queue.get(name) for name in ("pending", "leased", "retry", "dead")}
+    # Pre-allocate the wal_pad row before opening the pinned reader so subsequent
+    # in-place updates keep page_bytes == file_bytes while growing only the WAL.
+    blob_a = json.dumps({"pad": "a" * 300_000})
+    blob_b = json.dumps({"pad": "b" * 300_000})
+    with queue._connect() as conn:
+        conn.execute(
+            "INSERT INTO distillation_source_versions VALUES ('wal_pad', 'd0', 'v', ?, 1)",
+            (blob_a,),
+        )
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        base_file = queue.path.stat().st_size
+        conn.execute("UPDATE distillation_compaction SET packed_bytes = ?", (base_file,))
+    count_before = queue.count()
+
+    # Open a real SQLite reader transaction to pin the WAL.
+    reader = sqlite3.connect(queue.path, timeout=5.0, isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM distillation_outbox").fetchone()[0] == count_before
+
+        # Generate >= 8 MiB (and < 13 MB cap) of WAL frames by rewriting the existing
+        # row's payload in-place across transactions while the reader pins the snapshot.
+        with queue._connect() as conn:
+            for idx in range(30):
+                conn.execute(
+                    "UPDATE distillation_source_versions SET payload_json = ? WHERE source_id = 'wal_pad'",
+                    (blob_b if idx % 2 else blob_a,),
+                )
+                conn.commit()
+        stats = queue.compaction_status()
+        assert stats["file_bytes"] <= stats["cap_bytes"], stats
+        assert stats["file_bytes"] == stats["page_bytes"], stats
+        assert stats["wal_bytes"] >= 8 * 1024 * 1024, stats
+        assert stats["wal_bytes"] < stats["cap_bytes"], stats
+        assert stats["file_bytes"] + stats["wal_bytes"] > stats["cap_bytes"], stats
+        assert not queue.vacuum_due(stats, full_batch=False), stats
+
+        # Pinned reader blocks TRUNCATE checkpoint -> deferred safely without data loss.
+        deferred = _maintenance(queue, remaining=30)
+        assert deferred.get("maintenance_deferred") is True, deferred
+        assert "checkpoint busy" in deferred.get("prune_error", ""), deferred
+        assert queue.compaction_status()["wal_bytes"] >= 8 * 1024 * 1024
+        for name, job in live.items():
+            assert queue.get(name) == job
+
+        # Commit reader without closing it yet so SQLite's last-connection-close
+        # checkpoint does not run before _maintain_queue executes checkpoint_only.
+        reader.execute("COMMIT")
+        assert queue.compaction_status()["wal_bytes"] >= 8 * 1024 * 1024
+
+        # Once reader releases, checkpoint_only drains the WAL to 0 B cleanly.
+        resolved = _maintenance(queue, remaining=30)
+        assert not resolved.get("maintenance_deferred"), resolved
+        assert resolved["compacted"] is False
+        assert resolved["queue_storage"]["wal_bytes"] == 0
+    finally:
+        if reader.in_transaction:
+            reader.execute("ROLLBACK")
+        reader.close()
+
+    with queue._connect() as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+    # Protected jobs and permanent dedup survive intact.
+    for name, job in live.items():
+        assert queue.get(name) == job
+        assert queue.source_for_job(job).source_id == name
+    assert [d["job_id"] for d in queue.list_dead_letters()] == [live["dead"].job_id]
+    lease = live["leased"]
+    queue.mark_done(lease.job_id, seed_id="saved", claim_token=lease.lease_token)
+    assert queue.get("leased").status == "done"
+
+    re_enqueued = queue.enqueue_source_record(pruned_real)
+    assert re_enqueued.job_id == old_real_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+    assert queue.count() == count_before
+
+
+def test_busy_tick_reserves_maintenance_window_and_compacts_over_cap_queue(
+    tmp_path, monkeypatch
+):
+    """Busy ticks must reserve tail budget so catch_up cannot starve due VACUUM."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    monkeypatch.setattr(storage, "QUEUE_CAP_BYTES", 2_000_000)
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1_000_000)
+    clock = [20_000_000.0]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+
+    # Seed expired (>7d) terminal backlog that crosses QUEUE_CAP_BYTES.
+    _seed_queue_pages(queue, 300, 12_000)
+    old_done = _tenant_src("old_done_perm", "live")
+    old_done_job = queue.enqueue_source_record(old_done)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (clock[0] - 10 * 86400, old_done_job.job_id),
+        )
+    # Pre-prune so vacuum_due is already True at tick start (over-cap sparse/free DB).
+    pruned = queue.prune(batch=500)
+    assert pruned["payloads"] == 301
+    before = queue.compaction_status()
+    assert before["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert queue.vacuum_due(before, full_batch=False)
+
+    # Seed a backlog of live pending jobs that would consume the whole tick if unreserved.
+    for i in range(40):
+        queue.enqueue_source_record(_tenant_src(f"busy-{i:02d}", "live"))
+
+    config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "state.json",
+        alive_path=None,
+        job_queue_path=queue.path,
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3-reserve",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.0]
+
+    def fake_read(**kwargs):
+        elapsed[0] += 60.0
+        return []
+
+    def fake_sync(request):
+        elapsed[0] += 5.0
+        return storage.RegistrySyncResult(
+            registry_id=f"reg-{request.job.job_id}",
+            strategy_id=f"strat-{request.job.source_id}",
+            version="1.0.0",
+            checksum="chk",
+            status="synced",
+        )
+
+    monkeypatch.setattr(controller, "read_source_records_for_tenant", fake_read)
+    monkeypatch.setattr(controller, "_make_registry_sync", lambda _: fake_sync)
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+    lease_redrive_calls: list[dict] = []
+    orig_lease_redrive = queue.redrive_lease_expired_dead_letters
+
+    def spy_lease_redrive(**kwargs):
+        lease_redrive_calls.append(kwargs)
+        return orig_lease_redrive(**kwargs)
+
+    monkeypatch.setattr(queue, "redrive_lease_expired_dead_letters", spy_lease_redrive)
+
+    result = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )
+    reconcile = result["reconcile"]
+    # Whole tick budget is 210s (300 - 60 - 30); source read took 60s.
+    # vacuum_due is already True at tick start, so maintenance runs BEFORE catch_up
+    # and catch_up then processes 30 jobs * 5s = 150s (elapsed 210s).
+    assert elapsed[0] == 210.0
+    assert reconcile["processed"] == 30
+    assert lease_redrive_calls == []
+    assert reconcile["recovery_deferred"] is True
+    assert reconcile["queue_maintenance_deferred"] is False
+    assert reconcile["maintenance_deferred"] is True
+    assert reconcile["compacted"] is True
+    packed = reconcile["queue_storage"]
+    assert packed["file_bytes"] <= storage.QUEUE_CAP_BYTES
+    assert packed["wal_bytes"] == 0
+    # Remaining live pending work and permanent deduplication identity survive intact.
+    metrics = queue.metrics()
+    assert metrics["done"] == 301 + 30
+    assert metrics["pending"] == 10
+    re_enqueued = queue.enqueue_source_record(old_done)
+    assert re_enqueued.job_id == old_done_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+
+    # Under-budget control (5 jobs -> 85s < 190s work_deadline): lease redrive runs,
+    # compaction runs, and neither recovery nor queue maintenance is deferred.
+    under_dir = tmp_path / "under_budget"
+    under_queue = storage.DistillationJobQueue(under_dir / "queue.jsonl", now=lambda: clock[0])
+    _seed_queue_pages(under_queue, 300, 12_000)
+    assert under_queue.prune(batch=500)["payloads"] == 300
+    assert under_queue.vacuum_due(under_queue.compaction_status(), full_batch=False)
+    for i in range(5):
+        under_queue.enqueue_source_record(_tenant_src(f"under-{i:02d}", "live"))
+    under_config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=under_dir / "state.json",
+        alive_path=None,
+        job_queue_path=under_queue.path,
+        seed_store_path=under_dir / "seeds.jsonl",
+        evidence_store_path=under_dir / "unused.jsonl",
+        source_dirs=[],
+    )
+    under_redrive_calls: list[dict] = []
+    orig_under_redrive = under_queue.redrive_lease_expired_dead_letters
+
+    def spy_under_redrive(**kwargs):
+        under_redrive_calls.append(kwargs)
+        return orig_under_redrive(**kwargs)
+
+    monkeypatch.setattr(under_queue, "redrive_lease_expired_dead_letters", spy_under_redrive)
+    elapsed[0] = 0.0
+    under_result = controller.run_controller_tick(
+        config=under_config,
+        state=state,
+        store=controller.ControllerStateStore(under_config.state_path),
+        writer=DummyLoopWriter(),
+        queue=under_queue,
+        monotonic=lambda: elapsed[0],
+    )
+    under_reconcile = under_result["reconcile"]
+    assert under_reconcile["processed"] == 5
+    assert len(under_redrive_calls) == 1
+    assert under_reconcile["recovery_deferred"] is False
+    assert under_reconcile["queue_maintenance_deferred"] is False
+    assert under_reconcile["maintenance_deferred"] is False
+    assert under_reconcile["compacted"] is True
+
+
+def test_below_cap_or_packed_floor_does_not_reduce_catch_up_deadline(
+    tmp_path, monkeypatch
+):
+    """Normal below-cap/packed queues reserve 0s; WAL-over-cap reserves maintenance tail."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    # 1. Below-cap queue -> 0s reserve.
+    queue = storage.DistillationJobQueue(tmp_path / "small.jsonl")
+    assert controller._maintenance_reserve_seconds(queue, 210.0) == 0.0
+
+    # 2. Whole budget <= reserve -> 0s reserve (never produce a negative/non-positive window).
+    assert controller._maintenance_reserve_seconds(queue, 15.0) == 0.0
+
+    # 3. Packed over-cap protected floor (vacuum_due=False, _checkpoint_due=False) -> 0s reserve.
+    monkeypatch.setattr(
+        queue,
+        "compaction_status",
+        lambda: {
+            "file_bytes": 150_000_000,
+            "wal_bytes": 0,
+            "page_bytes": 150_000_000,
+            "free_bytes": 0,
+            "pruned_bytes": 0,
+            "batches": 0,
+            "last_packed_bytes": 150_000_000,
+            "cap_bytes": 100_000_000,
+        },
+    )
+    assert controller._maintenance_reserve_seconds(queue, 210.0) == 0.0
+
+    # 4. WAL >= 8 MiB pushing file_bytes + wal_bytes > cap_bytes -> reserves full maintenance tail.
+    calls: list[bool] = []
+    wal_state = {"wal": 10 * 1024 * 1024}
+    monkeypatch.setattr(
+        queue,
+        "compaction_status",
+        lambda: {
+            "file_bytes": 95 * 1024 * 1024,
+            "wal_bytes": wal_state["wal"],
+            "page_bytes": 95 * 1024 * 1024,
+            "free_bytes": 0,
+            "pruned_bytes": 0,
+            "batches": 0,
+            "last_packed_bytes": 95 * 1024 * 1024,
+            "cap_bytes": 100_000_000,
+        },
+    )
+    assert (
+        controller._maintenance_reserve_seconds(queue, 210.0)
+        == controller.COMPACT_MAINTENANCE_RESERVE_SECONDS
+    )
+
+    monkeypatch.setattr(
+        queue,
+        "prune",
+        lambda **kwargs: {"payloads": 0, "inbox": 0, "dead_letters": 0, "bytes": 0},
+    )
+    monkeypatch.setattr(
+        queue,
+        "compact",
+        lambda *, checkpoint_only=False, deadline=None, monotonic=None: (
+            calls.append(checkpoint_only),
+            wal_state.__setitem__("wal", 0),
+        ),
+    )
+    for i in range(40):
+        queue.enqueue_source_record(_tenant_src(f"wal-busy-{i:02d}", "live"))
+    config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "wal-state.json",
+        alive_path=None,
+        job_queue_path=queue.path,
+        seed_store_path=tmp_path / "wal-seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3-wal-reserve",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.0]
+    monkeypatch.setattr(
+        controller,
+        "read_source_records_for_tenant",
+        lambda **kwargs: (elapsed.__setitem__(0, elapsed[0] + 60.0) or []),
+    )
+    monkeypatch.setattr(
+        controller,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            elapsed.__setitem__(0, elapsed[0] + 5.0)
+            or storage.RegistrySyncResult(
+                registry_id=f"reg-{req.job.job_id}",
+                strategy_id=f"strat-{req.job.source_id}",
+                version="1.0.0",
+                checksum="chk",
+                status="synced",
+            )
+        ),
+    )
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+    result = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )
+    assert calls == [True]
+    assert result["reconcile"]["compacted"] is False
+    assert result["reconcile"]["recovery_deferred"] is True
+    assert result["reconcile"]["queue_maintenance_deferred"] is False
+    assert result["reconcile"]["maintenance_deferred"] is True
+    assert result["reconcile"]["queue_storage"]["wal_bytes"] == 0
+    assert result["reconcile"]["processed"] == 30
+    assert queue.metrics()["pending"] == 10
+
+    # 5. _prune_due DLQ check: expired deletable resolved DLQ reserves 20s,
+    #    while an expired active-redriven resolved DLQ (outbox still pending) reserves 0s.
+    dlq_clock = [1_000_000.0]
+    dlq_config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "dlq-state.json",
+        alive_path=None,
+        job_queue_path=tmp_path / "dlq-active.jsonl",
+        seed_store_path=tmp_path / "dlq-seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    dlq_active = storage.DistillationJobQueue(tmp_path / "dlq-active.jsonl", now=lambda: dlq_clock[0])
+    _insert_conflict_dead_letter(dlq_active, "redriven-active", "transport")
+    dlq_active.reset_to_pending("redriven-active")
+    dlq_clock[0] += 31 * 86400
+    assert controller._prune_due(dlq_active, dlq_config) is False
+    assert controller._maintenance_reserve_seconds(dlq_active, 210.0, dlq_config) == 0.0
+
+    dlq_del = storage.DistillationJobQueue(tmp_path / "dlq-deletable.jsonl", now=lambda: dlq_clock[0])
+    with dlq_del._connect() as conn:
+        conn.execute(
+            """INSERT INTO distillation_dead_letters
+                 (job_id,event_id,source_id,source_digest,payload_json,attempts,
+                  reason,created_at,resolved_at)
+               VALUES ('dl-old','e-old','s-old','d-old','{}',1,'resolved',1,?)""",
+            (dlq_clock[0] - 31 * 86400,),
+        )
+    assert controller._prune_due(dlq_del, dlq_config) is True
+    assert (
+        controller._maintenance_reserve_seconds(dlq_del, 210.0, dlq_config)
+        == controller.COMPACT_MAINTENANCE_RESERVE_SECONDS
+    )
+
+
+def test_packed_over_cap_aged_past_retention_prunes_and_compacts_without_pre_prune(
+    tmp_path, monkeypatch
+):
+    """Packed over-cap DB aging past retention reserves tail for prune+compact without pre-prune."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    clock = [10_000.0]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    _seed_queue_pages(queue, 300, 350_000)
+    old_done = _tenant_src("old_done_dedup", "live")
+    old_done_job = queue.enqueue_source_record(old_done)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=2 WHERE job_id=?",
+            (old_done_job.job_id,),
+        )
+    queue.compact()
+    packed_initial = queue.compaction_status()
+    assert packed_initial["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert packed_initial["file_bytes"] == packed_initial["page_bytes"] == packed_initial["last_packed_bytes"]
+    assert packed_initial["free_bytes"] == 0
+    assert packed_initial["pruned_bytes"] == 0
+    assert packed_initial["wal_bytes"] == 0
+
+    config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "state.json",
+        alive_path=None,
+        job_queue_path=queue.path,
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3-aged-no-preprune",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+
+    # Advance 8 days past terminal retention WITHOUT calling queue.prune().
+    clock[0] += 8 * 86400
+    stats = queue.compaction_status()
+    assert not queue.vacuum_due(stats, full_batch=False)
+    assert not controller._checkpoint_due(stats)
+    assert controller._prune_due(queue, config) is True
+    assert (
+        controller._maintenance_reserve_seconds(queue, 210.0, config)
+        == controller.COMPACT_MAINTENANCE_RESERVE_SECONDS
+    )
+
+    for i in range(65):
+        queue.enqueue_source_record(_tenant_src(f"aged-live-{i:02d}", "live"))
+
+    elapsed = [0.0]
+    monkeypatch.setattr(
+        controller,
+        "read_source_records_for_tenant",
+        lambda **kwargs: (elapsed.__setitem__(0, elapsed[0] + 60.0) or []),
+    )
+    monkeypatch.setattr(
+        controller,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            elapsed.__setitem__(0, elapsed[0] + 5.0)
+            or storage.RegistrySyncResult(
+                registry_id=f"reg-{req.job.job_id}",
+                strategy_id=f"strat-{req.job.source_id}",
+                version="1.0.0",
+                checksum="chk",
+                status="synced",
+            )
+        ),
+    )
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+
+    # Tick 1: reserves 20s, processes 26 jobs, prunes all 301 expired rows, compacts <= 1 MB.
+    tick1 = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick1["processed"] == 26
+    assert tick1["pruned"]["payloads"] == 301
+    assert tick1["compacted"] is True
+    assert tick1["queue_storage"]["file_bytes"] <= 1_000_000
+    assert tick1["queue_storage"]["wal_bytes"] == 0
+    assert tick1["queue_maintenance_deferred"] is False
+    assert tick1["recovery_deferred"] is True
+    assert tick1["maintenance_deferred"] is True
+
+    # Tick 2: reserves 0s, processes 30 jobs, remains well below QUEUE_CAP_BYTES.
+    assert controller._maintenance_reserve_seconds(queue, 210.0, config) == 0.0
+    elapsed[0] = 0.0
+    tick2 = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick2["processed"] == 30
+    assert tick2["queue_maintenance_deferred"] is True
+    assert queue.compaction_status()["file_bytes"] <= 1_000_000
+    assert queue.compaction_status()["file_bytes"] <= storage.QUEUE_CAP_BYTES
+
+    # Pending work and permanent deduplication identity survive intact.
+    assert tick1["processed"] + tick2["processed"] == 56
+    assert queue.metrics()["pending"] == 9
+    re_enqueued = queue.enqueue_source_record(old_done)
+    assert re_enqueued.job_id == old_done_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+
+
+def test_packed_over_cap_protected_only_control_skips_reserve_and_vacuum_loop(
+    tmp_path, monkeypatch
+):
+    """Protected-only packed over-cap DB reserves 0s and never runs VACUUM."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    clock = [10_000.0]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    _seed_queue_pages(queue, 300, 350_000, status="pending")
+    recent_done = _tenant_src("recent_done_unexpired", "archive")
+    recent_done_job = queue.enqueue_source_record(recent_done)
+    unexpired_processed_at = clock[0] + 8 * 86400 - 3 * 86400
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (unexpired_processed_at, recent_done_job.job_id),
+        )
+    queue.compact()
+    packed_initial = queue.compaction_status()
+    assert packed_initial["file_bytes"] == packed_initial["page_bytes"] == packed_initial["last_packed_bytes"]
+    assert packed_initial["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert packed_initial["free_bytes"] == 0
+    assert packed_initial["pruned_bytes"] == 0
+    assert packed_initial["wal_bytes"] == 0
+
+    config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "state.json",
+        alive_path=None,
+        job_queue_path=queue.path,
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3-protected-only",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+
+    clock[0] += 8 * 86400
+    assert controller._prune_due(queue, config) is False
+    assert controller._maintenance_reserve_seconds(queue, 210.0, config) == 0.0
+
+    for i in range(35):
+        queue.enqueue_source_record(_tenant_src(f"prot-live-{i:02d}", "live"))
+
+    compact_calls: list[bool] = []
+    orig_compact = queue.compact
+
+    def spy_compact(**kwargs):
+        compact_calls.append(kwargs.get("checkpoint_only", False))
+        return orig_compact(**kwargs)
+
+    monkeypatch.setattr(queue, "compact", spy_compact)
+    elapsed = [0.0]
+    monkeypatch.setattr(
+        controller,
+        "read_source_records_for_tenant",
+        lambda **kwargs: (elapsed.__setitem__(0, elapsed[0] + 60.0) or []),
+    )
+    monkeypatch.setattr(
+        controller,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            elapsed.__setitem__(0, elapsed[0] + 5.0)
+            or storage.RegistrySyncResult(
+                registry_id=f"reg-{req.job.job_id}",
+                strategy_id=f"strat-{req.job.source_id}",
+                version="1.0.0",
+                checksum="chk",
+                status="synced",
+            )
+        ),
+    )
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+
+    reconcile = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert reconcile["processed"] == 30
+    assert compact_calls == []
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_outbox WHERE tenant_id='archive' AND status='pending' AND pruned_at IS NULL"
+        ).fetchone()[0] == 300
+        assert conn.execute(
+            "SELECT pruned_at FROM distillation_outbox WHERE job_id=?",
+            (recent_done_job.job_id,),
+        ).fetchone()[0] is None
+
+
+def test_non_aligned_sustained_load_ticks_compact_without_starvation(
+    tmp_path, monkeypatch
+):
+    """Non-aligned slow jobs cannot starve due compaction or deferred prune across ticks."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    # Sub-case A: exact 8s-job replay with process restart between Tick 1 and Tick 2.
+    dir_a = tmp_path / "jobs_8s"
+    clock_a = [10_000.0]
+    queue_a = storage.DistillationJobQueue(dir_a / "queue.jsonl", now=lambda: clock_a[0])
+    _seed_queue_pages(queue_a, 300, 350_000)
+    old_done = _tenant_src("old_done_8s", "live")
+    old_done_job = queue_a.enqueue_source_record(old_done)
+    with queue_a._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=2 WHERE job_id=?",
+            (old_done_job.job_id,),
+        )
+    queue_a.compact()
+    clock_a[0] += 8 * 86400
+    for i in range(65):
+        queue_a.enqueue_source_record(_tenant_src(f"slow8-{i:02d}", "live"))
+
+    config_a = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=dir_a / "state.json",
+        alive_path=None,
+        job_queue_path=queue_a.path,
+        seed_store_path=dir_a / "seeds.jsonl",
+        evidence_store_path=dir_a / "unused.jsonl",
+        source_dirs=[],
+    )
+    state_a = controller.ControllerState(
+        controller_id="rc3-8s-sustained",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.0]
+    sync_seconds = [8.0]
+    monkeypatch.setattr(
+        controller,
+        "read_source_records_for_tenant",
+        lambda **kwargs: (elapsed.__setitem__(0, elapsed[0] + 60.0) or []),
+    )
+    monkeypatch.setattr(
+        controller,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            elapsed.__setitem__(0, elapsed[0] + sync_seconds[0])
+            or storage.RegistrySyncResult(
+                registry_id=f"reg-{req.job.job_id}",
+                strategy_id=f"strat-{req.job.source_id}",
+                version="1.0.0",
+                checksum="chk",
+                status="synced",
+            )
+        ),
+    )
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+    controller._MAINTENANCE_DEFERRED.clear()
+
+    # Tick 1: reserves 20s, finishes 17 jobs at 196s (14s left), prunes 301, defers VACUUM.
+    tick1 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick1["processed"] == 17
+    assert elapsed[0] == 196.0
+    assert tick1["pruned"]["payloads"] == 301
+    assert tick1["queue_maintenance_deferred"] is True
+    assert tick1["recovery_deferred"] is True
+    assert tick1["maintenance_deferred"] is True
+    assert tick1["queue_storage"]["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert tick1["queue_storage"]["pruned_bytes"] > storage.QUEUE_CAP_BYTES
+    assert tick1["queue_storage"]["wal_bytes"] == 0
+
+    # Simulate process restart: clear in-memory flag and reopen SQLite queue.
+    controller._MAINTENANCE_DEFERRED.clear()
+    queue_a = storage.DistillationJobQueue(queue_a.path, now=lambda: clock_a[0])
+
+    # Tick 2: services durable outstanding compaction debt before catch_up within same budget.
+    elapsed[0] = 0.0
+    tick2 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick2["compacted"] is True
+    assert tick2["queue_storage"]["file_bytes"] <= 1_000_000
+    assert tick2["queue_storage"]["wal_bytes"] == 0
+    assert tick2["queue_maintenance_deferred"] is False
+    assert tick2["recovery_deferred"] is True
+    assert tick2["maintenance_deferred"] is True
+    assert tick2["processed"] == 19
+
+    # Tick 3: processes 19 more live jobs while staying compacted.
+    elapsed[0] = 0.0
+    tick3 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick3["processed"] == 19
+    assert queue_a.compaction_status()["file_bytes"] <= 1_000_000
+
+    # Tick 4: finishes remaining 10 jobs under budget; recovery & dedup intact.
+    redrive_calls: list[dict] = []
+    orig_redrive = queue_a.redrive_lease_expired_dead_letters
+    monkeypatch.setattr(
+        queue_a,
+        "redrive_lease_expired_dead_letters",
+        lambda **kwargs: (redrive_calls.append(kwargs) or orig_redrive(**kwargs)),
+    )
+    elapsed[0] = 0.0
+    tick4 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick4["processed"] == 10
+    assert len(redrive_calls) == 1
+    assert tick4["recovery_deferred"] is False
+    assert tick4["queue_maintenance_deferred"] is False
+    assert tick4["maintenance_deferred"] is False
+    assert tick1["processed"] + tick2["processed"] + tick3["processed"] + tick4["processed"] == 65
+    assert queue_a.metrics()["pending"] == 0
+    assert queue_a.metrics()["done"] == 301 + 65
+    re_enqueued = queue_a.enqueue_source_record(old_done)
+    assert re_enqueued.job_id == old_done_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+
+    # Sub-case B: 25s jobs overrun tick_deadline so even prune() is skipped on Tick 1.
+    dir_b = tmp_path / "jobs_25s"
+    clock_b = [10_000.0]
+    queue_b = storage.DistillationJobQueue(dir_b / "queue.jsonl", now=lambda: clock_b[0])
+    _seed_queue_pages(queue_b, 300, 350_000)
+    queue_b.compact()
+    clock_b[0] += 8 * 86400
+    for i in range(20):
+        queue_b.enqueue_source_record(_tenant_src(f"slow25-{i:02d}", "live"))
+    config_b = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=dir_b / "state.json",
+        alive_path=None,
+        job_queue_path=queue_b.path,
+        seed_store_path=dir_b / "seeds.jsonl",
+        evidence_store_path=dir_b / "unused.jsonl",
+        source_dirs=[],
+    )
+    state_b = controller.ControllerState(
+        controller_id="rc3-25s-overrun",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    sync_seconds[0] = 25.0
+    controller._MAINTENANCE_DEFERRED.clear()
+
+    elapsed[0] = 0.0
+    over1 = controller.run_controller_tick(
+        config=config_b,
+        state=state_b,
+        store=controller.ControllerStateStore(config_b.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_b,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert over1["processed"] == 6
+    assert elapsed[0] == 210.0
+    assert over1["queue_maintenance_deferred"] is True
+    assert "pruned" not in over1
+    assert controller._MAINTENANCE_DEFERRED.get(str(queue_b.path)) is True
+
+    # Tick 2: deferred flag + _prune_due runs bounded pre-work prune+compact before catch_up.
+    elapsed[0] = 0.0
+    over2 = controller.run_controller_tick(
+        config=config_b,
+        state=state_b,
+        store=controller.ControllerStateStore(config_b.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_b,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert over2["pruned"]["payloads"] == 300
+    assert over2["compacted"] is True
+    assert over2["queue_storage"]["file_bytes"] <= 1_000_000
+    assert over2["queue_storage"]["wal_bytes"] == 0
+    assert over2["queue_maintenance_deferred"] is False
+    assert over2["processed"] == 6
+    assert str(queue_b.path) not in controller._MAINTENANCE_DEFERRED

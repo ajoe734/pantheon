@@ -156,3 +156,128 @@ def test_reference_projection_never_synthesizes_a_target_or_changes_relative_tim
     assert result['actions'][0]['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
         'pool:persona-synthetic-chair-extended:v2', 'artifact-persona-paper-synthetic']
     assert raw == original
+
+
+def test_parked_wait_open_count_uses_effective_failure():
+    failed = dict(_raw("parked", "x"), status="waiting_for_evidence", round=2,
+                  execution_state={**_ES, "attempt_count": 1920, "blocked_count": 3, "replay_count": 0})
+    active = dict(failed, meeting_id="live", effective_status="waiting_for_evidence",
+                  execution_state={"status": "pending", "blocked_count": 0})
+    opts = dict(is_operator=True, caller_user_id="u", snapshot_at="t")
+    visible = shape_meeting_list({"items": [failed, active]}, **opts)
+    assert visible["data"]["summary"]["open_count"] == 1
+    assert visible["items"][0]["execution_state"]["blocked_count"] == 3
+    assert shape_meeting_detail(failed, **opts)["effective_status"] == "execution_failed"
+    hidden = shape_meeting_list({"items": [active], "summary": {"dead_letter_count": 1}}, **opts)
+    assert hidden["data"]["summary"]["dead_letter_count"] == 1
+    assert hidden["data"]["summary"]["open_count"] == 1
+
+
+def _parked_wait_raw(mid: str = "mtg-wait-1", *, tenant_id: str = "tenant-a", question: str = "Need breakdown") -> dict:
+    return {
+        "meeting_id": mid,
+        "tenant_id": tenant_id,
+        "meeting_type": "MT-1",
+        "topic": f"Wait {mid}",
+        "status": "waiting_for_evidence",
+        "effective_status": "waiting_for_evidence",
+        "round": 2,
+        "rounds": [
+            {"round": 1, "positions": [{"persona_id": "persona-a", "label": "A", "summary": "r1"}]},
+            {"round": 2, "positions": [{"persona_id": "persona-b", "label": "B", "summary": "r2"}]},
+        ],
+        "participants": [],
+        "execution_state": {"status": "pending", "blocked_count": 0},
+        "created_at": "2026-12-29T00:00:00Z",
+        "wait_state": {
+            "status": "waiting",
+            "meeting_id": mid,
+            "ticket_id": "rt-wait-001",
+            "assignee": "persona-beta",
+            "question": question,
+            "deadline_at": "2026-12-30T00:00:00Z",
+            "completed_rounds": [1, 2],
+            "resumed_once": False,
+            "calls_made": 4,
+            "budget_used": {"calls_made": 4, "max_calls": 12},
+            "reason": "INTERNAL_REASON_MUST_NOT_PASS",
+            "waiting_for": "INTERNAL_WAITING_FOR",
+            "private_text": "PRIVATE_WAIT_SECRET",
+        },
+    }
+
+
+def test_wait_state_list_detail_parity_and_no_raw_passthrough():
+    import copy
+
+    raw = _parked_wait_raw(question="X" * 600)
+    snapshot = copy.deepcopy(raw)
+    expected = {
+        "ticket_id": "rt-wait-001",
+        "assignee": "persona-beta",
+        "question": "X" * 500,
+        "deadline_at": "2026-12-30T00:00:00Z",
+    }
+    sl = shape_meeting_list({"items": [raw]}, is_operator=True, caller_user_id="op", snapshot_at="t", tenant_id="tenant-a")
+    sd = shape_meeting_detail(raw, is_operator=True, caller_user_id="op", snapshot_at="t", tenant_id="tenant-a")
+    assert sl["items"][0]["wait_state"] == expected
+    assert sl["data"]["items"][0]["wait_state"] == expected
+    assert sd["wait_state"] == expected
+    assert sd["data"]["wait_state"] == expected
+    assert sl["data"]["summary"]["open_count"] == 1
+    assert sl["data"]["summary"]["closed_count"] == 0
+    for payload in (sl, sd):
+        text = str(payload)
+        for forbidden in ("budget_used", "calls_made", "completed_rounds", "resumed_once", "INTERNAL_REASON_MUST_NOT_PASS", "INTERNAL_WAITING_FOR", "PRIVATE_WAIT_SECRET"):
+            assert forbidden not in text
+
+    # Non-operator sees no wait_state on either list or detail (raw passthrough removed).
+    vl = shape_meeting_list({"items": [raw]}, is_operator=False, caller_user_id="viewer", snapshot_at="t", tenant_id="tenant-a")
+    vd = shape_meeting_detail(raw, is_operator=False, caller_user_id="viewer", snapshot_at="t", tenant_id="tenant-a")
+    assert "wait_state" not in vl["items"][0]
+    assert "wait_state" not in vd and "wait_state" not in vd["data"]
+    assert raw == snapshot
+
+
+def test_wait_state_bff_rejects_inactive_private_cross_tenant_and_malformed():
+    import pytest
+
+    cases = [
+        lambda r: r.update(effective_status="execution_failed"),
+        lambda r: r.update(execution_state={"status": "dead_letter", "blocked_count": 3}),
+        lambda r: r.update(status="closed"),
+        lambda r: r.update(canceled_at="2026-12-29T01:00:00Z"),
+        lambda r: r.update(round=1),
+        lambda r: r.update(round=True),
+        lambda r: r.update(rounds=[]),
+        lambda r: r.update(tenant_id="tenant-b"),
+        lambda r: r.update(action_decision_frozen=True),
+        lambda r: r.update(evidence_cutoff={"item_ids": []}),
+        lambda r: r.update(synthesis={"outcome": "REVIEW"}),
+        lambda r: r.update(minutes={"memo_id": "mem-1"}),
+        lambda r: r["wait_state"].update(status="resumed"),
+        lambda r: r["wait_state"].update(status="timed_out"),
+        lambda r: r["wait_state"].update(resumed_once=True),
+        lambda r: r["wait_state"].update(resumed_at="2026-12-29T02:00:00Z"),
+        lambda r: r["wait_state"].update(meeting_id="mtg-other"),
+        lambda r: r["wait_state"].update(completed_rounds=[1]),
+        lambda r: r["wait_state"].update(tenant_id="tenant-b"),
+        lambda r: r["wait_state"].update(relevance_scope="persona_private"),
+        lambda r: r["wait_state"].update(is_private=True),
+        lambda r: r["wait_state"].pop("question"),
+        lambda r: r["wait_state"].update(deadline_at="2026-12-30"),
+    ]
+    for idx, mutate in enumerate(cases):
+        raw = _parked_wait_raw(mid=f"mtg-neg-{idx}")
+        mutate(raw)
+        sl = shape_meeting_list({"items": [raw]}, is_operator=True, caller_user_id="op", snapshot_at="t", tenant_id="tenant-a")
+        sd = shape_meeting_detail(raw, is_operator=True, caller_user_id="op", snapshot_at="t", tenant_id="tenant-a")
+        assert "wait_state" not in sl["items"][0], idx
+        assert "wait_state" not in sd and "wait_state" not in sd["data"], idx
+    # Summary counts stay faithful for a dead-lettered parked wait.
+    dead = _parked_wait_raw(mid="mtg-dead")
+    dead.update(effective_status="execution_failed", execution_state={"status": "dead_letter", "blocked_count": 3})
+    sl_dead = shape_meeting_list({"items": [dead], "summary": {"dead_letter_count": 1}}, is_operator=True, caller_user_id="op", snapshot_at="t", tenant_id="tenant-a")
+    assert sl_dead["data"]["summary"]["open_count"] == 0
+    assert sl_dead["data"]["summary"]["dead_letter_count"] == 1
+    assert "wait_state" not in sl_dead["items"][0]

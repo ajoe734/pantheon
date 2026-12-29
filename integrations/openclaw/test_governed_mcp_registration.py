@@ -24,7 +24,8 @@ class FakeGateway:
     """In-memory `openclaw config get/set` for mcp.servers and agents.list."""
 
     def __init__(self, servers: dict | None = None, agents: list | None = None, fail_set: bool = False) -> None:
-        self.cfg: dict[str, Any] = {"mcp.servers": servers, "agents.list": agents if agents is not None else [CONSULT, PERSONA]}
+        self.cfg: dict[str, Any] = {"mcp.servers": servers if servers is not None else {},
+                                    "agents.list": agents if agents is not None else [CONSULT, PERSONA]}
         self.fail_set = fail_set
         self.sets: list[str] = []
 
@@ -51,11 +52,13 @@ def test_registers_only_activated_servers_without_credentials():
     market = servers["pantheon-market-data-mcp"]
     assert market["command"] == "node" and market["args"][-1] == "--stdio"
     assert market["args"][0].endswith("/market_data_mcp.js")
-    assert market["env"] == {"PERSONA_MARKET_DATA_MCP_ENABLED": "true", "PERSONA_MARKET_DATA_OWNER_APPROVED": "true"}
-    assert "TOKEN" not in json.dumps(servers).upper()
+    refs = {"PERSONA_TOOL_BROKER_URL_SECRET": "${PERSONA_TOOL_BROKER_URL}",
+            "PERSONA_TOOL_BROKER_TOKEN": "${PERSONA_TOOL_BROKER_TOKEN}"}
+    assert market["env"] == {**refs, "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+                            "PERSONA_MARKET_DATA_OWNER_APPROVED": "true"}
     # Pricing flag is off, so only the backtest activation flag is carried.
     assert servers["pantheon-research-authority-mcp"]["env"] == {
-        "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", "PERSONA_RESEARCH_BACKTEST_ENABLED": "true"}
+        **refs, "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", "PERSONA_RESEARCH_BACKTEST_ENABLED": "true"}
 
 
 @pytest.mark.parametrize("missing", ["PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED", "PERSONA_MARKET_DATA_OWNER_APPROVED"])
@@ -94,6 +97,27 @@ def test_write_failure_and_readback_mismatch_fail_closed():
 
     with pytest.raises(RuntimeError, match="readback_mismatch"):
         sync.ensure_governed_mcp_servers(Lying(), env=ON)
+
+
+@pytest.mark.parametrize("exit_code,body", [(1, "{}"), (0, ""), (0, "null"), (0, "[]"), (0, "false")])
+@pytest.mark.parametrize("after_removal", [False, True])
+def test_unreadable_servers_cannot_authorize_replacement_or_confirm_removal(exit_code, body, after_removal):
+    sid = "pantheon-research-worker-gateway-mcp"
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    current = {sid: sync.build_governed_mcp_server_entry(sid, env)}
+    if not after_removal:
+        current["other"] = {"command": "keep"}
+    gw = FakeGateway(servers=current)
+
+    def run(args):
+        if args[2:4] == ["get", "mcp.servers"] and bool(gw.sets) == after_removal:
+            return subprocess.CompletedProcess(args, exit_code, body, "private")
+        return gw(args)
+
+    with pytest.raises(RuntimeError, match="^gateway_mcp_servers_not_object$"):
+        sync.ensure_governed_mcp_servers(run, env={} if after_removal else env)
+    assert gw.sets == (["mcp.servers"] if after_removal else [])
+    assert gw.cfg["mcp.servers"] == ({} if after_removal else current)
 
 
 def test_consultation_deny_all_preserved_and_violation_rolls_back():
@@ -155,3 +179,74 @@ def test_governed_mcp_reconcile_has_a_production_startup_caller(monkeypatch):
     monkeypatch.setattr(adapter_main, "ensure_governed_mcp_servers",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gateway down")))
     assert adapter_main.reconcile_governed_mcp_servers_once()["status"] == "failed"
+
+
+def test_registration_refuses_untrusted_commands_and_expanded_readback():
+    sid = "pantheon-market-data-mcp"
+    with pytest.raises(ValueError, match="untrusted"):
+        sync.ensure_governed_mcp_servers(FakeGateway(), env={**ON, sync.PERSONA_MCP_PLUGIN_DIST_ENV: "/other"})
+    for key in sync.MCP_BROKER_REFS:
+        server = sync.build_governed_mcp_server_entry(sid, ON)
+        server["env"][key] = "fixture-value"
+        gw = FakeGateway(servers={sid: server})
+        with pytest.raises(RuntimeError, match="^invalid_governed_mcp_server$"):
+            sync.ensure_governed_mcp_servers(gw, env=ON)
+        assert not gw.sets
+
+
+def test_reconcile_rejects_a_foreign_owner_with_the_same_published_prefix():
+    foreign = {"pantheon-research-authority-mc-other": {"command": "other"}}
+    gw = FakeGateway(servers=foreign)
+    with pytest.raises(RuntimeError, match="ambiguous_governed_mcp_prefix"):
+        sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert not gw.sets and gw.cfg["mcp.servers"] == foreign
+
+
+def _drop(mapping: dict, key: str) -> dict:
+    return {k: v for k, v in mapping.items() if k != key}
+
+
+# Fictional values only; "private" marks content that must never reach a diagnostic.
+URL_REF, TOKEN_REF = "PERSONA_TOOL_BROKER_URL_SECRET", "PERSONA_TOOL_BROKER_TOKEN"
+UNSAFE_SHAPES = {
+    "entry_not_object": ("entry_not_object", lambda e: "private"),
+    "command": ("command", lambda e: {**e, "command": "private"}),
+    "command_missing": ("command", lambda e: _drop(e, "command")),
+    "args_mode": ("args", lambda e: {**e, "args": [e["args"][0], "--private"]}),
+    "args_extra": ("args", lambda e: {**e, "args": [*e["args"], "private"]}),
+    "args_path": ("args", lambda e: {**e, "args": ["/private.js", "--stdio"]}),
+    "entry_keys": ("entry_keys", lambda e: {**e, "cwd": "private"}),
+    "env_missing": ("env_not_object", lambda e: _drop(e, "env")),
+    "env_list": ("env_not_object", lambda e: {**e, "env": ["private"]}),
+    "ref_missing": ("broker_refs", lambda e: {**e, "env": _drop(e["env"], TOKEN_REF)}),
+    "ref_expanded": ("broker_refs", lambda e: {**e, "env": {**e["env"], TOKEN_REF: "private"}}),
+    "ref_redacted": ("broker_refs", lambda e: {**e, "env": {**e["env"], TOKEN_REF: "__OPENCLAW_REDACTED__"}}),
+    "ref_substituted": ("broker_refs", lambda e: {**e, "env": {**e["env"], URL_REF: "${PRIVATE}"}}),
+    "env_unknown_key": ("env_keys", lambda e: {**e, "env": {**e["env"], "PRIVATE": "true"}}),
+    "env_dist_key": ("env_keys", lambda e: {**e, "env": {**e["env"], sync.PERSONA_MCP_PLUGIN_DIST_ENV: "/private"}}),
+    "flag_value": ("env_flag_values", lambda e: {**e, "env": {**e["env"], "PERSONA_MARKET_DATA_OWNER_APPROVED": "private"}}),
+}
+
+
+@pytest.mark.parametrize("name", UNSAFE_SHAPES)
+def test_unsafe_shapes_are_classified_and_never_written(name):
+    shape, mutate = UNSAFE_SHAPES[name]
+    sid = "pantheon-market-data-mcp"
+    current = {sid: mutate(sync.build_governed_mcp_server_entry(sid, ON)), "other": {"command": "x"}}
+    gw = FakeGateway(servers=json.loads(json.dumps(current)))
+    with pytest.raises(sync.GovernedMcpShapeError, match="^invalid_governed_mcp_server$") as caught:
+        sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert (caught.value.server_id, caught.value.shape) == (sid, shape)
+    assert not gw.sets and gw.cfg["mcp.servers"] == current
+
+
+@pytest.mark.parametrize("sid", sync.GOVERNED_MCP_SERVERS)
+def test_flags_only_entries_of_every_server_reconcile_to_the_current_spec(sid):
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    current = sync.build_governed_mcp_server_entry(sid, env)
+    legacy = {**current, "env": {k: v for k, v in current["env"].items() if k not in sync.MCP_BROKER_REFS}}
+    gw = FakeGateway(servers={sid: legacy, "other": {"command": "x"}})
+    receipt = sync.ensure_governed_mcp_servers(gw, env=env)
+    assert sid in receipt["registered"]
+    assert gw.cfg["mcp.servers"][sid] == current
+    assert gw.cfg["mcp.servers"]["other"] == {"command": "x"}

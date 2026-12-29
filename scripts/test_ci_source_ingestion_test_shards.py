@@ -90,9 +90,24 @@ class RunnerTests(unittest.TestCase):
             return self.run_main("--max-total-seconds", "15")
 
     def test_normal_run_passes_and_runs_every_test_once(self):
-        self.write("test_a.py", "def test_1(): pass\ndef test_2(): pass\n")
-        self.write("test_b.py", "def test_3(): pass\n")
-        rc, out, report = self.run_main()
+        # Check isolation during collection as well as in each shard. Service
+        # fixtures must still load without the cross-service import harness.
+        (self.root / "conftest.py").write_text("raise AssertionError('loaded root harness')")
+        self.write("conftest.py", """
+            import os, pytest
+            assert "PANTHEON_TASK_STATE_STORE_MODE" not in os.environ
+            assert "PANTHEON_TASK_STATE_EVENT_LOG" not in os.environ
+
+            @pytest.fixture
+            def data_dir():
+                return os.environ["SOURCE_INGEST_DATA_DIR"]
+        """)
+        self.write("test_a.py", "def test_1(data_dir): assert data_dir.endswith('data-0')\ndef test_2(): pass\n")
+        self.write("test_b.py", "def test_3(data_dir): assert data_dir.endswith('data-1')\n")
+        bindings = {"PANTHEON_TASK_STATE_STORE_MODE": "authoritative", "PANTHEON_TASK_STATE_EVENT_LOG": "live"}
+        with mock.patch.dict(os.environ, bindings):
+            rc, out, report = self.run_main()
+            self.assertEqual(os.environ["PANTHEON_TASK_STATE_EVENT_LOG"], "live")
         self.assertEqual(rc, 0, out)
         self.assertEqual((report["collected"], report["ran"], report["unfinished_shards"]), (3, 3, []))
         self.assertIn("all shards finished", out)

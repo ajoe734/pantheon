@@ -27,6 +27,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -162,13 +163,29 @@ def parse_isin_page(page_html: str, *, venue: str) -> ParsedListing:
 # ---------------------------------------------------------------------------
 
 
-def _weekday_trading_days_between(start: date, end: date) -> int:
-    """Trading days after ``start`` up to and including ``end`` (weekdays by default)."""
+@lru_cache(maxsize=1024)
+def listing_session_day(day: date) -> bool:
+    """Cache only the verdict from Source's immutable, locally verified TWSE calendar."""
+    # Collector ships this file alone, loaded by path or as a namespace package.
+    # Without calendar evidence, count every weekday to avoid understating age.
+    if __package__:
+        try:
+            from .chip_publication_schedule import governed_chip_session_day
+        except ModuleNotFoundError as exc:
+            if exc.name != f"{__package__}.chip_publication_schedule":
+                raise
+        else:
+            return governed_chip_session_day(day)
+    return day.weekday() < 5
+
+
+def trading_sessions_between(start: date, end: date) -> int:
+    """Count sessions after ``start`` up to and including ``end``."""
     n = 0
     d = start
     while d < end:
         d += timedelta(days=1)
-        if d.weekday() < 5:
+        if listing_session_day(d):
             n += 1
     return n
 
@@ -284,7 +301,7 @@ class ListingState:
     def staleness_days(self, today: str, *, trading_days_between: Callable[[date, date], int] | None = None) -> int | None:
         if not self.last_success_date:
             return None
-        fn = trading_days_between or _weekday_trading_days_between
+        fn = trading_days_between or trading_sessions_between
         return fn(date.fromisoformat(self.last_success_date), date.fromisoformat(today))
 
     def status(self, today: str, **kw: Any) -> str:
