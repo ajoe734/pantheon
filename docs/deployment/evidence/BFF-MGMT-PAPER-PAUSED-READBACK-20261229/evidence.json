@@ -17,25 +17,26 @@
   },
   "causes": {
     "pnl": "Trading Pulse subtotals skipped every stale row, so three flat books paused at close had no group and total_pnl was null.",
-    "ranking_evidence": "Telemetry references were built only from fresh records, so rows excluded for degraded telemetry carried no reference."
+    "ranking_evidence": "Telemetry references were built only from fresh records, so rows excluded for degraded telemetry carried no reference.",
+    "pnl_history_only": "A book whose ledger sample exists only in quarter_equity_observations kept metric_reasons.pnl=not_observed after the value was filled, which blocked the carry."
   },
   "change": {
     "pnl": "A stale paper row joins the subtotal only with an unresumed market_input_stale pause, fill_cash_ledger_mark_to_market, a published empty ledger book (position_count 0), and book cash = row cash = portfolio value = initial cash + pnl. Row stays stale; group carries source_status=stale and stale_runtime_count; a carried total needs every runtime covered.",
-    "ranking_evidence": "Quarterly rows with no telemetry reference cite the dated owner summary of the same runtime, tenant and binding lineage, with its stale/degraded resolution. No score, coverage, eligibility or rank change."
+    "ranking_evidence": "Quarterly rows with no telemetry reference cite the dated owner summary of the same runtime, tenant and binding lineage, with its stale/degraded resolution. No score, coverage, eligibility or rank change.",
+    "pnl_history_only": "The not_observed reason is removed when the valuation history supplies pnl; other reasons and ledger refusals are unchanged."
   },
   "local_proof": {
     "composition": "Cockpit and exposure via BFF routes, pulse via ManagementService, ranking via the quarterly route; summaries from RuntimeSummaryProjectionStore. Unchanged probe checks pnl_currency, pnl and ranking_evidence pass. Test stores stand in for owners.",
     "tests": [
-      "test_bff_pm12_persona_league.py: 74 passed",
-      "test_bff_b3_trading_pulse.py: 104 passed",
-      "trading pulse session scope + snapshot freshness: 12 + 10 passed",
-      "ranking evidence composition 5, quarterly read latency 36, portfolio book contract 88 passed",
-      "trading performance lineage + ledger book: 7 + 57 passed",
-      "cockpit suites (tenant read model 44; management cockpit + fanout/idle/hosted-scale 70; remaining files 116) passed",
-      "scripts/test_probe_management_cross_page_invariants.py: 100 passed",
-      "strategy suites: 188 passed, 1 skipped, 2 failed; both failing test functions also fail on the base commit (one is a timing test whose failing parameter differs)"
+      "persona league, trading pulse, session scope, snapshot freshness, ranking evidence composition, quarterly read latency, portfolio book contract, account lineage, ledger book, cross-page probe: 495 passed",
+      "cockpit cause/trading/roster/management read-model suites: 191 passed",
+      "test_cockpit_tenant_read_model.py: 44 passed",
+      "test_bff_management_cockpit.py + test_cockpit_fanout_cpu.py: 47 passed",
+      "cockpit idle and hosted-scale suites: 23 passed",
+      "strategy suites: 277 passed, 1 skipped, 1 failed (test_strategy_ranking_router spec projection; also fails on an export of origin/dev)"
     ],
-    "test_run_note": "Cockpit, strategy, pulse and ledger suites ran before the last test-only edit to the persona league test; the source was unchanged."
+    "test_run_note": "Run on the tree after merging origin/dev; only this evidence file and the problem register changed afterwards. Two larger batches hit the 590s shell bound and were rerun in smaller batches.",
+    "history_only_control": "Positive: two of three books without scalar pnl, cash or portfolio_value pass the unchanged probe checks. Negative: the same shape with ledger_book.refusal stays out of the total."
   },
   "unverified": [
     "Hosted summaries are assumed to publish ledger_book with position_count=0 for the three paused books. If they do not, pnl stays unavailable by design; the coordinator's hosted read must confirm."
@@ -44,9 +45,5 @@
   "new_persistent_outputs": [],
   "manifest_sync_required": false,
   "trading_behavior_changed": false,
-  "pending_register_entry": {
-    "path": "docs/operations/problem-register.md",
-    "rows": "cross-page class (#9400 #9434 #9444) and scheduled market_input_stale",
-    "text": "2026-12-29 Root 52451323762: check:management-cross-page-invariants failed pnl and ranking_evidence during the scheduled market_input_stale close pause (three flat paper books). BFF-MGMT-PAPER-PAUSED-READBACK-20261229 fixes the BFF read projection; hosted proof pending."
-  }
+  "register": "docs/operations/problem-register.md: note added to the cross-page class row and the scheduled market_input_stale row"
 }
