@@ -11983,7 +11983,7 @@ def _persona_fleet_runtime_candidate_dedup_key(
     return None
 
 
-def _select_persona_candidate_runtime_bindings(
+def _persona_fleet_pool_scoped_runtime_candidates(
     *,
     persona_id: str,
     pool_id: Any,
@@ -12013,9 +12013,13 @@ def _select_persona_candidate_runtime_bindings(
         claimants = pool_claimants.get(pool_key) or set()
         if not claimants or claimants == {persona_id}:
             same_pool_candidates.extend(unowned_runtimes_by_pool.get(pool_key, ()))
-        candidate_list = same_pool_candidates or missing_pool_candidates
-    else:
-        candidate_list = owned_candidates
+        return same_pool_candidates or missing_pool_candidates
+    return owned_candidates
+
+
+def _dedup_persona_candidate_runtime_bindings(
+    candidate_list: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     candidates_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for r in candidate_list:
         if not isinstance(r, dict):
@@ -12031,6 +12035,128 @@ def _select_persona_candidate_runtime_bindings(
         ):
             candidates_by_key[dedup_key] = r
     return list(candidates_by_key.values())
+
+
+def _select_persona_candidate_runtime_bindings(
+    *,
+    persona_id: str,
+    pool_id: Any,
+    p_binding_keys: Set[str],
+    runtimes_by_owner: Mapping[str, List[Dict[str, Any]]],
+    runtimes_by_unresolved_cb: Mapping[str, List[Dict[str, Any]]],
+    unowned_runtimes_by_pool: Mapping[str, List[Dict[str, Any]]],
+    pool_claimants: Mapping[str, Set[str]],
+    cb_pool_by_id: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    candidate_list = _persona_fleet_pool_scoped_runtime_candidates(
+        persona_id=persona_id,
+        pool_id=pool_id,
+        p_binding_keys=p_binding_keys,
+        runtimes_by_owner=runtimes_by_owner,
+        runtimes_by_unresolved_cb=runtimes_by_unresolved_cb,
+        unowned_runtimes_by_pool=unowned_runtimes_by_pool,
+        pool_claimants=pool_claimants,
+        cb_pool_by_id=cb_pool_by_id,
+    )
+    return _dedup_persona_candidate_runtime_bindings(candidate_list)
+
+
+def _persona_fleet_runtime_binding_ids(runtime: Mapping[str, Any]) -> Set[str]:
+    if not isinstance(runtime, Mapping):
+        return set()
+    ids: Set[str] = set()
+    for key in ("runtime_binding_id", "runtimeBindingId", "binding_id", "bindingId", "id"):
+        val = str(runtime.get(key) or "").strip()
+        if val:
+            ids.add(val)
+    return ids
+
+
+def _persona_fleet_telemetry_binding_ids(summary: Mapping[str, Any]) -> Set[str]:
+    if not isinstance(summary, Mapping):
+        return set()
+    ids: Set[str] = set()
+    binding_keys = ("runtime_binding_id", "runtimeBindingId", "binding_id", "bindingId")
+    for key in binding_keys:
+        val = str(summary.get(key) or "").strip()
+        if val:
+            ids.add(val)
+    for nested_key in ("metadata", "params"):
+        nested = summary.get(nested_key)
+        if not isinstance(nested, Mapping):
+            continue
+        for key in binding_keys:
+            val = str(nested.get(key) or "").strip()
+            if val:
+                ids.add(val)
+    return ids
+
+
+def _persona_fleet_telemetry_eligible_for_binding(
+    summary: Mapping[str, Any],
+    *,
+    effective_binding_ids: Set[str],
+    retired_binding_ids: Set[str],
+    has_non_retired_runtime: bool,
+) -> bool:
+    if not isinstance(summary, Mapping):
+        return False
+    s_bids = _persona_fleet_telemetry_binding_ids(summary)
+    if not s_bids:
+        return True
+    if s_bids & retired_binding_ids:
+        return False
+    if has_non_retired_runtime and effective_binding_ids and not (s_bids & effective_binding_ids):
+        return False
+    return True
+
+
+def _select_persona_fleet_telemetry_summary(
+    candidates: Sequence[Dict[str, Any]],
+    *,
+    effective_binding_ids: Set[str],
+    retired_binding_ids: Set[str],
+    has_non_retired_runtime: bool,
+) -> Optional[Dict[str, Any]]:
+    eligible: List[Tuple[int, Dict[str, Any]]] = [
+        (idx, summary)
+        for idx, summary in enumerate(candidates or ())
+        if isinstance(summary, dict)
+        and _persona_fleet_telemetry_eligible_for_binding(
+            summary,
+            effective_binding_ids=effective_binding_ids,
+            retired_binding_ids=retired_binding_ids,
+            has_non_retired_runtime=has_non_retired_runtime,
+        )
+    ]
+    if not eligible:
+        return None
+
+    def _rank(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, float, int]:
+        idx, summary = item
+        s_bids = _persona_fleet_telemetry_binding_ids(summary)
+        match_tier = 0 if (effective_binding_ids and (s_bids & effective_binding_ids)) else 1
+        stamp = None
+        for field in (
+            "collected_at",
+            "collectedAt",
+            "last_event_at",
+            "updated_at",
+            "updatedAt",
+            "created_at",
+            "timestamp",
+        ):
+            raw_value = summary.get(field)
+            if raw_value in (None, ""):
+                continue
+            parsed = _audit_datetime(raw_value)
+            if parsed is not None:
+                stamp = parsed
+                break
+        recency = -stamp.timestamp() if stamp is not None else float("inf")
+        return (match_tier, recency, -idx)
+
+    return min(eligible, key=_rank)[1]
 
 
 # --- _persona_fleet_count_by ---
@@ -13322,6 +13448,7 @@ def _persona_fleet_slim_list_payload(
             wait([*prefetch_futures, *directory_future], timeout=2.0)
         raise
     telemetry_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+    telemetry_by_runtime: Dict[str, List[Dict[str, Any]]] = {}
     telemetry_list_loaded = False
     try:
         for telemetry in _fleet_telemetry_summaries() or []:
@@ -13336,9 +13463,11 @@ def _persona_fleet_slim_list_payload(
             )
             if runtime_id:
                 telemetry_cache[runtime_id] = telemetry
+                telemetry_by_runtime.setdefault(runtime_id, []).append(telemetry)
         telemetry_list_loaded = True
     except Exception:
         telemetry_cache = {}
+        telemetry_by_runtime = {}
     paper_rankings = {
         str(item.get("persona_id") or item.get("id") or "").strip(): item
         for item in _pm12_quarterly_items_shared(
@@ -13426,6 +13555,15 @@ def _persona_fleet_slim_list_payload(
         if persona_id:
             bindings_by_persona.setdefault(persona_id, []).append(binding)
     runtime_by_pool = _index_preferred_runtime_bindings_by_pool(runtimes)
+    retired_binding_ids_by_runtime: Dict[str, Set[str]] = {}
+    for rt in runtimes:
+        if not isinstance(rt, dict) or not _persona_fleet_runtime_is_retired_or_terminal(rt):
+            continue
+        rt_id = str(rt.get("runtime_id") or "").strip()
+        if rt_id:
+            retired_binding_ids_by_runtime.setdefault(rt_id, set()).update(
+                _persona_fleet_runtime_binding_ids(rt)
+            )
     runtime_by_persona = {
         str(runtime.get("persona_id") or ""): runtime
         for runtime in runtimes
@@ -13547,7 +13685,7 @@ def _persona_fleet_slim_list_payload(
         # Resolve ownership before ranking so another persona's binding (or an
         # ambiguous unowned binding on a shared pool) never shadows this
         # persona's binding or leaks into runtime_ids/telemetry.
-        persona_runtimes = _select_persona_candidate_runtime_bindings(
+        all_candidate_runtimes = _persona_fleet_pool_scoped_runtime_candidates(
             persona_id=persona_id,
             pool_id=pool_id,
             p_binding_keys=p_binding_keys,
@@ -13557,6 +13695,11 @@ def _persona_fleet_slim_list_payload(
             pool_claimants=pool_claimants,
             cb_pool_by_id=cb_pool_by_id,
         )
+        persona_runtimes = _dedup_persona_candidate_runtime_bindings(all_candidate_runtimes)
+        row_retired_binding_ids: Set[str] = set()
+        for rt in all_candidate_runtimes:
+            if isinstance(rt, dict) and _persona_fleet_runtime_is_retired_or_terminal(rt):
+                row_retired_binding_ids.update(_persona_fleet_runtime_binding_ids(rt))
         runtime = _select_preferred_runtime_binding(persona_runtimes) or {}
 
         binding_ids = {
@@ -13575,14 +13718,21 @@ def _persona_fleet_slim_list_payload(
         ]
         effective_runtimes = non_terminal_runtimes or persona_runtimes
         runtime_ids = set()
+        effective_binding_ids_by_runtime: Dict[str, Set[str]] = {}
         for rt in effective_runtimes:
             val = str(rt.get("runtime_id") or "").strip()
             if val:
                 runtime_ids.add(val)
+                effective_binding_ids_by_runtime.setdefault(val, set()).update(
+                    _persona_fleet_runtime_binding_ids(rt)
+                )
         if runtime:
             val = str(runtime.get("runtime_id") or "").strip()
             if val:
                 runtime_ids.add(val)
+                effective_binding_ids_by_runtime.setdefault(val, set()).update(
+                    _persona_fleet_runtime_binding_ids(runtime)
+                )
         is_retired_persona = _persona_record_projected_state(persona) == "retired"
         active_incidents = (
             []
@@ -13597,9 +13747,20 @@ def _persona_fleet_slim_list_payload(
         )
         telemetry_summaries = []
         for runtime_id in ([] if is_retired_persona else sorted(runtime_ids)):
-            if runtime_id not in telemetry_cache and not telemetry_list_loaded:
-                telemetry_cache[runtime_id] = _get_active_read_store().get_telemetry_summary(runtime_id)
-            summary = telemetry_cache.get(runtime_id)
+            if runtime_id not in telemetry_by_runtime and not telemetry_list_loaded:
+                fetched = _get_active_read_store().get_telemetry_summary(runtime_id)
+                telemetry_cache[runtime_id] = fetched
+                telemetry_by_runtime[runtime_id] = [fetched] if isinstance(fetched, dict) else []
+            eff_bids = effective_binding_ids_by_runtime.get(runtime_id, set())
+            ret_bids = (
+                retired_binding_ids_by_runtime.get(runtime_id, set()) | row_retired_binding_ids
+            ) - eff_bids
+            summary = _select_persona_fleet_telemetry_summary(
+                telemetry_by_runtime.get(runtime_id) or (),
+                effective_binding_ids=eff_bids,
+                retired_binding_ids=ret_bids,
+                has_non_retired_runtime=bool(non_terminal_runtimes),
+            )
             if summary:
                 telemetry_summaries.append(summary)
         row_kwargs = dict(
@@ -19016,6 +19177,15 @@ def _build_persona_health_items_impl(
         )
         or []
     )
+    retired_binding_ids_by_runtime: Dict[str, Set[str]] = {}
+    for rt in all_runtimes:
+        if not isinstance(rt, dict) or not _persona_fleet_runtime_is_retired_or_terminal(rt):
+            continue
+        rt_id = str(rt.get("runtime_id") or "").strip()
+        if rt_id:
+            retired_binding_ids_by_runtime.setdefault(rt_id, set()).update(
+                _persona_fleet_runtime_binding_ids(rt)
+            )
     cb_persona_by_id = _persona_fleet_capital_binding_owners(all_bindings)
     cb_pool_by_id = _persona_fleet_capital_binding_pools(all_bindings)
     (
@@ -19089,7 +19259,7 @@ def _build_persona_health_items_impl(
         p_binding_keys = _persona_fleet_binding_keys(
             p_bindings, binding, metadata, league_entry
         )
-        candidate_runtimes = _select_persona_candidate_runtime_bindings(
+        all_candidate_runtimes = _persona_fleet_pool_scoped_runtime_candidates(
             persona_id=persona_id,
             pool_id=pool_id,
             p_binding_keys=p_binding_keys,
@@ -19099,7 +19269,20 @@ def _build_persona_health_items_impl(
             pool_claimants=pool_claimants,
             cb_pool_by_id=cb_pool_by_id,
         )
+        candidate_runtimes = _dedup_persona_candidate_runtime_bindings(all_candidate_runtimes)
         runtime = _select_preferred_runtime_binding(candidate_runtimes) or {}
+        non_terminal_candidates = [
+            rt for rt in candidate_runtimes if not _persona_fleet_runtime_is_retired_or_terminal(rt)
+        ]
+        effective_candidates = non_terminal_candidates or ([runtime] if runtime else [])
+        effective_binding_ids: Set[str] = set()
+        for rt in effective_candidates:
+            effective_binding_ids.update(_persona_fleet_runtime_binding_ids(rt))
+        if runtime:
+            effective_binding_ids.update(_persona_fleet_runtime_binding_ids(runtime))
+        has_non_retired_runtime = bool(non_terminal_candidates) or (
+            bool(runtime) and not _persona_fleet_runtime_is_retired_or_terminal(runtime)
+        )
         runtime_id = (
             league_entry.get("runtime_id")
             or runtime.get("runtime_id")
@@ -19108,6 +19291,14 @@ def _build_persona_health_items_impl(
             or context_metadata.get("runtime_binding_id")
             or metadata.get("runtime_binding_id")
         )
+        runtime_id_key = str(runtime_id or "").strip()
+        row_retired_binding_ids: Set[str] = set()
+        for rt in all_candidate_runtimes:
+            if isinstance(rt, dict) and _persona_fleet_runtime_is_retired_or_terminal(rt):
+                row_retired_binding_ids.update(_persona_fleet_runtime_binding_ids(rt))
+        retired_binding_ids = (
+            row_retired_binding_ids | retired_binding_ids_by_runtime.get(runtime_id_key, set())
+        ) - effective_binding_ids
         deployment_stage = (
             league_entry.get("deployment_stage")
             or runtime.get("deployment_stage")
@@ -19273,9 +19464,25 @@ def _build_persona_health_items_impl(
         }
 
         telemetry_summaries = [
-            t for t in all_telemetry
-            if t.get("persona_id") == persona_id
-            or (runtime_id and t.get("runtime_id") == runtime_id)
+            t
+            for t in all_telemetry
+            if isinstance(t, dict)
+            and (
+                t.get("persona_id") == persona_id
+                or (
+                    runtime_id_key
+                    and _management_record_id(
+                        t, "runtime_id", "runtimeId", "execution_runtime_id"
+                    )
+                    == runtime_id_key
+                )
+            )
+            and _persona_fleet_telemetry_eligible_for_binding(
+                t,
+                effective_binding_ids=effective_binding_ids,
+                retired_binding_ids=retired_binding_ids,
+                has_non_retired_runtime=has_non_retired_runtime,
+            )
         ]
         telemetry_rollup = _management_telemetry_rollup(telemetry_summaries)
         telemetry_sharpe_values = [

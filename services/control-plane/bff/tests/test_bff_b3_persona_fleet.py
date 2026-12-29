@@ -34,6 +34,7 @@ from services.control_plane.bff.ports import (
     create_in_memory_read_surface_ports,
     create_read_surface_ports,
 )
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import DomainTelemetryPort
 from services.control_plane.bff.ports.persona_capital_runtime import RuntimePort
 from services.control_plane.bff.ports.persona_training import PersonaTrainingDomainPort
 
@@ -2732,3 +2733,280 @@ def test_persona_fleet_and_health_preserve_binding_only_active_identities() -> N
             assert health_item["has_trading_telemetry"] is False
             assert health_item["metrics"]["pnl"] == 0.0
             assert health_item["drill_down"]["kind"] == "persona"
+
+
+def test_persona_fleet_and_health_exclude_retired_predecessor_telemetry_on_same_runtime_rollover() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: AC2 regression using
+    _fresh_client + DomainTelemetryPort. On a same-pool, same-runtime_id
+    rollover (rb-old retired Dec 1..10 preceding rb-new active Dec 29) for both
+    explicit persona owner and sole pool-only owner, telemetry explicitly
+    belonging to rb-old must never degrade/criticalize the active fleet row or
+    health item, while rb-new telemetry, untagged legacy summaries, and the
+    get_telemetry_summary fallback behave accurately regardless of list order."""
+
+    def _seed_rollover(
+        store: Any,
+        *,
+        persona_id: str,
+        pool_id: str,
+        runtime_id: str,
+        explicit_owner: bool,
+    ) -> None:
+        store.create_persona(
+            persona_id=persona_id,
+            tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+            name=f"Rollover {persona_id}",
+            actor_id="pantheon-dev-browser",
+            created_at="2026-12-01T00:00:00Z",
+            lifecycle_state="paper_running",
+            status="active",
+            metadata={
+                "persona_class": "trading",
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "capital_pool_id": pool_id,
+            },
+        )
+        old_rb: dict[str, Any] = {
+            "id": f"rb-old-{persona_id}",
+            "binding_id": f"rb-old-{persona_id}",
+            "runtime_binding_id": f"rb-old-{persona_id}",
+            "runtime_id": runtime_id,
+            "capital_pool_id": pool_id,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "deployment_mode": "paper",
+            "status": "retired",
+            "state": "retired",
+            "effective_at": "2026-12-01T00:00:00Z",
+            "retired_at": "2026-12-10T00:00:00Z",
+            "updated_at": "2026-12-10T00:00:00Z",
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+        new_rb: dict[str, Any] = {
+            "id": f"rb-new-{persona_id}",
+            "binding_id": f"rb-new-{persona_id}",
+            "runtime_binding_id": f"rb-new-{persona_id}",
+            "runtime_id": runtime_id,
+            "capital_pool_id": pool_id,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "deployment_mode": "paper",
+            "status": "active",
+            "state": "active",
+            "effective_at": "2026-12-29T00:00:00Z",
+            "updated_at": "2026-12-29T00:00:00Z",
+            "created_at": "2026-12-29T00:00:00Z",
+        }
+        if explicit_owner:
+            old_rb["persona_id"] = persona_id
+            new_rb["persona_id"] = persona_id
+        existing = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {
+            old_rb["id"]: old_rb,
+            new_rb["id"]: new_rb,
+            **existing,
+        }
+
+    def _run_case(summaries: list[dict[str, Any]], *, fail_list: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+        with tempfile.TemporaryDirectory() as td:
+            client = _fresh_client(td)
+            store = client.app.state.store
+            personas_service._persona_fleet_shared_cache_clear()
+            _seed_rollover(
+                store,
+                persona_id="persona-rollover-explicit",
+                pool_id="pool-rollover-explicit",
+                runtime_id="rt-rollover-explicit",
+                explicit_owner=True,
+            )
+            _seed_rollover(
+                store,
+                persona_id="persona-rollover-pool",
+                pool_id="pool-rollover-pool",
+                runtime_id="rt-rollover-pool",
+                explicit_owner=False,
+            )
+            telemetry_port = DomainTelemetryPort(telemetry_summaries=summaries)
+            if fail_list:
+                def _boom() -> list[dict[str, Any]]:
+                    raise RuntimeError("list unavailable")
+                telemetry_port.list_telemetry_summaries = _boom  # type: ignore[method-assign]
+            store.ports.lifecycle_telemetry_governance.telemetry = telemetry_port
+
+            resp = client.get(
+                "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=20",
+                headers=OPERATOR_HEADERS,
+            )
+            assert resp.status_code == 200, resp.text
+            rows = {item["persona_id"]: item for item in resp.json()["data"]["items"]}
+            if fail_list:
+                return rows, {}
+
+            token = personas_service._current_persona_service.set(client.app.state.service)
+            try:
+                health_items = {
+                    item["persona_id"]: item
+                    for item in personas_service._build_persona_health_items_impl("2026-12-29T12:00:00Z")
+                }
+            finally:
+                personas_service._current_persona_service.reset(token)
+            return rows, health_items
+
+    owners = [
+        ("persona-rollover-explicit", "rt-rollover-explicit"),
+        ("persona-rollover-pool", "rt-rollover-pool"),
+    ]
+
+    def _old_summary(pid: str, rid: str, *, drawdown: float, with_persona_id: bool = False) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "runtime_id": rid,
+            "binding_id": f"rb-old-{pid}",
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": "2026-12-09T12:00:00Z",
+            "pnl": -500.0,
+            "drawdown": drawdown,
+        }
+        if with_persona_id:
+            item["persona_id"] = pid
+        return item
+
+    def _new_summary(pid: str, rid: str, *, pnl: float = 500.0, drawdown: float = 0.0) -> dict[str, Any]:
+        return {
+            "runtime_id": rid,
+            "binding_id": f"rb-new-{pid}",
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": "2026-12-29T12:00:00Z",
+            "pnl": pnl,
+            "drawdown": drawdown,
+        }
+
+    # 1. Retired Dec 9 summary with pnl=-500, drawdown=0.0 (incl. persona_id tag)
+    rows, health = _run_case([
+        _old_summary(pid, rid, drawdown=0.0, with_persona_id=True)
+        for pid, rid in owners
+    ])
+    for pid, rid in owners:
+        row = rows[pid]
+        assert row["runtime_binding_id"] == f"rb-new-{pid}"
+        assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+        assert row["runtime_binding"]["state"] == "active"
+        assert row["runtime_binding"]["health"] == "healthy"
+        assert row["status"] == "healthy"
+        assert row["health"] == "healthy"
+        assert "negative_pnl" not in row["runtime_health"]["reasons"]
+        assert "drawdown_threshold" not in row["runtime_health"]["reasons"]
+        assert row["has_trading_telemetry"] is False
+        assert row["performance_summary"]["pnl"] is None
+        assert row["performance_summary"]["telemetry_runtime_count"] == 0
+        assert health[pid]["runtime_id"] == rid
+        assert health[pid]["has_trading_telemetry"] is False
+
+    # 2. Retired Dec 9 summary with drawdown=0.25 must not report critical
+    rows, health = _run_case([
+        _old_summary(pid, rid, drawdown=0.25)
+        for pid, rid in owners
+    ])
+    for pid, _rid in owners:
+        row = rows[pid]
+        assert row["runtime_binding"]["state"] == "active"
+        assert row["runtime_binding"]["health"] == "healthy"
+        assert row["status"] == "healthy"
+        assert row["health"] == "healthy"
+        assert "negative_pnl" not in row["runtime_health"]["reasons"]
+        assert "drawdown_threshold" not in row["runtime_health"]["reasons"]
+        assert row["has_trading_telemetry"] is False
+        assert row["performance_summary"]["pnl"] is None
+        assert health[pid]["has_trading_telemetry"] is False
+
+    # 3. Control: active rb-new summary pnl=500 -> healthy with telemetry preserved
+    rows, health = _run_case([
+        _new_summary(pid, rid, pnl=500.0, drawdown=0.0)
+        for pid, rid in owners
+    ])
+    for pid, _rid in owners:
+        row = rows[pid]
+        assert row["runtime_binding"]["state"] == "active"
+        assert row["runtime_binding"]["health"] == "healthy"
+        assert row["status"] == "healthy"
+        assert row["health"] == "healthy"
+        assert row["has_trading_telemetry"] is True
+        assert row["performance_summary"]["pnl"] == 500.0
+        assert row["performance_summary"]["telemetry_runtime_count"] == 1
+        assert health[pid]["has_trading_telemetry"] is True
+
+    # 4. Both summaries present in both orders (retired after active, and active after retired)
+    for retired_last in (True, False):
+        combined: list[dict[str, Any]] = []
+        for pid, rid in owners:
+            pair = (
+                [_new_summary(pid, rid, pnl=500.0, drawdown=0.0), _old_summary(pid, rid, drawdown=0.25)]
+                if retired_last
+                else [_old_summary(pid, rid, drawdown=0.25), _new_summary(pid, rid, pnl=500.0, drawdown=0.0)]
+            )
+            combined.extend(pair)
+        rows, health = _run_case(combined)
+        for pid, _rid in owners:
+            row = rows[pid]
+            assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+            assert row["status"] == "healthy"
+            assert row["health"] == "healthy"
+            assert row["runtime_binding"]["health"] == "healthy"
+            assert row["has_trading_telemetry"] is True
+            assert row["performance_summary"]["pnl"] == 500.0
+            assert row["performance_summary"]["telemetry_runtime_count"] == 1
+            assert health[pid]["has_trading_telemetry"] is True
+
+    # 5. Valid active critical telemetry on rb-new IS preserved
+    rows, health = _run_case([
+        _new_summary(pid, rid, pnl=-500.0, drawdown=0.25)
+        for pid, rid in owners
+    ])
+    for pid, _rid in owners:
+        row = rows[pid]
+        assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+        assert row["status"] == "critical"
+        assert row["health"] == "critical"
+        assert row["runtime_binding"]["health"] == "critical"
+        assert row["performance_summary"]["pnl"] == -500.0
+        assert "drawdown_threshold" in row["runtime_health"]["reasons"]
+        assert "negative_pnl" in row["runtime_health"]["reasons"]
+        assert health[pid]["has_trading_telemetry"] is True
+
+    # 6. Untagged legacy summary matching runtime_id is preserved
+    rows, health = _run_case([
+        {
+            "runtime_id": rid,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": "2026-12-29T12:00:00Z",
+            "pnl": 125.0,
+            "drawdown": 0.01,
+        }
+        for _pid, rid in owners
+    ])
+    for pid, _rid in owners:
+        row = rows[pid]
+        assert row["status"] == "healthy"
+        assert row["has_trading_telemetry"] is True
+        assert row["performance_summary"]["pnl"] == 125.0
+        assert row["performance_summary"]["telemetry_runtime_count"] == 1
+        assert health[pid]["has_trading_telemetry"] is True
+
+    # 7. Fallback get_telemetry_summary path (list raises) still excludes rb-old
+    rows, _health = _run_case(
+        [_old_summary(pid, rid, drawdown=0.25) for pid, rid in owners],
+        fail_list=True,
+    )
+    for pid, _rid in owners:
+        row = rows[pid]
+        assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+        assert row["runtime_binding"]["state"] == "active"
+        assert row["status"] == "healthy"
+        assert row["health"] == "healthy"
+        assert row["runtime_binding"]["health"] == "healthy"
+        assert row["has_trading_telemetry"] is False
+        assert row["performance_summary"]["pnl"] is None
+        assert row["performance_summary"]["telemetry_runtime_count"] == 0
