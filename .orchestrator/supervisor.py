@@ -6617,6 +6617,7 @@ def plan_task_assignment_pair(
     preferred_reviewers: list[str] | None = None,
     allowed_reviewers: list[str] | None = None,
     excluded_reviewers: set[str] | None = None,
+    source_authors: set[str] | None = None,
     preserve_in_progress_incumbents: bool = False,
     require_owner_ready: bool = True,
     require_reviewer_ready: bool = True,
@@ -6633,6 +6634,8 @@ def plan_task_assignment_pair(
     reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
     explicit_human_reviewer = reviewer_is_explicit_human_gate(reviewer)
     task_status = str(task.get("status") or "").strip().lower()
+    if source_authors is None:
+        source_authors = _assignment_source_authors(config, task)
     allowed_reviewer_keys = (
         {
             canonical_agent_name(config, name).casefold()
@@ -6713,6 +6716,7 @@ def plan_task_assignment_pair(
                 or reviewer_key in seen_reviewers
                 or reviewer_key == owner_key
                 or reviewer_key in excluded_reviewer_keys
+                or not _source_reviewer_allowed(candidate_reviewer, source_authors)
                 or (
                     allowed_reviewer_keys is not None
                     and reviewer_key not in allowed_reviewer_keys
@@ -10959,8 +10963,9 @@ def _has_eligible_cross_family_reviewer_fallback(
         roots=[reviewer, owner, previous_reviewer, previous_owner],
         exclude={reviewer, owner, lost_agent},
     )
+    authors = _assignment_source_authors(config, task)
     for candidate in candidates:
-        if agent_family(candidate) == owner_family:
+        if agent_family(candidate) == owner_family or not _source_reviewer_allowed(candidate, authors):
             continue
         if agent_can_take_task(config, candidate, task, state=state):
             return True
@@ -11108,6 +11113,8 @@ def _persist_task_reassignment_locked(
     if worker_recovery_receipt is None and task_has_active_worker_recovery(task):
         # The typed lost-lease receipt uniquely owns assignment mutation while
         # its fence is pending or its reassignment awaits materialization.
+        return False
+    if not _source_reviewer_allowed(new_reviewer, _assignment_source_authors(config, task)):
         return False
     guarded: Mapping[str, Any] = task
     if landed_owner_replacement:
@@ -12127,7 +12134,7 @@ def _source_owner_pair(
     for require_ready in ((False,) if ready_pairs_tried else (True, False)):
         pair = plan_task_assignment_pair(
             config, task, state=state, owner_candidates=[candidate_owner],
-            allowed_reviewers=allowed, excluded_reviewers=excluded_reviewers,
+            allowed_reviewers=allowed, source_authors=excluded_reviewers,
             require_reviewer_ready=require_ready,
         )
         if pair:
@@ -12137,8 +12144,9 @@ def _source_owner_pair(
 
 def _task_source_authors(
     config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
+    *, allow_unattributed_wip: bool = False,
 ) -> set[str] | None:
-    """Identify task authors at a bound head or on an unfinished owner branch."""
+    """Prove the full range for takeover, or collect exclusions on unfinished work."""
     task_id = task["id"]
     branch = worker_task_branch(config, task_id)
 
@@ -12176,36 +12184,59 @@ def _task_source_authors(
                 # Never infer authors from a newer branch after a rejection.
                 return None
         base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
-        history = git("log", "-z", "--format=%H %P%n%B", *heads, f"^{base}", "--")
         authors = set()
-        for record in history.split("\x00"):
-            if not record:
+        trailer_owners = set()
+        unfinished = allow_unattributed_wip and binding is None
+        for entry in _ai_status_module().task_source_history(source, heads, base):
+            if entry.is_automatic_base_merge(source, base):
                 continue
-            header, _, body = record.partition("\n")
-            commit, *parents = header.split()
-            trailers = _BRANCH_TRAILER_RE.findall(body)
-            if len(parents) > 1 and not trailers:
-                # Attributed resolutions count as source below. Only an
-                # automatic two-parent base refresh can omit trailers. Compare
-                # against Git's automatic merge, not a combined diff (which
-                # hides resolutions matching either parent's version).
-                if len(parents) != 2:
-                    return None
-                git("merge-base", "--is-ancestor", parents[1], base)
-                if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
-                       "--no-textconv", "--ignore-submodules=none", commit, "--"):
-                    return None
+            authors.update(canonical_agent_name(config, name) for name in entry.agents(task_id))
+            if unfinished:
                 continue
-            agents = [value for key, value in trailers if key == "LLM-Agent"]
-            if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+            agents = entry.values("LLM-Agent")
+            if entry.values("Task-ID") != [task_id] or len(agents) != 1:
                 return None
-            author = canonical_agent_name(config, agents[0])
+            author = canonical_agent_name(config, _ai_status_module().canonical_agent_name(agents[0]))
             if not agent_is_known(config, author):
                 return None
-            authors.add(author)
-        return authors if binding is None or task["owner"] in authors else None
+            trailer_owners.add(author)
+        return authors if binding is None or task["owner"] in trailer_owners else None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
+
+
+def _assignment_source_authors(config: dict[str, Any], task: dict[str, Any]) -> set[str] | None:
+    """Use frozen review evidence or the current unfinished branch.
+
+    Reopened work can advance beyond the rejection. Only the special
+    rejecting-reviewer takeover needs proof at the exact rejected head.
+    """
+    status = task.get("status")
+    if status not in {"review", "in_progress", "blocked"}:
+        return set()
+    try:
+        repo = validate_task_repository_scope(config, task)
+        root = worker_worktree_source_root(config, repository_id=repo)
+    except (ValueError, RuntimeError, OSError):
+        return set()
+    if status == "review":
+        binding = task.get("delivery_binding")
+        if not isinstance(binding, Mapping) or binding.get("kind") != "pull_request":
+            return set()
+        return {name for _, name, _ in _ai_status_module()._task_commit_agents(
+            task["id"], binding, repository_root=root)}
+    if not (root / ".git").exists():
+        return set()
+    return _task_source_authors(config, task, None, allow_unattributed_wip=True)
+
+
+def _source_reviewer_allowed(reviewer: str, authors: set[str] | None) -> bool:
+    if reviewer_is_explicit_human_gate(reviewer):
+        return True
+    if not authors:
+        return authors is not None
+    conflict = _ai_status_module().reviewer_conflicts_with_author
+    return bool(agent_family(reviewer)) and not any(conflict(reviewer, author) for author in authors)
 
 
 def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
@@ -12617,6 +12648,7 @@ def reconcile_unavailable_assignments(
             # After a change of owner, a recovered quota must not make a
             # previous author the reviewer of their own commits.
             binding = task.get("delivery_binding")
+            authors = None
             if (
                 task_generation(task) > 1 and isinstance(binding, Mapping)
                 and binding.get("kind") == "pull_request"
@@ -12625,10 +12657,6 @@ def reconcile_unavailable_assignments(
                 authors = _task_source_authors(config, task, binding)
                 if not authors:
                     continue
-                candidates = [
-                    name for name in candidates if name not in authors
-                    and (len(authors) == 1 or agent_family(name) not in (None, agent_family(owner)))
-                ]
             pair = plan_task_assignment_pair(
                 config,
                 task,
@@ -12637,6 +12665,7 @@ def reconcile_unavailable_assignments(
                 preferred_reviewers=candidates,
                 allowed_reviewers=candidates,
                 excluded_reviewers={reviewer},
+                source_authors=authors,
                 require_owner_ready=False,
             )
         else:
@@ -14561,11 +14590,6 @@ def _worker_recovery_candidate_has_capacity(
     return bool(decision.eligible)
 
 
-_BRANCH_TRAILER_RE = re.compile(
-    r"^(LLM-Agent|Reviewer|Task-ID):[ \t]*(.+?)[ \t]*$", re.MULTILINE
-)
-
-
 def task_branch_incumbent_pair(
     config: dict[str, Any], task: Mapping[str, Any]
 ) -> tuple[str, str] | None:
@@ -14586,21 +14610,16 @@ def task_branch_incumbent_pair(
         base_ref = worker_repository_base_ref(config, repository_id)
         branch = worker_task_branch(config, task_id)
         for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
-            proc = subprocess.run(
-                [
-                    "git", "log", "--no-merges", "--format=%B%x00",
-                    f"{base_ref}..{ref}",
-                ],
-                cwd=source,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
+            try:
+                history = _ai_status_module().task_source_history(source, [ref], base_ref)
+            except subprocess.SubprocessError:
                 continue
-            for body in proc.stdout.split("\x00"):
-                trailers = {k: v for k, v in _BRANCH_TRAILER_RE.findall(body)}
+            for entry in history:
+                if len(entry.parents) > 1:
+                    continue
+                # Advisory role pinning uses the declared pair only. The
+                # planner still checks the full author set before reuse.
+                trailers = dict(entry.trailers)
                 if trailers.get("Task-ID", "").strip() != task_id:
                     continue
                 owner = canonical_agent_name(config, trailers.get("LLM-Agent", ""))
@@ -14624,7 +14643,11 @@ def worker_recovery_assignment_pair(
     settings = worker_reassignment_settings(config)
     owner = canonical_agent_name(config, str(task.get("owner") or ""))
     reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
-    if receipt.get("reason_kind") == "promotion_drained":
+    authors = _assignment_source_authors(config, task)
+    if authors is None and not reviewer_is_explicit_human_gate(reviewer):
+        return None
+    incumbent_allowed = _source_reviewer_allowed(reviewer, authors)
+    if receipt.get("reason_kind") == "promotion_drained" and incumbent_allowed:
         target = reviewer if receipt.get("recovery_role") == "reviewer" else owner
         if owner and reviewer and _worker_recovery_candidate_has_capacity(
             config, state, status, task, owner=owner, reviewer=reviewer, target_agent=target,
@@ -14683,6 +14706,7 @@ def worker_recovery_assignment_pair(
             config,
             task,
             state=state,
+            source_authors=authors,
             owner_candidates=[owner],
             preferred_reviewers=[reviewer],
             allowed_reviewers=[reviewer],
@@ -14710,6 +14734,7 @@ def worker_recovery_assignment_pair(
                 config,
                 task,
                 state=state,
+                source_authors=authors,
                 fixed_owner=owner,
                 preferred_reviewers=[candidate_reviewer],
                 allowed_reviewers=[candidate_reviewer],
@@ -14733,6 +14758,7 @@ def worker_recovery_assignment_pair(
                 config,
                 task,
                 state=state,
+                source_authors=authors,
                 fixed_owner=owner,
                 preferred_reviewers=[reviewer],
                 allowed_reviewers=[reviewer],
@@ -14740,6 +14766,7 @@ def worker_recovery_assignment_pair(
             )
             if (
                 pair is None
+                and incumbent_allowed
                 and not _has_eligible_cross_family_reviewer_fallback(
                     config,
                     state,
@@ -14780,6 +14807,7 @@ def worker_recovery_assignment_pair(
             config,
             task,
             state=state,
+            source_authors=authors,
             owner_candidates=[candidate_owner],
         )
         if pair and _worker_recovery_candidate_has_capacity(
@@ -14799,6 +14827,7 @@ def worker_recovery_assignment_pair(
             config,
             task,
             state=state,
+            source_authors=authors,
             owner_candidates=[owner],
             preferred_reviewers=[reviewer],
             allowed_reviewers=[reviewer],
