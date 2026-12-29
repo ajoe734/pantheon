@@ -3543,6 +3543,35 @@ def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
     assert tds.gate_market_fundamental_coverage_gaps(lagged, market)[0]["covered"] == 0
 
 
+@pytest.mark.parametrize("first", ["eps", INDEX])
+def test_mixed_controller_tally_skips_unchecked_drafts(mixed_store, tmp_path, first):
+    root, dataset = mixed_store
+    _write(root, INDEX, "2026-05-20", _index_row(20001))
+    _write(root, VALUATION, "2026-05-20", _filing(VALUATION, pe_ratio=12),
+           _filing(VALUATION, "2317.TWSE", pe_ratio=13))
+    market = tds.market_from_dataset(dataset, root=root)
+    drafts = [_draft_card_entry(INDEX, _mixed_artifact(INDEX, "close")),
+              _draft_card_entry(VALUATION, _mixed_artifact(VALUATION, "pe_ratio"))]
+    if first == "eps":
+        drafts.insert(0, _draft_card_entry("eps", _statements_card_artifact("eps")))
+    registrar, _ = _recording_registrar()
+    config = ReplicationControllerConfig(
+        database_url="postgresql://test", registry_url="http://registry.test",
+        state_path=tmp_path / "state.json", data_dir=tmp_path, seed_store_path=tmp_path / "none.jsonl",
+        authority=FakeAuthority(), admission_store=ReplicationAdmissionStore(tmp_path),
+        card_registrar=registrar, card_matcher=lambda *_: True,
+        demands_provider=lambda t: [{"tenant_id": t, "demand_id": "d", "persona_id": "p"}],
+        dataset_resolver=lambda _: {**dataset, "candidate_pool_market": market},
+    )
+    config.memory_probe = lambda: (100 * 1024 * 1024, 1024 * 1024 * 1024)
+    with mock.patch.object(rc, "_list_card_admission_drafts", return_value=drafts), \
+            mock.patch.object(feed, "_partitions", wraps=feed._partitions) as scans:
+        outcomes = rc._admit_card_specs(config, "tenant-a")
+    assert [(o["registry_id"], o["newly_admitted"]) for o in outcomes] == [(first, True)]
+    assert scans.call_args_list == ([mock.call(root, INDEX)] if first == INDEX else [])
+    assert config.card_draft_holds.snapshot() == {"held_drafts": 0, "missing_datasets": {}}
+
+
 @pytest.mark.parametrize("ds,field", [(INDEX, "close"), (VALUATION, "pe_ratio")])
 def test_mixed_admission_loads_only_requested_series_once_and_preserves_boundary(mixed_store, tmp_path, ds, field):
     from services.research.alpha_replication.admission import card_fundamental_coverage_gaps
@@ -3572,7 +3601,7 @@ def test_mixed_admission_loads_only_requested_series_once_and_preserves_boundary
         market = tds.market_from_dataset(dataset, root=root)
         assert card_fundamental_coverage_reason(_draft_card_entry("eps", _statements_card_artifact("eps")),
                                                 market, dataset=dataset) is None
-        card_fundamental_coverage_gaps(draft, market, dataset=dataset)  # post-admission in-memory tally
+        assert card_fundamental_coverage_gaps(draft, market, dataset=dataset) == []
         assert not [c for c in scans.call_args_list if c.args[1] in (INDEX, VALUATION)]
         owner = CardSpecAdmissionOwner(
             registrar=registrar, store=ReplicationAdmissionStore(tmp_path / "adm"), matcher=lambda *_: True,
@@ -3582,6 +3611,7 @@ def test_mixed_admission_loads_only_requested_series_once_and_preserves_boundary
         outcome = owner.admit(draft, demands)
         assert outcome["status"] == "draft" and not calls
         assert outcome["reason"] == f"needs_data:{ds}.{field}:coverage={expected}"
+        assert card_fundamental_coverage_gaps(draft, market, dataset=dataset)[0]["dataset"] == ds
         assert card_fundamental_coverage_reason(draft, market, dataset=dataset) == outcome["reason"]
         assert [c for c in scans.call_args_list if c.args[1] in (INDEX, VALUATION)] == [mock.call(root, ds)]
 

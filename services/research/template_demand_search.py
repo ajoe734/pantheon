@@ -937,6 +937,9 @@ def gate_market_fundamental_coverage_gaps(
             else:
                 if load_mixed:
                     market.attach_mixed(ds)
+                elif ds not in market.mixed_reads:
+                    # The post-admission tally can only report gaps from reads already attempted.
+                    continue
                 read_error = market.mixed_reads.get(ds, "mixed_input_not_loaded")
         covered = 0
         uncovered: list[str] = []
