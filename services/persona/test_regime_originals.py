@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from datetime import date, timedelta
+from io import BytesIO
 
 import pytest
 
@@ -108,6 +109,80 @@ def test_two_passes_save_originals_the_capture_and_checker_accept(system, regist
     records = {row["record"]["regime_id"]: row["record"] for row in get_regime_store().list_regimes(session=session)}
     regime_hosted.check_evaluations(receipts, TENANT, market, market_state_id(
         "TW", session, market["model_set_version"], market["revision"]), records)
+
+
+@pytest.mark.parametrize("stage,call_count,receipt_count", [
+    ("evaluate", 1, 0), ("active", 2, 1), ("market-state", 3, 1),
+])
+def test_cycle_regime_timeout_keeps_only_the_successful_evaluation(
+        system, monkeypatch, stage, call_count, receipt_count):
+    controller, state, owner, _pool = system
+    day = controller_module.session_for_run(run(1))
+    monkeypatch.setattr(controller_module, "taipei_today", lambda: day)
+    base = "https://registry.invalid"
+    controller.owners.regime_transport = controller_module.http_transport(base, "private-token", TENANT)
+    calls = []
+    evaluation = {"evaluated_session": day, "sets": [{"computed": True}]}
+    real_urlopen = controller_module.urlopen
+
+    def urlopen(request, *args, **kwargs):
+        if not request.full_url.startswith(base):
+            return real_urlopen(request, *args, **kwargs)
+        calls.append(request)
+        if len(calls) == call_count:
+            raise TimeoutError(f"{request.full_url} {request.headers} {request.data}")
+        body = evaluation if request.get_method() == "POST" else {"regime_id": "partial-record", "state": "active"}
+        reply = BytesIO(json.dumps(body).encode())
+        reply.status = 200
+        return reply
+
+    monkeypatch.setattr(controller_module, "urlopen", urlopen)
+    controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    packet, = controller_module.read_packets(controller.path).values()
+    assert [(req.get_method(), req.selector) for req in calls] == [
+        ("POST", "/api/registry/regime/evaluate"),
+        ("GET", "/api/registry/regime/strategies/momentum/active"),
+        ("GET", f"/api/registry/regime/market-state/TW/{day}"),
+    ][:call_count]
+    request_id = calls[0].get_header("X-request-id")
+    assert request_id
+    saved = controller.originals.root / TENANT / day / "evaluations.json"
+    assert list(controller.originals.root.rglob("evaluations.json")) == [saved] * receipt_count
+    if receipt_count:
+        assert json.loads(saved.read_text()) == [
+            {"tenant_id": TENANT, "request_id": request_id, "response": evaluation}]
+
+    cycle = packet["persona_cycle"]
+    assert packet["status"] == "closed" and cycle["failure_reason"] is None
+    assert packet["orient"]["regime_state_ref"] is None
+    assert cycle["regime_interpretation"]["regime_state_ref"] is None
+    assert cycle["regime"]["status"] == "unavailable" and cycle["regime"]["records"] == {}
+    assert cycle["regime"]["regime_state_ref"] is None
+    assert cycle["observe_bundle"]["regime"] == cycle["regime"]
+    reason = f"registry_unavailable:TimeoutError:{stage}"
+    assert cycle["regime"]["reason"] == cycle["regime_interpretation"]["regime_unavailable_reason"] == reason
+    prompt = state["prompts"][PID]
+    assert prompt.count(reason) == 1 and len(prompt.encode()) <= controller_module.TURN_INPUT_BYTES_BUDGET
+    for private in (base, "private-token", request_id, "partial-record"):
+        assert private not in json.dumps(packet) and private not in prompt
+
+
+def test_receipt_sink_timeout_is_not_a_registry_timeout(caplog):
+    def transport(method, path, body):
+        if method == "POST":
+            return 200, {"sets": []}
+        if path.endswith("/active"):
+            return 200, {"regime_id": "stored", "state": "active"}
+        return 200, {"market_states": []}
+
+    def save_receipt(request_id, response):
+        raise TimeoutError("private sink detail")
+
+    transport.last_request_id = "req-1"
+    out = observe_regime(transport, session="2026-12-24", strategy_ids=["momentum"], save_receipt=save_receipt)
+    assert out["status"] == "observed" and out["reason"] is None
+    assert out["regime_state_ref"] == "regime-state://stored"
+    assert "receipt was not saved: TimeoutError" in caplog.text and "private sink detail" not in caplog.text
 
 
 @pytest.mark.parametrize("status,body,request_id", [
