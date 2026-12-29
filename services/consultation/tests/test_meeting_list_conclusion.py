@@ -331,3 +331,193 @@ def test_real_list_meetings_view_and_detail_view_conclusions_match_through_bff(
 
     assert list_by_id["mtg-derived-no-synthesis"]["conclusion"] is None
     assert data_list_by_id["mtg-derived-no-synthesis"]["conclusion"] is None
+
+
+def _synthetic_parked_wait_meeting(
+    *,
+    meeting_id: str = "mtg-wait-r2-001",
+    tenant_id: str = TENANT,
+    question: str = "Check turnover breakdown for 2026-W52.",
+    deadline_at: str = "2026-12-30T12:00:00Z",
+) -> Dict[str, Any]:
+    return {
+        "meeting_id": meeting_id,
+        "meeting_type": "MT-1",
+        "tenant_id": tenant_id,
+        "topic": "Pool evolution review for persona-alpha (2026-W52)",
+        "status": "waiting_for_evidence",
+        "outcome": None,
+        "chair_persona_id": "persona-alpha",
+        "convened_by": {"id": "persona-alpha", "kind": "persona"},
+        "participants": [
+            {"persona_id": "persona-alpha", "role": "chair", "origin": "institutional"},
+            {"persona_id": "persona-beta", "role": "trading_peer", "origin": "institutional"},
+        ],
+        "round": 2,
+        "rounds": [
+            {"round": 1, "positions": [{"persona_id": "persona-alpha", "label": "A", "summary": "r1"}]},
+            {"round": 2, "positions": [{"persona_id": "persona-beta", "label": "B", "summary": "r2"}]},
+        ],
+        "created_at": "2026-12-29T01:00:00Z",
+        "closed_at": None,
+        "wait_state": {
+            "status": "waiting",
+            "meeting_id": meeting_id,
+            "ticket_id": "rt-action-wait-r2-001",
+            "assignee": "persona-beta",
+            "assignee_kind": "persona",
+            "question": question,
+            "acceptance_criterion": "Include exact turnover table.",
+            "deadline_at": deadline_at,
+            "started_at": "2026-12-29T01:05:00Z",
+            "completed_rounds": [1, 2],
+            "calls_made": 4,
+            "budget_used": {"calls_made": 4, "max_calls": 12},
+            "resumed_once": False,
+            "waiting_for": "persona:persona-beta (rt-action-wait-r2-001)",
+            "reason": "Internal chair wait rationale must not leak.",
+            "private_content": "NEVER_LEAK_WAIT_PRIVATE_CONTENT",
+        },
+    }
+
+
+def test_real_store_parked_wait_list_and_detail_parity_through_bff(tmp_path: Path) -> None:
+    store = ConsultationStore(str(tmp_path / "wait_store"))
+    wf = WorkflowStateStore(tmp_path / "wait_wf.sqlite3")
+    raw = _synthetic_parked_wait_meeting(question="Q" * 620)
+    store.put_meeting(copy.deepcopy(raw))
+    stored_before = copy.deepcopy(store.get_meeting(raw["meeting_id"]))
+
+    lv = list_meetings_view(store, tenant_id=TENANT, workflow_state=wf)
+    dv = get_meeting_detail_view(store, tenant_id=TENANT, meeting_id=raw["meeting_id"], workflow_state=wf)
+    assert dv is not None
+    # Internal detail preserves execution fields for workflow_executor.
+    assert dv["wait_state"]["resumed_once"] is False
+    assert dv["wait_state"]["completed_rounds"] == [1, 2]
+    assert dv["wait_state"]["calls_made"] == 4
+    # Service list emits exact 4 safe fields with bounded question.
+    expected = {
+        "ticket_id": "rt-action-wait-r2-001",
+        "assignee": "persona-beta",
+        "question": "Q" * 500,
+        "deadline_at": "2026-12-30T12:00:00Z",
+    }
+    assert lv["items"][0]["wait_state"] == expected
+    assert set(lv["items"][0]["wait_state"].keys()) == {"ticket_id", "assignee", "question", "deadline_at"}
+
+    sl = shape_meeting_list(lv, is_operator=True, caller_user_id="op", snapshot_at="2026-12-29T02:00:00Z", tenant_id=TENANT)
+    sd = shape_meeting_detail(dv, is_operator=True, caller_user_id="op", snapshot_at="2026-12-29T02:00:00Z", tenant_id=TENANT)
+    assert sl["items"][0]["wait_state"] == expected
+    assert sl["data"]["items"][0]["wait_state"] == expected
+    assert sd["wait_state"] == expected
+    assert sd["data"]["wait_state"] == expected
+    for text in (json.dumps(sl), json.dumps(sd)):
+        for forbidden in ("budget_used", "calls_made", "completed_rounds", "resumed_once", "persona:persona-beta (rt-action-wait-r2-001)", "Internal chair wait rationale", "NEVER_LEAK_WAIT_PRIVATE_CONTENT"):
+            assert forbidden not in text
+    assert "waiting_for" not in sl["items"][0]["wait_state"]
+    assert "waiting_for" not in sd["wait_state"]
+    assert store.get_meeting(raw["meeting_id"]) == stored_before
+
+
+def test_wait_state_max_item_and_page_output_byte_bounds() -> None:
+    # Worst-case ASCII and 4-byte UTF-8 payloads for one item and max 500-item page.
+    ascii_m = _synthetic_parked_wait_meeting(meeting_id="mtg-ascii", question="q" * 800, deadline_at="2026-12-30T12:00:00.123456+00:00")
+    ascii_m["wait_state"]["ticket_id"] = "t" * 256
+    ascii_m["wait_state"]["assignee"] = "a" * 256
+    utf8_m = _synthetic_parked_wait_meeting(meeting_id="mtg-utf8", question="補" * 800, deadline_at="2026-12-30T12:00:00.123456+00:00")
+    utf8_m["wait_state"]["ticket_id"] = "t" * 256
+    utf8_m["wait_state"]["assignee"] = "責" * 256
+
+    lv = list_meetings_view(_InMemoryMeetingStore([ascii_m, utf8_m]), tenant_id=TENANT, limit=500)
+    by_id = {it["meeting_id"]: it for it in lv["items"]}
+    ascii_ws_bytes = len(json.dumps(by_id["mtg-ascii"]["wait_state"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    utf8_ws_bytes = len(json.dumps(by_id["mtg-utf8"]["wait_state"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    utf8_ws_ascii_json_bytes = len(json.dumps(by_id["mtg-utf8"]["wait_state"], ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    assert ascii_ws_bytes <= 1137
+    assert utf8_ws_bytes <= 4365
+    assert utf8_ws_ascii_json_bytes <= 6500
+    assert len(by_id["mtg-utf8"]["wait_state"]["question"]) == 500
+
+    # Max page_limit=500 clamps total wait_state bytes strictly linearly.
+    rows = []
+    for i in range(505):
+        r = copy.deepcopy(utf8_m)
+        r["meeting_id"] = f"mtg-cap-{i:04d}"
+        r["wait_state"]["meeting_id"] = r["meeting_id"]
+        rows.append(r)
+    page = list_meetings_view(_InMemoryMeetingStore(rows), tenant_id=TENANT, limit=999)
+    assert len(page["items"]) == 500
+    assert page["next_cursor"] == "500"
+    total_ws_bytes = sum(
+        len(json.dumps(it["wait_state"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        for it in page["items"]
+    )
+    assert total_ws_bytes <= 500 * 4365
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda m: m.pop("wait_state"),
+    lambda m: m["wait_state"].pop("ticket_id"),
+    lambda m: m["wait_state"].pop("assignee"),
+    lambda m: m["wait_state"].pop("question"),
+    lambda m: m["wait_state"].pop("deadline_at"),
+    lambda m: m["wait_state"].update(ticket_id="   "),
+    lambda m: m["wait_state"].update(ticket_id="bad ticket id"),
+    lambda m: m["wait_state"].update(ticket_id="x" * 257),
+    lambda m: m["wait_state"].update(ticket_id=123),
+    lambda m: m["wait_state"].update(assignee=""),
+    lambda m: m["wait_state"].update(assignee="a" * 257),
+    lambda m: m["wait_state"].update(assignee="bad\nassignee"),
+    lambda m: m["wait_state"].update(question="   "),
+    lambda m: m["wait_state"].update(question=None),
+    lambda m: m["wait_state"].update(deadline_at="2026-12-30"),
+    lambda m: m["wait_state"].update(deadline_at="2026-12-30T12:00:00"),
+    lambda m: m["wait_state"].update(deadline_at="not-a-date"),
+    lambda m: m["wait_state"].update(deadline_at="2026-12-30T12:00:00+00:00" + "0" * 45),
+    lambda m: m["wait_state"].update(relevance_scope="persona_private"),
+    lambda m: m["wait_state"].update(is_private=True),
+    lambda m: m["wait_state"].update(tenant_id="other-tenant"),
+    lambda m: m["wait_state"].update(status="resumed"),
+    lambda m: m["wait_state"].update(status="timed_out"),
+    lambda m: m["wait_state"].update(resumed_once=True),
+    lambda m: m["wait_state"].update(resumed_at="2026-12-29T01:30:00Z"),
+    lambda m: m["wait_state"].update(meeting_id="mtg-other"),
+    lambda m: m["wait_state"].update(completed_rounds=[1]),
+    lambda m: m.update(tenant_id="other-tenant"),
+    lambda m: m.update(status="closed"),
+    lambda m: m.update(canceled_at="2026-12-29T01:20:00Z"),
+    lambda m: m.update(round=1),
+    lambda m: m.update(round=3),
+    lambda m: m.update(round=True),
+    lambda m: m.update(rounds=[m["rounds"][0]]),
+    lambda m: m.update(action_decision_frozen=True),
+    lambda m: m.update(evidence_cutoff={"item_ids": []}),
+    lambda m: m.update(synthesis={"outcome": "REVIEW"}),
+    lambda m: m.update(synthesis="malformed"),
+    lambda m: m.update(minutes={"memo_id": "mem-1"}),
+    lambda m: m.update(minutes="malformed"),
+])
+def test_list_meetings_view_omits_wait_state_on_invalid_or_inactive_cases(mutate: Any) -> None:
+    m = _synthetic_parked_wait_meeting()
+    mutate(m)
+    lv = list_meetings_view(_InMemoryMeetingStore([m]), tenant_id=TENANT)
+    if lv["items"]:
+        assert "wait_state" not in lv["items"][0]
+
+
+def test_list_meetings_view_omits_wait_state_when_dead_lettered(tmp_path: Path) -> None:
+    store = ConsultationStore(str(tmp_path / "dl_store"))
+    wf = WorkflowStateStore(tmp_path / "dl_wf.sqlite3")
+    m = _synthetic_parked_wait_meeting()
+    store.put_meeting(m)
+    wf.ensure_request(tenant_id=TENANT, request_id=m["meeting_id"])
+    for _ in range(3):
+        claim = wf.claim_next(tenant_id=TENANT, lease_owner="w1", lease_seconds=60)
+        assert claim is not None
+        wf.block(claim, reason="boom", max_blocked_attempts=3, retry_after_seconds=0)
+    lv_inc = list_meetings_view(store, tenant_id=TENANT, workflow_state=wf, include_failed=True)
+    assert lv_inc["items"][0]["effective_status"] == "execution_failed"
+    assert "wait_state" not in lv_inc["items"][0]
+    lv_wait = list_meetings_view(store, tenant_id=TENANT, status="waiting_for_evidence", workflow_state=wf)
+    assert lv_wait["items"] == []
+    assert lv_wait["summary"]["dead_letter_count"] == 1
