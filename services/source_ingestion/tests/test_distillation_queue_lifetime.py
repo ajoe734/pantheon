@@ -1374,9 +1374,10 @@ def test_busy_tick_reserves_maintenance_window_and_compacts_over_cap_queue(
     )
     reconcile = result["reconcile"]
     # Whole tick budget is 210s (300 - 60 - 30); source read took 60s.
-    # Reserve is 20s -> work_deadline = 190s -> at most 26 jobs * 5s = 130s (elapsed 190s).
-    assert elapsed[0] <= 210.0 - controller.COMPACT_MIN_REMAINING_SECONDS
-    assert reconcile["processed"] == 26
+    # vacuum_due is already True at tick start, so maintenance runs BEFORE catch_up
+    # and catch_up then processes 30 jobs * 5s = 150s (elapsed 210s).
+    assert elapsed[0] == 210.0
+    assert reconcile["processed"] == 30
     assert lease_redrive_calls == []
     assert reconcile["recovery_deferred"] is True
     assert reconcile["queue_maintenance_deferred"] is False
@@ -1387,8 +1388,8 @@ def test_busy_tick_reserves_maintenance_window_and_compacts_over_cap_queue(
     assert packed["wal_bytes"] == 0
     # Remaining live pending work and permanent deduplication identity survive intact.
     metrics = queue.metrics()
-    assert metrics["done"] == 301 + 26
-    assert metrics["pending"] == 14
+    assert metrics["done"] == 301 + 30
+    assert metrics["pending"] == 10
     re_enqueued = queue.enqueue_source_record(old_done)
     assert re_enqueued.job_id == old_done_job.job_id
     assert re_enqueued.status == storage.DistillationJobStatus.DONE
@@ -1561,8 +1562,8 @@ def test_below_cap_or_packed_floor_does_not_reduce_catch_up_deadline(
     assert result["reconcile"]["queue_maintenance_deferred"] is False
     assert result["reconcile"]["maintenance_deferred"] is True
     assert result["reconcile"]["queue_storage"]["wal_bytes"] == 0
-    assert result["reconcile"]["processed"] == 26
-    assert queue.metrics()["pending"] == 14
+    assert result["reconcile"]["processed"] == 30
+    assert queue.metrics()["pending"] == 10
 
     # 5. _prune_due DLQ check: expired deletable resolved DLQ reserves 20s,
     #    while an expired active-redriven resolved DLQ (outbox still pending) reserves 0s.
@@ -1824,3 +1825,217 @@ def test_packed_over_cap_protected_only_control_skips_reserve_and_vacuum_loop(
             "SELECT pruned_at FROM distillation_outbox WHERE job_id=?",
             (recent_done_job.job_id,),
         ).fetchone()[0] is None
+
+
+def test_non_aligned_sustained_load_ticks_compact_without_starvation(
+    tmp_path, monkeypatch
+):
+    """Non-aligned slow jobs cannot starve due compaction or deferred prune across ticks."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    # Sub-case A: exact 8s-job replay with process restart between Tick 1 and Tick 2.
+    dir_a = tmp_path / "jobs_8s"
+    clock_a = [10_000.0]
+    queue_a = storage.DistillationJobQueue(dir_a / "queue.jsonl", now=lambda: clock_a[0])
+    _seed_queue_pages(queue_a, 300, 350_000)
+    old_done = _tenant_src("old_done_8s", "live")
+    old_done_job = queue_a.enqueue_source_record(old_done)
+    with queue_a._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=2 WHERE job_id=?",
+            (old_done_job.job_id,),
+        )
+    queue_a.compact()
+    clock_a[0] += 8 * 86400
+    for i in range(65):
+        queue_a.enqueue_source_record(_tenant_src(f"slow8-{i:02d}", "live"))
+
+    config_a = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=dir_a / "state.json",
+        alive_path=None,
+        job_queue_path=queue_a.path,
+        seed_store_path=dir_a / "seeds.jsonl",
+        evidence_store_path=dir_a / "unused.jsonl",
+        source_dirs=[],
+    )
+    state_a = controller.ControllerState(
+        controller_id="rc3-8s-sustained",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.0]
+    sync_seconds = [8.0]
+    monkeypatch.setattr(
+        controller,
+        "read_source_records_for_tenant",
+        lambda **kwargs: (elapsed.__setitem__(0, elapsed[0] + 60.0) or []),
+    )
+    monkeypatch.setattr(
+        controller,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            elapsed.__setitem__(0, elapsed[0] + sync_seconds[0])
+            or storage.RegistrySyncResult(
+                registry_id=f"reg-{req.job.job_id}",
+                strategy_id=f"strat-{req.job.source_id}",
+                version="1.0.0",
+                checksum="chk",
+                status="synced",
+            )
+        ),
+    )
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+    controller._MAINTENANCE_DEFERRED.clear()
+
+    # Tick 1: reserves 20s, finishes 17 jobs at 196s (14s left), prunes 301, defers VACUUM.
+    tick1 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick1["processed"] == 17
+    assert elapsed[0] == 196.0
+    assert tick1["pruned"]["payloads"] == 301
+    assert tick1["queue_maintenance_deferred"] is True
+    assert tick1["recovery_deferred"] is True
+    assert tick1["maintenance_deferred"] is True
+    assert tick1["queue_storage"]["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert tick1["queue_storage"]["pruned_bytes"] > storage.QUEUE_CAP_BYTES
+    assert tick1["queue_storage"]["wal_bytes"] == 0
+
+    # Simulate process restart: clear in-memory flag and reopen SQLite queue.
+    controller._MAINTENANCE_DEFERRED.clear()
+    queue_a = storage.DistillationJobQueue(queue_a.path, now=lambda: clock_a[0])
+
+    # Tick 2: services durable outstanding compaction debt before catch_up within same budget.
+    elapsed[0] = 0.0
+    tick2 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick2["compacted"] is True
+    assert tick2["queue_storage"]["file_bytes"] <= 1_000_000
+    assert tick2["queue_storage"]["wal_bytes"] == 0
+    assert tick2["queue_maintenance_deferred"] is False
+    assert tick2["recovery_deferred"] is True
+    assert tick2["maintenance_deferred"] is True
+    assert tick2["processed"] == 19
+
+    # Tick 3: processes 19 more live jobs while staying compacted.
+    elapsed[0] = 0.0
+    tick3 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick3["processed"] == 19
+    assert queue_a.compaction_status()["file_bytes"] <= 1_000_000
+
+    # Tick 4: finishes remaining 10 jobs under budget; recovery & dedup intact.
+    redrive_calls: list[dict] = []
+    orig_redrive = queue_a.redrive_lease_expired_dead_letters
+    monkeypatch.setattr(
+        queue_a,
+        "redrive_lease_expired_dead_letters",
+        lambda **kwargs: (redrive_calls.append(kwargs) or orig_redrive(**kwargs)),
+    )
+    elapsed[0] = 0.0
+    tick4 = controller.run_controller_tick(
+        config=config_a,
+        state=state_a,
+        store=controller.ControllerStateStore(config_a.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_a,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert tick4["processed"] == 10
+    assert len(redrive_calls) == 1
+    assert tick4["recovery_deferred"] is False
+    assert tick4["queue_maintenance_deferred"] is False
+    assert tick4["maintenance_deferred"] is False
+    assert tick1["processed"] + tick2["processed"] + tick3["processed"] + tick4["processed"] == 65
+    assert queue_a.metrics()["pending"] == 0
+    assert queue_a.metrics()["done"] == 301 + 65
+    re_enqueued = queue_a.enqueue_source_record(old_done)
+    assert re_enqueued.job_id == old_done_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+
+    # Sub-case B: 25s jobs overrun tick_deadline so even prune() is skipped on Tick 1.
+    dir_b = tmp_path / "jobs_25s"
+    clock_b = [10_000.0]
+    queue_b = storage.DistillationJobQueue(dir_b / "queue.jsonl", now=lambda: clock_b[0])
+    _seed_queue_pages(queue_b, 300, 350_000)
+    queue_b.compact()
+    clock_b[0] += 8 * 86400
+    for i in range(20):
+        queue_b.enqueue_source_record(_tenant_src(f"slow25-{i:02d}", "live"))
+    config_b = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=dir_b / "state.json",
+        alive_path=None,
+        job_queue_path=queue_b.path,
+        seed_store_path=dir_b / "seeds.jsonl",
+        evidence_store_path=dir_b / "unused.jsonl",
+        source_dirs=[],
+    )
+    state_b = controller.ControllerState(
+        controller_id="rc3-25s-overrun",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    sync_seconds[0] = 25.0
+    controller._MAINTENANCE_DEFERRED.clear()
+
+    elapsed[0] = 0.0
+    over1 = controller.run_controller_tick(
+        config=config_b,
+        state=state_b,
+        store=controller.ControllerStateStore(config_b.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_b,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert over1["processed"] == 6
+    assert elapsed[0] == 210.0
+    assert over1["queue_maintenance_deferred"] is True
+    assert "pruned" not in over1
+    assert controller._MAINTENANCE_DEFERRED.get(str(queue_b.path)) is True
+
+    # Tick 2: deferred flag + _prune_due runs bounded pre-work prune+compact before catch_up.
+    elapsed[0] = 0.0
+    over2 = controller.run_controller_tick(
+        config=config_b,
+        state=state_b,
+        store=controller.ControllerStateStore(config_b.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue_b,
+        monotonic=lambda: elapsed[0],
+    )["reconcile"]
+    assert over2["pruned"]["payloads"] == 300
+    assert over2["compacted"] is True
+    assert over2["queue_storage"]["file_bytes"] <= 1_000_000
+    assert over2["queue_storage"]["wal_bytes"] == 0
+    assert over2["queue_maintenance_deferred"] is False
+    assert over2["processed"] == 6
+    assert str(queue_b.path) not in controller._MAINTENANCE_DEFERRED

@@ -105,6 +105,8 @@ STATUS_NOT_WORKING = "not_working"
 STATUS_DELIVERY_DEGRADED = "working_delivery_degraded"
 # Process-local: queue path -> a tick of this process completed normal work.
 _NORMAL_WORK_SEEN: dict[str, bool] = {}
+# Process-local: queue path -> previous tick deferred queue maintenance.
+_MAINTENANCE_DEFERRED: dict[str, bool] = {}
 LEASE_REDRIVE_PER_TICK = 10
 LINEAGE_SETTLE_PER_TICK = 10
 
@@ -821,6 +823,21 @@ def _prune_due(
         return False
 
 
+def _pre_work_maintenance_due(
+    queue: DistillationJobQueue,
+    config: DistillationControllerConfig,
+    queue_key: str,
+) -> bool:
+    """Return True when maintenance debt should run before catch_up."""
+    try:
+        stats = queue.compaction_status()
+    except Exception:
+        return False
+    if queue.vacuum_due(stats, full_batch=False) or _checkpoint_due(stats):
+        return True
+    return bool(_MAINTENANCE_DEFERRED.get(queue_key) and _prune_due(queue, config))
+
+
 def _maintenance_reserve_seconds(
     queue: DistillationJobQueue,
     whole_tick_budget: float,
@@ -949,10 +966,30 @@ def run_controller_tick(
         # 2. Transactionally admit source versions and process leased events.
         # A job is acknowledged only after Registry terminal readback.
         recovery_deferred = False
+        pre_maintenance_ran = False
+        pre_maintenance_deferred = False
+        pre_maintenance_meta: dict[str, Any] = {}
+        queue_key = str(config.job_queue_path)
         try:
             if queue is None:
                 queue = _queue_for(config)
-            maintenance_reserve = _maintenance_reserve_seconds(queue, whole_tick_budget, config)
+            if (
+                _pre_work_maintenance_due(queue, config, queue_key)
+                and tick_deadline - _clock() >= COMPACT_MIN_REMAINING_SECONDS
+            ):
+                pre_maintenance_ran = True
+                pre_maintenance_deferred = _maintain_queue(
+                    queue, config, pre_maintenance_meta, tick_deadline, _clock
+                )
+                if pre_maintenance_deferred:
+                    _MAINTENANCE_DEFERRED[queue_key] = True
+                else:
+                    _MAINTENANCE_DEFERRED.pop(queue_key, None)
+            maintenance_reserve = (
+                0.0
+                if pre_maintenance_ran
+                else _maintenance_reserve_seconds(queue, whole_tick_budget, config)
+            )
             work_deadline = (
                 tick_deadline - maintenance_reserve
                 if maintenance_reserve > 0.0
@@ -1067,9 +1104,9 @@ def run_controller_tick(
                 "summary": _card_binding_scalars(card_binding),
                 "tick_budget_seconds": whole_tick_budget,
                 "tick_deadline_reached": bool(run_result.tick_deadline_reached or _clock() >= tick_deadline),
-                "maintenance_deferred": recovery_deferred,
+                "maintenance_deferred": bool(recovery_deferred or pre_maintenance_deferred),
                 "recovery_deferred": recovery_deferred,
-                "queue_maintenance_deferred": False,
+                "queue_maintenance_deferred": pre_maintenance_deferred,
                 "lease_expired_redriven": len(lease_redriven),
                 "lineage_replayed": len(lineage_recovery["replayed"]),
                 "lineage_closed": len(lineage_recovery["closed"]),
@@ -1098,14 +1135,23 @@ def run_controller_tick(
                 # of the same source exists (never called).
                 "superseded_versions": run_result.superseded_versions,
             }
+            for key in ("pruned", "compacted", "queue_storage", "prune_error"):
+                if key in pre_maintenance_meta:
+                    reconcile_meta[key] = pre_maintenance_meta[key]
         except Exception as exc:
             raise DistillationControllerError("reconcile_worker", f"Failed to run distillation catch-up: {exc}")
 
         # A partial source read is independent of SQLite maintenance. Use
         # remaining time, including on consecutive partial ticks and restarts.
-        reconcile_meta["queue_maintenance_deferred"] = _maintain_queue(
-            queue, config, reconcile_meta, tick_deadline, _clock
-        )
+        if not pre_maintenance_ran:
+            queue_maintenance_deferred = _maintain_queue(
+                queue, config, reconcile_meta, tick_deadline, _clock
+            )
+            reconcile_meta["queue_maintenance_deferred"] = queue_maintenance_deferred
+            if queue_maintenance_deferred:
+                _MAINTENANCE_DEFERRED[queue_key] = True
+            else:
+                _MAINTENANCE_DEFERRED.pop(queue_key, None)
 
         if run_result.lease_lost:
             raise DistillationControllerError(

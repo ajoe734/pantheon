@@ -46,6 +46,7 @@ Environment variables consumed by the reconciler:
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 from copy import deepcopy
 import errno
@@ -1485,11 +1486,128 @@ class PaperFleetReconciler:
             return ("unverifiable", None)
         return ("regular", cls._stat_identity_sig(info))
 
+    @staticmethod
+    def _has_lone_surrogate(value: Any) -> bool:
+        stack: List[Any] = [value]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, str):
+                if any(0xD800 <= ord(ch) <= 0xDFFF for ch in cur):
+                    return True
+            elif isinstance(cur, dict):
+                stack.extend(cur.keys())
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        return False
+
+    @classmethod
+    def _outbox_has_list_pending(
+        cls,
+        path: Path,
+        *,
+        expected_sig: Optional[tuple[int, int, int, int, int, int]] = None,
+    ) -> bool:
+        """Stream-verify in O(1) RAM that top-level ``pending`` is a JSON list."""
+        opened = _open_regular_readonly(path)
+        if opened is None:
+            return False
+        fd, finfo = opened
+        try:
+            if expected_sig is not None and cls._stat_identity_sig(finfo) != expected_sig:
+                return False
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+            depth = 0
+            in_str = False
+            escaped = False
+            expect_key = False
+            capturing_key = False
+            key_too_long = False
+            key_buf: List[str] = []
+            key_len = 0
+            expect_colon = False
+            expect_pending_val = False
+            current_key: Optional[str] = None
+            while True:
+                raw = os.read(fd, 65536)
+                text = decoder.decode(raw, final=not raw)
+                for ch in text:
+                    if in_str:
+                        if capturing_key:
+                            if not key_too_long:
+                                key_len += 1
+                                if key_len <= 16384:
+                                    key_buf.append(ch)
+                                else:
+                                    key_too_long = True
+                                    key_buf.clear()
+                        if escaped:
+                            escaped = False
+                        elif ch == "\\":
+                            escaped = True
+                        elif ch == '"':
+                            in_str = False
+                            if capturing_key:
+                                capturing_key = False
+                                if key_too_long:
+                                    current_key = None
+                                else:
+                                    current_key = json.loads("".join(key_buf))
+                                key_buf.clear()
+                                key_len = 0
+                                key_too_long = False
+                                expect_colon = True
+                        continue
+                    if expect_pending_val:
+                        if ch in " \t\r\n":
+                            continue
+                        return ch == "[" and _fd_stat_unchanged(fd, finfo)
+                    if expect_colon:
+                        if ch in " \t\r\n":
+                            continue
+                        if ch != ":":
+                            return False
+                        expect_colon = False
+                        if current_key == "pending":
+                            expect_pending_val = True
+                        continue
+                    if ch in " \t\r\n":
+                        continue
+                    if ch == '"':
+                        in_str = True
+                        if depth == 1 and expect_key:
+                            capturing_key = True
+                            key_too_long = False
+                            key_buf = ['"']
+                            key_len = 1
+                            expect_key = False
+                    elif ch == "{":
+                        depth += 1
+                        if depth == 1:
+                            expect_key = True
+                    elif ch == "[":
+                        depth += 1
+                    elif ch == "}" or ch == "]":
+                        depth -= 1
+                        if depth == 0:
+                            return False
+                    elif ch == "," and depth == 1:
+                        expect_key = True
+                        current_key = None
+                if not raw:
+                    return False
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        finally:
+            os.close(fd)
+
     @classmethod
     def _snapshot_retired_file_state(
         cls,
         path: Path,
         keys: tuple[str, ...],
+        *,
+        expected_schema_version: Optional[str] = None,
     ) -> tuple[str, Optional[tuple[int, int, int, int, int, int]]]:
         kind, lsig = cls._lstat_file_state(path)
         if kind == "absent":
@@ -1538,6 +1656,46 @@ class PaperFleetReconciler:
             return ("unverifiable", None)
         if not isinstance(payload, dict):
             return ("unverifiable", None)
+        if b"\\u" in raw and cls._has_lone_surrogate(payload):
+            return ("unverifiable", None)
+        effective_schema = expected_schema_version
+        if effective_schema is None and (
+            path.name.endswith(".lifecycle-outbox.json") or keys == ("pending",)
+        ):
+            effective_schema = "paper_lifecycle_telemetry_outbox.v1"
+        if effective_schema == "paper_lifecycle_telemetry_outbox.v1":
+            if "schema_version" in payload:
+                if payload["schema_version"] != "paper_lifecycle_telemetry_outbox.v1":
+                    return ("unverifiable", None)
+            elif set(payload.keys()) != {"pending"}:
+                return ("unverifiable", None)
+            if "pending" not in payload or not isinstance(payload["pending"], list):
+                return ("unverifiable", None)
+            return ("pending", lsig) if payload["pending"] else ("clean", lsig)
+        if (
+            effective_schema == "paper_performance_ledger.v1"
+            or keys == ("pending_fill_publications", "pending_performance_pair")
+        ):
+            if (
+                "schema_version" in payload
+                and payload["schema_version"] != "paper_performance_ledger.v1"
+            ):
+                return ("unverifiable", None)
+            if "pending_fill_publications" not in payload or not isinstance(
+                payload["pending_fill_publications"], list
+            ):
+                return ("unverifiable", None)
+            if (
+                "pending_performance_pair" in payload
+                and payload["pending_performance_pair"] is not None
+                and not isinstance(payload["pending_performance_pair"], dict)
+            ):
+                return ("unverifiable", None)
+            if payload["pending_fill_publications"] or payload.get(
+                "pending_performance_pair"
+            ):
+                return ("pending", lsig)
+            return ("clean", lsig)
         if any(payload.get(key) for key in keys):
             return ("pending", lsig)
         return ("clean", lsig)
@@ -1582,15 +1740,19 @@ class PaperFleetReconciler:
         require_fence: bool = False,
         expected_fence: Optional[int] = None,
         deferred: Optional[List[Path]] = None,
+        allow_outbox_identical: bool = True,
     ) -> tuple[List[Path], List[Path]]:
         """Sweep temp siblings of a retired/inactive target without mtime bypass.
 
         Enforces an unconditional age gate (strictly older than ``min_age_seconds``)
         regardless of whether ``target`` exists or is newer. Outbox temps are removed
-        only when corrupt/truncated or valid ``paper_lifecycle_telemetry_outbox.v1``
-        with empty ``pending`` and no duplicate top-level keys; other store temps are
-        removed only when corrupt/truncated or byte-identical to ``target``.
-        Recent, pending, unknown-schema, unreadable, and symlink entries are kept.
+        only when corrupt/truncated, or valid ``paper_lifecycle_telemetry_outbox.v1``
+        with no duplicate top-level keys and either empty ``pending`` or (when
+        ``allow_outbox_identical`` is enabled) a verifiable list-typed ``pending``
+        that is byte-identical to an existing regular ``target``; other store temps
+        are removed only when corrupt/truncated or byte-identical to ``target``.
+        Recent, differing-pending, unknown-schema, unverifiable-pending, unreadable,
+        and symlink entries are kept.
         """
         effective_expected_fence = expected_fence
         if effective_expected_fence is None and (
@@ -1767,8 +1929,13 @@ class PaperFleetReconciler:
                     ):
                         reason = "empty_pending"
                     elif (
-                        inspection["status"] == "valid"
+                        allow_outbox_identical
+                        and inspection["status"] == "valid"
+                        and inspection["schema_version"]
+                        == "paper_lifecycle_telemetry_outbox.v1"
+                        and not inspection["has_duplicate_keys"]
                         and target_sig is not None
+                        and self._outbox_has_list_pending(temp_path, expected_sig=temp_sig)
                         and files_byte_identical(temp_path, target)
                     ):
                         reason = "identical"
@@ -1901,10 +2068,14 @@ class PaperFleetReconciler:
             state = root / _binding_state_filename(binding_id)
             outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
             pre_state_status, pre_state_sig = self._snapshot_retired_file_state(
-                state, ("pending_fill_publications", "pending_performance_pair")
+                state,
+                ("pending_fill_publications", "pending_performance_pair"),
+                expected_schema_version="paper_performance_ledger.v1",
             )
             pre_outbox_status, pre_outbox_sig = self._snapshot_retired_file_state(
-                outbox, ("pending",)
+                outbox,
+                ("pending",),
+                expected_schema_version="paper_lifecycle_telemetry_outbox.v1",
             )
             if pre_state_status not in ("absent", "clean") or pre_outbox_status not in (
                 "absent",
@@ -1968,6 +2139,7 @@ class PaperFleetReconciler:
                     target,
                     require_fence=require_fence,
                     expected_fence=effective_expected_fence,
+                    allow_outbox_identical=False,
                 )
                 if not self._cleanup_fence_valid(
                     require_fence=require_fence,
@@ -1991,10 +2163,14 @@ class PaperFleetReconciler:
                 ):
                     return removed_for
                 post_state_status, post_state_sig = self._snapshot_retired_file_state(
-                    state, ("pending_fill_publications", "pending_performance_pair")
+                    state,
+                    ("pending_fill_publications", "pending_performance_pair"),
+                    expected_schema_version="paper_performance_ledger.v1",
                 )
                 post_outbox_status, post_outbox_sig = self._snapshot_retired_file_state(
-                    outbox, ("pending",)
+                    outbox,
+                    ("pending",),
+                    expected_schema_version="paper_lifecycle_telemetry_outbox.v1",
                 )
                 if (post_state_status, post_state_sig) != (
                     pre_state_status,

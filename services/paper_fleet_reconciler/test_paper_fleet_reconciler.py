@@ -3001,6 +3001,146 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             self.assertEqual(tmp_unreadable.read_bytes(), unreadable_bytes)
             self.assertEqual(outbox_unreadable.read_bytes(), unreadable_bytes)
 
+    def test_reconcile_once_preserves_unknown_schema_and_unverifiable_pending_outbox_with_controls(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import (
+            PaperFleetReconciler,
+            _binding_state_filename,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        old_ns = time.time_ns() - 48 * 3600 * 10**9
+
+        def _make_pending_bytes(note: str) -> bytes:
+            with tempfile.TemporaryDirectory() as sd:
+                seed_path = Path(sd) / "seed-lifecycle-outbox.json"
+                outbox = LifecycleTelemetryOutbox(seed_path)
+                env = mint_trade_envelope(
+                    {"tenant_id": "default", "environment": "paper"},
+                    producer="paper_runtime",
+                    now="2026-12-29T00:00:00Z",
+                )
+                outbox.admit(
+                    payload={
+                        "event_id": env["event_id"],
+                        "aggregate_type": "trade_journey",
+                        "aggregate_id": env["journey_id"],
+                        "sequence_no": 1,
+                        "causal_parent_id": env["causation_event_id"],
+                        "correlation_envelope": env,
+                        "note": note,
+                    },
+                    journey_id=env["journey_id"],
+                    checkpoint={
+                        "sequence_no": 1,
+                        "event_id": env["event_id"],
+                        "correlation_envelope": env,
+                    },
+                )
+                return seed_path.read_bytes()
+
+        # Cases 1-4 must fail closed: keep BOTH real outbox and 48h byte-identical .tmp.
+        unverified_cases = [
+            ("unknown-schema", json.dumps({"schema_version": "unknown", "unsent": [{"id": 42}]}).encode("utf-8")),
+            ("v1-missing-pending", json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "unsent": [{"id": 42}]}).encode("utf-8")),
+            ("v1-dict-pending", json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": {"id": 42}}).encode("utf-8")),
+            ("v1-int-pending", json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": 0}).encode("utf-8")),
+            ("schemaless-unsent", json.dumps({"unsent": [{"id": 42}]}).encode("utf-8")),
+            ("schemaless-extra-key", json.dumps({"pending": [], "unsent": [{"id": 42}]}).encode("utf-8")),
+        ]
+        pending_v1_bytes = _make_pending_bytes("known-pending")
+        empty_v1_bytes = json.dumps(
+            {
+                "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                "next_admission_no": 1,
+                "chains": {},
+                "pending": [],
+            }
+        ).encode("utf-8")
+        unknown_state_bytes = json.dumps(
+            {"schema_version": "unknown", "unsent_fills": [{"id": 99}]}
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            excluded: List[Dict[str, Any]] = []
+            unverified_paths: List[tuple[str, Path, Path, bytes]] = []
+            for name, payload in unverified_cases:
+                bid = f"retired-{name}"
+                outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+                tmp = root / f"{outbox.name}.aaaaaaaa.tmp"
+                outbox.write_bytes(payload)
+                tmp.write_bytes(payload)
+                os.utime(tmp, ns=(old_ns, old_ns))
+                excluded.append(_make_binding(bid, status="retired"))
+                unverified_paths.append((bid, outbox, tmp, payload))
+
+            # Case 5 control: known-schema non-empty pending -> .tmp removed, real kept.
+            bid_pending = "retired-known-pending"
+            outbox_pending = root / f"{_binding_state_filename(bid_pending)}.lifecycle-outbox.json"
+            tmp_pending = root / f"{outbox_pending.name}.bbbbbbbb.tmp"
+            outbox_pending.write_bytes(pending_v1_bytes)
+            tmp_pending.write_bytes(pending_v1_bytes)
+            os.utime(tmp_pending, ns=(old_ns, old_ns))
+            excluded.append(_make_binding(bid_pending, status="retired"))
+
+            # Case 6 control: known-schema empty pending -> both .tmp and real removed.
+            bid_empty = "retired-known-empty"
+            outbox_empty = root / f"{_binding_state_filename(bid_empty)}.lifecycle-outbox.json"
+            tmp_empty = root / f"{outbox_empty.name}.cccccccc.tmp"
+            outbox_empty.write_bytes(empty_v1_bytes)
+            tmp_empty.write_bytes(empty_v1_bytes)
+            os.utime(tmp_empty, ns=(old_ns, old_ns))
+            excluded.append(_make_binding(bid_empty, status="retired"))
+
+            # Case 7 defense-in-depth: adopted retired state with unknown schema kept.
+            bid_state = "retired-unknown-state"
+            state_binding = _make_binding(bid_state, status="retired")
+            state_path = root / _binding_state_filename(bid_state)
+            state_tmp = root / f"{state_path.name}.dddddddd.tmp"
+            state_path.write_bytes(unknown_state_bytes)
+            state_tmp.write_bytes(unknown_state_bytes)
+            os.utime(state_tmp, ns=(old_ns, old_ns))
+            account_path = root / paper_account_state_filename(state_binding)
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(state_binding),
+                "binding_lineage": [bid_state],
+            }), encoding="utf-8")
+            excluded.append(state_binding)
+
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=_unit_leader_store(),
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], set(), excluded),
+            ):
+                recon.reconcile_once()
+
+            for bid, outbox, tmp, payload in unverified_paths:
+                self.assertTrue(outbox.exists(), f"{bid} real outbox deleted")
+                self.assertTrue(tmp.exists(), f"{bid} temp outbox deleted")
+                self.assertEqual(outbox.read_bytes(), payload, bid)
+                self.assertEqual(tmp.read_bytes(), payload, bid)
+
+            self.assertFalse(tmp_pending.exists())
+            self.assertTrue(outbox_pending.exists())
+            self.assertEqual(outbox_pending.read_bytes(), pending_v1_bytes)
+
+            self.assertFalse(tmp_empty.exists())
+            self.assertFalse(outbox_empty.exists())
+
+            self.assertTrue(state_path.exists())
+            self.assertEqual(state_path.read_bytes(), unknown_state_bytes)
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 
