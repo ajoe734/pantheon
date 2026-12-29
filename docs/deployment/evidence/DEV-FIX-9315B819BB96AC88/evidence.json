@@ -1,0 +1,177 @@
+{
+  "task_id": "DEV-FIX-9315B819BB96AC88",
+  "shared_problem": "native-rollout-terminal-runtime-binding",
+  "origin_task_id": "SUP-PROMOTION-RUNNER-CLEANUP-20261229",
+  "related_pr": 9502,
+  "related_pr_note": "Delivered separately from PR #9502 (SUP-PROMOTION-RUNNER-CLEANUP-20261229). This task does not modify scripts/promote_supervisor_runtime.py, scripts/sync-dev-root.sh, the origin task, its candidate, or live host state. Reconnect after both merge via the existing operator promotion path and coordinator rollout release install documented below.",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "base_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
+  "delivery_state": "in_review_candidate",
+  "host_install_performed": false,
+  "live_config_modified": false,
+  "systemd_modified": false,
+  "dispatcher_restarted": false,
+  "promoter_modified": false,
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_services": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_queues": 0,
+    "new_persistent_writers": 0,
+    "growth_per_day": "0 bytes/day",
+    "note": "Read-only validation logic change inside scripts/native_rollout/rollout.py; no new state files, caches, or storage writers added."
+  },
+  "isolated_reproduction": {
+    "command": "/usr/bin/python3 -B - (isolated tempfile.TemporaryDirectory binding DEPLOY/STAGE/ROOT/LIVE/RUNTIME/BOARD/STATE/PAUSES; zero real host reads/writes)",
+    "incumbent_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+    "candidate_sha": "4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8",
+    "promotion_state": {
+      "schema_version": 1,
+      "epoch": "repro-rollback-epoch",
+      "phase": "rolled_back",
+      "incumbent": {
+        "command_root": "<tmp>/deploy/command-runtimes/20384e23e70d90747afb9a7cb351c645cc1e733a",
+        "source_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a"
+      },
+      "candidate": {
+        "command_root": "<tmp>/deploy/command-runtimes/4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8",
+        "source_sha": "4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8"
+      },
+      "admitted_runtime": {
+        "command_root": "<tmp>/deploy/command-runtimes/20384e23e70d90747afb9a7cb351c645cc1e733a",
+        "source_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a"
+      },
+      "receipts": {}
+    },
+    "pre_fix_output": {
+      "healthy": "Hold: wrong dev runtime binding",
+      "guards": "Hold: existing promotion"
+    },
+    "post_fix_output": {
+      "healthy": "OK (active=20384e23e70d90747afb9a7cb351c645cc1e733a)",
+      "guards": "OK (mode=idle)",
+      "ready": "OK (mode=idle)"
+    },
+    "root_cause": "rollout.py duplicated candidate-only (runtime['promotion']['candidate']['source_sha'] == version) and ready-only (runtime['promotion']['phase'] == 'ready') checks across healthy() and guards(), contradicting .orchestrator/runtime_state.py::promotion_admission_allowed and finish_promotion where both 'ready' (candidate) and 'rolled_back' (incumbent) are terminal admitted phases bound to full admitted_runtime identity."
+  },
+  "changes_summary": {
+    "stdlib_only": true,
+    "custom_termination_calls": 0,
+    "helpers_added": [
+      "TERMINAL_PROMOTION_PHASES = {'ready', 'rolled_back'}",
+      "expected_runtime_identity(version)",
+      "promotion_runtime(identity)",
+      "_valid_runtime_identity(identity)",
+      "promotion_admission_allowed(runtime, identity)",
+      "promotion_receipts_consumed(runtime)",
+      "require_promotion_admitted(runtime, identity=None, *, require_consumed_receipts=False)"
+    ],
+    "entrypoints_unified": {
+      "healthy()": "Validates health_runtime is a dict matching DEPLOY/command-runtimes/<exact sha>, calls require_promotion_admitted(runtime, active_runtime, require_consumed_receipts=False) so valid admitted runtimes can report health even while drained receipts await recovery; removes duplicate candidate-only and ready-only checks.",
+      "guards()": "Removes ready-only check and calls require_promotion_admitted(runtime, expected_identity, require_consumed_receipts=True) alongside pause, safe_mode_until, host_storage.low, and worker idle/wait checks.",
+      "ready()": "Reads fresh RUNTIME after healthy(), verifies health.runtime matches active_runtime when present, and passes active_runtime into guards() so concurrent mutations fail closed."
+    }
+  },
+  "rejection_matrix": [
+    {
+      "case": "Parity with .orchestrator/runtime_state.py (begin_promotion, prepare_promotion_drain, finish_promotion rollback=False/True, prepared vs drained vs consumed receipts)",
+      "expected": "accept/reject parity across promotion_admission_allowed, promotion_launch_allowed, and begin_promotion eligibility",
+      "test": "TestRollout.test_runtime_state_parity"
+    },
+    {
+      "case": "Normal success (phase='ready', active == candidate == admitted_runtime)",
+      "expected": "accept in healthy(), guards(), ready()",
+      "test": "TestRollout.test_ready_accepts_candidate_and_rejects_stale_or_corrupt"
+    },
+    {
+      "case": "Stale incumbent running under phase='ready'; corrupt ready where candidate != admitted_runtime",
+      "expected": "Hold('wrong dev runtime binding') in healthy(), guards(), ready()",
+      "test": "TestRollout.test_ready_accepts_candidate_and_rejects_stale_or_corrupt"
+    },
+    {
+      "case": "Complete rollback (incumbent=20384e23e7..., candidate=4f58d64719..., phase='rolled_back', admitted_runtime=incumbent; empty or all-consumed receipts)",
+      "expected": "accept in healthy(), guards(), ready()",
+      "test": "TestRollout.test_rolled_back_replays_real_shas_and_rejects_failed_or_corrupt"
+    },
+    {
+      "case": "Failed candidate running under phase='rolled_back'; corrupt rolled_back where incumbent != admitted_runtime",
+      "expected": "Hold('wrong dev runtime binding') in healthy(), guards(), ready()",
+      "test": "TestRollout.test_rolled_back_replays_real_shas_and_rejects_failed_or_corrupt"
+    },
+    {
+      "case": "Consecutive two-round re-check after rollback (dry-run then --schedule against persisted rolled_back state, plus two consecutive holds on revoked candidate without skipping)",
+      "expected": "both rounds pass healthy()/ready() against incumbent and call verify_change() freshly; revoked candidate holds both rounds without scheduling or skipping",
+      "test": "TestRollout.test_rolled_back_consecutive_two_round_recheck"
+    },
+    {
+      "case": "Incomplete handoff & malformed fence (phase in draining/verifying/failed/''/None/unknown; missing/{}/None/[]/'ready' promotion; legacy candidate-only fence missing admitted_runtime; admitted_runtime None/{})",
+      "expected": "Hold in healthy(), guards(), ready()",
+      "test": "TestRollout.test_incomplete_handoff_and_malformed_fence_rejected"
+    },
+    {
+      "case": "Wrong command_root or source_sha (outside DEPLOY/command-runtimes, symlinked root, trailing slash, dir SHA != source_sha, wrong/short/uppercase SHA, extra keys, health.runtime mismatch or non-dict)",
+      "expected": "Hold('wrong dev runtime binding')",
+      "test": "TestRollout.test_wrong_command_root_or_source_sha_rejected"
+    },
+    {
+      "case": "Unconsumed or malformed receipts under ready and rolled_back (drained, prepared, mixed consumed+drained, missing status, non-dict receipt, None, [])",
+      "expected": "healthy() passes for valid admitted runtime; guards() and ready() raise Hold('unconsumed promotion drain receipts'); all-consumed passes all three",
+      "test": "TestRollout.test_unconsumed_receipts_rejected_for_guards_and_ready"
+    },
+    {
+      "case": "Concurrent RUNTIME mutation between healthy() and read(RUNTIME) in ready() (draining, verifying, changed admitted SHA/root, late drained receipt, changed health.runtime)",
+      "expected": "Hold in ready() with exact reason",
+      "test": "TestRollout.test_ready_rejects_concurrent_runtime_mutation"
+    },
+    {
+      "case": "Preserved protections under rolled_back (both pause files, hold.json in plan(), lifecycle/heartbeat/loop_error/health/projection/caught_up/watchdog/cron/git HEAD/pid mismatch, native_switch promotion tooling drift, candidates separate control change on scripts/promote_supervisor_runtime.py)",
+      "expected": "Hold with original guard messages",
+      "test": "TestRollout.test_preserved_protections_under_rolled_back"
+    }
+  ],
+  "existing_promotion_path_after_pr_9502": {
+    "why_rollout_refuses_pr_9502": [
+      "scripts/native_rollout/rollout.py::path_type classifies scripts/promote_supervisor_runtime.py as 'other-control', so candidates() raises Hold('separate control change') when it is the first change or stops before it.",
+      "scripts/native_rollout/rollout.py::native_switch requires identical git blobs for scripts/sync-dev-root.sh, scripts/promote-supervisor-runtime.sh, and scripts/promote_supervisor_runtime.py between active and target, raising Hold('promotion tooling drift') otherwise."
+    ],
+    "applicable_existing_pathway": "Manual operator promotion via scripts/sync-dev-root.sh (which materializes command-runtimes/<sha>, validates/provisions supervisor-python, invokes $candidate_root/scripts/promote-supervisor-runtime.sh --promote, then runs supervisor_watchdog_install.py and auto_integrator_install.py) or direct $candidate_root/scripts/promote-supervisor-runtime.sh --promote against explicit coordination-root and live-config paths.",
+    "gaps": [
+      "scripts/sync-dev-root.sh::materialize_integration_runtime passes branch=\"${REF#origin/}\" into 'git fetch origin +refs/heads/${branch}:refs/remotes/origin/${branch}' (lines 54-57, 148-153), so exact 40-hex SYNC_REF=<sha> fails unless integration-runtimes/pantheon/<sha> is pre-materialized; otherwise the operator must pass unpinned SYNC_REF=origin/dev.",
+      "scripts/sync-dev-root.sh does not perform rollout.py pre-switch guards (pause files, hold.json, wait.json, host_storage.low, watchdog.safe_mode_until, canonical review proof, or GitHub required CI); the operator must pre-verify and pause pantheon-native-rollout manually.",
+      "scripts/sync-dev-root.sh invokes promote-supervisor-runtime.sh --promote without --evidence-path (lines 396-404) and does not reconcile rollout state files (wait.json, hold.json, last-verified.json).",
+      "Merging DEV-FIX-9315B819BB96AC88 does not auto-install ~/.local/share/pantheon-native-rollout/current; coordinator host installation and hold.json inspection/archival per docs/operations/native-rollout.md are required post-merge.",
+      "No automated rollout workflow exists for commits modifying promotion tooling (sync-dev-root.sh, promote-supervisor-runtime.sh, promote_supervisor_runtime.py); manual operator promotion remains required by design."
+    ]
+  },
+  "validation": {
+    "standalone_unittest": {
+      "command": "/usr/bin/python3 -B -m unittest discover -s scripts/native_rollout -p 'test_*.py' -v",
+      "exit_code": 0,
+      "summary": "Ran 34 tests in 2.088s - OK"
+    },
+    "pytest_rollout": {
+      "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/native_rollout/test_rollout.py",
+      "exit_code": 0,
+      "summary": "34 passed, 136 subtests passed in 3.64s"
+    },
+    "pytest_runtime_state_fence": {
+      "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/test_runtime_state.py -k PromotionFence",
+      "exit_code": 0,
+      "summary": "4 passed, 40 deselected, 4 subtests passed in 1.49s"
+    },
+    "diff_check": {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    "tested_blobs": {
+      "scripts/native_rollout/rollout.py": "d3b23c499df3d447219e9cbbef8715b1b7ba71e1",
+      "scripts/native_rollout/test_rollout.py": "eef9c01c3e42af81f28026928724cc4011912c1e"
+    }
+  },
+  "residual_findings": [
+    "scripts/sync-dev-root.sh::materialize_integration_runtime cannot fetch an exact 40-hex SYNC_REF=<sha> unless integration-runtimes/pantheon/<sha> is pre-materialized (passes raw SHA as refs/heads/<sha>); separate follow-up or manual pre-materialization required when promoting PR #9502.",
+    "Post-merge coordinator host installation of scripts/native_rollout/ into ~/.local/share/pantheon-native-rollout/releases/<rev>/ and hold.json archival remain outside this task's scope per docs/operations/native-rollout.md."
+  ]
+}
