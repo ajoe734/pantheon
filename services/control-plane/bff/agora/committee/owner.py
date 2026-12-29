@@ -944,7 +944,10 @@ def project_meeting(
         **{
             k: v
             for k, v in merged.items()
-            if k not in {"case_file", "case_file_items", "pre_read", "rounds", "synthesis", "rejected_positions"}
+            # Consultation's internal wait_state can arrive on either the list row or the detail.
+            if k not in {
+                "case_file", "case_file_items", "pre_read", "rounds", "synthesis", "rejected_positions", "wait_state",
+            }
         },
         "session_id": meeting_id,
         "meeting_id": meeting_id,
