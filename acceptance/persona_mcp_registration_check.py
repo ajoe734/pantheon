@@ -15,11 +15,29 @@ from typing import Any, Callable, Mapping
 from urllib.error import HTTPError
 
 from integrations.openclaw.persona_agent_sync import (
+    GOVERNED_MCP_BROKER_REF_FIELDS,
+    GOVERNED_MCP_BROKER_REF_STATES,
     GOVERNED_MCP_SERVERS,
     GOVERNED_MCP_SHAPES,
-    MCP_BROKER_REFS,
+    governed_mcp_broker_ref_issues,
     governed_mcp_shape_mismatches,
 )
+
+_BROKER_REF_FIELD_CODES = frozenset(field for field, _ in GOVERNED_MCP_BROKER_REF_FIELDS)
+
+
+def _format_broker_ref_issues(raw: Any) -> str:
+    if not isinstance(raw, Mapping) or not raw:
+        return ""
+    for key, value in raw.items():
+        if (not isinstance(key, str) or key not in _BROKER_REF_FIELD_CODES
+                or not isinstance(value, str) or value not in GOVERNED_MCP_BROKER_REF_STATES):
+            return ""
+    return ",".join(
+        f"{field}={raw[field]}"
+        for field, _ in GOVERNED_MCP_BROKER_REF_FIELDS
+        if field in raw
+    )
 
 # Treat even the authenticated adapter response as untrusted diagnostic input.
 _READBACK_REASONS = frozenset({
@@ -58,6 +76,10 @@ def _http_error_detail(exc: HTTPError) -> str:
         if (isinstance(server_id, str) and server_id in GOVERNED_MCP_SERVERS
                 and isinstance(shape, str) and shape in GOVERNED_MCP_SHAPES):
             detail += f":{server_id}:{shape}"
+            if shape == "broker_refs":
+                ref_detail = _format_broker_ref_issues(payload.get("broker_ref_issues"))
+                if ref_detail:
+                    detail += f":{ref_detail}"
     return detail
 
 
@@ -76,8 +98,10 @@ def entry_failures(server_id: str, entry: Any) -> list[str]:
     if not isinstance(env, Mapping):
         return [*out, f"{server_id}:env_not_object"]
     # Registration proof is stricter than reconcile safety: references and activation are required.
-    if not MCP_BROKER_REFS.items() <= env.items():
-        out.append(f"{server_id}:invalid_broker_refs")
+    ref_issues = governed_mcp_broker_ref_issues(env, require_both=True)
+    if ref_issues:
+        ref_detail = _format_broker_ref_issues(ref_issues)
+        out.append(f"{server_id}:invalid_broker_refs:{ref_detail}" if ref_detail else f"{server_id}:invalid_broker_refs")
     spec = GOVERNED_MCP_SERVERS[server_id]
     if (mismatches & {"env_keys", "env_flag_values"} or spec["owner_approval_env"] not in env
             or not set(env).intersection(spec["activation_envs"])):
