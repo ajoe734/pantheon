@@ -3056,6 +3056,23 @@ class RuntimeSummaryProjectionStore:
             )
             return list(summary_bindings), False, {}, {}
 
+    @staticmethod
+    def _replay_pool_risk(events: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """What this writer holds after the verified events alone, in a store that persists nothing."""
+        key = _summary_key(events[0]) if events else None
+        if key is None:
+            return None
+        scratch = RuntimeSummaryProjectionStore()
+        # Ladder transitions were already reported by the live projection; a replay reports none.
+        scratch._summaries[key] = {_pool_risk_snapshot.LADDER_TRANSITION_KEY: {"as_of": "9999-12-31"}}
+        try:
+            for event in events:
+                scratch.project_event(_clone_json_value(event))
+        except Exception as exc:  # noqa: BLE001 - an unprovable replay keeps the refusals
+            log.warning("pool risk ladder account replay failed: %s", type(exc).__name__)
+            return None
+        return scratch._summaries.get(key)
+
     def backfill_pool_risk_ladder_history(
         self,
         binding_events_reader: Any,
@@ -3097,8 +3114,14 @@ class RuntimeSummaryProjectionStore:
                 stats["skipped"] += 1
                 continue
             ordered_bindings = _pool_risk_snapshot.known_summary_bindings_ordered(snapshot, pool_id)
-            if not _pool_risk_snapshot.needs_ladder_history_backfill(
+            needed = _pool_risk_snapshot.needs_ladder_history_backfill(
                 snapshot, required_bindings=ordered_bindings
+            )
+            # A verified summary that still refuses account reads is retried only for an
+            # inventory that may prove them; without one it is left untouched.
+            if not needed and not (
+                callable(expected_event_inventory)
+                and _pool_risk_snapshot.has_unproven_account_reads(snapshot)
             ):
                 stats["skipped"] += 1
                 continue
@@ -3126,6 +3149,7 @@ class RuntimeSummaryProjectionStore:
                 )
             in_bounds = 1 <= len(binding_ids) <= _pool_risk_snapshot._MAX_TRACKED_BINDINGS
             expected_event_bindings: Optional[dict[str, str]] = None
+            covered_through: Any = None
             result = None
             if has_reader and in_bounds:
                 if lineage_verified and callable(expected_event_inventory):
@@ -3152,6 +3176,10 @@ class RuntimeSummaryProjectionStore:
                         and set(raw_expected.values()) == set(binding_ids)
                     ):
                         expected_event_bindings = dict(raw_expected)
+                        covered_through = getattr(raw_expected, "account_reads_covered_through", None)
+                if not needed and covered_through is None:
+                    stats["skipped"] += 1
+                    continue
                 try:
                     result = ladder_reader(
                         list(binding_ids),
@@ -3196,6 +3224,11 @@ class RuntimeSummaryProjectionStore:
                     if validated_retained is not None:
                         replay_events = validated_retained
                         mode = "retained_only"
+            replayed = (
+                self._replay_pool_risk(replay_events)
+                if verified_complete and covered_through is not None
+                else None
+            )
             with self._lock:
                 live = self._summaries.get(summary_key)
                 if (
@@ -3229,6 +3262,12 @@ class RuntimeSummaryProjectionStore:
                 )
                 if verified_complete and not effective_verified:
                     mode = "retained_only"
+                accounts_covered = effective_verified and replayed is not None and (
+                    _pool_risk_snapshot.replay_proves_account_reads(live, replayed, covered_through)
+                )
+                if not needed and not accounts_covered:
+                    stats["skipped"] += 1
+                    continue
                 updated = _clone_json_value(live)
                 try:
                     _pool_risk_snapshot.record_replayed_ladder_events(
@@ -3240,6 +3279,8 @@ class RuntimeSummaryProjectionStore:
                         binding_effective_days=binding_effective_days,
                         binding_effective_ats=binding_effective_ats,
                     )
+                    if accounts_covered:
+                        _pool_risk_snapshot.adopt_proven_replay(updated, replayed)
                 except Exception as exc:  # noqa: BLE001 - one pool never stops the others' backfill
                     log.warning("pool risk ladder replay failed for %s: %s", runtime_id, exc)
                     updated = _clone_json_value(live)

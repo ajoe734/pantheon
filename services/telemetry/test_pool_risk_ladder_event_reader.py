@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -11,8 +12,12 @@ import asyncpg
 import pytest
 
 from scripts.disposable_container import PostgresUnavailable, postgres_container
+from services.telemetry import main
+from services.telemetry import pool_risk_snapshot as prs
+from services.telemetry import test_pool_risk_snapshot as snap
 from services.telemetry import test_runtime_summary_facts_without_recompute as replay
 from services.telemetry.ingest_svc import build_postgres_event_reader
+from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
 from services.telemetry.test_pool_risk_snapshot import _idle_state_snapshot, valuation
 
 
@@ -262,3 +267,170 @@ def test_missing_or_unbounded_scope_fails_before_sql(fake_reader):
     ):
         assert not read(**dict(scope, **bad))["complete"]
     factory.assert_not_called()
+
+
+def _upgrade_case(tmp_path, index, idle, *, heartbeat=True):
+    """The R34 history as the real b9495a9d writer stores it, plus its account-bearing heartbeat."""
+    events = snap._hosted_shaped_history(index, idle, fill_count=0)
+    for event in events:
+        event["metadata"]["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+    if heartbeat:
+        last = events[-1]
+        facts = last["metadata"].get("account_facts") or dict(
+            initial_cash=100000.0, cash=99000.0, fill_count=1, ledger_revision=1)
+        beat = dict(last, event_id="account-hb", event_type="heartbeat", metrics={},
+                    created_at=last["created_at"].replace("T06:", "T07:"),
+                    metadata={"runtime_binding_id": last["binding_id"], "account_facts": facts})
+        events.append(beat)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    return events, path
+
+
+def _load_inventory(path, events, inventory, through):
+    """The production startup loader, reading the inventory file it is configured with."""
+    entry = dict(
+        _scope(events), expected_event_bindings={e["event_id"]: e["binding_id"] for e in inventory})
+    if through is not None:
+        entry["account_reads_covered_through"] = through
+    file = path.with_name("inventory.json")
+    file.write_text(json.dumps({"inventories": [entry]}), encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH", str(file))
+        return main._load_pool_risk_ladder_event_inventory()
+
+
+def _upgrade(path, events, source, inventory, through):
+    """One startup against the real reader and loader; returns the served summary."""
+    lookup = None if inventory is None else _load_inventory(path, events, inventory, through)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.backfill_pool_risk_ladder_history(
+        source,
+        binding_store=snap._r8_catalog(
+            events[0]["runtime_id"], events, pool=events[0]["capital_pool_id"]),
+        expected_event_inventory=lookup,
+    )
+    served = store.get(events[0]["runtime_id"], tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+def _fresh(tmp_path, events):
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for event in events:
+        store.project_event(copy.deepcopy(event))
+    served = store.get(events[0]["runtime_id"], tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+_RISK_KEYS = ("as_of", "equity", "cash", "peak_equity", "drawdown_pct", "drawdown_limit",
+              "drawdown_utilisation", "ladder_state")
+
+
+def _risk(served):
+    return (
+        [[row.get(key) for key in _RISK_KEYS] for row in served["pool_risk_snapshots"]],
+        [[obs.get(key) for key in ("date", "drawdown", "drawdown_limit")]
+         for obs in served["pool_observations"]],
+        served["pool_drawdown_ladder_history"]["history_complete"],
+    )
+
+
+def _through(events):
+    return max(e["created_at"] for e in events)
+
+
+def _assert_probes(monkeypatch, served, fresh, events, *, passes):
+    day = date.fromisoformat(fresh["pool_risk_snapshots"][-1]["as_of"])
+    pool_policy = snap._pool_health_module()
+
+    def health(summary):
+        return pool_policy.pool_health([], {}, summary["pool_observations"], pool_policy.load_policy())
+
+    checks = [c for c in (snap._load_daily_check(), snap._load_parent_acceptance_check()) if c]
+    for check in checks:
+        report, code = snap._run_daily_main(monkeypatch, check, served, health(served), day)
+        assert (code == 0) is passes, report
+    if passes:
+        assert health(served) == health(fresh)
+
+
+@pytest.mark.parametrize("index", range(3))
+@pytest.mark.parametrize("idle", [True, False])
+def test_r34_proven_inventory_upgrade_matches_fresh_replay(
+    postgres, tmp_path, monkeypatch, index, idle,
+):
+    events, path = _upgrade_case(tmp_path, index, idle)
+    source = postgres(events)
+    fresh = _fresh(tmp_path, events)
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+        observations = served["pool_observations"][-20:]
+        assert served["pool_drawdown_ladder_history"]["history_complete"]
+        assert len(observations) == 20 and all(
+            o["drawdown_limit"] and o["drawdown"] is not None for o in observations)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+@pytest.mark.parametrize("missing", [
+    "inventory", "old_inventory", "stale_coverage", "purged_heartbeat", "purged_snapshot",
+])
+@pytest.mark.parametrize("idle", [True, False])
+def test_r34_unproven_account_reads_refuse_until_the_proof_is_supplied(
+    postgres, tmp_path, monkeypatch, idle, missing,
+):
+    events, path = _upgrade_case(tmp_path, 0, idle)
+    fresh = _fresh(tmp_path, events)
+    purged = {"purged_heartbeat": events[-1], "purged_snapshot": events[-3]}.get(missing)
+    source = postgres([e for e in events if e is not purged])
+    inventory, through = events, _through(events)
+    if missing == "inventory":
+        inventory = None
+    elif missing == "old_inventory":
+        # The #9448 scope: it omits the heartbeat that is no longer retained and declares nothing.
+        inventory, through = events[:-1], None
+        source = postgres(events[:-1])
+    elif missing == "stale_coverage":
+        through = events[-2]["created_at"]
+    for _ in range(2):
+        served = _upgrade(path, events, source, inventory, through)
+        assert all(r["drawdown_utilisation"] is None and r["peak_equity"] is None
+                   for r in served["pool_risk_snapshots"])
+    _assert_probes(monkeypatch, served, fresh, events, passes=False)
+
+    source = postgres(events)
+    served = _upgrade(path, events, source, events, _through(events))
+    assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+def test_r34_account_heartbeat_is_read_and_a_plain_one_is_not(postgres, tmp_path):
+    events, _ = _upgrade_case(tmp_path, 0, True)
+    plain = dict(events[-1], event_id="plain-hb", metadata={})
+    result = postgres([*events, plain]).pool_risk_ladder_events(**_scope(events))
+    assert result == {"complete": True, "events": events}
+
+
+@pytest.mark.parametrize("through", [5, "", "not-a-time", "2026-12-24T06:00:00", "2026-12-24T06:00:00." + "0" * 30 + "Z"])
+def test_r34_malformed_coverage_declaration_rejects_the_inventory(tmp_path, through):
+    events = _history(0, True)
+    assert _load_inventory(tmp_path / "s.json", events, events, through) is None
+
+
+@pytest.mark.parametrize("change,proven", [
+    ({}, True),
+    ({"last_heartbeat_at": "2026-12-24T08:00:00Z"}, False),
+    ({"binding_id": "rtb-other"}, False),
+    ({"_pool_risk_snapshot_rows": [{"pool_id": "pool-0", "as_of": "2026-01-02"}]}, False),
+    ({"_pool_risk_account_facts": {"fill_count": 2}}, False),
+])
+def test_r34_replay_must_account_for_everything_stored(change, proven):
+    replayed = {
+        "capital_pool_id": "pool-0", "binding_id": "rtb-a",
+        "_pool_risk_snapshot_rows": [{"pool_id": "pool-0", "as_of": "2026-12-24"}],
+        "_pool_risk_account_facts": {"fill_count": 1},
+    }
+    stored = {**replayed, "last_heartbeat_at": "2026-12-24T07:00:00Z", **change}
+    assert prs.replay_proves_account_reads(stored, replayed, "2026-12-24T07:00:00Z") is proven

@@ -3325,6 +3325,74 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
     return True
 
 
+# Every pool-risk field the writer derives from events; a proven replay replaces them together.
+_REPLAY_OWNED_KEYS = (
+    HOLIDAYS_KEY, POLICY_KEY, POLICY_RESOLVED_DAY_KEY, POLICY_OBSERVED_AT_KEY, POLICY_HISTORY_KEY,
+    POLICY_HISTORY_TRUNCATED_KEY, ACCOUNT_KEY, ACCOUNT_OBSERVED_AT_KEY, ACCOUNT_ORDER_KEY,
+    ACCOUNT_REVISION_FLOOR_KEY, ACCOUNT_JOURNAL_KEY, ACCOUNT_UNVERIFIED_KEY, PRECLOSE_READS_KEY,
+    PRECLOSE_CONFIRMED_KEY, UNBOUNDED_READS_KEY,
+)
+
+
+def has_unproven_account_reads(summary: Mapping[str, Any]) -> bool:
+    """True while something stored is refused for want of an account read, so proof is worth asking for."""
+    return bool(summary.get(UNSEEN_READ_KEY) or summary.get(ACCOUNT_UNVERIFIED_KEY)) or any(
+        row.get("measurement_unverified") for row in summary.get(ROWS_KEY) or []
+    )
+
+
+def replay_proves_account_reads(
+    stored: Mapping[str, Any], replayed: Mapping[str, Any], covered_through: Any
+) -> bool:
+    """True when a replay of the proven inventory accounts for everything the stored summary holds.
+
+    The inventory must reach every time the summary has seen, end on the same binding, and lose no
+    retained day or fill. Anything less leaves the older writer's refusals in place.
+    """
+    if _parse(covered_through) is None or replayed.get("pool_risk_snapshot_error"):
+        return False
+    book = stored.get("ledger_book")
+    seen = [stored.get(k) for k in ("last_heartbeat_at", "last_event_at", "_binding_latest_event_at")]
+    seen.append(book.get("event_time") if isinstance(book, Mapping) else None)
+    if any(at is not None and _ts_compare(at, covered_through) not in (-1, 0) for at in seen):
+        return False
+    pool_str = str(stored.get("capital_pool_id") or "").strip()
+
+    def days(summary: Mapping[str, Any]) -> set[str]:
+        return {str(r.get("as_of") or "") for r in summary.get(ROWS_KEY) or []
+                if str(r.get("pool_id") or "").strip() == pool_str}
+
+    def fills(summary: Mapping[str, Any]) -> int:
+        account = summary.get(ACCOUNT_KEY)
+        return (_ledger_count(account.get("fill_count")) or 0) if isinstance(account, Mapping) else 0
+
+    return (
+        _current_runtime_binding_id(stored) == _current_runtime_binding_id(replayed)
+        and days(stored) <= days(replayed)
+        and fills(stored) <= fills(replayed)
+    )
+
+
+def adopt_proven_replay(current: dict[str, Any], replayed: Mapping[str, Any]) -> None:
+    """Take the pool-risk state of a proven replay, ending the older writer's refusals.
+
+    Stored rows and marks are not judged again: an earlier unproven startup may have rewritten them.
+    """
+    pool_str = str(current.get("capital_pool_id") or "").strip()
+    others = [r for r in current.get(ROWS_KEY) or [] if str(r.get("pool_id") or "").strip() != pool_str]
+    current[ROWS_KEY] = others + [
+        dict(r) for r in replayed.get(ROWS_KEY) or [] if str(r.get("pool_id") or "").strip() == pool_str
+    ]
+    for key in _REPLAY_OWNED_KEYS:
+        if key in replayed:
+            current[key] = replayed[key]
+        else:
+            current.pop(key, None)
+    current.pop(UNSEEN_READ_KEY, None)
+    current[HEARTBEAT_SEEN_KEY] = _bounded_ladder_text(
+        str(current.get("last_heartbeat_event_id") or ""), _MAX_LADDER_BINDING_ID_BYTES) or ""
+
+
 def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
     if not isinstance(facts, Mapping):
         return None

@@ -230,6 +230,7 @@ import types
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -546,6 +547,12 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+class _LadderEventBindings(dict):
+    """event_id -> binding_id, with the instant the inventory's account reads are complete to."""
+
+    account_reads_covered_through: str | None = None
+
+
 def _load_pool_risk_ladder_event_inventory():
     """Load an optional read-only independent pre-retention event inventory.
 
@@ -575,7 +582,7 @@ def _load_pool_risk_ladder_event_inventory():
         entries = payload.get("inventories")
         if not isinstance(entries, list):
             return None
-        indexed: dict[tuple[str, str, str], tuple[set[str], dict[str, str]]] = {}
+        indexed: dict[tuple[str, str, str], tuple[set[str], dict[str, str], str | None]] = {}
         for entry in entries:
             if not isinstance(entry, dict):
                 return None
@@ -603,10 +610,19 @@ def _load_pool_risk_ladder_event_inventory():
                 return None
             if set(expected.values()) != binding_set:
                 return None
+            # Optional declaration, never inferred: the entry was taken before retention and lists
+            # every event carrying account_facts (heartbeats included) up to this instant.
+            through = entry.get("account_reads_covered_through")
+            if through is not None and (
+                not isinstance(through, str)
+                or len(through) > 40
+                or datetime.fromisoformat(through.replace("Z", "+00:00")).tzinfo is None
+            ):
+                return None
             scope = (tenant_id, runtime_id, capital_pool_id)
             if scope in indexed:
                 return None
-            indexed[scope] = (binding_set, dict(expected))
+            indexed[scope] = (binding_set, dict(expected), through)
     except (TypeError, ValueError, RecursionError) as exc:
         log.warning("pool risk ladder event inventory invalid structure: %s", exc)
         return None
@@ -621,10 +637,12 @@ def _load_pool_risk_ladder_event_inventory():
         item = indexed.get((tenant_id, runtime_id, capital_pool_id))
         if item is None:
             return None
-        expected_bindings, mapping = item
+        expected_bindings, mapping, through = item
         if set(binding_ids) != expected_bindings or len(binding_ids) != len(expected_bindings):
             return None
-        return dict(mapping)
+        result = _LadderEventBindings(mapping)
+        result.account_reads_covered_through = through
+        return result
 
     return _lookup
 

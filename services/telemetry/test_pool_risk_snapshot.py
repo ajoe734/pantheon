@@ -8810,3 +8810,57 @@ def test_round33_only_an_older_writer_leaves_a_gap(seen, rolled, refused):
         current[prs.HEARTBEAT_SEEN_KEY] = seen
     prs.note_unseen_reads(current)
     assert current.get(prs.UNSEEN_READ_KEY) == ("2026-12-09" if refused else None)
+
+
+class _CoveredInventory(dict):
+    """The loader's mapping shape: event bindings plus the declared account-read coverage."""
+
+    account_reads_covered_through = None
+
+
+def _r34_upgrade(tmp_path, seq, rt, first):
+    """Real b9495a9d persistence, an optional unproven startup, then two with account coverage."""
+    events = [e for e in seq if e in _r8_reader_events(seq) or "account_facts" in (e.get("metadata") or {})]
+    path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(path, seq)
+
+    def start(reader_ev, through):
+        mapping = _CoveredInventory({e["event_id"]: e["binding_id"] for e in reader_ev})
+        mapping.account_reads_covered_through = through
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.backfill_pool_risk_ladder_history(
+            _r8_reader(reader_ev), binding_store=_r8_catalog(rt, reader_ev),
+            expected_event_inventory=None if first == "none" and through is None else lambda **_k: mapping,
+        )
+        served = store.get(rt, tenant_id="tenant-dev")
+        store.close()
+        return served
+
+    if first:
+        start(_r8_reader_events(seq), None)
+    through = max((e["created_at"] for e in seq), key=prs._parse)
+    served = [start(events, through) for _ in range(2)]
+    assert served[0]["pool_risk_snapshots"] == served[1]["pool_risk_snapshots"]
+    return served[1]
+
+
+def _r34_assert_equals_fresh(tmp_path, seq, rt, first):
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    served = _r34_upgrade(tmp_path, seq, rt, first)
+    assert [_r31_values(r) for r in served["pool_risk_snapshots"]] == [
+        _r31_values(r) for r in fresh["pool_risk_snapshots"]]
+    assert _r15_health(served) == _r15_health(fresh)
+
+
+@pytest.mark.parametrize("first", ["", "old", "none"])
+@pytest.mark.parametrize("name", _R32_CASES)
+def test_r34_proven_account_reads_restore_the_replay_of_every_r32_case(tmp_path, name, first):
+    rt = f"rt-r34-{name}-{first}"
+    _r34_assert_equals_fresh(tmp_path, _r32_case(rt, name)[0], rt, first)
+
+
+@pytest.mark.parametrize("first", ["", "old", "none"])
+@pytest.mark.parametrize("seed", [30000, 30001, 30037, 30286])
+def test_r34_proven_account_reads_restore_the_replay_of_any_arrival_order(tmp_path, seed, first):
+    rt, _, seq = _r30_random_history(seed)
+    _r34_assert_equals_fresh(tmp_path, seq, rt, first)

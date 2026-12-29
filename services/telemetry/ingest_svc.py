@@ -1209,8 +1209,8 @@ def build_postgres_event_reader(
     async def _ladder_snapshot(
         binding_ids: list[str], identity: dict[str, str], expected: dict[str, str] | None,
     ) -> dict[str, Any]:
-        # Include legacy snapshots without facts and both valuation legs. Plain
-        # heartbeats carry no policy and cannot witness a retired binding.
+        # Include legacy snapshots without facts and both valuation legs. A heartbeat
+        # counts when it carries policy or account facts; a plain one witnesses nothing.
         # Probe the binding expression index and payload GIN for aliases.
         # An alias conflict must reach validation even if only one id matches.
         sql = f"""
@@ -1226,7 +1226,8 @@ def build_postgres_event_reader(
                            OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))
                            OR payload @> jsonb_build_object('metadata', jsonb_build_object('runtime_binding_id', bid)))
                       AND (event_type IN ('runtime_state_snapshot', 'pnl_snapshot', 'drawdown_snapshot')
-                           OR payload->'metadata' ? 'risk_policy_facts')
+                           OR payload->'metadata' ? 'risk_policy_facts'
+                           OR (event_type = 'heartbeat' AND payload->'metadata' ? 'account_facts'))
                     LIMIT 5001
                 ) probe LIMIT 5001
             )
@@ -1298,7 +1299,8 @@ def build_postgres_event_reader(
 
         Pass the summary's full current and retired binding set and, for a
         completeness claim, the independent pre-retention event_id -> binding_id
-        inventory of snapshots and policy-bearing events. Never derive that
+        inventory of snapshots, policy-bearing events and heartbeats carrying
+        account facts. Never derive that
         inventory from this reader. Retained-only reads can supply positive
         evidence but cannot establish absence or authorize warmup.
         """
