@@ -306,5 +306,21 @@
       "test_trading_pulse_monitoring_session_scope.py": "12 passed",
       "test_trading_pulse_snapshot_freshness.py": "10 passed"
     }
+  },
+  "review_round_17": {
+    "reviewed_head": "f72a7b35be3f20b9f6861ba1fa7c4a6d951c5a41",
+    "findings": [
+      "A paused book with no heartbeat on a degraded summary stayed available/current and was summed.",
+      "At a 90.5s heartbeat the Pulse valuation_status stayed current and the quarterly ledger fallback promoted degraded telemetry to fresh."
+    ],
+    "change": "The Pulse marks an expired-heartbeat valuation stale, and a market_input_stale paused row with no heartbeat on a degraded summary stale (open book excluded; proven flat book carried as stale). The quarterly row treats Telemetry's staleness block as expiry, keeps degraded_telemetry and cites the binding-checked summary instead of the ledger fallback.",
+    "controls": "Production list read, Pulse, and the quarterly route as viewer: flat and open, ended and active sessions, heartbeats 90s, 90.5s, 91s; summaries without binding fields cite no summary; paused flat and open books with no heartbeat.",
+    "limit": "An active-session row whose degraded summary never had a heartbeat is unchanged from the base: applying the rule there would add a new ranking exclusion for running rows.",
+    "tests_at_fix": {
+      "merged_dev": "75bd04a87d",
+      "persona league, trading pulse, ranking evidence composition": "376 passed",
+      "quarterly read latency, portfolio book contract, cross-page probe, ledger book, management cockpit, pnl_today, account lineage, trading performance ledger, pulse session scope and snapshot freshness": "410 passed, 4 subtests passed"
+    },
+    "hosted": "not checked"
   }
 }
