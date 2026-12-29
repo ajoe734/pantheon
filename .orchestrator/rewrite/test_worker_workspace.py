@@ -2268,11 +2268,12 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
     def _assert_exit_resume_refused(self, config, task, state, agent="Claude2"):
         before = self._full_snapshot()
         lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        archives = sorted(self.root.rglob("manifest.json"))
         (ok, error), _ = self._prepare(config, task, agent, state=state)
         self.assertFalse(ok, error)
         self.assertEqual(self._full_snapshot(), before)
         self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
-        self.assertFalse(list(self.root.rglob("manifest.json")))
+        self.assertEqual(sorted(self.root.rglob("manifest.json")), archives)
 
     def test_exited_owner_wip_is_preserved_then_resumed_once_per_content(self) -> None:
         config, task, state = self._exited_fixture()
@@ -2365,6 +2366,116 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         launches, record = self._run_process_queue(config, task, "Claude2", state=state)
         self.assertEqual(launches, [1], record)
         self.assertEqual(self._full_snapshot(), before)
+
+    def test_exit_resume_refuses_contradicting_branch_or_delivery_lease(self) -> None:
+        config, task, state = self._exited_fixture()
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        lease["branch"] = self.source_branch + "-v2"
+        self._assert_exit_resume_refused(config, task, state)
+        lease["branch"] = self.source_branch
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        # wip_resume names this event, but another run has since leased it.
+        state["queue"]["events"]["evt-1"].update(status="pending", lease_owner="run-9")
+        self._assert_exit_resume_refused(config, task, state)
+        # An exited record of some other run does not prove that run-9 exited.
+        state["workers"]["run-0"] = {
+            "task_id": self.task_id, "queue_event_id": "evt-1", "status": "failed",
+        }
+        self._assert_exit_resume_refused(config, task, state)
+
+    def _gitdir(self):
+        return Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+
+    def test_process_using_private_gitdir_is_a_live_writer(self) -> None:
+        config, task, state = self._exited_fixture()
+        with (self._gitdir() / "index").open("r+b") as handle:
+            holder = subprocess.Popen(["sleep", "30"], cwd=self.root, pass_fds=(handle.fileno(),))
+        try:
+            self._assert_exit_resume_refused(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_safety_refusal_never_falls_back_to_index_repair(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        # Only the index is behind: the ordinary refresh would repair this.
+        entry = self._git(self.worktree, "ls-tree", "HEAD^", "scoped_service.py").split()
+        self._git(self.worktree, "update-index", "--cacheinfo", f"{entry[0]},{entry[2]},scoped_service.py")
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.worktree)
+        try:
+            self._assert_exit_resume_refused(config, task, state)
+            launches, _ = self._run_process_queue(config, task, "Claude2", state=state)
+            self.assertEqual(launches, [])
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_hidden_changes_and_index_override_are_refused(self) -> None:
+        config, task, state = self._exited_fixture()
+        for flag in ("assume-unchanged", "skip-worktree"):
+            self._git(self.worktree, "update-index", f"--{flag}", "unrelated.py")
+            (self.worktree / "unrelated.py").write_text("hidden\n", encoding="utf-8")
+            self._assert_exit_resume_refused(config, task, state)
+            self._git(self.worktree, "update-index", f"--no-{flag}", "unrelated.py")
+            self._git(self.worktree, "checkout", "-q", "--", "unrelated.py")
+        other = str(self.root / "other-index")
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": other}):
+            self._git(self.worktree, "read-tree", "HEAD")
+            (ok, _), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok)
+        self.assertFalse(list(self.root.rglob("manifest.json")))
+
+    def _assert_change_after_archive_refused(self, mutate) -> None:
+        config, task, state = self._exited_fixture()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        real = worker_workspace._preserve_owner_wip
+
+        def preserve_then_mutate(*args):
+            preserved = real(*args)
+            mutate()
+            return preserved
+
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_mutate):
+            (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok)
+        self.assertIn("owner_wip_changed_before_lease", error)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def test_out_of_scope_change_after_archive_is_refused(self) -> None:
+        self._assert_change_after_archive_refused(
+            lambda: (self.worktree / "unrelated.py").write_text("late\n", encoding="utf-8")
+        )
+
+    def test_branch_switch_after_archive_is_refused(self) -> None:
+        self._assert_change_after_archive_refused(
+            lambda: self._git(self.worktree, "checkout", "-q", "-b", "wrong-branch")
+        )
+
+    def test_damaged_archive_is_rebuilt_or_refused(self) -> None:
+        config, task, state = self._exited_fixture()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        damaged = Path(lease["wip_resume"]["archive"])
+        (damaged / "diff-staged.patch").unlink()
+        with mock.patch.object(worker_workspace, "_archive_dirty_worktree", return_value=None):
+            self._assert_exit_resume_refused(config, task, state)
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        rebuilt = Path(state["worker_worktrees"]["leases"][self.task_id]["wip_resume"]["archive"])
+        self.assertNotEqual(rebuilt, damaged)
+        self.assertIn("return 'wip'", (rebuilt / "diff-staged.patch").read_text())
+
+    def test_wip_over_archive_budget_is_refused_before_copying(self) -> None:
+        config, task, state = self._exited_fixture()
+        for limit in ("archive_max_file_bytes", "archive_max_total_bytes"):
+            cleanup = {**config["worker_worktree_cleanup"], limit: 4}
+            self._assert_exit_resume_refused(
+                {**config, "worker_worktree_cleanup": cleanup}, task, state
+            )
 
     # -- real planner -> reservation -> process_queue reopen regression ------
 
