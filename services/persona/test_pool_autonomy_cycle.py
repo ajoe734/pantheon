@@ -1202,8 +1202,9 @@ def _demand_world(registry, clock, **env):
             return registry.transport(method, service, path, tenant, body)
 
         def reconcile_demands(self, persona, members):
-            return [{"demand_id": "d1", "status": "open", "tried_families": [], "missing_datasets": []},
-                    {"demand_id": "d2", "status": "open", "tried_families": [], "missing_datasets": []}]
+            return [{"demand_id": key, "status": "open", "tenant_id": persona["tenant_id"],
+                     "persona_id": persona["persona_id"], "tried_families": [], "missing_datasets": []}
+                    for key in ("d1", "d2")]
 
         def record_discovery(self, persona, demand_id, record):
             self.recorded.append((demand_id, record))
