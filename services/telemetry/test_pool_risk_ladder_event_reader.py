@@ -1243,3 +1243,86 @@ def test_r44_an_unlisted_late_write_is_not_assumed(postgres, tmp_path, monkeypat
     elif start == "retained":
         _upgrade(path, events, postgres(listed), None, None)
     _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed)
+
+
+def _r44_cases():
+    """Codex's #9452 @de35367f82 valued rows: ``(arrivals, omitted)``; omitted is empty when the list is complete."""
+    def base():
+        events, a = _r38_history(False)
+        x, b1, b2 = (_r38_again(a, at, name) for at, name in (("07:00", "x"), ("06:25", "b1"), ("06:40", "b2")))
+        _no_limit(x)
+        _v4(b1)
+        _v4(b2)
+        return events, a, x, b1, b2
+
+    def put(events, a, day):
+        at = events.index(a)
+        return events[:at] + day + events[at + 1:]
+
+    def flat_then_valued():
+        events, a, x, _, _ = base()
+        a4 = copy.deepcopy(a)
+        _v4(a4)
+        flat = copy.deepcopy(next(e for e in _r38_history(True)[0] if e["created_at"].startswith("2026-12-18")))
+        flat.update(event_id="y", created_at="2026-12-18T05:31:00Z")
+        return put(events, a, [x, a4, flat]), [x]
+
+    def valued_then_valued():
+        events, a, x, b1, b2 = base()
+        return put(events, a, [a, x, b1, b2]), [x]
+
+    def current_digest(gross_limit):
+        def case():
+            events, a, x, b1, b2 = base()
+            a2, b0 = _r38_again(a, "06:10", "a2"), _r38_again(b1, "06:50", "b0")
+            b0["metadata"]["risk_policy_facts"]["gross_limit"] = gross_limit
+            return put(events, a, [x, b1, b2, a, a2, b0]), [x, b0]
+        return case
+
+    return {
+        "flat_then_valued": flat_then_valued,
+        "valued_then_valued": valued_then_valued,
+        "current_digest_no_gross_limit": current_digest(None),
+        "current_digest_other_gross_limit": current_digest(1.5),
+    }
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", sorted(_r44_cases()))
+def test_r44_one_order_explains_a_valued_row_and_the_row_it_replaced(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    arrivals, omitted = _r44_cases()[case]()
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    listed = [e for e in events if e not in omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(listed), None, None)
+    # The day's last read states no limit, so the fresh replay is refused by both probes too.
+    _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", sorted(_r44_cases()))
+def test_r44_a_valued_day_without_the_unlisted_write_is_accepted(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    """The same arrivals where the omitted writes never happened: the list is complete."""
+    arrivals, omitted = _r44_cases()[case]()
+    arrivals = [e for e in arrivals if e not in omitted]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(events), None, None)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[::-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)

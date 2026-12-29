@@ -2560,8 +2560,12 @@ def _legacy_value(row: Optional[tuple[Any, ...]], day: date, base: str, observed
     elif row is not None:
         fields = row[1]
         stated = isinstance(fields, tuple)
+        limits = fields[4:6] if stated else (None, None)
         held = [{
             "as_of": day.isoformat(), "pool_id": "pool", "_rank": 1, "revision": 0,
+            # A merged valuation takes the flat row's policy reasons into its digest.
+            "nulls_base": {key: reason for key, reason, limit in zip(_POLICY_NULL_KEYS, (
+                "policy_gross_limit_missing", "policy_drawdown_risk_off_missing"), limits) if limit is None},
             "policy_ref": dict(zip(("risk_policy_id", "risk_policy_version", "risk_policy_digest", "basis"), fields))
             if stated else {"unavailable_reason": fields or "risk_policy_facts_missing"},
             **({"gross_limit": fields[4], "drawdown_limit": fields[5], "drawdown_warn_limit": fields[6]}
@@ -3675,12 +3679,25 @@ def _flat_row_digests(
     }
 
 
+def _replaced_row_digests(row: Mapping[str, Any], replaced: Optional[tuple[Any, ...]]) -> set[Optional[str]]:
+    """The ``previous_digest`` the older writer could have kept on ``row`` after replacing ``replaced``."""
+    if replaced is None:
+        return {None}
+    owner = {key: row.get(key) for key in ("pool_id", "persona_capital_binding_id")}
+    if replaced[0] == "valued":
+        return {_digest({**json.loads(replaced[1]), **owner})}
+    flat = _base_row(date.fromisoformat(str(row.get("as_of"))), {"mark_refs": []}, {"position_facts": []},
+                     owner["pool_id"], owner["persona_capital_binding_id"], "", "")
+    return _flat_row_digests(flat, *replaced)
+
+
 def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tuple[bool, bool]]:
     """Ask whether the older writer could have left a row, given these events in any arrival order.
 
     The returned function gives ``(exact, unexplained)``: ``exact`` when some order ends on the row's
-    amounts, policy (a missing limit included) and revision; ``unexplained`` when the row has more writes
-    than any order gives it, or the orders are too many to search and none tried leaves it.
+    amounts, policy (a missing limit included) and revision, and for a valued row on both its digests;
+    ``unexplained`` when no order leaves a valued row, when a flat row has more writes than any order gives
+    it or replaced another row, or when the orders are too many to search and none tried leaves it.
     """
     end_states = _legacy_row_revisions(events)[2]
 
@@ -3693,7 +3710,8 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
                 continue
             if rank == 2:
                 valued = json.loads(row[1])
-                ends.add((tuple(valued.get(k) for k in _CLOSING_FACT_KEYS), _policy_claim(valued), revision))
+                ends.add((tuple(valued.get(k) for k in _CLOSING_FACT_KEYS), _policy_claim(valued), revision,
+                          row[1], replaced))
             else:
                 pair, fields = row
                 policy = (*fields[:3], fields[5], fields[6]) if isinstance(fields, tuple) else None
@@ -3715,10 +3733,21 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
             memo[(day, rank)] = reached(day, rank)
         states, complete = memo[(day, rank)]
         revision = _ledger_count(claim.get("revision")) or 1
+        # The quarantine rewrite replaces the digests, so the claim kept before it speaks for them.
+        written, replaced = (claim[k] if k in claim else row.get(k) for k in ("digest", "previous_digest"))
+        if rank == 2:
+            # One order has to explain everything stored: these facts, this write and the row it replaced.
+            owner = {key: row.get(key) for key in ("pool_id", "persona_capital_binding_id")}
+            exact = any(
+                state[:3] == (facts, _policy_claim(claim), revision)
+                and written == _digest({**json.loads(state[3]), **owner})
+                and replaced in _replaced_row_digests(row, state[4])
+                for state in states
+            )
+            return exact, not exact
         if rank == 1:
             # A replaced row left its digest behind: the arrival order must also have replaced that row.
             target = (facts, _policy_claim(claim), revision)
-            written, replaced = (claim[k] if k in claim else row.get(k) for k in ("digest", "previous_digest"))
             matching = [state for state in states if state[:3] == target]
             # Only states that rebuild the stored row itself can speak about the one it replaced.
             rebuilt = [state for state in matching if written in _flat_row_digests(row, facts, state[3])]
@@ -3734,11 +3763,8 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
             return True, False
         if not complete:
             return False, True
-        # One end state must explain the amounts, the policy and the revision together. Only same-day events
-        # write a valued row, so one that no order leaves cannot have more writes than any order either.
+        # One end state must explain the amounts, the policy and the revision together.
         counts = [n for f, p, n in states if f == facts and p == _policy_claim(claim)]
-        if not counts and rank == 2:
-            counts = [n for _, _, n in states]
         return False, bool(counts) and revision > max(counts)
 
     return verdict
