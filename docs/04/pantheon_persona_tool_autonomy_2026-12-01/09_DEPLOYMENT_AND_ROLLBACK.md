@@ -23,3 +23,64 @@
 以實測的「每日工作 Persona 數 N、每人輪數 R、每輪實際 attempts A、每筆序列化 bytes B」估算新增紀錄 N×R×A 及每日 bytes N×R×A×B。大型輸出按 artifact 引用儲存，對 artifact 另量測分布。每個新增 writer 均須填列實際規模、峰值、上限、retention、負責清理者、刪除條件與 hosted 空間回讀，依倉庫規範加入既有清冊。OSS-A 的 cadence、保留上限與 Actions artifact 預算見工作單。
 
 回滾演練包含既有未帶新欄位的資料、已核准但尚未套用的 request、已撤權的舊 session、晚到的子工作、讀取歷史研究所需的舊 schema。遇未知 schema 或版本時停止寫入；保留原始收據以便重播。回復發行版本、更新權限與清除資料由各自 owner 依序執行。
+
+## Dev 受管 MCP 歷史回滾遮罩一次性既有 Owner 復原與撤回
+
+本節僅針對已驗證的單一歷史回滾缺陷（`FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228`）：`52153219426` 部署 `#9425`（`5315764898`）失敗並回復至僅管理兩項且使用 CLI `config get` 的舊版 `1c0f69fc9c` 時，舊版把新增的第三項 `pantheon-research-worker-gateway-mcp` 視為外部項目，並依歷史 Compose 鍵型（Adapter 僅有 `PERSONA_TOOL_BROKER_TOKEN`、無 `PERSONA_TOOL_BROKER_URL`）將 CLI 輸出的 `"__OPENCLAW_REDACTED__"` 寫回 `openclaw.json` 的 `env.PERSONA_TOOL_BROKER_TOKEN`。可重現隔離回歸位於 `services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py`（釘選 `ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c`、無網路、純虛構資料）；證據見 `docs/deployment/evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5/evidence.json`。
+
+### 適用邊界與硬性禁令
+
+- 本程序**不是**通用修復規則，也不授權略過 `checked_mcp_servers`、放寬自動 `ensure_governed_mcp_servers` 對遮罩或未知登錄的拒絕、或追認任意 redacted 形狀。
+- 僅限既有 `openclaw-gateway-adapter` owner 在單次覆核全部條件成立時執行；不新增服務、常駐腳本、排程或 API。
+- 不觸及任何真實憑證值、不複製或輸出原始 `openclaw.json` / sidecar 內容、不變更 Governance grant / profile revision / 試點狀態，也不代表模型自然取用通過。
+- 本文件本身不構成對 hosted dev 執行寫入的授權；實際處置須由原 owner 於另行確認後執行。
+
+### 前置覆核（缺一不可）
+
+1. **無並行發版**：確認無執行中的 `nonprod-deploy.yml`，並以既有 `scripts/dev_environment_lease.py` 核對 dev 環境無其他持有者。
+2. **鎖定同版與程式摘要**：記錄並固定當前 hosted release pair（`frontend`、`backend`、`pair`），並在既有 `openclaw-gateway-adapter` 容器內確認部署中的 `services/openclaw-gateway-adapter/main.py` 與 `integrations/openclaw/persona_agent_sync.py` SHA-256 與預期版本一致。
+3. **來源與稽核連續性**：核對 Gateway `config-io` 稽核 metadata（僅時間、類別、位元組差與相鄰雜湊連續性），確認自 `2026-12-27T18:59:18Z`（`+813` bytes）與 `2026-12-27T19:55:30Z`（`-297` bytes）後，無任何其他來源不明的 `mcp.servers` 寫入。
+4. **唯讀預檢（僅回傳布林、計數、固定標籤與 SHA-256）**：
+   - `openclaw.json` 為純 JSON 物件，且根層、`mcp`、`mcp.servers`、`agents` 皆不含 `$include`。
+   - 計算並保存 canonical `pre_servers_sha256` 與 `pre_agents_sha256`（`json.dumps(..., sort_keys=True, separators=(",", ":"))`）。
+   - `governed_mcp_activation(env)` 三項受管 server 全為 `True`。
+   - `set(servers) == set(GOVERNED_MCP_SERVERS)`（無額外／缺少項目）。
+   - 兩個舊項（`pantheon-market-data-mcp`、`pantheon-research-authority-mcp`）與 `build_governed_mcp_server_entry(sid, env)` 扣除 `MCP_BROKER_REFS` 後逐鍵完全相等，且 `governed_mcp_shape_mismatches == []`。
+   - `pantheon-research-worker-gateway-mcp` 的 `governed_mcp_shape_mismatches` 嚴格等於 `["broker_refs"]`，且其完整物件與 `build_governed_mcp_server_entry` 相比，**唯一差異**為 `env.PERSONA_TOOL_BROKER_TOKEN == "__OPENCLAW_REDACTED__"`（`PERSONA_TOOL_BROKER_URL_SECRET` 必須仍為 `"${PERSONA_TOOL_BROKER_URL}"`）。
+   - `deny_all_agent_violations(agents) == []`。
+
+### 鎖內單次既有 Owner 復原步驟
+
+在既有 `openclaw-gateway-adapter` 容器內，於既有共享鎖 `with agent_registry_lock():` 保護下執行：
+
+1. **鎖內重讀與並行 CAS 覆核**：重新讀取原始 `openclaw.json` 與目前 release pair，確認 `pre_servers_sha256`、`pre_agents_sha256`、release pair、完整三項結構、啟用政策與 `deny_all_agent_violations == []` 仍完全相符；任一不符立即中止且零寫入。
+2. **記憶體快照**：僅於記憶體深拷貝 `previous_servers = copy.deepcopy(servers)`，供失敗回復使用，不寫入磁碟或日誌。
+3. **單欄暫存還原**：建立 `staged_servers = copy.deepcopy(servers)`，**僅**將 `staged_servers["pantheon-research-worker-gateway-mcp"]["env"]["PERSONA_TOOL_BROKER_TOKEN"]` 設回未展開引用 `"${PERSONA_TOOL_BROKER_TOKEN}"`，兩舊項維持原 flags-only 狀態。
+4. **釘選 CLI 原子寫回**：執行 `openclaw config set mcp.servers <canonical staged_json> --strict-json --replace`。若 exit code 非 0，重驗原始 `mcp.servers` SHA-256 仍等於 `pre_servers_sha256` 並回報 `recovery_write_failed`（無須回復）。
+5. **暫存 readback 驗證**：立即重讀原始 `openclaw.json`，確認 `mcp.servers == staged_servers` 且 `checked_mcp_servers` 通過；否則執行下方「執行中失敗回復」並回報 `recovery_stage_readback_mismatch`。
+6. **正式 Owner Reconcile**：在同一個 re-entrant `agent_registry_lock()` 內呼叫**未修改的既有** `ensure_governed_mcp_servers(_gateway_state_agent_runner, env=env)`，將兩個 flags-only 舊項升級補齊雙引用並完成既有 readback 與 deny-all 驗證。若拋出任何例外，執行「執行中失敗回復」並回報 `post_recovery_reconcile_failed`。
+7. **後驗不變式**：確認三項在原始 `openclaw.json` 與 `build_governed_mcp_server_entry(sid, env)` 完全相等、`agents.list` SHA-256 仍等於 `pre_agents_sha256`、`deny_all_agent_violations == []`、既有 grants／governance sidecar 未變、且 release pair 未變；任一不符執行「執行中失敗回復」並回報 `post_recovery_invariant_violation`。
+8. **完成後唯讀對帳**：
+   - 再執行一次正常 `ensure_governed_mcp_servers`，確認冪等（0 次寫入、`registered == []`、`removed == []`、`unchanged` 含全部三項）。
+   - 呼叫 `GET /api/openclaw-adapter/agents/mcp/governed-servers`，確認 HTTP 200、`desired_active` 三項全 `true`、`registered` 三項與預期一致、`deny_all_violations == []`。
+   - 執行 `openclaw config validate` 確認 exit code 0。
+   - 確認輸出僅含布林、計數、固定類別標籤與雜湊，無任何憑證值。
+
+### 拒絕條件（0 寫入，交原 Owner 處置）
+
+下列任一條件成立時，**不得覆寫** `mcp.servers`，必須保留現場並以固定標籤交由原 owner 處置：
+
+- 來源未核實（`provenance_unverified`）或部署程式摘要不符（`code_digests_unverified`）。
+- release pair 變動（`release_pair_mismatch`）或鎖內重讀發現並行修改（`concurrent_config_change`）。
+- `mcp.servers` 含額外或缺少 server（`governed_set_mismatch`）。
+- 任一受管項存在額外頂層鍵如 `cwd`、額外 `env` 鍵、command 或 args 差異（`legacy_entry_mismatch` / `worker_shape_mismatch`）。
+- 非預期遮罩或引用錯誤：worker URL 與 token **同時**遮罩（counterfactual）、僅 URL 遮罩、token 被展開為實體值、token 被替換為其他 `${...}` 引用、或另兩舊項出現遮罩／引用差異。
+- 啟用政策非三項全開（`activation_policy_mismatch`）或 flags 與啟用開關不符。
+- 存在任何會診／deny-all 違規（`deny_all_violation_present`）。
+- 原始 `openclaw.json` 含 `$include`、不可讀或非物件（`raw_config_unavailable`）。
+
+### 失敗回復、安全撤回與跨版降版防呆
+
+- **執行中失敗回復**：在同一個 `agent_registry_lock()` 內以 `openclaw config set mcp.servers <canonical previous_servers> --strict-json --replace` 寫回步驟 2 的 `previous_servers`，立即重讀原始 `openclaw.json` 並驗證 `mcp.servers` SHA-256 等於 `pre_servers_sha256`（`rolled_back=True`）。若回復寫入或 readback 驗證失敗，明確回報 `rollback_failed`，保持自動 reconcile 與 readback HTTP 503 fail-closed 狀態，交由原 owner 處置。
+- **復原後安全撤回**：如需撤回 worker MCP 登錄，只需將 `PERSONA_RESEARCH_WORKER_MCP_ENABLED=false`（或關閉主開關 `PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED=false`）並執行正常 `ensure_governed_mcp_servers`；僅停用項目會被移除，其餘受管項保留完整未展開引用。
+- **跨版降版防呆**：未來若必須回滾到僅辨認較少受管 server、或仍使用 CLI `openclaw config get` 讀取的舊版 adapter，**必須先在具備 raw read 的新版上**停用新增 server 並經 readback 確認移除後，再執行降版，避免舊版把新 server 誤判為外部項並寫回 CLI 遮罩。

@@ -1,0 +1,115 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
+  "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "register_class": "RC2",
+  "base": "25a7571191d02cd8e22b711d2074089319c66560",
+  "delivery_state": "ready_for_review",
+  "hosted_mutation_performed": false,
+  "input_evidence": {
+    "rollback_lab": {
+      "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-rollback-20261229T122156Z.json",
+      "sha256": "acccb3514feebb3f37bd04b7f023a5659445cf8d39bf6b8c28ace78d8e918c0f"
+    },
+    "shape_readback": {
+      "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-shape-20261229T123404Z.json",
+      "sha256": "bbf80741df2548fc5918eeeaf80823fa94bc9f36526d7e0f033da1fdbda8cac2"
+    }
+  },
+  "pinned_runtime": {
+    "openclaw_image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "isolation": "docker --network none --rm with throwaway container; fictional uuid/invalid broker env only; zero host mounts or real credentials",
+    "source_digests_verified_against_544f6ac57775": {
+      "services/openclaw-gateway-adapter/main.py": "ddfdd34398fbc5f901ab6efb90ee0c55c658ff5a6c38d525729486a28562de1a",
+      "integrations/openclaw/persona_agent_sync.py": "37bb3e0b796ad54490c5e0060192966f22cc1794661e4007bf8ebdbd5b58aa71",
+      "diff_from_544f6ac57775": "empty"
+    }
+  },
+  "historical_provenance": {
+    "legacy_two_server_commit": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
+    "worker_registration_pr_9425_commit": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
+    "next_release_pr_9441_commit": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
+    "failed_deploy_run": 52153219426,
+    "audit_writes": {
+      "upgrade_utc": "2026-12-27T18:59:18.615Z",
+      "upgrade_delta_bytes": 813,
+      "rollback_utc": "2026-12-27T19:55:30.472Z",
+      "rollback_delta_bytes": -297
+    }
+  },
+  "reproduction_and_recovery": {
+    "test_file": "services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+    "runbook": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/09_DEPLOYMENT_AND_ROLLBACK.md",
+    "reproduced_byte_deltas": {
+      "upgrade_from_two_flags_only_to_three_full": 813,
+      "rollback_token_only_env_redacts_worker_token": -297,
+      "counterfactual_both_env_keys_redact_both_refs": -302
+    },
+    "automatic_reconcile_changed": false,
+    "checked_mcp_servers_relaxed": false,
+    "recovery_method": "Under existing agent_registry_lock(), CAS re-verify raw mcp.servers/agents.list SHA-256, release pair, provenance, code digests, 3-server active policy, exact 3-entry shape (2 flags-only + worker differing only in PERSONA_TOOL_BROKER_TOKEN=__OPENCLAW_REDACTED__), and 0 deny-all violations; stage single-field restore of ${PERSONA_TOOL_BROKER_TOKEN} via pinned openclaw config set --strict-json --replace; verify raw readback; invoke unmodified ensure_governed_mcp_servers; verify idempotency (0 writes), HTTP 200 readback, openclaw config validate, and unchanged agents.list/sidecar; rollback to in-memory previous_servers on any post-stage failure.",
+    "refusal_cases_verified": 19,
+    "refusal_labels": [
+      "provenance_unverified",
+      "code_digests_unverified",
+      "release_pair_mismatch",
+      "concurrent_config_change",
+      "governed_set_mismatch",
+      "worker_shape_mismatch",
+      "legacy_entry_mismatch",
+      "activation_policy_mismatch",
+      "deny_all_violation_present",
+      "raw_config_unavailable"
+    ]
+  },
+  "validation": {
+    "baseline_real_openclaw": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "result": "2 passed in 192.00s (0 skipped)",
+      "exit_code": 0
+    },
+    "adjacent_mcp_and_adapter": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py -k \"governed_mcp or mcp_servers or readback\"",
+      "result": "61 passed, 144 deselected, 9 warnings in 25.85s",
+      "exit_code": 0
+    },
+    "compose_contract_and_sync": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_persona_tool_mcp_runtime_compose_contract.py integrations/openclaw/test_persona_agent_sync.py",
+      "result": "81 passed in 13.92s",
+      "exit_code": 0
+    },
+    "persona_tool_probes": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short acceptance/test_persona_tool_probes.py",
+      "result": "116 passed, 2 warnings in 13.17s",
+      "exit_code": 0
+    },
+    "refusal_cases_subset": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py -k refuses_untrusted",
+      "result": "19 passed, 4 deselected in 2.22s",
+      "exit_code": 0
+    },
+    "full_real_openclaw_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "result": "23 passed, 8 warnings in 300.51s (0:05:00) (0 skipped)",
+      "exit_code": 0
+    }
+  },
+  "uncovered_and_limits": [
+    "No hosted dev read/write, grant change, pilot reopen, or deployment was executed by this task.",
+    "Byte deltas alone do not prove the content of hosted fields; live owner execution still requires pre-flight raw-shape, provenance, release-pair, and lease verification.",
+    "Separate Governance grant schema digest mismatch and data_entitlement_denied on persona-2448c7053e33ea48da47 remain untouched.",
+    "PR #9490 (DEV-4) and parent task FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228 were not modified.",
+    "Does not prove natural model tool invocation or uptake."
+  ],
+  "runtime_budget": {
+    "new_services": 0,
+    "new_scripts": 0,
+    "new_schedules": 0,
+    "new_apis": 0,
+    "new_persistent_writers": 0,
+    "added_records": 0,
+    "added_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "Isolated disposable container started with --rm and removed on fixture teardown; no host mounts or persistent state."
+  },
+  "manifest_sync_required": false
+}
