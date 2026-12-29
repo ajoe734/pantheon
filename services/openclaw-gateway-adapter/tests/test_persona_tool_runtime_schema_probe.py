@@ -455,3 +455,32 @@ def test_hosted_readonly_fails_on_owner_http_503_and_broker_snapshot_mismatch(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_readonly_native_spawn_requires_described_schema_and_separate_core_identity():
+    snap = _valid_session_snapshot()
+    schema = {"type": "object", "required": ["task"],
+              "properties": {"task": {"type": "string"}, "agentId": {"type": "string"}}}
+    identity = {"capability_id": "sessions_spawn", "server_id": "openclaw-gateway-core", "version": "2026.7.1",
+                "schema_digest": probe._canonical_digest(schema), "schema_provenance": "tool_describe_observed"}
+    spawn = {**identity, "invocable": True, "availability_status": "verified",
+             "approved_child_agent_id": "persona-alpha-research-child"}
+    snap["effective"].append(spawn)
+    assert "schema_lookup_native_spawn_required" in probe._validate_session_snapshot(snap)[1]
+    snap["schema_lookup"] = {**identity, "status": "found", "schema": schema}
+    summary, errors = probe._validate_session_snapshot(snap)
+    assert not errors and summary["loaded_plugin_version"] == "1.0.0"
+    assert summary["server_id"] == "openclaw-gateway-core"
+    owner = _valid_owner_readback()
+    assert "owner_native_spawn_not_authorized" in probe._validate_owner_readback(owner, session_summary=summary)[1]
+    owner["effective_tools"] += ["sessions_spawn", "tool_call", "tool_describe"]
+    assert not probe._validate_owner_readback(owner, session_summary=summary)[1]
+    for key, value in (("version", "1.0.0"), ("schema_provenance", "llm_input_observed"),
+                       ("server_id", "pantheon-persona-tools"), ("approved_child_agent_id", "other-child"),
+                       ("schema_digest", "sha256:" + "0" * 64), ("capability_id", "sessions_yield")):
+        snap["effective"][-1] = {**spawn, key: value}
+        assert probe._validate_session_snapshot(snap)[1], key
+    snap["effective"] = [spawn]
+    assert not probe._validate_session_snapshot(snap)[1]
+    schema["properties"]["agentId"]["type"] = "number"
+    assert "schema_lookup_native_spawn_unverified" in probe._validate_session_snapshot(snap)[1]

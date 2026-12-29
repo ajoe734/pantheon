@@ -1804,6 +1804,43 @@ def test_unconfigured_or_failing_registry_never_blocks_or_invents_a_regime(syste
     assert packet["orient"]["regime_state_ref"] is None and packet["persona_cycle"]["failure_reason"] is None
 
 
+@pytest.mark.parametrize("failed_call,stage", [
+    (1, "evaluate"), (2, "active"), (3, "active"), (4, "market-state"),
+])
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionError])
+def test_observe_regime_transport_failure_discards_partial_records(failed_call, stage, error):
+    calls, receipts = [], []
+    requested, evaluated = "2026-12-24", "2026-12-23"
+    response = {"sets": [{"computed": True}], "evaluated_session": evaluated}
+
+    def transport(method, path, body):
+        calls.append((method, path))
+        if len(calls) == failed_call:
+            raise error(f"private {path} {body} Bearer secret")
+        if method == "POST":
+            return 200, response
+        return 200, {"regime_id": "partial", "window_end": evaluated, "state": "active"}
+
+    transport.last_request_id = "req-1"
+    out = regime_consumer.observe_regime(
+        transport, session=requested, strategy_ids=["momentum", "momentum", "carry/private"],
+        save_receipt=lambda rid, reply: receipts.append((rid, reply)))
+    assert calls == [
+        ("POST", "/api/registry/regime/evaluate"),
+        ("GET", "/api/registry/regime/strategies/momentum/active"),
+        ("GET", "/api/registry/regime/strategies/carry%2Fprivate/active"),
+        ("GET", f"/api/registry/regime/market-state/TW/{evaluated}"),
+    ][:failed_call]
+    assert receipts == ([] if failed_call == 1 else [("req-1", response)])
+    reason = (f"registry_unavailable:TimeoutError:{stage}" if error is TimeoutError
+              else "registry_unavailable:ConnectionError")
+    assert out == {
+        "status": "unavailable", "reason": reason, "requested_session": requested,
+        "session": requested if failed_call == 1 else evaluated, "records": {},
+        "regime_state_ref": None, "regime_tag": "", "macro": None, "market_state": None,
+    }
+
+
 def test_cycle_requests_macro_regime_shift_consultation_only_on_a_change(system, monkeypatch):
     controller, state, owner, _pool = system
     sequence = iter([("2026-11-12", "expansion"), ("2026-11-13", "slowdown"), ("2026-11-16", "slowdown")])
@@ -7117,3 +7154,382 @@ def test_model_visible_mixed_research_receipts_citation_positive_and_negative(tm
     use_wrong = dict(use)
     regime_consumer._record_tool_citations(use_wrong, regime_consumer.CaseFileTurnOutput(proposals=[wrong_ticket]), sources)
     assert use_wrong["cited_tools"] == []
+
+
+def test_shown_tool_experience_canonical_ref_helper_admits_only_valid_shown_persona_memory():
+    exps = [
+        {
+            "canonical_ref": "persona_memory:pmem-0",
+            "memory_id": "pmem-0",
+            "source_event_id": "evt-0",
+            "source_refs": ["persona_memory:pmem-nested", "work:w-1"],
+        },
+        {"canonical_ref": "persona_memory:pmem-1", "memory_id": "pmem-1"},
+        {"canonical_ref": "facts:meeting_action_ticket:rt-other"},
+        {"canonical_ref": "research_ticket:rt-other"},
+        {"canonical_ref": "persona_memory:"},
+        {"canonical_ref": "persona_memory:   "},
+        {"canonical_ref": " persona_memory:padded "},
+        {"canonical_ref": "persona_memory:bad\x00id"},
+        {"canonical_ref": None},
+        "not-a-mapping",
+    ]
+    assert regime_consumer._shown_tool_experience_refs({"tool_experiences": exps}, removed=0) == {
+        "persona_memory:pmem-0",
+        "persona_memory:pmem-1",
+    }
+    assert regime_consumer._shown_tool_experience_refs({"tool_experiences": exps}, removed=len(exps) - 1) == {
+        "persona_memory:pmem-0",
+    }
+    assert regime_consumer._shown_tool_experience_refs({"tool_experiences": exps}, removed=len(exps)) == set()
+    # Over PACKET_LIST_BOUND, bound_observe elides the list to tool_experiences_elided.
+    elided = [{"canonical_ref": f"persona_memory:pmem-{i}"} for i in range(regime_consumer.PACKET_LIST_BOUND + 1)]
+    assert regime_consumer._shown_tool_experience_refs({"tool_experiences": elided}, removed=0) == set()
+    assert regime_consumer._shown_tool_experience_refs({"tool_experiences": "bad"}) == set()
+    assert regime_consumer._shown_tool_experience_refs({}) == set()
+
+
+def test_run_52390880598_shown_tool_experience_canonical_ref_accepted_without_crediting_tools(system, monkeypatch):
+    """Reproduces 2026-12-28 Persona Day Run 52390880598: 0-hit memory recall + cited Observe.tool_experiences[0].canonical_ref."""
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    exp_ref_0 = "persona_memory:pmem-28343d61-c975-52a3-92f2-ff81dbfd425a"
+    exp_ref_1 = "persona_memory:pmem-423d90d2-558f-55b3-8b22-ce8f0a31be25"
+    experiences = [
+        {
+            "canonical_ref": exp_ref_0,
+            "memory_id": "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+            "source_event_id": "evt-te-0",
+            "tool_id": "persona_memory_recall",
+            "outcome": "confounded",
+            "source_refs": ["persona_memory:pmem-nested-0", "work:w-0"],
+            "summary": "Own memory recall returned 0 hits with unknown cost.",
+        },
+        {
+            "canonical_ref": exp_ref_1,
+            "memory_id": "pmem-423d90d2-558f-55b3-8b22-ce8f0a31be25",
+            "source_event_id": "evt-te-1",
+            "tool_id": "persona_capability_snapshot",
+            "outcome": "useful",
+            "source_refs": ["work:w-1"],
+            "summary": "Snapshot read ok.",
+        },
+    ]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(experiences), raising=False,
+    )
+    state["memory_ids"] = []  # 0-hit recall, as observed on hosted 2026-12-28.
+
+    # Case 1: CaseFile facts + Observe.tool_experiences[0].canonical_ref.
+    def answer_with_pool_fact(pid, prompt):
+        case_obj = json.loads(prompt.split("\n")[-1])
+        item_ids = [
+            it["item_id"]
+            for g in case_obj["groups"].values()
+            for it in g.get("items") or []
+            if it.get("item_id")
+        ]
+        assert item_ids
+        return {"proposals": [{
+            "kind": "no_action",
+            "reason": f"Retested persona_memory_recall (0 hits); citing {exp_ref_0}.",
+            "evidence_refs": [exp_ref_0],
+            "case_file_item_ids": [item_ids[0], exp_ref_0],
+        }]}
+
+    state["answer_fn"] = answer_with_pool_fact
+    pkt1 = controller.consume_run(persona, "job-1", run(1))
+    cycle1 = pkt1["persona_cycle"]
+    assert cycle1["failure_reason"] is None
+    assert pkt1["status"] == "closed"
+    assert exp_ref_0 in cycle1["decisions"][0]["cited_case_file_item_ids"]
+    assert cycle1["tool_experience_decisions"][0]["cited_in_proposals"] is True
+    assert cycle1["tool_use"]["cited_tools"] == []
+    assert cycle1["tool_use"]["cited_native_targets"] == []
+    assert "only shown Observe.tool_experiences canonical_ref" in state["prompts"][persona["persona_id"]]
+    assert "never source_refs or raw memory_id" in state["prompts"][persona["persona_id"]]
+
+    # Case 2: Only Observe.tool_experiences[0].canonical_ref (no CaseFile item id).
+    state["answer_fn"] = None
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": f"Citing only {exp_ref_0}.",
+        "evidence_refs": [],
+        "case_file_item_ids": [exp_ref_0],
+    }]}
+    pkt2 = controller.consume_run(persona, "job-1", run(2))
+    cycle2 = pkt2["persona_cycle"]
+    assert cycle2["failure_reason"] is None
+    assert pkt2["status"] == "closed"
+    assert cycle2["decisions"][0]["cited_case_file_item_ids"] == [exp_ref_0]
+    assert cycle2["tool_experience_decisions"][0]["cited_in_proposals"] is True
+    assert cycle2["tool_use"]["cited_tools"] == []
+    assert cycle2["tool_use"]["cited_native_targets"] == []
+
+
+def test_shown_tool_experience_demand_no_spurious_revision_and_survives_revision_cut(system, monkeypatch):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    exp_ref = "persona_memory:pmem-demand-exp-0"
+    small_exp = [{
+        "canonical_ref": exp_ref,
+        "memory_id": "pmem-demand-exp-0",
+        "source_event_id": "evt-demand-0",
+        "tool_id": "persona_memory_recall",
+        "outcome": "useful",
+        "summary": "Compact tool experience.",
+    }]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(small_exp), raising=False,
+    )
+    state["memory_ids"] = []
+
+    # Part 1: Same case items -> no spurious revision turn triggered by shown tool_experiences ref.
+    orig_case_file = controller.owners.case_file
+    same_items_case = None
+
+    def same_case(*args, **kwargs):
+        nonlocal same_items_case
+        if same_items_case is None:
+            same_items_case = orig_case_file(*args, **kwargs)
+        return copy.deepcopy(same_items_case)
+
+    monkeypatch.setattr(controller.owners, "case_file", same_case)
+    state["answer"] = {"proposals": [{
+        "kind": "demand",
+        "reason": f"Demand citing {exp_ref}.",
+        "evidence_refs": [exp_ref],
+        "case_file_item_ids": [exp_ref],
+        "parameters": {},
+    }]}
+    pkt1 = controller.consume_run(persona, "job-1", run(1))
+    cycle1 = pkt1["persona_cycle"]
+    assert cycle1["failure_reason"] is None
+    assert "revision_turn" not in cycle1
+    assert pkt1["status"] == "closed"
+    assert cycle1["decisions"][0]["cited_case_file_item_ids"] == [exp_ref]
+
+    # Part 2: Unseen proposal case forces revision; budget cut drops tool_experiences on revision,
+    # yet draft's shown canonical_ref remains citable on resubmit (union of shown prefixes).
+    big_exp = [{
+        "canonical_ref": exp_ref,
+        "memory_id": "pmem-demand-exp-0",
+        "source_event_id": "evt-demand-0",
+        "tool_id": "persona_memory_recall",
+        "outcome": "useful",
+        "summary": "z" * 40000,
+    }]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(big_exp), raising=False,
+    )
+
+    def unseen_demand_case(p, obs, packet_id, decision_type, refs):
+        cf = orig_case_file(p, obs, packet_id, decision_type, refs)
+        if decision_type == "research_demand":
+            cf = copy.deepcopy(cf)
+            cf["groups"]["facts"]["items"].append({
+                "item_id": "facts:proposal_extra:rev-1",
+                "group": "facts",
+                "kind": "extra",
+                "source_owner": "research-svc",
+                "source_id": "rev-1",
+                "excerpt": "e" * 20000,
+                "retrieval_score": None,
+                "retrieval_mode": "owner_read",
+                "subject_fields": {},
+            })
+        return cf
+
+    monkeypatch.setattr(controller.owners, "case_file", unseen_demand_case)
+    pkt2 = controller.consume_run(persona, "job-1", run(2))
+    cycle2 = pkt2["persona_cycle"]
+    assert "revision_turn" in cycle2
+    assert not (cycle2.get("advisory_cuts") or {}).get("tool_experiences", {}).get("removed")
+    assert cycle2["revision_advisory_cuts"]["tool_experiences"]["removed"] == 1
+    assert cycle2["failure_reason"] is None
+    assert pkt2["status"] == "closed"
+    assert cycle2["decisions"][0]["cited_case_file_item_ids"] == [exp_ref]
+
+
+def test_tool_experience_advisory_cuts_boundary_positive_and_negative(system, monkeypatch):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    experiences = [
+        {
+            "memory_id": f"m{i}",
+            "canonical_ref": f"persona_memory:m{i}",
+            "source_event_id": f"e{i}",
+            "tool_id": "t",
+            "outcome": "useful",
+            "summary": "x" * 30000,
+        }
+        for i in range(3)
+    ]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(experiences), raising=False,
+    )
+    state["memory_ids"] = []
+
+    # Shown prefix m0 passes.
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Citing shown m0.",
+        "evidence_refs": [],
+        "case_file_item_ids": ["persona_memory:m0"],
+    }]}
+    pkt_ok = controller.consume_run(persona, "job-1", run(1))
+    assert pkt_ok["persona_cycle"]["advisory_cuts"]["tool_experiences"]["removed"] == 2
+    assert pkt_ok["persona_cycle"]["failure_reason"] is None
+    assert pkt_ok["status"] == "closed"
+
+    # Omitted m1 fails closed.
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Citing omitted m1.",
+        "evidence_refs": [],
+        "case_file_item_ids": ["persona_memory:m1"],
+    }]}
+    pkt_omitted = controller.consume_run(persona, "job-1", run(2))
+    assert pkt_omitted["persona_cycle"]["advisory_cuts"]["tool_experiences"]["removed"] == 2
+    assert pkt_omitted["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+
+    # When all tool_experiences are cut, prompt omits guidance and citing any omitted ref fails.
+    huge_experiences = [{**experiences[0], "summary": "y" * 70000}]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(huge_experiences), raising=False,
+    )
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Citing fully cut m0.",
+        "evidence_refs": [],
+        "case_file_item_ids": ["persona_memory:m0"],
+    }]}
+    pkt_all_cut = controller.consume_run(persona, "job-1", run(3))
+    assert pkt_all_cut["persona_cycle"]["advisory_cuts"]["tool_experiences"]["removed"] == 1
+    assert "Tool experience:" not in state["prompts"][persona["persona_id"]]
+    assert pkt_all_cut["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+
+
+@pytest.mark.parametrize("bad_ref", [
+    "persona_memory:pmem-nested-0",
+    "work:w-0",
+    "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+    "evt-te-0",
+    "persona_memory:pmem-fake-fabricated",
+    "facts:meeting_action_ticket:rt-other",
+    "research_ticket:rt-other",
+    "persona_memory:",
+    " persona_memory:pmem-padded ",
+    "persona_memory:pmem-nul\x00id",
+])
+def test_tool_experience_negative_refs_fail_closed(system, monkeypatch, bad_ref):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    experiences = [
+        {
+            "canonical_ref": "persona_memory:pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+            "memory_id": "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+            "source_event_id": "evt-te-0",
+            "tool_id": "persona_memory_recall",
+            "outcome": "confounded",
+            "source_refs": ["persona_memory:pmem-nested-0", "work:w-0"],
+            "summary": "Own memory recall returned 0 hits.",
+        },
+        {"canonical_ref": "facts:meeting_action_ticket:rt-other"},
+        {"canonical_ref": "research_ticket:rt-other"},
+        {"canonical_ref": "persona_memory:"},
+        {"canonical_ref": " persona_memory:pmem-padded "},
+        {"canonical_ref": "persona_memory:pmem-nul\x00id"},
+    ]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(experiences), raising=False,
+    )
+    state["memory_ids"] = []
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": f"Invalid ref {bad_ref}",
+        "evidence_refs": [],
+        "case_file_item_ids": [bad_ref],
+    }]}
+    pkt = controller.consume_run(persona, "job-1", run(1))
+    assert pkt["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+
+
+def test_tool_experience_elided_over_bound_mutual_exclusion_and_meeting_action_boundary(system, monkeypatch):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    state["memory_ids"] = []
+
+    # 1. > PACKET_LIST_BOUND entries are elided and not citable.
+    elided = [
+        {"canonical_ref": f"persona_memory:pmem-elide-{i}", "memory_id": f"pmem-elide-{i}", "summary": "s"}
+        for i in range(regime_consumer.PACKET_LIST_BOUND + 1)
+    ]
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(elided), raising=False,
+    )
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Cite elided item.",
+        "evidence_refs": [],
+        "case_file_item_ids": ["persona_memory:pmem-elide-0"],
+    }]}
+    pkt_elided = controller.consume_run(persona, "job-1", run(1))
+    assert pkt_elided["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+
+    # 2. Mutual exclusion: citing shown tool_experiences canonical_ref + none_applicable_reason fails closed.
+    exp_ref = "persona_memory:pmem-valid-te-0"
+    shown = [{"canonical_ref": exp_ref, "memory_id": "pmem-valid-te-0", "tool_id": "persona_memory_recall", "summary": "s"}]
+    empty_case = {"case_file_id": "cf-empty", "digest": "d-empty", "groups": {"facts": {"status": "ok", "items": []}}}
+    with pytest.raises(regime_consumer.CaseFileCitationError):
+        regime_consumer.check_proposal_citations(
+            CaseFileProposal(
+                kind="no_action", reason="Both provided", evidence_refs=[],
+                case_file_item_ids=[exp_ref], none_applicable_reason="Should fail",
+            ),
+            empty_case,
+            sorted(regime_consumer._shown_tool_experience_refs({"tool_experiences": shown})),
+        )
+
+    # 3. meeting_action without facts:meeting_action_ticket:<tid> still rejects, even with shown tool_experiences ref.
+    monkeypatch.setattr(
+        controller.owners, "observe_tool_experiences",
+        lambda *a, **k: copy.deepcopy(shown), raising=False,
+    )
+    state["answer"] = {"proposals": [{
+        "kind": "meeting_action",
+        "reason": "Missing ticket citation.",
+        "evidence_refs": [exp_ref],
+        "case_file_item_ids": [exp_ref],
+        "parameters": {"ticket_id": "rt-other", "action": "decline"},
+    }]}
+    pkt_ma = controller.consume_run(persona, "job-1", run(2))
+    assert pkt_ma["persona_cycle"]["failure_reason"] is None
+    assert pkt_ma["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    assert pkt_ma["persona_cycle"]["decisions"][0]["reason"] == "assigned_ticket_and_citation_required"
+    assert pkt_ma["persona_cycle"]["tool_use"]["cited_tools"] == []
+    assert pkt_ma["persona_cycle"]["tool_use"]["cited_native_targets"] == []
+
+    # 4. meeting_action with valid ticket + shown tool_experiences ref never credits read_action_evidence_segment.
+    sources = {("read_action_evidence_segment", False): {f"{regime_consumer._SEGMENT_DIRECT_SENTINEL}{exp_ref}"}}
+    use = {}
+    regime_consumer._record_tool_citations(
+        use,
+        regime_consumer.CaseFileTurnOutput(proposals=[CaseFileProposal(
+            kind="meeting_action",
+            reason="Valid ticket plus tool exp ref",
+            evidence_refs=[exp_ref],
+            case_file_item_ids=["facts:meeting_action_ticket:rt-target", exp_ref],
+            parameters={"ticket_id": "rt-target", "action": "decline"},
+        )]),
+        sources,
+    )
+    assert use["cited_tools"] == []
+    assert use["cited_native_targets"] == []

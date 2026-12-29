@@ -1865,10 +1865,9 @@ def ensure_governed_mcp_servers(
     desired_active = governed_mcp_activation(env)
     receipt: Dict[str, Any] = {"status": "ok", "registered": [], "removed": [], "unchanged": [], "servers": {}}
     with agent_registry_lock():
-        current = _read_gateway_json(run, "mcp.servers")
-        if current is None:
-            current = {}
-        checked_mcp_servers(current)
+        # The raw adapter returns {} for an absent registry. A failed read cannot
+        # authorize --replace or prove that removal of the last server succeeded.
+        current = checked_mcp_servers(_read_gateway_json(run, "mcp.servers"))
         updated = {name: value for name, value in current.items() if name not in GOVERNED_MCP_SERVERS}
         for server_id, active in desired_active.items():
             if active:
@@ -1886,7 +1885,7 @@ def ensure_governed_mcp_servers(
                     receipt["registered"].append(server_id)
                 if not active and server_id in current:
                     receipt["removed"].append(server_id)
-        readback = _read_gateway_json(run, "mcp.servers") or {}
+        readback = checked_mcp_servers(_read_gateway_json(run, "mcp.servers"))
         if readback != updated:
             raise RuntimeError("gateway_mcp_servers_readback_mismatch")
         agents = _read_gateway_json(run, "agents.list")
