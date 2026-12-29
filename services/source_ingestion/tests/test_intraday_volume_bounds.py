@@ -618,7 +618,7 @@ class _ClockedTransport(LocalDirectoryBundleTransport):
 
     def read(self, relative_path: str, *, max_bytes: int) -> bytes:
         if "volume-components" in relative_path:
-            self.clock[0] += 1.0
+            self.clock[0] += getattr(self, "cost", 1.0)
             self.component_reads.append(relative_path)
         return super().read(relative_path, max_bytes=max_bytes)
 
@@ -3732,3 +3732,113 @@ def test_a_row_left_out_by_the_list_is_still_judged_by_both_ends(tmp_path, monke
         _deliver(adapter, root, cursor=cursor, run="components-1")
 
     assert not _stored(root) and not _cache_dirs(root)
+
+
+# ---- new ordered bundles keep their place across retries ------------------------------------------
+
+
+def _ordered_backlog_world(tmp_path, monkeypatch, *, cost: float):
+    """A consumed price run, then 17 whole bundles and an 18th listing only 2330, none consumed yet."""
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE,2317.TWSE,6669.TWSE,1101.TWSE")
+    host = tmp_path / "host"
+    reports = _collector_modules()[2]
+    world = _PriceWorld(tmp_path, monkeypatch, reports.SOURCE, cadence_seconds=1800, max_attempts=2)
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    transport = _ClockedTransport(host, clock)
+    transport.cost = cost
+    world.transport = transport
+    world.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+    _publish_price(host)
+    assert world.run_tick().run.raw_count == 1
+    _publish_components_after_price(host)
+    _publish_many(host, 16)
+    only = {c: reports.report_payload(c, rows=[r for r in reports.ROWS[c] if r[0] == "2330"])
+            for c in COMPONENT_CATEGORIES}
+    last = "volume-components-20261222T110000Z"
+    _publish_components(host, reports.collect(only), run_id=last)
+    _host_status(host)
+    collector_bundle._COMPONENT_REPORT_PROGRESS.clear()
+    return world, transport, last
+
+
+def test_new_refused_bundles_do_not_starve_a_later_deliverable_one(tmp_path, monkeypatch):
+    world, transport, last = _ordered_backlog_world(tmp_path, monkeypatch, cost=0.041)
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 300_000)
+
+    seen = []
+    for _ in range(8):
+        transport.component_reads = []
+        done = world.run_tick()
+        seen.append((done.run.status.value, done.run.raw_count, done.watermark.value,
+                     len(transport.component_reads),
+                     len({p.split("/")[3] for p in transport.component_reads}),
+                     world.fetch_state()["collector_outcome"]["observed"]["reasons"]))
+        if done.run.raw_count:
+            break
+
+    for row in seen:
+        print(row)
+    assert seen[-1][1] == 4 and seen[-1][2].endswith(last), [s[:5] for s in seen]
+
+
+# cadence 0 keeps plain cursor order; 1800 wraps the ordered delivery in the newest-close one.
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_a_delivery_that_fails_before_its_acknowledgement_frees_the_store_lock(tmp_path, monkeypatch, cadence):
+    from services.source_ingestion.configured import COLLECTOR_BUNDLE_ADAPTER_TOKEN
+    from services.source_ingestion.pipeline import IngestPipelineService
+    from services.source_ingestion.runtime import create_runtime
+
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    host, root = tmp_path / "host", tmp_path / "data" / "market_data_store"
+    monkeypatch.setattr(collector_bundle.CollectorBundleAdapter, "_transport",
+                        lambda _self: LocalDirectoryBundleTransport(host))
+    runtime = create_runtime(data_dir=tmp_path / "data")
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    connector = adapter.connector()
+    runtime.manager.register_connector(connector)
+    runtime.connector_store.upsert_config(connector, {
+        "mode": "provider_owned_adapter", "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {"source_id": adapter.source_id, "source_type": "market", "dataset": "tw_price_daily",
+                           "attribution_required": True, "cadence_seconds": cadence, "raw_root": str(root)},
+        "max_records": 500,
+    })
+
+    def run(trace: str):
+        return runtime.pipeline.run_job(
+            connector=connector, trace_id=trace, trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id=trace))[0]
+
+    _publish_price(host)
+    assert run("price").run.raw_count == 1
+    _publish_components_after_price(host)
+    original = IngestPipelineService._persist_collector_market_storage
+    held = []
+
+    def fail(service, result):
+        if len(result.records) == 4:
+            held.append(collector_bundle.lock_volume_components(root) is None)
+            raise OSError("fixture persistence failure")
+        return original(service, result)
+
+    gc.disable()  # only dropping the delivery may free the lock
+    try:
+        monkeypatch.setattr(IngestPipelineService, "_persist_collector_market_storage", fail)
+        try:
+            run("failed")
+        except OSError:
+            pass
+        else:
+            pytest.fail("the injected persistence failure did not surface")
+        assert held == [True]  # exclusive until the rows are persisted and acknowledged
+        lock = collector_bundle.lock_volume_components(root)
+        assert lock is not None
+        lock.close()
+        monkeypatch.setattr(IngestPipelineService, "_persist_collector_market_storage", original)
+        retry = run("retry")
+    finally:
+        gc.enable()
+
+    assert retry.run.raw_count == 4 and _stored(root) == _expected("2330")

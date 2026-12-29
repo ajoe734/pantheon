@@ -3078,13 +3078,17 @@ class CollectorBundleAdapter:
             priority_items=delivered_items,
         )
         if _DEFER_ACK.get():
+            # Without its delivery: a closure naming ``result``, which holds it, would be a cycle that
+            # keeps the store lock of a dropped delivery until the garbage collector runs.
+            undelivered = result
+
             def acknowledge() -> None:
                 # The ordered part may have verified a complete persisted
                 # boundary. Composing priority rows must retain its native ack;
                 # otherwise the next due pull rejects the consumed cursor.
                 if base.delivery is not None:
                     base.delivery.acknowledge()
-                self.save_resume_cursor(result)
+                self.save_resume_cursor(undelivered)
 
             def release() -> None:
                 if base.delivery is not None and base.delivery.release is not None:
@@ -4892,6 +4896,17 @@ class CollectorBundleAdapter:
                       else "collector_rejection_deadline_continuation" if unverified_pending
                       else "collector_rejection_output_cap_continuation")
             observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
+        elif (unverified_pending and not records and not derived_records and not feature_rejected and not paused
+                and any(_is_component_run_id_candidate(b.run_id) for b in verified)
+                and all(b.cursor in acknowledged_only_keys for b in verified)
+                and next_cursor == verified[-1].cursor != cursor
+                and not queue_damaged and not symbol_list_degraded and not hold.damaged_run_caches):
+            # The read deadline cut the pull behind a verified prefix that stores nothing (refused for
+            # capacity, or already stored). Failing it would read the same prefix on every retry and
+            # never reach the bundles behind it. The cursor stops before the first unverified bundle.
+            no_new_data = True
+            observed = {**observed, "continuation_pending": True, "reasons": (
+                *observed["reasons"], "collector_volume_components_deadline_continuation")}
         if not records and not derived_records and not verified and source_entries and cursor and (
                 not partial_cursor or store_busy):
             # Revalidate the exact consumed boundary over the guarded transport. No raw
@@ -4946,6 +4961,8 @@ class CollectorBundleAdapter:
         latest_price = max((key for key, entry in source_entries
                             if not _is_component_run_id_candidate(_raw_run_id(entry))), default=None)
         if _DEFER_ACK.get():
+            undelivered = result  # naming ``result`` in a closure its delivery holds would be a cycle
+
             def release() -> None:
                 if hold.lock is not None:
                     hold.close()
@@ -5001,7 +5018,7 @@ class CollectorBundleAdapter:
                             & deferred_now)
                     if done and not queue_damaged:
                         self._save_deferred_components(deferred_now - done)
-                    self.save_resume_cursor(result)
+                    self.save_resume_cursor(undelivered)
                 finally:
                     hold.close()
             result = replace(result, delivery=CollectorDelivery(result.records, acknowledge, release))
