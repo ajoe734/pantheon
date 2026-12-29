@@ -878,9 +878,9 @@ def governed_dataset_loader(env: Mapping[str, str] | None = None) -> Callable[[M
     return load
 
 
-def governed_discovery_loader(*, seeds: Callable[[Mapping], list], specs: Callable[[Mapping], list] | None = None,
+def governed_discovery_loader(*, seeds: Callable[..., list], specs: Callable[[Mapping], list] | None = None,
                               route_policy: Callable[[Mapping], Mapping | None],
-                              capability_snapshot: Callable[[Mapping], Mapping | None]) -> Callable[[Mapping], dict]:
+                              capability_snapshot: Callable[[Mapping], Mapping | None]) -> Callable[..., dict]:
     """Discovery inputs from the existing owners (seed store, registry specs, persona route policy / capability).
 
     Each source is an owner read; one that raises makes the demand's discovery fail closed with that reason.
@@ -892,8 +892,8 @@ def governed_discovery_loader(*, seeds: Callable[[Mapping], list], specs: Callab
     return load
 
 
-def _page_token(value):
-    # Only bounded, opaque positions from the two paging contracts belong in last_run.
+def _page_token(value: Any) -> str | None:
+    # Both owner positions fit this alphabet. Exclude bearer headers, JWTs and oversized payloads.
     if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_+./=-]{1,1024}", value)
                               or value.count(".") >= 2):
         raise ValueError("invalid_discovery_cursor")
@@ -903,11 +903,12 @@ def _page_token(value):
 def _read_resume(persona, demand, seed=None, spec=None):
     if seed is None and spec is None:
         return {}
-    scope = [persona["tenant_id"], persona["persona_id"], demand["demand_id"]]
     if any(demand.get(k) != persona[k] for k in ("tenant_id", "persona_id")):
         raise ValueError("discovery_cursor_scope_mismatch")
-    return {"scope": hashlib.sha256(json.dumps(scope).encode()).hexdigest(),
-            "seed": _page_token(seed), "spec": _page_token(spec)}
+    # Detect a misplaced checkpoint or a position copied from another demand.
+    # Owner authentication still happens on every request.
+    scope = [persona["tenant_id"], persona["persona_id"], demand["demand_id"], _page_token(seed), _page_token(spec)]
+    return {"scope": hashlib.sha256(json.dumps(scope).encode()).hexdigest(), "seed": seed, "spec": spec}
 
 
 class StrategySpecRead(list):
@@ -949,7 +950,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
 
     def __init__(self, transport: Callable[..., Any] | None = None, *, pool_store: Any = None,
                  dataset_loader: Callable[[Mapping, Mapping], dict] | None = None, env: Mapping[str, str] | None = None,
-                 discovery_loader: Callable[[Mapping], dict] | None = None,
+                 discovery_loader: Callable[..., dict] | None = None,
                  data_needs_loader: Callable[[Mapping], Mapping] | None = None,
                  consultation_factory: Callable[..., Any] | None = None,
                  spec_clock: Callable[[], float] | None = None):
@@ -1056,27 +1057,34 @@ class HttpPoolCyclePorts(PoolPublishPort):
         tenant = persona["tenant_id"]
         continuation = {"page_token": resume["seed"], "page_token_tenant_id": tenant} if resume.get("seed") else {}
         source = "seed"
+        metadata = {}
         try:
             sources = self.discovery_loader(persona, **continuation)
             # A tenant-filtered window can contain zero rows and still have a next page.
-            seeds = sources.get("seeds", [])
+            seeds = sources["seeds"]
             following = getattr(seeds, "continuation", {})
-            if following and following.get("page_token_tenant_id") != tenant:
+            if getattr(seeds, "tenant_id", tenant) != tenant or following.get("page_token_tenant_id", tenant) != tenant:
                 raise ValueError("seed_cursor_scope_mismatch")
+            if hasattr(seeds, "continuation"):
+                metadata["seed_read"] = {"seeds_seen": len(seeds), "pages": seeds.pages, "partial": seeds.partial,
+                                         "stop_reason": seeds.stop_reason, "resumed": seeds.resumed}
             source = "spec"
             specs = self.read_strategy_specs(persona, resume=resume) if sources.get("specs") is None else sources["specs"]
         except Exception as exc:  # No scoring occurred. Retry both positions unless the owner rejected a cursor.
-            cause = exc.__cause__ or exc
+            cause = exc.__cause__ if source == "spec" and exc.__cause__ else exc
             status = getattr(cause, "status_code", None) or getattr(cause, "code", None)
             retry = dict(resume)
             if status in (400, 422):
                 retry.pop(source, None)
-            detail = f"{source}_read_unavailable:{type(cause).__name__}"
+            # Do not persist rejected URLs, response bodies or credential-bearing errors.
+            detail = f"discovery_inputs_unavailable:{type(cause).__name__}"
             if source == "spec":
                 detail = f"strategy_spec_read_unavailable:pages=0:specs=0:{type(cause).__name__}"
+            elif getattr(exc, "error_code", None) in ("seed_store_unconfigured", "seed_store_credential_unconfigured"):
+                detail = exc.error_code
             if isinstance(status, int):
                 detail += f":http_{status}"
-            return {"matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
+            return {**metadata, "matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
                     "reason": f"discovery_unavailable:{type(exc).__name__}: {detail}",
                     "read_resume": _read_resume(persona, demand, retry.get("seed"), retry.get("spec"))}
         found = module.discover_for_demand(
@@ -1084,11 +1092,9 @@ class HttpPoolCyclePorts(PoolPublishPort):
             strategy_seeds=seeds, strategy_specs=specs,
             created_at=self.now_iso(), discovery_session_id="psd-demand-" + demand["demand_id"])
         found["read_resume"] = _read_resume(persona, demand, following.get("page_token"), getattr(specs, "next_token", None))
-        if hasattr(seeds, "continuation"):
-            found["seed_read"] = {"seeds_seen": len(seeds), "pages": seeds.pages, "partial": seeds.partial,
-                                  "stop_reason": seeds.stop_reason, "resumed": seeds.resumed}
+        found.update(metadata)
         if isinstance(specs, StrategySpecRead):
-            found = {**found, "spec_read": specs.summary()}
+            found["spec_read"] = specs.summary()
         if getattr(seeds, "partial", False):
             # The seed read stopped at its cap: say so, with how much was seen, and never report "no match".
             found = {**found, "partial": True, "seeds_seen": len(seeds), "seed_pages": getattr(seeds, "pages", None),
@@ -1117,8 +1123,8 @@ class HttpPoolCyclePorts(PoolPublishPort):
         Stops at ``max_pages`` or ``budget_seconds`` (``partial`` with ``stop_reason``); a capped
         read resumes from where it stopped on the next read for that tenant, so a large registry
         is covered across cycles. A failed first page raises (unavailable); a failed later page
-        keeps what was read as partial. A read is reused for ``reuse_seconds`` by every demand
-        and persona of the same tenant, so one cycle never walks the registry once per demand.
+        keeps what was read as partial. Demands at the same position share the tenant's
+        bounded read for ``reuse_seconds``. A different position replaces the cached window.
         Each spec keeps only the fields the discovery scorer reads (``SCORER_SPEC_KEYS``).
         """
         tenant = persona["tenant_id"]
@@ -1147,8 +1153,9 @@ class HttpPoolCyclePorts(PoolPublishPort):
             try:
                 page = self._call("GET", "registry", "/api/registry/strategy-specs?" + urlencode(query), persona)
                 items = page["items"]
-                if not isinstance(items, list) or not all(isinstance(item, Mapping) and
-                                                           isinstance(item.get("entry"), Mapping) for item in items):
+                if not isinstance(items, list) or len(items) > cfg["page_size"] or not all(
+                    isinstance(item, Mapping) and isinstance(item.get("entry"), Mapping) for item in items
+                ):
                     raise TypeError("invalid discovery_candidates items")
                 seen.add(token)
                 following = _page_token(page["next_page_token"])

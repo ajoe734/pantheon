@@ -1969,3 +1969,63 @@ def test_qualified_hint_is_exact_and_subordinate_to_any_declaration():
                _news_spec("noise", ["tw_price_daily.close", "tw_monthly_revenue.mom", "tw_price_daily.volume_z",
                                     "other.volume", "tw_price_daily.volume in news", {"field": "volume"}])],
     ) == {"seed": ["volume"], "declared": ["reversal"], "spec": ["volume"], "unsupported": ["carry"], "noise": []}
+
+
+def test_demand_windows_reuse_only_the_same_tenant_and_position_and_wrap_independently():
+    from services.control_plane.bff.source_management_client import SeedMatchRead
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, governed_discovery_loader
+
+    registry = FakeRegistry([reg_entry(i, tenant=t) for t in ("t1", "t2") for i in range(3)])
+    positions = []
+
+    def seeds(persona, page_token=None, page_token_tenant_id=None):
+        tenant = persona["tenant_id"]
+        assert page_token_tenant_id == (tenant if page_token else None)
+        positions.append((tenant, page_token))
+        following = {None: "one", "one": "two", "two": None}[page_token]
+        return SeedMatchRead(pages=1, tenant_id=tenant, next_page_token=following, resumed=bool(page_token),
+                             partial=True, stop_reason="page_cap" if following else "resumed_tail")
+
+    ports = HttpPoolCyclePorts(registry.transport, spec_clock=Clock(),
+                               env={"PERSONA_DISCOVERY_SPEC_PAGE_SIZE": "1", "PERSONA_DISCOVERY_SPEC_MAX_PAGES": "1"},
+                               discovery_loader=governed_discovery_loader(seeds=seeds, route_policy=lambda p: {},
+                                                                          capability_snapshot=lambda p: {}))
+    demands = [dict(tenant_id="t1", persona_id=pid, demand_id=did, status="open", missing_datasets=["news"])
+               for pid, did in (("p1", "a"), ("p1", "b"), ("p2", "c"))]
+
+    def step(demand):
+        persona = {**PERSONA, "persona_id": demand["persona_id"], "tenant_id": demand["tenant_id"]}
+        found = ports.discover_for_demand(persona, demand)
+        demand["discovery"] = {"last_run": found}
+        return found
+
+    for i in (0, 1, 2, 0):
+        for demand in demands:
+            result = step(demand)
+            assert result["partial"] and result["excluded"][0]["matched_object_id"] == f"spec-{i}"
+            assert result["seed_read"]["resumed"] == result["spec_read"]["resumed"] == bool(i)
+    assert len(registry.requests) == 4
+    assert positions == [("t1", pos) for pos in (None, "one", "two", None) for _ in demands]
+    for field in ("tenant_id", "persona_id", "demand_id"):
+        with pytest.raises(ValueError, match="cursor_scope_mismatch"):
+            step({**demands[0], field: "other"})
+    assert len(positions) == 12 and len(registry.requests) == 4
+    # A freshly opened demand cannot borrow a resumed tenant window or vice versa.
+    assert step(demands[0])["spec_read"]["resumed"]
+    assert not step({**demands[0], "discovery": {}, "demand_id": "new"})["spec_read"]["resumed"]
+    assert not step({**demands[0], "discovery": {}, "tenant_id": "t2"})["spec_read"]["resumed"]
+    assert registry.requests[-1][0] == "t2" and len(registry.requests) == 7
+
+
+@pytest.mark.parametrize("bad", [None, "registry-credential", "Bearer opaque", "a.b.c", "a" * 1025, {}, ""])
+def test_registry_invalid_page_is_unavailable_and_never_cached_or_checkpointed(bad):
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+    page = {"items": []}
+    if bad is not None:
+        page["next_page_token"] = bad
+    ports = HttpPoolCyclePorts(lambda *args: page, env={"PERSONA_REGISTRY_SERVICE_TOKEN": "registry-credential"})
+    with pytest.raises(RuntimeError, match="strategy_spec_read_unavailable") as caught:
+        ports.read_strategy_specs(PERSONA)
+    assert "credential" not in str(caught.value)
+    page.update(items=[{"entry": reg_entry(0)}], next_page_token=None)
+    assert len(ports.read_strategy_specs(PERSONA)) == 1
