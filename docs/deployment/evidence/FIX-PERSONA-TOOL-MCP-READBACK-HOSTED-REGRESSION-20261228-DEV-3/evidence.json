@@ -1,0 +1,124 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-3",
+  "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "register_class": "R1 persona tool chain",
+  "base": "a1deff5972624b3d3d3487e3b45cc94e5e55a8eb",
+  "source_under_test": "029888df7ac3e0b058e73bcca74835800bde7fda",
+  "verdict": {
+    "source": "https://github.com/ajoe734/pantheon/actions/runs/52429897032/attempts/1",
+    "workflow_id": 455071645,
+    "workflow_conclusion": "success",
+    "artifact_id": 18106208726,
+    "artifact": "acceptance-state-verdict-52429897032-1",
+    "archive_sha256": "da499e9c054031292aae1fe9a56b444b2db8f6001c08378d1cb3fe2ff8d5bcdc",
+    "member": "acceptance-state-verdict.json",
+    "member_sha256": "a52b5ab4113f5a0eb35246ffab0e9d32c5e52bafd87a7c439f73d35b04dfa33f",
+    "generatedAt": "2026-12-29T02:08:24Z",
+    "servedPair": {
+      "backendSha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+      "frontendSha": "66d9aaea3ca81e7ec381db0b97691c37c411e66e"
+    },
+    "probeRevision": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+    "checkoutRevision": "7470a8f7775f9d8cac50f2c3f905bcc3b40c87b8",
+    "acceptance": "failed",
+    "counts": {
+      "total": 19,
+      "passed": 11,
+      "failed": 3,
+      "skipped": 5
+    },
+    "method": "Latest run of workflow 455071645 at investigation. Verified archive digest and extracted only the verdict in an empty scratch directory. Read each probes row once. BFF includes #9467. No hosted access or deployment."
+  },
+  "registration": {
+    "id": "probe:persona-tool-mcp-registration-readback",
+    "status": "failed",
+    "exit_code": 1,
+    "failure": "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server:pantheon-research-worker-gateway-mcp:broker_refs",
+    "denominator": "One failed GET. Both desired_active and registered are null. Zero usable parity comparisons. The active server denominator is unknown. Three governed IDs in code do not imply three active registrations.",
+    "trace": [
+      "GET /api/openclaw-adapter/agents/mcp/governed-servers and _gateway_state_agent_runner validate raw registrations via checked_mcp_servers. The first discrepancy is returned. The error identifies neither the offending key nor its writer, nor the state of later fields or other entries.",
+      "The only explicit mcp.servers replacements found are ensure_governed_mcp_servers and its deny-all rollback. Adapter startup, retry and POST ensure share this path. #8629 wrote flags only. #9425 added both exact unresolved broker references. build_governed_mcp_server_entry fixes command, distribution, entrypoint and mode per server and derives flags from activation and approval. It never copies broker values from the deployment.",
+      "broker_refs means at least one reference key exists and the exact pair is incomplete or different. A single missing, expanded, masked or substituted field can yield this same verdict. No proof distinguishes an authored override from a transformed value. No migration based on matching ID or command. Only the existing trusted shapes can be reconciled.",
+      "All three IDs use the same checks for object type, command, args, extra keys, env type, both references, allowed flags and flag values. Agent provisioning patches agents.list. The model pool script changes model, session, auth and agent settings. The startup patch changes MCP idle policy, gateway and plugins. None explicitly writes server entries."
+    ],
+    "isolated_replay": {
+      "image": "ghcr.io/openclaw/openclaw@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+      "method": "OpenClaw 2026.7.1 via scripts/disposable_container.py with --network=none, --rm and no host mounts. Generate all three entries from the builder with approvals and activations enabled. Use fictional environment data only. Compare both raw reference fields on each fixture entry after each operation.",
+      "operations": [
+        "CLI config set mcp.servers --strict-json --replace on first registration, flags-only conversion and worker addition to two current servers. Exercise adapter and Gateway environment availability, including an empty adapter token.",
+        "CLI agents.list replace, agents add, tools.toolSearch set, config unset, config set --batch-json and the compose startup config patch --stdin.",
+        "Start the isolated Gateway. Use its config.get hash and config.patch for a deny-all agent as in consult_agent_provisioning and shadow_replay_provisioning. Confirm agent addition."
+      ],
+      "result": "All five batches exited 0. All six references remained exact in each comparison. The hosted writer cannot be attributed from the available evidence."
+    },
+    "independent_code_defect": "ensure_governed_mcp_servers treated failed, blank or null reads as empty before --replace, and falsey readbacks as successful removal. This could discard unmanaged entries or report unverified success with a failing runner. The production raw runner already raises on the observed worker mismatch. This fallback does not explain that 503.",
+    "fix": "Require checked_mcp_servers on both reads. A verified empty object remains valid for first registration or confirmed removal. Preserve unmanaged entries, activation, deny-all verification, rollback and refusal of unknown shapes."
+  },
+  "profile": {
+    "id": "probe:persona-tool-profile-revision-readback",
+    "status": "failed",
+    "exit_code": 1,
+    "cohort": 3,
+    "applicable": 1,
+    "passed": 0,
+    "failed": 1,
+    "no_grant_bound_revision": 2,
+    "persona_id": "persona-2448c7053e33ea48da47",
+    "request_id": "tcr-a867cfe5690a063b95b31f36",
+    "profile_readback_passed": false,
+    "detail_limit": "The 2000-character suffix retained by scripts/dev_acceptance_stage.py starts mid-label. All three default cohort IDs are visible. The decision, tool, earlier failures and governance reasons are clipped. profile_readback_passed is set before MCP comparison. Its separate false result cannot be explained solely by the visible pin errors.",
+    "visible_reasons": {
+      "revision": [
+        "data_entitlement_denied"
+      ],
+      "daily": [
+        "schema_digest_mismatch",
+        "data_entitlement_denied"
+      ],
+      "gateway": [
+        "schema_digest_mismatch",
+        "data_entitlement_denied"
+      ],
+      "snapshot": [
+        "schema_digest_mismatch"
+      ],
+      "approved_delta": [
+        "schema_digest_mismatch",
+        "data_entitlement_denied"
+      ]
+    },
+    "interpretation": "The leading fragment is consistent with revision:schema_digest_mismatch in _mcp_readback order. The full label is inferred. Snapshot identity is checked even when scope is carried on the daily grant. Absence of snapshot entitlement failure does not establish a license.",
+    "governance": "Parent identifies toolcap-db7dd7b16a449372272905f7. #9441 governance_residual and #9459 fixtures demonstrate that correcting digest alone leaves entitlement denied and correcting scope alone leaves a digest mismatch. No receipt in this verdict. Keep strict tenant, binding, schema and entitlement verification. Only Governance may reissue or revoke. A passing GET still cannot prove session invocation."
+  },
+  "runtime_budget": {
+    "trigger": "Existing adapter startup, periodic reconciliation (default 900 seconds with 60 second retry), and explicit ensure. Same registry and at most three managed entries. The change only rejects unverifiable reads.",
+    "new_jobs": 0,
+    "new_writers": 0,
+    "added_records": 0,
+    "added_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "retention_cap_bytes": 0,
+    "cleanup": "No added persistent data. Request-local maps are discarded on return. Disposable containers removed on exit, worker scratch removed by supervisor."
+  },
+  "manifest_sync_required": false,
+  "return_to_parent": "Attach the supervisor merge SHA, this evidence and both failed verdicts to the original task through its delivery handoff. Keep the original branch and 90060b4cac intact. Obtain an authorized, value-free writer or change receipt identifying affected broker reference fields and provenance. The owning operator must resolve untrusted drift before normal reconcile. Obtain the Governance disposition and unclipped, sanitized profile failure labels. Rerun both read-only probes on the same verified served pair and recount applicable registrations and grants. No hosted pass claimed.",
+  "validation": {
+    "pre_fix": "On a17e0b5e52, pytest integrations/openclaw/test_governed_mcp_registration.py -k unreadable_servers exited 1. Eight failed to raise and two already refused invalid input. All ten now pass.",
+    "initial_fix": "39 registration tests passed. 91 targeted adapter and probe tests passed before isolating test state.",
+    "before_docs_only_rebase": {
+      "head": "5bcb43dcbe411db990b3238bf0c67e81f73f6537",
+      "command": "python -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py",
+      "passed": 428,
+      "subtests_passed": 35,
+      "exit_code": 0
+    },
+    "after_rebase": {
+      "comparison": "git diff --exit-code 5bcb43dcbe HEAD excluding only docs/operations/problem-register.md returned 0 before adding evidence.",
+      "command": "python -m pytest -q --disable-warnings --tb=short integrations/openclaw/test_governed_mcp_registration.py acceptance/test_persona_tool_probes.py services/openclaw-gateway-adapter/test_main.py -k 'unreadable_servers or governed_mcp or devb or profile_success'",
+      "passed": 130,
+      "exit_code": 0
+    },
+    "controls": "Both reference keys on all servers. Worker missing, expanded, masked and substituted references yield the fixed 503 without a write. Verified legacy worker upgrades once and preserves unmanaged entry. No changes to auth, tenant or grant rules.",
+    "rollback": "Revert this source change through the normal PR path. No migration or hosted state change."
+  }
+}
