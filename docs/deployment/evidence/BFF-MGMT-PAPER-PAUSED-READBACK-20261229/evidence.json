@@ -237,5 +237,19 @@
       "trading pulse, ranking evidence composition, quarterly read latency, portfolio book contract": "233 passed",
       "cross-page probe, management cockpit, ledger book": "159 passed, 4 subtests passed"
     }
+  },
+  "review_round_13": {
+    "reviewed_head": "51f69c190748842819f34f1e1f0d36b8a82f302b",
+    "findings": [
+      "A non-futures holding with a missing, blank or numeric symbol aged its mark by the generic 48h rule, so a previous-close mark completed a 3/3 total; a blank or numeric mark_source_ref was accepted as provenance."
+    ],
+    "change": "The paused-book proof requires mark_source_ref and the mark symbol to be non-empty text, and the symbol (the instrument_id for an ssf: future) to name a booked position.",
+    "controls": "Formal list read plus full pulse: none, blank, numeric, unbooked and bare symbol, and blank or numeric source, give B/C 1316.522438 TWD and total_pnl null. With the production file at the reviewed head 6 of the 7 fail (the unbooked .TW symbol was already refused); with the fix all pass. The listed previous-close and today-close controls are unchanged.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "223 passed",
+      "trading pulse, ranking evidence composition, quarterly read latency": "145 passed",
+      "portfolio book contract, cross-page probe, management cockpit, ledger book": "247 passed, 4 subtests passed"
+    },
+    "hosted": "not checked; isolated abnormal-input controls only"
   }
 }

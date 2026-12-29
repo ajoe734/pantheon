@@ -2832,12 +2832,19 @@ def _pulse_paused_book_is_proven(
             quantity, multiplier, entry = (
                 _pulse_number(item.get(k)) for k in ("quantity", "multiplier", "average_price"))
             worth = None if None in (quantity, multiplier, entry) else worth - quantity * multiplier * entry
-        # Same symbol key, age and provenance rule Telemetry ages marks with.
+        # Same symbol key, age and provenance rule Telemetry ages marks with. The
+        # symbol picks that rule, so it must be text naming a booked position.
         instrument = str(item.get("instrument_id") or "")
+        symbol = instrument if instrument.startswith("ssf:") else item.get("symbol")
+        source_ref = item.get("mark_source_ref")
         marked_at = _parse_time(item.get("mark_as_of"))
-        if (worth is None or marked_at == unknown or not item.get("mark_source_ref")
+        if (worth is None or marked_at == unknown
+                or not isinstance(source_ref, str) or not source_ref.strip()
+                or not isinstance(symbol, str) or not symbol.strip()
+                or not any(isinstance(booked, dict) and symbol == booked.get(
+                    "instrument_id" if instrument.startswith("ssf:") else "symbol") for booked in positions)
                 or not is_portfolio_mark_fresh(
-                    symbol=instrument if instrument.startswith("ssf:") else item.get("symbol"),
+                    symbol=symbol,
                     mark_as_of=marked_at, now_dt=_parse_time(ctx.get("snapshot_at")),
                     observed_at=item.get("mark_observed_at"), lineage=item.get("mark_lineage"),
                     calendar_evidence=item.get("mark_calendar_evidence"))):

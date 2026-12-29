@@ -2280,6 +2280,24 @@ def test_close_pause_listed_open_book_is_summed_only_on_a_current_mark(closed, c
     assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
 
 
+@pytest.mark.parametrize("closed, field, value", [
+    (False, "symbol", None), (False, "symbol", "  "), (False, "symbol", 2330), (False, "symbol", "2317.TW"),
+    (False, "symbol", "2330"), (True, "mark_source_ref", "  "), (True, "mark_source_ref", 2330),
+], ids=["no_symbol", "blank_symbol", "numeric_symbol", "unbooked_symbol", "bare_symbol",
+        "blank_source", "numeric_source"])
+def test_close_pause_listed_open_book_requires_a_textual_mark_identity(
+        closed, field, value, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[1], positions=("2330",), closed=closed,
+                            read=_close_listed(tmp_path, monkeypatch))(store)
+    store.summaries["rt-close-a"]["positions"][0][field] = value
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(1316.522438)
+    assert pulse["summary"]["total_pnl"] is None
+
+
 def _close_refusal(alive_at):
     from services.telemetry.test_runtime_summary_ledger_book import REFUSED
 
