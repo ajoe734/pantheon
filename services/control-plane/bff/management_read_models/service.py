@@ -2678,8 +2678,9 @@ def _pulse_flat_book_at_market_pause(
     """True when a stale cumulative ledger P&L provably cannot have moved.
 
     Needs all of: the reconciler's unresumed market_input_stale pause, a
-    published all-cash book, and a valuation whose cash and initial capital
-    equal that book's. The row stays stale; any missing or contradicting fact,
+    published all-cash book that covers every observed fill, and a valuation
+    whose cash and initial capital equal that book's. The row stays stale; any
+    missing or contradicting fact (including the record's two binding fields),
     or a book that names a non-paper account, keeps it out.
     """
     ctx = row.get("performance_context") or {}
@@ -2701,6 +2702,21 @@ def _pulse_flat_book_at_market_pause(
     if (not isinstance(facts, dict) or facts.get("unavailable_reason") is not None
             or facts.get("positions", book.get("positions")) != []):
         return False
+    bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
+    if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
+        return False
+    # A fill the book does not count may have reopened a position, whatever its timestamp.
+    covered = facts.get("fill_count")
+    if not isinstance(covered, int) or isinstance(covered, bool):
+        return False
+    if ((_pulse_number(raw.get("ledger_fill_count")) or 0) > covered
+            or any(count > covered for count, _, _ in raw.get("_fills_since_book") or [])):
+        return False
+    last_fill = raw.get("last_fill")
+    if last_fill is not None:
+        filled_at, booked_at = (_parse_time(v) for v in (last_fill.get("at"), book.get("event_time")))
+        if _parse_time(None) in (filled_at, booked_at) or filled_at > booked_at:
+            return False
     pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
     book_cash, book_initial, cash, value, initial = (
         _pulse_number(v) for v in (facts.get("cash"), facts.get("initial_cash"),

@@ -61,5 +61,21 @@
       "test_bff_pm12_portfolio_book_contract.py": "88 passed",
       "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed"
     }
+  },
+  "review_round_3": {
+    "reviewed_head": "4f1f865810",
+    "findings": [
+      "A flat book superseded by a later or same-time uncovered fill was still carried.",
+      "Records whose binding_id contradicted runtime_binding_id were carried and cited."
+    ],
+    "change": "The Pulse carry requires every observed fill (ledger_fill_count, _fills_since_book) to be counted by the book and last_fill not later than the book; both new paths reject contradictory record binding fields. Book binding mismatch was already refused by the existing ledger read.",
+    "controls": "Full pulse and quarterly reads. On an export of 4f1f865810 with the new tests, 5 fail (newer, same-time and unnumbered fill; contradictory fields in pulse and ranking); with the fix all pass. Covered earlier last_fill with empty _fills_since_book still totals.",
+    "limit": "A fill without ledger_fill_count and timestamped exactly at the book's event_time cannot be told apart from a counted one and is not rejected.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "94 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_probe_management_cross_page_invariants.py + test_bff_management_cockpit.py": "137 passed",
+      "before the final removal of a redundant book-binding check": "ranking evidence composition 5, quarterly read latency 36, portfolio book contract 88, ledger book 22 passed"
+    }
   }
 }

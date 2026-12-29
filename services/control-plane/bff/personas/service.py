@@ -10699,7 +10699,8 @@ def _pm12_exclusion_telemetry_refs(
 
     Exclusion evidence only: it feeds no metric, coverage or eligibility. The
     summary must itself name the runtime, the caller's tenant and the row's
-    binding (or a lineage holding both bindings), and be dated no later than
+    binding (or a lineage holding both bindings) without contradicting itself
+    between its two binding fields, and be dated no later than
     now and before the quarter ends. Anything unproven is not cited.
     """
     refs: List[Dict[str, Any]] = []
@@ -10719,6 +10720,7 @@ def _pm12_exclusion_telemetry_refs(
         if (resolution not in {"stale", "degraded"}
                 or observed_at is None or observed_at > now or observed_at >= end
                 or record.get("tenant_id") != tenant
+                or str(record.get("binding_id") or record_binding) != record_binding
                 or (record_binding != binding_id
                     and not {binding_id, record_binding} <= _pm12_record_lineage_binding_ids(record))):
             continue

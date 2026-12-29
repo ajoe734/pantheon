@@ -2036,6 +2036,35 @@ def _close_book_capital(initial_cash, *, history_only=False):
     return apply
 
 
+def _close_fill_after_book(at, *, ledger_fill_count=3):
+    """A buy the flat book does not count, then a heartbeat with no replacement book."""
+    def apply(store):
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        projection = RuntimeSummaryProjectionStore(None)
+        base = {"runtime_id": "rt-close-a", "binding_id": "rb-close-a", "capital_pool_id": "pool-close-a",
+                "tenant_id": "pantheon-dev", "deployment_stage": "paper", "environment": "paper"}
+        summary = store.summaries["rt-close-a"]
+        book = summary["ledger_book"]
+        projection.project_event({**base, "event_id": "book", "event_type": "runtime_state_snapshot",
+                                  "created_at": "2026-12-29T05:29:00Z", "metrics": {"state_snapshot": 1},
+                                  "metadata": {"account_facts": book["account_facts"]}})
+        metadata = {"symbol": "2330"}
+        if ledger_fill_count is not None:
+            metadata["ledger_fill_count"] = ledger_fill_count
+        projection.project_event({**base, "event_id": "late-fill", "event_type": "paper_fill_simulated",
+                                  "created_at": at, "metadata": metadata,
+                                  "metrics": {"fill_quantity": 100.0, "fill_price": 100.0, "action": "buy"}})
+        projection.project_event({**base, "event_id": "alive", "event_type": "heartbeat",
+                                  "created_at": "2026-12-29T05:30:00Z", "metrics": {"heartbeat": 1}, "metadata": {}})
+        served, = projection.list(now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
+        for key in ("ledger_book", "last_fill", "ledger_fill_count", "_fills_since_book"):
+            if key in served:
+                summary[key] = served[key]
+        assert served["last_fill"]["at"] == at and served["position_count"] == 0
+    return apply
+
+
 def _close_admission(**changes):
     def apply(store):
         store.runtime_bindings[0]["metadata"]["session_admission"].update(changes)
@@ -2061,11 +2090,17 @@ def _close_admission(**changes):
     _close_book_capital(None),
     _close_book_capital(1_010_000.0, history_only=True),
     _close_set_book("paper_account", {"tenant_id": "pantheon-dev", "deployment_mode": "live"}),
+    _close_fill_after_book("2026-12-29T05:29:50Z"),
+    _close_fill_after_book("2026-12-29T05:29:00Z"),
+    _close_fill_after_book("2026-12-29T05:29:50Z", ledger_fill_count=None),
+    _close_set("binding_id", "rb-elsewhere"),
+    _close_set_book("binding_id", "rb-elsewhere"),
 ], ids=["open_book", "no_book", "unknown_positions", "unpublished_book", "unreconciled_pnl",
         "other_definition", "operator_pause", "resumed", "active_but_stale",
         "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency", "refused_history_only",
         "book_capital_mismatch", "book_capital_missing", "book_capital_mismatch_history_only",
-        "non_paper_book"])
+        "non_paper_book", "uncovered_newer_fill", "uncovered_same_time_fill", "unnumbered_newer_fill",
+        "contradictory_binding_fields", "book_outside_binding"])
 def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
     store = _ClosePauseStore()
     break_one(store)
@@ -2105,11 +2140,12 @@ _OTHER_BINDING = {"binding_id": "different", "runtime_binding_id": "different"}
     _close_record(binding_id=None, runtime_binding_id=None),
     _close_record(**_OTHER_BINDING, paper_account_lineage_binding_ids=["rb-close-a"]),
     _close_record(**_OTHER_BINDING, paper_account_lineage_binding_ids=["different"]),
+    _close_record(binding_id="rb-elsewhere"),
     _close_dated(None),
     _close_dated("2027-03-01T00:00:00Z"),
     lambda store: store.summaries.pop("rt-close-a"),
 ], ids=["bare", "no_tenant", "wrong_tenant", "wrong_runtime", "no_binding", "outside_lineage",
-        "lineage_without_row_binding", "undated", "future", "no_telemetry"])
+        "lineage_without_row_binding", "contradictory_binding_fields", "undated", "future", "no_telemetry"])
 def test_ranking_cites_no_unverifiable_exclusion_evidence(break_one, tmp_path):
     store = _ClosePauseStore()
     break_one(store)
@@ -2118,6 +2154,18 @@ def test_ranking_cites_no_unverifiable_exclusion_evidence(break_one, tmp_path):
     assert not items["close-a"]["evidence_refs"]
     assert items["close-a"]["eligible"] is False and items["close-a"]["rank"] is None
     assert [r["ref_id"] for r in items["close-b"]["evidence_refs"]] == ["telemetry-summary:rt-close-b"]
+
+
+def test_close_pause_carries_a_book_that_covers_the_last_fill():
+    """Hosted shape: every fill counted, an earlier last_fill and no fills since the book."""
+    store = _ClosePauseStore()
+    for name in _CLOSE_PNL:
+        summary = store.summaries[f"rt-{name}"]
+        assert summary["ledger_fill_count"] == summary["ledger_book"]["account_facts"]["fill_count"]
+        summary.update(runtime_binding_id=f"rb-{name}", _fills_since_book=[],
+                       last_fill={"symbol": "2330", "at": "2026-12-29T03:00:00Z"})
+        summary["ledger_book"]["paper_account"] = {"tenant_id": "pantheon-dev", "deployment_mode": "paper"}
+    assert _close_pulse(store)["summary"]["total_pnl"] is not None
 
 
 def test_ranking_cites_a_summary_from_the_same_binding_lineage(tmp_path):
