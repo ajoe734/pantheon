@@ -29,6 +29,7 @@ from services.control_plane.bff.agora.candidate_decisions.models import canonica
 from services.control_plane.bff.agora.candidate_decisions.router import (
     create_candidate_decision_router as create_base_candidate_decision_router,
 )
+from services.control_plane.bff.agora.committee.owner import project_meeting
 from services.control_plane.bff.agora.governance.store import ProposalStore
 from services.control_plane.bff.agora.interaction.candidate_decisions.router import (
     create_candidate_decision_router,
@@ -901,6 +902,38 @@ def test_workshop_meeting_convening_refuses_another_users_servant_and_invalid_re
     )
     assert empty_roster.status_code == 422, empty_roster.text
     assert "insufficient_participants" in empty_roster.text
+
+
+def test_project_meeting_omits_wait_state_without_mutating_owner_data():
+    row = {"meeting_id": "mtg-1", "meeting_type": "MT-3", "status": "closed", "outcome": "completed"}
+    wait = {"status": "resumed", "acceptance_criterion": "PRIVATE_WAIT_CRITERION"}
+    source = {**row, "wait_state": dict(wait)}
+    projected = project_meeting(source, tenant_id="tenant-a", user_id="alice")
+    assert projected == project_meeting(row, tenant_id="tenant-a", user_id="alice")
+    assert "PRIVATE_WAIT_CRITERION" not in json.dumps(projected)
+    assert source["wait_state"] == wait
+
+
+@pytest.mark.parametrize("route", ["sessions", "meetings"])
+def test_committee_detail_omits_wait_state(agora_meetings_stack, route):
+    client, calls, owner_state, _, _ = agora_meetings_stack
+    meeting = owner_state["meetings"]["mtg-delib-1"]
+    meeting["wait_state"] = {"status": "resumed", "assignee": "PRIVATE_WAIT_ASSIGNEE"}
+    path = f"/bff/agora/committee/{route}/mtg-delib-1"
+    response = client.get(path, headers=_auth_headers())
+    assert response.status_code == 200, response.text
+    assert [(c["method"], c["path"]) for c in calls] == [("GET", "/api/consult/meetings/mtg-delib-1")]
+    data = response.json()["data"]
+    assert (data["status"], data["outcome"]) == ("closed", "completed")
+    assert data["private_items_withheld"] == 2
+    assert "SECRET_PRIVATE_MEMORY_NEVER_RETURN" not in response.text
+    assert "wait_state" not in response.text
+    assert "PRIVATE_WAIT_ASSIGNEE" not in response.text
+
+    meeting["tenant_id"] = "tenant-b"
+    denied = client.get(path, headers=_auth_headers())
+    assert denied.status_code == 404
+    assert "PRIVATE_WAIT_ASSIGNEE" not in denied.text
 
 
 def test_committee_reads_list_only_the_traders_meetings_with_rounds_and_keep_no_store(
