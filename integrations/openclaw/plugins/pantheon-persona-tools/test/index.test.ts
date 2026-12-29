@@ -58,6 +58,7 @@ function harness(opts: {
   respond?: (call: Call) => { status: number; body: unknown } | Promise<never>;
   config?: unknown;
   gatewayConfig?: unknown;
+  runtimeVersion?: string;
   broker?: ReturnType<typeof fakeBroker>;
   apiId?: string;
   apiVersion?: string;
@@ -101,6 +102,7 @@ function harness(opts: {
           ? { version: opts.apiVersion }
           : {}),
       config: opts.gatewayConfig,
+      runtime: { version: opts.runtimeVersion },
       pluginConfig: "config" in opts ? opts.config : CONFIG,
       registerTool(f: any, o: any) {
         target.factory = f;
@@ -568,6 +570,56 @@ test("llm_input and tool factory carry verified plugin_id, loaded api.version an
   await recallTool.execute("tc-rec-1", { query: "q" });
   assert.equal(calls[2]!.body.plugin_runtime, undefined);
   assert.equal(calls[3]!.body.plugin_runtime, undefined);
+});
+
+test("only a successful authorized core describe on this run enriches a later snapshot", async () => {
+  let clock = 1700000000000;
+  const h = harness({
+    apiId: PLUGIN_ID, apiVersion: "1.0.0", runtimeVersion: "2026.7.1", now: () => clock,
+    respond: () => ({ status: 200, body: { allowed: true, purpose: "daily_cycle", allowed_native_tools: ["tool_describe"] } }),
+  });
+  const parameters = { type: "object", properties: { task: { type: "string" } } };
+  const details = { name: "sessions_spawn", id: "openclaw:core:sessions_spawn", source: "openclaw", sourceName: "core", parameters };
+  const input = { runId: HOOK_CTX.runId, tools: [{ name: TOOL_RECALL, parameters }] };
+  await h.llmInputHook(input, HOOK_CTX);
+  const ctx = { ...HOOK_CTX, toolName: "tool_describe", toolCallId: "describe-1" };
+  const event = { ...ctx, params: { id: details.id }, result: { details } };
+  async function snapshot() {
+    await h.hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, toolCallId: "snapshot", params: {} }, HOOK_CTX);
+    const runtime = h.calls.at(-1)!.body.plugin_runtime;
+    assert.deepEqual(runtime.tools.map((t: any) => t.name), [TOOL_RECALL]);
+    return runtime.native_spawn;
+  }
+
+  await h.afterToolCallHook(event, ctx);
+  assert.equal(await snapshot(), undefined);
+  for (const invalid of [
+    { error: "failed" }, { runId: "another" }, { toolCallId: "another" },
+    { result: { content: [{ type: "text", text: JSON.stringify(details) }] } },
+    ...[{ sourceName: "plugin" }, { source: "mcp" }, { name: "read" }, { id: "openclaw:core:sessions_yield" },
+      { parameters: undefined }].map((change) => ({ result: { details: { ...details, ...change } } })),
+  ]) {
+    assert.equal(await h.hook(event, ctx), undefined);
+    await h.afterToolCallHook({ ...event, ...invalid }, ctx);
+    assert.equal(await snapshot(), undefined);
+  }
+
+  await h.hook(event, ctx);
+  await h.afterToolCallHook(event, { ...ctx, sessionKey: "other" });
+  assert.equal(await snapshot(), undefined);
+  await h.afterToolCallHook(event, ctx);
+  await h.llmInputHook(input, HOOK_CTX);
+  const native = await snapshot();
+  assert.equal(native.gateway_version, "2026.7.1");
+  assert.equal(native.schema_digest, computeSchemaDigest(parameters));
+  assert.deepEqual(native.parameters, parameters);
+  // A different session/run pair cannot reuse the receipt.
+  const alternate = { ...HOOK_CTX, sessionKey: HOOK_CTX.sessionKey + "|x", runId: "y" };
+  await h.hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, toolCallId: "alternate", params: {} }, alternate);
+  assert.equal(h.calls.at(-1)!.body.plugin_runtime, undefined);
+  clock += PLUGIN_RUNTIME_TTL_MS + 1;
+  await h.llmInputHook(input, HOOK_CTX);
+  assert.equal(await snapshot(), undefined);
 });
 
 test("omitted api.version/api.id, stale llm_input observations, and different runs never fabricate metadata", async () => {

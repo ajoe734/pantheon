@@ -1,0 +1,86 @@
+{
+  "task_id": "PERSONA-TOOL-R1-NATIVE-CHILD-AVAILABILITY-20261229",
+  "register_class": "RC2 WP2.3 Persona tools R1",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "base": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+  "source_under_test": "01f77932e16e85701c5802e68b260529e404009a",
+  "environment": "Local isolated Gateway with scripted provider, fixture owner responses and a temporary broker store. No hosted calls, deployment or business events.",
+  "image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+  "observations": [
+    "In an isolated baseline run, tools.effective supplied a core sessions_spawn entry. The adapter resolved openclaw-gateway-core and status.runtimeVersion 2026.7.1 but schema_digest was unknown. The first bound snapshot reported runtime_identity_unverified even with the owner and profile allowing the tool.",
+    "Only tool_call, tool_describe and tool_search were offered to the scripted parent. The Tool Search directory lacked parameters. The authorized after_tool_call result.details for openclaw:core:sessions_spawn supplied source=openclaw, sourceName=core, name=sessions_spawn and actual parameters. api.runtime.version was 2026.7.1. The isolated baseline schema measured 1151 canonical UTF-8 bytes with sha256:5e07e3a617574a8e1ed974ca0857b74a3f98b0ad90a5834e0711de92b3e8f89c. No digest or parameter schema is substituted at runtime.",
+    "The missing historical per-call records prevent attributing the two 2026-12-28 decisions to a single cause. Delegation stays optional."
+  ],
+  "contract": [
+    "A directory-only candidate remains non-invocable. Its discovery field offers tool_describe and a targeted same-run snapshot recheck. Only matching before/after call identifiers and a structured native result can populate native_spawn in the existing authenticated hook envelope.",
+    "The broker consumes the snapshot authorization once. It revalidates hook and factory identity and freshness, checks the live core server and Gateway version, recomputes the schema digest, checks owner and profile, exact allowed child, tenant and parent, read-only intersection and remaining capacity. The supported event shape is limited to 2026.7.1.",
+    "A snapshot never reserves a child. Native tool_call and inner sessions_spawn continue through their existing live authorization and correlation checks. read and sessions_yield remain unverified in the directory-only scenario. The wrapped yield target stays forbidden."
+  ],
+  "validation": [
+    {
+      "command": "npm ci --no-audit --no-fund && npm test",
+      "cwd": "integrations/openclaw/plugins/pantheon-persona-tools (isolated copy)",
+      "result": "46 passed, 0 skipped",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py acceptance/test_persona_day.py --tb=short --disable-warnings -rs",
+      "result": "227 passed, 4 skipped, 179 warnings in 373.97s (0:06:13)",
+      "exit_code": 0,
+      "scope": "Broader regression started before the final rebase and bounds changes. Four optional Hindsight/Postgres container tests skipped because PANTHEON_RUN_HINDSIGHT_CONTAINER_PROBE was unset."
+    },
+    {
+      "command": "python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py acceptance/test_persona_day.py -k 'native_spawn_snapshot or wrapped_spawn or runtime_schema_probe or persona_day or test_r1_native or test_p0c or test_prereq_p0b' --tb=short --disable-warnings -rs",
+      "result": "143 passed, 99 deselected, 113 warnings in 118.46s (0:01:58)",
+      "exit_code": 0,
+      "scope": "Rebased source including final bounds, negative cases, read-only validation and existing child authorization, revocation and correlation tests."
+    },
+    {
+      "command": "python3 -m pytest -q -x services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k research_child --tb=short",
+      "result": "2 passed, 11 deselected, 5 warnings in 138.48s (0:02:18)",
+      "exit_code": 0,
+      "scope": "Rebased source. Both wait and refused_yield scenarios check the same run and owner snapshot, core schema equality at the provider boundary, the read-only validator, exactly one correlated delegation, announce, completion and ticket/checksum readback. No fabricated result from allow or describe alone.",
+      "counters_per_scenario": {
+        "child_spawn": 1,
+        "child_announce": 1,
+        "child_completion": 1,
+        "child_artifact_readback_ok": 1
+      }
+    }
+  ],
+  "readonly_acceptance": {
+    "command": "python3 services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode hosted-readonly",
+    "inputs": "Use the deployed identity and owner readback options documented by --help. Supply a trusted same-run snapshot captured after tool_describe using query=sessions_spawn and include_schema_ref=sessions_spawn, plus the expected persona, tenant and run reference. A native-only page carries a Gateway version and cannot attest a plugin version. Missing inputs return 77 and provide no acceptance.",
+    "scope": "The probe verifies availability. acceptance/persona_day.py independently checks broker-projected spawn, announce, completion and artifact readback for actual use. No natural occurrence is required for deterministic source validation."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_services_jobs_or_persistent_writers": 0,
+    "incremental_rows_per_day": 0,
+    "plugin": "At most one pending native describe or receipt per existing observedLlmTools entry. 500 entries, 16384 bytes per schema, at most 8192000 serialized schema bytes plus bounded metadata. The measured schema would use 575500 bytes across 500 entries. Receipts expire for use after 300 seconds. A later description replaces them. Oldest entries are evicted at the existing cap and process exit frees the cache.",
+    "proposed_manifest_entry": {
+      "owner": "openclaw-gateway-adapter",
+      "kind": "table",
+      "name": "authorizations",
+      "pattern": "SQLite authorizations.runtime_meta",
+      "cadence": "Existing one-use hook authorizations on demand, about 15 per persona per daily cycle or 45 per day across three personas. A description may enrich a later snapshot row only. No extra insert or recurring task.",
+      "growth_per_day": "Up to 8 successful snapshot calls per run by default. At 3 to 10 runs/day, 24 to 80 successful snapshot payloads would carry at most 786432 to 2621440 bytes before consumption at the unchanged 32768-byte envelope limit. This is a volume estimate, not a rate limit on attempts. No unbounded retained growth.",
+      "cap": "2000 rows, 32768 bytes of runtime metadata per row, at most 65536000 metadata bytes excluding SQLite overhead. No cap change.",
+      "cleanup": "Consumed on first use. Expired rows (600 seconds) and excess oldest rows are pruned on insertion.",
+      "bound_proof": "services/openclaw-gateway-adapter/persona_tool_broker.py MAX_PLUGIN_RUNTIME_BYTES, _serialize_plugin_runtime, MAX_AUTHORIZATIONS, AUTHORIZATION_TTL_SECONDS and _Store.add_authorization"
+    }
+  },
+  "residual_findings": [],
+  "source_blobs": {
+    "acceptance/persona_day.py": "2a73c91546787f710c2d91b492c300f77534ae5d",
+    "acceptance/test_persona_day.py": "5dad458dfccdcb0a93ab813b06effa21ff0e0aea",
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts": "e8ed7fa4ca1c44c99abc985828b66a9cd8fce325",
+    "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts": "52a9eae9b15d2173c0efd09a6a34cac82b3aa22e",
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": "bb0e980cd682030a745cb42352a4cf6251ff7b63",
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": "da41ab02da77340582ccdf0d49b44ff111f8d1e3",
+    "services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py": "25f681a319da351b3c658697b7906660a6d13881",
+    "services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py": "d003e5d34743f54af6cf5266572fa65f23d048c4",
+    "services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py": "29ea0c43a4f8cf6b61c69b5c0ce40fd01a971088"
+  }
+}
