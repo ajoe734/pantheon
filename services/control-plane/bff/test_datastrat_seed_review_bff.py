@@ -1015,17 +1015,19 @@ def test_strategy_seed_owner_boundary_unconfigured_or_unreachable_fails_closed_5
 
 
 
-def _page_client(pages, *, fail_on=None, clock=None):
+def _page_client(pages, *, fail_on=None):
     from services.control_plane.bff.source_management_client import SourceManagementClient
     client = SourceManagementClient(base_url="http://seed-owner.invalid", background_seed_read=None)
+    client._seed_headers = lambda: {"X-Tenant-Id": "tenant-dev", "Authorization": "Bearer test-reader"}
     calls = []
+    tokens = [None] + [f"t{i}" for i in range(1, len(pages))]
 
     def fake(method, path, *, params=None, timeout_seconds=None, **_):
         calls.append((params["page_token"], timeout_seconds))
         if fail_on is not None and len(calls) == fail_on:
             from services.control_plane.bff.source_management_client import SourceManagementClientError
             raise SourceManagementClientError("timed out", status_code=503, error_code="CONNECTION_ERROR")
-        index = len(calls) - 1
+        index = tokens.index(params["page_token"])
         return {"items": pages[index], "next_page_token": f"t{index + 1}" if index + 1 < len(pages) else None}
     client._seed_request = fake
     return client, calls
@@ -1054,3 +1056,64 @@ def test_background_seed_read_failure_raises_never_returns_empty() -> None:
     client, _ = _page_client([[{"seed_id": "a"}], [{"seed_id": "b"}]], fail_on=2)
     with pytest.raises(SourceManagementClientError):
         client.read_match_pages(page_size=1)
+
+
+@contextmanager
+def _seed_caller(tenant="tenant-dev"):
+    from services.control_plane.bff.core.owner_reads import authorization, selected_tenant
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    token = encode_jwt_hs256({"tenant_id": tenant, "sub": "seed-reader"}, secret="test-only")
+    auth_mark = authorization.set("Bearer " + token)
+    tenant_mark = selected_tenant.set(tenant)
+    try:
+        yield token
+    finally:
+        selected_tenant.reset(tenant_mark)
+        authorization.reset(auth_mark)
+
+
+def test_background_seed_read_resumes_across_rebuilt_clients(monkeypatch):
+    import io
+    import urllib.parse
+    import urllib.request
+    from services.control_plane.bff.source_management_client import SourceManagementClient
+
+    # Only the requested cursor selects the page. A fresh client must not repeat the prefix.
+    tokens = [None] + [f"opaque+/{i}=" for i in range(1, 100)]
+    calls = []
+
+    def owner(req, timeout):
+        url = urllib.parse.urlsplit(req.full_url)
+        query = urllib.parse.parse_qs(url.query)
+        page = tokens.index(query.pop("page_token", [None])[0])
+        calls.append(page)
+        assert req.get_method() == "GET" and url.path == "/api/source-ingest/management/strategy-seeds"
+        assert query == {"fields": ["match"], "page_size": ["100"]} and timeout == 10.0
+        assert req.get_header("X-tenant-id") == "tenant-dev"
+        assert req.get_header("Authorization") == "Bearer " + credential
+        rows = [{"seed_id": str(i), "match": i == 9876} for i in range(page * 100, (page + 1) * 100)]
+        return io.BytesIO(json.dumps({
+            "items": rows, "next_page_token": tokens[page + 1] if page < 99 else None,
+        }).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", owner)
+
+    def window(**resume):
+        return SourceManagementClient(
+            base_url="http://seed-owner.invalid", timeout_seconds=2.0,
+            background_seed_read=dict(page_size=100, max_pages=50, page_timeout_seconds=10.0,
+                                      budget_seconds=60.0, **resume),
+        ).list_all()
+
+    with _seed_caller() as credential:
+        first = window()
+        assert first.continuation == {"page_token": tokens[50], "page_token_tenant_id": "tenant-dev"}
+        second = window(**first.continuation)
+    assert first.pages == second.pages == 50 and len(first) == len(second) == 5000
+    assert first.partial and not first.resumed and not first.exhausted and first.stop_reason == "page_cap"
+    assert second.partial and second.resumed and second.exhausted and second.stop_reason == "resumed_tail"
+    assert second.next_page_token is None and second.continuation == {}
+    assert calls == list(range(100))
+    assert [r["seed_id"] for r in first + second] == [str(i) for i in range(10000)]
+    assert [r["seed_id"] for r in first + second if r["match"]] == ["9876"]

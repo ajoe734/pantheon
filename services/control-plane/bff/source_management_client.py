@@ -108,11 +108,28 @@ def _safe_json(raw: str) -> Dict[str, Any]:
 class SeedMatchRead(list):
     """Seed rows read for discovery plus how complete the read was."""
 
-    def __init__(self, rows: Any = (), *, pages: int = 0, partial: bool = False, stop_reason: Optional[str] = None) -> None:
+    def __init__(
+        self, rows: Any = (), *, pages: int = 0, partial: bool = False, stop_reason: Optional[str] = None,
+        resumed: bool = False, next_page_token: Optional[str] = None, tenant_id: Optional[str] = None,
+    ) -> None:
         super().__init__(rows)
         self.pages = pages
         self.partial = partial
         self.stop_reason = stop_reason
+        self.resumed = resumed
+        self.next_page_token = next_page_token
+        self.tenant_id = tenant_id
+
+    @property
+    def exhausted(self) -> bool:
+        return not self.partial or self.stop_reason == "resumed_tail"
+
+    @property
+    def continuation(self) -> Dict[str, str]:
+        """Pass back as background_seed_read options. An exhausted window restarts at the head."""
+        if self.next_page_token is None or self.tenant_id is None:
+            return {}
+        return {"page_token": self.next_page_token, "page_token_tenant_id": self.tenant_id}
 
 
 class SourceManagementClient:
@@ -382,6 +399,8 @@ class SourceManagementClient:
     def read_match_pages(
         self,
         *,
+        page_token: Optional[str] = None,
+        page_token_tenant_id: Optional[str] = None,
         page_size: int = 100,
         max_pages: int = 20,
         page_timeout_seconds: float = 10.0,
@@ -393,27 +412,60 @@ class SourceManagementClient:
         Separate from the 2 s interactive limit: each page gets ``page_timeout_seconds`` and the
         whole read ``budget_seconds`` / ``max_pages``. Stopping on either cap leaves ``partial``
         set with the number of seeds seen; a page that fails raises, so an unreachable or denied
-        owner is never mistaken for an empty store.
+        owner is never mistaken for an empty store. Return the last page's continuation to
+        the caller. Source cursors are store positions, so keep the issuing tenant with them.
+        A resumed window can exhaust the store but never represents a full scan by itself.
         """
         started = clock()
-        rows: List[Dict[str, Any]] = []
-        token: Optional[str] = None
-        pages = 0
+        headers = self._seed_headers()
+        tenant = headers["X-Tenant-Id"]
+        if page_token is not None and page_token_tenant_id != tenant:
+            raise SourceManagementClientError(
+                "Seed cursor requires its original tenant", status_code=403, error_code="TENANT_MISMATCH",
+            )
+
+        def valid_cursor(value: Any) -> bool:
+            return (isinstance(value, str) and bool(value.strip())
+                    and not value.lower().startswith("bearer ")
+                    and value not in (headers["Authorization"].removeprefix("Bearer "), self._service_token))
+
+        if page_token is not None and not valid_cursor(page_token):
+            raise SourceManagementClientError(
+                "Invalid seed cursor", status_code=422, error_code="INVALID_PAGE_TOKEN",
+            )
+        read = SeedMatchRead(resumed=page_token is not None, tenant_id=tenant)
+        token = page_token
+        seen = set()
         while True:
-            if pages >= max_pages:
-                return SeedMatchRead(rows, pages=pages, partial=True, stop_reason="page_cap")
-            if pages and clock() - started >= budget_seconds:
-                return SeedMatchRead(rows, pages=pages, partial=True, stop_reason="time_budget")
+            if read.pages >= max_pages:
+                read.stop_reason = "page_cap"
+                break
+            if budget_seconds <= 0 or (read.pages and clock() - started >= budget_seconds):
+                read.stop_reason = "time_budget"
+                break
+            seen.add(token)
             resp = self._seed_request(
                 "GET", "/api/source-ingest/management/strategy-seeds",
                 params={"page_size": page_size, "page_token": token, "fields": "match"},
                 timeout_seconds=page_timeout_seconds,
             )
-            pages += 1
-            rows.extend(item for item in (resp.get("items") or []) if isinstance(item, Mapping))
+            items = resp.get("items")
             token = resp.get("next_page_token")
-            if not token:
-                return SeedMatchRead(rows, pages=pages, partial=False, stop_reason=None)
+            if (not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items)
+                    or "next_page_token" not in resp
+                    or (token is not None and (not valid_cursor(token) or token in seen))):
+                raise SourceManagementClientError(
+                    "Invalid seed match page", status_code=503, error_code="INVALID_SEED_PAGE",
+                )
+            read.pages += 1
+            read.extend(items)
+            if token is None:
+                if read.resumed:
+                    read.stop_reason = "resumed_tail"
+                break
+        read.next_page_token = token
+        read.partial = read.stop_reason is not None
+        return read
 
     def get(self, seed_id: str) -> Optional[StrategySpecSeed]:
         encoded = urllib.parse.quote(seed_id, safe="")
