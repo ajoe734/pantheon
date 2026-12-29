@@ -2236,8 +2236,14 @@ def dispatch_branch_ci_if_needed(
     binding: Mapping[str, Any] | ReviewBinding,
     now: float | None = None,
     prechecked_state: FullCiDispatchState | None = None,
+    recover: bool = False,
 ) -> FullCiDispatchOutcome:
-    """Dispatch full ``Branch CI Gate`` only when confirmed ``not_dispatched``."""
+    """Dispatch full ``Branch CI Gate`` only when confirmed ``not_dispatched``.
+
+    Approvals, operator accepts and labels only start the first run of a
+    ``(pr, head)``, so replaying them never re-runs it. ``recover`` is for the
+    integrator, which classifies the earlier failure and bounds the retries.
+    """
 
     normalized = (
         binding if isinstance(binding, ReviewBinding) else ReviewBinding.from_mapping(binding)
@@ -2251,7 +2257,11 @@ def dispatch_branch_ci_if_needed(
             dispatched=None,
             detail=state.detail,
         )
-    if state.status == FULL_CI_STATUS_DISPATCHED:
+    if state.status == FULL_CI_STATUS_DISPATCHED or (
+        state.status == FULL_CI_STATUS_NOT_DISPATCHED
+        and state.run_id is not None
+        and not recover
+    ):
         return FullCiDispatchOutcome(
             status="dispatched",
             dispatched=True,
@@ -2326,6 +2336,7 @@ def _dispatch_branch_ci_workflow(
     binding: ReviewBinding,
     required: bool = True,
     prechecked_state: FullCiDispatchState | None = None,
+    recover: bool = False,
 ) -> bool:
     """Dispatch full ``Branch CI Gate`` on the exact PR head branch with dedup.
 
@@ -2342,6 +2353,7 @@ def _dispatch_branch_ci_workflow(
         repository=repository,
         binding=binding,
         prechecked_state=prechecked_state,
+        recover=recover,
     )
     if outcome.status == "unsupported":
         return False

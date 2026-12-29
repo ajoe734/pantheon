@@ -10,7 +10,11 @@
   ],
   "design_summary": {
     "pre_review_workflow": ".github/workflows/pr-fast-ci.yml",
-    "pre_review_checks": ["Commit trailers", "Runtime mirror guard", "PR fast checks"],
+    "pre_review_checks": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "PR fast checks"
+    ],
     "post_approval_workflow": ".github/workflows/branch-ci.yml",
     "post_approval_trigger": "Deduplicated workflow_dispatch once per (pr_number, expected_head_sha) via scripts/git/github_review_bridge.py (approve/operator-accept), canonical-review-gate.yml (dispatch-full-ci for delivery:tooling dev PRs), and auto_integrator.py (bounded paginated tri-state: dispatched/unknown/not_dispatched, failing closed as unknown immediately on truncation, duplicate/no-progress pages, or page cap before evaluating active/success/cooldown matches; active runs in queued/in_progress/requested/waiting/pending deduplicate unconditionally regardless of age with no 90-minute expiry; lookup failures, unconfirmed/non-terminal statuses, missing terminal timestamps, and truncated run lists fail closed as unknown without re-dispatching; confirmed terminal retryable failures use updated_at with fallback to created_at for the 10-minute cooldown). Confirmed HTTP 422 legacy branch-ci.yml schema mismatches (unexpected inputs provided, required legacy promote_pr_number, or missing workflow_dispatch trigger) return deterministic incompatible_head errors so auto_integrator.py reopens the source task via ci-red for refresh-and-re-handoff instead of looping, while transient/auth/rate-limit/missing-ref/generic errors stay retryable in waiting. On dev PR workflow_dispatch runs, branch-ci.yml job publish-dispatch-status (least-privilege statuses: write, no checkout, gated on prepare-merge == success, exact SHA, numeric pr_number, base_ref == dev, 3-attempt retry) publishes Smoke acceptance and Service suites commit statuses (StatusContext, app_id 15368; never posting success for skipped/cancelled or failure for cancelled) so both PR #9399 and the live command runtime observe both required checks in statusCheckRollup. As defense in depth, both auto_integrator.integrate_candidate and locked revalidate_before_merge also strictly verify the latest unique same-PR/head/attempt workflow_dispatch run, required job success (never skipped or run.conclusion == success alone), merge-tree step proof (requiring Classify docs-only change proof if any core aggregate leg is skipped, excluding unmatched Persona Owner Contract), and GitHub mergeable mergeStateStatus (CLEAN/HAS_HOOKS/UNSTABLE, never BLOCKED/UNKNOWN/BEHIND/DIRTY) when those two contexts are absent from a 5-item rollup.",
     "concurrency_isolation": "run-name includes PR#{pr_number}; concurrency.group uses pr-{pr}-{sha} for PR dispatches (cancel-in-progress=false) and {event_name}-{ref} for pushes/other events so PR dispatches never cancel push runs sharing the same ref (e.g. hotfix/**) or duplicate in-flight PR runs",
@@ -18,21 +22,125 @@
     "component_classification_parity": "In branch-ci.yml 'Classify changed components' (id: boundary) only, PR workflow_dispatch diffs HEAD^1 (verified against PINNED_BASE_SHA) against HEAD^2 (verified against EXPECTED_HEAD_SHA), matching pull_request base..head semantics when dev independently advances product paths while tests continue executing on the merged HEAD tree. Missing or mismatched PINNED_BASE_SHA / EXPECTED_HEAD_SHA fails closed.",
     "anti_deadlock_rule": "Reviewers check fast checks only before approving (docs/conventions/GIT_WORKFLOW.md § 2.3.1); Smoke acceptance and Service suites remain unreported (never skipped or failing placeholders) until post-approval dispatch, so GitHub blocks merge and auto_integrator.py waits instead of ci-red",
     "manual_pre_review_full_ci": "gh workflow run branch-ci.yml --ref <branch> -f expected_head_sha=<sha> -f pr_number=<n> -f base_ref=dev",
-    "unchanged_surfaces": ["GitHub branch protection on dev (5 required checks, app_id 15368, strict=false, enforce_admins=true) and master", "branch-ci.yml push triggers (hotfix/**, dev, publish/**, master) and dev push cancel-in-progress=false", "branch-ci.yml Smoke acceptance and Service suites test lists, assertions, and timeouts", "docs/operations/storage-manifest.json (no new persistent writers)"]
+    "unchanged_surfaces": [
+      "GitHub branch protection on dev (5 required checks, app_id 15368, strict=false, enforce_admins=true) and master",
+      "branch-ci.yml push triggers (hotfix/**, dev, publish/**, master) and dev push cancel-in-progress=false",
+      "branch-ci.yml Smoke acceptance and Service suites test lists, assertions, and timeouts",
+      "docs/operations/storage-manifest.json (no new persistent writers)"
+    ]
   },
   "pull_request_workflow_inventory": [
-    {"workflow": ".github/workflows/pr-fast-ci.yml", "branches": ["dev"], "paths_filtered": false, "disposition": "new pre-review fast checks"},
-    {"workflow": ".github/workflows/branch-ci.yml", "branches": ["master"], "paths_filtered": false, "disposition": "dev PRs moved to post-approval workflow_dispatch; push triggers unchanged"},
-    {"workflow": ".github/workflows/canonical-review-gate.yml", "branches": ["dev", "master"], "paths_filtered": false, "disposition": "kept; also dispatches branch-ci.yml on delivery:tooling dev PRs"},
-    {"workflow": ".github/workflows/persona-owner-contract.yml", "branches": [], "triggers": ["workflow_call", "workflow_dispatch"], "paths_filtered": true, "disposition": "moved off dev pull_request (39 path filters) to post-approval branch-ci.yml workflow_call on pinned merged tree, gated by Service suites; manual workflow_dispatch preserved"},
-    {"workflow": ".github/workflows/dependency-alert-reachability.yml", "branches": ["all"], "paths_filtered": true, "disposition": "unchanged (7 path filters)"},
-    {"workflow": ".github/workflows/stage-0-ci.yml", "branches": ["backend-dev-publish-20260429", "master", "main"], "paths_filtered": false, "disposition": "unchanged (already off dev PRs; nightly 17 3 * * *)"},
-    {"workflow": ".github/workflows/bff-route-diff.yml", "branches": ["backend-dev-publish-20260429", "master", "main"], "paths_filtered": false, "disposition": "unchanged"},
-    {"workflow": ".github/workflows/gh-actions.yml", "branches": ["backend-dev-publish-20260429", "master", "main"], "paths_filtered": false, "disposition": "unchanged"},
-    {"workflow": ".github/workflows/regression-tests.yml", "branches": ["backend-dev-publish-20260429", "master", "main"], "paths_filtered": false, "disposition": "unchanged"},
-    {"workflow": ".github/workflows/research-regression-tests.yml", "branches": ["backend-dev-publish-20260429", "master", "main"], "paths_filtered": false, "disposition": "unchanged"},
-    {"workflow": ".github/workflows/syntax-tests.yml", "branches": ["backend-dev-publish-20260429", "master", "main"], "paths_filtered": false, "disposition": "unchanged"},
-    {"workflow": ".github/workflows/p0-bridge-guards.yml", "branches": ["main"], "paths_filtered": false, "disposition": "unchanged"}
+    {
+      "workflow": ".github/workflows/pr-fast-ci.yml",
+      "branches": [
+        "dev"
+      ],
+      "paths_filtered": false,
+      "disposition": "new pre-review fast checks"
+    },
+    {
+      "workflow": ".github/workflows/branch-ci.yml",
+      "branches": [
+        "master"
+      ],
+      "paths_filtered": false,
+      "disposition": "dev PRs moved to post-approval workflow_dispatch; push triggers unchanged"
+    },
+    {
+      "workflow": ".github/workflows/canonical-review-gate.yml",
+      "branches": [
+        "dev",
+        "master"
+      ],
+      "paths_filtered": false,
+      "disposition": "kept; also dispatches branch-ci.yml on delivery:tooling dev PRs"
+    },
+    {
+      "workflow": ".github/workflows/persona-owner-contract.yml",
+      "branches": [],
+      "triggers": [
+        "workflow_call",
+        "workflow_dispatch"
+      ],
+      "paths_filtered": true,
+      "disposition": "moved off dev pull_request (39 path filters) to post-approval branch-ci.yml workflow_call on pinned merged tree, gated by Service suites; manual workflow_dispatch preserved"
+    },
+    {
+      "workflow": ".github/workflows/dependency-alert-reachability.yml",
+      "branches": [
+        "all"
+      ],
+      "paths_filtered": true,
+      "disposition": "unchanged (7 path filters)"
+    },
+    {
+      "workflow": ".github/workflows/stage-0-ci.yml",
+      "branches": [
+        "backend-dev-publish-20260429",
+        "master",
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged (already off dev PRs; nightly 17 3 * * *)"
+    },
+    {
+      "workflow": ".github/workflows/bff-route-diff.yml",
+      "branches": [
+        "backend-dev-publish-20260429",
+        "master",
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/gh-actions.yml",
+      "branches": [
+        "backend-dev-publish-20260429",
+        "master",
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/regression-tests.yml",
+      "branches": [
+        "backend-dev-publish-20260429",
+        "master",
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/research-regression-tests.yml",
+      "branches": [
+        "backend-dev-publish-20260429",
+        "master",
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/syntax-tests.yml",
+      "branches": [
+        "backend-dev-publish-20260429",
+        "master",
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/p0-bridge-guards.yml",
+      "branches": [
+        "main"
+      ],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    }
   ],
   "baseline_metrics_24h": {
     "background_snapshot_taipei": "2026-12-27 01:17 Taipei: 136 queued, Pantheon 84, shared ~40 concurrency cap",
@@ -41,7 +149,13 @@
     "window_end": "2026-12-26T19:58:51Z",
     "window_hours": 24,
     "coverage": "100% (all runs and all jobs fetched; no sampling)",
-    "methodology": {"runs_endpoint": "GET repos/ajoe734/pantheon/actions/workflows/branch-ci.yml/runs?event=pull_request&created={start}..{end}&per_page=100&page={p}", "jobs_endpoint": "GET repos/ajoe734/pantheon/actions/runs/{run_id}/jobs?per_page=100&page={p}", "pr_mapping": "run.pull_requests[0].number, falling back to GET repos/ajoe734/pantheon/pulls?state=all&head=ajoe734:{head_branch}", "formulas": "exclude conclusion=skipped; job_exec_min=(completed_at-started_at)/60 (completed); job_q_min=(started_at-created_at)/60; aggregate per PR across all runs", "recompute": "re-run the same read-only GitHub Actions query over the window (or post-merge >=24h window across pr-fast-ci.yml + dispatched branch-ci.yml)"},
+    "methodology": {
+      "runs_endpoint": "GET repos/ajoe734/pantheon/actions/workflows/branch-ci.yml/runs?event=pull_request&created={start}..{end}&per_page=100&page={p}",
+      "jobs_endpoint": "GET repos/ajoe734/pantheon/actions/runs/{run_id}/jobs?per_page=100&page={p}",
+      "pr_mapping": "run.pull_requests[0].number, falling back to GET repos/ajoe734/pantheon/pulls?state=all&head=ajoe734:{head_branch}",
+      "formulas": "exclude conclusion=skipped; job_exec_min=(completed_at-started_at)/60 (completed); job_q_min=(started_at-created_at)/60; aggregate per PR across all runs",
+      "recompute": "re-run the same read-only GitHub Actions query over the window (or post-merge >=24h window across pr-fast-ci.yml + dispatched branch-ci.yml)"
+    },
     "total_runs": 151,
     "fetched_runs": 151,
     "runs_fetched_100pct": true,
@@ -49,14 +163,69 @@
     "pr_count": 73,
     "runs_per_pr_mean": 2.07,
     "total_non_skipped_jobs": 2021,
-    "conclusions": {"queued": 2, "in_progress": 2, "cancelled": 56, "success": 74, "failure": 17},
-    "runner_minutes_per_run": {"n": 143, "total": 13093.88, "mean": 91.57, "median": 105.87, "p90": 125.1, "max": 234.65},
-    "runner_minutes_per_pr": {"n": 73, "total": 13093.9, "mean": 179.37, "median": 119.93, "p90": 375.15, "max": 1126.05},
-    "max_job_queue_wait_minutes_per_run": {"n": 143, "total": 2991.93, "mean": 20.92, "median": 16.42, "p90": 46.32, "max": 73.58},
-    "max_job_queue_wait_minutes_per_pr": {"n": 73, "total": 2109.37, "mean": 28.9, "median": 27.53, "p90": 53.92, "max": 73.58},
-    "mean_job_queue_wait_minutes_per_pr": {"n": 73, "total": 865.57, "mean": 11.86, "median": 10.07, "p90": 23.84, "max": 35.08},
-    "job_exec_minutes": {"n": 1947, "total": 13093.88, "mean": 6.73, "median": 4.13, "p90": 15.08, "max": 53.1},
-    "job_queue_wait_minutes": {"n": 1981, "total": 20980.03, "mean": 10.59, "median": 5.78, "p90": 28.1, "max": 73.58},
+    "conclusions": {
+      "queued": 2,
+      "in_progress": 2,
+      "cancelled": 56,
+      "success": 74,
+      "failure": 17
+    },
+    "runner_minutes_per_run": {
+      "n": 143,
+      "total": 13093.88,
+      "mean": 91.57,
+      "median": 105.87,
+      "p90": 125.1,
+      "max": 234.65
+    },
+    "runner_minutes_per_pr": {
+      "n": 73,
+      "total": 13093.9,
+      "mean": 179.37,
+      "median": 119.93,
+      "p90": 375.15,
+      "max": 1126.05
+    },
+    "max_job_queue_wait_minutes_per_run": {
+      "n": 143,
+      "total": 2991.93,
+      "mean": 20.92,
+      "median": 16.42,
+      "p90": 46.32,
+      "max": 73.58
+    },
+    "max_job_queue_wait_minutes_per_pr": {
+      "n": 73,
+      "total": 2109.37,
+      "mean": 28.9,
+      "median": 27.53,
+      "p90": 53.92,
+      "max": 73.58
+    },
+    "mean_job_queue_wait_minutes_per_pr": {
+      "n": 73,
+      "total": 865.57,
+      "mean": 11.86,
+      "median": 10.07,
+      "p90": 23.84,
+      "max": 35.08
+    },
+    "job_exec_minutes": {
+      "n": 1947,
+      "total": 13093.88,
+      "mean": 6.73,
+      "median": 4.13,
+      "p90": 15.08,
+      "max": 53.1
+    },
+    "job_queue_wait_minutes": {
+      "n": 1981,
+      "total": 20980.03,
+      "mean": 10.59,
+      "median": 5.78,
+      "p90": 28.1,
+      "max": 73.58
+    },
     "post_merge_followup": "Non-blocking operational monitoring: re-run the same >=24h GitHub Actions run/job query over pr-fast-ci.yml and dispatched branch-ci.yml runs (including called persona-owner-contract.yml jobs) after >=1 day post-merge to compare per-PR runner minutes and queue wait.",
     "persona_owner_contract_24h": {
       "window_start": "2026-12-25T19:58:51Z",
@@ -68,109 +237,829 @@
       "pr_count": 11,
       "runs_per_pr_mean": 2.27,
       "total_non_skipped_jobs": 25,
-      "conclusions": {"success": 25},
-      "job_exec_minutes": {"n": 25, "total": 297.1, "mean": 11.88, "median": 12.57, "p90": 13.53, "max": 15.13},
-      "job_queue_wait_minutes": {"n": 25, "total": 173.03, "mean": 6.92, "median": 3.57, "p90": 14.92, "max": 26.58},
-      "runner_minutes_per_pr": {"n": 11, "total": 297.11, "mean": 27.01, "median": 15.13, "p90": 54.47, "max": 79.75},
-      "max_job_queue_wait_minutes_per_pr": {"n": 11, "total": 89.8, "mean": 8.16, "median": 3.4, "p90": 16.35, "max": 26.58},
-      "mean_job_queue_wait_minutes_per_pr": {"n": 11, "total": 67.46, "mean": 6.13, "median": 3.4, "p90": 12.37, "max": 14.96},
+      "conclusions": {
+        "success": 25
+      },
+      "job_exec_minutes": {
+        "n": 25,
+        "total": 297.1,
+        "mean": 11.88,
+        "median": 12.57,
+        "p90": 13.53,
+        "max": 15.13
+      },
+      "job_queue_wait_minutes": {
+        "n": 25,
+        "total": 173.03,
+        "mean": 6.92,
+        "median": 3.57,
+        "p90": 14.92,
+        "max": 26.58
+      },
+      "runner_minutes_per_pr": {
+        "n": 11,
+        "total": 297.11,
+        "mean": 27.01,
+        "median": 15.13,
+        "p90": 54.47,
+        "max": 79.75
+      },
+      "max_job_queue_wait_minutes_per_pr": {
+        "n": 11,
+        "total": 89.8,
+        "mean": 8.16,
+        "median": 3.4,
+        "p90": 16.35,
+        "max": 26.58
+      },
+      "mean_job_queue_wait_minutes_per_pr": {
+        "n": 11,
+        "total": 67.46,
+        "mean": 6.13,
+        "median": 3.4,
+        "p90": 12.37,
+        "max": 14.96
+      },
       "per_pr_24h": [
-        {"pr": 9373, "branch": "task/RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226-DEV", "runs": 7, "runner_min": 79.75, "max_q_min": 16.35, "mean_q_min": 6.92, "jobs": 7},
-        {"pr": 9374, "branch": "task/FIX-PERSONA-POOL-REFILL-FAMILIES-20261226", "runs": 5, "runner_min": 54.47, "max_q_min": 26.58, "mean_q_min": 14.96, "jobs": 5},
-        {"pr": 9361, "branch": "task/FIX-READ-ACTION-EVIDENCE-SEGMENT-EFFECTIVE-20261226", "runs": 3, "runner_min": 40.32, "max_q_min": 1.05, "mean_q_min": 0.83, "jobs": 3},
-        {"pr": 9367, "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV", "runs": 2, "runner_min": 24.2, "max_q_min": 1.08, "mean_q_min": 0.96, "jobs": 2},
-        {"pr": 9371, "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226", "runs": 2, "runner_min": 19.85, "max_q_min": 2.57, "mean_q_min": 1.62, "jobs": 2},
-        {"pr": 9394, "branch": "task/EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226", "runs": 1, "runner_min": 15.13, "max_q_min": 1.12, "mean_q_min": 1.12, "jobs": 1},
-        {"pr": 9393, "branch": "task/ALPHA-TEMPLATE-REGISTRY-TYPE-BOUND-20261226", "runs": 1, "runner_min": 14.65, "max_q_min": 12.12, "mean_q_min": 12.12, "jobs": 1},
-        {"pr": 9348, "branch": "task/BFF-DATA-SOURCE-DETAIL-OFFERING-AND-FRESHNESS-20261226", "runs": 1, "runner_min": 12.9, "max_q_min": 3.33, "mean_q_min": 3.33, "jobs": 1},
-        {"pr": 9397, "branch": "task/DEV-FIX-6A40794426268960", "runs": 1, "runner_min": 12.67, "max_q_min": 12.37, "mean_q_min": 12.37, "jobs": 1},
-        {"pr": 9398, "branch": "task/FINMIND-GATE-PENDING-PAGE-20261226", "runs": 1, "runner_min": 12.57, "max_q_min": 3.4, "mean_q_min": 3.4, "jobs": 1},
-        {"pr": 9385, "branch": "task/WIRE-DEV-DEPLOY-EVOLUTION-POSTMORTEMS-READ-GRANTS-20261226", "runs": 1, "runner_min": 10.6, "max_q_min": 9.83, "mean_q_min": 9.83, "jobs": 1}
+        {
+          "pr": 9373,
+          "branch": "task/RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226-DEV",
+          "runs": 7,
+          "runner_min": 79.75,
+          "max_q_min": 16.35,
+          "mean_q_min": 6.92,
+          "jobs": 7
+        },
+        {
+          "pr": 9374,
+          "branch": "task/FIX-PERSONA-POOL-REFILL-FAMILIES-20261226",
+          "runs": 5,
+          "runner_min": 54.47,
+          "max_q_min": 26.58,
+          "mean_q_min": 14.96,
+          "jobs": 5
+        },
+        {
+          "pr": 9361,
+          "branch": "task/FIX-READ-ACTION-EVIDENCE-SEGMENT-EFFECTIVE-20261226",
+          "runs": 3,
+          "runner_min": 40.32,
+          "max_q_min": 1.05,
+          "mean_q_min": 0.83,
+          "jobs": 3
+        },
+        {
+          "pr": 9367,
+          "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV",
+          "runs": 2,
+          "runner_min": 24.2,
+          "max_q_min": 1.08,
+          "mean_q_min": 0.96,
+          "jobs": 2
+        },
+        {
+          "pr": 9371,
+          "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226",
+          "runs": 2,
+          "runner_min": 19.85,
+          "max_q_min": 2.57,
+          "mean_q_min": 1.62,
+          "jobs": 2
+        },
+        {
+          "pr": 9394,
+          "branch": "task/EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226",
+          "runs": 1,
+          "runner_min": 15.13,
+          "max_q_min": 1.12,
+          "mean_q_min": 1.12,
+          "jobs": 1
+        },
+        {
+          "pr": 9393,
+          "branch": "task/ALPHA-TEMPLATE-REGISTRY-TYPE-BOUND-20261226",
+          "runs": 1,
+          "runner_min": 14.65,
+          "max_q_min": 12.12,
+          "mean_q_min": 12.12,
+          "jobs": 1
+        },
+        {
+          "pr": 9348,
+          "branch": "task/BFF-DATA-SOURCE-DETAIL-OFFERING-AND-FRESHNESS-20261226",
+          "runs": 1,
+          "runner_min": 12.9,
+          "max_q_min": 3.33,
+          "mean_q_min": 3.33,
+          "jobs": 1
+        },
+        {
+          "pr": 9397,
+          "branch": "task/DEV-FIX-6A40794426268960",
+          "runs": 1,
+          "runner_min": 12.67,
+          "max_q_min": 12.37,
+          "mean_q_min": 12.37,
+          "jobs": 1
+        },
+        {
+          "pr": 9398,
+          "branch": "task/FINMIND-GATE-PENDING-PAGE-20261226",
+          "runs": 1,
+          "runner_min": 12.57,
+          "max_q_min": 3.4,
+          "mean_q_min": 3.4,
+          "jobs": 1
+        },
+        {
+          "pr": 9385,
+          "branch": "task/WIRE-DEV-DEPLOY-EVOLUTION-POSTMORTEMS-READ-GRANTS-20261226",
+          "runs": 1,
+          "runner_min": 10.6,
+          "max_q_min": 9.83,
+          "mean_q_min": 9.83,
+          "jobs": 1
+        }
       ]
     },
     "per_pr_24h": [
-      {"pr": 9365, "branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226", "runs": 11, "runner_min": 1126.05, "max_q_min": 53.27, "mean_q_min": 8.16, "jobs": 148},
-      {"pr": 9373, "branch": "task/RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226-DEV", "runs": 7, "runner_min": 560.22, "max_q_min": 73.58, "mean_q_min": 14.08, "jobs": 99},
-      {"pr": 9364, "branch": "task/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225", "runs": 8, "runner_min": 516.12, "max_q_min": 62.6, "mean_q_min": 7.75, "jobs": 86},
-      {"pr": 9330, "branch": "task/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-4", "runs": 4, "runner_min": 438.17, "max_q_min": 27.92, "mean_q_min": 9.18, "jobs": 60},
-      {"pr": 9351, "branch": "task/REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-9", "runs": 6, "runner_min": 436.47, "max_q_min": 9.97, "mean_q_min": 2.03, "jobs": 88},
-      {"pr": 9387, "branch": "task/OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226-DEV", "runs": 4, "runner_min": 426.72, "max_q_min": 58.5, "mean_q_min": 13.9, "jobs": 45},
-      {"pr": 9374, "branch": "task/FIX-PERSONA-POOL-REFILL-FAMILIES-20261226", "runs": 5, "runner_min": 388.3, "max_q_min": 57.67, "mean_q_min": 11.88, "jobs": 71},
-      {"pr": 9382, "branch": "task/MARKET-DATA-HISTORY-REPLAY-CHECK-20261226", "runs": 5, "runner_min": 381.7, "max_q_min": 47.2, "mean_q_min": 19.66, "jobs": 45},
-      {"pr": 9350, "branch": "task/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-5", "runs": 3, "runner_min": 348.93, "max_q_min": 12.82, "mean_q_min": 4.44, "jobs": 45},
-      {"pr": 9341, "branch": "task/TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225", "runs": 5, "runner_min": 308.78, "max_q_min": 38.57, "mean_q_min": 10.59, "jobs": 58},
-      {"pr": 9329, "branch": "task/DEV-FIX-F6631BC7D316FEE8", "runs": 4, "runner_min": 304.1, "max_q_min": 20.7, "mean_q_min": 4.85, "jobs": 58},
-      {"pr": 9381, "branch": "task/MEMORY-KNOWLEDGE-ISOLATED-E2E-20261226", "runs": 2, "runner_min": 295.73, "max_q_min": 45.57, "mean_q_min": 14.92, "jobs": 30},
-      {"pr": 9346, "branch": "task/DEV-FIX-D5307E29B5F8BFF5", "runs": 4, "runner_min": 287.78, "max_q_min": 19.68, "mean_q_min": 3.58, "jobs": 60},
-      {"pr": 9361, "branch": "task/FIX-READ-ACTION-EVIDENCE-SEGMENT-EFFECTIVE-20261226", "runs": 3, "runner_min": 273.82, "max_q_min": 14.62, "mean_q_min": 3.77, "jobs": 45},
-      {"pr": 9343, "branch": "task/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-5", "runs": 3, "runner_min": 244.45, "max_q_min": 37.18, "mean_q_min": 14.88, "jobs": 30},
-      {"pr": 9349, "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225", "runs": 2, "runner_min": 233.32, "max_q_min": 16.97, "mean_q_min": 6.28, "jobs": 30},
-      {"pr": 9347, "branch": "task/FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225-DEV-2", "runs": 2, "runner_min": 232.97, "max_q_min": 14.73, "mean_q_min": 5.39, "jobs": 30},
-      {"pr": 9384, "branch": "task/NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226", "runs": 2, "runner_min": 228.92, "max_q_min": 69.35, "mean_q_min": 23.8, "jobs": 30},
-      {"pr": 9371, "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226", "runs": 2, "runner_min": 225.08, "max_q_min": 15.63, "mean_q_min": 4.02, "jobs": 30},
-      {"pr": 9383, "branch": "task/PERSONA-AUTONOMY-ISOLATED-E2E-20261226", "runs": 2, "runner_min": 216.7, "max_q_min": 36.22, "mean_q_min": 19.77, "jobs": 30},
-      {"pr": 9337, "branch": "task/TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV-2", "runs": 2, "runner_min": 216.4, "max_q_min": 33.52, "mean_q_min": 14.26, "jobs": 30},
-      {"pr": 9357, "branch": "task/RETIRE-OBSOLETE-AGORA-HOSTED-WORKFLOW-20261226", "runs": 2, "runner_min": 214.25, "max_q_min": 3.82, "mean_q_min": 1.41, "jobs": 30},
-      {"pr": 9334, "branch": "task/DEV-PROMOTION-ADMISSION-SELF-DEADLOCK-20261225", "runs": 2, "runner_min": 204.18, "max_q_min": 0.07, "mean_q_min": 0.05, "jobs": 30},
-      {"pr": 9360, "branch": "task/OPS-CROSS-PROJECT-HOST-ACCESS-20261226", "runs": 2, "runner_min": 201.62, "max_q_min": 15.33, "mean_q_min": 6.64, "jobs": 30},
-      {"pr": 9375, "branch": "task/RUNTIME-RECOVERY-RECEIPT-LIMIT-20261226-v2", "runs": 2, "runner_min": 193.42, "max_q_min": 51.72, "mean_q_min": 21.93, "jobs": 30},
-      {"pr": 9332, "branch": "tooling/register-research-store-import-20261225", "runs": 2, "runner_min": 192.43, "max_q_min": 15.97, "mean_q_min": 4.2, "jobs": 30},
-      {"pr": 9395, "branch": "task/STAGING-SEED-BUILDER-OS-LOGIN-20261227", "runs": 1, "runner_min": 162.33, "max_q_min": 20.48, "mean_q_min": 10.68, "jobs": 15},
-      {"pr": 9393, "branch": "task/ALPHA-TEMPLATE-REGISTRY-TYPE-BOUND-20261226", "runs": 1, "runner_min": 132.67, "max_q_min": 33.37, "mean_q_min": 17.71, "jobs": 15},
-      {"pr": 9390, "branch": "task/RC3-STORAGE-RESIDUALS-20261227", "runs": 1, "runner_min": 131.6, "max_q_min": 58.42, "mean_q_min": 25.16, "jobs": 15},
-      {"pr": 9358, "branch": "task/PROVISION-EVOLUTION-READBACK-READONLY-PRINCIPALS-20261226", "runs": 1, "runner_min": 129.72, "max_q_min": 8.5, "mean_q_min": 2.29, "jobs": 15},
-      {"pr": 9385, "branch": "task/WIRE-DEV-DEPLOY-EVOLUTION-POSTMORTEMS-READ-GRANTS-20261226", "runs": 1, "runner_min": 125.35, "max_q_min": 41.65, "mean_q_min": 26.9, "jobs": 15},
-      {"pr": 9345, "branch": "task/DEV-FIX-21670116E07FCEE6", "runs": 1, "runner_min": 124.1, "max_q_min": 33.4, "mean_q_min": 14.81, "jobs": 15},
-      {"pr": 9354, "branch": "promote/v2026.12.26.8", "runs": 1, "runner_min": 123.0, "max_q_min": 21.42, "mean_q_min": 8.44, "jobs": 15},
-      {"pr": 9362, "branch": "task/FIX-SMOKE-HOLIDAY-DATE-TESTS-20261226", "runs": 2, "runner_min": 122.95, "max_q_min": 18.35, "mean_q_min": 5.29, "jobs": 28},
-      {"pr": 9388, "branch": "task/STAGING-DRILL-OFFLINE-READINESS-20261226", "runs": 1, "runner_min": 122.7, "max_q_min": 33.68, "mean_q_min": 19.29, "jobs": 15},
-      {"pr": 9339, "branch": "task/REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-8", "runs": 1, "runner_min": 120.17, "max_q_min": 34.68, "mean_q_min": 18.77, "jobs": 15},
-      {"pr": 9391, "branch": "task/PAPER-RETIREMENT-RECORD-SCOPE-20261226", "runs": 1, "runner_min": 119.93, "max_q_min": 45.67, "mean_q_min": 24.83, "jobs": 15},
-      {"pr": 9386, "branch": "promote/v2026.12.26.15", "runs": 1, "runner_min": 119.62, "max_q_min": 55.13, "mean_q_min": 35.08, "jobs": 15},
-      {"pr": 9338, "branch": "promote/v2026.12.26.1", "runs": 1, "runner_min": 119.48, "max_q_min": 28.5, "mean_q_min": 16.44, "jobs": 15},
-      {"pr": 9394, "branch": "task/EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226", "runs": 1, "runner_min": 117.62, "max_q_min": 53.98, "mean_q_min": 30.82, "jobs": 15},
-      {"pr": 9355, "branch": "tooling/supervisor-delivery-health-refresh-20261226", "runs": 1, "runner_min": 116.88, "max_q_min": 20.57, "mean_q_min": 7.57, "jobs": 15},
-      {"pr": 9336, "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-4", "runs": 1, "runner_min": 114.87, "max_q_min": 22.85, "mean_q_min": 9.48, "jobs": 15},
-      {"pr": 9368, "branch": "task/STAGING-SANITIZED-SEED-SNAPSHOT-BUILDER-20261226", "runs": 1, "runner_min": 114.3, "max_q_min": 24.08, "mean_q_min": 8.13, "jobs": 15},
-      {"pr": 9328, "branch": "task/DEV-FIX-A80694F5E54ADCE1", "runs": 1, "runner_min": 113.58, "max_q_min": 43.27, "mean_q_min": 16.67, "jobs": 15},
-      {"pr": 9348, "branch": "task/BFF-DATA-SOURCE-DETAIL-OFFERING-AND-FRESHNESS-20261226", "runs": 1, "runner_min": 113.38, "max_q_min": 2.58, "mean_q_min": 2.58, "jobs": 15},
-      {"pr": 9370, "branch": "task/ORCH-REVIEW-ECD7B53BB6AE", "runs": 1, "runner_min": 113.02, "max_q_min": 2.32, "mean_q_min": 1.37, "jobs": 15},
-      {"pr": 9342, "branch": "task/SOURCE-RETENTION-PINS-WIRED-20261224-DEV-4", "runs": 1, "runner_min": 112.52, "max_q_min": 33.62, "mean_q_min": 14.87, "jobs": 15},
-      {"pr": 9327, "branch": "task/DEV-FIX-14BA739DA3A6EC89", "runs": 2, "runner_min": 111.7, "max_q_min": 46.48, "mean_q_min": 11.62, "jobs": 28},
-      {"pr": 9367, "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV", "runs": 2, "runner_min": 110.6, "max_q_min": 15.75, "mean_q_min": 4.46, "jobs": 28},
-      {"pr": 9356, "branch": "task/FIX-INCIDENT-STORE-CONCURRENCY-LOCK-20261226", "runs": 1, "runner_min": 108.08, "max_q_min": 15.37, "mean_q_min": 9.7, "jobs": 15},
-      {"pr": 9369, "branch": "task/DEV-FIX-162C137CB2CEDB6C", "runs": 1, "runner_min": 106.07, "max_q_min": 9.35, "mean_q_min": 4.8, "jobs": 15},
-      {"pr": 9280, "branch": "task/DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225", "runs": 1, "runner_min": 104.77, "max_q_min": 31.3, "mean_q_min": 23.85, "jobs": 15},
-      {"pr": 9377, "branch": "task/STAGING-SEED-BUILDER-POSTGRES-IMAGE-PIN-20261226", "runs": 1, "runner_min": 103.23, "max_q_min": 38.87, "mean_q_min": 20.88, "jobs": 15},
-      {"pr": 9359, "branch": "task/FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226", "runs": 2, "runner_min": 101.82, "max_q_min": 9.2, "mean_q_min": 1.86, "jobs": 28},
-      {"pr": 9333, "branch": "task/SOURCE-CHIP-SESSION-TEST-HOLIDAY-CLOCK-20261225", "runs": 1, "runner_min": 100.33, "max_q_min": 4.28, "mean_q_min": 1.33, "jobs": 15},
-      {"pr": 9396, "branch": "task/TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226", "runs": 1, "runner_min": 100.3, "max_q_min": 29.38, "mean_q_min": 18.45, "jobs": 15},
-      {"pr": 9340, "branch": "task/DEV-FIX-D5307E29B5F8BFF5-DEV-2", "runs": 1, "runner_min": 100.13, "max_q_min": 29.92, "mean_q_min": 20.53, "jobs": 15},
-      {"pr": 9379, "branch": "task/TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112", "runs": 2, "runner_min": 99.82, "max_q_min": 47.2, "mean_q_min": 13.54, "jobs": 28},
-      {"pr": 9352, "branch": "task/ACTIVITY-LOG-ROTATION-CHURN-20261226", "runs": 1, "runner_min": 99.47, "max_q_min": 9.72, "mean_q_min": 4.14, "jobs": 15},
-      {"pr": 9335, "branch": "task/DEV-FIX-D5307E29B5F8BFF5-DEV", "runs": 1, "runner_min": 98.48, "max_q_min": 27.53, "mean_q_min": 10.07, "jobs": 15},
-      {"pr": 9366, "branch": "task/ORCH-REVIEW-8EE72B2BE251", "runs": 1, "runner_min": 97.22, "max_q_min": 14.92, "mean_q_min": 7.08, "jobs": 15},
-      {"pr": 9397, "branch": "task/DEV-FIX-6A40794426268960", "runs": 1, "runner_min": 95.48, "max_q_min": 36.92, "mean_q_min": 15.49, "jobs": 15},
-      {"pr": 9392, "branch": "task/OWNER-SELECTION-RULE-20261226", "runs": 1, "runner_min": 94.22, "max_q_min": 53.68, "mean_q_min": 27.0, "jobs": 15},
-      {"pr": 9331, "branch": "promote/v2026.12.25.14", "runs": 1, "runner_min": 87.85, "max_q_min": 19.62, "mean_q_min": 9.35, "jobs": 15},
-      {"pr": 9380, "branch": "task/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6", "runs": 2, "runner_min": 64.33, "max_q_min": 46.5, "mean_q_min": 17.5, "jobs": 20},
-      {"pr": 9398, "branch": "task/FINMIND-GATE-PENDING-PAGE-20261226", "runs": 1, "runner_min": 19.67, "max_q_min": 26.8, "mean_q_min": 13.07, "jobs": 14},
-      {"pr": 9363, "branch": "task/RUNTIME-RECOVERY-RECEIPT-LIMIT-20261226", "runs": 2, "runner_min": 5.68, "max_q_min": 7.97, "mean_q_min": 2.18, "jobs": 19},
-      {"pr": 9376, "branch": "tooling/register-mgmt-audit-20261226", "runs": 2, "runner_min": 4.35, "max_q_min": 12.18, "mean_q_min": 6.54, "jobs": 9},
-      {"pr": 9389, "branch": "tooling/sync-rc6-hosted-deploy-20261226", "runs": 1, "runner_min": 3.1, "max_q_min": 42.62, "mean_q_min": 26.16, "jobs": 5},
-      {"pr": 9344, "branch": "tooling/close-agora-viz-v23-register-20261226", "runs": 1, "runner_min": 2.92, "max_q_min": 27.48, "mean_q_min": 18.83, "jobs": 5},
-      {"pr": 9372, "branch": "tooling/sync-rc6-l2067-final-20261226", "runs": 1, "runner_min": 2.73, "max_q_min": 1.42, "mean_q_min": 0.92, "jobs": 5},
-      {"pr": 9378, "branch": "claude/owner-selection-rule-20261226", "runs": 1, "runner_min": 2.58, "max_q_min": 14.18, "mean_q_min": 7.07, "jobs": 6},
-      {"pr": 9353, "branch": "tooling/sync-rc3-rc6-register-20261226", "runs": 1, "runner_min": 2.55, "max_q_min": 1.03, "mean_q_min": 0.55, "jobs": 5}
+      {
+        "pr": 9365,
+        "branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+        "runs": 11,
+        "runner_min": 1126.05,
+        "max_q_min": 53.27,
+        "mean_q_min": 8.16,
+        "jobs": 148
+      },
+      {
+        "pr": 9373,
+        "branch": "task/RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226-DEV",
+        "runs": 7,
+        "runner_min": 560.22,
+        "max_q_min": 73.58,
+        "mean_q_min": 14.08,
+        "jobs": 99
+      },
+      {
+        "pr": 9364,
+        "branch": "task/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
+        "runs": 8,
+        "runner_min": 516.12,
+        "max_q_min": 62.6,
+        "mean_q_min": 7.75,
+        "jobs": 86
+      },
+      {
+        "pr": 9330,
+        "branch": "task/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-4",
+        "runs": 4,
+        "runner_min": 438.17,
+        "max_q_min": 27.92,
+        "mean_q_min": 9.18,
+        "jobs": 60
+      },
+      {
+        "pr": 9351,
+        "branch": "task/REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-9",
+        "runs": 6,
+        "runner_min": 436.47,
+        "max_q_min": 9.97,
+        "mean_q_min": 2.03,
+        "jobs": 88
+      },
+      {
+        "pr": 9387,
+        "branch": "task/OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226-DEV",
+        "runs": 4,
+        "runner_min": 426.72,
+        "max_q_min": 58.5,
+        "mean_q_min": 13.9,
+        "jobs": 45
+      },
+      {
+        "pr": 9374,
+        "branch": "task/FIX-PERSONA-POOL-REFILL-FAMILIES-20261226",
+        "runs": 5,
+        "runner_min": 388.3,
+        "max_q_min": 57.67,
+        "mean_q_min": 11.88,
+        "jobs": 71
+      },
+      {
+        "pr": 9382,
+        "branch": "task/MARKET-DATA-HISTORY-REPLAY-CHECK-20261226",
+        "runs": 5,
+        "runner_min": 381.7,
+        "max_q_min": 47.2,
+        "mean_q_min": 19.66,
+        "jobs": 45
+      },
+      {
+        "pr": 9350,
+        "branch": "task/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-5",
+        "runs": 3,
+        "runner_min": 348.93,
+        "max_q_min": 12.82,
+        "mean_q_min": 4.44,
+        "jobs": 45
+      },
+      {
+        "pr": 9341,
+        "branch": "task/TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+        "runs": 5,
+        "runner_min": 308.78,
+        "max_q_min": 38.57,
+        "mean_q_min": 10.59,
+        "jobs": 58
+      },
+      {
+        "pr": 9329,
+        "branch": "task/DEV-FIX-F6631BC7D316FEE8",
+        "runs": 4,
+        "runner_min": 304.1,
+        "max_q_min": 20.7,
+        "mean_q_min": 4.85,
+        "jobs": 58
+      },
+      {
+        "pr": 9381,
+        "branch": "task/MEMORY-KNOWLEDGE-ISOLATED-E2E-20261226",
+        "runs": 2,
+        "runner_min": 295.73,
+        "max_q_min": 45.57,
+        "mean_q_min": 14.92,
+        "jobs": 30
+      },
+      {
+        "pr": 9346,
+        "branch": "task/DEV-FIX-D5307E29B5F8BFF5",
+        "runs": 4,
+        "runner_min": 287.78,
+        "max_q_min": 19.68,
+        "mean_q_min": 3.58,
+        "jobs": 60
+      },
+      {
+        "pr": 9361,
+        "branch": "task/FIX-READ-ACTION-EVIDENCE-SEGMENT-EFFECTIVE-20261226",
+        "runs": 3,
+        "runner_min": 273.82,
+        "max_q_min": 14.62,
+        "mean_q_min": 3.77,
+        "jobs": 45
+      },
+      {
+        "pr": 9343,
+        "branch": "task/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-5",
+        "runs": 3,
+        "runner_min": 244.45,
+        "max_q_min": 37.18,
+        "mean_q_min": 14.88,
+        "jobs": 30
+      },
+      {
+        "pr": 9349,
+        "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+        "runs": 2,
+        "runner_min": 233.32,
+        "max_q_min": 16.97,
+        "mean_q_min": 6.28,
+        "jobs": 30
+      },
+      {
+        "pr": 9347,
+        "branch": "task/FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225-DEV-2",
+        "runs": 2,
+        "runner_min": 232.97,
+        "max_q_min": 14.73,
+        "mean_q_min": 5.39,
+        "jobs": 30
+      },
+      {
+        "pr": 9384,
+        "branch": "task/NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226",
+        "runs": 2,
+        "runner_min": 228.92,
+        "max_q_min": 69.35,
+        "mean_q_min": 23.8,
+        "jobs": 30
+      },
+      {
+        "pr": 9371,
+        "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226",
+        "runs": 2,
+        "runner_min": 225.08,
+        "max_q_min": 15.63,
+        "mean_q_min": 4.02,
+        "jobs": 30
+      },
+      {
+        "pr": 9383,
+        "branch": "task/PERSONA-AUTONOMY-ISOLATED-E2E-20261226",
+        "runs": 2,
+        "runner_min": 216.7,
+        "max_q_min": 36.22,
+        "mean_q_min": 19.77,
+        "jobs": 30
+      },
+      {
+        "pr": 9337,
+        "branch": "task/TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV-2",
+        "runs": 2,
+        "runner_min": 216.4,
+        "max_q_min": 33.52,
+        "mean_q_min": 14.26,
+        "jobs": 30
+      },
+      {
+        "pr": 9357,
+        "branch": "task/RETIRE-OBSOLETE-AGORA-HOSTED-WORKFLOW-20261226",
+        "runs": 2,
+        "runner_min": 214.25,
+        "max_q_min": 3.82,
+        "mean_q_min": 1.41,
+        "jobs": 30
+      },
+      {
+        "pr": 9334,
+        "branch": "task/DEV-PROMOTION-ADMISSION-SELF-DEADLOCK-20261225",
+        "runs": 2,
+        "runner_min": 204.18,
+        "max_q_min": 0.07,
+        "mean_q_min": 0.05,
+        "jobs": 30
+      },
+      {
+        "pr": 9360,
+        "branch": "task/OPS-CROSS-PROJECT-HOST-ACCESS-20261226",
+        "runs": 2,
+        "runner_min": 201.62,
+        "max_q_min": 15.33,
+        "mean_q_min": 6.64,
+        "jobs": 30
+      },
+      {
+        "pr": 9375,
+        "branch": "task/RUNTIME-RECOVERY-RECEIPT-LIMIT-20261226-v2",
+        "runs": 2,
+        "runner_min": 193.42,
+        "max_q_min": 51.72,
+        "mean_q_min": 21.93,
+        "jobs": 30
+      },
+      {
+        "pr": 9332,
+        "branch": "tooling/register-research-store-import-20261225",
+        "runs": 2,
+        "runner_min": 192.43,
+        "max_q_min": 15.97,
+        "mean_q_min": 4.2,
+        "jobs": 30
+      },
+      {
+        "pr": 9395,
+        "branch": "task/STAGING-SEED-BUILDER-OS-LOGIN-20261227",
+        "runs": 1,
+        "runner_min": 162.33,
+        "max_q_min": 20.48,
+        "mean_q_min": 10.68,
+        "jobs": 15
+      },
+      {
+        "pr": 9393,
+        "branch": "task/ALPHA-TEMPLATE-REGISTRY-TYPE-BOUND-20261226",
+        "runs": 1,
+        "runner_min": 132.67,
+        "max_q_min": 33.37,
+        "mean_q_min": 17.71,
+        "jobs": 15
+      },
+      {
+        "pr": 9390,
+        "branch": "task/RC3-STORAGE-RESIDUALS-20261227",
+        "runs": 1,
+        "runner_min": 131.6,
+        "max_q_min": 58.42,
+        "mean_q_min": 25.16,
+        "jobs": 15
+      },
+      {
+        "pr": 9358,
+        "branch": "task/PROVISION-EVOLUTION-READBACK-READONLY-PRINCIPALS-20261226",
+        "runs": 1,
+        "runner_min": 129.72,
+        "max_q_min": 8.5,
+        "mean_q_min": 2.29,
+        "jobs": 15
+      },
+      {
+        "pr": 9385,
+        "branch": "task/WIRE-DEV-DEPLOY-EVOLUTION-POSTMORTEMS-READ-GRANTS-20261226",
+        "runs": 1,
+        "runner_min": 125.35,
+        "max_q_min": 41.65,
+        "mean_q_min": 26.9,
+        "jobs": 15
+      },
+      {
+        "pr": 9345,
+        "branch": "task/DEV-FIX-21670116E07FCEE6",
+        "runs": 1,
+        "runner_min": 124.1,
+        "max_q_min": 33.4,
+        "mean_q_min": 14.81,
+        "jobs": 15
+      },
+      {
+        "pr": 9354,
+        "branch": "promote/v2026.12.26.8",
+        "runs": 1,
+        "runner_min": 123.0,
+        "max_q_min": 21.42,
+        "mean_q_min": 8.44,
+        "jobs": 15
+      },
+      {
+        "pr": 9362,
+        "branch": "task/FIX-SMOKE-HOLIDAY-DATE-TESTS-20261226",
+        "runs": 2,
+        "runner_min": 122.95,
+        "max_q_min": 18.35,
+        "mean_q_min": 5.29,
+        "jobs": 28
+      },
+      {
+        "pr": 9388,
+        "branch": "task/STAGING-DRILL-OFFLINE-READINESS-20261226",
+        "runs": 1,
+        "runner_min": 122.7,
+        "max_q_min": 33.68,
+        "mean_q_min": 19.29,
+        "jobs": 15
+      },
+      {
+        "pr": 9339,
+        "branch": "task/REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-8",
+        "runs": 1,
+        "runner_min": 120.17,
+        "max_q_min": 34.68,
+        "mean_q_min": 18.77,
+        "jobs": 15
+      },
+      {
+        "pr": 9391,
+        "branch": "task/PAPER-RETIREMENT-RECORD-SCOPE-20261226",
+        "runs": 1,
+        "runner_min": 119.93,
+        "max_q_min": 45.67,
+        "mean_q_min": 24.83,
+        "jobs": 15
+      },
+      {
+        "pr": 9386,
+        "branch": "promote/v2026.12.26.15",
+        "runs": 1,
+        "runner_min": 119.62,
+        "max_q_min": 55.13,
+        "mean_q_min": 35.08,
+        "jobs": 15
+      },
+      {
+        "pr": 9338,
+        "branch": "promote/v2026.12.26.1",
+        "runs": 1,
+        "runner_min": 119.48,
+        "max_q_min": 28.5,
+        "mean_q_min": 16.44,
+        "jobs": 15
+      },
+      {
+        "pr": 9394,
+        "branch": "task/EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226",
+        "runs": 1,
+        "runner_min": 117.62,
+        "max_q_min": 53.98,
+        "mean_q_min": 30.82,
+        "jobs": 15
+      },
+      {
+        "pr": 9355,
+        "branch": "tooling/supervisor-delivery-health-refresh-20261226",
+        "runs": 1,
+        "runner_min": 116.88,
+        "max_q_min": 20.57,
+        "mean_q_min": 7.57,
+        "jobs": 15
+      },
+      {
+        "pr": 9336,
+        "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-4",
+        "runs": 1,
+        "runner_min": 114.87,
+        "max_q_min": 22.85,
+        "mean_q_min": 9.48,
+        "jobs": 15
+      },
+      {
+        "pr": 9368,
+        "branch": "task/STAGING-SANITIZED-SEED-SNAPSHOT-BUILDER-20261226",
+        "runs": 1,
+        "runner_min": 114.3,
+        "max_q_min": 24.08,
+        "mean_q_min": 8.13,
+        "jobs": 15
+      },
+      {
+        "pr": 9328,
+        "branch": "task/DEV-FIX-A80694F5E54ADCE1",
+        "runs": 1,
+        "runner_min": 113.58,
+        "max_q_min": 43.27,
+        "mean_q_min": 16.67,
+        "jobs": 15
+      },
+      {
+        "pr": 9348,
+        "branch": "task/BFF-DATA-SOURCE-DETAIL-OFFERING-AND-FRESHNESS-20261226",
+        "runs": 1,
+        "runner_min": 113.38,
+        "max_q_min": 2.58,
+        "mean_q_min": 2.58,
+        "jobs": 15
+      },
+      {
+        "pr": 9370,
+        "branch": "task/ORCH-REVIEW-ECD7B53BB6AE",
+        "runs": 1,
+        "runner_min": 113.02,
+        "max_q_min": 2.32,
+        "mean_q_min": 1.37,
+        "jobs": 15
+      },
+      {
+        "pr": 9342,
+        "branch": "task/SOURCE-RETENTION-PINS-WIRED-20261224-DEV-4",
+        "runs": 1,
+        "runner_min": 112.52,
+        "max_q_min": 33.62,
+        "mean_q_min": 14.87,
+        "jobs": 15
+      },
+      {
+        "pr": 9327,
+        "branch": "task/DEV-FIX-14BA739DA3A6EC89",
+        "runs": 2,
+        "runner_min": 111.7,
+        "max_q_min": 46.48,
+        "mean_q_min": 11.62,
+        "jobs": 28
+      },
+      {
+        "pr": 9367,
+        "branch": "task/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV",
+        "runs": 2,
+        "runner_min": 110.6,
+        "max_q_min": 15.75,
+        "mean_q_min": 4.46,
+        "jobs": 28
+      },
+      {
+        "pr": 9356,
+        "branch": "task/FIX-INCIDENT-STORE-CONCURRENCY-LOCK-20261226",
+        "runs": 1,
+        "runner_min": 108.08,
+        "max_q_min": 15.37,
+        "mean_q_min": 9.7,
+        "jobs": 15
+      },
+      {
+        "pr": 9369,
+        "branch": "task/DEV-FIX-162C137CB2CEDB6C",
+        "runs": 1,
+        "runner_min": 106.07,
+        "max_q_min": 9.35,
+        "mean_q_min": 4.8,
+        "jobs": 15
+      },
+      {
+        "pr": 9280,
+        "branch": "task/DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225",
+        "runs": 1,
+        "runner_min": 104.77,
+        "max_q_min": 31.3,
+        "mean_q_min": 23.85,
+        "jobs": 15
+      },
+      {
+        "pr": 9377,
+        "branch": "task/STAGING-SEED-BUILDER-POSTGRES-IMAGE-PIN-20261226",
+        "runs": 1,
+        "runner_min": 103.23,
+        "max_q_min": 38.87,
+        "mean_q_min": 20.88,
+        "jobs": 15
+      },
+      {
+        "pr": 9359,
+        "branch": "task/FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226",
+        "runs": 2,
+        "runner_min": 101.82,
+        "max_q_min": 9.2,
+        "mean_q_min": 1.86,
+        "jobs": 28
+      },
+      {
+        "pr": 9333,
+        "branch": "task/SOURCE-CHIP-SESSION-TEST-HOLIDAY-CLOCK-20261225",
+        "runs": 1,
+        "runner_min": 100.33,
+        "max_q_min": 4.28,
+        "mean_q_min": 1.33,
+        "jobs": 15
+      },
+      {
+        "pr": 9396,
+        "branch": "task/TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226",
+        "runs": 1,
+        "runner_min": 100.3,
+        "max_q_min": 29.38,
+        "mean_q_min": 18.45,
+        "jobs": 15
+      },
+      {
+        "pr": 9340,
+        "branch": "task/DEV-FIX-D5307E29B5F8BFF5-DEV-2",
+        "runs": 1,
+        "runner_min": 100.13,
+        "max_q_min": 29.92,
+        "mean_q_min": 20.53,
+        "jobs": 15
+      },
+      {
+        "pr": 9379,
+        "branch": "task/TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
+        "runs": 2,
+        "runner_min": 99.82,
+        "max_q_min": 47.2,
+        "mean_q_min": 13.54,
+        "jobs": 28
+      },
+      {
+        "pr": 9352,
+        "branch": "task/ACTIVITY-LOG-ROTATION-CHURN-20261226",
+        "runs": 1,
+        "runner_min": 99.47,
+        "max_q_min": 9.72,
+        "mean_q_min": 4.14,
+        "jobs": 15
+      },
+      {
+        "pr": 9335,
+        "branch": "task/DEV-FIX-D5307E29B5F8BFF5-DEV",
+        "runs": 1,
+        "runner_min": 98.48,
+        "max_q_min": 27.53,
+        "mean_q_min": 10.07,
+        "jobs": 15
+      },
+      {
+        "pr": 9366,
+        "branch": "task/ORCH-REVIEW-8EE72B2BE251",
+        "runs": 1,
+        "runner_min": 97.22,
+        "max_q_min": 14.92,
+        "mean_q_min": 7.08,
+        "jobs": 15
+      },
+      {
+        "pr": 9397,
+        "branch": "task/DEV-FIX-6A40794426268960",
+        "runs": 1,
+        "runner_min": 95.48,
+        "max_q_min": 36.92,
+        "mean_q_min": 15.49,
+        "jobs": 15
+      },
+      {
+        "pr": 9392,
+        "branch": "task/OWNER-SELECTION-RULE-20261226",
+        "runs": 1,
+        "runner_min": 94.22,
+        "max_q_min": 53.68,
+        "mean_q_min": 27.0,
+        "jobs": 15
+      },
+      {
+        "pr": 9331,
+        "branch": "promote/v2026.12.25.14",
+        "runs": 1,
+        "runner_min": 87.85,
+        "max_q_min": 19.62,
+        "mean_q_min": 9.35,
+        "jobs": 15
+      },
+      {
+        "pr": 9380,
+        "branch": "task/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
+        "runs": 2,
+        "runner_min": 64.33,
+        "max_q_min": 46.5,
+        "mean_q_min": 17.5,
+        "jobs": 20
+      },
+      {
+        "pr": 9398,
+        "branch": "task/FINMIND-GATE-PENDING-PAGE-20261226",
+        "runs": 1,
+        "runner_min": 19.67,
+        "max_q_min": 26.8,
+        "mean_q_min": 13.07,
+        "jobs": 14
+      },
+      {
+        "pr": 9363,
+        "branch": "task/RUNTIME-RECOVERY-RECEIPT-LIMIT-20261226",
+        "runs": 2,
+        "runner_min": 5.68,
+        "max_q_min": 7.97,
+        "mean_q_min": 2.18,
+        "jobs": 19
+      },
+      {
+        "pr": 9376,
+        "branch": "tooling/register-mgmt-audit-20261226",
+        "runs": 2,
+        "runner_min": 4.35,
+        "max_q_min": 12.18,
+        "mean_q_min": 6.54,
+        "jobs": 9
+      },
+      {
+        "pr": 9389,
+        "branch": "tooling/sync-rc6-hosted-deploy-20261226",
+        "runs": 1,
+        "runner_min": 3.1,
+        "max_q_min": 42.62,
+        "mean_q_min": 26.16,
+        "jobs": 5
+      },
+      {
+        "pr": 9344,
+        "branch": "tooling/close-agora-viz-v23-register-20261226",
+        "runs": 1,
+        "runner_min": 2.92,
+        "max_q_min": 27.48,
+        "mean_q_min": 18.83,
+        "jobs": 5
+      },
+      {
+        "pr": 9372,
+        "branch": "tooling/sync-rc6-l2067-final-20261226",
+        "runs": 1,
+        "runner_min": 2.73,
+        "max_q_min": 1.42,
+        "mean_q_min": 0.92,
+        "jobs": 5
+      },
+      {
+        "pr": 9378,
+        "branch": "claude/owner-selection-rule-20261226",
+        "runs": 1,
+        "runner_min": 2.58,
+        "max_q_min": 14.18,
+        "mean_q_min": 7.07,
+        "jobs": 6
+      },
+      {
+        "pr": 9353,
+        "branch": "tooling/sync-rc3-rc6-register-20261226",
+        "runs": 1,
+        "runner_min": 2.55,
+        "max_q_min": 1.03,
+        "mean_q_min": 0.55,
+        "jobs": 5
+      }
     ]
   },
   "branch_protection_unchanged": {
-    "dev_required_contexts": ["Commit trailers", "Runtime mirror guard", "Smoke acceptance", "Service suites", "Pantheon canonical review gate"],
+    "dev_required_contexts": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Smoke acceptance",
+      "Service suites",
+      "Pantheon canonical review gate"
+    ],
     "app_id": 15368,
     "strict": false,
     "enforce_admins": true,
     "required_pull_request_reviews": null,
-    "latest_dev_push_branch_ci_run": {"id": 51999335135, "head_sha": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e", "status": "pending", "created_at": "2026-12-26T19:46:54Z"}
+    "latest_dev_push_branch_ci_run": {
+      "id": 51999335135,
+      "head_sha": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e",
+      "status": "pending",
+      "created_at": "2026-12-26T19:46:54Z"
+    }
   },
   "validation": {
     "ac4_failed_run_recovery": "Claude2 after reopen at a2f0204149: classify_failed_full_ci_run is shared by integrate_candidate and revalidate_before_merge. Proven test failure or workflow drift returns the source once (ci-red). Publication-only failure re-runs only 'Publish PR full CI status' after the 10-minute cooldown, up to run attempt 4; unproven failures re-dispatch up to 3 attempts; both then report blocked without opening a task. Unreadable or unbound evidence waits. Replayed at 1/30/1440 minutes. These reruns and re-dispatches were exercised with fakes only; job listings of real partial re-runs (runs 52458633029, 52453287818) were read to confirm carried-over jobs keep steps and take the new run_attempt.",
@@ -197,7 +1086,15 @@
         "disposition": "Outside this task's 20-file artifact contract (docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json and those 3 source files are unchanged from origin/dev; scoped_errors=[] on this branch's files). Needs reader-inventory refresh under the owning RC1 class."
       }
     ],
-    "reopen_fix_note": "Reopen 1 (PR #9399 @ 98545d1036): removed 90m active-run expiry, failed closed as unknown on unconfirmed/missing-timestamp/truncated runs, switched terminal retryable cooldown to updated_at (fallback created_at), merged origin/dev (8ba7cd39a3). Reopen 2 (962718499e): added git tree (mode, blob_oid) parity check for .github/workflows/branch-ci.yml in prepare-dispatch-merge, drift guidance in auto_integrator.py, merged origin/dev (550db790ce). Reopen 3 (a80fda44f9): switched PR workflow_dispatch boundary classification HEAD_SHA from HEAD to HEAD^2 with PINNED_BASE_SHA/EXPECTED_HEAD_SHA checks, merged origin/dev (3dd3884dc9). Reopen 4 (3f17b883d3): required PR+head-bound workflow_dispatch verification in both integrate_candidate and locked revalidate_before_merge (ignoring rollup-only presence), added masked-failure ci-red/final-ci-red checks, merged origin/dev (12f4d53d93). Reopen 5 (6216d2b369): added IncompatibleBranchCiWorkflowError for confirmed legacy HTTP 422 schemas (ci-red reopen), bounded paginated runs scan (100/page, max 10 pages, fail-closed unknown on truncation), merged origin/dev. Reopen 6 (c00ef31ecd): fixed UniqueKeySafeLoader construct_mapping for Compose anchor merges and raw-bytes git diff -z decoding under core.quotepath=true. Reopen 7 (a70d999b1fa9): moved .github/workflows/persona-owner-contract.yml off dev pull_request to post-approval workflow_call in branch-ci.yml on exact 39-path filter (PERSONA_OWNER_CONTRACT_PATHS, gated by Service suites Step 2), merged origin/dev (bb119806bf). Reopen 8 (PR #9399 after e8da3ba0d2 / run 52053256628): merged origin/dev (544f6ac577, merge commit 762ee9d8d1), preserving #9436 bidirectional route/background delay fix in test_persona_provisioning_reconcile.py (verbatim from origin/dev), #9469 required-job/latest-attempt/merge-tree full-CI failure proof, PrObservationCache/quota budget changes, controller pin 6619ff9c08273afc72fbf1984106b488ba9b2741 in persona-owner-contract.yml, and other tasks' problem-register.md entries (only WP1.6 & RC1 runner-queue rows modified). Unified #9469 and #9399 in 58f7b7081b: added FullCiDispatchState.fetched_runs (None on error/malformed/truncation) in github_review_bridge.py; deduplicated constants and has_full_ci_check_in_rollup, extracted _evaluate_confirmed_full_ci_failure with optional runs param, unified _integrate_candidate_body into one _requires_pr_bound_full_ci block gated on matched completed failure/timed_out runs (preserving observation_cache eviction, drift guidance, and returning ci-red once even past 10m cooldown while preventing unrelated PR runs missing run_started_at from poisoning evaluation), and extended revalidate_before_merge to FULL_CI_FAILED_CONCLUSIONS (failure/timed_out); documented in GIT_WORKFLOW.md § 2.3.1. Added/updated tests covering fetched_runs completeness, 5-green + shard-1 failure single ci-red (incl. >10m cooldown), waiting, unknown, other-head/PR/branch/base/repo/event, newer attempt, unreported dispatch, timed_out, standalone confirmed_full_ci_failure, and all-green waiting vs merging. Reopen 9 (PR #9399 @ de2b0c9ee7, fixed in e40ae66242): fixed AC4 auto-integration success path deadlock on 5-item statusCheckRollup via defense-in-depth across two layers: (1) added least-privilege publish-dispatch-status job in .github/workflows/branch-ci.yml (permissions: {statuses: write}, no checkout, gated on prepare-merge == success, exact SHA, numeric pr_number, base_ref == dev, 3-attempt retry) posting Smoke acceptance and Service suites commit statuses (StatusContext, app_id 15368; never success on skipped/cancelled or failure on cancelled) so both PR #9399 and the live command runtime observe them; (2) extracted _select_latest_bound_full_ci_run_and_jobs and added _evaluate_confirmed_full_ci_success / confirmed_full_ci_success in scripts/git/auto_integrator.py wired into both integrate_candidate and locked revalidate_before_merge (gated on FULL_CI_GITHUB_MERGEABLE_STATES = CLEAN/HAS_HOOKS/UNSTABLE, never BLOCKED/UNKNOWN/BEHIND/DIRTY) verifying latest unique same-PR/head/attempt required job success, merge-tree steps, and docs-only proof when core legs are skipped (excluding unmatched Persona Owner Contract). Updated GIT_WORKFLOW.md § 2.3.1 and expanded workflow/shell/integrator positive and negative counterexample tests."
+    "reopen_fix_note": "Reopen 1 (PR #9399 @ 98545d1036): removed 90m active-run expiry, failed closed as unknown on unconfirmed/missing-timestamp/truncated runs, switched terminal retryable cooldown to updated_at (fallback created_at), merged origin/dev (8ba7cd39a3). Reopen 2 (962718499e): added git tree (mode, blob_oid) parity check for .github/workflows/branch-ci.yml in prepare-dispatch-merge, drift guidance in auto_integrator.py, merged origin/dev (550db790ce). Reopen 3 (a80fda44f9): switched PR workflow_dispatch boundary classification HEAD_SHA from HEAD to HEAD^2 with PINNED_BASE_SHA/EXPECTED_HEAD_SHA checks, merged origin/dev (3dd3884dc9). Reopen 4 (3f17b883d3): required PR+head-bound workflow_dispatch verification in both integrate_candidate and locked revalidate_before_merge (ignoring rollup-only presence), added masked-failure ci-red/final-ci-red checks, merged origin/dev (12f4d53d93). Reopen 5 (6216d2b369): added IncompatibleBranchCiWorkflowError for confirmed legacy HTTP 422 schemas (ci-red reopen), bounded paginated runs scan (100/page, max 10 pages, fail-closed unknown on truncation), merged origin/dev. Reopen 6 (c00ef31ecd): fixed UniqueKeySafeLoader construct_mapping for Compose anchor merges and raw-bytes git diff -z decoding under core.quotepath=true. Reopen 7 (a70d999b1fa9): moved .github/workflows/persona-owner-contract.yml off dev pull_request to post-approval workflow_call in branch-ci.yml on exact 39-path filter (PERSONA_OWNER_CONTRACT_PATHS, gated by Service suites Step 2), merged origin/dev (bb119806bf). Reopen 8 (PR #9399 after e8da3ba0d2 / run 52053256628): merged origin/dev (544f6ac577, merge commit 762ee9d8d1), preserving #9436 bidirectional route/background delay fix in test_persona_provisioning_reconcile.py (verbatim from origin/dev), #9469 required-job/latest-attempt/merge-tree full-CI failure proof, PrObservationCache/quota budget changes, controller pin 6619ff9c08273afc72fbf1984106b488ba9b2741 in persona-owner-contract.yml, and other tasks' problem-register.md entries (only WP1.6 & RC1 runner-queue rows modified). Unified #9469 and #9399 in 58f7b7081b: added FullCiDispatchState.fetched_runs (None on error/malformed/truncation) in github_review_bridge.py; deduplicated constants and has_full_ci_check_in_rollup, extracted _evaluate_confirmed_full_ci_failure with optional runs param, unified _integrate_candidate_body into one _requires_pr_bound_full_ci block gated on matched completed failure/timed_out runs (preserving observation_cache eviction, drift guidance, and returning ci-red once even past 10m cooldown while preventing unrelated PR runs missing run_started_at from poisoning evaluation), and extended revalidate_before_merge to FULL_CI_FAILED_CONCLUSIONS (failure/timed_out); documented in GIT_WORKFLOW.md § 2.3.1. Added/updated tests covering fetched_runs completeness, 5-green + shard-1 failure single ci-red (incl. >10m cooldown), waiting, unknown, other-head/PR/branch/base/repo/event, newer attempt, unreported dispatch, timed_out, standalone confirmed_full_ci_failure, and all-green waiting vs merging. Reopen 9 (PR #9399 @ de2b0c9ee7, fixed in e40ae66242): fixed AC4 auto-integration success path deadlock on 5-item statusCheckRollup via defense-in-depth across two layers: (1) added least-privilege publish-dispatch-status job in .github/workflows/branch-ci.yml (permissions: {statuses: write}, no checkout, gated on prepare-merge == success, exact SHA, numeric pr_number, base_ref == dev, 3-attempt retry) posting Smoke acceptance and Service suites commit statuses (StatusContext, app_id 15368; never success on skipped/cancelled or failure on cancelled) so both PR #9399 and the live command runtime observe them; (2) extracted _select_latest_bound_full_ci_run_and_jobs and added _evaluate_confirmed_full_ci_success / confirmed_full_ci_success in scripts/git/auto_integrator.py wired into both integrate_candidate and locked revalidate_before_merge (gated on FULL_CI_GITHUB_MERGEABLE_STATES = CLEAN/HAS_HOOKS/UNSTABLE, never BLOCKED/UNKNOWN/BEHIND/DIRTY) verifying latest unique same-PR/head/attempt required job success, merge-tree steps, and docs-only proof when core legs are skipped (excluding unmatched Persona Owner Contract). Updated GIT_WORKFLOW.md § 2.3.1 and expanded workflow/shell/integrator positive and negative counterexample tests.",
+    "reopen_after_c0901a38e5": {
+      "findings_fixed": [
+        "Both gates (integrate_candidate and locked revalidate_before_merge) require bound job proof whatever the rollup says, including green or SKIPPED contexts, another base and another PR number.",
+        "A failed-run verdict reads each endpoint once, so a single 503 waits instead of re-dispatching; a newer same-SHA run plainly belonging to another PR or a push is ignored.",
+        "Approve, operator-accept and label replays only start the first run; only the integrator retries, and cancelled, startup_failure and stale now share the cooldown and 3-attempt budget."
+      ],
+      "tests": "Fakes only; no real dispatch or merge. test_auto_integrator, test_github_review_bridge and test_canonical_review_gate_workflow: 388 passed, 992 subtests. Seven CI workflow test files: 525 passed, 2 failed (the reader-guard tests, which fail the same way on a clean origin/dev checkout at 25a7571191)."
+    }
   },
   "live_pr_proof": {
     "pr_number": 9399,
@@ -206,8 +1103,26 @@
     "base_sha_at_proof": "544f6ac577759b6f4340c981adb50e749844af6a",
     "persona_owner_contract_modified_in_proof_head": true,
     "triggered_workflows_on_proof_head": [
-      {"workflow": "PR Fast CI", "path": ".github/workflows/pr-fast-ci.yml", "run_id": 52498435687, "status": "queued", "jobs": ["PR fast checks (QUEUED)", "Commit trailers (QUEUED)", "Runtime mirror guard (QUEUED)"]},
-      {"workflow": "Canonical Review Gate", "path": ".github/workflows/canonical-review-gate.yml", "run_id": 52498435693, "status": "queued", "jobs": ["Publish canonical review status (QUEUED)"]}
+      {
+        "workflow": "PR Fast CI",
+        "path": ".github/workflows/pr-fast-ci.yml",
+        "run_id": 52498435687,
+        "status": "queued",
+        "jobs": [
+          "PR fast checks (QUEUED)",
+          "Commit trailers (QUEUED)",
+          "Runtime mirror guard (QUEUED)"
+        ]
+      },
+      {
+        "workflow": "Canonical Review Gate",
+        "path": ".github/workflows/canonical-review-gate.yml",
+        "run_id": 52498435693,
+        "status": "queued",
+        "jobs": [
+          "Publish canonical review status (QUEUED)"
+        ]
+      }
     ],
     "total_actions_runs_for_proof_head": 2,
     "branch_ci_workflow_runs_for_proof_head": 0,
@@ -216,7 +1131,21 @@
     "service_suites_reported": false,
     "github_mergeable": "MERGEABLE",
     "github_merge_state_status": "BLOCKED",
-    "auto_integrator_live_rollup_check": {"with_simulated_canonical_gate_success": true, "state": "pending", "failing": [], "missing_full_ci_contexts": ["Smoke acceptance", "Service suites"], "fast_ok_plus_gate_success_pending": ["Smoke acceptance", "Service suites"], "has_full_ci_check_in_rollup": false, "never_ci_red": true},
+    "auto_integrator_live_rollup_check": {
+      "with_simulated_canonical_gate_success": true,
+      "state": "pending",
+      "failing": [],
+      "missing_full_ci_contexts": [
+        "Smoke acceptance",
+        "Service suites"
+      ],
+      "fast_ok_plus_gate_success_pending": [
+        "Smoke acceptance",
+        "Service suites"
+      ],
+      "has_full_ci_check_in_rollup": false,
+      "never_ci_red": true
+    },
     "note": "Proof captured on e40ae6624228a3ff9be4dfd7ebe48a2e93e6d185 (adds publish-dispatch-status in branch-ci.yml and strict dual-gate confirmed_full_ci_success in auto_integrator.py). Total Actions runs=2 (PR Fast CI 52498435687 + Canonical Review Gate 52498435693 only), 0 Branch CI Gate, 0 Persona Owner Contract, Smoke acceptance & Service suites unreported, mergeable=MERGEABLE, mergeStateStatus=BLOCKED. Final evidence-only commit keeps identical workflow/code behavior."
   },
   "first_introduction_rollout": {

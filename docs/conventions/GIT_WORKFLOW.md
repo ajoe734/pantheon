@@ -204,14 +204,21 @@ gated on `prepare-merge == success`, exact SHA, numeric `pr_number`, and
 statuses (`StatusContext`, `app_id: 15368`, never posting `success` for
 `skipped`/`cancelled` or `failure` for `cancelled`) with 3-attempt retry so
 both PR #9399 and the live command runtime observe both required checks in
-`statusCheckRollup`. As defense in depth, when a PR's 5-item rollup omits
-`Smoke acceptance` / `Service suites`, both `auto_integrator.py` evaluation
-and locked `revalidate_before_merge` also strictly verify the latest unique
+`statusCheckRollup`. Whatever the rollup says (green, skipped or omitting
+`Smoke acceptance` / `Service suites`), both `auto_integrator.py` evaluation
+and locked `revalidate_before_merge` strictly verify the latest unique
 same-PR/head/attempt `workflow_dispatch` run, required job success (never
 `skipped` or `run.conclusion == "success"` alone), merge-tree step proof
 (requiring `Classify docs-only change` with merge-tree proof if any core
 aggregate leg is skipped), and GitHub mergeable `mergeStateStatus`
 (`CLEAN`, `HAS_HOOKS`, or `UNSTABLE`, never `BLOCKED`/`UNKNOWN`/`BEHIND`/`DIRTY`).
+A push run, or a dispatch naming another PR on another branch, is ignored when
+picking the latest run for this head; any less explicit run keeps the gate
+waiting.
+Approvals, operator accepts and `delivery:tooling` labels only start the first
+full run of a `(pr_number, head_sha)`; replaying them never re-runs a finished
+one. Only the integrator retries, under the rules below. A `delivery:tooling` PR
+the integrator does not manage is retried with `gh run rerun <run-id>`.
 When a dispatched full CI run for the exact PR head completes
 with a proven required-job failure on the latest attempt and proven merge tree
 (while `Smoke acceptance` / `Service suites` remain unreported in the PR
@@ -219,7 +226,8 @@ rollup), `auto_integrator.py` returns the source task once via `ci-red` without
 re-dispatching; unproven, running, unknown, other-head, or newer-attempt states
 remain `waiting` and never merge. Recovery for a completed failed run is shared
 by both gates (`classify_failed_full_ci_run`) and reads Actions jobs, not the PR
-rollup:
+rollup. One verdict reads each endpoint once, so a failed read waits instead of
+being mixed with a later one:
 
 - **Workflow drift** (the Pin job failed and `branch-ci.yml`, or a path-matched
   `persona-owner-contract.yml`, differs between the head and what merging `dev`
@@ -229,7 +237,8 @@ rollup:
   10-minute cooldown, at most 3 times (run attempt 4), then report `blocked` for
   operator action. If GitHub already reports a mergeable state, the job proof is
   sufficient and nothing is re-run.
-- **Unproven failure** (for example a transient Pin or setup error): dispatch
+- **Unproven failure** (for example a transient Pin or setup error, or a
+  `cancelled`, `startup_failure` or `stale` run): dispatch
   again after the cooldown while the head has used fewer than 3 attempts, then
   report `blocked` for operator action. No repair task is opened.
 - **Unreadable or unbound evidence**: wait and re-read; no write.

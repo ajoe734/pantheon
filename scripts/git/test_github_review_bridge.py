@@ -2201,6 +2201,38 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
         self.assertTrue(retry.dispatched)
         self.assertEqual(len(runner.branch_ci_dispatches), 1)
 
+    def test_replayed_approval_never_reruns_a_finished_full_ci(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        runner = self._FullCiFakeRunner()
+        kwargs = dict(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            intent_nonce="a" * 32,
+            runner=runner,
+        )
+        bridge.bridge_review_decision(**kwargs)
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+        for conclusion in ("failure", "cancelled", "startup_failure", "stale"):
+            for minutes in (30, 1440):
+                stamp = (
+                    datetime.now(timezone.utc) - timedelta(minutes=minutes)
+                ).isoformat()
+                runner.branch_ci_runs[0].update(
+                    status="completed",
+                    conclusion=conclusion,
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                with self.subTest(conclusion, minutes=minutes):
+                    replay = bridge.bridge_review_decision(**kwargs)
+                    self.assertTrue(replay.full_ci_dispatched)
+                    self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
     def test_dispatch_full_ci_cli_dedups_repeated_labeled_and_reports_errors(self) -> None:
         import io
         import contextlib
@@ -2568,8 +2600,17 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
                     ).status,
                     "not_dispatched",
                 )
-                retry = bridge.dispatch_branch_ci_if_needed(
+                replay = bridge.dispatch_branch_ci_if_needed(
                     retry_runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(replay.status, "dispatched")
+                self.assertEqual(retry_runner.branch_ci_dispatches, [])
+                retry = bridge.dispatch_branch_ci_if_needed(
+                    retry_runner,
+                    repository=REPOSITORY,
+                    binding=binding(),
+                    now=now,
+                    recover=True,
                 )
                 self.assertEqual(retry.status, "dispatched_now")
                 self.assertEqual(len(retry_runner.branch_ci_dispatches), 1)

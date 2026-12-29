@@ -153,9 +153,25 @@ class FakeRunner(auto_integrator.CommandRunner):
                 break
         if not has_green_full:
             return []
+        url_slug = auto_integrator.github_review_bridge.repository_from_pull_request_url(
+            str(pr.get("url") or "")
+        )
+        repo = {"full_name": url_slug or "ajoe734/pantheon"}
         return [
             {
                 "id": 456000 + int(pr_num),
+                "run_attempt": 1,
+                "run_started_at": "2026-06-12T00:46:00Z",
+                "path": ".github/workflows/branch-ci.yml",
+                "repository": repo,
+                "head_repository": repo,
+                "pull_requests": [
+                    {
+                        "number": int(pr_num),
+                        "head": {"sha": head_sha, "ref": head_branch},
+                        "base": {"ref": "dev"},
+                    }
+                ],
                 "event": "workflow_dispatch",
                 "head_sha": head_sha,
                 "head_branch": head_branch,
@@ -166,6 +182,39 @@ class FakeRunner(auto_integrator.CommandRunner):
                 "updated_at": "2026-06-12T00:55:00Z",
             }
         ]
+
+    def _synthetic_branch_ci_jobs(self, endpoint: str) -> list[dict[str, Any]]:
+        """Proven jobs behind the run synthesized for a green full-CI rollup."""
+
+        if self.branch_ci_runs is not None or not self.include_branch_ci:
+            return []
+        for run in self._effective_branch_ci_runs():
+            if f"/actions/runs/{run['id']}/attempts/1/jobs" not in endpoint:
+                continue
+            if "pull_requests" not in run:
+                return []
+            steps = {
+                "Pin dispatch merge base": "Validate PR and pin merge base",
+                "Smoke acceptance": "Prepare merged PR tree",
+                "Test sweep (shard 1)": "Prepare merged PR tree",
+                "Service suites": "Require every leg to succeed",
+            }
+            return [
+                {
+                    "id": run["id"] * 10 + index,
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": run["head_sha"],
+                    "run_id": run["id"],
+                    "run_attempt": 1,
+                    "steps": [
+                        {"name": step, "status": "completed", "conclusion": "success"}
+                    ],
+                }
+                for index, (name, step) in enumerate(steps.items())
+            ]
+        return []
 
     def _pr_for_command_state(self, command: Sequence[str]) -> Mapping[str, Any] | None:
         if "--state" not in command:
@@ -182,11 +231,13 @@ class FakeRunner(auto_integrator.CommandRunner):
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ):
-        if self.branch_ci_jobs and "/attempts/" in str(args[-1]):
-            command = [str(arg) for arg in args]
-            self.commands.append(command)
-            body = {"total_count": len(self.branch_ci_jobs), "jobs": self.branch_ci_jobs}
-            return completed(command, stdout=json.dumps(body))
+        if "/attempts/" in str(args[-1]):
+            jobs = self.branch_ci_jobs or self._synthetic_branch_ci_jobs(str(args[-1]))
+            if jobs:
+                command = [str(arg) for arg in args]
+                self.commands.append(command)
+                body = {"total_count": len(jobs), "jobs": jobs}
+                return completed(command, stdout=json.dumps(body))
         del timeout
         command = [str(arg) for arg in args]
         self.commands.append(command)
@@ -8764,21 +8815,8 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
 
         class RaceTo101Runner(TruncatingListRunner):
             def __init__(self) -> None:
-                super().__init__(small_passing_pr, full_101_pr)
+                super().__init__(small_passing_pr, small_passing_pr)
                 self.view_calls = 0
-                self.branch_ci_runs = [
-                    {
-                        "id": 456044,
-                        "event": "workflow_dispatch",
-                        "head_sha": APPROVED_HEAD,
-                        "head_branch": candidate.branch,
-                        "display_title": f"Branch CI Gate PR#44 {APPROVED_HEAD}",
-                        "status": "completed",
-                        "conclusion": "success",
-                        "created_at": "2026-06-12T00:46:00Z",
-                        "updated_at": "2026-06-12T00:55:00Z",
-                    }
-                ]
 
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                 command = [str(arg) for arg in args]
@@ -9394,6 +9432,156 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                     self.assertIn(f"failed required {failed} (job ", result.detail)
                     self._assert_no_write(runner)
                 self.assertEqual(len(self._requests(Path(tmp))), 1)
+
+    def _full_rollup_pr(self, conclusion: str) -> dict[str, Any]:
+        pr = self._pr()
+        pr["mergeStateStatus"] = "CLEAN"
+        pr["statusCheckRollup"] += [
+            {"name": name, "status": "COMPLETED", "conclusion": conclusion}
+            for name in ("Smoke acceptance", "Service suites")
+        ]
+        return pr
+
+    def test_green_rollup_never_replaces_bound_job_proof_at_either_gate(self) -> None:
+        skipped = self._jobs(
+            **{
+                "Smoke acceptance": "skipped",
+                "Test sweep (shard 1)": "skipped",
+                "Service suites": "skipped",
+            }
+        )
+        green = self._jobs(
+            **{"Service suites": "success", "Test sweep (shard 1)": "success"}
+        )
+        bound = self._run()["pull_requests"][0]
+        success = self._failed_run(20, conclusion="success")
+        cases = [
+            ("skipped jobs, skipped rollup", "SKIPPED", success, skipped),
+            ("skipped jobs, green rollup", "SUCCESS", success, skipped),
+        ] + [
+            (
+                label,
+                "SUCCESS",
+                {**success, "pull_requests": [{**bound, **change}]},
+                green,
+            )
+            for label, change in (
+                ("other base", {"base": {"ref": "master"}}),
+                ("other PR", {"number": 45}),
+            )
+        ]
+        for label, rollup, run, jobs in cases:
+            pr = self._full_rollup_pr(rollup)
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(runs=[run], jobs=jobs, pr=pr)
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "waiting", result.detail)
+                self.assertEqual(self._requests(Path(tmp)), [])
+                self._assert_no_write(runner)
+
+                gate = approved_gate()
+                candidate = auto_integrator.TaskCandidate(
+                    task_id="ABC-001",
+                    title="Ready",
+                    owner="Codex",
+                    reviewer="Claude",
+                    branch=self.BRANCH,
+                    repository_slug=self.REPO,
+                )
+                with self.assertRaises(
+                    auto_integrator.FinalMergeRevalidationError
+                ) as ctx:
+                    auto_integrator.revalidate_before_merge(
+                        candidate,
+                        auto_integrator.Settings(),
+                        self._runner(runs=[run], jobs=jobs, pr=pr),
+                        root=REPO_ROOT,
+                        status_root=REPO_ROOT,
+                        canonical_state_file=None,
+                        prior_gate=gate,
+                        prior_decision=gate.decide(
+                            candidate, pr, auto_integrator.Settings()
+                        ),
+                        prior_pr_number=44,
+                        config=self.CONFIG,
+                    )
+                self.assertEqual(ctx.exception.reason, "final-ci-not-green")
+
+    def test_one_failed_job_read_waits_instead_of_redispatching(self) -> None:
+        for label, jobs, failing_read, action in (
+            ("test failure", self._jobs(), 1, "blocked"),
+            ("publish only", self._publish_jobs(), 1, "waiting"),
+            ("publish only", self._publish_jobs(), 2, "waiting"),
+        ):
+            with self.subTest(label, read=failing_read), tempfile.TemporaryDirectory() as tmp:
+                runner = self._recovery_runner(runs=[self._failed_run(30)], jobs=jobs)
+                healthy = runner.run
+                reads = {"n": 0}
+
+                def run(args: Sequence[str], **kwargs: Any):
+                    if "/attempts/" in str(args[-1]):
+                        reads["n"] += 1
+                        if reads["n"] == failing_read:
+                            raise auto_integrator.github_review_bridge.GitHubReviewBridgeError(
+                                "HTTP 503"
+                            )
+                    return healthy(args, **kwargs)
+
+                runner.run = run
+                first = self._integrate(runner, Path(tmp))
+                self.assertEqual(runner.dispatches, [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                if failing_read == 1:
+                    self.assertEqual(first.action, "waiting", first.detail)
+                    self.assertEqual(self._requests(Path(tmp)), [])
+                    self.assertEqual(runner.reruns, [])
+                second = self._integrate(runner, Path(tmp))
+                self.assertEqual(second.action, action, second.detail)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                self.assertEqual(len(self._requests(Path(tmp))), int(action == "blocked"))
+
+    def test_unrelated_newer_same_sha_run_does_not_hide_a_proven_failure(self) -> None:
+        for age in (30, 1440):
+            other = self._failed_run(
+                1,
+                id=self.RUN_ID + 1,
+                run_started_at="2026-12-27T05:00:00Z",
+                head_branch="task/OTHER",
+                display_title=f"Branch CI Gate PR#45 {APPROVED_HEAD}",
+                conclusion="success",
+            )
+            with self.subTest(age=age), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(runs=[self._failed_run(age), other])
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "blocked", result.detail)
+                self.assertEqual(len(self._requests(Path(tmp))), 1)
+                self._assert_no_write(runner)
+
+    def test_runs_without_a_verdict_are_cooled_down_and_bounded(self) -> None:
+        jobs: list[dict[str, Any]] = []
+        for conclusion in ("startup_failure", "cancelled", "stale"):
+            for count, age, action, dispatched in (
+                (1, 1, "waiting", 0),
+                (1, 30, "waiting", 1),
+                (3, 30, "blocked", 0),
+            ):
+                runs = [
+                    self._failed_run(
+                        age + 30 * index,
+                        id=self.RUN_ID - index,
+                        conclusion=conclusion,
+                        run_started_at=f"2026-12-27T0{5 - index}:00:00Z",
+                    )
+                    for index in range(count)
+                ]
+                with self.subTest(conclusion, count=count, age=age), tempfile.TemporaryDirectory() as tmp:
+                    runner = self._runner(
+                        runs=runs, jobs={"total_count": 0, "jobs": jobs}
+                    )
+                    result = self._integrate(runner, Path(tmp))
+                    self.assertEqual(result.action, action, result.detail)
+                    self.assertEqual(len(runner.branch_ci_dispatches), dispatched)
+                    self.assertEqual(self._requests(Path(tmp)), [])
 
     def test_query_error_waits_as_unknown(self) -> None:
         runner = self._runner()
@@ -10102,6 +10290,15 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         return [
             {**job, "run_id": run_id}
             for job in DispatchedFullCiFailureTests._jobs()
+        ]
+
+    @staticmethod
+    def _green_jobs(run_id: int) -> list[dict[str, Any]]:
+        return [
+            {**job, "run_id": run_id}
+            for job in DispatchedFullCiFailureTests._jobs(
+                **{"Service suites": "success", "Test sweep (shard 1)": "success"}
+            )
         ]
 
     def _fast_only_rollup(self) -> list[dict[str, Any]]:
@@ -11060,18 +11257,21 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             pr=green_clean_pr,
             branch_ci_runs=[
                 other_pr_run,
-                {
-                    "id": 77702,
-                    "event": "workflow_dispatch",
-                    "head_sha": APPROVED_HEAD,
-                    "head_branch": "task/T-PRBOUND",
-                    "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
-                    "status": "completed",
-                    "conclusion": "success",
-                    "created_at": ts(15),
-                    "updated_at": ts(2),
-                },
+                *self._bound_runs(
+                    {
+                        "id": 77702,
+                        "event": "workflow_dispatch",
+                        "head_sha": APPROVED_HEAD,
+                        "head_branch": "task/T-PRBOUND",
+                        "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "created_at": ts(15),
+                        "updated_at": ts(2),
+                    }
+                ),
             ],
+            branch_ci_jobs=self._green_jobs(77702),
         )
         ok_res = auto_integrator.integrate_candidate(
             candidate, auto_integrator.Settings(), succeeded_runner, execute=False, gate=gate, config=cfg
@@ -11325,7 +11525,13 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
                 self.assertEqual(runner.branch_ci_dispatches, [])
 
         # Positive control: own PR+head succeeded run passes final revalidation.
-        ok_runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_run, own_success])
+        own_success = self._bound_runs(own_success)[0]
+        green_jobs = self._green_jobs(own_success["id"])
+        ok_runner = FakeRunner(
+            pr=pr,
+            branch_ci_runs=[other_pr_run, own_success],
+            branch_ci_jobs=green_jobs,
+        )
         _, _, fresh_checks = auto_integrator.revalidate_before_merge(
             candidate,
             auto_integrator.Settings(),
@@ -11341,7 +11547,11 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         self.assertEqual(fresh_checks.state, "green")
 
         # End-to-end race: #777 run regresses to in_progress between pre-check and final lock -> waiting, 0 merges.
-        race_runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_run, own_success])
+        race_runner = FakeRunner(
+            pr=pr,
+            branch_ci_runs=[other_pr_run, own_success],
+            branch_ci_jobs=green_jobs,
+        )
         real_inspect = auto_integrator.inspect_full_ci_dispatch_state
         call_count = {"n": 0}
 

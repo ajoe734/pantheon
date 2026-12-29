@@ -2068,6 +2068,45 @@ def _job_step_succeeded(job: Mapping[str, Any], name: str) -> bool:
     ] == [("completed", "success")]
 
 
+def _is_unrelated_full_ci_run(
+    run: Mapping[str, Any], *, pr_number: int, head_branch: str
+) -> bool:
+    """True only when a same-SHA run plainly belongs to something else.
+
+    A push run, or a dispatch naming another PR on another branch, says nothing
+    about this PR. Anything less explicit stays and keeps the gate waiting.
+    """
+
+    event = run.get("event")
+    if event and event != "workflow_dispatch":
+        return True
+    named = re.search(r"\bPR#(\d+)\b", str(run.get("display_title") or ""))
+    branch = run.get("head_branch")
+    return bool(
+        named and int(named.group(1)) != pr_number and branch and branch != head_branch
+    )
+
+
+class _SnapshotJsonRunner:
+    """Answer each read once, so one verdict never mixes two observations."""
+
+    def __init__(self, json_runner: GitHubJsonCommandRunner) -> None:
+        self._json_runner = json_runner
+        self._reads: dict[tuple[str, ...], tuple[Any, Exception | None]] = {}
+
+    def run_json(self, args: Sequence[str]) -> Any:
+        key = tuple(args)
+        if key not in self._reads:
+            try:
+                self._reads[key] = (self._json_runner.run_json(args), None)
+            except Exception as exc:
+                self._reads[key] = (None, exc)
+        value, error = self._reads[key]
+        if error is not None:
+            raise error
+        return value
+
+
 def _select_latest_bound_full_ci_run_and_jobs(
     json_runner: GitHubJsonCommandRunner,
     *,
@@ -2082,6 +2121,13 @@ def _select_latest_bound_full_ci_run_and_jobs(
 ) -> tuple[Mapping[str, Any] | None, tuple[Mapping[str, Any], ...], dict[str, Mapping[str, Any]], str]:
     """Select the single latest PR-bound Branch CI run and verify its jobs."""
 
+    runs = [
+        run
+        for run in runs
+        if not _is_unrelated_full_ci_run(
+            run, pr_number=pr_number, head_branch=head_branch
+        )
+    ]
     if not runs:
         return None, (), {}, "no run for this head"
     if any(run["status"] != "completed" for run in runs):
@@ -2429,6 +2475,7 @@ def classify_failed_full_ci_run(
 ) -> FailedFullCiVerdict:
     """Single reading of a failed run, shared by integration and the merge lock."""
 
+    json_runner = _SnapshotJsonRunner(json_runner)
     bound = {
         "repository": repository,
         "pr_number": pr_number,
@@ -2445,7 +2492,9 @@ def classify_failed_full_ci_run(
         run, jobs, by_name, reason = _select_latest_bound_full_ci_run_and_jobs(
             json_runner,
             runs=runs,
-            expected_conclusions=FULL_CI_FAILED_CONCLUSIONS,
+            expected_conclusions=(
+                github_review_bridge.FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS
+            ),
             require_pin=False,
             **bound,
         )
@@ -4010,102 +4059,19 @@ def revalidate_before_merge(
         review_bridge_is_required=review_bridge_is_required,
         required_contexts=repo_required_checks,
     )
-    full_ci_verified = False
-    if fresh_checks.state == "pending" and needs_full_ci:
+    missing_required: tuple[str, ...] = ()
+    if needs_full_ci and fresh_checks.state == "pending":
         missing_required = missing_required_only(
             fresh_pr.get("statusCheckRollup"), fresh_checks, repo_required_checks
         )
-        if (
-            missing_required
-            and set(missing_required) <= set(FULL_CI_REQUIRED_CONTEXTS)
+        if not (
+            set(missing_required) <= set(FULL_CI_REQUIRED_CONTEXTS)
             and fresh_merge_state in FULL_CI_GITHUB_MERGEABLE_STATES
         ):
-            fresh_url = str(fresh_pr.get("url") or "")
-            repo_slug = (
-                github_review_bridge.repository_from_pull_request_url(fresh_url)
-                or candidate.repository_slug
-                or "ajoe734/pantheon"
-            )
-            fresh_head_branch = str(fresh_pr.get("headRefName") or "") or candidate.branch
-            binding = github_review_bridge.ReviewBinding(
-                pr=fresh_number or 0,
-                head_sha=fresh_head,
-                head_branch=fresh_head_branch,
-                base=fresh_base,
-            )
-            json_runner = GitHubJsonCommandRunner(runner, root=root)
-            dispatch_state = inspect_full_ci_dispatch_state(
-                json_runner,
-                repository=repo_slug,
-                binding=binding,
-            )
-            run_failed = (
-                dispatch_state.run_status == "completed"
-                and dispatch_state.run_conclusion in FULL_CI_FAILED_CONCLUSIONS
-                and dispatch_state.fetched_runs is not None
-            )
-            if dispatch_state.is_succeeded or run_failed:
-                if dispatch_state.fetched_runs is None:
-                    raise FinalMergeRevalidationError(
-                        "final-ci-not-green",
-                        f"PR #{fresh_number} full Branch CI runs snapshot unavailable "
-                        f"for {fresh_head[:12]}.",
-                        waiting=True,
-                    )
-                success_proof, success_reason = confirmed_full_ci_success(
-                    json_runner,
-                    repository=repo_slug,
-                    pr_number=fresh_number or 0,
-                    head_sha=fresh_head,
-                    head_branch=fresh_head_branch,
-                    base=fresh_base,
-                    required_contexts=repo_required_checks,
-                    missing_required=missing_required,
-                    runs=dispatch_state.fetched_runs,
-                )
-                if success_proof:
-                    fresh_checks = CheckSummary(
-                        "green",
-                        fresh_checks.total,
-                        (),
-                        (),
-                        fresh_checks.ignored_diagnostic,
-                    )
-                    full_ci_verified = True
-                elif run_failed:
-                    _raise_failed_full_ci(
-                        json_runner,
-                        runs=dispatch_state.fetched_runs,
-                        repository=repo_slug,
-                        pr_number=fresh_number or 0,
-                        head_sha=fresh_head,
-                        head_branch=fresh_head_branch,
-                        base=fresh_base,
-                        required_contexts=repo_required_checks,
-                        missing_required=missing_required,
-                    )
-                else:
-                    raise FinalMergeRevalidationError(
-                        "final-ci-not-green",
-                        f"PR #{fresh_number} unreported {', '.join(missing_required)} "
-                        f"not proven by full Branch CI ({success_reason}).",
-                        waiting=True,
-                    )
-            else:
-                raise FinalMergeRevalidationError(
-                    "final-ci-not-green",
-                    f"PR #{fresh_number} has no confirmed succeeded PR-bound full Branch CI "
-                    f"run for {fresh_head[:12]} (state={dispatch_state.status}: "
-                    f"{dispatch_state.detail}).",
-                    waiting=True,
-                )
-    if fresh_checks.state in {"pending", "empty"}:
-        raise FinalMergeRevalidationError(
-            "final-ci-not-green",
-            f"PR #{fresh_number} checks changed to {fresh_checks.state}.",
-            waiting=True,
-        )
-    if needs_full_ci and not full_ci_verified:
+            missing_required = ()
+    # A green rollup is not proof: GitHub reports skipped jobs as passing and the
+    # check names carry no PR binding. Only the bound run's jobs authorize.
+    if needs_full_ci and (fresh_checks.state == "green" or missing_required):
         fresh_url = str(fresh_pr.get("url") or "")
         repo_slug = (
             github_review_bridge.repository_from_pull_request_url(fresh_url)
@@ -4125,31 +4091,50 @@ def revalidate_before_merge(
             repository=repo_slug,
             binding=binding,
         )
-        if not dispatch_state.is_succeeded:
-            if (
-                dispatch_state.run_status == "completed"
-                and dispatch_state.run_conclusion in FULL_CI_FAILED_CONCLUSIONS
-                and dispatch_state.fetched_runs is not None
-            ):
-                bound = {
-                    "repository": repo_slug,
-                    "pr_number": fresh_number or 0,
-                    "head_sha": fresh_head,
-                    "head_branch": fresh_head_branch,
-                    "base": fresh_base,
-                    "required_contexts": repo_required_checks,
-                    "runs": dispatch_state.fetched_runs,
-                }
-                if not confirmed_full_ci_success(json_runner, **bound)[0]:
-                    _raise_failed_full_ci(json_runner, **bound)
-            else:
-                raise FinalMergeRevalidationError(
-                    "final-ci-not-green",
-                    f"PR #{fresh_number} has no confirmed succeeded PR-bound full Branch CI "
-                    f"run for {fresh_head[:12]} (state={dispatch_state.status}: "
-                    f"{dispatch_state.detail}).",
-                    waiting=True,
-                )
+        run_failed = (
+            dispatch_state.run_status == "completed"
+            and dispatch_state.run_conclusion in FULL_CI_FAILED_CONCLUSIONS
+        )
+        if dispatch_state.fetched_runs is None or not (
+            dispatch_state.is_succeeded or run_failed
+        ):
+            raise FinalMergeRevalidationError(
+                "final-ci-not-green",
+                f"PR #{fresh_number} has no confirmed succeeded PR-bound full Branch CI "
+                f"run for {fresh_head[:12]} (state={dispatch_state.status}: "
+                f"{dispatch_state.detail}).",
+                waiting=True,
+            )
+        bound = {
+            "repository": repo_slug,
+            "pr_number": fresh_number or 0,
+            "head_sha": fresh_head,
+            "head_branch": fresh_head_branch,
+            "base": fresh_base,
+            "required_contexts": repo_required_checks,
+            "missing_required": missing_required,
+            "runs": dispatch_state.fetched_runs,
+        }
+        success_proof, success_reason = confirmed_full_ci_success(json_runner, **bound)
+        if not success_proof:
+            if run_failed:
+                _raise_failed_full_ci(json_runner, **bound)
+            raise FinalMergeRevalidationError(
+                "final-ci-not-green",
+                f"PR #{fresh_number} full Branch CI jobs are not proven for "
+                f"{fresh_head[:12]} ({success_reason}).",
+                waiting=True,
+            )
+        if missing_required:
+            fresh_checks = CheckSummary(
+                "green", fresh_checks.total, (), (), fresh_checks.ignored_diagnostic
+            )
+    if fresh_checks.state in {"pending", "empty"}:
+        raise FinalMergeRevalidationError(
+            "final-ci-not-green",
+            f"PR #{fresh_number} checks changed to {fresh_checks.state}.",
+            waiting=True,
+        )
     if fresh_merge_state and fresh_merge_state not in ALLOWED_DIRECT_MERGE_STATES:
         raise FinalMergeRevalidationError(
             "final-merge-state-not-direct",
@@ -5633,67 +5618,45 @@ def _integrate_candidate_body(
         dispatch_state = inspect_full_ci_dispatch_state(
             json_runner, repository=repo_slug, binding=binding
         )
-        if dispatch_state.is_succeeded and checks.state == "pending":
+        if dispatch_state.is_succeeded and checks.state in {"pending", "green"}:
             missing_required = missing_required_only(
                 rollup, checks, repo_required_checks
             )
-            pre_merge_state = normalize_state(pr.get("mergeStateStatus"))
-            if (
+            # Green check names are not proof either; see the merge lock.
+            if checks.state == "green" or (
                 missing_required
                 and set(missing_required) <= set(FULL_CI_REQUIRED_CONTEXTS)
-                and pre_merge_state in FULL_CI_GITHUB_MERGEABLE_STATES
+                and normalize_state(pr.get("mergeStateStatus"))
+                in FULL_CI_GITHUB_MERGEABLE_STATES
             ):
-                if dispatch_state.fetched_runs is None:
-                    if observation_cache is not None:
-                        observation_cache.evict_task(candidate)
-                    detail = (
-                        f"PR #{number} checks are {checks.state}; not merging. "
-                        f"Unreported {', '.join(missing_required)}; full CI: "
-                        "runs snapshot unavailable."
+                success_proof, success_reason = None, "runs snapshot unavailable"
+                if dispatch_state.fetched_runs is not None:
+                    success_proof, success_reason = confirmed_full_ci_success(
+                        json_runner,
+                        repository=repo_slug,
+                        pr_number=number or 0,
+                        head_sha=decision.head_oid,
+                        head_branch=head_branch,
+                        base=base,
+                        required_contexts=repo_required_checks,
+                        missing_required=missing_required,
+                        runs=dispatch_state.fetched_runs,
                     )
-                    detail += ignored_diagnostic_note(checks)
-                    return IntegrationResult(
-                        candidate.task_id,
-                        "waiting",
-                        detail,
-                        number,
-                        url,
-                        dry_run=not execute,
-                        commands=runner.commands[:],
-                    )
-                success_proof, success_reason = confirmed_full_ci_success(
-                    json_runner,
-                    repository=repo_slug,
-                    pr_number=number or 0,
-                    head_sha=decision.head_oid,
-                    head_branch=head_branch,
-                    base=base,
-                    required_contexts=repo_required_checks,
-                    missing_required=missing_required,
-                    runs=dispatch_state.fetched_runs,
-                )
-                if success_proof:
-                    checks = CheckSummary(
-                        "green",
-                        checks.total,
-                        (),
-                        (),
-                        checks.ignored_diagnostic,
-                    )
-                else:
+                if not success_proof:
                     if observation_cache is not None and (
                         success_reason.startswith("state is unknown")
                         or success_reason in {
+                            "runs snapshot unavailable",
                             "job list is truncated",
                             "a job of the latest run is not completed",
                             "a job belongs to another run, attempt or head",
                         }
                     ):
                         observation_cache.evict_task(candidate)
-                    detail = (
-                        f"PR #{number} checks are {checks.state}; not merging. "
-                        f"Unreported {', '.join(missing_required)}; full CI: {success_reason}."
-                    )
+                    detail = f"PR #{number} checks are {checks.state}; not merging. "
+                    if missing_required:
+                        detail += f"Unreported {', '.join(missing_required)}; "
+                    detail += f"full CI: {success_reason}."
                     detail += ignored_diagnostic_note(checks)
                     return IntegrationResult(
                         candidate.task_id,
@@ -5704,12 +5667,16 @@ def _integrate_candidate_body(
                         dry_run=not execute,
                         commands=runner.commands[:],
                     )
+                checks = CheckSummary(
+                    "green", checks.total, (), (), checks.ignored_diagnostic
+                )
         publication_proven = False
         if (
             not dispatch_state.is_succeeded
             and dispatch_state.fetched_runs is not None
             and dispatch_state.run_status == "completed"
-            and dispatch_state.run_conclusion in FULL_CI_FAILED_CONCLUSIONS
+            and dispatch_state.run_conclusion
+            in github_review_bridge.FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS
         ):
             missing_required = missing_required_only(
                 rollup, checks, repo_required_checks
@@ -5898,6 +5865,9 @@ def _integrate_candidate_body(
                         binding=binding,
                         required=True,
                         prechecked_state=dispatch_state,
+                        # Only this caller has classified the earlier run and
+                        # applied the cooldown and attempt budget.
+                        recover=True,
                     )
                 except github_review_bridge.IncompatibleBranchCiWorkflowError as exc:
                     incompatible_head_error = str(exc)
