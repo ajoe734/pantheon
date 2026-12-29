@@ -1,0 +1,44 @@
+{
+  "task_id": "BFF-INBOX-PRESERVE-READY-MEETING-WORK-20261229",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "root_cause_class": "RC1 WP1.2 / RC2 WP2.3",
+  "functional_evidence_only": true,
+  "hosted": "No hosted checks run by the worker. Coordinator owns exact-version verification with the existing meeting-review-disposition probe.",
+  "baseline": {
+    "origin_dev": "25a7571191d02cd8e22b711d2074089319c66560",
+    "method": "Hold the real Consultation projection on an event through the endpoint response. Observe one Research GET finish before its absolute deadline. Exercise an empty snapshot pool and a pool primed only by a successful Consultation read with Research returning 503.",
+    "independent_replay": "python3 -B -m pytest -p no:cacheprovider -qs --tb=short $HOME/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_owner_ready.py",
+    "repository_replay": "python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_meetings_human_inbox.py -k ready_research_survives",
+    "before": "Both commands exited 1 with two failures each. The cold result contained no items. The primed result contained only meeting_proposal, meeting_review and meeting_refusal. Both omitted the original Research ticket.",
+    "cause": "Synchronous Consultation projection including persona annotation preceded collection of Research. Management could time out the entire contributor and see only previously stored snapshots. The replay establishes this path without attributing all hosted timeouts to it."
+  },
+  "implementation": {
+    "deadline": "The four GETs share the original 80% budget. Both projections must finish by 90% of the same capped interval, reserving 10% for snapshot and response assembly. Both deadlines respect an earlier parent. Human Inbox cap remains 1 s.",
+    "concurrency": "Research projects the authorized ticket page in its existing slot. Consultation projects its completed collections and resolves names using a released slot in its own existing pool. Outstanding work holds slots through completion. No worker waits on work submitted to its own pool.",
+    "integrity": "Only the collecting contributor applies last-good policy. Projection workers never write snapshots. Timeouts name the failing phase and retain successful Consultation GET diagnostics. Denials still clear the matching scope. Tenant, operator, credential digest, roles, privacy filters, original ticket revision, links and response permissions use existing code.",
+    "unchanged": "Management service, direct-store adapter, display-name resolver, probe, owner APIs and assertion thresholds."
+  },
+  "verification": {
+    "independent_replay_after": "Exit 0, 2 passed. Cold returned meeting_action alone, with Consultation unavailable. Primed returned the three cached Consultation items and meeting_action, with Consultation degraded. Both reported read_timeout:project_human_inbox_meeting_items and fresh Research ok.",
+    "regression_cases": [
+      "test_ready_research_survives_late_consultation_projection checks original ticket, permissions, exact snapshot time, four GETs, and a newer empty result before the delayed review finishes.",
+      "test_names_and_research_projection_have_independent_deadlines blocks persona loading or Research projection in turn, checks the ready owner, tenant and available name, then forces a cache-only read."
+    ],
+    "suite_command": "python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_management_display_names.py acceptance/test_meeting_review_disposition.py --durations=6",
+    "suite_result": "Exit 0. 317 passed, 3 skipped for missing isolated DSN, 3 deprecation warnings in 351.92 s.",
+    "integration_command": "RESEARCH_MEETING_TEST_DSN=<isolated-unix-socket-DSN> python3 -m pytest -q -rs --tb=short services/control-plane/bff/tests/test_meeting_action_human_response.py::test_operator_inbox_real_research_recipient_recovery_and_response",
+    "integration_result": "Exit 0. All 3 skipped cases passed on an isolated temporary PostgreSQL 16.16 cluster in 45.00 s with 39 deprecation warnings. Unix socket only, stopped after the run. Total 320 distinct repository cases passed across the two batches.",
+    "environment": "Python 3.12 provisioned in a private temporary directory with scripts/dev/provision_python_distribution.py --venv-dir. No dependency changes to the checkout or shared interpreter."
+  },
+  "runtime_budget": {
+    "manifest": "docs/operations/storage-manifest.json / BFF inbox meeting last-good owner snapshots (process memory), existing entry unchanged",
+    "cadence": "On demand per Human Inbox request. At most three Consultation GETs and one Research GET, no retry, timer or emitter. Only successful complete owner results replace existing snapshots.",
+    "count_at_hosted_scale": "Per BFF process, four admitted inbox reads, 12 Consultation slots and four Research slots including projections. Up to 100 meetings and 100 tickets per requested page. One entry per owner and visibility scope, 64 entries total.",
+    "size_and_cap": "8 MiB charged key/value bytes per process across all scopes, including auxiliary proposals and catalogue rows. Oversized entries are skipped. No new pool, queue or retained data type.",
+    "persistent_growth_bytes_per_day": 0,
+    "cleanup": "The existing pool prunes entries at 600 s on lookup/write. Hits do not renew age. Oldest writes are evicted first, successful empty reads replace pending rows, denials discard the matching scope and restart releases memory. Projection futures are request-local and slots return on completion."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": []
+}
