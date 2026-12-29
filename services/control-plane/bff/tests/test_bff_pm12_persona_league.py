@@ -2535,3 +2535,77 @@ def test_close_pause_fresh_peers_are_not_a_total_without_a_usable_summary(break_
     assert group["covered_runtime_count"] == 2
     assert group["value"] == pytest.approx(1316.522438)
     assert pulse["summary"]["total_pnl"] is None
+
+
+def _close_later_valuation(at, *, metrics=None, metadata=None):
+    """A further owner valuation reporting close-a's numbers, altered as given."""
+    _, sample = _close_valuation(_CLOSE_PNL["close-a"])
+    return {"event_type": "pnl_snapshot", "created_at": at, "pnl_as_of": at,
+            "metrics": {**sample["metrics"], **(metrics or {})},
+            "metadata": {**sample["metadata"], **(metadata or {})}}
+
+
+_USD_VALUATION = _close_later_valuation("2026-12-29T05:29:20Z", metrics={"pnl_currency": "USD"})
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("events", [
+    (_USD_VALUATION, _close_later_valuation(
+        "2026-12-29T05:29:50Z", metadata={"valuation_method": "net_ledger_pnl"})),
+    (_close_later_valuation("2026-12-29T05:29:50Z", metadata={"valuation_method": "net_ledger_pnl"}),),
+    (_close_later_valuation("2026-12-29T05:29:50Z", metrics={"portfolio_value": 999.0}),),
+], ids=["usd_then_other_method", "other_method", "rejected_equity"])
+def test_close_pause_refuses_a_row_mixed_from_different_valuations(alive_at, events):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, *events)(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert (group["currency"], group["covered_runtime_count"]) == ("TWD", 2)
+    assert group["value"] == pytest.approx(1316.522438)
+    assert pulse["summary"]["total_pnl"] is None
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+def test_close_pause_sums_a_newer_valuation_that_is_wholly_accepted(alive_at):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, _close_later_valuation("2026-12-29T05:29:50Z"))(store)
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def _close_edit_sample(**changes):
+    def apply(store):
+        _close_history_only(store, "close-a")
+        summary = store.summaries["rt-close-a"]
+        sample, = summary["quarter_equity_observations"]
+        sample.update(changes)
+        summary["paper_account_lineage_binding_ids"] = [sample["binding_id"]]
+    return apply
+
+
+@pytest.mark.parametrize("change", [
+    _close_edit_sample(binding_id="rb-old"),
+    _close_edit_sample(binding_id=None),
+    _close_edit_sample(runtime_id="rt-elsewhere"),
+], ids=["predecessor_outside_book_lineage", "unbound", "other_runtime"])
+def test_close_pause_requires_the_valuation_to_belong_to_the_book(change):
+    store = _ClosePauseStore()
+    change(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2
+    assert pulse["summary"]["total_pnl"] is None
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("flag", ["is_stale", "stale"])
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+def test_close_pause_honours_an_explicit_stale_flag(alive_at, flag, positions):
+    """A flagged flat book carries as stale; a flagged open book is not summed."""
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, positions=positions)(store)
+    store.summaries["rt-close-a"][flag] = True
+    pulse = _close_pulse(store)
+    row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
+    assert row["performance_context"]["source_status"] == "stale"
+    assert sum(g["covered_runtime_count"] for g in pulse["summary"]["pnl_groups"]) == (2 if positions else 3)
+    assert (pulse["summary"]["total_pnl"] is None) is bool(positions)

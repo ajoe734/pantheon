@@ -169,5 +169,19 @@
       "test_bff_pm12_persona_league.py + test_bff_b3_trading_pulse.py + test_ranking_evidence_surfaces_default_composition.py": "272 passed",
       "test_quarterly_ranking_read_latency.py + test_bff_pm12_portfolio_book_contract.py + test_probe_management_cross_page_invariants.py + test_runtime_summary_ledger_book.py + test_bff_management_cockpit.py": "283 passed, 4 subtests passed"
     }
+  },
+  "review_round_9": {
+    "reviewed_head": "f8737871b1012d917bf8b4d77c282aff4b713a90",
+    "findings": [
+      "A paused book's row mixed the summary's latest scalars with an older accepted valuation (currency, time, method), and a valuation outside the book's lineage was summed.",
+      "is_stale/stale flags made the valuation stale but left source_status available, so an open book was summed."
+    ],
+    "change": "The paused-book proof requires the newest retained owner valuation to be accepted, bound to this runtime and the book's lineage, and to own every amount, time, currency and method the row shows or the summary publishes. A summary with no retained valuation is unproven. Explicit staleness flags now set source_status=stale.",
+    "controls": "Full projections and pulse reads, stale and fresh heartbeats. With production code at the reviewed head 12 new cases fail; with the fix all pass.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "182 passed",
+      "trading pulse, ranking evidence composition, quarterly read latency, portfolio book contract, cross-page probe, ledger book, management cockpit": "392 passed, 4 subtests passed",
+      "trading performance lineage and ledger book, pulse session scope and snapshot freshness": "86 passed"
+    }
   }
 }

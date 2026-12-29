@@ -117,6 +117,7 @@ from services.control_plane.bff.management_read_models.cockpit_read_model import
 from services.control_plane.bff.management_read_models.models import ManagementObservation
 from services.control_plane.bff.management_read_models.trading_performance import (
     _ISO_CURRENCY_PLACEHOLDERS,
+    _telemetry_is_explicitly_stale,
     admit_trading_scope,
     binding_id_of,
     extract_incident_ids_and_component,
@@ -2332,7 +2333,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         "pnl_currency_reason": currency_reason,
         "metric_reasons": reasons, "latest_report_at": raw.get("last_event_at") or raw.get("collected_at"),
         "last_fill_at": raw_last_fill_at(raw),
-        "snapshot_at": snap, "source_status": "unavailable" if not raw else "stale" if isinstance(stale, dict) and (stale.get("is_stale") or stale.get("status") == "stale" or stale.get("age_seconds", 0) > stale.get("threshold_seconds", float("inf"))) else "available",
+        "snapshot_at": snap, "source_status": "unavailable" if not raw else "stale" if _telemetry_is_explicitly_stale(raw) or isinstance(stale, dict) and (stale.get("is_stale") or stale.get("status") == "stale" or stale.get("age_seconds", 0) > stale.get("threshold_seconds", float("inf"))) else "available",
     }
     ctx = row["performance_context"]
     row["pnl_currency"] = resolved_currency
@@ -2672,6 +2673,54 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
+def _pulse_row_matches_one_valuation(raw: Dict[str, Any], row: Dict[str, Any], lineage: List[str]) -> bool:
+    """One retained owner valuation must back the row's amount, time, currency, method and binding.
+
+    The row is assembled from the summary's latest scalars and its newest
+    accepted valuation, which can be different samples. Require the newest
+    sample to be accepted and every value shown or published to be its own.
+    Failed valuation attempts are not samples; ``_valuation_failure`` covers them.
+    """
+    ctx, unknown = row["performance_context"], _parse_time(None)
+    samples = [
+        (_parse_time(o.get("as_of")), o) for o in raw.get("quarter_equity_observations") or []
+        if isinstance(o, dict)
+        and o.get("reason") not in {"marks_unavailable", "invalid_ledger", "invalid_drawdown_series"}
+    ]
+    if not samples or any(at == unknown for at, _ in samples):
+        return False
+    newest = max(at for at, _ in samples)
+    shown = _trading_pulse_metric_map(row)
+
+    def _is(value: Any, expected: float) -> bool:
+        number = _pulse_number(value)
+        return number is not None and abs(number - expected) <= 1e-5
+
+    for at, sample in samples:
+        if at != newest:
+            continue
+        pnl, equity, capital = (_pulse_number(sample.get(k)) for k in ("pnl", "equity", "initial_cash"))
+        currency = _normalize_iso_currency(sample.get("currency"))
+        start = _parse_time(sample.get("period_start_at"))
+        if (sample.get("status") != "known" or sample.get("binding_id") not in lineage
+                or sample.get("runtime_id") != row.get("runtime_id")
+                or sample.get("valuation_method") != ctx.get("pnl_definition")
+                or None in (pnl, equity, capital, currency) or start == unknown):
+            return False
+        if not (_is(shown.get("pnl"), pnl) and _is(row.get("portfolio_value"), equity)
+                and _is(row.get("initial_cash"), capital) and ctx.get("pnl_currency") == currency
+                and _parse_time(ctx.get("pnl_at")) == at == _parse_time(row.get("as_of"))
+                and _parse_time(ctx.get("pnl_period_start_at")) == start):
+            return False
+        # A published scalar may be absent, but never from another sample.
+        if (any(raw.get(k) is not None and not _is(raw[k], v) for k, v in
+                (("pnl", pnl), ("portfolio_value", equity), ("initial_cash", capital)))
+                or raw.get("pnl_at") and _parse_time(raw["pnl_at"]) != at
+                or raw.get("pnl_currency") and _normalize_iso_currency(raw["pnl_currency"]) != currency):
+            return False
+    return True
+
+
 def _pulse_paused_book_is_proven(
     binding: Dict[str, Any], raw: Dict[str, Any], row: Dict[str, Any]
 ) -> bool:
@@ -2680,7 +2729,8 @@ def _pulse_paused_book_is_proven(
     Heartbeat age proves nothing about the ledger, so fresh and stale rows are
     held to the same facts: a published, unrefused paper book for this binding,
     dated no later than the snapshot, covering every observed fill, and a
-    valuation that does not contradict its capital or cash. A fill stamped at the
+    valuation, taken from one retained sample, that does not contradict its
+    capital or cash. A fill stamped at the
     book's own time cannot be ordered against it, so it counts as uncovered.
     Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
     then the last valued sample stays visible but is not current proof. An open
@@ -2708,6 +2758,8 @@ def _pulse_paused_book_is_proven(
     if not isinstance(booked_by, str) or not booked_by or (lineage is None and booked_by != bid):
         return False
     if lineage is not None and (not isinstance(lineage, list) or bid not in lineage or booked_by not in lineage):
+        return False
+    if not _pulse_row_matches_one_valuation(raw, row, lineage or [booked_by]):
         return False
     positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
     if (not isinstance(positions, list) or not isinstance(open_count, int)
