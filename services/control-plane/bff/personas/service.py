@@ -11789,6 +11789,38 @@ def _persona_fleet_capital_binding_owners(
     return owners
 
 
+def _persona_fleet_capital_binding_pools(
+    bindings: Sequence[Dict[str, Any]],
+) -> Dict[str, str]:
+    pools: Dict[str, str] = {}
+    for binding in bindings or ():
+        if not isinstance(binding, dict):
+            continue
+        cpid = str(_persona_fleet_record_value(binding, "capital_pool_id") or "").strip()
+        if not cpid:
+            continue
+        for key in ("id", "binding_id", "persona_capital_binding_id"):
+            val = str(binding.get(key) or "").strip()
+            if val:
+                pools[val] = cpid
+    return pools
+
+
+def _persona_fleet_runtime_pool_id(
+    runtime: Dict[str, Any],
+    cb_pool_by_id: Optional[Mapping[str, str]] = None,
+) -> str:
+    direct_pool = str(_persona_fleet_record_value(runtime, "capital_pool_id") or "").strip()
+    if direct_pool:
+        return direct_pool
+    if cb_pool_by_id:
+        for key in ("persona_capital_binding_id", "binding_id"):
+            cb_id = str(_persona_fleet_record_value(runtime, key) or "").strip()
+            if cb_id and cb_id in cb_pool_by_id:
+                return cb_pool_by_id[cb_id]
+    return ""
+
+
 def _persona_fleet_runtime_explicit_owner(
     runtime: Dict[str, Any],
     cb_persona_by_id: Mapping[str, str],
@@ -11812,6 +11844,7 @@ def _persona_fleet_runtime_explicit_owner(
 def _index_runtime_bindings_by_owner_and_pool(
     runtimes: Sequence[Dict[str, Any]],
     cb_persona_by_id: Mapping[str, str],
+    cb_pool_by_id: Optional[Mapping[str, str]] = None,
 ) -> Tuple[
     Dict[str, List[Dict[str, Any]]],
     Dict[str, List[Dict[str, Any]]],
@@ -11828,7 +11861,7 @@ def _index_runtime_bindings_by_owner_and_pool(
         owner_id, has_explicit_owner = _persona_fleet_runtime_explicit_owner(
             runtime, cb_persona_by_id
         )
-        cpid = str(runtime.get("capital_pool_id") or "").strip()
+        cpid = _persona_fleet_runtime_pool_id(runtime, cb_pool_by_id)
         if owner_id:
             runtimes_by_owner.setdefault(owner_id, []).append(runtime)
             if cpid:
@@ -11941,16 +11974,30 @@ def _select_persona_candidate_runtime_bindings(
     runtimes_by_unresolved_cb: Mapping[str, List[Dict[str, Any]]],
     unowned_runtimes_by_pool: Mapping[str, List[Dict[str, Any]]],
     pool_claimants: Mapping[str, Set[str]],
+    cb_pool_by_id: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    candidate_list = list(runtimes_by_owner.get(persona_id, ()))
+    owned_candidates = list(runtimes_by_owner.get(persona_id, ()))
     for key in p_binding_keys:
         if key in runtimes_by_unresolved_cb:
-            candidate_list.extend(runtimes_by_unresolved_cb[key])
+            owned_candidates.extend(runtimes_by_unresolved_cb[key])
     pool_key = str(pool_id or "").strip()
     if pool_key:
+        same_pool_candidates: List[Dict[str, Any]] = []
+        missing_pool_candidates: List[Dict[str, Any]] = []
+        for r in owned_candidates:
+            if not isinstance(r, dict):
+                continue
+            rt_pool = _persona_fleet_runtime_pool_id(r, cb_pool_by_id)
+            if rt_pool == pool_key:
+                same_pool_candidates.append(r)
+            elif not rt_pool:
+                missing_pool_candidates.append(r)
         claimants = pool_claimants.get(pool_key) or set()
         if not claimants or claimants == {persona_id}:
-            candidate_list.extend(unowned_runtimes_by_pool.get(pool_key, ()))
+            same_pool_candidates.extend(unowned_runtimes_by_pool.get(pool_key, ()))
+        candidate_list = same_pool_candidates or missing_pool_candidates
+    else:
+        candidate_list = owned_candidates
     candidates_by_rid: Dict[str, Dict[str, Any]] = {}
     for r in candidate_list:
         if not isinstance(r, dict):
@@ -13384,12 +13431,15 @@ def _persona_fleet_slim_list_payload(
     }
 
     cb_persona_by_id = _persona_fleet_capital_binding_owners(bindings)
+    cb_pool_by_id = _persona_fleet_capital_binding_pools(bindings)
     (
         runtimes_by_owner,
         runtimes_by_unresolved_cb,
         unowned_runtimes_by_pool,
         owned_pool_claimants,
-    ) = _index_runtime_bindings_by_owner_and_pool(runtimes, cb_persona_by_id)
+    ) = _index_runtime_bindings_by_owner_and_pool(
+        runtimes, cb_persona_by_id, cb_pool_by_id
+    )
     pool_claimants = _persona_fleet_pool_claimants(
         personas=all_personas,
         bindings=bindings,
@@ -13487,6 +13537,7 @@ def _persona_fleet_slim_list_payload(
             runtimes_by_unresolved_cb=runtimes_by_unresolved_cb,
             unowned_runtimes_by_pool=unowned_runtimes_by_pool,
             pool_claimants=pool_claimants,
+            cb_pool_by_id=cb_pool_by_id,
         )
         runtime = _select_preferred_runtime_binding(persona_runtimes) or {}
 
@@ -18948,12 +18999,15 @@ def _build_persona_health_items_impl(
         or []
     )
     cb_persona_by_id = _persona_fleet_capital_binding_owners(all_bindings)
+    cb_pool_by_id = _persona_fleet_capital_binding_pools(all_bindings)
     (
         runtimes_by_owner,
         runtimes_by_unresolved_cb,
         unowned_runtimes_by_pool,
         owned_pool_claimants,
-    ) = _index_runtime_bindings_by_owner_and_pool(all_runtimes, cb_persona_by_id)
+    ) = _index_runtime_bindings_by_owner_and_pool(
+        all_runtimes, cb_persona_by_id, cb_pool_by_id
+    )
     pool_claimants = _persona_fleet_pool_claimants(
         personas=personas_list,
         bindings=all_bindings,
@@ -19025,6 +19079,7 @@ def _build_persona_health_items_impl(
             runtimes_by_unresolved_cb=runtimes_by_unresolved_cb,
             unowned_runtimes_by_pool=unowned_runtimes_by_pool,
             pool_claimants=pool_claimants,
+            cb_pool_by_id=cb_pool_by_id,
         )
         runtime = _select_preferred_runtime_binding(candidate_runtimes) or {}
         runtime_id = (
