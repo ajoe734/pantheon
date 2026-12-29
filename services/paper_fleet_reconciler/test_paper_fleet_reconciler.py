@@ -2918,6 +2918,89 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 self.assertFalse(tmp.exists())
                 self.assertEqual(outbox.read_bytes(), v2_bytes)
 
+    def test_retired_17416364b_outbox_temp_identical_removed_and_differing_or_unreadable_kept(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        target_size = 17_416_364
+
+        def _exact_outbox_bytes(marker: bytes, *, note: bytes = b"") -> bytes:
+            prefix = (
+                b'{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                b'"note":"' + note + b'","pending":[{"event_id":"evt-'
+                + marker
+                + b'","pad":"'
+            )
+            suffix = b'"}]}'
+            pad_len = target_size - len(prefix) - len(suffix)
+            self.assertGreater(pad_len, 0)
+            payload = prefix + (b"a" * pad_len) + suffix
+            self.assertEqual(len(payload), target_size)
+            return payload
+
+        old_ns = time.time_ns() - 90_000 * 1_000_000_000
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            bid_ident = "retired-17mb-ident"
+            outbox_ident = root / f"{_binding_state_filename(bid_ident)}.lifecycle-outbox.json"
+            ident_bytes = _exact_outbox_bytes(b"ident")
+            outbox_ident.write_bytes(ident_bytes)
+            tmp_ident = root / f"{outbox_ident.name}.11111111.tmp"
+            tmp_ident.write_bytes(ident_bytes)
+            os.utime(tmp_ident, ns=(old_ns, old_ns))
+
+            bid_diff = "retired-17mb-diff"
+            outbox_diff = root / f"{_binding_state_filename(bid_diff)}.lifecycle-outbox.json"
+            diff_real_bytes = _exact_outbox_bytes(b"real1")
+            diff_tmp_bytes = _exact_outbox_bytes(b"diff1")
+            outbox_diff.write_bytes(diff_real_bytes)
+            tmp_diff = root / f"{outbox_diff.name}.22222222.tmp"
+            tmp_diff.write_bytes(diff_tmp_bytes)
+            os.utime(tmp_diff, ns=(old_ns, old_ns))
+
+            bid_unreadable = "retired-17mb-unreadable"
+            outbox_unreadable = (
+                root / f"{_binding_state_filename(bid_unreadable)}.lifecycle-outbox.json"
+            )
+            unreadable_bytes = _exact_outbox_bytes(b"lone1", note=b"\\ud800")
+            outbox_unreadable.write_bytes(unreadable_bytes)
+            tmp_unreadable = root / f"{outbox_unreadable.name}.33333333.tmp"
+            tmp_unreadable.write_bytes(unreadable_bytes)
+            os.utime(tmp_unreadable, ns=(old_ns, old_ns))
+
+            excluded = [
+                _make_binding(bid_ident, status="retired"),
+                _make_binding(bid_diff, status="retired"),
+                _make_binding(bid_unreadable, status="retired"),
+            ]
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=_unit_leader_store(),
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid_ident, bid_diff, bid_unreadable}, excluded),
+            ):
+                recon.reconcile_once()
+
+            self.assertFalse(tmp_ident.exists())
+            self.assertTrue(outbox_ident.exists())
+            self.assertEqual(outbox_ident.read_bytes(), ident_bytes)
+
+            self.assertTrue(tmp_diff.exists())
+            self.assertTrue(outbox_diff.exists())
+            self.assertEqual(tmp_diff.read_bytes(), diff_tmp_bytes)
+            self.assertEqual(outbox_diff.read_bytes(), diff_real_bytes)
+
+            self.assertTrue(tmp_unreadable.exists())
+            self.assertTrue(outbox_unreadable.exists())
+            self.assertEqual(tmp_unreadable.read_bytes(), unreadable_bytes)
+            self.assertEqual(outbox_unreadable.read_bytes(), unreadable_bytes)
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 

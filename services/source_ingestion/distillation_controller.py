@@ -121,9 +121,9 @@ TICK_HEALTH_SAFETY_MARGIN_SECONDS = 30.0
 DEFAULT_SOURCE_READ_BUDGET_SECONDS = 60.0
 SOURCE_READ_BUDGET_FRACTION = 0.35
 COMPACT_MIN_REMAINING_SECONDS = 15.0
-# When queue compaction or WAL checkpointing is already due, reserve enough
-# tick tail for prune() plus COMPACT_MIN_REMAINING_SECONDS so catch_up does
-# not starve maintenance on busy ticks.
+# When queue prune, compaction, or WAL checkpointing is already due, reserve
+# enough tick tail for prune() plus COMPACT_MIN_REMAINING_SECONDS so catch_up
+# does not starve maintenance on busy ticks.
 COMPACT_MAINTENANCE_RESERVE_SECONDS = COMPACT_MIN_REMAINING_SECONDS + 5.0
 
 
@@ -778,9 +778,53 @@ def _checkpoint_due(stats: Mapping[str, int]) -> bool:
     )
 
 
+def _prune_due(
+    queue: DistillationJobQueue,
+    config: DistillationControllerConfig,
+) -> bool:
+    """Return True when bounded indexed prune work is currently eligible."""
+    try:
+        effective_now = float(queue._now())
+        cutoff = effective_now - float(config.terminal_retention_seconds)
+        dl_cutoff = effective_now - float(config.dead_letter_retention_seconds)
+        with queue._connect() as connection:
+            connection.execute("PRAGMA busy_timeout = 250")
+            connection.execute("BEGIN")
+            if connection.execute(
+                """SELECT 1 FROM distillation_outbox
+                    WHERE status IN ('done', 'skipped', 'failed')
+                      AND processed_at < ? AND pruned_at IS NULL
+                    LIMIT 1""",
+                (cutoff,),
+            ).fetchone() is not None:
+                return True
+            cursor = connection.execute(
+                "SELECT dl_time, dl_rowid FROM distillation_compaction"
+            ).fetchone()
+            if cursor is not None and cursor[0] is not None:
+                return True
+            rows = connection.execute(
+                """SELECT CASE WHEN NOT EXISTS (
+                              SELECT 1 FROM distillation_outbox o
+                               WHERE o.job_id = d.job_id
+                                 AND o.status IN ('pending', 'leased', 'retry_wait', 'dead_letter')
+                          ) THEN 1 ELSE 0 END AS prunable
+                     FROM distillation_dead_letters d
+                    WHERE d.resolved_at IS NOT NULL AND d.resolved_at < ?
+                      AND (d.resolved_at, d.rowid) > (?, ?)
+                    ORDER BY d.resolved_at, d.rowid
+                    LIMIT ?""",
+                (dl_cutoff, float("-inf"), 0, PRUNE_BATCH),
+            ).fetchall()
+            return len(rows) == PRUNE_BATCH or any(row[0] for row in rows)
+    except Exception:
+        return False
+
+
 def _maintenance_reserve_seconds(
     queue: DistillationJobQueue,
     whole_tick_budget: float,
+    config: DistillationControllerConfig | None = None,
 ) -> float:
     if whole_tick_budget <= COMPACT_MAINTENANCE_RESERVE_SECONDS:
         return 0.0
@@ -788,7 +832,11 @@ def _maintenance_reserve_seconds(
         stats = queue.compaction_status()
     except Exception:
         return 0.0
-    if queue.vacuum_due(stats, full_batch=False) or _checkpoint_due(stats):
+    if (
+        queue.vacuum_due(stats, full_batch=False)
+        or _checkpoint_due(stats)
+        or (config is not None and _prune_due(queue, config))
+    ):
         return COMPACT_MAINTENANCE_RESERVE_SECONDS
     return 0.0
 
@@ -796,10 +844,10 @@ def _maintenance_reserve_seconds(
 def _maintain_queue(
     queue: DistillationJobQueue, config: DistillationControllerConfig,
     reconcile: dict[str, Any], deadline: float, clock: Callable[[], float],
-) -> None:
+) -> bool:
     if clock() >= deadline:
         reconcile["maintenance_deferred"] = True
-        return
+        return True
     try:
         pruned = queue.prune(
             terminal_retention_seconds=config.terminal_retention_seconds,
@@ -815,14 +863,15 @@ def _maintain_queue(
         if vacuum or checkpoint:
             if deadline - clock() < COMPACT_MIN_REMAINING_SECONDS:
                 reconcile["maintenance_deferred"] = True
-                return
+                return True
             queue.compact(checkpoint_only=not vacuum, deadline=deadline, monotonic=clock)
             reconcile["compacted"] = vacuum
-            reconcile["maintenance_deferred"] = False
             reconcile["queue_storage"] = queue.compaction_status()
+        return False
     except Exception as exc:
         reconcile["maintenance_deferred"] = True
         reconcile["prune_error"] = f"{type(exc).__name__}: {exc}"
+        return True
 
 
 def run_controller_tick(
@@ -899,11 +948,11 @@ def run_controller_tick(
         
         # 2. Transactionally admit source versions and process leased events.
         # A job is acknowledged only after Registry terminal readback.
-        maintenance_deferred = False
+        recovery_deferred = False
         try:
             if queue is None:
                 queue = _queue_for(config)
-            maintenance_reserve = _maintenance_reserve_seconds(queue, whole_tick_budget)
+            maintenance_reserve = _maintenance_reserve_seconds(queue, whole_tick_budget, config)
             work_deadline = (
                 tick_deadline - maintenance_reserve
                 if maintenance_reserve > 0.0
@@ -967,7 +1016,7 @@ def run_controller_tick(
                         include_auth=registry_reachable,
                     )
             else:
-                maintenance_deferred = True
+                recovery_deferred = True
             retired_closure: dict[str, Any] = {"closed": [], "refused": {}}
             if config.retired_tenant_ids and config.retired_window_to > 0:
                 if _clock() < work_deadline:
@@ -979,7 +1028,7 @@ def run_controller_tick(
                         requested_by="strategy-distillation-controller",
                     )
                 else:
-                    maintenance_deferred = True
+                    recovery_deferred = True
             run_result = worker.catch_up(
                 source_records,
                 limit=SOURCE_BATCH_LIMIT,
@@ -1012,13 +1061,15 @@ def run_controller_tick(
                         tenant_id=state.tenant_id,
                     )
                 else:
-                    maintenance_deferred = True
+                    recovery_deferred = True
             reconcile_meta = {
                 "card_binding": card_binding,
                 "summary": _card_binding_scalars(card_binding),
                 "tick_budget_seconds": whole_tick_budget,
                 "tick_deadline_reached": bool(run_result.tick_deadline_reached or _clock() >= tick_deadline),
-                "maintenance_deferred": maintenance_deferred,
+                "maintenance_deferred": recovery_deferred,
+                "recovery_deferred": recovery_deferred,
+                "queue_maintenance_deferred": False,
                 "lease_expired_redriven": len(lease_redriven),
                 "lineage_replayed": len(lineage_recovery["replayed"]),
                 "lineage_closed": len(lineage_recovery["closed"]),
@@ -1052,7 +1103,9 @@ def run_controller_tick(
 
         # A partial source read is independent of SQLite maintenance. Use
         # remaining time, including on consecutive partial ticks and restarts.
-        _maintain_queue(queue, config, reconcile_meta, tick_deadline, _clock)
+        reconcile_meta["queue_maintenance_deferred"] = _maintain_queue(
+            queue, config, reconcile_meta, tick_deadline, _clock
+        )
 
         if run_result.lease_lost:
             raise DistillationControllerError(
