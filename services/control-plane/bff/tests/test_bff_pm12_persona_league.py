@@ -1957,19 +1957,18 @@ def _close_ranking(store, tmp_path):
 
 def test_close_pause_satisfies_unchanged_pnl_and_ranking_evidence_checks(tmp_path):
     from scripts import probe_management_cross_page_invariants as probe
-    from services.control_plane.bff.management_read_models.trading_performance import (
-        compute_trading_portfolio_totals, extract_binding_ledger_performance)
+    from services.control_plane.bff.test_bff_pm12_portfolio_book_contract import _build_pm12_app
 
     store = _ClosePauseStore()
     pulse = _close_pulse(store)
     ranking = _close_ranking(store, tmp_path)
-    totals = compute_trading_portfolio_totals([
-        extract_binding_ledger_performance(b, store.get_telemetry_summary(b["runtime_id"]), snapshot_at=_CLOSE_SNAP)
-        for b in store.runtime_bindings])
-    owner_total = {"total_pnl": totals["total_pnl"], "currency": "TWD"}
-    pages = {"pulse": {"data": pulse}, "ranking": {"data": ranking},
-             "cockpit": {"data": {"portfolio_book_summary": owner_total}},
-             "exposure": {"data": {"summary": owner_total}}}
+    routes = TestClient(_build_pm12_app(store))
+    pages = {"pulse": {"data": pulse}, "ranking": {"data": ranking}}
+    for name, path in (("cockpit", "cockpit?view=overview"), ("exposure", "portfolio-book/exposure")):
+        response = routes.get(f"/bff/management/{path}",
+                              headers={"Authorization": "Bearer op-pm12:operator:pantheon-dev"})
+        assert response.status_code == 200, response.text
+        pages[name] = response.json()
     pages = json.loads(json.dumps(pages), parse_float=probe.Decimal)
 
     probe.pnl_currency(pages)
