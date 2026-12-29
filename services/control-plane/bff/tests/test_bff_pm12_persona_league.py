@@ -1850,3 +1850,208 @@ def test_pm12_attach_ranking_snapshot_id_matches_snapshot_record_identity() -> N
             items, surface="league", period=period
         )
         assert snapshot_id == snapshot_record(items, surface="league", period=period).ranking_snapshot_id
+
+
+# --- BFF-MGMT-PAPER-PAUSED-READBACK-20261229 ---------------------------------
+# Scheduled close: every paper binding paused on market_input_stale, telemetry
+# stale, books flat. Summaries come from the real Telemetry projection.
+_CLOSE_SNAP = "2026-12-29T06:13:00Z"
+_CLOSE_PNL = {"close-a": 16661.592196249985, "close-b": 1905.277125, "close-c": -588.754687}
+
+
+def _close_summary(name, pnl, *, positions=()):
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
+
+    binding_id, cash = f"rb-{name}", 1_000_000.0 + pnl
+    published = facts(5, cash=cash, rows=positions, binding_lineage=(binding_id,))
+    published.update(fill_count=2, realized_pnl=pnl, total_costs=0.0)
+    beat = heartbeat(published, binding=binding_id, at="2026-12-29T05:30:00Z")
+    beat.update(runtime_id=f"rt-{name}", capital_pool_id=f"pool-{name}", tenant_id="pantheon-dev")
+    valuation = {
+        **beat, "event_id": f"valuation-{name}", "event_type": "pnl_snapshot", "pnl_as_of": beat["created_at"],
+        "metrics": {"pnl": pnl, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
+                    "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
+                    "valuation_mark_count": 0, "fill_count": 2},
+        "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []},
+    }
+    projection = RuntimeSummaryProjectionStore(None)
+    projection.project_event(beat)
+    projection.project_event(valuation)
+    projection.project_event({**beat, "event_id": f"alive-{name}", "event_type": "heartbeat",
+                              "metrics": {"heartbeat": 1}, "metadata": {}})
+    served = projection.get(f"rt-{name}", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
+    assert served["state"] == "degraded" and served["staleness"]["age_seconds"] > 0
+    return served
+
+
+class _ClosePauseStore(_Pm12LeagueTestStore):
+    def __init__(self):
+        super().__init__(fallback=False)
+        self.summaries = {f"rt-{n}": _close_summary(n, pnl) for n, pnl in _CLOSE_PNL.items()}
+        admission = {"reason_code": "market_input_stale", "resumed_at": None}
+        self.runtime_bindings = [
+            {"id": f"rb-{n}", "binding_id": f"rb-{n}", "runtime_id": f"rt-{n}", "persona_id": n,
+             "tenant_id": "pantheon-dev", "capital_pool_id": f"pool-{n}", "strategy_id": f"s-{n}",
+             "persona_capital_binding_id": f"pcb-{n}",
+             "deployment_stage": "paper", "deployment_mode": "paper", "status": "paused",
+             "metadata": {"session_admission": dict(admission)}}
+            for n in _CLOSE_PNL
+        ]
+        for n in _CLOSE_PNL:
+            self.create_persona(persona_id=n, name=n, state="paper_running", lifecycle_state="paper_running")
+
+    def list_runtime_bindings(self, **kwargs):
+        return json.loads(json.dumps(self.runtime_bindings))
+
+    def list_bindings(self, **kwargs):
+        return [{"id": f"pcb-{n}", "binding_id": f"pcb-{n}", "persona_id": n, "capital_pool_id": f"pool-{n}",
+                 "status": "active", "validity": "active", "role": "primary", "tenant_id": "pantheon-dev"}
+                for n in _CLOSE_PNL]
+
+    def list_capital_pools(self, **kwargs):
+        return [{"id": f"pool-{n}", "pool_id": f"pool-{n}", "status": "active", "mode": "paper",
+                 "tenant_id": "pantheon-dev"} for n in _CLOSE_PNL]
+
+    def get_telemetry_summary(self, runtime_id):
+        return json.loads(json.dumps(self.summaries.get(runtime_id)))
+
+    def list_telemetry_summaries(self):
+        return [self.get_telemetry_summary(runtime_id) for runtime_id in self.summaries]
+
+    def list_authoritative_paper_runtime_monitoring_sessions(self):
+        return [{"session_id": f"session-{b['id']}", "runtime_id": b["runtime_id"],
+                 "runtime_binding_id": b["id"], "binding_id": b["id"], "persona_id": b["persona_id"],
+                 "tenant_id": "pantheon-dev", "status": "ended", "ended_at": "2026-12-29T05:30:03Z",
+                 "session_type": "paper_runtime_monitoring", "deployment_stage": "paper"}
+                for b in self.runtime_bindings]
+
+    list_paper_runtime_monitoring_sessions = list_authoritative_paper_runtime_monitoring_sessions
+
+
+def _close_pulse(store):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+    from services.control_plane.bff.management_read_models.service import ManagementService
+
+    token = selected_tenant.set("pantheon-dev")
+    try:
+        return ManagementService(read_store=store).get_trading_pulse(snapshot_at=_CLOSE_SNAP)["data"]
+    finally:
+        selected_tenant.reset(token)
+
+
+def _close_ranking(store, tmp_path):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+
+    personas_service._pm12_league_rows_cache_clear()
+    token = selected_tenant.set("pantheon-dev")
+    try:
+        with _fresh_client(str(tmp_path), store=store) as client:
+            response = client.get("/bff/management/quarterly-ranking", headers=HEADERS,
+                                  params={"quarter": "2026-Q4", "page_size": 200})
+    finally:
+        selected_tenant.reset(token)
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def test_close_pause_satisfies_unchanged_pnl_and_ranking_evidence_checks(tmp_path):
+    from scripts import probe_management_cross_page_invariants as probe
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        compute_trading_portfolio_totals, extract_binding_ledger_performance)
+
+    store = _ClosePauseStore()
+    pulse = _close_pulse(store)
+    ranking = _close_ranking(store, tmp_path)
+    totals = compute_trading_portfolio_totals([
+        extract_binding_ledger_performance(b, store.get_telemetry_summary(b["runtime_id"]), snapshot_at=_CLOSE_SNAP)
+        for b in store.runtime_bindings])
+    owner_total = {"total_pnl": totals["total_pnl"], "currency": "TWD"}
+    pages = {"pulse": {"data": pulse}, "ranking": {"data": ranking},
+             "cockpit": {"data": {"portfolio_book_summary": owner_total}},
+             "exposure": {"data": {"summary": owner_total}}}
+    pages = json.loads(json.dumps(pages), parse_float=probe.Decimal)
+
+    probe.pnl_currency(pages)
+    probe.pnl(pages)
+    probe.ranking_evidence(pages)
+
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["source_status"] == "stale" and group["stale_runtime_count"] == group["covered_runtime_count"] == 3
+    assert group["as_of"] == "2026-12-29T05:30:00Z"
+    assert {r["performance_context"]["source_status"] for r in pulse["runtime_rows"]} == {"stale"}
+    assert not any(r.get("ranking_eligible") for r in pulse["rankings"])
+    items = ranking["items"]
+    assert {i["persona_id"] for i in items} == set(_CLOSE_PNL)
+    for item in items:
+        assert item["eligible"] is False and item["rank"] is None
+        assert {"ended_session", "degraded_telemetry"} <= set(item["exclusion_codes"])
+        ref, = item["evidence_refs"]
+        assert ref["ref_id"] == f"telemetry-summary:rt-{item['persona_id']}"
+        assert ref["resolution"] == "degraded" and ref["observed_at"] == "2026-12-29T05:30:00Z"
+
+
+def _close_open_book(store):
+    from services.telemetry.test_runtime_summary_ledger_book import ROW_2330
+
+    store.summaries["rt-close-a"] = _close_summary("close-a", _CLOSE_PNL["close-a"], positions=(ROW_2330,))
+
+
+def _close_set(key, value):
+    def apply(store):
+        store.summaries["rt-close-a"][key] = value
+    return apply
+
+
+def _close_admission(**changes):
+    def apply(store):
+        store.runtime_bindings[0]["metadata"]["session_admission"].update(changes)
+    return apply
+
+
+@pytest.mark.parametrize("break_one", [
+    _close_open_book,
+    _close_set("ledger_book", None),
+    _close_set("position_count", None),
+    _close_set("positions_source", "heartbeat"),
+    _close_set("pnl", 1.0),
+    _close_set("pnl_definition", "net_ledger_pnl"),
+    _close_admission(reason_code="operator_request"),
+    _close_admission(resumed_at="2026-12-29T06:00:00Z"),
+    lambda store: store.runtime_bindings[0].update(status="active"),
+    _close_set("tenant_id", "other"),
+    lambda store: store.summaries["rt-close-a"].update(binding_id="rb-elsewhere", runtime_binding_id="rb-elsewhere"),
+    lambda store: store.summaries.pop("rt-close-a"),
+    _close_set("pnl_currency", "USD"),
+], ids=["open_book", "no_book", "unknown_positions", "unpublished_book", "unreconciled_pnl",
+        "other_definition", "operator_pause", "resumed", "active_but_stale",
+        "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency"])
+def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
+    store = _ClosePauseStore()
+    break_one(store)
+    pulse = _close_pulse(store)
+    row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
+    assert pulse["summary"]["total_pnl"] is None
+    twd = [g for g in pulse["summary"]["pnl_groups"] if g["currency"] == "TWD"]
+    assert sum(g["covered_runtime_count"] for g in twd) == 2
+    if row["performance_context"].get("pnl_currency") != "USD":
+        assert "pnl_carry_basis" not in row["performance_context"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"tenant_id": "other"}, {"runtime_id": "rt-elsewhere"},
+    {"binding_id": "rb-elsewhere", "runtime_binding_id": "rb-elsewhere", "paper_account_lineage_binding_ids": []},
+    {"collected_at": None, "bucket_start": None, "timestamp": None, "updated_at": None, "created_at": None},
+], ids=["tenant", "runtime", "binding", "undated"])
+def test_exclusion_evidence_is_never_taken_from_a_mismatched_summary(changes):
+    record = {**_close_summary("close-a", 1.0), **changes}
+    row = {"runtime_binding_id": "rb-close-a"}
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+
+    token = selected_tenant.set("pantheon-dev")
+    try:
+        refs = personas_service._pm12_exclusion_telemetry_refs(row, ["rt-close-a"], {"rt-close-a": record})
+        assert refs == []
+        assert personas_service._pm12_exclusion_telemetry_refs(row, ["rt-close-a"], {}) == []
+    finally:
+        selected_tenant.reset(token)

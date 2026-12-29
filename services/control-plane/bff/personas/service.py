@@ -10689,6 +10689,42 @@ def _pm12_aggregate_runtime_ledger_perf(
     return out
 
 
+def _pm12_exclusion_telemetry_refs(
+    row: Dict[str, Any],
+    runtime_ids: List[str],
+    telemetry_cache: Dict[str, Optional[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Cite the owner summary that shows a row's telemetry is stale or degraded.
+
+    Exclusion evidence only: it feeds no metric, coverage or eligibility. A
+    summary of another runtime, tenant or binding, or an undated one, is not
+    cited.
+    """
+    refs: List[Dict[str, Any]] = []
+    tenant = selected_tenant.get()
+    binding_id = str(row.get("runtime_binding_id") or "")
+    for runtime_id in runtime_ids:
+        record = telemetry_cache.get(runtime_id)
+        if not isinstance(record, dict) or str(record.get("runtime_id") or "") != runtime_id:
+            continue
+        resolution = _pm12_telemetry_record_resolution(record, runtime_id)
+        record_binding = str(record.get("runtime_binding_id") or record.get("binding_id") or "")
+        observed_at = _pm12_telemetry_record_timestamp(record)
+        if (resolution not in {"stale", "degraded"} or observed_at is None
+                or (tenant and record.get("tenant_id") not in (None, "", tenant))
+                or (binding_id and record_binding and record_binding != binding_id
+                    and binding_id not in _pm12_record_lineage_binding_ids(record))):
+            continue
+        refs.append({
+            "ref_id": f"telemetry-summary:{runtime_id}",
+            "source_type": "telemetry_summary",
+            "runtime_id": runtime_id,
+            "observed_at": _pm12_iso_z(observed_at),
+            "resolution": resolution,
+        })
+    return refs
+
+
 # --- _pm12_persona_league_ranking_item ---
 def _pm12_persona_league_ranking_item(
     row: Dict[str, Any],
@@ -10911,6 +10947,8 @@ def _pm12_persona_league_ranking_item(
         source_confidence = "formal"
 
     telemetry_evidence_refs = list(metrics.get("telemetry_evidence_refs") or [])
+    if quarter_window is not None and not telemetry_evidence_refs:
+        telemetry_evidence_refs = _pm12_exclusion_telemetry_refs(row, runtime_ids, local_cache)
     resolved_pnl = metrics.get("pnl") if metrics.get("pnl") is not None else ledger_perf["pnl"]
     resolved_return = metrics.get("pnl_return") if metrics.get("pnl_return") is not None else ledger_perf["return_on_capital"]
     resolved_initial_cash = metrics.get("pnl_capital") if metrics.get("pnl_capital") is not None else ledger_perf["initial_cash"]

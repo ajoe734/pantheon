@@ -2669,12 +2669,46 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
+def _pulse_flat_book_at_market_pause(
+    binding: Dict[str, Any], raw: Optional[Dict[str, Any]], row: Dict[str, Any]
+) -> bool:
+    """True when a stale cumulative ledger P&L provably cannot have moved.
+
+    Needs all of: the reconciler's unresumed market_input_stale pause, a
+    published all-cash book, and a valuation equal to that book's cash. The
+    row stays stale; any missing or contradicting fact keeps it out.
+    """
+    ctx = row.get("performance_context") or {}
+    if (_strategy_runtime_status(binding) != ("paused_market_input", "market_input_stale")
+            or _trading_pulse_stage(row) != "paper" or not raw
+            or ctx.get("source_status") != "stale"
+            or ctx.get("pnl_definition") != "fill_cash_ledger_mark_to_market"
+            or "pnl" in (ctx.get("metric_reasons") or {})):
+        return False
+    book = raw.get("ledger_book")
+    if (raw.get("positions_source") != "ledger_book" or not isinstance(book, dict)
+            or book.get("refusal") is not None or raw.get("position_count") != 0
+            or raw.get("positions") not in (None, [])):
+        return False
+    facts = book.get("account_facts")
+    if (not isinstance(facts, dict) or facts.get("unavailable_reason") is not None
+            or facts.get("positions", book.get("positions")) != []):
+        return False
+    pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
+    book_cash, cash, value, initial = (
+        _pulse_number(v) for v in (facts.get("cash"), row.get("cash"), row.get("portfolio_value"), row.get("initial_cash"))
+    )
+    if any(v is None for v in (pnl, book_cash, cash, value, initial)):
+        return False
+    return max(abs(book_cash - value), abs(cash - value), abs(value - initial - pnl)) <= 1e-5
+
+
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups = {}
     comparable = []
     for row in rows:
         ctx = row["performance_context"]
-        if ctx.get("source_status") != "available":
+        if ctx.get("source_status") != "available" and not ctx.get("pnl_carry_basis"):
             continue
         # Exact valuation interval and definition: no implicit currency or period.
         key = (row.get("deployment_stage"), ctx.get("pnl_currency"), ctx.get("pnl_period_start_at"), ctx.get("pnl_at"), ctx.get("pnl_definition"))
@@ -2724,6 +2758,9 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             group["value"] = (group["value"] or 0) + value
             group["covered_persona_ids"].add(row["persona_id"])
             group["covered_runtime_count"] += 1
+        if row["performance_context"].get("pnl_carry_basis"):
+            group["source_status"] = "stale"
+            group["stale_runtime_count"] = group.get("stale_runtime_count", 0) + 1
     out = []
     for group in groups.values():
         group["covered_persona_count"] = len(group.pop("covered_persona_ids"))
@@ -5075,6 +5112,8 @@ class ManagementService:
                        strategy_name=strategy.get("name") or strategy.get("title"),
                        underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (raw or {}).get("last_fill", {}).get("symbol"))
             _pulse_performance(row, raw, snap)
+            if _pulse_flat_book_at_market_pause(binding, raw, row):
+                row["performance_context"]["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
             row["latest_outcome"] = (enriched.get(("outcome", index), (False, None))[1]
                                      or _pulse_latest_outcome(None, binding, snap))
             if not row.get("underlying_symbol"):
@@ -5388,7 +5427,9 @@ class ManagementService:
             "telemetry_coverage_count": len(telemetry_rows),
             "by_status": by_status,
             "by_stage": by_stage,
-            "total_pnl": pnl_groups[0]["value"] if len(pnl_groups) == 1 and pnl_groups[0]["covered_runtime_count"] == len(pnl_values) else None,
+            # A carried stale subtotal is a fleet total only when it covers every runtime.
+            "total_pnl": pnl_groups[0]["value"] if len(pnl_groups) == 1 and pnl_groups[0]["covered_runtime_count"] == len(pnl_values)
+            and (not pnl_groups[0].get("stale_runtime_count") or len(pnl_values) == len(runtime_rows)) else None,
             "worst_drawdown": max(drawdown_values) if drawdown_values else None,
             "average_fill_rate": _management_avg(fill_rate_values),
             "worst_slippage_bps": max(slippage_values) if slippage_values else None,
