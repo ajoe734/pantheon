@@ -1985,11 +1985,22 @@ def _run_pinned_taiwan_preflight(
     shared_helpers = _shared_tw_refresh_helpers_py(script)
     requested: list[str] = []
     requested_paths: list[str] = []
+    from scripts.test_dev_tw_market_refresh import _ssf_readback_evidence
+
+    evidence, stored_receipts = _ssf_readback_evidence({"connectors": readback_connectors or []})
+    readback_connectors = evidence["connectors"]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             requested_paths.append(self.path)
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/source-ingest/receipts":
+                payload = json.dumps({"receipts": stored_receipts}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if parsed.path == "/api/source-ingest/controller/readback":
                 payload = json.dumps({"connectors": readback_connectors or []}).encode()
                 self.send_response(200)
@@ -5642,6 +5653,17 @@ def _run_chip_entrypoint_harness(
 
     fresh_twse = _stored_tw_snapshot("2026-11-18", "2026-11-18T06:35:00Z")
     phase = {"mutated": False}
+    from scripts.test_dev_tw_market_refresh import _stub_state_with_ssf_evidence
+
+    state = _stub_state_with_ssf_evidence({
+        "readback_connectors": preflight_readback,
+        "post_run_readback_connectors": post_refresh_readback,
+        "post_run_receipts": post_refresh_receipts,
+    })
+    preflight_readback = state["readback_connectors"]
+    post_refresh_readback = state["post_run_readback_connectors"]
+    preflight_receipts = state.get("receipts") or []
+    post_refresh_receipts = state["post_run_receipts"]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _send(self, payload: dict[str, Any], code: int = 200) -> None:
@@ -5665,7 +5687,7 @@ def _run_chip_entrypoint_harness(
                 )
                 self._send({"connectors": connectors})
             elif parsed.path == "/api/source-ingest/receipts":
-                self._send({"receipts": post_refresh_receipts or []})
+                self._send({"receipts": post_refresh_receipts or [] if phase["mutated"] else preflight_receipts})
             else:
                 self._send({}, 404)
 

@@ -969,7 +969,13 @@ def _run_embedded_preflight(
 
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     body = script.split("<<'PREFLIGHT_PY'\n", 1)[1].split("\nPREFLIGHT_PY", 1)[0]
+    from scripts.test_dev_tw_market_refresh import _ssf_readback_evidence
+
     requested_paths: list[str] = []
+    stored_receipts: list[dict] = []
+    if taifex_readback_connector is not None:
+        readback, stored_receipts = _ssf_readback_evidence({"connectors": [taifex_readback_connector]})
+        taifex_readback_connector = readback["connectors"][0]
 
     # The preflight exec()s the helpers its caller passes in; produce them with
     # the script's own emitter, exactly as check_taiwan_refresh_preflight does.
@@ -992,6 +998,12 @@ def _run_embedded_preflight(
             if parsed.path == "/api/source-ingest/snapshots/latest":
                 payload = json.dumps(twse_snapshot if twse_snapshot is not None else {"detail": "not found"}).encode()
                 self.send_response(200 if twse_snapshot is not None else 404)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            elif parsed.path == "/api/source-ingest/receipts":
+                payload = json.dumps({"receipts": stored_receipts}).encode()
+                self.send_response(200)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)

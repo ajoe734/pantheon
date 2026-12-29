@@ -1067,6 +1067,137 @@ def evaluate_chip_row_coverage(
             "detail": f"{connector_id} stored all {listed} provider rows for {expected}"}
 
 
+def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None, record_session=None, source_id=""):
+    d=lambda x:x if isinstance(x,dict) else {}
+    m,row,lr,pv=d(metadata),d(d(metadata).get("normalized_row")),d(latest_receipt),d(provenance)
+    b=lambda v:str(v or "").strip().upper().removeprefix("EQ:").strip().split(".")[0]
+    w={b(x) for x in active}-{""}
+    if not w:return None
+    e=lambda msg:f"controller source record {msg} is outside active scope {sorted(w)}"
+    rid,prid,st=str(lr.get("ingest_run_id") or "").strip(),str(pv.get("source_ingest_run_id") or "").strip(),lr.get("normalized_count")
+    lr_st=str(lr.get("status") or "").strip().lower()
+    if (lr_st and lr_st!="completed") or lr.get("typed_failure") is not None:return e(f"bad latest_receipt status={lr_st!r}")
+    if not(rid and prid==rid and type(st) is int and st>=1):return e(f"bad normalized_count={st!r} run={rid!r}/{prid!r}")
+    def gl(k,fn):
+        vs=[fn(s[k]) for s in(m,row) if k in s]
+        return(None,e(f"bad/missing {k}")) if not vs or any(v is None for v in vs) or len(vs)>1 and vs[0]!=vs[1] else(vs[0],None)
+    bs=lambda r:{b(x) for x in r}-{""} if isinstance(r,(list,tuple)) else None
+    sl=lambda r:set(t) if isinstance(r,(list,tuple)) and all(isinstance(x,str) and x.strip() for x in r) and len(t:=[x.strip() for x in r])==len(set(t)) else None
+    cs={b(s["underlying_code"]) for s in(m,row) if "underlying_code" in s and b(s["underlying_code"])}
+    ms={str(s["snapshot_scope_mode"] or "").strip().lower() for s in(m,row) if "snapshot_scope_mode" in s and str(s["snapshot_scope_mode"] or "").strip()}
+    if len(cs)>1 or len(ms)>1:return e(f"conflicting underlying={sorted(cs)} mode={sorted(ms)}")
+    c,md=next(iter(cs),""),next(iter(ms),"")
+    if md!="scoped":return e(f"underlying {c!r} mode={md!r}")
+    sc,er=gl("snapshot_scope",bs)
+    if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
+    emp,er=gl("snapshot_empty_underlyings",bs)
+    if er:return er
+    obs,er=gl("snapshot_observed_underlyings",bs) if any("snapshot_observed_underlyings" in s for s in(m,row)) else(sc-emp,None)
+    if er or obs!=sc-emp:return er or e(f"observed={sorted(obs)} != scope-empty")
+    cids,er=gl("snapshot_contract_ids",sl)
+    if er:return er
+    rcnt,er=gl("snapshot_record_count",lambda v:v if type(v) is int and v>=1 else None)
+    if er or rcnt!=st:return er or e(f"snapshot_record_count {rcnt}!={st}")
+    def pd(v):
+        try:return v if isinstance(v,str) and len(v)==10 and date.fromisoformat(v).isoformat()==v else None
+        except ValueError:return None
+    mdi,er=gl("snapshot_market_date",pd)
+    rs=record_session.isoformat() if hasattr(record_session,"isoformat") else str(record_session or "").strip()[:10]
+    if er or(rs and mdi!=rs) or any(str(s.get(k) or "").strip()[:10] not in("",mdi) for s in(m,row) for k in("date","price_date","as_of_date")):return er or e(f"snapshot_market_date {mdi!r}!={rs!r}")
+    tv=[s["tombstone"] for s in(m,row) if "tombstone" in s]
+    kv={str(s["kind"]).strip().lower() for s in(m,row) if "kind" in s and str(s["kind"] or "").strip()}
+    if any(type(v) is not bool for v in tv) or len(set(tv))>1 or len(kv)>1:return e(f"bad tombstone={tv!r} kind={sorted(kv)}")
+    tb,kd=(tv[0] if tv else None),next(iter(kv),"")
+    if(tb is True and kd not in("","stock_future_tombstone")) or(tb is False and kd=="stock_future_tombstone"):return e(f"tombstone={tb!r} kind={kd!r}")
+    if(obs&emp) or not((obs|emp)<=sc) or not(w<=(obs|emp)):return e(f"incomplete obs={sorted(obs)} emp={sorted(emp)} scope={sorted(sc)}")
+    sp=str(source_id or "").strip().split(":")
+    hc=len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and bool(sp[2].strip() or sp[3].strip())
+    if tb is True or kd=="stock_future_tombstone":
+        if hc or any(str(s.get(k) or "").strip() for s in(m,row) for k in("contract","contract_family","contract_month","contract_id")):return e("tombstone has contract evidence")
+        for s in(m,row):
+            if("snapshot_contracts" in s and not(isinstance(s["snapshot_contracts"],(list,tuple)) and not s["snapshot_contracts"])) or("snapshot_contract_underlyings" in s and not(isinstance(s["snapshot_contract_underlyings"],dict) and not s["snapshot_contract_underlyings"])):return e("tombstone non-empty contracts")
+        return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
+    if not(obs and len(cids)==rcnt and c and c in obs):return e(f"u={c!r} obs={sorted(obs)} cids={len(cids)} r={rcnt}")
+    parts=[x.split(":") for x in cids]
+    if any(len(p)!=3 or p[0]!="ssf" or not p[1] or not p[2] for p in parts):return e("bad cids")
+    c_cts={p[1] for p in parts}
+    if len(obs)>len(c_cts):return e(f"obs={len(obs)}>ct={len(c_cts)}")
+    id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}|{f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
+    if len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and sp[2] and sp[3]:id_evs.add(f"ssf:{sp[2]}:{sp[3]}")
+    if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"cid={sorted(id_evs)}")
+    tc=next(iter(id_evs)).split(":")[1]
+    sct,er=gl("snapshot_contracts",sl)
+    if er or sct!=c_cts or tc not in sct:return er or e("snapshot_contracts mismatch")
+    if any("snapshot_contract_underlyings" in s for s in(m,row)):
+        scu,er=gl("snapshot_contract_underlyings",lambda v:{str(k).strip():b(x) for k,x in v.items()} if isinstance(v,dict) and v and all(isinstance(k,str) and k.strip() and b(x) for k,x in v.items()) else None)
+        if er or set(scu)!=c_cts or set(scu.values())!=obs or scu.get(tc)!=c:return er or e("snapshot_contract_underlyings mismatch")
+    return None
+
+
+def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
+    # What the run really stored: its own receipt manifest (keyed refusals) and, for SSF, run/partition/date/count refs.
+    import os
+
+    ssf = connector_id == "tw-taifex-futures-options-chip"
+    e = lambda msg: f"{connector_id} storage evidence for run {run_id!r}: {msg}"
+    found = [r for r in receipts or () if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == connector_id]
+    refs = found[-1].get("storage_refs") if found else None
+    if not isinstance(refs, dict) or not refs:
+        return e("receipt has no storage manifest") if ssf else None
+    refused = [r for r in refs.get("keyed_rejections") or () if not isinstance(r, dict) or r.get("dataset") == dataset]
+    if refused:
+        return e(f"keyed partition refused {refused!r}")
+    if not ssf:
+        return None
+    if refs.get("ingest_run_id") != run_id or found[-1].get("normalized_count", count) != count:
+        return e(f"manifest run={refs.get('ingest_run_id')!r} receipt count={found[-1].get('normalized_count')!r} != {count!r}")
+    run = latest_run if isinstance(latest_run, dict) else {}
+    if run.get("ingest_run_id") != run_id or run.get("normalized_count") != count or run.get("status") != "completed":
+        return e(f"latest_run {run.get('ingest_run_id')!r}/{run.get('normalized_count')!r}/{run.get('status')!r} disagrees")
+    meta = metadata if isinstance(metadata, dict) else {}
+    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+    if any(x.get("source_ingest_run_id") not in (None, run_id) for x in (meta, row)):
+        return e("record names another source_ingest_run_id")
+    day = str(session)[:10]
+    job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
+    try:
+        if date.fromisoformat(str(job.get("run_date") or "")).isoformat() < day: raise ValueError("older")
+    except ValueError:
+        return e(f"ingest_job.run_date {job.get('run_date')!r} is missing or before session {day}")
+    if not (row.get("tombstone") or meta.get("tombstone")):
+        contract, month = str(row.get("contract") or meta.get("contract") or ""), str(row.get("contract_month") or meta.get("contract_month") or "")
+        raws = [x for x in (meta.get("raw_market_row"), row.get("raw_market_row")) if isinstance(x, dict)]
+        if not raws or not contract:
+            return e("record has no raw market row for its contract")
+        for raw in raws + [x for x in (meta.get("raw_margin_row"), row.get("raw_margin_row")) if isinstance(x, dict)]:
+            names = {str(raw[k]).strip() for k in ("Contract", "契約代號") if raw.get(k)}
+            months = {str(raw[k]).strip() for k in ("ContractMonth(Week)", "ContractMonth", "到期月份(週別)") if raw.get(k)}
+            days = {"".join(c for c in str(raw[k]) if c.isdigit()) for k in ("Date", "日期") if raw.get(k)}
+            if names != {contract} or months - {month} or days - {day.replace("-", ""), f"{int(day[:4]) - 1911}{day[5:7]}{day[8:]}"}:
+                return e(f"raw row {sorted(names)} {sorted(months)} {sorted(days)} != {contract} {month} {day}")
+    if (os.environ.get("PANTHEON_KEYED_DATASETS_WRITE") or "dual").strip().lower() == "keyed_only":
+        return None  # the keyed store is the only store: a failed write fails the run, a refusal is checked above
+    compact = "compact_schema" in refs
+    if refs.get("unlisted_ref_count"):
+        return e("manifest has unlisted refs")
+    for label, entries in (("raw", None), ("normalized", None), ("record raw", meta.get("raw_storage_refs"))):
+        if label != "record raw":
+            if compact:
+                entries = list((refs.get("stores") or {}).get(label) or ()) + list((refs.get("inline_refs") or {}).get(label) or ())
+            else:
+                entries = refs.get(f"{label}_refs")
+        rows, mine = 0, [x for x in entries or () if isinstance(x, dict) and x.get("dataset") == dataset]
+        for x in mine:
+            uri = str(x.get("uri") or x.get("uri_pattern") or "").replace("{date}", day)
+            dates = {x.get("first_date"), x.get("last_date")} if "uri_pattern" in x else {x.get("date")}
+            if dates != {day} or f"date={day}/" not in uri or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int:
+                return e(f"{label} ref is not this run's {day} partition: {x!r}")
+            rows += x["row_count"]
+        if not mine or rows != count:
+            return e(f"{label} refs hold {rows} rows, expected {count}")
+    return None
+
+
 def previous_chip_session(
     session: date,
     *,
