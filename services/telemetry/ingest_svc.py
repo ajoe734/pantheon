@@ -1212,7 +1212,8 @@ def build_postgres_event_reader(
         # Include legacy snapshots without facts and both valuation legs. A heartbeat
         # counts when it carries policy or account facts; a plain one witnesses nothing.
         # Of the plain ones, the first after each Taipei day's close is kept: it
-        # witnesses that close, which the live projection valued from it.
+        # witnesses that close, which the live projection valued from it; so is the
+        # first carrying each rollover boundary or fill count.
         # Probe the binding expression index and payload GIN for aliases.
         # An alias conflict must reach validation even if only one id matches.
         owned = """(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
@@ -1222,7 +1223,7 @@ def build_postgres_event_reader(
                            OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))
                            OR payload @> jsonb_build_object('metadata', jsonb_build_object('runtime_binding_id', bid)))"""
         sql = f"""
-            WITH history AS (
+            WITH read AS (
                 SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
                 CROSS JOIN LATERAL (
                     SELECT event_id, event_type, created_at, ingested_seq, payload
@@ -1247,6 +1248,35 @@ def build_postgres_event_reader(
                     LIMIT 5001
                 ) witness
                 LIMIT 5001
+            ), movers AS (
+                -- A plain heartbeat can still move the valuation (rollover boundary,
+                -- fill count): keep the first one carrying each distinct value.
+                SELECT mover.* FROM unnest($1::text[]) AS ids(bid)
+                CROSS JOIN LATERAL (
+                    SELECT DISTINCT ON (moved)
+                           event_id, event_type, created_at, ingested_seq, payload
+                    FROM (
+                        SELECT *, jsonb_build_array(
+                            payload->'metadata'->'runtime_binding_effective_at',
+                            payload->'metadata'->'binding_effective_at',
+                            payload->'metadata'->'runtime_binding'->'effective_at',
+                            payload->'metadata'->'binding'->'effective_at',
+                            payload->'metadata'->'ledger_fill_count',
+                            payload->'metadata'->'performance_telemetry'->'fill_count') AS moved
+                        FROM {table}
+                        WHERE {owned}
+                          AND event_type = 'heartbeat'
+                          AND NOT COALESCE(payload->'metadata' ?| array['risk_policy_facts', 'account_facts'], false)
+                    ) beats
+                    WHERE moved <> '[null, null, null, null, null, null]'::jsonb
+                    ORDER BY moved, created_at, ingested_seq, event_id
+                    LIMIT 5001
+                ) mover
+            ), history AS (
+                SELECT * FROM read
+                UNION ALL
+                SELECT * FROM movers m
+                WHERE NOT EXISTS (SELECT 1 FROM read r WHERE r.event_id = m.event_id)
             )
             SELECT event_id, event_type, created_at, ingested_seq,
                    count(*) OVER () AS total, row_number() OVER ordered AS ordinal,

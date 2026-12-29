@@ -3274,15 +3274,20 @@ class RuntimeSummaryProjectionStore:
                 accounts_covered = False
                 outcome: dict[str, Any] = {}
                 try:
-                    # An inventory declaring its account reads complete yet lacking a stored amount
-                    # is wrong about them: the replay's amounts never replace the stored ones.
-                    contradicted = (
-                        effective_verified and covered_through is not None
-                        and _pool_risk_snapshot.stored_reads_contradicted(live, replay_events)
-                    )
-                    if contradicted:
+                    # A "complete" inventory lacking a stored limit or amount lost that read. Refuse,
+                    # and leave the stored evidence unreconciled so every later startup sees it too.
+                    if effective_verified and (
+                        _pool_risk_snapshot.stored_policy_contradicted(live, replay_events)
+                        or (covered_through is not None
+                            and _pool_risk_snapshot.stored_reads_contradicted(live, replay_events))
+                    ):
                         _pool_risk_snapshot.refuse_contradicted_reads(updated)
-                        mode = "incomplete"
+                        if not _json_value_equal(live, updated):
+                            self._summaries[summary_key] = updated
+                            self._persist_summary_change(summary_key, live, updated)
+                            stats["updated"] += 1
+                        stats["incomplete"] += 1
+                        continue
                     accounts_covered = effective_verified and replayed is not None and (
                         _pool_risk_snapshot.replay_proves_account_reads(
                             live, replayed, covered_through, replay_events)
@@ -3299,7 +3304,6 @@ class RuntimeSummaryProjectionStore:
                         binding_effective_days=binding_effective_days,
                         binding_effective_ats=binding_effective_ats,
                         outcome=outcome,
-                        journal_reads=not contradicted,
                     )
                     # Only the lineage and replay plan's final verdict may end the refusals.
                     if effective_verified and not outcome.get("verified"):

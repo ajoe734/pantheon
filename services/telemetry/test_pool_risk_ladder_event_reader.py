@@ -545,3 +545,94 @@ def test_r35_the_plain_heartbeat_after_a_close_completes_that_day(
 def test_r35_coverage_time_is_strict_rfc3339_within_utc_range(tmp_path, through):
     events = _history(0, True)
     assert _load_inventory(tmp_path / "s.json", events, events, through) is None
+
+
+def _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed, *, passes=True):
+    """An inventory missing a real event refuses, and supplying it later matches a fresh replay."""
+    fresh = _fresh(tmp_path, events)
+    source = postgres(listed)
+    for _ in range(2):
+        served = _upgrade(path, events, source, listed, _through(events))
+        _assert_probes(monkeypatch, served, fresh, events, passes=False)
+    source = postgres(events)
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=passes)
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_r36_retired_policy_the_evidence_contradicts_is_kept(postgres, tmp_path, monkeypatch, idle):
+    events = snap._hosted_shaped_history(0, idle, fill_count=1)
+    late = next(e for e in events if e["created_at"].startswith("2026-12-03"))
+    early = copy.deepcopy(late)
+    early.update(event_id="pre-close", created_at="2026-12-03T05:31:00Z")
+    if idle:
+        early["metadata"]["account_facts"]["ledger_revision"] -= 1
+    late["metadata"]["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+    events.insert(events.index(late), early)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    listed = [e for e in events if e is not late]
+    # The day's own 05:31Z read states no limit, so even the fresh replay is refused by both probes.
+    _assert_refused_then_recovered(
+        postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+def _r36_loss(events, day, **facts):
+    """A copy of ``day``'s close one hour later, after the account lost 6500."""
+    close = next(e for e in events if e["created_at"].startswith(day))
+    event = copy.deepcopy(close)
+    event.update(event_id=f"loss-{day}", created_at=close["created_at"].replace("T06:", "T07:"))
+    return event
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_r36_an_amount_seen_on_an_earlier_day_is_no_proof(postgres, tmp_path, monkeypatch, idle):
+    events = snap._hosted_shaped_history(0, idle, fill_count=1)
+    for event in events:
+        event["metadata"]["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+    added = []
+    for day in ("2026-12-18", "2026-12-23") if idle else ("2026-12-23",):
+        event = _r36_loss(events, day)
+        if idle:
+            account = event["metadata"]["account_facts"]
+            account.update(ledger_revision=account["ledger_revision"] + 1, cash=93500.0,
+                           realized_pnl=-6500.0)
+            event.update(event_type="heartbeat", metrics={},
+                         metadata={"runtime_binding_id": event["binding_id"], "account_facts": account})
+        else:
+            event["metrics"].update(portfolio_value=93500.0, cash=92500.0, pnl=-6500.0)
+        events.append(event)
+        added.append(event)
+    events.sort(key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    listed = [e for e in events if e is not added[-1]]
+    _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed)
+
+
+@pytest.mark.parametrize("idle", [True, False])
+@pytest.mark.parametrize("beat", ["rollover", "fills"])
+def test_r36_a_heartbeat_that_moves_the_valuation_is_read(postgres, tmp_path, monkeypatch, idle, beat):
+    events, _ = _upgrade_case(tmp_path, 0, idle, heartbeat=False)
+    day = "2026-12-14" if beat == "rollover" else "2026-12-24"
+    close = next(e for e in events if e["created_at"].startswith(day))
+    metadata = {"runtime_binding_id": close["binding_id"]}
+    if beat == "rollover":
+        metadata["runtime_binding_effective_at"] = close["metadata"].pop("runtime_binding_effective_at")
+    else:
+        metadata["performance_telemetry"] = {"fill_count": 1, "status": "unchanged"}
+    hb = dict(close, event_id=f"{beat}-hb", event_type="heartbeat", metrics={}, metadata=metadata,
+              created_at=f"{day}T0{2 if beat == 'rollover' else 1}:00:00+00:00")
+    events.insert(events.index(close), hb)
+    path = tmp_path / "moved.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events)
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+        assert served.get("ledger_fill_count") == fresh.get("ledger_fill_count")
+    if beat == "rollover" or idle:
+        _assert_probes(monkeypatch, served, fresh, events, passes=True)

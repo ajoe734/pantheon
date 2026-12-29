@@ -3355,12 +3355,36 @@ def within_coverage(event: Mapping[str, Any], covered_through: Any) -> bool:
 def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
     """True when the summary holds an account amount that none of the events ever read."""
     reads: list[tuple[Any, str, Any, tuple[float, float]]] = []
+    bound_reads: list[tuple[str, str, list[Any], tuple[float, float]]] = []
+    valuations: set[tuple[str, float]] = set()
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
         facts = meta.get("account_facts")
         pair, day = _account_pair(facts), _taipei_date(ev.get("created_at"))
         if pair is not None and day is not None:
             reads.append((ev.get("created_at"), day.isoformat(), facts.get("ledger_revision"), pair))
+            bound_reads.append((str(ev.get("binding_id") or ""), day.isoformat(),
+                                [_ledger_count(facts.get("fill_count")),
+                                 _ledger_count(facts.get("ledger_revision"))], pair))
+        if ev.get("event_type") == "pnl_snapshot" and day is not None:
+            observed = _pnl_snapshot_observation(ev, meta)
+            if observed is not None:
+                valuations.add((day.isoformat(), observed["equity"]))
+
+    def still_held(amounts: tuple[float, float], through: str, binding: str) -> bool:
+        """Whether a read of ``amounts`` can still stand at ``through``: a writer keeps it
+        over a later day's different amount only when that read's ledger order is older."""
+        seen = [(day, order, pair) for bid, day, order, pair in bound_reads
+                if day <= through and (not binding or bid == binding)]
+        return any(
+            pair == amounts and all(
+                later_pair == amounts or _ledger_order_older(later_order, order)
+                # Without a revision an equal fill count orders nothing: arrival decided.
+                or (later_order[1] is None and later_order[0] == order[0])
+                for later_day, later_order, later_pair in seen if later_day > day
+            )
+            for day, order, pair in seen
+        )
 
     book = stored.get("ledger_book")
     if isinstance(book, Mapping) and _ledger_count(book.get("revision")) is not None:
@@ -3373,18 +3397,63 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
             return True
     account = stored.get(ACCOUNT_KEY)
     pair = _account_pair(account)
-    if pair is not None and not _unbounded_counters(account) and not any(
-        amounts == pair and day == (account.get("as_of") or day) for _, day, _, amounts in reads
+    if pair is not None and not _unbounded_counters(account) and not still_held(
+        pair, str(account.get("as_of") or "9999-12-31"), ""
     ):
         return True
     pool_str = str(stored.get("capital_pool_id") or "").strip()
     for row in stored.get(ROWS_KEY) or []:
+        if str(row.get("pool_id") or "").strip() != pool_str:
+            continue
+        day_iso, rank = str(row.get("as_of") or ""), int(row.get("_rank", 0))
         pair = _account_pair(row)
         if (
-            pair is not None and str(row.get("pool_id") or "").strip() == pool_str
-            and int(row.get("_rank", 0)) == 1 and row.get("equity_basis") == "flat_cash_ledger"
-            and not any(amounts == pair and day <= str(row.get("as_of") or "") for _, day, _, amounts in reads)
+            pair is not None and rank == 1 and row.get("equity_basis") == "flat_cash_ledger"
+            and not still_held(pair, day_iso, str(row.get("_runtime_binding_id") or ""))
         ):
+            return True
+        equity = _finite(row.get("equity"))
+        if rank == 2 and equity is not None and (day_iso, equity) not in valuations:
+            return True
+    return False
+
+
+def stored_policy_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
+    """True when a stored ladder limit was never stated by any event up to its own day.
+
+    Such an inventory lost the read, however complete it claims to be.
+    """
+    def fact(ref: Any, limit: Any, warn: Any) -> tuple[Any, ...]:
+        ref = ref if isinstance(ref, Mapping) else {}
+        return (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"),
+                _finite(limit), _finite(warn))
+
+    stated: dict[tuple[Any, ...], str] = {}
+    silent: set[str] = set()  # days with events, none of which states a policy
+    spoken: set[str] = set()
+    for ev in events:
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        day = _taipei_date(ev.get("created_at"))
+        if day is None:
+            continue
+        if not isinstance(meta.get("risk_policy_facts"), Mapping):
+            silent.add(day.isoformat())
+            continue
+        spoken.add(day.isoformat())
+        ref, _, limit, warn, _, _ = _extract_policy_fields(meta["risk_policy_facts"])
+        key = fact(ref, limit, warn)
+        stated[key] = min(stated.get(key, day.isoformat()), day.isoformat())
+    pool_str = str(stored.get("capital_pool_id") or "").strip()
+    for row in stored.get(ROWS_KEY) or []:
+        if str(row.get("pool_id") or "").strip() != pool_str or _finite(row.get("drawdown_limit")) is None:
+            continue
+        first = stated.get(fact(row.get("policy_ref"), row.get("drawdown_limit"), row.get("drawdown_warn_limit")))
+        # The older writer put its latest policy on a never-filled account's past rows, and on a
+        # late-delivered day that states none; only there may a limit first be stated later.
+        day_iso = str(row.get("as_of") or "")
+        carried_back = (
+            row.get("equity_basis") == "flat_never_filled_initial_cash" or day_iso in silent - spoken)
+        if first is None or (not carried_back and first > day_iso):
             return True
     return False
 
@@ -4436,7 +4505,6 @@ def record_replayed_ladder_events(
     binding_effective_days: Optional[Mapping[str, str]] = None,
     binding_effective_ats: Optional[Mapping[str, str]] = None,
     outcome: Optional[dict[str, Any]] = None,
-    journal_reads: bool = True,
 ) -> bool:
     """Fold replayed ladder history events into pool-scoped LADDER_EVIDENCE_KEY.
 
@@ -4540,7 +4608,7 @@ def record_replayed_ladder_events(
         retired_bindings=retired_bids,
         verified_plan=verified_plan,
     )
-    if verified_complete and journal_reads and _journal_replayed_reads(current, pool_str, replay_events):
+    if verified_complete and _journal_replayed_reads(current, pool_str, replay_events):
         reconciled = True
     return preserved or ev_changed or reconciled
 
