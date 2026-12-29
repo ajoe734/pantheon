@@ -39,6 +39,7 @@ COLD_WAIT_MAX_SECONDS = 60.0
 MAX_SERVE_AGE_ENV = "PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS"
 STALE_WAIT_ENV = "PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS"
 MAX_SERVE_AGE_DEFAULT_SECONDS = 300.0
+DEV_MAX_SERVE_AGE_SECONDS = 60.0
 MAX_SERVE_AGE_MAX_SECONDS = 3600.0
 STALE_WAIT_DEFAULT_SECONDS = 8.0
 BUILD_DEADLINE_SECONDS = 30.0
@@ -77,8 +78,12 @@ def cold_wait_seconds() -> float:
     return _env_seconds(COLD_WAIT_ENV, COLD_WAIT_DEFAULT_SECONDS, 0.0, COLD_WAIT_MAX_SECONDS)
 
 
-def max_serve_age_seconds() -> float:
-    return _env_seconds(MAX_SERVE_AGE_ENV, MAX_SERVE_AGE_DEFAULT_SECONDS, refresh_seconds(), MAX_SERVE_AGE_MAX_SECONDS)
+def max_serve_age_seconds(*, failed_attempt: bool = False) -> float:
+    """Only healthy dev copies get a shorter default. Explicit tuning covers both paths."""
+    default = MAX_SERVE_AGE_DEFAULT_SECONDS
+    if not failed_attempt and os.getenv("PANTHEON_ENV", "").strip().lower() == "dev":
+        default = DEV_MAX_SERVE_AGE_SECONDS
+    return _env_seconds(MAX_SERVE_AGE_ENV, default, refresh_seconds(), MAX_SERVE_AGE_MAX_SECONDS)
 
 
 def stale_wait_seconds(cold_wait: float) -> float:
@@ -177,6 +182,12 @@ class _Entry:
         self.attempt_mono: float = 0.0
         self.size_bytes: int = 0
 
+    def needs_wait(self, now: float) -> bool:
+        # A section failure publishes errors. A failed store only advances the attempt.
+        failed = bool(self.errors) or self.attempt_mono > self.built_mono
+        since = now - (self.attempt_mono if failed else self.built_mono)
+        return since >= max_serve_age_seconds(failed_attempt=failed)
+
 
 class CockpitReadModel:
     def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
@@ -219,7 +230,6 @@ class CockpitReadModel:
         """
         context = copy_context()
         interval = refresh_seconds()
-        max_age = max_serve_age_seconds()
         cold_budget = cold_wait_seconds() if cold_wait is None else cold_wait
         stale_budget = stale_wait_seconds(cold_budget)
         begun = self.clock()
@@ -237,7 +247,7 @@ class CockpitReadModel:
             waited_seconds = max(0.0, self.clock() - begun) if blocked else None
             if entry is None:
                 return self._building(compose, waited_seconds)
-            exhausted = entry is stale and self.clock() - max(entry.built_mono, entry.attempt_mono) >= max_age
+            exhausted = entry is stale and entry.needs_wait(self.clock())
             return self._render(key, entry, interval, waited_seconds, exhausted)
 
         with self.cond:
@@ -245,8 +255,9 @@ class CockpitReadModel:
                 entry = self.entries.get(key)
                 if entry is not None:
                     self.entries.move_to_end(key)  # a read counts for eviction even if it then waits
-                    since = self.clock() - max(entry.built_mono, entry.attempt_mono)
-                    if since < max_age:
+                    now = self.clock()
+                    if not entry.needs_wait(now):
+                        since = now - max(entry.built_mono, entry.attempt_mono)
                         if since >= interval and key not in self.inflight and len(self.inflight) < MAX_REBUILDS:
                             self._start(key, context, executor, build, compose)
                         return answer()
