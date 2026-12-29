@@ -1,0 +1,71 @@
+{
+  "task_id": "SUP-HANDOFF-REASSIGNMENT-AUDIT-20261229",
+  "work_package": "WP4.3 handoff owner trailer admission and reviewer continuity",
+  "base": "25a7571191d02cd8e22b711d2074089319c66560",
+  "code_and_tests": "266106ec8cd0aaf4b7b37007bb2dc89e3670a2ff",
+  "observations_utc_2026_12_29": {
+    "#9399": "Antigravity to Claude2. Handoff sampled with the task-state write lock from 12:25:11 to 12:26:05. Maximum sampled RSS 5,811,060 KiB at 12:26:01 with 13 waiters. Review update at 12:26:05. At 12:26:17 there were 7,958 archives with 2,919,983,949 expanded bytes and 4,891,330 live bytes.",
+    "source": "~/pantheon-acceptance-evidence/SUP-HANDOFF-REASSIGNMENT-AUDIT-20261229-sample-1225.json",
+    "source_sha256": "25a73cc33968a6bf11b14f1d468df284995743b1a6642cd9c2ff189b44f72df8",
+    "#9491": "Dispatch brief, original c02b77026998 against 25a7571191d0. Same Task-ID on 11 non-merge commits, 9 Claude then 2 Claude2. PID 1146459 sampled holding task-state.lock for writing at 12:34:40, 12:36:39 and 12:37:55. Last sample showed process age 254 s, CPU 193 s, 5 task-state waiters and runtime-admission.lock held with 1 waiter.",
+    "timeline": "Six queued at 12:33:43–44. At 12:34:10 recover reported status_task_lock_busy in task_reassignment_sync_failed. Handoffs succeeded at 12:38:13 and 12:38:25 (#1287). Six awaited health updates at 12:38:43 and worker_started events began at 12:39:18.",
+    "limits": "Samples cannot establish complete lock duration, internal scan counts or the cause of all queue delays. #9429 post-prune health refresh is separate. No production replay or runtime switch."
+  },
+  "scope": [
+    "Both readers consume the complete validated source sequence, including strict parsing of unrelated rows. Reassignments keep the stable timestamp sort of validated target events. First assignment keeps only the earliest qualifying structured or legacy event, preserving source order on ties.",
+    "Reuse only a completed task audit within one locked command_handoff. Each prior commit still checks its timestamp, owner and reviewer continuity. The stale reviewer check retains its existing best-effort policy. A failed source read supplies no cached proof. Role walks, reviewer independence, locks and writer contracts are unchanged.",
+    "Memory still includes the existing source and lineage metadata, one source payload and split lines, plus retained task matches. Parsing time still scales with history. One owner scan for multiple prior commits was already present on the base."
+  ],
+  "isolated_benchmark": {
+    "environment": "Linux, Python 3.12.3, task-local provisioned interpreter. Sequential forked children after importing scripts.test_ai_status, one case per child, three runs per case per revision. Same temporary fixtures for both revisions. Report medians per metric. Host load varies.",
+    "input": "Use two or 32 ordered archive/logs/ai-activity-log.jsonl-NNNN.gz files starting at 0000 plus one live note. Use 4,096 JSON rows per gzip, padded to 255 bytes before LF. First archive 1,048,803 bytes expanded including both valid events. All other archives 1,048,576 bytes each and entirely unrelated.",
+    "replay": [
+      "Clear the inherited PANTHEON_* and ORCH_* environment in the isolated child. Point configure_status_root_paths at a new temporary root. Use json.dumps on dict(task_id='OTHER-%04d-%04d' % (segment, row), type='note', message='x'*128). Replace the first two rows of segment 0 with the fixtures below. Use gzip.compress with mtime=0. Write one live JSON note for TAIL.",
+      "REG-002 uses audited_reassignment_event(old_owner='Claude', new_owner='Claude2', old_reviewer='Codex', new_reviewer='Codex', timestamp='2026-11-18T06:00:00Z'). REG-003 uses DeliveryMetadataValidationTests._first_assignment_event(task_id='REG-003'). Each reader has exactly one match.",
+      "owner and both run command_handoff against an in-memory REG-002 task. Stub actor, preflight, Git results, author conflict lookup and append_log. Supply 9 Claude then 2 Claude2 trailers dated 05:00 UTC that day. Current owner Claude2 and reviewer Codex. Use Reviewer Codex for owner, Antigravity for both to exercise the independent reviewer lookup with no reviewer change. Assert transition to review.",
+      "initial calls _verified_done_reviewer_reassignment for REG-003 from pending to Antigravity2 at 2026-08-17T16:37:40Z and asserts one hop. All cases wrap _activity_events_across_sources for call counts and use the real source reader, validation and chain checks.",
+      "Measure perf_counter across task_state_store._store_lock(temp_root / 'task-state', shared=False) and separately inside the acquired lock, process_time across the operation and resource.getrusage(RUSAGE_SELF).ru_maxrss. This is an isolated critical section for comparison. It excludes fixture construction, Git and network latency, and does not measure a live transaction or claim that done preflight normally holds that lock."
+    ],
+    "columns": [
+      "rss_kib",
+      "wall_ms",
+      "hold_ms",
+      "cpu_ms",
+      "scans"
+    ],
+    "before": {
+      "owner_2": [71632, 284.83, 284.34, 198.04, 1],
+      "owner_32": [146472, 2742.16, 2740.75, 2629.91, 1],
+      "initial_2": [71392, 199.12, 198.69, 194.87, 1],
+      "initial_32": [146500, 3116.53, 3116.08, 2557.99, 1],
+      "both_2": [72012, 471.58, 471.08, 333.75, 2],
+      "both_32": [146816, 6105.29, 6104.91, 4574.61, 2]
+    },
+    "after": {
+      "owner_2": [69684, 163.78, 163.32, 144.27, 1],
+      "owner_32": [69612, 2279.77, 2279.37, 1844.56, 1],
+      "initial_2": [69512, 181.73, 181.3, 127.62, 1],
+      "initial_32": [69512, 1982.84, 1982.41, 1845.5, 1],
+      "both_2": [69620, 169.34, 168.95, 147.06, 1],
+      "both_32": [69656, 2032.63, 2007.37, 1863.07, 1]
+    }
+  },
+  "verification": [
+    "Before implementation, the new regression tests on the base failed for retention of an unrelated decoded note in both readers and two scans in the combined handoff. After implementation, python -m pytest -q scripts/test_ai_status.py -k 'assignment_audits or shares_only_complete_audit or reads_owner_audit_once' passed 4 tests and 4 subtests.",
+    "New tests use real rotation and a live tail, weak references, out-of-order and tied first assignments, altered digests, malformed and duplicate-key tails, read failures and a real 11-commit fixture. Existing reviewer_roundtrip cases exercise handoff and done on live and rotated sources, including missing, forged, ambiguous and disconnected hops.",
+    "A separate differential replay loaded both original reader functions from the base and compared the full returned tuples with the branch for 64 permutations (Random seed 20261229), live only and three gzip files of three rows each plus one live row. All matched. Inputs included tied structured and legacy first assignments, two swap hops plus a tied hop, changed actor and timestamp without new digests, a later first assignment, a foreign hop and a note.",
+    "python -m pytest -p no:cacheprovider -q --tb=short .orchestrator/rewrite/test_dev_closeout_owner_family.py scripts/git/test_task_review_merge_gate.py passed 160 tests and 241 subtests.",
+    "The first full ai_status and loop_done_guardrail run passed 684 tests and 577 subtests, with three archive index failures at .orchestrator/task_archive.py:949. The inherited temporary directory has /tmp/.git in its ancestry but git rev-parse fails there. A fresh temporary Git parent under the worker TMPDIR with one empty fixture commit isolates this pre-existing environment issue.",
+    "With that temporary Git parent as TMPDIR, python -m pytest -p no:cacheprovider -q --tb=short scripts/test_ai_status.py scripts/test_loop_done_guardrail.py passed 687 tests and 577 subtests in 243.08 seconds, exit 0."
+  ],
+  "runtime_budget": {
+    "new_or_changed_persistent_writers": 0,
+    "new_jobs_or_emitters": 0,
+    "additional_hosted_bytes_per_day": 0,
+    "cleanup": "No persistent state added. Call-local results expire with the invocation. Temporary fixtures stay under worker TMPDIR."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Worker host temporary Git context affects archive index tests, previously recorded in DEV-FIX-9D52C252C6E41CD8. No host files or archive index logic changed."
+  ]
+}

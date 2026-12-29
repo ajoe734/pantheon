@@ -1,0 +1,50 @@
+{
+  "task_id": "POOL-REFILL-DISCOVERY-SEARCH-ORDER-20261229",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "recorded_on": "2026-12-29",
+  "cause": "Both demand reconciles in PoolAutonomyCycle started the Research template search before record_discovery, so a fast worker picked a template without this cycle's match requests.",
+  "change": "The cycle's reconciles send search=false; Research confirms the hold in its answer (body search=deferred, or header X-Template-Search on an error raised after the demands were saved). After discovery is recorded, or when the cycle fails, the cycle issues one ordinary reconcile only if a held search is owed: a successful held read listed an open demand, a demand was opened in this cycle after a hold was confirmed, or a read failed with the confirmation header. A reconcile without the flag behaves as before.",
+  "not_changed": "Template selection, gate, scoring, policy, deadlines, run and time budgets, approvals, cancellation, acceptance probes, schemas.",
+  "scope_of_claim": "Fixes the lost first-match priority. It does not claim the ordering explains the failed evaluations of 2026-12-28. No hosted writes and no hosted proof; hosted acceptance stays with the coordinator.",
+  "rollout": "Old Research with new persona: no confirmation, so no added trigger; the number of searches is as before, and the ordering fix is not in effect. New Research with old persona: the flag is never sent. The fix needs both upgraded.",
+  "writers": {
+    "manifest_sync_required": false,
+    "new_persistent_writes": false,
+    "note": "Existing research_demands.json and Research run/task/event records only, with unchanged record shape, caps and cleanup. Cadence is the existing daily persona cycle (cron 0 10 * * 1-5). At most one search trigger per eligible demand per cycle; previously two, so run records per cycle do not grow. No hosted sizes were measured."
+  },
+  "tests": {
+    "environment": "Python 3.12 venv of a sibling task worktree with PYTHONPATH set to this worktree; no pytest-xdist, sequential batches on a slow shared host; timed-out batches were rerun smaller and are not counted",
+    "code_head": "40ce1e5e79 (dev merge) plus this commit",
+    "pre_fix": "With the two product files at a1deff5972 the new immediate-worker cases select alpha101:#12 instead of qlib_alpha158:CORD10.",
+    "results": [
+      {
+        "files": "services/persona/test_persona_demand_discovery.py services/research/tests/{test_query_plan,test_persona_demand_routes_auth,test_regime_research_route}.py",
+        "passed": 126
+      },
+      {
+        "files": "services/persona/test_pool_autonomy_cycle.py (four batches)",
+        "passed": 116
+      },
+      {
+        "files": "services/research/tests/test_template_demand_search.py (batches)",
+        "passed": 145
+      },
+      {
+        "files": "services/research/tests/{test_research_demand,test_template_match_receipts,test_persona_cycle_demand_integration}.py",
+        "passed": 30
+      },
+      {
+        "files": "services/research/tests/test_candidate_registration.py",
+        "passed": 4
+      },
+      {
+        "files": "services/research/tests/test_pool_evolution_integration.py (two batches)",
+        "passed": 9
+      }
+    ]
+  },
+  "limitation": "If the first reconcile gets no answer at all after Research saved (transport timeout), no hold is confirmed and no search starts that cycle; the next cycle's reconcile starts it. Before this change that request would have searched.",
+  "review_round_2": "Codex2 reopened 7eb702862a: a failed first read lost the trigger (0 launches, base 1) and an old Research got 3 runs instead of 2. Both new regressions reproduce these numbers with the 7eb702862a product files.",
+  "review_round_3": "Codex2 reopened b6dfc4c1ec: with no open demand the cycle still added a third reconcile, whose failure stopped a pending publication. The new regression fails with the b6dfc4c1ec persona file and passes with the fix. A second regression keeps a newly opened demand searched when the read after it gets no answer; it passes before and after."
+}

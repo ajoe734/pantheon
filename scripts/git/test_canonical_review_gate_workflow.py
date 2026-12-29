@@ -954,6 +954,57 @@ class WorkflowDispatchContractTests(unittest.TestCase):
             "${{ github.event.pull_request.number || github.event.inputs.head_sha }}",
         )
 
+    def test_tooling_delivery_dispatches_branch_ci_without_affecting_product_prs(self) -> None:
+        self.assertEqual(
+            self.workflow["permissions"],
+            {"contents": "read", "statuses": "write", "actions": "write"},
+        )
+        (gate_step,) = [step for step in self.workflow["jobs"]["gate"]["steps"] if "env" in step]
+        self.assertEqual(gate_step["env"]["EVENT_NAME"], "${{ github.event_name }}")
+        self.assertEqual(
+            gate_step["env"]["PR_NUMBER"], "${{ github.event.pull_request.number || '' }}"
+        )
+        self.assertEqual(
+            gate_step["env"]["BASE_REF"], "${{ github.event.pull_request.base.ref || 'dev' }}"
+        )
+        self.assertIn(
+            '"$EVENT_NAME" == "pull_request" && "$DELIVERY_CLASS" == "tooling" && "$BASE_REF" == "dev"',
+            gate_step["run"],
+        )
+        self.assertIn("python3 scripts/git/github_review_bridge.py dispatch-full-ci", gate_step["run"])
+        self.assertIn('--repository "$REPO"', gate_step["run"])
+        self.assertIn('--pr "$PR_NUMBER"', gate_step["run"])
+        self.assertIn('--head-sha "$HEAD_SHA"', gate_step["run"])
+        self.assertIn('--head-branch "$HEAD_REF"', gate_step["run"])
+        self.assertIn('--base "$BASE_REF"', gate_step["run"])
+        self.assertNotIn("actions/workflows/branch-ci.yml/dispatches", gate_step["run"])
+
+        # Simulate repeated labeled events calling the shared deduplicated helper,
+        # including when the active run is 100m and 170m old.
+        from datetime import datetime, timedelta, timezone
+
+        runner = bridge_tests.FullCiDispatchAfterApprovalTests._FullCiFakeRunner()
+        first = bridge.dispatch_branch_ci_if_needed(
+            runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
+        )
+        second = bridge.dispatch_branch_ci_if_needed(
+            runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
+        )
+        self.assertEqual(first.status, "dispatched_now")
+        self.assertEqual(second.status, "dispatched")
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+        for status, age_minutes in (("queued", 100), ("in_progress", 170)):
+            runner.branch_ci_runs[0]["status"] = status
+            runner.branch_ci_runs[0]["created_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+            repeated = bridge.dispatch_branch_ci_if_needed(
+                runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
+            )
+            self.assertEqual(repeated.status, "dispatched")
+            self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

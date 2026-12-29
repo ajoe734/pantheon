@@ -20,20 +20,41 @@ def _on(doc):
 
 def test_dev_push_runs_are_never_cancelled_in_progress_but_others_are():
     doc = _load(BRANCH_CI)
-    assert doc["concurrency"]["group"] == "branch-ci-${{ github.workflow }}-${{ github.ref }}"
+    assert doc["concurrency"]["group"] == (
+        "branch-ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' "
+        "&& inputs.pr_number != '' && format('pr-{0}-{1}', inputs.pr_number, inputs.expected_head_sha) "
+        "|| format('{0}-{1}', github.event_name, github.ref) }}"
+    )
     expr = doc["concurrency"]["cancel-in-progress"]
-    assert expr == "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') }}"
-    # One group per ref: at most one in progress plus one pending (newer push replaces pending).
+    assert expr == (
+        "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') "
+        "&& !(github.event_name == 'workflow_dispatch' && inputs.pr_number != '') }}"
+    )
+    # Pushes are isolated by event_name + ref; PR dispatches are isolated per (pr_number, expected_head_sha).
+    assert "github.event_name" in doc["concurrency"]["group"]
     assert "github.ref" in doc["concurrency"]["group"]
 
-    def evaluate(event, ref):
-        return not (event == "push" and ref == "refs/heads/dev")
+    def group(event, ref, pr_number="", head_sha=""):
+        if event == "workflow_dispatch" and pr_number:
+            return f"branch-ci-Branch CI Gate-pr-{pr_number}-{head_sha}"
+        return f"branch-ci-Branch CI Gate-{event}-{ref}"
+
+    def evaluate(event, ref, pr_number=""):
+        return not (event == "push" and ref == "refs/heads/dev") and not (
+            event == "workflow_dispatch" and bool(pr_number)
+        )
 
     assert evaluate("push", "refs/heads/dev") is False
+    assert evaluate("workflow_dispatch", "refs/heads/task/T-1", pr_number="42") is False
     assert evaluate("pull_request", "refs/pull/1/merge") is True
     assert evaluate("push", "refs/heads/master") is True
     assert evaluate("push", "refs/heads/publish/x") is True
+    assert evaluate("push", "refs/heads/hotfix/x") is True
     assert evaluate("workflow_dispatch", "refs/heads/promote/x") is True
+    # A PR dispatch on a hotfix branch never shares a concurrency group with its push run.
+    assert group("push", "refs/heads/hotfix/x") != group(
+        "workflow_dispatch", "refs/heads/hotfix/x", pr_number="99", head_sha="a" * 40
+    )
 
 
 def test_publish_cut_triggers_on_green_dev_push_ci_and_keeps_offset_schedule():
@@ -55,7 +76,7 @@ def test_publish_cut_triggers_on_green_dev_push_ci_and_keeps_offset_schedule():
 
 def test_branch_ci_dispatch_inputs_unchanged_and_both_workflows_parse():
     assert set(_on(_load(BRANCH_CI))["workflow_dispatch"]["inputs"]) == {
-        "expected_head_sha", "promote_pr_number"}
+        "expected_head_sha", "promote_pr_number", "pr_number", "base_ref"}
     for path in (BRANCH_CI, PUBLISH):
         assert isinstance(_load(path)["jobs"], dict)
 

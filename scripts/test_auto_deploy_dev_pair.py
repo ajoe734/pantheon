@@ -1046,13 +1046,24 @@ def _runs_reader_guard(step):
 
 
 def _reader_guard_placement_errors(workflow):
-    """Errors unless the guard runs, advisory, in Smoke acceptance on every PR to dev and every dev push."""
+    """Errors unless the guard runs, advisory, in Smoke acceptance on every PR to dev (via dispatch) and every dev push."""
     errors = []
     triggers = workflow.get("on", workflow.get(True)) or {}
     pull_request = triggers.get("pull_request") if isinstance(triggers, dict) else None
-    if not isinstance(pull_request, dict) or "dev" not in (pull_request.get("branches") or []):
+    dispatch = triggers.get("workflow_dispatch") if isinstance(triggers, dict) else None
+    dispatch_inputs = dispatch.get("inputs") if isinstance(dispatch, dict) else None
+    has_dev_pr_trigger = (
+        isinstance(pull_request, dict)
+        and "dev" in (pull_request.get("branches") or [])
+        and not (set(pull_request) - {"branches"})
+    )
+    has_dev_pr_dispatch = (
+        isinstance(dispatch_inputs, dict)
+        and {"expected_head_sha", "pr_number", "base_ref"} <= set(dispatch_inputs)
+    )
+    if not (has_dev_pr_trigger or has_dev_pr_dispatch):
         errors.append("workflow does not run on pull requests to dev")
-    elif set(pull_request) - {"branches"}:
+    elif isinstance(pull_request, dict) and set(pull_request) - {"branches"}:
         errors.append(f"pull_request trigger is narrowed by {sorted(set(pull_request) - {'branches'})}")
     push = triggers.get("push") if isinstance(triggers, dict) else None
     if not isinstance(push, dict) or "dev" not in (push.get("branches") or []):
@@ -1140,7 +1151,8 @@ def _guard(w):
     lambda w: w["jobs"]["trailers"].update({"if": "github.event_name == 'push'"}),
     lambda w: w.get("on", w.get(True))["pull_request"].update({"paths": ["services/**"]}),
     lambda w: w.get("on", w.get(True))["pull_request"].update({"paths-ignore": ["docs/**"]}),
-    lambda w: w.get("on", w.get(True))["pull_request"].update({"branches": ["master"]}),
+    lambda w: (w.get("on", w.get(True))["pull_request"].update({"branches": ["master"]}),
+               w.get("on", w.get(True))["workflow_dispatch"]["inputs"].pop("pr_number", None)),
     lambda w: w.get("on", w.get(True))["push"].update({"paths": ["services/**"]}),
     lambda w: w.get("on", w.get(True))["push"].update({"paths-ignore": ["docs/**"]}),
     lambda w: w.get("on", w.get(True))["push"].update({"branches": ["master"]}),

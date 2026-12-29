@@ -1607,26 +1607,32 @@ remembered.
   `rebuild_wait_exhausted` are described under *Max serve age*. `meta.snapshot_at` and `data.snapshot_at`
   equal `meta.read_model.built_at`. Each section surface in `meta.surfaces`
   carries `built_at`, the time that section's value was computed.
-- *Refresh.* A read that finds the copy older than
+- *Refresh.* Before the max serve age, a read at least
   `PANTHEON_BFF_COCKPIT_READ_MODEL_REFRESH_SECONDS` (default **30**, bounded
-  **10** to **300**) returns it at once with `status: refreshing` and starts one
-  background rebuild with a copy of that caller's credential and tenant
-  context. At most one rebuild runs per key and at most **2** process-wide; a
-  rebuild runs on the existing cockpit section executor. Nobody reading means
-  no rebuild.
-- *Max serve age.* A copy whose later of last build and last rebuild attempt is
-  at least `PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS` old (default
-  **300**, bounded from the refresh interval to **3600**) is not returned at
-  once. The read starts or joins the one rebuild for its key (or waits for a
+  **10** to **300**) seconds after the last attempt returns the stored copy
+  immediately and, if a slot is free, starts one background rebuild with a
+  copy of that caller's credential and tenant context. The status is
+  `refreshing` while the rebuild runs. The existing cockpit section executor
+  runs at most one rebuild per key and **2** process-wide. Nobody reading
+  means no rebuild.
+- *Max serve age.* After a successful build, reads wait for a rebuild once
+  the copy reaches **60** seconds in `PANTHEON_ENV=dev` or **300** seconds
+  elsewhere. After a failed attempt (including a partial section failure),
+  the default wait threshold is **300** seconds from that attempt in every
+  environment. Background retries remain eligible at the refresh interval.
+  A successful retry restores the healthy threshold. An explicit
+  `PANTHEON_BFF_COCKPIT_READ_MODEL_MAX_SERVE_AGE_SECONDS` overrides both
+  thresholds. Both are bounded from the refresh interval to **3600** seconds.
+  The read starts or joins the one rebuild for its key (or waits for a
   rebuild slot) for up to
   `PANTHEON_BFF_COCKPIT_READ_MODEL_STALE_WAIT_SECONDS` (default **8**, bounded
   **0** to the cold wait) and returns the new copy. When that wait runs out it
   returns the stored copy with every stored section value, `status: refreshing`
   and `meta.read_model.rebuild_wait_exhausted: true`; it never answers
-  `building`. A failed rebuild records its attempt time, so later reads within
-  the max serve age return at once with `section_errors`. A read that waited
-  for a build (cold or over age) carries `meta.read_model.waited_seconds`, the
-  measured wait; other reads omit it.
+  `building`. A completed rebuild with section failures reports
+  `section_errors` and keeps the failed sections' original timestamps.
+  A read that waited for a build (cold or over age) carries the measured
+  wait in `meta.read_model.waited_seconds`. Other reads omit it.
 - *Cold start.* With no stored copy the read waits for the first build up to
   `PANTHEON_BFF_COCKPIT_READ_MODEL_COLD_WAIT_SECONDS` (default **20**, at most
   **60**). If it has not finished the answer is HTTP 200 with
