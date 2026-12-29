@@ -6889,7 +6889,7 @@ def list_meetings_view(
 
 
 def _closed_round_receipt(
-    detail: Mapping[str, Any], tenant_id: str, meeting_id: str, existing: Sequence[Any],
+    detail: Mapping[str, Any], tenant_id: str, meeting_id: str,
 ) -> Optional[Dict[str, Any]]:
     """Only the round-two dispatch receipt proves issuance. A wait can name older work."""
     wait = detail.get("wait_state")
@@ -6924,8 +6924,7 @@ def _closed_round_receipt(
     identity = json.dumps([tenant_id, meeting_id, source], separators=(",", ":"))
     tid = "rt-action-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
     if (row.get("ticket_id") != tid or row.get("action_id") != tid or wait.get("ticket_id") != tid
-            or row.get("downstream") != _action_ticket_downstream(tid)
-            or any(isinstance(a, Mapping) and tid in (a.get("ticket_id"), a.get("action_id")) for a in existing)):
+            or row.get("downstream") != _action_ticket_downstream(tid)):
         return None
     return row
 
@@ -6936,6 +6935,7 @@ def get_meeting_detail_view(
     tenant_id: str,
     meeting_id: str,
     workflow_state: Any = None,
+    executor_snapshot: bool = False,
 ) -> Optional[Dict[str, Any]]:
     m = store.get_meeting(meeting_id)
     if not m or str(m.get("tenant_id") or "default") != tenant_id:
@@ -6993,18 +6993,31 @@ def get_meeting_detail_view(
     synth["proposals"] = proposals
     current_actions = list(synth.get("actions") or [])
     prior_actions = list(detail.get("prior_actions") or [])
-    actions_to_read = current_actions + prior_actions
-    from .meeting_outputs import read_action_status
-    for action in actions_to_read:
-        if isinstance(action, dict) and action.get("ticket_id"):
-            action["live_owner_status"] = read_action_status(tenant_id, str(action["ticket_id"]))
-    # Active waits must keep the original executor input, without a live read.
-    if detail.get("status") == "closed" and "in_round_actions" in detail:
-        receipt = _closed_round_receipt(detail, tenant_id, meeting_id, actions_to_read)
-        detail["in_round_actions"] = [receipt] if receipt else []
+    # A timely return is frozen in prior_actions for round three and review retries.
+    # Keep that executor input intact, but display the issuing receipt only once.
+    receipt = None
+    if not executor_snapshot and detail.get("status") == "closed" and "in_round_actions" in detail:
+        receipt = _closed_round_receipt(detail, tenant_id, meeting_id)
         if receipt:
+            tid = receipt["ticket_id"]
+            if detail["wait_state"]["status"] == "resumed":
+                prior_actions = [
+                    a for a in prior_actions
+                    if not (isinstance(a, Mapping) and a.get("meeting_id") == meeting_id
+                            and a.get("tenant_id", tenant_id) == tenant_id
+                            and a.get("ticket_id") == a.get("action_id") == tid)
+                ]
+            if any(isinstance(a, Mapping) and tid in (a.get("ticket_id"), a.get("action_id"))
+                   for a in current_actions + prior_actions):
+                receipt = None
+        detail["in_round_actions"] = [receipt] if receipt else []
+    from .meeting_outputs import read_action_status
+    for action in current_actions + prior_actions + ([receipt] if receipt else []):
+        if not isinstance(action, dict) or not action.get("ticket_id"):
+            continue
+        live = read_action_status(tenant_id, str(action["ticket_id"]))
+        if action is receipt:
             receipt.pop("last_failed_chair_review", None)
-            live = read_action_status(tenant_id, receipt["ticket_id"])
             if live.get("status") == "ok":
                 ticket = live.get("ticket")
                 fields = ("ticket_id", "action_id", "assignee", "assignee_kind", "acceptance_criterion", "due_at")
@@ -7014,7 +7027,7 @@ def get_meeting_detail_view(
                         or any(ticket.get(k) != receipt[k] for k in fields)
                         or (not ticket.get("deliverable_omitted") and ticket.get("deliverable") != receipt["deliverable"])):
                     live = {"status": "unavailable", "reason": "research_owner_assignment_mismatch"}
-            receipt["live_owner_status"] = live
+        action["live_owner_status"] = live
     # Frozen snapshots remain intact; live owner progress is explicitly separate.
     detail["actions"] = current_actions
     detail["prior_actions"] = prior_actions

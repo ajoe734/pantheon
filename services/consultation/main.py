@@ -1826,6 +1826,7 @@ def get_persona_meeting_detail(meeting_id: str) -> Dict[str, Any]:
         tenant_id=identity.tenant_id,
         meeting_id=meeting_id,
         workflow_state=workflow_state,
+        executor_snapshot=(identity.actor_type == "service" and identity.actor_id == "consultation-workflow-executor"),
     )
     if detail is None:
         raise HTTPException(status_code=404, detail="Persona meeting not found")
