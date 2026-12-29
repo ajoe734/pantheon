@@ -4460,9 +4460,20 @@ def reconcile_persona_research_demands(
     if not persona_id:
         raise HTTPException(status_code=422, detail="persona_id is required")
     rows = research_demand_store.reconcile(tenant_id, persona_id, list(body.get("members") or []))
-    _search_demand_templates(rows)
-    _refresh_collector_query_plan(tenant_id)
-    return {"demands": rows, "count": len(rows)}
+    # The persona cycle reads with ``search: false`` until it has recorded this cycle's discovery. Every
+    # answer after that read, error or not, confirms the hold so the cycle knows it owes the trigger.
+    deferred = body.get("search") is False
+    if not deferred:
+        _search_demand_templates(rows)
+    try:
+        _refresh_collector_query_plan(tenant_id)
+    except Exception as exc:
+        if not deferred:
+            raise
+        raise HTTPException(status_code=getattr(exc, "status_code", 500),
+                            detail=getattr(exc, "detail", "Internal Server Error"),
+                            headers={"X-Template-Search": "deferred"}) from exc
+    return {"demands": rows, "count": len(rows), **({"search": "deferred"} if deferred else {})}
 
 
 @app.post("/api/research/persona-demands/{demand_id}/actions")
