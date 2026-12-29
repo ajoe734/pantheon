@@ -9,7 +9,7 @@
  "delivery_state": "ready_for_independent_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
+ "base_dev_sha": "8af40b8681799c5d31a189bd8329ba826dee5861",
  "tests_verified_on_base_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
  "verified_base_dev_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
  "parent_card_isolation": {
@@ -213,7 +213,7 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
+  "base_dev_sha": "8af40b8681799c5d31a189bd8329ba826dee5861",
   "tests_verified_on_base_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
   "verified_base_dev_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
@@ -251,7 +251,7 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "tests_verified_on_head": "02c1e50d57104358850fed428aa285bc5784c87c (code head; only this evidence file changed afterwards)",
+ "tests_verified_on_head": "02c1e50d57104358850fed428aa285bc5784c87c (code head; afterwards only this evidence file and a dev merge touching BFF cockpit, persona and two other evidence files, none of them task files)",
  "earlier_review_rounds": {
   "full_text_blob": "ce50f9ac723f75ea1df9e95273c8fd9ba7b36979",
   "rounds_1_to_8": "rejection fix narratives: git history of this file at 6669ad29642a, a687595be2 and PR #9453",
