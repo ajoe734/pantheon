@@ -321,5 +321,21 @@
   "limits": "An inventory and database that both lost a read leaving no trace in the summary cannot be detected. The two exceptions above are inferred from the older writer's behaviour, not recorded provenance.",
   "ci_residual": "Run 52491277741 source_ingestion test_failed_bootstrap_stage_line_records_attempts_wait_and_budget (0.662 s against < 0.650) is in files identical to dev; it belongs to TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209 and is not changed here.",
   "manifest_sync_required": true
+ },
+ "r37": {
+  "fixes": [
+   "A later limit on a past row is excused only when the older writer's row revision agrees: a never-filled row rewritten at most once per policy change in the events; a policy-silent late day written once.",
+   "A flat-cash or account amount must be one no newer row-forming read replaced, including reads of the same day. A valuation row must equal the last closing valuation of its build_base day.",
+   "A pre-upgrade quarantine keeps the replaced policy_ref, limit, warn limit and revision on the row, so a later inventory is still checked against them."
+  ],
+  "tests": "11 new real-postgres cases over b9495a9d persistence failed before the change. After merging dev: services/telemetry 1855 passed, 7 skipped, 320 subtests; pool_risk_snapshot_day and drawdown ladder acceptance, pool_policy, capital risk_policy 123 passed.",
+  "limits": "A lost read that leaves the stored amounts, limits and row revision unchanged cannot be detected. A late-delivered or rewritten day whose revision does not match is refused (fail closed).",
+  "persisted_state": {
+   "field": "_pre_quarantine_policy on a pool risk row",
+   "trigger": "only when a startup without a complete inventory quarantines a pre-upgrade row holding a drawdown limit",
+   "bound": "at most one per retained row (row retention cap); four bounded values; removed with the row",
+   "new_writer": false
+  },
+  "manifest_sync_required": true
  }
 }
