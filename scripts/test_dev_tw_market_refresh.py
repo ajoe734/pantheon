@@ -30,6 +30,18 @@ _DEPLOY_SCRIPT_TEXT_CACHE: str | None = None
 _COMPILED_HEREDOCS: dict[tuple[str, str], Any] = {}
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _child_bytecode_cache(tmp_path_factory):
+    """Let the many child interpreters reuse bytecode, in a run-private directory.
+
+    With bytecode writing disabled in the environment, a clean checkout recompiles every imported module in
+    every embedded ``python3`` of the deploy script, which alone pushed this file past its 600s limit.
+    """
+    with patch.dict(os.environ, {"PYTHONPYCACHEPREFIX": str(tmp_path_factory.mktemp("pycache"))}):
+        os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        yield
+
+
 def _deploy_script_text() -> str:
     global _DEPLOY_SCRIPT_TEXT_CACHE
     if _DEPLOY_SCRIPT_TEXT_CACHE is None:
@@ -1375,7 +1387,11 @@ def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
     meta = dict(meta)
     nr = dict(meta.get("normalized_row") or {})
     day = str(nr.get("date") or meta.get("date") or nr.get("snapshot_market_date") or "")[:10]
-    meta.setdefault("ingest_job", {"run_date": day})
+    scope = nr.get("snapshot_scope") or meta.get("snapshot_scope")
+    job = dict(meta.get("ingest_job") or {"run_date": day})
+    if scope:
+        job.setdefault("symbols", list(scope))  # the fanout job names its whole scope
+    meta["ingest_job"] = job
     ids = nr.get("snapshot_contract_ids") or []
     cid = str(nr.get("contract_id") or meta.get("contract_id") or (ids[0] if ids else ""))
     if not (nr.get("tombstone") or meta.get("tombstone")) and cid.count(":") == 2:
@@ -1383,6 +1399,7 @@ def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
         nr.setdefault("contract", str(meta.get("contract") or contract))
         nr.setdefault("contract_month", month)
         nr["raw_market_row"] = {"Date": day.replace("-", ""), "Contract": nr["contract"], "ContractMonth(Week)": month,
+                                "TradingSession": "一般",
                                 **(nr.get("raw_market_row") or {})}
         nr.setdefault("raw_margin_row", {"Contract": nr["contract"], "UnderlyingSecurityCode": str(
             nr.get("underlying_code") or meta.get("underlying_code") or "")})
@@ -1440,6 +1457,12 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
             if (item.get("connector_id") != "tw-official-twse-margin-balances"
                     and not any(k in holder for holder in (meta, nrow) for k in ("raw_row", "payload_raw_dates"))):
                 meta["normalized_row"] = {**nrow, "raw_row": {"Date": day.replace("-", "")}}
+            # A dateless TWSE margin row is stored with the balance chain that dated it.
+            elif (item.get("connector_id") == "tw-official-twse-margin-balances" and not any(
+                    k in holder for holder in (meta, nrow) for k in ("session_chain", "raw_row", "payload_raw_dates"))):
+                meta["normalized_row"] = {**nrow, "session_chain": {
+                    "connector_id": item["connector_id"], "session": day, "status": "chain_verified",
+                    "matched_count": 1, "mismatched_count": 0}}
             freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
         stamp = latest.get("finished_at") or freshness.get("last_success_at") or latest.get("source_timestamp")
         if stamp:
@@ -4144,6 +4167,9 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
             if cid not in ('tw-official-twse-margin-balances', 'tw-taifex-futures-options-chip'):
                 latest['metadata'] = {**latest['metadata'],
                                       'normalized_row': {'raw_row': {'Date': day.replace('-', '')}}}
+            elif cid == 'tw-official-twse-margin-balances':
+                # A dateless TWSE margin row is stored with the balance chain that dated it.
+                latest['metadata'] = {**latest['metadata'], 'normalized_row': {'session_chain': _r10_chain(cid, day)}}
             readback['connectors'][0]['freshness']['latest_run'] = {
                 'ingest_run_id': 'chip-run', 'normalized_count': 1000, 'status': 'completed'}
             receipts['receipts'][0]['storage_refs'] = _storage_refs(dataset, 'chip-run', 1000, day)
@@ -8328,7 +8354,11 @@ def test_margin_chain_none_replay_keeps_weekend_preflight_proceeding(tmp_path: P
     payload_bad = [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}"} for i in range(10)]
     payload_bad[0].update({"融資前日餘額": "50", "融資今日餘額": "100", "融券前日餘額": "10", "融券今日餘額": "20"})
     adapter_bad = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, **margin_chain_wiring(cid, root=root_bad))
-    recs_1223 = adapter_bad.records_from_payload(ds, "TWSE", payload_bad, fetch_time=dt_1224, trace_id="r1")
+    with pytest.raises(SourceEvidenceError, match="balances on only 1 of 10"):
+        adapter_bad.records_from_payload(ds, "TWSE", payload_bad, fetch_time=dt_1224, trace_id="r0")
+    payload_first = [{**row, "融資前日餘額": "50", "融資今日餘額": "100", "融券前日餘額": "10", "融券今日餘額": "20"}
+                     for row in payload_bad]
+    recs_1223 = adapter_bad.records_from_payload(ds, "TWSE", payload_first, fetch_time=dt_1224, trace_id="r1")
     assert {r.metadata["date"] for r in recs_1223} == {"2026-12-23"}
     _write_part(root_bad, "2026-12-23", recs_1223)
     with pytest.raises(SourceEvidenceError, match="uncomparable 9"):
@@ -9984,7 +10014,7 @@ def test_r7_preserved_keyed_partition_is_not_proof_of_this_run(tmp_path: Path, m
             connector=adapter.connector()).to_dict()
         receipt = {"connector_id": cid, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
                    "finished_at": "2026-12-25T00:27:00Z", "normalized_count": symbols, "storage_refs": manifest}
-        meta = {"ingest_job": {"run_date": "2026-12-24"}}
+        meta = {"ingest_job": {"run_date": "2026-12-24"}, "raw_row": {"Date": "1151224"}}
         latest_run = {"ingest_run_id": run_id, "normalized_count": symbols, "status": "completed"}
         return chip_receipt_storage_error(cid, ds, [receipt], run_id, date(2026, 12, 24), symbols, meta, latest_run)
 

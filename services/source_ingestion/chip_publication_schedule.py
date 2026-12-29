@@ -1091,7 +1091,7 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     sc,er=gl("snapshot_scope",bs)
     if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
     job=d(m.get("ingest_job"))
-    if bs(job.get("symbols"))!=sc:return e(f"snapshot_scope={sorted(sc)} != job symbols {job.get('symbols')!r}")
+    if isinstance(m.get("ingest_job"),dict) and bs(job.get("symbols"))!=sc:return e(f"snapshot_scope={sorted(sc)} != job symbols {job.get('symbols')!r}")
     emp,er=gl("snapshot_empty_underlyings",bs)
     if er:return er
     obs,er=gl("snapshot_observed_underlyings",bs) if any("snapshot_observed_underlyings" in s for s in(m,row)) else(sc-emp,None)
@@ -1276,7 +1276,10 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             return e(problem)
     if not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
         dated = any(isinstance(x.get(k), dict) and x[k] for x in (meta, row) for k in ("raw_row", "payload_raw_dates"))
-        problem = _raw_session_error(row, meta, day) if dated or not chains else None
+        # Rows stored before sessions were stamped carry an empty date and no chain; only TWSE margin ever did.
+        # Their session is still checked against the acquisition time by the record-date rule.
+        legacy = margin and schedule.body_date_field is None and not (meta.get("date") or row.get("date"))
+        problem = _raw_session_error(row, meta, day) if dated or not (chains or legacy) else None
         # A dateless raw row states no date at all; a valid chain covers exactly that case.
         if problem and not (chains and problem.startswith("raw provider dates []")):
             return e(problem)
