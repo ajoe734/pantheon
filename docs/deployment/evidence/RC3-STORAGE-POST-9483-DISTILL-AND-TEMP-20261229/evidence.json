@@ -1,0 +1,229 @@
+{
+  "task_id": "RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC3 WP3.1 source delivery and read-only hosted diagnosis. No deployment, hosted writes, deletions or new cleanup authority.",
+  "reports": {
+    "source": "GitHub Actions hosted-storage-report artifacts, report.json",
+    "52505644019": {
+      "collected_at": "2026-12-29T10:58:29Z",
+      "bytes": 493068288,
+      "files": 3,
+      "sha256": "12cf222234c44c681b3120a6fb49791c3b8ee123b12b106afb29b3318a69c4ce"
+    },
+    "52614291327": {
+      "collected_at": "2026-12-29T21:09:37Z",
+      "bytes": 528609280,
+      "files": 1,
+      "sha256": "2ded9439dd422807b8ac8314c423ab4fc31ffa94771b31abbdf7fb61044ba77a",
+      "growth_per_day": 83744455,
+      "red_count": 3,
+      "status": "red",
+      "paper_orphan_bytes": 17416364,
+      "seed_bytes": 47845737,
+      "seed_growth_per_day": 21690191
+    },
+    "interpretation": "35540992 B net over 36668 s normalized to one day. The previous sample included sidecars. The interval predates the 21:06 UTC container starts for most of its duration. This rate cannot be attributed solely to #9483 or extrapolated as steady growth."
+  },
+  "read_only_hosted": {
+    "method": "On pantheon-dev-deploy run the two #9483 evidence probes with docker exec -i python3 -B in the strategy-distillation-worker and paper-fleet-reconciler containers. Use mode=ro, query_only, immutable=1, no nonempty WAL/journal and unchanged file stamps around SELECTs to avoid sidecar creation. Repeated with the new scripts/measure_hosted_storage.py probe_store section using the inspected mounts. These are later observations, not reconstructed row state at the report timestamp.",
+    "distill_queue": {
+      "page_size": 4096,
+      "page_count": 129161,
+      "freelist_count": 0,
+      "status": "ok",
+      "file_bytes": 529043456,
+      "wal_bytes": 0,
+      "observed_at": 1798582008,
+      "status_counts": {
+        "done": 8975,
+        "pending": 583,
+        "retry_wait": 8,
+        "skipped": 190961
+      },
+      "pruned_rows": 172644,
+      "source_payload_bytes": {
+        "protected": 1227802,
+        "pruned": 2762304,
+        "unknown": 0,
+        "expired_unpruned": 0,
+        "unexpired_market_skip": 103541928,
+        "unexpired_other": 20792252
+      },
+      "dead_letters": {},
+      "compaction": {
+        "pruned_bytes": 8336100,
+        "batches": 170,
+        "last_packed_bytes": 488751104
+      },
+      "allocation": {
+        "indexes": {
+          "bytes": 172761088,
+          "payload_bytes": 151946961
+        },
+        "other": {
+          "bytes": 11284480,
+          "payload_bytes": 10376600
+        },
+        "outbox": {
+          "bytes": 159748096,
+          "payload_bytes": 139019426
+        },
+        "versions": {
+          "bytes": 185229312,
+          "payload_bytes": 163910452
+        }
+      }
+    },
+    "permanent_indexes": {
+      "allocated_bytes": 165482496,
+      "payload_bytes": 145763932,
+      "method": "Sum dbstat pgsize and payload for outbox and source_versions autoindexes, source_version, due, tenant_enqueued and tenant_terminal indexes. These cover retained identities and history even after payload expiry."
+    },
+    "diagnosis": "No free pages, no expired terminal payload backlog and no dead letters at readback. 172644 already pruned rows. The outbox alone has 139019426 payload bytes. Unexpired terminal sources hold 124334180 bytes including 103541928 for skipped market work. Repeated VACUUM cannot fit these and the permanent indexes into 100 MB.",
+    "window": {
+      "method": "SELECT status, source_type, skip_code, count(*), sum(length(CAST(payload_json AS BLOB))) over outbox JOIN source_versions USING(source_id,source_digest) by enqueued_at BETWEEN 1798541909 AND 1798578577. Separately counted pruned_at in the interval. No payload export.",
+      "new_versions": 3766,
+      "snapshot_bytes": 16157147,
+      "skipped": 3764,
+      "retry_wait": 2,
+      "market_skips": 3637,
+      "market_skip_snapshot_bytes": 15292920,
+      "prunes": 310,
+      "interpretation": "Admission outpaced expiry. Market skips account for 94.65% of admitted snapshot bytes. Receipts, keys, indexes, SQLite page allocation and sidecar changes also affect file growth. No prior dbstat snapshot exists to apportion every physical byte.",
+      "codec_simulation": {
+        "count": 3637,
+        "total": 15292920,
+        "after": 6864943,
+        "shrunk": 3637
+      },
+      "simulation_limits": "Read-only in-memory zlib level 1, base64, tenant/type envelope and exact byte round trip of the 3637 normalized market skip rows in the window. Counts codec savings before writer eligibility checks. No on-disk savings or future daily rate inferred."
+    },
+    "paper_temps": {
+      "status": "ok",
+      "binding_state_checked": false,
+      "truncated": false,
+      "files": [
+        {
+          "bytes": 17416364,
+          "age_seconds": 6523020,
+          "target_state": "regular",
+          "target_bytes": 17405853,
+          "outbox": true,
+          "inspection": "valid",
+          "schema_v1": true,
+          "duplicate_keys": false,
+          "pending_empty": false,
+          "byte_identical": false,
+          "classification": "protected_differing_pending"
+        }
+      ]
+    },
+    "paper_cross_check": "Original #9483 streaming probe at 22:01 UTC found one stale regular lifecycle-outbox temp. Temp and target were both valid paper_lifecycle_telemetry_outbox.v1 with nonempty pending and no duplicate keys. The temp had list pending. Sizes differed by 10511 B. GET /api/fleet/state HTTP 200 did not include its binding ID. This alone does not establish retirement. Different pending content requires protection regardless of binding state. No missed reclaim demonstrated, so no reconciler changes.",
+    "replay": "Use scripts/measure_hosted_storage.py collect via the pinned dev transport then report. Check storage_attribution.distill_queue and storage_attribution.paper_temps status before interpreting. Candidate means content only. Live, paused, desired, lock and leader checks remain exclusively in the reconciler."
+  },
+  "changes": [
+    "Pack only a normalized, digest-matching, unshared skipped market snapshot with the exact market skip reason in its fenced terminal transaction. Verify byte round trip before replacing. Existing active work, other source types, legacy and oversized snapshots keep the original representation. No backfill.",
+    "Keep source_type and tenant available to SQL. Decode for identity comparison, historical lookup and source_for_job. Restore original JSON in the same transaction as reset. A corrupt packed value aborts redispatch. The marker is internal to this writer and reader version. Older binaries cannot read packed skips as ordinary SourceRecords, so retain a compatible reader for rollback and replay.",
+    "Keep seven-day terminal and thirty-day resolved-letter retention. Preserve identity, first observation, fences, retry counters, threshold findings and paper temp protection."
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "storage_manifest_touched": false,
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_emitters": 0,
+    "queue": {
+      "cadence": "Event admission and one bounded conversion per eligible terminal skip. Existing 60 s tick, at most 1440 passes/day before work time.",
+      "size_and_count": "One SQLite family, 529043456 B main, 200527 jobs, 172644 pruned identities at readback. Same rows, indexes and WAL/SHM. At most one 256 KiB input per conversion. No new file or row.",
+      "growth_per_day": "Run 52614291327 measured +83744455 B/day against 50000000 B/day. Retained market skips now use lossless packing where smaller. Growth still depends on unique admissions, live work and retained identities.",
+      "cap": "100000000 bytes for the main file when reclaimable. Retained jobs, snapshots within retention, unresolved letters, indexes and permanent deduplication identities can exceed it. Report the compacted size and keep the daily exceeded_size alert active.",
+      "cleanup": "Pack at most one 1024 to 262144 byte verified terminal market skip in its completion transaction, only if smaller. Restore before manual redispatch. Per tick prune up to 500 done/skipped/failed payloads and terminal inbox receipts after 7 days and inspect up to 500 resolved letters after 30 days, protecting active redrive counters. SQLite VACUUM on size pressure or 64 MiB reclaimed, then TRUNCATE checkpoint. Requires 15 s remaining, including on partial ticks. Retry from durable counters and page state after restart. Never unlink WAL or evict active jobs.",
+      "proposed_manifest_entry": {
+        "bound_proof": {
+          "contains": "QUEUE_CAP_BYTES = 100_000_000",
+          "file": "services/source_ingestion/distillation_worker.py"
+        },
+        "bound_status": "bounded",
+        "cadence": "Event-driven SQLite admissions plus the existing controller tick every 60 s by default, up to 1440 maintenance passes/day before work time.",
+        "cap": "100000000 bytes for the main file when reclaimable. Retained jobs, snapshots within retention, unresolved letters, indexes and permanent deduplication identities can exceed it. Report the compacted size and keep the daily exceeded_size alert active.",
+        "cleanup": "Pack at most one 1024 to 262144 byte verified terminal market skip in its completion transaction, only if smaller. Restore before manual redispatch. Per tick prune up to 500 done/skipped/failed payloads and terminal inbox receipts after 7 days and inspect up to 500 resolved letters after 30 days, protecting active redrive counters. SQLite VACUUM on size pressure or 64 MiB reclaimed, then TRUNCATE checkpoint. Requires 15 s remaining, including on partial ticks. Retry from durable counters and page state after restart. Never unlink WAL or evict active jobs.",
+        "growth_driver": "One snapshot and outbox identity per admitted version, inbox on claim, letter on exhaustion. Controller catch-up admits up to 100 per tick plus independent ingest. Variable payload sizes. Scale replay reclaimed 500 x 184332 = 92166000 payload bytes per tick for 10 ticks, then packed 925646848 to 1503232 bytes. WAL and VACUUM scratch are transient and additional.",
+        "growth_per_day": "Run 52614291327 measured +83744455 B/day against 50000000 B/day. Retained market skips now use lossless packing where smaller. Growth still depends on unique admissions, live work and retained identities.",
+        "kind": "compose_path",
+        "measured": {
+          "size": "528609280 B reported, 529043456 B in subsequent read-only attribution",
+          "source": "Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json"
+        },
+        "name": "/data/source-ingest/distill_job_queue.jsonl",
+        "owner": "compose:source-ingest",
+        "readers": [
+          "docker-compose.yml",
+          "services/source_ingestion/distillation_worker.py",
+          "services/source_ingestion/distillation_controller.py"
+        ],
+        "register_class": "RC3",
+        "task": "RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229"
+      }
+    },
+    "report": {
+      "cadence": "Existing daily 03:17 UTC and manual Dev Storage Budget runs.",
+      "size_and_count": "One existing JSON report per run. Two new metadata objects, fixed queue counters and at most 16 stale paper temp summaries, zero hosted files. SQL progress limit 45 s, process alarms 50 s and 30 s. Docker exec bounded to 55 s and 35 s.",
+      "growth_per_day": "0 hosted bytes/day. Less than 16 KiB expected additional artifact metadata per scheduled day. No file contents exported.",
+      "cap": "16 paper rows plus truncation flag, bounded streaming inspection, no payload values in report.",
+      "cleanup": "Existing GitHub Actions 30-day artifact expiry. No change to paper cleanup or hosted storage."
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "permanent-identity-floor",
+      "register_class": "RC3 WP3.1",
+      "owner": "source_ingestion",
+      "finding": "Full indexes alone exceed 100 MB in payload. A separate identity storage design or an operator budget decision is required. Do not drop deduplication or change alerts. Future physical growth may still exceed 50 MB/day."
+    },
+    {
+      "id": "paper-pending-disposition",
+      "register_class": "RC3 WP3.1",
+      "owner": "paper fleet and Human/Ops",
+      "finding": "17416364 B outbox temp has differing pending content and must remain protected until a separately authorized event reconciliation. Keep the orphan red."
+    },
+    {
+      "id": "redis-lease-test-timing",
+      "register_class": "RC1 WP1.4 candidate",
+      "owner": "paper fleet test owner",
+      "finding": "One isolated two-process Redis fixture failure, full suite rerun passed. Processes start independently with a 0.4 s lease and no acquisition barrier. Timing sensitivity is possible, simultaneous leadership is not established. No reconciler or lease test edits."
+    }
+  ],
+  "validation": {
+    "environment": "Worker-scoped distribution provisioned with scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. Commands use its interpreter.",
+    "commands": [
+      {
+        "command": "python3 -m pytest -q services/source_ingestion/tests/test_distillation*.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py --tb=short -rs",
+        "exit_code": 0,
+        "result": "380 passed, 2 Redis tests skipped pending dependency, 17 subtests passed, 3 deprecation warnings."
+      },
+      {
+        "command": "python3 -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py --tb=short",
+        "exit_code": 0,
+        "result": "75 passed, 15 subtests passed."
+      },
+      {
+        "command": "python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py::TestRedisFencedLeaderLease -rs --tb=short",
+        "exit_code": 1,
+        "result": "After installing redis>=5.0.4,<6 locally, 1 passed and 1 failed at line 4317. Both spawned contenders reported acquisition under the 0.4 s lease. See full rerun."
+      },
+      {
+        "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py --tb=short -rs",
+        "exit_code": 0,
+        "result": "130 passed, 17 subtests passed including real Redis, 17416364 byte differing temp, live/paused, unknown schema and leader fence cases."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_component_boundary && git diff --check origin/dev...HEAD",
+        "exit_code": 0,
+        "result": "406 entries, 4 waivers, 0 failures. Inventory and clock checks passed. 46 selector/boundary tests passed."
+      }
+    ],
+    "delivery": "Branch checks and independent exact-head review tracked separately by GitHub and canonical handoff."
+  }
+}

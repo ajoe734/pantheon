@@ -9,8 +9,9 @@ Two read-only measurement modes:
             scripts/dev_vm_ssh.sh (``bash -s`` on stdin) and writes the raw output to a file.
             The remote script inspects running containers for declared mounts at /data or /data/*,
             lists file names, sizes, mtimes and (dev, ino) metadata inside each unique backing data
-            mount (never file contents, never container environment, never writable layers, never
-            unrelated mounts outside /data), records mount scan coverage, stats the free space and filesystem
+            mount (never exporting file contents, never container environment, never writable layers, never
+            unrelated mounts outside /data), attributes queue space and stale paper temp contents
+            with read-only probes, records mount scan coverage, stats the free space and filesystem
             identity of each unique data mount from inside a container that mounts it, runs SELECT-only SQL
             on catalog views through ``docker exec psql`` (default_transaction_read_only=on) and
             prints disk, docker and memory headline numbers, and per container memory limit,
@@ -92,6 +93,163 @@ TEMP_RE = re.compile(r"(\.tmp($|[.\-_])|\.tmp[0-9a-z_]*$|\.part(ial)?$|\.new$|(^
 SIDECAR_RE = re.compile(r"-(wal|shm|journal)$")
 
 # ---------------------------------------------------------------------------- remote (read only)
+
+# Restricted to the two writer containers and their inspected data mounts.
+# Return aggregate sizes and classification metadata only. No payload leaves
+# the container. Bound the process itself even if docker exec disconnects.
+QUEUE_PROBE = r'''
+import json, signal, sqlite3, stat, sys, time
+from contextlib import closing
+from pathlib import Path
+
+signal.alarm(50)
+path = Path(sys.argv[1])
+def signature(p):
+    info = p.lstat()
+    if not stat.S_ISREG(info.st_mode) or p.resolve() != p:
+        raise ValueError("not a regular store")
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+def snapshot():
+    main = signature(path)
+    for suffix in ("-wal", "-journal"):
+        try:
+            side = signature(Path(str(path) + suffix))
+        except FileNotFoundError:
+            continue
+        if side[-1]:
+            return None
+    return main
+
+def measure():
+    # mode=ro alone may create WAL/SHM files. immutable never creates them
+    # but ignores WAL, so reject nonempty journals and any change mid-read.
+    before = snapshot()
+    if before is None:
+        return {"status": "journal_present"}
+    now = time.time()
+    until = time.monotonic() + 45
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as c:
+        c.execute("PRAGMA query_only = ON")
+        c.execute("PRAGMA temp_store = MEMORY")
+        c.set_progress_handler(lambda: int(time.monotonic() >= until), 10000)
+        c.execute("BEGIN")
+        out = {key: c.execute("PRAGMA " + key).fetchone()[0]
+               for key in ("page_size", "page_count", "freelist_count")}
+        out.update(status="ok", file_bytes=before[-1], wal_bytes=0, observed_at=int(now))
+        out["status_counts"] = dict(c.execute("SELECT status,count(*) FROM distillation_outbox GROUP BY status"))
+        out["pruned_rows"] = c.execute("SELECT count(*) FROM distillation_outbox WHERE pruned_at IS NOT NULL").fetchone()[0]
+        # Aggregate a single scan without sorting payloads into a temp B-tree.
+        buckets = ("protected", "pruned", "unknown", "expired_unpruned",
+                   "unexpired_market_skip", "unexpired_other")
+        sums = ",".join(f"coalesce(sum(n) FILTER (WHERE bucket={i}),0)" for i in range(len(buckets)))
+        totals = c.execute(f"""
+            SELECT {sums} FROM (
+                SELECT CASE WHEN o.status IN ('pending','leased','retry_wait','dead_letter') THEN 0
+                            WHEN o.pruned_at IS NOT NULL THEN 1
+                            WHEN o.processed_at IS NULL THEN 2
+                            WHEN o.processed_at < ? THEN 3
+                            WHEN o.status='skipped' AND o.source_type='market' AND o.skip_code='market_source'
+                                 THEN 4 ELSE 5 END AS bucket,
+                       length(CAST(s.payload_json AS BLOB)) AS n
+                FROM distillation_outbox o JOIN distillation_source_versions s USING(source_id,source_digest)
+                LIMIT -1 OFFSET 0
+            )""", (now - 7*86400,)).fetchone()
+        out["source_payload_bytes"] = dict(zip(buckets, totals))
+        out["dead_letters"] = {k: {"count": n, "bytes": size} for k,n,size in c.execute("""
+            SELECT bucket,count(*),sum(n) FROM (
+                SELECT CASE WHEN resolved_at IS NULL THEN 'unresolved'
+                            WHEN resolved_at < ? THEN 'resolved_expired' ELSE 'resolved_unexpired' END AS bucket,
+                       length(CAST(payload_json AS BLOB)) AS n
+                FROM distillation_dead_letters LIMIT -1 OFFSET 0
+            ) GROUP BY bucket""", (now - 30*86400,))}
+        out["compaction"] = dict(zip(("pruned_bytes","batches","last_packed_bytes"), c.execute(
+            "SELECT pruned_bytes,batches,packed_bytes FROM distillation_compaction WHERE singleton=1").fetchone()))
+        out["allocation"] = None
+        if c.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
+            out["allocation"] = {k: {"bytes": size, "payload_bytes": used} for k,size,used in c.execute("""
+                SELECT CASE WHEN type='index' THEN 'indexes' WHEN name='distillation_outbox' THEN 'outbox'
+                            WHEN name='distillation_source_versions' THEN 'versions' ELSE 'other' END AS bucket,
+                       sum(pgsize),sum(payload) FROM dbstat JOIN sqlite_master USING(name)
+                 WHERE aggregate=1 GROUP BY bucket""")}
+    return out if before == snapshot() else {"status": "changed_during_read"}
+
+print(json.dumps(measure()))
+'''
+
+PAPER_PROBE = r'''
+import json, os, signal, stat, sys, time
+from pathlib import Path
+from services.foundation.reliable_delivery import (
+    extract_stale_temp_target, files_byte_identical, inspect_json_object_file,
+)
+from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+    PaperFleetReconciler as Fleet, _RETIRED_BINDING_STORE_RE,
+)
+
+signal.alarm(30)
+root = Path(sys.argv[1])
+if not stat.S_ISDIR(root.lstat().st_mode) or root.resolve() != root:
+    raise ValueError("not the performance store")
+
+def classify(path, info, row):
+    name = extract_stale_temp_target(path.name, _RETIRED_BINDING_STORE_RE)
+    if not name or name.startswith((".", "paper-account-")):
+        return "unrecognized_or_account"
+    target = root / name
+    state, sig = Fleet._lstat_file_state(target)
+    row.update(target_state=state, target_bytes=sig[-1] if sig else None)
+    if state == "unverifiable":
+        return "protected_unverifiable_target"
+    outbox = name.endswith(".lifecycle-outbox.json")
+    check = inspect_json_object_file(path, inspect_outbox_pending=outbox)
+    row.update(outbox=outbox, inspection=check["status"])
+    if check["status"] == "invalid":
+        return "candidate_corrupt"
+    if check["status"] != "valid":
+        return "protected_unreadable"
+    if outbox:
+        row.update(schema_v1=check["schema_version"] == "paper_lifecycle_telemetry_outbox.v1",
+                   duplicate_keys=check["has_duplicate_keys"], pending_empty=check["pending_empty"])
+        if (not row["schema_v1"] or row["duplicate_keys"] or
+                not Fleet._outbox_has_list_pending(path, expected_sig=Fleet._stat_identity_sig(info))):
+            return "protected_unverifiable_outbox"
+    same = bool(sig and files_byte_identical(path, target))
+    if (state, sig) != Fleet._lstat_file_state(target):
+        return "protected_changed_target"
+    row["byte_identical"] = same
+    if outbox and check["pending_empty"]:
+        return "candidate_empty_pending"
+    if same:
+        return "candidate_identical"
+    if outbox:
+        return "protected_differing_pending" if sig else "protected_pending_absent_target"
+    return "protected_different_or_absent"
+
+# Candidate describes content only. The leader alone can check live, paused,
+# desired, lock and fence state. Never infer deletion authority from age.
+rows = []
+now = time.time()
+truncated = False
+with os.scandir(root) as entries:
+    for entry in entries:
+        if not entry.name.endswith(".tmp"):
+            continue
+        path = Path(entry.path)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or now - info.st_mtime <= 86400:
+            continue
+        if len(rows) == 16:
+            truncated = True
+            break
+        row = {"bytes": info.st_size, "age_seconds": int(now - info.st_mtime)}
+        row["classification"] = classify(path, info, row)
+        if Fleet._lstat_file_state(path) != ("regular", Fleet._stat_identity_sig(info)):
+            row = {"classification": "protected_changed_temp"}
+        rows.append(row)
+print(json.dumps({"status": "ok", "binding_state_checked": False, "truncated": truncated, "files": rows}))
+'''
+
 
 REMOTE_SCRIPT = r"""#!/bin/bash
 # Read-only hosted storage probe. Prints names, sizes, mtimes and counters. Writes nothing.
@@ -677,6 +835,27 @@ EOF_OPENCLAW
   fi
 fi
 printf 'status|%s|%s\n' "$oc_status" "$oc_rc"
+# Only use a unique matching service with the declared data mount.
+probe_store() {
+  local c result
+  echo "@@$1"
+  c="$(printf '%s' "$mount_candidates" | awk -F'|' -v svc="$2" -v dst="$3" '$4==svc && $2==dst {print $3}')"
+  if [ -z "$c" ] || [[ "$c" == *$'\n'* ]]; then
+    echo '{"status":"mount_unavailable"}'
+    return
+  fi
+  if result="$(timeout -k 2 "$4" docker exec -i "$c" python3 -B - "$5" 2>/dev/null)"; then
+    printf '%s\n' "$result"
+  else
+    printf '{"status":"unavailable","exit_code":%s}\n' "$?"
+  fi
+}
+probe_store distill_queue strategy-distillation-worker /data/source-ingest 55 /data/source-ingest/distill_job_queue.jsonl <<'QUEUE_PY'
+""" + QUEUE_PROBE + r"""
+QUEUE_PY
+probe_store paper_temps paper-fleet-reconciler /data/runtime 35 /data/runtime/paper-performance <<'PAPER_PY'
+""" + PAPER_PROBE + r"""
+PAPER_PY
 echo "@@end"
 """
 
@@ -1196,6 +1375,19 @@ def _expand_mount_aliases(
     return sorted(aliases)
 
 
+def _probe_result(lines: list[str] | None) -> dict:
+    if lines is None:
+        return {"status": "not_collected"}
+    if len(lines) == 1:
+        try:
+            result = json.loads(lines[0])
+            if isinstance(result, dict) and isinstance(result.get("status"), str):
+                return result
+        except ValueError:
+            pass
+    return {"status": "invalid_result"}
+
+
 def parse_collection(raw: str) -> dict:
     sec = _sections(raw)
     now = int(float((sec.get("time") or ["0"])[0]))
@@ -1359,6 +1551,7 @@ def parse_collection(raw: str) -> dict:
     return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])),
             "container_cpu": parse_cpu(sec.get("cpu", [])), "host": parse_host(sec.get("host", [])),
             "capacity": parse_capacity(sec["capacity"]) if "capacity" in sec else None,
+            "storage_attribution": {k: _probe_result(sec.get(k)) for k in ("distill_queue", "paper_temps")},
             "openclaw_sessions": parse_openclaw_sessions(sec.get("openclaw_sessions")),
             "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
             "transport_exit": transport_exit, "files": files, "tree_summaries": tree_summaries,
@@ -1721,6 +1914,7 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
                      "host_cpus": data["host"]["cpus"], "loadavg": data["host"]["loadavg"],
                      "top_containers_by_cpu": top_cpu(cpu_table)},
         "diagnostics": data["diagnostics"],
+        "storage_attribution": data["storage_attribution"],
         "previous_collected_at": prev_t,
     }
 

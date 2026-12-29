@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 main = importlib.import_module("services.memory.main")
 from services.knowledge import case_file as case_files
 from services.persona import lesson_governance
+from services.persona.consult_triggers import RISK_PERSONA_ID
 from services.persona.lesson_cycle import LessonCycle, lesson_summary
 from services.persona.lesson_governance import mint_memory_service_authorization, utc_now
 from services.runtime_auth_inbound import encode_jwt_hs256
@@ -2026,9 +2027,11 @@ def rows(client, tmp_path, monkeypatch):
                 _record_review(client, cid, tenant=_ROW_TENANT, secret=JWT_SECRET)
             return candidate
 
-        def govern(persona=_ROW_PERSONA_A):
-            cycle = LessonCycle(turn_runner=lambda *a: pytest.fail("no risk turn for an endorsed lesson"),
-                                memory_url=memory_url, now=lambda: _ROW_NOW)
+        def govern(persona=_ROW_PERSONA_A, *, turn_runner=None):
+            def unexpected_turn(*args):
+                pytest.fail("unexpected risk turn")
+
+            cycle = LessonCycle(turn_runner=turn_runner or unexpected_turn, memory_url=memory_url, now=lambda: _ROW_NOW)
             return cycle.govern({"persona_id": persona, "tenant_id": _ROW_TENANT})
 
         yield SimpleNamespace(endorse=endorse, approve=approve, govern=govern, memory_url=memory_url)
@@ -2164,9 +2167,9 @@ def _four_endorsements(rows, *, reviewed):
     return originals
 
 
-@pytest.mark.parametrize("scenario", ["journal_down", "no_review", "valid"])
+@pytest.mark.parametrize("scenario", ["journal_down", "risk_unavailable", "valid"])
 def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
-    """Synthetic rows only. No new decisions or risk turns during either cycle."""
+    """No new decisions when evidence or the independent risk persona is unavailable."""
     originals = _four_endorsements(rows, reviewed=scenario == "valid")
 
     if scenario == "journal_down":
@@ -2174,11 +2177,16 @@ def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
             raise RuntimeError("journal unavailable")
         monkeypatch.setattr(main, "_read_journal_episode", down)
 
-    results = rows.govern("fixture-trader")["results"]
+    turn = (lambda *_: SimpleNamespace(status="failed")) if scenario == "risk_unavailable" else None
+    results = rows.govern("fixture-trader", turn_runner=turn)["results"]
     assert {r["lesson_candidate_id"] for r in results} == set(originals)
     if scenario != "valid":
-        reason = "http_503:supporting_episodes_unavailable" if scenario == "journal_down" else "risk_review"
-        assert all(r["status"] == "merge_waiting" and reason in r["reason"] for r in results), results
+        if scenario == "journal_down":
+            assert all(r["status"] == "merge_waiting" and "http_503:supporting_episodes_unavailable" in r["reason"]
+                       for r in results), results
+        else:
+            assert all(r["status"] == "risk_review_unavailable" and r["reason"] == "risk_persona_turn_failed"
+                       for r in results), results
         for cid, original in originals.items():
             assert main._candidate_store().get(cid) == original
             assert _entry(cid) is None
@@ -2189,6 +2197,52 @@ def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
     for cid, original in originals.items():
         assert _state(cid) == "merged"
         assert _entry(cid).content["structured_payload"]["receipt"] == original["receipt"]
+
+
+@pytest.mark.parametrize("verdict", ["approve", "reject"])
+def test_missing_risk_review_on_human_endorsements_is_recorded_once_across_cycles(rows, tmp_path, verdict):
+    originals = _four_endorsements(rows, reviewed=False)
+    approvals = (tmp_path / "approvals.json").read_bytes()
+    turns = []
+
+    def risk_turn(persona_id, prompt):
+        turns.append(persona_id)
+        return SimpleNamespace(status="completed", persona_id=persona_id,
+                               decision=json.dumps({"verdict": verdict, "reason": "fixture assessment"}))
+
+    results = rows.govern("fixture-trader", turn_runner=risk_turn)["results"]
+    assert turns == [RISK_PERSONA_ID] * 4
+    assert {r["lesson_candidate_id"] for r in results} == set(originals)
+    review_file = tmp_path / "trade_lesson_risk_reviews.json"
+    recorded = review_file.read_bytes()
+    reviews = json.loads(recorded)
+    assert len(reviews) == 4
+    for result in results:
+        cid = result["lesson_candidate_id"]
+        original = originals[cid]
+        review = reviews[result["review_id"]]
+        assert review["verdict"] == verdict and review["reviewer_role"] == "risk"
+        assert review["reviewer_persona_id"] == RISK_PERSONA_ID
+        assert all(review[key] == original[key] for key in ("tenant_id", "lesson_candidate_id", "reflection_version"))
+        assert result["step"] == "merge"
+        if verdict == "approve":
+            assert result["status"] == _state(cid) == "merged"
+            assert main._candidate_store().get(cid)["receipt"] == original["receipt"]
+            assert _entry(cid).content["structured_payload"]["receipt"] == original["receipt"]
+        else:
+            assert result["status"] == "rejected"
+            assert main._candidate_store().get(cid) == original and _entry(cid) is None
+
+    replay = rows.govern("fixture-trader")["results"]  # fails on any additional turn
+    if verdict == "approve":
+        assert replay == [] and len(main._persona_store().list(persona_id="fixture-trader")) == 4
+    else:
+        assert len(replay) == 4
+        assert all(r["status"] == "merge_waiting" and "risk_review_invalid" in r["reason"] for r in replay)
+        assert all(main._candidate_store().get(cid) == original and _entry(cid) is None
+                   for cid, original in originals.items())
+    assert review_file.read_bytes() == recorded
+    assert (tmp_path / "approvals.json").read_bytes() == approvals
 
 
 @pytest.mark.parametrize("profile", ["core", "root"])
