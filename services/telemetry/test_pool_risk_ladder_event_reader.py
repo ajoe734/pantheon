@@ -886,3 +886,117 @@ def test_r40_a_complete_inventory_delivered_out_of_order_is_accepted(
         served = _upgrade(path, events, source, events, _through(events))
         assert _risk(served) == _risk(fresh)
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+def _r41_cases():
+    """Codex's #9452 @1603cf0e findings: ``(events, omitted, passes)``; no omission is a complete inventory."""
+    def heartbeat(early_policy, omitted_policy):
+        events, close = _r38_history(False)
+        early, late = _r38_again(close, "05:31", "early"), _r38_again(close, "07:00", "late")
+        early_policy(early)
+        early_policy(late)
+        omitted_policy(close)
+        beat = _r38_again(close, "08:00", "beat")
+        beat.update(event_type="heartbeat", metrics={}, metadata={})
+        beat.pop("pnl_as_of", None)
+        return events + [early, late, beat], late
+
+    def idle_then_valued():
+        events, close = _r38_history(True)
+        early = _r38_again(close, "05:31", "early")
+        _v4(early)
+        early["metadata"]["account_facts"]["ledger_revision"] -= 1
+        valued = next(e for e in _r38_history(False)[0] if e["created_at"].startswith("2026-12-18"))
+        return events + [early, _r38_again(valued, "06:30", "valued")]
+
+    def alternating():
+        events, close = _r38_history(False)
+        burst = []
+        for n in range(66):
+            event = copy.deepcopy(close)
+            event.update(event_id=f"burst-{n}", created_at=f"2026-12-18T06:{n // 60:02d}:{n % 60:02d}Z")
+            if not n % 2:
+                _v4(event)
+            burst.append(event)
+        return [e for e in events if e is not close] + burst, burst[0]
+
+    return {
+        "heartbeat_no_limit": lambda: (*heartbeat(_no_limit, lambda e: None), False),
+        "heartbeat_v4": lambda: (*heartbeat(_v4, lambda e: None), None),
+        "idle_then_valued": lambda: (idle_then_valued(), None, True),
+        "past_the_old_search": lambda: (*alternating(), None),
+    }
+
+
+@pytest.mark.parametrize("boot_first", [True, False])
+@pytest.mark.parametrize("case", sorted(_r41_cases()))
+def test_r41_only_writes_the_older_writer_could_make_explain_a_row(
+    postgres, tmp_path, monkeypatch, case, boot_first,
+):
+    events, omitted, passes = _r41_cases()[case]()
+    events = sorted(events, key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    if boot_first:
+        _boot_without_inventory(path, events)
+    fresh = _fresh(tmp_path, events)
+    if omitted is None:
+        source = postgres(events)
+        for _ in range(2):
+            served = _upgrade(path, events, source, events, _through(events))
+            assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, events, passes=passes)
+        return
+    listed = [e for e in events if e is not omitted]
+    source = postgres(listed)
+    for _ in range(2):
+        served = _upgrade(path, events, source, listed, _through(events))
+        assert not served["pool_drawdown_ladder_history"]["history_complete"], served["pool_observations"][-1]
+    _assert_probes(monkeypatch, served, fresh, events, passes=False)
+    source = postgres(events)
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+    # 66 alternating writes are recoverable too: their count, not their permutations, costs the search.
+    assert _risk(served) == _risk(fresh)
+    if passes is not None:
+        _assert_probes(monkeypatch, served, fresh, events, passes=passes)
+
+
+def test_r41_repeated_writes_cost_one_shared_search_per_day():
+    """23 days of 8 alternating writes: searched once, and every later judgement reuses it."""
+    events, _ = _r38_history(False)
+    burst = []
+    for close in events:
+        for minute in range(8):
+            event = copy.deepcopy(close)
+            event.update(event_id=f"{close['event_id']}-{minute}",
+                         created_at=f"{close['created_at'][:10]}T06:{minute:02d}:00Z")
+            if minute % 2:
+                _v4(event)
+            burst.append(event)
+    prs._day_end_states.cache_clear()
+    prs.warm_legacy_writes(burst)
+    searched = prs._day_end_states.cache_info().misses
+    end_states = prs._legacy_row_revisions(burst)[2]
+    days = {event["created_at"][:10] for event in burst}
+    assert all(end_states(day)[1] and max(n for _, n in end_states(day)[0]) == 8 for day in days)
+    assert searched == len(days) == prs._day_end_states.cache_info().misses
+
+
+@pytest.mark.parametrize("boot_first", [True, False])
+def test_r41_past_the_search_bound_an_unprovable_row_stays_incomplete(postgres, tmp_path, monkeypatch, boot_first):
+    """Unsearched, only the in-order arrival proves the row: an omitted write refuses, the full list recovers."""
+    monkeypatch.setattr(prs, "_LEGACY_SEARCH_STEPS", 4)
+    prs._day_end_states.cache_clear()
+    events, omitted, _ = _r41_cases()["past_the_old_search"]()
+    events = sorted(events, key=lambda e: e["created_at"])
+    assert not prs._legacy_row_revisions(events)[2]("2026-12-18")[1]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    if boot_first:
+        _boot_without_inventory(path, events)
+    try:
+        _assert_refused_then_recovered(
+            postgres, tmp_path, monkeypatch, events, path, [e for e in events if e is not omitted])
+    finally:
+        prs._day_end_states.cache_clear()

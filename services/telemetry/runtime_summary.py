@@ -3237,6 +3237,11 @@ class RuntimeSummaryProjectionStore:
                 if verified_complete and covered_through is not None
                 else None
             )
+            if verified_complete:
+                try:
+                    _pool_risk_snapshot.warm_legacy_writes(replay_events)  # search arrival orders unlocked
+                except Exception:  # noqa: BLE001 - the judgement below meets and reports the same failure
+                    log.debug("pool risk legacy write search failed for %s", runtime_id, exc_info=True)
             with self._lock:
                 live = self._summaries.get(summary_key)
                 if (
