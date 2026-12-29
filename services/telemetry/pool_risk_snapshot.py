@@ -6035,7 +6035,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     event_order: list[Any] = []
     event_acc: Optional[dict[str, Any]] = None
     if event_type == "heartbeat":
-        current[HEARTBEAT_SEEN_KEY] = event.get("event_id")
+        current[HEARTBEAT_SEEN_KEY] = _bounded_ladder_text(
+            str(event.get("event_id") or ""), _MAX_LADDER_BINDING_ID_BYTES)
     if event_type in ("runtime_state_snapshot", "heartbeat"):
         raw_account = metadata.get("account_facts")
         if isinstance(raw_account, Mapping):

@@ -5768,6 +5768,16 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 s = svc2.get_runtime_summary(rt, tenant_id="tenant-dev")
                 self.assertEqual(fresh_served["pool_risk_snapshots"][0]["drawdown_limit"], exp_limit)
                 self.assertEqual(s["pool_risk_snapshots"][0]["drawdown_limit"], exp_limit)
+                if case_name.startswith("2e_"):
+                    # The summary cannot tell the 08Z heartbeat's account read from one of held positions.
+                    self.assertEqual([r["drawdown_utilisation"] for r in s["pool_risk_snapshots"]], [None] * len(days))
+                    mp = pytest.MonkeyPatch()
+                    try:
+                        with redirect_stdout(io.StringIO()):
+                            tprs._r30_assert_refused(mp, fresh_served, s, days[-1])
+                    finally:
+                        mp.undo()
+                    continue
                 _assert_parity(fresh_served, s, days[-1], expected_verdict=exp_verdict, expected_code=exp_code)
 
         # Finding 3: 12/08 07Z policy-less idle -> 04Z idle CapitalPoolReadError.
