@@ -1164,3 +1164,58 @@ def test_ready_research_survives_late_consultation_projection(
     cached = client.get(path, headers=_auth_headers())
     _assert_owner_items(cached, review=False)
     assert _consultation_surface(cached.json())["staleness"]["last_known_at"] == new_stamp
+
+
+@pytest.mark.parametrize("slow", ["names", "research"])
+def test_names_and_research_projection_have_independent_deadlines(
+    parallel_owners_stack, monkeypatch, slow,
+):
+    from services.control_plane.bff.core.display_names import DisplayNameResolver
+
+    client, service, _, controls = parallel_owners_stack
+    path = "/bff/management/human-inbox?source_type=meeting"
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    lookups = []
+    project = meetings_client._human_input_ticket_items
+
+    def pause():
+        entered.set()
+        try:
+            assert release.wait(timeout=10)
+        finally:
+            finished.set()
+
+    def personas():
+        lookups.append(selected_tenant.get())
+        if slow == "names":
+            pause()
+        return [{"persona_id": "persona-alpha", "display_name": "Alpha Trader"}]
+
+    def tickets(*args, **kwargs):
+        if slow == "research":
+            pause()
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(meetings_client, "current_resolver", lambda: DisplayNameResolver(persona_loader=personas))
+    monkeypatch.setattr(meetings_client, "_human_input_ticket_items", tickets)
+    monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.5")
+    try:
+        response = client.get(path, headers=_auth_headers())
+        assert entered.is_set() and not finished.is_set()
+        assert len(controls["events"]) == 4 and lookups == ["tenant-a"]
+        _assert_owner_items(response, review=slow == "research", action=slow == "names")
+        owners = _meeting_surface(response)["surfaces"]
+        if slow == "research":
+            assert owners["research"]["reason"] == "read_timeout:human_input_ticket_items"
+            assert owners["consultation"]["status"] == "ok"
+            proposal, = [row for row in response.json()["data"]["items"] if row["kind"] == "meeting_proposal"]
+            assert proposal["sponsor_persona_display_name"] == "Alpha Trader"
+        else:
+            assert owners["consultation"]["reason"] == "read_timeout:project_human_inbox_meeting_items"
+            assert owners["research"]["status"] == "ok"
+    finally:
+        release.set()
+        assert finished.wait(timeout=10)
+    _force_contributor_timeout(service, monkeypatch)
+    cached = client.get(path, headers=_auth_headers())
+    _assert_owner_items(cached, review=slow == "research", action=slow == "names")
