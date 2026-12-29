@@ -4,13 +4,13 @@
   "reviewer": "Codex",
   "phase": "RC2-Management-Truth-Consistency",
   "functional_evidence_only": true,
-  "base_commit": "c4417f9d009af8ee1a2d5209b012df040d92524e",
+  "base_commit": "75bd04a87d8af0dafa09339d44c7d679fc611e27",
   "hosted": "No hosted checks run by worker. Exact-version hosted verification remains with coordinator/acceptance stage after merge and deploy.",
-  "root_cause": "Three runtime binding selection paths could select an older retired/terminal binding instead of a newer active binding for the same capital_pool_id or runtime_id. In addition, the initial fix on ef93a6c6bd accepted every same-pool runtime missing persona_id even when persona_capital_binding_id identified another persona (leaking another persona's binding, runtime_id, and critical telemetry on shared pools), and the follow-up on 1ad1956c51 only scoped unowned rows by capital_pool_id so owned and unresolved-CB candidates from other pools still competed before runtime_id deduplication, primary ranking, and runtime_ids/telemetry collection in both _persona_fleet_slim_list_payload and _build_persona_health_items_impl: (1) _runtime_for_pool returned the first matching capital_pool_id binding without excluding retired bindings; (2) _build_persona_health_items_impl built runtime_by_pool without lifecycle/recency ranking, ownership isolation, or pool scoping; (3) _persona_fleet_slim_list_payload built runtime_by_pool via a raw dict comprehension and build_cohort_row deduplicated runtimes by runtime_id before ranking, lacked unambiguous pool-only fallback, and did not scope owned/unresolved-CB candidates to the resolved capital_pool_id before dedup/ranking and telemetry collection.",
+  "root_cause": "Three runtime binding selection paths could select an older retired/terminal binding instead of a newer active binding for the same capital_pool_id or runtime_id, initial fixes leaked bindings across shared-pool owners or foreign pools, and candidate deduplication on 100f92a994 still dropped active runtime bindings identified solely by runtime_binding_id or binding_id (both accepted by RuntimePort.list_runtime_bindings in ports/persona_capital_runtime.py:824-846) because dedup only checked runtime_id or id: (1) _runtime_for_pool returned the first matching capital_pool_id binding without excluding retired bindings; (2) _build_persona_health_items_impl built runtime_by_pool without lifecycle/recency ranking, ownership isolation, or pool scoping, put runtime_binding_id into incident runtime_ids, and compared t.get('runtime_id') == runtime_id without guarding None; (3) _persona_fleet_slim_list_payload and _select_persona_candidate_runtime_bindings needed namespaced candidate dedup preserving runtime_binding_id-only and binding_id-only active rows without confusing binding IDs with runtime_id or inventing telemetry.",
   "changes": [
     {
       "path": "services/control-plane/bff/personas/service.py",
-      "summary": "Added shared lifecycle/recency selector helpers (_persona_fleet_runtime_is_retired_or_terminal, _persona_fleet_runtime_binding_rank, _select_preferred_runtime_binding, _index_preferred_runtime_bindings_by_pool) and shared ownership-and-pool resolution helpers (_persona_fleet_capital_binding_owners, _persona_fleet_capital_binding_pools, _persona_fleet_runtime_pool_id, _persona_fleet_runtime_explicit_owner, _index_runtime_bindings_by_owner_and_pool, _persona_fleet_binding_keys, _persona_fleet_pool_claimants, _select_persona_candidate_runtime_bindings). Ownership is resolved via direct persona_id, persona_capital_binding_id (treated as explicit owner marker even if unresolved), or binding_id when present in capital bindings. When a persona resolves a capital_pool_id, owned and unresolved-CB candidates are scoped to that pool (resolving runtime pool_id directly or via cb_pool_by_id) before runtime_id deduplication, primary ranking, and runtime_ids/telemetry collection; genuinely unowned pool-only bindings fall back only when the pool has no competing non-retired claimant, and missing-pool fallbacks are preserved when the persona has no resolved pool_id or no same-pool candidates exist. Reused in both _persona_fleet_slim_list_payload and _build_persona_health_items_impl; _runtime_for_pool uses _select_preferred_runtime_binding."
+      "summary": "Added shared lifecycle/recency selector helpers (_persona_fleet_runtime_is_retired_or_terminal, _persona_fleet_runtime_binding_rank, _select_preferred_runtime_binding, _index_preferred_runtime_bindings_by_pool), ownership-and-pool resolution helpers (_persona_fleet_capital_binding_owners, _persona_fleet_capital_binding_pools, _persona_fleet_runtime_pool_id, _persona_fleet_runtime_explicit_owner, _index_runtime_bindings_by_owner_and_pool, _persona_fleet_binding_keys, _persona_fleet_pool_claimants, _select_persona_candidate_runtime_bindings), and namespaced candidate dedup helper (_persona_fleet_runtime_candidate_dedup_key) mirroring RuntimePort._runtime_id so runtime_id, binding-only (runtime_binding_id/binding_id), and id-only identities are preserved without colliding. Reused in _persona_fleet_slim_list_payload and _build_persona_health_items_impl; _runtime_for_pool uses _select_preferred_runtime_binding. In _build_persona_health_items_impl, excluded runtime_binding_id from incident runtime_ids and guarded runtime_id before matching telemetry t.get('runtime_id') == runtime_id so binding-only rows (runtime_id=None) never match unrelated None-runtime telemetry."
     },
     {
       "path": "scripts/probe_management_cross_page_invariants.py",
@@ -18,38 +18,38 @@
     },
     {
       "path": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
-      "summary": "Added regression tests covering (a) same-runtime_id lineage and pool-only distinct-runtime_id retired/degraded bindings preceding newer active/healthy bindings on GET /bff/management/persona-fleet, (b) selector helpers, _runtime_for_pool, and _build_persona_health_items_impl ranking/tie-breaking/fallback semantics, (c) cross-page probe rejection of retired fleet runtime_binding for active cockpit trading personas, (d) shared-pool active binding ownership isolation (rb-A vs newer rb-B missing persona_id with persona_capital_binding_id=cb-B) in both fleet and health items, (e) shared-pool retired-A isolation from B-only critical telemetry (pnl=-500, drawdown=0.25), (f) shared-pool ambiguous unowned binding + unresolved foreign persona_capital_binding_id exclusion while preserving solo-pool unambiguous fallback, (g) multi-pool single-persona regression where pool-A (retired rb-A-old + active rb-A) and pool-B (newer active rb-B with pnl=-500, drawdown=0.25) verify _runtime_for_pool('pool-A'), persona-fleet, and _build_persona_health_items_impl all agree on pool-A/rb-A/rt-A without rt-B telemetry leakage, and (h) pre-dedup same-runtime_id cross-pool collision, unresolved-CB foreign-pool exclusion, retired-only pool-A non-crossing into active pool-B, and legitimate missing-pool fallbacks."
+      "summary": "Added regression tests covering (a) same-runtime_id lineage and pool-only distinct-runtime_id retired/degraded bindings preceding newer active/healthy bindings on GET /bff/management/persona-fleet, (b) selector helpers, _runtime_for_pool, and _build_persona_health_items_impl ranking/tie-breaking/fallback semantics, (c) cross-page probe rejection of retired fleet runtime_binding for active cockpit trading personas, (d) shared-pool active binding ownership isolation in both fleet and health items, (e) shared-pool retired-A isolation from B-only critical telemetry (pnl=-500, drawdown=0.25), (f) shared-pool ambiguous unowned binding + unresolved foreign persona_capital_binding_id exclusion while preserving solo-pool unambiguous fallback, (g) multi-pool single-persona agreement without cross-pool telemetry leakage, (h) pre-dedup same-runtime_id cross-pool collision, unresolved-CB foreign-pool exclusion, retired-only pool-A non-crossing into active pool-B, and missing-pool fallbacks, and (i) RuntimePort.list_runtime_bindings + route/health/dedup regressions for both runtime_binding_id-only and binding_id-only active bindings ensuring neither drops behind a Dec 1 retired binding nor confuses binding IDs with runtime_id or leaks/invents telemetry (incl. None-runtime telemetry trap)."
     },
     {
       "path": "docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json",
-      "summary": "Task evidence manifest recording root cause, ownership-first and pool-scoped fix, deterministic post-merge verification results, residual finding, and zero new persistent writers."
+      "summary": "Task evidence manifest recording root cause, binding-only dedup and telemetry-guard fixes, post-merge deterministic verification results, both residual base findings, and zero new persistent writers."
     }
   ],
   "verification": {
-    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py inheriting $PANTHEON_DEPENDENCY_PYTHON (/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3, Python 3.12). Post-merge tree includes origin/dev c4417f9d00 via merge commit c24ad81657.",
+    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py inheriting $PANTHEON_DEPENDENCY_PYTHON (/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3, Python 3.12.3). Post-merge tree includes origin/dev 75bd04a87d via merge commit 3e1c2e5d06.",
     "commands": [
       {
         "command": "git diff --check && python3 -m py_compile services/control-plane/bff/personas/service.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py scripts/probe_management_cross_page_invariants.py && python3 scripts/git/diff_budget.py --base origin/dev",
         "exit_code": 0,
-        "result": "py_compile OK; no whitespace errors; diff_budget exited 0"
+        "result": "py_compile OK; no whitespace errors; diff_budget exited 0 (re-checked after commit before push)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py",
         "exit_code": 0,
-        "result": "153 passed, 3 warnings in 71.26s"
+        "result": "155 passed, 3 warnings in 61.40s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page",
         "exit_code": 0,
-        "result": "9 passed, 518 deselected in 4.37s"
+        "result": "9 passed, 518 deselected in 4.01s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py",
         "exit_code": 0,
-        "result": "8 passed, 3 warnings in 55.36s"
+        "result": "8 passed, 3 warnings in 45.17s"
       }
     ],
-    "total_passed": 170,
+    "total_passed": 172,
     "total_failed": 0
   },
   "runtime_budget": {
@@ -61,8 +61,12 @@
   "manifest_sync_required": false,
   "residual_findings": [
     {
-      "location": "services/control-plane/bff/personas/service.py:12683-12691 (base c4417f9d00: 12360-12368; 1ad1956c51: 12636-12640)",
+      "location": "services/control-plane/bff/personas/service.py:12701-12709 (origin/dev 75bd04a87d: 12360-12368)",
       "summary": "Pre-existing on base: raw_metadata.get(\"runtime_id\") precedes runtime.get(\"runtime_id\"), so a stale metadata.runtime_id=rt-old can pair an active rb-new with a retired rt-old. Out of scope for this task; track separately."
+    },
+    {
+      "location": "services/control-plane/bff/personas/service.py:12453-12472 (origin/dev 75bd04a87d: 12112-12131)",
+      "summary": "Pre-existing on base: _persona_fleet_runtime_binding_id checks capital binding fields before runtime_id/id, so it can return a capital binding ID for a runtime record identified only by id (observed cb-id instead of new-id). Out of scope for this task; track separately."
     }
   ]
 }

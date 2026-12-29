@@ -34,6 +34,7 @@ from services.control_plane.bff.ports import (
     create_in_memory_read_surface_ports,
     create_read_surface_ports,
 )
+from services.control_plane.bff.ports.persona_capital_runtime import RuntimePort
 from services.control_plane.bff.ports.persona_training import PersonaTrainingDomainPort
 
 if not hasattr(personas_service, "_PERSONA_FLEET_CONTEXT_METADATA_KEYS"):
@@ -2510,3 +2511,224 @@ def test_persona_fleet_pool_scoping_pre_dedup_unresolved_cb_and_missing_pool_fal
         assert rows["persona-rt-omits-pool"]["runtime_binding_id"] == "rb-rt-omits-pool"
         assert rows["persona-rt-omits-pool"]["runtime_id"] == "rt-rt-omits-pool"
         assert health_items["persona-rt-omits-pool"]["runtime_id"] == "rt-rt-omits-pool"
+
+
+def test_runtime_candidate_dedup_key_preserves_and_namespaces_binding_identities() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: candidate dedup keys
+    mirror RuntimePort._runtime_id while namespacing runtime_id, binding-only
+    identities, and id-only records so binding IDs are never confused with
+    runtime IDs."""
+    dedup_key = personas_service._persona_fleet_runtime_candidate_dedup_key
+    keys = {
+        dedup_key({"runtime_id": "tok"}),
+        dedup_key({"runtime_binding_id": "tok"}),
+        dedup_key({"binding_id": "tok"}),
+        dedup_key({"id": "tok"}),
+    }
+    assert keys == {
+        ("runtime_id", "tok"),
+        ("binding_id", "tok"),
+        ("id", "tok"),
+    }
+    assert dedup_key({"runtime_binding_id": "rb-dup"}) == dedup_key({"binding_id": "rb-dup"})
+    assert dedup_key({"runtime_binding_id": "rb-dup"}) == ("binding_id", "rb-dup")
+    assert dedup_key({}) is None
+
+    selected = personas_service._select_persona_candidate_runtime_bindings(
+        persona_id="persona-dup",
+        pool_id="pool-dup",
+        p_binding_keys=set(),
+        runtimes_by_owner={
+            "persona-dup": [
+                {
+                    "runtime_binding_id": "rb-dup",
+                    "persona_id": "persona-dup",
+                    "capital_pool_id": "pool-dup",
+                    "status": "retired",
+                    "state": "retired",
+                    "effective_at": "2026-12-01T00:00:00Z",
+                },
+                {
+                    "binding_id": "rb-dup",
+                    "persona_id": "persona-dup",
+                    "capital_pool_id": "pool-dup",
+                    "status": "active",
+                    "state": "active",
+                    "effective_at": "2026-12-29T00:00:00Z",
+                },
+            ]
+        },
+        runtimes_by_unresolved_cb={},
+        unowned_runtimes_by_pool={},
+        pool_claimants={"pool-dup": {"persona-dup"}},
+    )
+    assert len(selected) == 1
+    assert selected[0]["status"] == "active"
+    assert selected[0]["binding_id"] == "rb-dup"
+
+
+def test_persona_fleet_and_health_preserve_binding_only_active_identities() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: active Dec 29 runtime
+    bindings identified solely by runtime_binding_id or binding_id (both
+    accepted by RuntimePort.list_runtime_bindings) win over older Dec 1 retired
+    bindings with runtime_id, without confusing binding IDs with runtime_id or
+    inventing/leaking telemetry in persona-fleet or persona health items."""
+    with tempfile.TemporaryDirectory() as td:
+        client = _fresh_client(td)
+        store = client.app.state.store
+        personas_service._persona_fleet_shared_cache_clear()
+
+        cases = [
+            {
+                "persona_id": "persona-rbid-only",
+                "name": "Runtime Binding ID Only Persona",
+                "pool_id": "pool-rbid-only",
+                "cb_id": "cb-rbid-only",
+                "old_rb": "rb-old-rbid",
+                "old_rt": "rt-old-rbid",
+                "new_key": "runtime_binding_id",
+                "new_bid": "rb-new-rbid-only",
+            },
+            {
+                "persona_id": "persona-bid-only",
+                "name": "Binding ID Only Persona",
+                "pool_id": "pool-bid-only",
+                "cb_id": "cb-bid-only",
+                "old_rb": "rb-old-bid",
+                "old_rt": "rt-old-bid",
+                "new_key": "binding_id",
+                "new_bid": "rb-new-bid-only",
+            },
+        ]
+
+        raw_rows: list[dict[str, Any]] = []
+        for case in cases:
+            _seed_shared_pool_persona(
+                store,
+                persona_id=case["persona_id"],
+                name=case["name"],
+                pool_id=case["pool_id"],
+                capital_binding_id=case["cb_id"],
+            )
+            raw_rows.append({
+                "id": case["old_rb"],
+                "binding_id": case["old_rb"],
+                "runtime_binding_id": case["old_rb"],
+                "runtime_id": case["old_rt"],
+                "persona_id": case["persona_id"],
+                "capital_pool_id": case["pool_id"],
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "retired",
+                "state": "retired",
+                "effective_at": "2026-12-01T00:00:00Z",
+                "retired_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            })
+            raw_rows.append({
+                case["new_key"]: case["new_bid"],
+                "persona_id": case["persona_id"],
+                "capital_pool_id": case["pool_id"],
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            })
+
+        accepted = RuntimePort(runtime_bindings_provider=lambda: raw_rows).list_runtime_bindings()
+        assert len(accepted) == 4
+        existing = list((store.data.get("runtime_bindings") or {}).values())
+        store.data["runtime_bindings"] = [*accepted, *existing]
+
+        for case in cases:
+            _seed_telemetry_summary(
+                store,
+                case["old_rt"],
+                {
+                    "runtime_id": case["old_rt"],
+                    "binding_id": case["old_rb"],
+                    "runtime_binding_id": case["old_rb"],
+                    "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                    "deployment_stage": "paper",
+                    "collected_at": "2026-12-10T00:00:00Z",
+                    "pnl": -500.0,
+                    "drawdown": 0.25,
+                },
+            )
+            _seed_telemetry_summary(
+                store,
+                case["new_bid"],
+                {
+                    "runtime_id": case["new_bid"],
+                    "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                    "deployment_stage": "paper",
+                    "collected_at": "2026-12-29T00:00:00Z",
+                    "pnl": 999.0,
+                    "drawdown": 0.0,
+                },
+            )
+        _seed_telemetry_summary(
+            store,
+            "none-runtime-trap",
+            {
+                "persona_id": "persona-unrelated-none-rt",
+                "runtime_id": None,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-29T00:00:00Z",
+                "pnl": -777.0,
+                "drawdown": 0.35,
+            },
+        )
+
+        token = personas_service._current_persona_service.set(client.app.state.service)
+        try:
+            selected_by_pool = {
+                case["pool_id"]: personas_service._runtime_for_pool(case["pool_id"])
+                for case in cases
+            }
+            health_items = {
+                item["persona_id"]: item
+                for item in personas_service._build_persona_health_items_impl("2026-12-29T12:00:00Z")
+            }
+        finally:
+            personas_service._current_persona_service.reset(token)
+
+        resp = client.get(
+            "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=20",
+            headers=OPERATOR_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+        rows = {item["persona_id"]: item for item in resp.json()["data"]["items"]}
+
+        for case in cases:
+            pool_rt = selected_by_pool[case["pool_id"]]
+            assert pool_rt is not None
+            assert pool_rt["status"] == "active"
+            assert pool_rt[case["new_key"]] == case["new_bid"]
+
+            row = rows[case["persona_id"]]
+            assert row["runtime_binding_id"] == case["new_bid"]
+            assert row["runtime_binding"]["id"] == case["new_bid"]
+            assert row["runtime_binding"]["state"] == "active"
+            assert row["runtime_id"] is None
+            assert row["runtime_binding"]["runtime_id"] is None
+            assert row["status"] == "healthy"
+            assert row["health"] == "healthy"
+            assert row["has_trading_telemetry"] is False
+            assert row["performance_summary"]["telemetry_runtime_count"] == 0
+            assert row["performance_summary"]["pnl"] is None
+            assert "runtime_status_attention" not in row["runtime_health"]["reasons"]
+            assert "drawdown_threshold" not in row["runtime_health"]["reasons"]
+
+            health_item = health_items[case["persona_id"]]
+            assert health_item["runtime_id"] is None
+            assert health_item["has_trading_telemetry"] is False
+            assert health_item["metrics"]["pnl"] == 0.0
+            assert health_item["drill_down"]["kind"] == "persona"

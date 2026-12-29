@@ -11965,6 +11965,24 @@ def _persona_fleet_pool_claimants(
     return pool_claimants
 
 
+def _persona_fleet_runtime_candidate_dedup_key(
+    runtime: Mapping[str, Any],
+) -> Optional[Tuple[str, str]]:
+    runtime_id = str(runtime.get("runtime_id") or "").strip()
+    if runtime_id:
+        return ("runtime_id", runtime_id)
+    runtime_binding_id = str(runtime.get("runtime_binding_id") or "").strip()
+    if runtime_binding_id:
+        return ("binding_id", runtime_binding_id)
+    binding_id = str(runtime.get("binding_id") or "").strip()
+    if binding_id:
+        return ("binding_id", binding_id)
+    record_id = str(runtime.get("id") or "").strip()
+    if record_id:
+        return ("id", record_id)
+    return None
+
+
 def _select_persona_candidate_runtime_bindings(
     *,
     persona_id: str,
@@ -11998,21 +12016,21 @@ def _select_persona_candidate_runtime_bindings(
         candidate_list = same_pool_candidates or missing_pool_candidates
     else:
         candidate_list = owned_candidates
-    candidates_by_rid: Dict[str, Dict[str, Any]] = {}
+    candidates_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for r in candidate_list:
         if not isinstance(r, dict):
             continue
-        r_id = str(r.get("runtime_id") or r.get("id") or "").strip()
-        if not r_id:
+        dedup_key = _persona_fleet_runtime_candidate_dedup_key(r)
+        if dedup_key is None:
             continue
-        existing = candidates_by_rid.get(r_id)
+        existing = candidates_by_key.get(dedup_key)
         if (
             existing is None
             or _persona_fleet_runtime_binding_rank(r)
             < _persona_fleet_runtime_binding_rank(existing)
         ):
-            candidates_by_rid[r_id] = r
-    return list(candidates_by_rid.values())
+            candidates_by_key[dedup_key] = r
+    return list(candidates_by_key.values())
 
 
 # --- _persona_fleet_count_by ---
@@ -19231,7 +19249,7 @@ def _build_persona_health_items_impl(
         capital_pool_ids = {str(pool_id or "").strip()}
         capital_pool_ids.discard("")
         runtime_ids = {
-            str(runtime.get("runtime_id") or runtime.get("runtime_binding_id") or runtime.get("id") or "").strip()
+            str(runtime.get("runtime_id") or runtime.get("id") or "").strip()
         }
         runtime_ids.discard("")
         active_incidents = _persona_fleet_active_incidents_for_row(
@@ -19256,7 +19274,8 @@ def _build_persona_health_items_impl(
 
         telemetry_summaries = [
             t for t in all_telemetry
-            if t.get("persona_id") == persona_id or t.get("runtime_id") == runtime_id
+            if t.get("persona_id") == persona_id
+            or (runtime_id and t.get("runtime_id") == runtime_id)
         ]
         telemetry_rollup = _management_telemetry_rollup(telemetry_summaries)
         telemetry_sharpe_values = [
