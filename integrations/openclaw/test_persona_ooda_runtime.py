@@ -845,35 +845,96 @@ def test_brokered_prompt_budget_headroom_regression_four_returns_keep_nonempty_t
 
 
 def test_brokered_prompt_includes_tool_experience_guidance_only_when_present_and_preserves_budget():
-    persona = {"persona_id": "persona-crypto", "mandate": "trend following"}
-    without_exp = rt.build_brokered_cycle_prompt(persona, {"pool": {"digest": "d-1"}})
-    assert "Tool experience:" not in without_exp
-    assert len(without_exp.encode("utf-8")) <= 6000
+    from services.persona import persona_cycle_controller as cc
 
-    with_exp = rt.build_brokered_cycle_prompt(
-        persona,
-        {
-            "pool": {"digest": "d-1"},
-            "tool_experiences": [
-                {
-                    "canonical_ref": "persona_memory:pmem-123",
-                    "tool_id": "research.statsmodels.ols",
-                    "tool_version": "1.0.0",
-                    "profile_revision": "rev-1",
-                    "outcome": "hurt",
-                    "reread_capability_snapshot_required": True,
-                    "drift_reasons": ["tool_version_changed"],
-                    "source_refs": ["work:w-1"],
-                    "summary": "OLS timed out on TW daily dataset.",
-                }
-            ],
-        },
-    )
-    assert "Tool experience:" in with_exp
-    assert "reread_capability_snapshot_required=true" in with_exp
-    assert "tool_experience_disposition" in with_exp
-    assert "persona_memory:pmem-123" in with_exp
-    assert len(with_exp.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET
+    persona = {"persona_id": "persona-crypto", "mandate": "trend following"}
+    obs_without = {"pool": {"digest": "d-1"}}
+    case_file = {
+        "case_file_id": "cf-exp-1",
+        "digest": "dig-exp-1",
+        "groups": {"facts": {"status": "ok", "items": [{"item_id": "facts:pool:1", "kind": "pool"}]}},
+    }
+    draft = cc.CaseFileTurnOutput(proposals=[cc.CaseFileProposal(
+        kind="no_action", reason="Wait", evidence_refs=[], case_file_item_ids=["facts:pool:1"])])
+
+    without_variants = {
+        "brokered_raw": rt.build_brokered_cycle_prompt(persona, obs_without, projected=False),
+        "brokered_proj": rt.build_brokered_cycle_prompt(persona, obs_without, projected=True),
+        "case_raw": cc._render_case_file_prompt(persona, obs_without, case_file, projected=False),
+        "case_proj": cc._render_case_file_prompt(persona, obs_without, case_file, projected=True),
+        "rev_raw": cc.build_proposal_case_prompt(persona, obs_without, case_file, draft, {0: case_file}),
+        "rev_proj": (
+            cc._render_case_file_prompt(persona, obs_without, case_file, projected=True)
+            + cc._revision_prompt_suffix(draft, {"0": case_file}, projected=True, has_tool_experiences=False)
+        ),
+    }
+    for name, text in without_variants.items():
+        assert "Tool experience:" not in text, name
+        assert "Observe.tool_experiences canonical_ref" not in text, name
+    assert len(without_variants["brokered_raw"].encode("utf-8")) <= 6000
+    assert len(without_variants["brokered_proj"].encode("utf-8")) <= 6000
+
+    obs_with = {
+        "pool": {"digest": "d-1"},
+        "tool_experiences": [
+            {
+                "canonical_ref": "persona_memory:pmem-123",
+                "tool_id": "research.statsmodels.ols",
+                "tool_version": "1.0.0",
+                "profile_revision": "rev-1",
+                "outcome": "hurt",
+                "reread_capability_snapshot_required": True,
+                "drift_reasons": ["tool_version_changed"],
+                "source_refs": ["work:w-1"],
+                "summary": "OLS timed out on TW daily dataset.",
+            }
+        ],
+    }
+    with_variants = {
+        "brokered_raw": rt.build_brokered_cycle_prompt(persona, obs_with, projected=False),
+        "brokered_proj": rt.build_brokered_cycle_prompt(persona, obs_with, projected=True),
+        "case_raw": cc._render_case_file_prompt(persona, obs_with, case_file, projected=False),
+        "case_proj": cc._render_case_file_prompt(persona, obs_with, case_file, projected=True),
+        "rev_raw": cc.build_proposal_case_prompt(persona, obs_with, case_file, draft, {0: case_file}),
+        "rev_proj": (
+            cc._render_case_file_prompt(persona, obs_with, case_file, projected=True)
+            + cc._revision_prompt_suffix(draft, {"0": case_file}, projected=True, has_tool_experiences=True)
+        ),
+    }
+    for name, text in with_variants.items():
+        assert "Tool experience:" in text, name
+        assert "reread_capability_snapshot_required=true" in text, name
+        assert "tool_experience_disposition" in text, name
+        assert "only shown Observe.tool_experiences canonical_ref" in text, name
+        assert "never source_refs or raw memory_id" in text, name
+        assert "omit from consult_request" in text, name
+        assert "persona_memory:pmem-123" in text, name
+        assert len(text.encode("utf-8")) <= rt.TURN_INPUT_BYTES_BUDGET, name
+
+    for name in ("case_raw", "case_proj", "rev_raw", "rev_proj"):
+        assert "Shown Observe.tool_experiences canonical_ref values are also citable (never source_refs or raw memory_id)." in with_variants[name], name
+    for name in ("rev_raw", "rev_proj"):
+        assert with_variants[name].count("Shown Observe.tool_experiences canonical_ref values are also citable") == 2, name
+
+    # When budget cutting drops all tool_experiences, guidance drops automatically.
+    oversized_obs = {
+        "pool": {"digest": "d-1"},
+        "tool_experiences": [
+            {
+                "canonical_ref": f"persona_memory:pmem-big-{i}",
+                "memory_id": f"pmem-big-{i}",
+                "tool_id": "persona_memory_recall",
+                "summary": "x" * 70000,
+            }
+            for i in range(2)
+        ],
+    }
+    cuts = {}
+    budgeted = cc._build_budgeted_case_prompt(persona, oversized_obs, case_file, advisory_cuts=cuts)
+    assert cuts.get("tool_experiences", {}).get("removed") == 2
+    assert "Tool experience:" not in budgeted
+    assert "Observe.tool_experiences canonical_ref" not in budgeted
+    assert len(budgeted.encode("utf-8")) <= rt.TURN_INPUT_BYTES_BUDGET
 
 
 def test_r1_brokered_prompt_mentions_read_action_evidence_segment_within_budget():
