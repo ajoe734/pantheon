@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
 # ``keyed_receipts`` is persisted inside the run receipt line (at most 16 KiB). Entries are added only while the
 # compacted storage_refs stays under this size (the rest of the line is left for evidence_refs and run fields),
-# and never more than KEYED_RECEIPTS_MAX; the others are counted by status only.
+# and never more than KEYED_RECEIPTS_MAX; the others are counted by status only, when the counts themselves fit.
 KEYED_RECEIPTS_MAX = 16
 KEYED_STORAGE_REFS_MAX_BYTES = 12 * 1024
 _KEYED_PROVEN = ("written", "unchanged")
@@ -319,7 +319,8 @@ class MarketDataStorageManifest:
         kept = min(len(ordered), KEYED_RECEIPTS_MAX)
         while kept and size(fields(kept)) > room:
             kept -= 1
-        return fields(kept)
+        out = fields(kept)
+        return out if size(out) <= room else {}  # not even the counts fit: add nothing, so nothing is proven
 
     def to_dict(self) -> dict[str, Any]:
         unchanged = {"unchanged_company_profile_venues": list(self.unchanged_company_profile_venues)} \

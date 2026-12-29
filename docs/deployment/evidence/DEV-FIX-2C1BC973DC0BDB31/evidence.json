@@ -20,7 +20,7 @@
     ],
     "consumer_rule": "Require an entry with the expected dataset, partition and this run's ingest_run_id, status written or unchanged, and run_key_count equal to the expected identity count. No entry is no proof. stored_row_count is the whole committed partition and may include earlier runs.",
     "field_meaning": "stored_row_count, generation and content_digest come from KeyedDatasetStore.write_records partition_refs. run_key_count is the number of distinct store keys of this run's rows in a partition the store answered written or unchanged for, united over every write call of the run that reached that partition; the latest ref is kept.",
-    "bound": "At most 16 entries per run and only while the compacted storage_refs stays within 12288 serialized bytes (ASCII escaped, as the journal writes it). Failures first, then newest partitions; the rest, possibly all, appear only as keyed_receipts_omitted {status: count} and are not proof. A run that raises (keyed_only refusal or error) returns no manifest; rows without a key are then visible in the writer counter rejected_no_key.",
+    "bound": "At most 16 entries per run and only while the compacted storage_refs stays within 12288 serialized bytes (ASCII escaped, as the journal writes it). Failures first, then newest partitions; the rest, possibly all, are counted in keyed_receipts_omitted {status: count} and are not proof. When not even the counts fit, neither field is present; no entry is no proof. A run that raises (keyed_only refusal or error) returns no manifest; rows without a key are then visible in the writer counter rejected_no_key.",
     "run_files_mode": "no keyed_receipts",
     "sample_written": {
       "dataset": "taifex_ssf_contracts",
@@ -90,7 +90,7 @@
         "cadence": "existing ingest runs; only the final receipt line of a run carries storage_refs (the processing line has none). Collector definition cadences: news 2 x hourly, social 3 x 6-hourly and 2 x daily, other keyed datasets daily",
         "hosted_count_and_bytes": "not measured on hosted; offline one written entry is about 260 B, one failure entry about 135 B",
         "growth_per_day": "Estimate from definition cadences, not hosted: news 48 runs x 3 entries, social 14 x 3, about 15 daily runs x 2 = about 216 entries, about 56 KB per day. Upper estimate with every one of about 77 runs at 16 entries: about 0.35 MB per day, about 10 MB over 30 days of retention.",
-        "cap": "per line: at most 16 entries (about 4.3 KB) and never growing storage_refs past 12288 B; above that only keyed_receipts_omitted counts (about 40 to 100 B). Line bound 16384 B unchanged.",
+        "cap": "per line: at most 16 entries (about 4.3 KB) and never growing storage_refs past 12288 B; when no entry fits, only keyed_receipts_omitted counts (about 40 to 100 B), and only if they fit too; otherwise neither keyed field is added and the run has no proof. The keyed fields never take storage_refs past 12288 B. Line bound 16384 B unchanged.",
         "cleanup": "existing receipt retention and in-service compaction",
         "bound_proof": "test_receipt_journal_line_stays_within_budget"
       }
@@ -106,7 +106,7 @@
     "SSF partitions still exceed 100000 B at a larger scope with this fixture (500 rows = 85222 B; 650 rows = 123348 B, refused and reported). snapshot lists repeated on every row drive the growth.",
     "Partitions already written keep body and raw_row on rows whose content does not change.",
     "keyed_only with a preserved partition still completes the run while storing nothing for it; the receipt now says preserved.",
-    "The 12288 B bound leaves 4096 B for evidence_refs and run fields. A receipt whose other content already exceeds that can still pass 16384 B; the keyed fields then add only the omitted counts. Bounding the whole line would need scheduler.py, outside this task's artifacts.",
+    "The 12288 B bound leaves 4096 B for evidence_refs and run fields. A receipt whose other content already exceeds that can still pass 16384 B; the keyed fields then add nothing, not even omitted counts, so failed entries of such a run are not visible in the receipt either. Bounding the whole line would need scheduler.py, outside this task's artifacts.",
     "A run over many dates whose refs stay inline (the keyed_only survivorship datasets) can keep no keyed entry; a consumer then has no proof for that run."
   ],
   "review_round_1": {
@@ -117,5 +117,11 @@
       "Rows without a key give a no_key entry and count also when the call is refused or raises; strict mode still raises.",
       "raw_row is dropped only when its JSON text equals the restorable form (true, 1 and 1.0 stay distinct)."
     ]
+  },
+  "review_round_2": {
+    "reviewed_head": "6ab9b6b39e3a857e3ec34fafcc403d19c6f634a7",
+    "finding": "keyed_receipts_omitted was added without a size check once no entry fitted.",
+    "fix": "The omitted counts go through the same size check; when they do not fit, no keyed field is added.",
+    "offline_measurement": "dual mode, tw_market_status_capture, 35 dates, empty evidence_refs, relative store root. Before: 53 characters took compact storage_refs from 12265 to 12305 B; 160 characters gave a journal line of 16394 B. After: see test_omitted_counts_are_not_added_when_they_do_not_fit (both lengths)."
   }
 }

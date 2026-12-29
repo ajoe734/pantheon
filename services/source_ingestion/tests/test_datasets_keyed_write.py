@@ -787,8 +787,33 @@ def test_receipt_journal_line_stays_within_budget(tmp_path, monkeypatch, dataset
     assert len(line) <= RECEIPT_LINE_BUDGET_BYTES
     stored = json.loads(line)["payload"]["storage_refs"]
     status = "error" if error else "written"
-    assert len(stored.get("keyed_receipts", [])) + stored.get("keyed_receipts_omitted", {}).get(status, 0) == days
+    counted = len(stored.get("keyed_receipts", [])) + stored.get("keyed_receipts_omitted", {}).get(status, 0)
+    # The store path is part of the refs: with a long tmp_path not even the counts fit, and nothing is added.
+    assert counted in (0, days)
     assert error is None or ("無法" not in json.dumps(stored, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("root_length", [53, 160])
+def test_omitted_counts_are_not_added_when_they_do_not_fit(tmp_path, monkeypatch, root_length):
+    from services.source_ingestion.market_data_storage import KEYED_STORAGE_REFS_MAX_BYTES
+    from services.source_ingestion.scheduler import (
+        RECEIPT_LINE_BUDGET_BYTES, IngestReceipt, JsonlIngestScheduleStore, compact_receipt_storage_refs)
+
+    monkeypatch.chdir(tmp_path)  # a relative root of fixed length: the sizes do not depend on tmp_path
+    records = [_dated("tw_market_status_capture", i, f"2026-{9 + i // 28:02d}-{i % 28 + 1:02d}") for i in range(35)]
+    writer = MarketDataStorageWriter(Path("m" * root_length))
+    manifest = writer.write_run(result=_result(records), connector=_connector()).to_dict()
+    assert "keyed_receipts" not in manifest and "keyed_receipts_omitted" not in manifest
+    compact = compact_receipt_storage_refs(manifest)[0]
+    size = len(json.dumps(compact, sort_keys=True, separators=(",", ":")))
+    # 53: the refs fit on their own and stay within the bound. 160: they are over it already and are not grown.
+    assert (size <= KEYED_STORAGE_REFS_MAX_BYTES) == (root_length == 53)
+    journal = tmp_path / "ingest_schedule.jsonl"
+    JsonlIngestScheduleStore(journal).upsert_receipt(IngestReceipt(
+        ingest_run_id="run-1", connector_id="c1", status="completed", trigger_type="scheduled", trace_id="t",
+        started_at="2026-12-29T00:00:00Z", finished_at="2026-12-29T00:00:01Z", raw_count=35, normalized_count=35,
+        rejected_count=0, watermark=None, source_timestamp=None, storage_refs=manifest))
+    assert len(journal.read_bytes()) <= RECEIPT_LINE_BUDGET_BYTES
 
 
 @pytest.mark.parametrize("mode", ["dual", "keyed_only"])
