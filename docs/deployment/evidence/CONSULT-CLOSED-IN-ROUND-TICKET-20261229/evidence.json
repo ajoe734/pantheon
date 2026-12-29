@@ -27,6 +27,19 @@
       "finding": "Coordinator reported probe:cockpit-roster-under-concurrent-reads as the sole failure on Root 52513352578. The official same-version read-only rerun at 13:34Z passed 5+2. Original verdict retained. No cockpit changes."
     }
   ],
+  "review_resubmission": {
+    "previous_head": "666945b73debb8d54f0fc1df602b1db6f7b042ba",
+    "previous_ci": "https://github.com/ajoe734/pantheon/actions/runs/52558439688/attempts/2",
+    "previous_result": "Job 162619806434 failed on a single 600s timeout. The existing retry 162641879165 passed all 335 files, including 297 tests in scripts/test_dev_tw_market_refresh.py in 451.2s. Service suites 162648408702 and status publication 162648583225 succeeded. These results apply only to the previous head.",
+    "residual": "The market refresh file has the same blob e4c03dd64b6f54b6c3c4d38327c0036cea651881 on both branches. PR #9453 tracks the timeout. No manual rerun or test changes during resubmission.",
+    "dev": "8af40b8681799c5d31a189bd8329ba826dee5861",
+    "tested_merge": "72ea57179583b70ee40bff782c056abba8cc8404",
+    "verification": "The base refresh brought in #9500 and #9501. All ten task files matched the previous head before this evidence update. Repeated the validation batches below using the same interpreter provisioning and disposable PG16 setup.",
+    "validation_batch_numbers_one_based": [1, 4, 5, 6],
+    "passed_per_batch": [9, 7, 423, 573],
+    "exit_codes": [0, 0, 0, 0],
+    "passed": 1012
+  },
   "validation": {
     "base": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
     "code_and_tests": "414ae89acd547c7124f2aaaaa05013502f24ed04",
