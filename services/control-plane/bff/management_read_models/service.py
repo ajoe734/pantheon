@@ -2359,6 +2359,9 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     if ledger_perf["has_valued_sample"]:
         if metrics.get("pnl") is None and ledger_perf["pnl"] is not None:
             metrics["pnl"] = ledger_perf["pnl"]
+            # The valuation history supplied it: no longer "not observed".
+            if reasons.get("pnl") == "not_observed":
+                del reasons["pnl"]
         if not ctx.get("pnl_at") and ledger_perf["as_of"]:
             ctx["pnl_at"] = ledger_perf["as_of"]
         if not ctx.get("pnl_period_start_at") and ledger_perf["period_start_at"]:

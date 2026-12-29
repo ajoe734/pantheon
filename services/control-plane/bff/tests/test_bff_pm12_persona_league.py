@@ -1955,11 +1955,23 @@ def _close_ranking(store, tmp_path):
     return response.json()["data"]
 
 
-def test_close_pause_satisfies_unchanged_pnl_and_ranking_evidence_checks(tmp_path):
+def _close_history_only(store, *names):
+    """Owner shape where only the valuation history carries the ledger sample."""
+    for name in names:
+        summary = store.summaries[f"rt-{name}"]
+        for key in ("pnl", "pnl_at", "pnl_period_start_at", "pnl_currency", "pnl_definition",
+                    "cash", "portfolio_value"):
+            summary.pop(key, None)
+        assert summary["quarter_equity_observations"] and summary["ledger_book"]
+
+
+@pytest.mark.parametrize("history_only", [(), ("close-b", "close-c")], ids=["scalars", "history_only"])
+def test_close_pause_satisfies_unchanged_pnl_and_ranking_evidence_checks(tmp_path, history_only):
     from scripts import probe_management_cross_page_invariants as probe
     from services.control_plane.bff.test_bff_pm12_portfolio_book_contract import _build_pm12_app
 
     store = _ClosePauseStore()
+    _close_history_only(store, *history_only)
     pulse = _close_pulse(store)
     ranking = _close_ranking(store, tmp_path)
     routes = TestClient(_build_pm12_app(store))
@@ -2002,6 +2014,11 @@ def _close_set(key, value):
     return apply
 
 
+def _close_refused_history_only(store):
+    _close_history_only(store, "close-a")
+    store.summaries["rt-close-a"]["ledger_book"]["refusal"] = "ledger_book_revision_mismatch"
+
+
 def _close_admission(**changes):
     def apply(store):
         store.runtime_bindings[0]["metadata"]["session_admission"].update(changes)
@@ -2022,9 +2039,10 @@ def _close_admission(**changes):
     lambda store: store.summaries["rt-close-a"].update(binding_id="rb-elsewhere", runtime_binding_id="rb-elsewhere"),
     lambda store: store.summaries.pop("rt-close-a"),
     _close_set("pnl_currency", "USD"),
+    _close_refused_history_only,
 ], ids=["open_book", "no_book", "unknown_positions", "unpublished_book", "unreconciled_pnl",
         "other_definition", "operator_pause", "resumed", "active_but_stale",
-        "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency"])
+        "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency", "refused_history_only"])
 def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
     store = _ClosePauseStore()
     break_one(store)
