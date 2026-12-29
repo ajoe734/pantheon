@@ -8742,19 +8742,27 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             "repository": repo,
             "head_repository": repo,
             "pull_requests": [
-                {"number": 44, "head": {"sha": APPROVED_HEAD}, "base": {"ref": "dev"}}
+                {
+                    "number": 44,
+                    "head": {"sha": APPROVED_HEAD, "ref": self.BRANCH},
+                    "base": {"ref": "dev"},
+                }
             ],
             **changes,
         }
 
-    @staticmethod
-    def _jobs(**conclusions: str) -> list[dict[str, Any]]:
+    @classmethod
+    def _jobs(cls, **conclusions: str) -> list[dict[str, Any]]:
         results = {
             "Pin dispatch merge base": "success",
             "Smoke acceptance": "success",
             "Test sweep (shard 1)": "failure",
             "Service suites": "failure",
             **conclusions,
+        }
+        steps = {
+            "Pin dispatch merge base": "Validate PR and pin merge base",
+            "Service suites": "Require every leg to succeed",
         }
         return [
             {
@@ -8763,6 +8771,14 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 "status": "completed",
                 "conclusion": conclusion,
                 "head_sha": APPROVED_HEAD,
+                "run_id": cls.RUN_ID,
+                "run_attempt": 1,
+                "steps": [
+                    {
+                        "name": steps.get(name, "Prepare merged PR tree"),
+                        "conclusion": "success",
+                    }
+                ],
             }
             for index, (name, conclusion) in enumerate(results.items())
         ]
@@ -8873,6 +8889,17 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
         def after(**changes: Any) -> dict[str, Any]:
             return {"runs": [self._run(), self._run(**newer, **changes)]}
 
+        def job(name: str, **changes: Any) -> dict[str, Any]:
+            return {
+                "jobs": [
+                    {**j, **changes} if j["name"] == name else j for j in self._jobs()
+                ]
+            }
+
+        def step(name: str, conclusion: str) -> dict[str, Any]:
+            steps = next(j for j in self._jobs() if j["name"] == name)["steps"]
+            return job(name, steps=[{**steps[0], "conclusion": conclusion}])
+
         cases = {
             "missing run": {"runs": []},
             "other head": one(head_sha=other),
@@ -8880,6 +8907,27 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             "other head title": one(display_title=f"Branch CI Gate PR#44 {other}"),
             "other PR binding": one(pull_requests=[{**bound, "number": 45}]),
             "no PR binding": one(pull_requests=[]),
+            "contradicting PR branch": one(
+                pull_requests=[
+                    {**bound, "head": {**bound["head"], "ref": "task/OTHER"}}
+                ]
+            ),
+            "other PR base": one(pull_requests=[{**bound, "base": {"ref": "master"}}]),
+            "jobs of an earlier attempt": one(run_attempt=2),
+            "job of other run": job("Service suites", run_id=self.RUN_ID + 1),
+            "job still running": job(
+                "Smoke acceptance", status="in_progress", conclusion=None
+            ),
+            "duplicate required job": {
+                "jobs": self._jobs()
+                + [{**self._jobs()[-1], "id": 1, "conclusion": "success"}]
+            },
+            "pin step skipped": step("Pin dispatch merge base", "skipped"),
+            "leg tree not prepared": step("Test sweep (shard 1)", "failure"),
+            "leg without steps": job("Test sweep (shard 1)", steps=[]),
+            "aggregate without failed leg": {
+                "jobs": self._jobs(**{"Test sweep (shard 1)": "success"})
+            },
             "two PR bindings": one(pull_requests=[bound, {**bound, "number": 45}]),
             "other repository": one(repository=foreign),
             "fork head": one(head_repository=foreign),
@@ -8931,6 +8979,33 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             self.assertEqual(self._requests(Path(tmp)), [])
         self.assertEqual(result.action, "waiting")
         self.assertIn("state is unknown", result.detail)
+
+    def test_superseded_running_check_is_not_returned(self) -> None:
+        pr = self._pr()
+        for start, state in (("03:00", "IN_PROGRESS"), ("04:00", "COMPLETED")):
+            pr["statusCheckRollup"].append(
+                {
+                    "__typename": "CheckRun",
+                    "workflowName": "PR Fast CI",
+                    "name": "Commit trailers",
+                    "status": state,
+                    "conclusion": "SUCCESS" if state == "COMPLETED" else "",
+                    "startedAt": f"2026-12-27T{start}:00Z",
+                    "detailsUrl": "https://github.com/x/y/actions/runs/7/job/1",
+                }
+            )
+        pr["statusCheckRollup"] = [
+            item
+            for item in pr["statusCheckRollup"]
+            if "__typename" in item or item.get("name") != "Commit trailers"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(pr=pr)
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "waiting", result.detail)
+            self.assertEqual(self._requests(Path(tmp)), [])
+        self.assertEqual(self._actions_queries(runner), [])
+        self._assert_no_write(runner)
 
     def test_reported_unfinished_check_spends_no_query(self) -> None:
         for name in ("Service suites (misc)", "Service suites"):

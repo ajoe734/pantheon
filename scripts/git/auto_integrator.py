@@ -1890,6 +1890,18 @@ GATE_REDISPATCH_MIN_INTERVAL_SECONDS = 10 * 60
 FULL_CI_WORKFLOW_FILE = "branch-ci.yml"
 FULL_CI_WORKFLOW_NAME = "Branch CI Gate"
 FULL_CI_MERGE_PIN_JOB = "Pin dispatch merge base"
+FULL_CI_MERGE_PIN_STEP = "Validate PR and pin merge base"
+FULL_CI_MERGE_TREE_STEP = "Prepare merged PR tree"
+# The required aggregate job never prepares a tree; its failed legs must.
+FULL_CI_AGGREGATE_JOB = "Service suites"
+FULL_CI_AGGREGATE_LEG_PREFIXES = (
+    "Service suites (",
+    "Test sweep (",
+    "Test inventory guard",
+    "Python packaging provision",
+    "Research suite",
+    "Persona Owner Contract / ",
+)
 FULL_CI_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})
 
 
@@ -1900,6 +1912,9 @@ def missing_required_only(
 
     if checks.state != "pending" or not isinstance(rollup, list):
         return ()
+    # Also reads entries that a newer same-name run superseded.
+    if incomplete_rollup_checks(rollup):
+        return ()
     present = {check_name(item) for item in rollup if isinstance(item, Mapping)}
     missing = tuple(
         context
@@ -1908,6 +1923,12 @@ def missing_required_only(
         and context != github_review_bridge.CANONICAL_REVIEW_CONTEXT
     )
     return missing if set(checks.pending) <= set(missing) else ()
+
+
+def _job_step_succeeded(job: Mapping[str, Any], name: str) -> bool:
+    return [
+        step["conclusion"] for step in job["steps"] if step["name"] == name
+    ] == ["success"]
 
 
 def confirmed_full_ci_failure(
@@ -1949,9 +1970,7 @@ def confirmed_full_ci_failure(
             return None, "the latest run cannot be determined"
         run = runs[started.index(max(started))]
         slug = repository.casefold()
-        bound_prs = [
-            item for item in run["pull_requests"] if item["base"]["ref"] == base
-        ]
+        bound_prs = run["pull_requests"]
         if not (
             run["event"] == "workflow_dispatch"
             and run["path"].split("@")[0]
@@ -1965,6 +1984,8 @@ def confirmed_full_ci_failure(
             and len(bound_prs) == 1
             and bound_prs[0]["number"] == pr_number
             and bound_prs[0]["head"]["sha"] == head_sha
+            and bound_prs[0]["head"]["ref"] == head_branch
+            and bound_prs[0]["base"]["ref"] == base
         ):
             return None, "the latest run is not uniquely bound to this PR head"
         if run["conclusion"] not in FULL_CI_FAILED_CONCLUSIONS:
@@ -1981,18 +2002,41 @@ def confirmed_full_ci_failure(
         jobs = payload["jobs"]
         if payload["total_count"] != len(jobs):
             return None, "job list is truncated"
-        jobs = [job for job in jobs if job["head_sha"] == head_sha]
-        # Without this job the run never proved which merge tree it tested.
-        if [
-            job["conclusion"] for job in jobs if job["name"] == FULL_CI_MERGE_PIN_JOB
-        ] != ["success"]:
+        if any(
+            (job["run_id"], job["run_attempt"], job["head_sha"])
+            != (run["id"], attempt, head_sha)
+            for job in jobs
+        ):
+            return None, "a job belongs to another run, attempt or head"
+        if any(job["status"] != "completed" for job in jobs):
+            return None, "a job of the latest run is not completed"
+        by_name = {job["name"]: job for job in jobs}
+        if len(by_name) != len(jobs):
+            return None, "job names are not unique"
+        pin = by_name.get(FULL_CI_MERGE_PIN_JOB)
+        # Without this proof the run never established which tree it tested.
+        if not (
+            pin
+            and pin["conclusion"] == "success"
+            and _job_step_succeeded(pin, FULL_CI_MERGE_PIN_STEP)
+        ):
             return None, "the merge tree under test is not proven"
         failed = [
-            job
-            for job in jobs
-            if job["status"] == "completed"
-            and job["conclusion"] in FULL_CI_FAILED_CONCLUSIONS
+            job for job in jobs if job["conclusion"] in FULL_CI_FAILED_CONCLUSIONS
         ]
+        legs = [
+            job
+            for job in failed
+            if job["name"].startswith(FULL_CI_AGGREGATE_LEG_PREFIXES)
+        ]
+        for job in failed:
+            if job["name"] not in missing:
+                continue
+            tested = legs if job["name"] == FULL_CI_AGGREGATE_JOB else [job]
+            if not tested or not all(
+                _job_step_succeeded(item, FULL_CI_MERGE_TREE_STEP) for item in tested
+            ):
+                return None, f"{job['name']} failed without a proven merge tree"
         required = [job for job in failed if job["name"] in missing]
         if not required:
             return None, "no missing required job failed"
@@ -4921,6 +4965,10 @@ def _integrate_candidate_body(
                     not execute,
                     runner.commands[:],
                 )
+            # A failed query is not an observation: an unchanged cache hit
+            # would otherwise never ask again.
+            if reason.startswith("state is unknown") and observation_cache is not None:
+                observation_cache.evict_task(candidate)
             detail += f" Unreported {', '.join(missing)}; full CI: {reason}."
         detail += ignored_diagnostic_note(checks)
         return IntegrationResult(

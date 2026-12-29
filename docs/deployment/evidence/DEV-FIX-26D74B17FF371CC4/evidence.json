@@ -26,22 +26,27 @@
     "any run for the head not completed, or latest run_started_at tied or unparsable",
     "latest run not bound to the same repository, PR number (run title and pull_requests), branch, head and dev base",
     "latest run or required job not failure/timed_out",
-    "Pin dispatch merge base not success",
-    "any reported check still unfinished"
+    "Pin dispatch merge base job or its validate-and-pin step not success",
+    "any job of another run id, attempt or head, not completed, or a duplicated job name",
+    "a failed required job, or a failed leg of the Service suites aggregate, without a successful Prepare merged PR tree step",
+    "Service suites failed with no failed leg",
+    "any raw rollup entry still unfinished, including one superseded by a newer same-name run"
   ],
   "limits": [
-    "The run API does not expose the pinned base SHA or merge tree. Coverage is proven only by the successful Pin dispatch merge base job; the failure is not re-evaluated against a later dev tip (dev protection is strict=false).",
+    "The run API does not expose the pinned base SHA or merge tree. Coverage is proven only by the pin step and the failed jobs' Prepare merged PR tree steps; the failure is not re-evaluated against a later dev tip (dev protection is strict=false).",
+    "Job and step names mirror the #9399 branch-ci.yml. A renamed job, step or new Service suites leg keeps waiting.",
+    "A partial re-run whose job list still carries an earlier run_attempt keeps waiting.",
     "The PR binding relies on the run-name format introduced by the #9399 workflow. A dispatched run without it keeps waiting.",
     "Hosted recheck of #9399 by the native integrator, the single return receipt and original-branch takeover are pending merge and runtime promotion; not verified here."
   ],
   "compose_with_pr_9399": {
     "overlap": "The #9399 candidate adds inspect_full_ci_dispatch_state plus a PR-bound dispatch block before the pending exit in scripts/git/auto_integrator.py.",
-    "duplicate_to_remove": "Its `run_conclusion == failure and checks.state == green` ci-red branch and this task's run/job failure judgement overlap. Keep one judgement: run confirmed_full_ci_failure before that candidate re-dispatches, then delete its separate failure branch.",
+    "compose_rule": "This helper covers only unreported required contexts. The #9399 candidate branch for a green rollup with a failed full CI run is not replaced by it (missing is empty there), so keep that handling. Do not delete it outright: merge only the overlapping pending-rollup judgement, running confirmed_full_ci_failure before the candidate re-dispatches.",
     "behaviour_gap_in_candidate": "With checks pending, a failed run older than its cooldown is classified not_dispatched and re-dispatched instead of returned."
   },
   "verification": [
-    {"command": "python3 -m unittest scripts.git.test_auto_integrator", "result": "213 tests OK"},
-    {"command": "new DispatchedFullCiFailureTests against unmodified auto_integrator.py", "result": "3 of 5 fail (reproduces the repeated pending)"},
-    {"command": "read-only confirmed_full_ci_failure against live PR #9399", "result": "full CI run 52053256628/1 failed required Service suites (job 161017751496); failed legs: Test sweep (shard 1)"}
+    {"command": "python3 -m unittest scripts.git.test_auto_integrator", "result": "214 tests OK"},
+    {"command": "new DispatchedFullCiFailureTests against unmodified auto_integrator.py", "result": "3 of 6 fail against origin/dev (reproduces the repeated pending)"},
+    {"command": "confirmed_full_ci_failure replayed offline on read-only PR #9399 run/job responses, plus attempt, run id, head ref, unfinished job, duplicate name, leg tree and pin step mutations", "result": "full CI run 52053256628/1 failed required Service suites (job 161017751496); failed legs: Test sweep (shard 1); every mutation waits"}
   ]
 }
