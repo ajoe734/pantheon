@@ -1,0 +1,144 @@
+{
+  "task": "CONSULT-WAIT-EVIDENCE-READBACK-20261229",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "class": "RC2 WP2.3 W47 meeting tickets / CONSULT-WAIT-RECOVERY-20261227 #9403 UI residual / RC6 Meeting Center",
+  "scope": "Backend-only deterministic local implementation and verification. Zero new endpoints, schedulers, persistent writers, tables, per-row external reads, or hosted writes.",
+  "contract": {
+    "field": "wait_state",
+    "optional": true,
+    "surfaces": [
+      "consultation GET /api/consult/meetings items[]",
+      "BFF GET /bff/management/meetings items[] and data.items[]",
+      "BFF GET /bff/meetings items[] and data.items[]",
+      "BFF GET /bff/management/meetings/{meeting_id} top-level and data",
+      "BFF GET /bff/meetings/{meeting_id} top-level and data"
+    ],
+    "keys": [
+      "ticket_id",
+      "assignee",
+      "question",
+      "deadline_at"
+    ],
+    "internal_detail_preserved": "services/consultation/meetings.py get_meeting_detail_view keeps full internal wait_state intact for workflow_executor.py.",
+    "raw_passthrough_removed": "services/control-plane/bff/meetings/client.py shape_meeting_list_item removes generic wait_state copy before running _project_safe_wait_state.",
+    "visibility_and_gating": [
+      "Operators only (is_operator=True) in BFF list and detail; viewers and traders/agora_users receive no wait_state.",
+      "Emitted only for active round-2 waiting_for_evidence meetings with effective_status=waiting_for_evidence, matching tenant_id (explicit wait_state.tenant_id also requires known matching eff_tenant), non-private wait_state, no resumed/timed_out/closed/canceled/frozen/cutoff/outcome/memo_id markers, and consistent checkpoint fields.",
+      "All four fields are required and strictly validated; missing or malformed fields omit wait_state without guessing."
+    ]
+  },
+  "reproduction_before": {
+    "source": "Isolated ConsultationStore with synthetic round-2 parked wait meeting (12 internal wait_state keys) run before code edits",
+    "list_has_wait_state": false,
+    "detail_has_wait_state": true,
+    "detail_wait_state_keys": [
+      "assignee",
+      "budget_used",
+      "calls_made",
+      "completed_rounds",
+      "deadline_at",
+      "meeting_id",
+      "question",
+      "reason",
+      "resumed_once",
+      "status",
+      "ticket_id",
+      "waiting_for"
+    ],
+    "bff_list_op_has_wait_state": false,
+    "bff_detail_op_has_wait_state": false,
+    "bff_detail_data_op_has_wait_state": false,
+    "bff_list_raw_leak_to_viewer_keys": [
+      "assignee",
+      "budget_used",
+      "calls_made",
+      "completed_rounds",
+      "deadline_at",
+      "meeting_id",
+      "question",
+      "reason",
+      "resumed_once",
+      "status",
+      "ticket_id",
+      "waiting_for"
+    ]
+  },
+  "changes": [
+    "services/consultation/meetings.py: added WAIT_STATE_*_MAX_CHARS, _is_private_wait_state, _parse_wait_deadline_iso, _project_safe_wait_state_for_list (guarding non-Mapping synthesis/minutes and bool round), and wired optional wait_state into list_meetings_view.",
+    "services/control-plane/bff/meetings/client.py: added WAIT_STATE_*_MAX_CHARS, _parse_wait_deadline_iso, _project_safe_wait_state (strict explicit wait_state.tenant_id check requiring non-empty matching eff_tenant), popped raw wait_state in shape_meeting_list_item, added optional tenant_id parameter on shape_meeting_list_item/shape_meeting_list, and attached safe wait_state on list items, detail top-level, and detail data.",
+    "acceptance/meeting_action_followthrough.py: added _read_raw, _validate_safe_wait_state, GET-only check_wait_evidence_readback (no question prose echoed; verifies list/detail parity and viewer withholding), and optional wait_evidence_readback support in replay_chain.",
+    "Tests added across services/consultation/tests/test_meeting_list_conclusion.py, services/consultation/tests/test_persona_meeting_routes.py, services/control-plane/bff/meetings/test_client_execution_state.py, services/control-plane/bff/tests/test_meetings_views.py, and acceptance/test_meeting_action_followthrough.py."
+  ],
+  "verification": {
+    "suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/tests/test_meeting_list_conclusion.py services/consultation/tests/test_persona_meeting_routes.py",
+        "result": "94 passed, 0 failed (40.27s)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py -k \"wait or parked\"",
+        "result": "52 passed, 51 deselected, 0 failed (215.32s)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/meetings/test_client_conclusion.py services/control-plane/bff/tests/test_meetings_views.py tests/test_pytest_import_isolation.py",
+        "result": "89 passed, 0 failed (77.59s)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_meeting_action_followthrough.py",
+        "result": "409 passed, 0 failed (108.07s)"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-report.json",
+        "result": "406 entries, 0 failures, passed=true"
+      },
+      {
+        "command": "python3 scripts/check_staged_generated_files.py $(git diff --name-only HEAD)",
+        "result": "exit 0"
+      }
+    ],
+    "coverage": [
+      "Real ConsultationStore + WorkflowStateStore round-2 wait parity across service list, internal detail, BFF list (items & data.items), and BFF detail (top-level & data).",
+      "Original stored meeting and ticket unmutated; zero extra outbound Research or per-row consultation GETs during list reads.",
+      "Filters (waiting_for_evidence, open, execution_failed, include_failed=true), cursor pagination, and summary counts (open_count, closed_count, dead_letter_count).",
+      "Counterexamples: cross-tenant meeting/wait_state, viewer/trader non-operator withholding, raw extra/internal keys, private wait_state, missing/blank/non-string/oversized/whitespace/control fields, date-only/naive/oversized deadline_at, legacy record without wait_state, resumed/timed_out/resumed_once=true/resumed_at, dead_letter/execution_failed, closed/canceled_at, round != 2/bool, truncated rounds, mismatched wait_state.meeting_id, completed_rounds != [1,2], frozen/cutoff/outcome/memo_id/non-Mapping synthesis or minutes.",
+      "Real Consultation TestClient -> BFF TestClient integration test verified with both /bff/management/meetings and /bff/meetings and acceptance check_wait_evidence_readback (operator + viewer negative, no question prose echoed).",
+      "Offline replay CLI (--replay) positive and violation paths with hosted_acceptance_claim=false."
+    ]
+  },
+  "runtime_budget": {
+    "new_schedulers_or_jobs": 0,
+    "new_persistent_writers_or_tables": 0,
+    "new_per_row_external_reads": 0,
+    "manifest_sync_required": false,
+    "field_char_caps": {
+      "ticket_id": 256,
+      "assignee": 256,
+      "question": 500,
+      "deadline_at": 64
+    },
+    "single_item_max_utf8_bytes": {
+      "ascii_max_deadline": 1137,
+      "cjk_3b_mixed_ascii_tid": 2649,
+      "cjk_3b_all_fields": 3289,
+      "utf8_4b_all_fields": 4365
+    },
+    "max_page_added_wait_state_utf8_bytes": {
+      "default_page_limit_50": {
+        "ascii_max_deadline": 56850,
+        "cjk_3b_all_fields": 164450,
+        "utf8_4b_all_fields": 218250
+      },
+      "max_page_limit_500": {
+        "ascii_max_deadline": 568500,
+        "cjk_3b_all_fields": 1644500,
+        "utf8_4b_all_fields": 2182500
+      }
+    },
+    "note": "Read-only projection computed in memory from already-loaded meeting records; question truncated at 500 chars without mutating stored records."
+  },
+  "residuals": [
+    "Frontend UI display and ticket navigation are delivered separately by FE-MEETING-WAIT-EVIDENCE-20261229 in ajoe734/execute-plans.",
+    "Post-deploy hosted version check and browser acceptance belong to the coordinator after both backend and frontend merge to dev."
+  ]
+}

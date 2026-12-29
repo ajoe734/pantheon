@@ -3039,3 +3039,115 @@ def test_check_return_sources_direct_missing_historical_receipt_unavailable():
     assert f"Research:evidence_notes:{TID}:note-corrected" in unavailable
     assert out[0]["status"] == "accessible_in_observe"
     assert out[0]["resubmitted_packets"] == []
+
+
+def _wait_readback_docs(*, status: str = "waiting_for_evidence", effective_status: str | None = None, include_wait: bool = True):
+    ws = {
+        "ticket_id": "rt-wait-acc-1",
+        "assignee": "persona-beta",
+        "question": "SENSITIVE_QUESTION_PROSE_NEVER_ECHO",
+        "deadline_at": "2026-12-30T10:00:00Z",
+    }
+    eff = effective_status or status
+    item = {"meeting_id": "mtg-wait-acc", "meeting_type": "MT-1", "status": status, "effective_status": eff}
+    detail = {"meeting_id": "mtg-wait-acc", "tenant_id": SCOPE[0], "meeting_type": "MT-1", "series_subject_ref": SCOPE[2], "status": status, "effective_status": eff}
+    if include_wait:
+        item["wait_state"] = copy.deepcopy(ws)
+        detail["wait_state"] = copy.deepcopy(ws)
+    op_docs = {
+        "/bff/me": {"data": {"operator_id": "op-acc", "tenant_id": SCOPE[0], "roles": ["operator"]}},
+        maf.MEETINGS_WAIT_LIST_PATH: {"items": [copy.deepcopy(item)], "data": {"items": [copy.deepcopy(item)]}},
+        maf.MEETING_PATH.format("mtg-wait-acc"): {**copy.deepcopy(detail), "data": copy.deepcopy(detail)},
+    }
+    v_item = {"meeting_id": "mtg-wait-acc", "meeting_type": "MT-1", "status": status, "effective_status": eff}
+    v_detail = {k: v for k, v in detail.items() if k != "wait_state"}
+    viewer_docs = {
+        "/bff/me": {"data": {"operator_id": "viewer-acc", "tenant_id": SCOPE[0], "roles": ["viewer"]}},
+        maf.MEETINGS_WAIT_LIST_PATH: {"items": [copy.deepcopy(v_item)], "data": {"items": [copy.deepcopy(v_item)]}},
+        maf.MEETING_PATH.format("mtg-wait-acc"): {**copy.deepcopy(v_detail), "data": copy.deepcopy(v_detail)},
+    }
+    return op_docs, viewer_docs
+
+
+def test_check_wait_evidence_readback_positive_and_negatives(tmp_path):
+    op_docs, viewer_docs = _wait_readback_docs()
+    ok = maf.check_wait_evidence_readback(
+        fetch(op_docs), "mtg-wait-acc", expected_scope=SCOPE,
+        expected_ticket_id="rt-wait-acc-1", viewer_fetch=fetch(viewer_docs),
+        evidence_mode="deterministic_replay",
+    )
+    assert ok["passed"] is True and ok["verdict"] == "passed"
+    assert ok["viewer_negative"]["wait_state_withheld"] is True
+    assert ok["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "SENSITIVE_QUESTION_PROSE_NEVER_ECHO" not in json.dumps(ok)
+
+    # Non-waiting cleanly omitting wait_state -> pending (never falsely passed).
+    nw_op, nw_v = _wait_readback_docs(status="waiting_for_evidence", effective_status="execution_failed", include_wait=False)
+    pending = maf.check_wait_evidence_readback(fetch(nw_op), "mtg-wait-acc", expected_scope=SCOPE, viewer_fetch=fetch(nw_v), evidence_mode="deterministic_replay")
+    assert pending["pending"] is True and pending["passed"] is False and pending["verdict"] == "pending"
+
+    # Violations: missing wait_state, mismatch, extra key leak, non-waiting leak, viewer leak, bad operator.
+    def _mutate(which):
+        o, v = _wait_readback_docs()
+        if which == "missing_list_ws":
+            o[maf.MEETINGS_WAIT_LIST_PATH]["items"][0].pop("wait_state")
+            o[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0].pop("wait_state")
+        elif which == "missing_detail_ws":
+            o[maf.MEETING_PATH.format("mtg-wait-acc")]["data"].pop("wait_state")
+        elif which == "mismatch":
+            o[maf.MEETING_PATH.format("mtg-wait-acc")]["data"]["wait_state"]["assignee"] = "persona-other"
+        elif which == "extra_key":
+            o[maf.MEETINGS_WAIT_LIST_PATH]["items"][0]["wait_state"]["calls_made"] = 4
+            o[maf.MEETINGS_WAIT_LIST_PATH]["data"]["items"][0]["wait_state"]["calls_made"] = 4
+        elif which == "non_waiting_leak":
+            o, v = _wait_readback_docs(status="closed", include_wait=True)
+        elif which == "viewer_leak":
+            v[maf.MEETING_PATH.format("mtg-wait-acc")]["data"]["wait_state"] = {"ticket_id": "rt-wait-acc-1"}
+        elif which == "bad_operator":
+            o["/bff/me"]["data"]["tenant_id"] = "other-tenant"
+        return o, v
+
+    for case, expected_err in (
+        ("missing_list_ws", "list_wait_state_missing"),
+        ("missing_detail_ws", "detail_wait_state_missing"),
+        ("mismatch", "list_and_detail_wait_state_mismatch"),
+        ("extra_key", "list_item_wait_state_unexpected_keys:mtg-wait-acc"),
+        ("non_waiting_leak", "non_waiting_detail_exposes_wait_state"),
+        ("viewer_leak", "viewer_detail_exposes_wait_state"),
+        ("bad_operator", "authenticated_operator_or_tenant_mismatch"),
+    ):
+        o, v = _mutate(case)
+        res = maf.check_wait_evidence_readback(fetch(o), "mtg-wait-acc", expected_scope=SCOPE, viewer_fetch=fetch(v), evidence_mode="deterministic_replay")
+        assert res["verdict"] == "violation" and expected_err in res["failed"], (case, res)
+
+    # Unavailable when owner endpoint offline.
+    off_op, off_v = _wait_readback_docs()
+    off_op[maf.MEETINGS_WAIT_LIST_PATH] = {"http_error": 503}
+    unavail = maf.check_wait_evidence_readback(fetch(off_op), "mtg-wait-acc", expected_scope=SCOPE, viewer_fetch=fetch(off_v), evidence_mode="deterministic_replay")
+    assert unavail["verdict"] == "unavailable" and unavail["passed"] is False
+
+    # Replay CLI integration with full valid chain + wait_evidence_readback.
+    chain = component_chain()
+    h = hosted()
+    list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+    op_all = {**chain, **op_docs}
+    v_all = {**h["viewer"], list_path: {"data": [], "page_info": {"next_page_token": None}}, **viewer_docs}
+    bundle = {
+        "input_source": "synthetic_wait_evidence_replay",
+        "m1": M1, "m2": M2, "scope": list(SCOPE), "packet_ids": [PID, RPID],
+        "operator_responses": op_all, "viewer_responses": v_all,
+        "wait_evidence_readback": {"meeting_id": "mtg-wait-acc", "expected_ticket_id": "rt-wait-acc-1"},
+    }
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    out = json.loads(proc.stdout)
+    assert proc.returncode == 0 and out["passed"] is True and out["wait_evidence_readback"]["verdict"] == "passed", out
+    assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "SENSITIVE_QUESTION_PROSE_NEVER_ECHO" not in proc.stdout
+
+    # CLI violation when wait_state leaks to viewer.
+    bad_bundle = copy.deepcopy(bundle)
+    bad_bundle["viewer_responses"][maf.MEETINGS_WAIT_LIST_PATH]["items"][0]["wait_state"] = {"ticket_id": "rt-wait-acc-1"}
+    proc_bad = _run_maf_replay_cli(tmp_path, json.dumps(bad_bundle))
+    out_bad = json.loads(proc_bad.stdout)
+    assert proc_bad.returncode == 1 and out_bad["verdict"] == "violation"
+    assert "wait_evidence_readback:viewer_list_exposes_wait_state" in out_bad["failed"]

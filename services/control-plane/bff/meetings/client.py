@@ -41,6 +41,13 @@ MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
 FAILED_CHAIR_REVIEW_REASON = "invalid_review_criterion_or_evidence"
 MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS = 200
 _SAFE_REVIEW_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+WAIT_STATE_TICKET_ID_MAX_CHARS = 256
+WAIT_STATE_ASSIGNEE_MAX_CHARS = 256
+WAIT_STATE_QUESTION_MAX_CHARS = 500
+WAIT_STATE_DEADLINE_MAX_CHARS = 64
+_WAIT_NON_ACTIVE_EXECUTION_STATUSES = frozenset(
+    {"dead_letter", "failed", "cancelled", "canceled"}
+)
 
 # Failure-only reuse, independent of the cockpit's short healthy-read reuse.
 _INBOX_MEETING_SNAPSHOTS = ReadSnapshots(
@@ -673,6 +680,162 @@ def _execution_fields(raw: Mapping[str, Any]) -> Dict[str, Any]:
     return {"execution_state": es_out, "effective_status": effective}
 
 
+def _parse_wait_deadline_iso(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    clean = value.strip()
+    if (
+        not clean
+        or len(clean) > WAIT_STATE_DEADLINE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in clean)
+        or ("T" not in clean and " " not in clean)
+    ):
+        return None
+    try:
+        parsed = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return clean
+
+
+def _project_safe_wait_state(
+    raw: Mapping[str, Any],
+    *,
+    is_operator: bool,
+    caller_user_id: Optional[str],
+    tenant_id: Optional[str] = None,
+    require_full_checkpoint: bool = False,
+) -> Optional[Dict[str, str]]:
+    del caller_user_id
+    if not is_operator:
+        return None
+    if (
+        tenant_id
+        and raw.get("tenant_id")
+        and str(raw["tenant_id"]).strip() != str(tenant_id).strip()
+    ):
+        return None
+    meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
+    if not meeting_id:
+        return None
+    if str(raw.get("status") or "").strip().lower() != "waiting_for_evidence":
+        return None
+    exec_fields = _execution_fields(raw)
+    if str(exec_fields["effective_status"] or "").strip().lower() != "waiting_for_evidence":
+        return None
+    es = exec_fields["execution_state"]
+    if isinstance(es, Mapping):
+        if str(es.get("status") or "").strip().lower() in _WAIT_NON_ACTIVE_EXECUTION_STATUSES:
+            return None
+    round_no = raw.get("round")
+    if type(round_no) is not int or round_no != 2:
+        return None
+    if any(
+        raw.get(k)
+        for k in (
+            "closed_at",
+            "canceled_at",
+            "cancelled_at",
+            "outcome",
+            "action_decision_frozen",
+            "evidence_cutoff",
+        )
+    ):
+        return None
+    raw_synth = raw.get("synthesis")
+    if raw_synth is not None and not isinstance(raw_synth, Mapping):
+        return None
+    if isinstance(raw_synth, Mapping) and raw_synth.get("outcome"):
+        return None
+    raw_minutes = raw.get("minutes")
+    if raw_minutes is not None and not isinstance(raw_minutes, Mapping):
+        return None
+    if isinstance(raw_minutes, Mapping) and raw_minutes.get("memo_id"):
+        return None
+    if require_full_checkpoint or "rounds" in raw:
+        rounds = raw.get("rounds")
+        if not (
+            isinstance(rounds, list)
+            and len(rounds) == 2
+            and all(
+                isinstance(r, Mapping)
+                and type(r.get("round")) is int
+                and r.get("round") == n
+                and isinstance(r.get("positions"), list)
+                and len(r["positions"]) > 0
+                for n, r in enumerate(rounds, 1)
+            )
+        ):
+            return None
+    wait = raw.get("wait_state")
+    if not isinstance(wait, Mapping) or _is_private_memory_item(wait):
+        return None
+    eff_tenant = str(tenant_id or raw.get("tenant_id") or "").strip()
+    if wait.get("tenant_id") is not None:
+        wait_tenant = str(wait.get("tenant_id") or "").strip()
+        if not wait_tenant or not eff_tenant or wait_tenant != eff_tenant:
+            return None
+    if wait.get("resumed_at"):
+        return None
+    if require_full_checkpoint:
+        if (
+            wait.get("meeting_id") != meeting_id
+            or wait.get("status") != "waiting"
+            or wait.get("resumed_once") is not False
+            or wait.get("completed_rounds") != [1, 2]
+        ):
+            return None
+    else:
+        if "meeting_id" in wait and wait.get("meeting_id") != meeting_id:
+            return None
+        if "status" in wait and wait.get("status") != "waiting":
+            return None
+        if "resumed_once" in wait and wait.get("resumed_once") is not False:
+            return None
+        if "completed_rounds" in wait and wait.get("completed_rounds") != [1, 2]:
+            return None
+    raw_tid = wait.get("ticket_id")
+    if not isinstance(raw_tid, str):
+        return None
+    tid = raw_tid.strip()
+    if (
+        not tid
+        or len(tid) > WAIT_STATE_TICKET_ID_MAX_CHARS
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in tid)
+    ):
+        return None
+    raw_assignee = wait.get("assignee")
+    if not isinstance(raw_assignee, str):
+        return None
+    assignee = raw_assignee.strip()
+    if (
+        not assignee
+        or len(assignee) > WAIT_STATE_ASSIGNEE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in assignee)
+    ):
+        return None
+    raw_question = wait.get("question")
+    if not isinstance(raw_question, str):
+        return None
+    q_clean = raw_question.strip()
+    if not q_clean:
+        return None
+    question = q_clean[:WAIT_STATE_QUESTION_MAX_CHARS].rstrip()
+    if not question:
+        return None
+    deadline_at = _parse_wait_deadline_iso(wait.get("deadline_at"))
+    if deadline_at is None:
+        return None
+    return {
+        "ticket_id": tid,
+        "assignee": assignee,
+        "question": question,
+        "deadline_at": deadline_at,
+    }
+
+
 def _resolve_meeting_review_cause(raw: Mapping[str, Any]) -> Optional[str]:
     """Return the stored specific synthesis review cause when present, or 'unknown' on legacy REVIEW rows."""
     synth = raw.get("synthesis") if isinstance(raw.get("synthesis"), Mapping) else {}
@@ -928,6 +1091,7 @@ def shape_meeting_list_item(
     *,
     is_operator: bool,
     caller_user_id: Optional[str],
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
     meeting_trader_id = _extract_trader_id(raw)
@@ -951,6 +1115,14 @@ def shape_meeting_list_item(
     ]
     shaped = _strip_private_fields(dict(raw)) or {}
     shaped.pop("conclusion_counts", None)
+    shaped.pop("wait_state", None)
+    wait_state = _project_safe_wait_state(
+        raw,
+        is_operator=is_operator,
+        caller_user_id=caller_user_id,
+        tenant_id=tenant_id,
+        require_full_checkpoint=False,
+    )
     if not _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
@@ -992,6 +1164,8 @@ def shape_meeting_list_item(
         **_execution_fields(raw),
         "href": f"/management/meetings/{quote(meeting_id, safe='')}" if meeting_id else None,
     })
+    if wait_state is not None:
+        shaped["wait_state"] = wait_state
     return shaped
 
 
@@ -1002,6 +1176,7 @@ def shape_meeting_list(
     caller_user_id: Optional[str],
     snapshot_at: str,
     limit: int = 50,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     owner_summary = owner_payload.get("summary") if isinstance(owner_payload.get("summary"), Mapping) else {}
     try:
@@ -1011,7 +1186,12 @@ def shape_meeting_list(
     raw_items = owner_payload.get("items") if isinstance(owner_payload.get("items"), list) else []
     next_cursor = owner_payload.get("next_cursor")
     items = [
-        shape_meeting_list_item(item, is_operator=is_operator, caller_user_id=caller_user_id)
+        shape_meeting_list_item(
+            item,
+            is_operator=is_operator,
+            caller_user_id=caller_user_id,
+            tenant_id=tenant_id,
+        )
         for item in raw_items
         if isinstance(item, Mapping)
     ]
@@ -1653,6 +1833,15 @@ def shape_meeting_detail(
         "created_at": raw.get("created_at"),
         "closed_at": raw.get("closed_at"),
     }
+    wait_state = _project_safe_wait_state(
+        raw,
+        is_operator=is_operator,
+        caller_user_id=caller_user_id,
+        tenant_id=tenant_id,
+        require_full_checkpoint=True,
+    )
+    if wait_state is not None:
+        detail["wait_state"] = wait_state
     if agora_records is not None:
         detail["agora_records"] = agora_records
     if _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
