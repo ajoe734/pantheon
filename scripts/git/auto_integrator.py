@@ -2561,6 +2561,64 @@ def unproven_full_ci_attempts(
     )
 
 
+def published_full_ci_failures(rollup: Any) -> frozenset[str]:
+    """Full CI contexts that are red only through a dispatched run's commit status.
+
+    Branch CI Gate writes these statuses when an attempt ends, so while a rerun
+    is queued or running the rollup still shows the previous attempt's result.
+    A failing check run, or a status naming no run, is not one of them.
+    """
+
+    published: set[str] = set()
+    genuine: set[str] = set()
+    for item in latest_check_runs(rollup) if isinstance(rollup, list) else ():
+        if not isinstance(item, Mapping):
+            continue
+        values = {
+            normalize_state(item.get(key)) for key in ("conclusion", "state", "status")
+        }
+        if not values & FAILURE_VALUES:
+            continue
+        name = check_name(item)
+        if (
+            name in FULL_CI_REQUIRED_CONTEXTS
+            and item.get("context")
+            and _CHECK_RUN_ID_RE.search(str(item.get("targetUrl") or ""))
+        ):
+            published.add(name)
+        else:
+            genuine.add(name)
+    return frozenset(published - genuine)
+
+
+def judge_published_full_ci_failure(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    repository: str,
+    binding: github_review_bridge.ReviewBinding,
+    required_contexts: Sequence[str],
+    published: frozenset[str],
+) -> FailedFullCiVerdict:
+    """Ask the latest attempt for this PR head whether a published red still holds."""
+
+    state = inspect_full_ci_dispatch_state(
+        json_runner, repository=repository, binding=binding
+    )
+    if state.fetched_runs is None:
+        return FailedFullCiVerdict("unknown", state.detail)
+    return classify_failed_full_ci_run(
+        json_runner,
+        runs=state.fetched_runs,
+        repository=repository,
+        pr_number=binding.pr,
+        head_sha=binding.head_sha,
+        head_branch=binding.head_branch,
+        base=binding.base,
+        required_contexts=required_contexts,
+        missing_required=tuple(sorted(published)),
+    )
+
+
 def confirmed_full_ci_failure(
     json_runner: GitHubJsonCommandRunner,
     *,
@@ -4045,12 +4103,6 @@ def revalidate_before_merge(
         review_bridge_is_required=review_bridge_is_required,
         required_contexts=repo_required_checks,
     )
-    if fresh_checks.state == "red":
-        raise FinalMergeRevalidationError(
-            "final-ci-red",
-            f"PR #{fresh_number} checks changed to failing: "
-            f"{', '.join(fresh_checks.failing)}.",
-        )
     fresh_base = candidate.target_branch or str(fresh_pr.get("baseRefName") or "dev")
     fresh_merge_state = normalize_state(fresh_pr.get("mergeStateStatus"))
     needs_full_ci = _requires_pr_bound_full_ci(
@@ -4059,6 +4111,44 @@ def revalidate_before_merge(
         review_bridge_is_required=review_bridge_is_required,
         required_contexts=repo_required_checks,
     )
+    repo_slug = (
+        github_review_bridge.repository_from_pull_request_url(
+            str(fresh_pr.get("url") or "")
+        )
+        or candidate.repository_slug
+        or "ajoe734/pantheon"
+    )
+    fresh_head_branch = str(fresh_pr.get("headRefName") or "") or candidate.branch
+    binding = github_review_bridge.ReviewBinding(
+        pr=fresh_number or 0,
+        head_sha=fresh_head,
+        head_branch=fresh_head_branch,
+        base=fresh_base,
+    )
+    # One snapshot: success and failure must be judged from the same reads.
+    json_runner = _SnapshotJsonRunner(GitHubJsonCommandRunner(runner, root=root))
+    if fresh_checks.state == "red":
+        published = published_full_ci_failures(fresh_pr.get("statusCheckRollup"))
+        verdict = None
+        if needs_full_ci and set(fresh_checks.failing) <= published:
+            verdict = judge_published_full_ci_failure(
+                json_runner,
+                repository=repo_slug,
+                binding=binding,
+                required_contexts=repo_required_checks,
+                published=published,
+            )
+        unproven = verdict is not None and verdict.kind not in {
+            "test_failure",
+            "workflow_drift",
+        }
+        raise FinalMergeRevalidationError(
+            "final-ci-not-green" if unproven else "final-ci-red",
+            f"PR #{fresh_number} checks changed to failing: "
+            f"{', '.join(fresh_checks.failing)}."
+            + (f" Full CI: {verdict.detail}." if verdict else ""),
+            waiting=unproven,
+        )
     missing_required: tuple[str, ...] = ()
     if needs_full_ci and fresh_checks.state == "pending":
         missing_required = missing_required_only(
@@ -4072,20 +4162,6 @@ def revalidate_before_merge(
     # A green rollup is not proof: GitHub reports skipped jobs as passing and the
     # check names carry no PR binding. Only the bound run's jobs authorize.
     if needs_full_ci and (fresh_checks.state == "green" or missing_required):
-        fresh_url = str(fresh_pr.get("url") or "")
-        repo_slug = (
-            github_review_bridge.repository_from_pull_request_url(fresh_url)
-            or candidate.repository_slug
-            or "ajoe734/pantheon"
-        )
-        fresh_head_branch = str(fresh_pr.get("headRefName") or "") or candidate.branch
-        binding = github_review_bridge.ReviewBinding(
-            pr=fresh_number or 0,
-            head_sha=fresh_head,
-            head_branch=fresh_head_branch,
-            base=fresh_base,
-        )
-        json_runner = GitHubJsonCommandRunner(runner, root=root)
         dispatch_state = inspect_full_ci_dispatch_state(
             json_runner,
             repository=repo_slug,
@@ -4135,7 +4211,11 @@ def revalidate_before_merge(
             f"PR #{fresh_number} checks changed to {fresh_checks.state}.",
             waiting=True,
         )
-    if fresh_merge_state and fresh_merge_state not in ALLOWED_DIRECT_MERGE_STATES:
+    # GIT_WORKFLOW 2.3.1: full CI merges never go ahead on an UNKNOWN state.
+    direct_states = (
+        FULL_CI_GITHUB_MERGEABLE_STATES if needs_full_ci else ALLOWED_DIRECT_MERGE_STATES
+    )
+    if fresh_merge_state and fresh_merge_state not in direct_states:
         raise FinalMergeRevalidationError(
             "final-merge-state-not-direct",
             f"PR #{fresh_number} final mergeStateStatus={fresh_merge_state}; "
@@ -5302,6 +5382,59 @@ def _integrate_candidate_body(
     other_failing = [
         c for c in checks.failing if c != github_review_bridge.CANONICAL_REVIEW_CONTEXT
     ]
+    published = published_full_ci_failures(rollup)
+    published_base = candidate.target_branch or str(pr.get("baseRefName") or "dev")
+    if (
+        other_failing
+        and set(other_failing) <= published
+        and _requires_pr_bound_full_ci(
+            candidate,
+            base=published_base,
+            review_bridge_is_required=review_bridge_is_required,
+            required_contexts=repo_required_checks,
+        )
+    ):
+        verdict = judge_published_full_ci_failure(
+            GitHubJsonCommandRunner(runner, root=target_root),
+            repository=github_review_bridge.repository_from_pull_request_url(url)
+            or candidate.repository_slug
+            or "ajoe734/pantheon",
+            binding=github_review_bridge.ReviewBinding(
+                pr=number or 0,
+                head_sha=decision.head_oid,
+                head_branch=str(pr.get("headRefName") or "") or candidate.branch,
+                base=published_base,
+            ),
+            required_contexts=repo_required_checks,
+            published=published,
+        )
+        if verdict.kind not in {"test_failure", "workflow_drift"}:
+            if observation_cache is not None:
+                observation_cache.evict_task(candidate)
+            if verdict.kind != "publish_failed":
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    f"PR #{number} shows published full CI failures "
+                    f"({', '.join(other_failing)}) that the latest attempt does not "
+                    f"prove: {verdict.detail}; waiting.",
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
+            # The tests passed; fall through to the publication-only rerun.
+            rollup = [
+                item
+                for item in rollup
+                if not (isinstance(item, Mapping) and item.get("context") in published)
+            ]
+            checks = integration_status_rollup(
+                rollup,
+                review_bridge_is_required=review_bridge_is_required,
+                required_contexts=repo_required_checks,
+            )
+            other_failing = []
     if other_failing:
         if observation_cache is not None:
             observation_cache.evict_task(candidate)
@@ -5949,6 +6082,23 @@ def _integrate_candidate_body(
         )
 
     merge_state = normalize_state(pr.get("mergeStateStatus"))
+    if merge_state == "UNKNOWN" and _requires_pr_bound_full_ci(
+        candidate,
+        base=candidate.target_branch or str(pr.get("baseRefName") or "dev"),
+        review_bridge_is_required=review_bridge_is_required,
+        required_contexts=repo_required_checks,
+    ):
+        if observation_cache is not None:
+            observation_cache.evict_task(candidate)
+        return IntegrationResult(
+            candidate.task_id,
+            "waiting",
+            f"PR #{number} mergeStateStatus=UNKNOWN; waiting for GitHub to settle.",
+            number,
+            url,
+            dry_run=not execute,
+            commands=runner.commands[:],
+        )
     if merge_state == "BLOCKED":
         incomplete = incomplete_rollup_checks(pr.get("statusCheckRollup"))
         if incomplete:

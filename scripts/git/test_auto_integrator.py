@@ -9507,6 +9507,148 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.reason, "final-ci-not-green")
 
+    def _published_failure_pr(self, merge_state: str = "BLOCKED") -> dict[str, Any]:
+        pr = self._pr()
+        pr["mergeStateStatus"] = merge_state
+        url = f"https://github.com/{self.REPO}/actions/runs/{self.RUN_ID}"
+        pr["statusCheckRollup"] += [
+            {"context": name, "state": state, "targetUrl": url}
+            for name, state in (
+                ("Smoke acceptance", "SUCCESS"),
+                ("Service suites", "FAILURE"),
+            )
+        ]
+        return pr
+
+    def _revalidate_reason(self, runner: FakeRunner, pr: Mapping[str, Any]) -> Any:
+        gate = approved_gate()
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch=self.BRANCH,
+            repository_slug=self.REPO,
+        )
+        with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+            auto_integrator.revalidate_before_merge(
+                candidate,
+                auto_integrator.Settings(),
+                runner,
+                root=REPO_ROOT,
+                status_root=REPO_ROOT,
+                canonical_state_file=None,
+                prior_gate=gate,
+                prior_decision=gate.decide(candidate, pr, auto_integrator.Settings()),
+                prior_pr_number=44,
+                config=self.CONFIG,
+            )
+        return ctx.exception
+
+    def test_published_failure_waits_while_latest_attempt_is_not_proven(self) -> None:
+        pr = self._published_failure_pr()
+        cases = [
+            (status, [self._failed_run(1, run_attempt=2, status=status, conclusion=None)])
+            for status in ("queued", "in_progress")
+        ] + [
+            ("no run", []),
+            ("newer success", [self._failed_run(1, run_attempt=2, conclusion="success")]),
+            ("query truncated", {"total_count": 2, "workflow_runs": []}),
+        ]
+        for label, runs in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(runs=runs, pr=pr)
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "waiting", result.detail)
+                self.assertEqual(self._requests(Path(tmp)), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                self._assert_no_write(runner)
+                self.assertTrue(self._actions_queries(runner))
+                error = self._revalidate_reason(self._runner(runs=runs, pr=pr), pr)
+                self.assertEqual(error.reason, "final-ci-not-green")
+                self.assertTrue(error.waiting)
+
+    def test_published_failure_of_the_latest_attempt_stays_red(self) -> None:
+        pr = self._published_failure_pr()
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(pr=pr)
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "blocked", result.detail)
+            self.assertEqual(len(self._requests(Path(tmp))), 1)
+            self._assert_no_write(runner)
+        error = self._revalidate_reason(self._runner(pr=pr), pr)
+        self.assertEqual(error.reason, "final-ci-red")
+
+    def test_other_red_checks_are_not_excused_by_a_running_attempt(self) -> None:
+        running = [self._failed_run(1, run_attempt=2, status="queued", conclusion=None)]
+        for extra in (
+            {"name": "Commit trailers", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"name": "Service suites", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"context": "Smoke acceptance", "state": "FAILURE"},
+        ):
+            pr = self._published_failure_pr()
+            pr["statusCheckRollup"].append(extra)
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                runner = self._runner(runs=running, pr=pr)
+                result = self._integrate(runner, Path(tmp))
+                self.assertEqual(result.action, "blocked", result.detail)
+                self.assertEqual(len(self._requests(Path(tmp))), 1)
+                error = self._revalidate_reason(self._runner(runs=running, pr=pr), pr)
+                self.assertEqual(error.reason, "final-ci-red")
+
+    def test_published_failure_with_publish_only_rerun_recovers_publication(self) -> None:
+        pr = self._published_failure_pr()
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._recovery_runner(
+                runs=[self._failed_run(30, run_attempt=1)],
+                jobs=self._publish_jobs(),
+                pr=pr,
+            )
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "waiting", result.detail)
+            self.assertEqual(self._requests(Path(tmp)), [])
+            self.assertEqual(len(runner.reruns), 1)
+            self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_merge_lock_reads_failed_run_jobs_once(self) -> None:
+        pr = self._full_rollup_pr("SUCCESS")
+        runner = self._runner(runs=[self._failed_run(3)], jobs=self._jobs(), pr=pr)
+        healthy = runner.run
+        reads = {"n": 0}
+
+        def run(args: Sequence[str], **kwargs: Any):
+            if "/attempts/" in str(args[-1]):
+                reads["n"] += 1
+                if reads["n"] == 1:
+                    raise auto_integrator.github_review_bridge.GitHubReviewBridgeError(
+                        "HTTP 503"
+                    )
+            return healthy(args, **kwargs)
+
+        runner.run = run
+        error = self._revalidate_reason(runner, pr)
+        self.assertEqual(reads["n"], 1)
+        self.assertEqual(error.reason, "final-ci-not-green")
+        self.assertTrue(error.waiting)
+
+    def test_unknown_merge_state_waits_at_both_gates(self) -> None:
+        pr = self._full_rollup_pr("SUCCESS")
+        pr["mergeStateStatus"] = "UNKNOWN"
+        runs = [self._failed_run(20, conclusion="success")]
+        jobs = self._jobs(
+            **{"Service suites": "success", "Test sweep (shard 1)": "success"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(runs=runs, jobs=jobs, pr=pr)
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "waiting", result.detail)
+            self.assertIn("UNKNOWN", result.detail)
+            self.assertEqual(self._requests(Path(tmp)), [])
+            self._assert_no_write(runner)
+        error = self._revalidate_reason(self._runner(runs=runs, jobs=jobs, pr=pr), pr)
+        self.assertEqual(error.reason, "final-merge-state-not-direct")
+        self.assertTrue(error.waiting)
+
     def test_one_failed_job_read_waits_instead_of_redispatching(self) -> None:
         for label, jobs, failing_read, action in (
             ("test failure", self._jobs(), 1, "blocked"),
