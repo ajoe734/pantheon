@@ -2683,6 +2683,8 @@ def _pulse_row_matches_one_valuation(
     sample to be accepted and every value shown or published to be its own.
     Every sample sharing that time must count the book's fills, so their
     arrival order cannot decide the total.
+    The runtime's valuation names no currency: only then does the single one
+    this ledger's own summary records stand for it. A named one must match.
     Failed valuation attempts are not samples; ``_valuation_failure`` covers them.
     """
     ctx, unknown = row["performance_context"], _parse_time(None)
@@ -2705,6 +2707,8 @@ def _pulse_row_matches_one_valuation(
             continue
         pnl, equity, capital = (_pulse_number(sample.get(k)) for k in ("pnl", "equity", "initial_cash"))
         currency = _normalize_iso_currency(sample.get("currency"))
+        if sample.get("currency") is None and ctx.get("pnl_currency_status") == "single_currency":
+            currency = ctx.get("pnl_currency")
         start = _parse_time(sample.get("period_start_at"))
         fills = sample.get("fill_count")
         if (sample.get("status") != "known" or sample.get("binding_id") not in lineage
