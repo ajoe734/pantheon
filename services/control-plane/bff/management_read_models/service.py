@@ -2674,9 +2674,9 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
-def _pulse_row_matches_one_valuation(
+def _pulse_row_valuation_marks(
     raw: Dict[str, Any], row: Dict[str, Any], lineage: List[str], book_fills: Any
-) -> bool:
+) -> Optional[List[Any]]:
     """One retained owner valuation must back the row's amount, time, currency, method and binding.
 
     The row is assembled from the summary's latest scalars and its newest
@@ -2687,6 +2687,7 @@ def _pulse_row_matches_one_valuation(
     The runtime's valuation names no currency: only then does the single one
     this ledger's own summary records stand for it. A named one must match.
     Failed valuation attempts are not samples; ``_valuation_failure`` covers them.
+    Returns each latest sample's ``mark_refs``, or None when the row is not backed.
     """
     ctx, unknown = row["performance_context"], _parse_time(None)
     samples = [
@@ -2695,9 +2696,10 @@ def _pulse_row_matches_one_valuation(
         and o.get("reason") not in {"marks_unavailable", "invalid_ledger", "invalid_drawdown_series"}
     ]
     if not samples or any(at == unknown for at, _ in samples):
-        return False
+        return None
     newest = max(at for at, _ in samples)
     shown = _trading_pulse_metric_map(row)
+    marks: List[Any] = []
 
     def _is(value: Any, expected: float) -> bool:
         number = _pulse_number(value)
@@ -2717,19 +2719,20 @@ def _pulse_row_matches_one_valuation(
                 or sample.get("runtime_id") != row.get("runtime_id")
                 or sample.get("valuation_method") != ctx.get("pnl_definition")
                 or None in (pnl, equity, capital, currency) or start == unknown):
-            return False
+            return None
         if not (_is(shown.get("pnl"), pnl) and _is(row.get("portfolio_value"), equity)
                 and _is(row.get("initial_cash"), capital) and ctx.get("pnl_currency") == currency
                 and _parse_time(ctx.get("pnl_at")) == at == _parse_time(row.get("as_of"))
                 and _parse_time(ctx.get("pnl_period_start_at")) == start):
-            return False
+            return None
         # A published scalar may be absent, but never from another sample.
         if (any(raw.get(k) is not None and not _is(raw[k], v) for k, v in
                 (("pnl", pnl), ("portfolio_value", equity), ("initial_cash", capital)))
                 or raw.get("pnl_at") and _parse_time(raw["pnl_at"]) != at
                 or raw.get("pnl_currency") and _normalize_iso_currency(raw["pnl_currency"]) != currency):
-            return False
-    return True
+            return None
+        marks.append(sample.get("mark_refs"))
+    return marks
 
 
 def _pulse_paused_book_is_proven(
@@ -2772,7 +2775,8 @@ def _pulse_paused_book_is_proven(
         return False
     if lineage is not None and (not isinstance(lineage, list) or bid not in lineage or booked_by not in lineage):
         return False
-    if not _pulse_row_matches_one_valuation(raw, row, lineage or [booked_by], facts.get("fill_count")):
+    valued_marks = _pulse_row_valuation_marks(raw, row, lineage or [booked_by], facts.get("fill_count"))
+    if valued_marks is None:
         return False
     positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
     if (not isinstance(positions, list) or not isinstance(open_count, int)
@@ -2820,8 +2824,20 @@ def _pulse_paused_book_is_proven(
         return False
     if not positions:
         return abs(cash - value) <= 1e-5
+    # One booked row, one holding and one valued quote per instrument.
+    unmatched: Dict[str, float] = {}
+    for booked in positions:
+        if not isinstance(booked, dict):
+            return False
+        instrument = str(booked.get("instrument_id") or "")
+        key = instrument if instrument.startswith("ssf:") else booked.get("symbol")
+        quantity = _pulse_number(booked.get("quantity"))
+        if not isinstance(key, str) or not key.strip() or key in unmatched or quantity is None:
+            return False
+        unmatched[key] = quantity
     held = raw.get("positions")
-    if not isinstance(held, list) or len(held) != open_count:
+    if (not isinstance(held, list) or not len(held) == open_count == len(unmatched)
+            or any(not isinstance(refs, list) or len(refs) != len(held) for refs in valued_marks)):
         return False
     holdings = 0.0
     for item in held:
@@ -2838,17 +2854,25 @@ def _pulse_paused_book_is_proven(
         symbol = instrument if instrument.startswith("ssf:") else item.get("symbol")
         source_ref = item.get("mark_source_ref")
         marked_at = _parse_time(item.get("mark_as_of"))
-        if (worth is None or marked_at == unknown
+        quantity, price = (_pulse_number(item.get(k)) for k in ("quantity", "mark_price"))
+        if (worth is None or marked_at == unknown or price is None
                 or not isinstance(source_ref, str) or not source_ref.strip()
                 or not isinstance(symbol, str) or not symbol.strip()
-                or not any(isinstance(booked, dict) and symbol == booked.get(
-                    "instrument_id" if instrument.startswith("ssf:") else "symbol") for booked in positions)
+                or symbol not in unmatched or quantity != unmatched.pop(symbol)
                 or not is_portfolio_mark_fresh(
                     symbol=symbol,
                     mark_as_of=marked_at, now_dt=_parse_time(ctx.get("snapshot_at")),
                     observed_at=item.get("mark_observed_at"), lineage=item.get("mark_lineage"),
                     calendar_evidence=item.get("mark_calendar_evidence"))):
             return False
+        # The valuation must have used this very quote: a newer one from
+        # another event says nothing about the amount already computed.
+        for refs in valued_marks:
+            used = [ref for ref in refs if isinstance(ref, dict) and ref.get("symbol") == symbol]
+            if (len(used) != 1 or used[0].get("source_ref") != source_ref
+                    or _pulse_number(used[0].get("price")) != price
+                    or _parse_time(used[0].get("as_of")) != marked_at):
+                return False
         holdings += worth
     # Rows round average entry to six places; a cent absorbs that on futures.
     return abs(value - cash - holdings) <= 0.01

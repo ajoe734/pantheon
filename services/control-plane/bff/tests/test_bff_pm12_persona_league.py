@@ -2427,6 +2427,55 @@ def test_close_pause_sums_an_open_book_only_with_every_holding_valued(change, co
     assert group["covered_runtime_count"] == covered
 
 
+def test_close_pause_newer_quote_cannot_vouch_for_an_older_valuation(tmp_path, monkeypatch):
+    quote = {"event_type": "drawdown_snapshot", "created_at": "2026-12-29T05:30:00Z", "metrics": {"drawdown": 0.0},
+             "metadata": {"mark_refs": [_close_mark("2330.TW", "2026-12-29")]}}
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[1], quote, positions=("2330",), closed=False,
+                            read=_close_listed(tmp_path, monkeypatch))(store)
+    holding, = store.summaries["rt-close-a"]["positions"]
+    assert holding["mark_as_of"] == "2026-12-29T05:30:00Z"
+    _close_assert_only_flat_books_summed(store)
+
+
+def _close_assert_only_flat_books_summed(store):
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(1316.522438)
+    assert pulse["summary"]["total_pnl"] is None
+
+
+def _close_booked(change):
+    def apply(summary):
+        change(summary["ledger_book"]["account_facts"]["positions"])
+    return apply
+
+
+def _close_sample_refs(change):
+    def apply(summary):
+        change(max(summary["quarter_equity_observations"], key=lambda o: o["as_of"])["mark_refs"])
+    return apply
+
+
+@pytest.mark.parametrize("change", [
+    _close_booked(lambda rows: rows.append(dict(rows[0], instrument_id="eq:2317", symbol="2317.TW"))),
+    _close_booked(lambda rows: rows[0].update(quantity=100.0)),
+    _close_booked(lambda rows: rows[0].update(quantity=None)),
+    _close_booked(lambda rows: rows.append(dict(rows[0]))),
+    _close_sample_refs(lambda refs: refs[0].update(source_ref="quote:other")),
+    _close_sample_refs(lambda refs: refs[0].update(price=2100.0)),
+    _close_sample_refs(lambda refs: refs[0].update(as_of="2026-12-28T05:30:00Z")),
+    _close_sample_refs(lambda refs: refs[0].update(symbol="2317.TW")),
+    _close_sample_refs(lambda refs: refs.clear()),
+], ids=["extra_booked_position", "booked_quantity", "unknown_quantity", "duplicate_booked_row",
+        "valued_source", "valued_price", "valued_time", "valued_symbol", "valued_without_marks"])
+def test_close_pause_open_book_must_match_holdings_and_valuation_one_to_one(change):
+    store = _ClosePauseStore()
+    _close_then(partial(_close_projected_events, positions=("2330",)), _HEARTBEATS[1], change)(store)
+    _close_assert_only_flat_books_summed(store)
+
+
 def test_active_binding_does_not_use_the_paused_book_proof():
     store = _ClosePauseStore()
     _close_refusal(_HEARTBEATS[1])(store)
