@@ -344,7 +344,7 @@
   }
  ],
  "tests_verified_on_head": "R9 code on the merge of dev fd8b74bc63; test_deploy_nonprod_vm.py fixtures changed afterwards and only its affected tests were rerun. The later dev merge touches persona files and another task's evidence only.",
- "earlier_review_rounds": "Round 1-5 rejection fix narratives: git history of this file at 6669ad29642a and PR #9453.",
+ "earlier_review_rounds": "Round 1-8 rejection fix narratives: git history of this file at 6669ad29642a, a687595be2 and PR #9453.",
  "writer_runtime_budget": {
   "manifest_sync_required": true,
   "writers": [
@@ -386,33 +386,6 @@
    "bound_proof": "keyed: 100000 B/day budget; run files and scheduler log: none, record cap 5000 per run only"
   }
  },
- "codex2_round7_fixes": [
-  "1: success/skip need keyed_receipts written|unchanged for this run, session partition and row count; preserved, error, no_key or no entry is not proof. The full fanout replay passes the writer's own manifest.",
-  "2: 380 full-field SSF rows fit the unchanged 100000 B budget (57840 B, measured by PR #9472).",
-  "3: all chip connectors need a successful receipt, matching manifest run/count, latest_run and run-file refs under this dataset's tree; SSF raw rows must carry contract, month, date and matching underlying; snapshot_underlyings must equal the scope.",
-  "4: anchors check every date field (event_time on the Taipei day, broken text refused), refuse dated rows without a symbol; new symbols without a previous balance stay in the denominator.",
-  "5: full-market and SSF alias conflicts match column names the way the readers do.",
-  "6: register names Claude; test_preflight_calendar_pin_and_equity_admission_stay_enforced keeps calendar_evidence_refresh_needed for the official market and expects dataset_missing for the chip profile, where the pinned governed calendar now decides."
- ],
- "behaviour_notes": [
-  "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'.",
-  "The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override.",
-  "SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more.",
-  "Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it."
- ],
- "codex2_round8_fixes": [
-  "1: a non-SSF job that is absent or names only the dataset is a plain scheduled run; all six single-endpoint profiles replay through adapter, writer, terminal and second preflight.",
-  "2: taifex_options_chip may span sessions: each listed partition is this run's, the target session is listed, record/raw/normalized agree and rows add to the run count. keyed_only skips run-file checks only for KEYED_DATASETS.",
-  "3: ingest_job.run_date is the schedule day and may be one session before the provider's data day; early, delayed and future rules stay with the publication verdict.",
-  "4: keyed proof needs integer stored_row_count >= the run's keys, and no entry of another run.",
-  "5: write and readback share ssf_raw_row_identity; a market row contradicting the margin/stockLists underlying is refused before storage; margin rows must state the underlying.",
-  "6: rows outside the anchor that state a previous balance count against the overlap minimum, adjacent and gap paths.",
-  "7: margin rows read the same symbol aliases as the pre-check, and a normalized count below the provider row count is refused."
- ],
- "codex2_round9_fixes": [
-  "1: duplicate headers, duplicate JSON keys and text/JSON date columns colliding are refused before rows are built; code columns compare as text (0050 != 50); TAIFEX and TX rows refuse conflicting dates; readback requires the stored raw row (or response header) date of every dated source to equal the session. A margin row without a date still relies on its session_chain.",
-  "2: the adapter stores snapshot_contract_underlyings on each contract row; skip and success require it, its values must equal scope minus empty, and scope must equal ingest_job.symbols. 380 rows/76 contracts: keyed partition 61640 B of 100000 B.",
-  "3: a single-session dataset may list only the session partition; ingest_job.run_date may not be after the Taipei day of the receipt.",
-  "4: each FinMind batch run that contributes coverage needs its own receipt and write evidence for the session, in preflight and terminal verifier."
- ]
+ "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
+ "codex2_round9_fixes": "1: duplicate headers, duplicate JSON keys and text/JSON date columns colliding are refused before rows are built; code columns compare as text (0050 != 50); TAIFEX and TX rows refuse conflicting dates; readback requires the stored raw row (or response header) date of every dated source to equal the session. A margin row without a date still relies on its session_chain. 2: the adapter stores snapshot_contract_underlyings on each contract row; skip and success require it, its values must equal scope minus empty, and scope must equal ingest_job.symbols. 380 rows/76 contracts: keyed partition 61640 B of 100000 B. 3: a single-session dataset may list only the session partition; ingest_job.run_date may not be after the Taipei day of the receipt. 4: each FinMind batch run that contributes coverage needs its own receipt and write evidence for the session, in preflight and terminal verifier."
 }
