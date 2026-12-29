@@ -1,0 +1,48 @@
+{
+  "task": "BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212-DEV-1",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register": "RC3 WP3.4 cockpit overview, follow-up to #8836",
+  "scope": "Local deterministic verification. The coordinator owns hosted version pairing and the unchanged five-round viewer probe.",
+  "reproduction": {
+    "base": "c879518a9dc439a1dff43adf5ba879b1a0e5fdb9",
+    "command": "python -m pytest -q services/control-plane/bff/tests/test_cockpit_tenant_read_model.py -k dev_first_read",
+    "method": "GET the calibrated overview, advance only the model's monotonic and UTC clocks by 183.476 seconds and GET once. Pass that untouched HTTP body and the same instant to check() from acceptance/probes/cockpit-roster-under-concurrent-reads. Leave refresh, max age, cold and stale wait unset in dev. No warm-up request after idle.",
+    "before": "Exit 1. The first post-idle response was refreshing. The sole probe failure was read_model_age_exceeded.",
+    "after": "Exit 0. The prior body still fails the probe at 183.476 seconds. The first post-idle response passes with 3 personas and 3 runtimes. All five section timestamps and the new built_at match the rebuild instant. Two builds total including the cold read.",
+    "attribution": "Reproduces the pinned viewer replay described in the task. The clipped initial deployment verdict alone cannot establish its failure reason."
+  },
+  "behavior": {
+    "healthy": "CockpitReadModel.read uses the existing bounded wait at age >= 60 s in dev. Other environments retain 300 s. Explicit MAX_SERVE_AGE_SECONDS overrides both healthy and failed thresholds within refresh interval..3600 s.",
+    "failure": "Section errors or a later store attempt use the 300 s default from the attempt. Background refresh remains eligible after 30 s. A successful rebuild returns to the healthy threshold. A completed failed refresh can still return old data and fail freshness. Only an exhausted wait marks rebuild_wait_exhausted.",
+    "limits": "Default 8 s stale wait capped by the cold wait, 20 s cold wait, 30 s build deadline. No changes to owner reads, sections, timestamps, tenant or role keys, acceptance checks or probe limits."
+  },
+  "runtime_budget": {
+    "registration": "docs/operations/storage-manifest.json, BFF cockpit tenant read model (process memory), control-plane BFF read path",
+    "cadence": "Existing GET-triggered rebuild only, at most one per key per refresh interval (30 s by default, 10..300 s). No readers means no builds. Zero added timers, recurring jobs, emitters, executors or writers.",
+    "count_at_hosted_scale": "1 tenant and 1 to 3 role sets per existing manifest, one overview per verified tenant, sorted role set and view.",
+    "size": "Manifest calibrated fixture size 29,317 serialized bytes per overview, or 938,144 bytes for 32 of that size. The enforced limit is by key count.",
+    "growth_per_day": "0 persistent bytes and records per day.",
+    "cap": "32 stored keys per process. One rebuild per key and two in flight process-wide on the existing section executor.",
+    "cleanup": "Least-recently-read eviction beyond 32 keys. Rebuild replaces the entry. Restart releases process memory.",
+    "bound_proof": [
+      "test_at_most_two_rebuilds_process_wide_and_32_keys_least_recently_read",
+      "test_over_age_read_refreshes_its_lru_position_before_waiting",
+      "test_seven_concurrent_over_age_reads_start_one_rebuild_and_all_get_it",
+      "test_nobody_reading_means_no_rebuild"
+    ]
+  },
+  "manifest_sync_required": false,
+  "verification": [
+    "Provisioned with scripts/dev/provision_python_distribution.py --venv-dir in the worker temporary directory.",
+    "python -m pytest -q services/control-plane/bff/tests/test_cockpit_tenant_read_model.py -k 'healthy_wait_boundary or failed_attempt_protects' (25 passed, including 31 s, 60/120/300 s +/- 1 ms, owner/partial/store failure and recovery)",
+    "python scripts/check_storage_manifest.py (406 entries, zero failures)",
+    "python scripts/check_test_wall_clock.py check and python scripts/ci_test_inventory.py check passed",
+    "The initial combined pytest batch reached its 720 s limit (exit 124). Excluded from pass counts. The three separate batches below cover all files and exited 0.",
+    "python -m pytest -q services/control-plane/bff/tests/test_cockpit_tenant_read_model.py (71 passed)",
+    "python -m pytest -q acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_tenant_fallback_audit.py (214 passed, 1 skipped for retired ResearchDispatcher)",
+    "python -m pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_control_room_slim_views.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py (107 passed, 1 opt-in measurement skipped)",
+    "Rebased onto cf4152fbeae5700b7b0aa00305f5e61f9631d74a. Verified unchanged BFF, acceptance, conftest.py and storage manifest against the tested tree. Repeated python -m pytest -q services/control-plane/bff/tests/test_cockpit_tenant_read_model.py -k 'dev_first_read or healthy_wait_boundary or failed_attempt_protects' (26 passed)."
+  ],
+  "residual_findings": []
+}
