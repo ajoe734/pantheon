@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "544f6ac577759b6f4340c981adb50e749844af6a",
+ "base": "fd8b74bc630f6436d6f63333f96fe5a4520d761b",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -76,6 +76,11 @@
    "name": "r35_offline",
    "command": "pytest -n 8 services/telemetry/ (dev merged); pytest acceptance drawdown ladder, capital test_risk_policy, persona test_pool_policy; diff_budget --base origin/dev",
    "result": "exit 0: 1836 passed, 7 skipped, 320 subtests; then 123 passed; production net +7029 (local, offline)"
+  },
+  {
+   "name": "r36_offline",
+   "command": "pytest -n 8 services/telemetry/ (dev merged); pytest acceptance drawdown ladder and pool_risk_snapshot_day, capital test_risk_policy, persona test_pool_policy; diff_budget --base origin/dev",
+   "result": "exit 0: 1844 passed, 7 skipped, 320 subtests; then 123 passed; production net +7131 (local, offline)"
   }
  ],
  "runtime_budget": {
@@ -304,6 +309,17 @@
    "Coverage time must be strict RFC 3339 with a UTC year in 1970-9998; a per-pool check error no longer stops later pools."
   ],
   "read_cost": "Local postgres, one binding, plain heartbeats over 4 days: 10k 0.26 s, 100k 1.09 s, 300k 3.62 s; a timeout stays fail-closed. No new persisted field, writer or schedule.",
+  "manifest_sync_required": true
+ },
+ "r36": {
+  "fixes": [
+   "A stored ladder limit no replayed event stated by that row's day (never-filled and policy-silent late days excepted: stated at all) is a contradiction. So is a flat-cash or account amount that a later day's read should have replaced, or a rank 2 equity no valuation of that day states.",
+   "A contradicted summary only gets its peaks refused. It is not replayed or reconciled, so each later startup sees the same contradiction and a complete inventory can still recover it.",
+   "The reader also returns, per binding, the first plain heartbeat carrying each distinct rollover boundary or fill count."
+  ],
+  "tests": "Real postgres reader, b9495a9d persistence, production inventory loader, two startups: the three R36 findings in idle and valuation shapes; incomplete inventories fail both probes, then match a fresh replay once complete. In the retired-policy case the fresh replay itself fails both probes.",
+  "limits": "An inventory and database that both lost a read leaving no trace in the summary cannot be detected. The two exceptions above are inferred from the older writer's behaviour, not recorded provenance.",
+  "ci_residual": "Run 52491277741 source_ingestion test_failed_bootstrap_stage_line_records_attempts_wait_and_budget (0.662 s against < 0.650) is in files identical to dev; it belongs to TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209 and is not changed here.",
   "manifest_sync_required": true
  }
 }
