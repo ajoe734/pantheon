@@ -117,7 +117,8 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
             "rules; check tool_version/profile_revision/applicable_data/confounders, re-read "
             "persona_capability_snapshot when reread_capability_snapshot_required=true, do not blame one tool when "
             "confounded, and record tool_experience_ref + tool_experience_disposition (adopted|ignored|retested) + "
-            "reason citing canonical_ref.\n"
+            "reason citing only shown Observe.tool_experiences canonical_ref (never source_refs or raw memory_id; "
+            "private, omit from consult_request).\n"
             if observe.get("tool_experiences")
             else ""
         )
