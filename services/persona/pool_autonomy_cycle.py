@@ -474,6 +474,16 @@ class PoolAutonomyCycle:
             except Exception as exc:  # noqa: BLE001 - fail closed, record why
                 record = {"run_at": self.now(), "matched": 0, "excluded": [], "candidates_considered": 0,
                           "reason": "discovery_unavailable:" + _owner_failure(exc), "actions": []}
+                # Research replaces last_run. Retry the unscored window from its verified
+                # start, never from the next page or a rejected checkpoint.
+                try:
+                    resume = _validated_read_resume(persona, demand)
+                except (ValueError, KeyError):
+                    pass
+                else:
+                    record["partial"] = True
+                    if resume:
+                        record["read_resume"] = resume
             try:
                 ports.record_discovery(persona, demand["demand_id"], record)
                 entry["recorded"] = True
@@ -951,6 +961,17 @@ def _read_resume(persona, demand, seed=None, spec=None):
     return {"scope": hashlib.sha256(json.dumps(scope).encode()).hexdigest(), "seed": seed, "spec": spec}
 
 
+def _validated_read_resume(persona, demand):
+    last = (demand.get("discovery") or {}).get("last_run") or {}
+    resume = last.get("read_resume", {}) if isinstance(last, Mapping) else None
+    if not isinstance(resume, dict):
+        raise ValueError("discovery_cursor_scope_mismatch")
+    verified = _read_resume(persona, demand, resume.get("seed"), resume.get("spec"))
+    if resume != verified:
+        raise ValueError("discovery_cursor_scope_mismatch")
+    return verified
+
+
 class StrategySpecRead(list):
     """Registry StrategySpecs read for discovery plus how complete and how large the read was."""
 
@@ -1090,10 +1111,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
             raise RuntimeError("discovery_sources_unconfigured")
         import importlib
         module = importlib.import_module("services.control_plane.persona.persona_strategy_discovery")
-        last = (demand.get("discovery") or {}).get("last_run") or {}
-        resume = last.get("read_resume", {})
-        if not isinstance(resume, dict) or resume != _read_resume(persona, demand, resume.get("seed"), resume.get("spec")):
-            raise ValueError("discovery_cursor_scope_mismatch")
+        resume = _validated_read_resume(persona, demand)
         tenant = persona["tenant_id"]
         continuation = {"page_token": resume["seed"], "page_token_tenant_id": tenant} if resume.get("seed") else {}
         reading_registry = False
