@@ -193,5 +193,43 @@
       "two batches hit their time bound and are not counted; rerun split above"
     ],
     "hosted": "Not run."
+  },
+  "review_findings_68dd40c147": [
+    {
+      "finding": "1 an unproven components tail after a newer price run held the price cursor (max_records 1 and 500, empty list)",
+      "fix": "the price cursor commits on the verified prefix and stops before the unproven tail; degraded, no component receipt, a still cursor with no new proof is refused as before",
+      "proof": [
+        "the_price_cursor_reaches_a_proven_price_run_before_an_unproven_tail",
+        "an_intact_tail_is_consumed_and_stored_once",
+        "a_held_store_or_full_capacity_beside_an_unproven_tail_recovers_once"
+      ]
+    },
+    {
+      "finding": "2 a repaired earlier bundle was never replayed while the tail stayed unreadable",
+      "fix": "replays no longer require an empty pending list: they share the pull when only components bundles wait, within the existing reread and time budgets, and do not move the cursor",
+      "proof": [
+        "a_repaired_bundle_is_recovered_once_while_the_tail_stays_unreadable"
+      ]
+    }
+  ],
+  "verification_68dd40c147_fixes": {
+    "head_tested": "ebdd4a60c5 merged with origin/dev d83aedd876; only this evidence entry added afterwards",
+    "results": [
+      "test_intraday_volume_bounds.py, 422 collected, six batches: 77+74+65+70+70+66 passed",
+      "test_intraday_volume_basis.py and retention: 197 passed",
+      "deploy/collector/tests: 864 passed, 8 skipped",
+      "test_scheduler, test_scheduled_connector, test_pin_source, test_market_data_storage: 178 passed, 1 skipped",
+      "acceptance/test_retention_dry_run.py: 147 passed; test_retention.py: 35 passed, 1 skipped; test_retention_sessions.py: 5 passed",
+      "scripts/test_dev_tw_market_refresh.py, 297 collected, six batches: all passed",
+      "storage manifest test and check: exit 0; diff_budget against origin/dev: exit 0",
+      "one combined retention batch hit its time bound and is not counted; split and rerun above"
+    ],
+    "earlier_on_ebdd4a60c5": [
+      "the groups that had timed out, rerun split: intraday reconcile group 187, pending_official_recheck 135, snapshot_symbol_identity 120, report bounds group 24, hosted market_identity and native_records 144, all passed",
+      "receipts from run claude-20261229T153203Z-9bdd9ac2: the remaining test_collector_* files, official_market identity and test_intraday_hosted.py groups passed; dev added no change under services/source_ingestion, deploy/collector or acceptance afterwards"
+    ],
+    "advisory_guard": "build-input reader inventory guard (continue-on-error in branch-ci.yml) fails locally: it lists readers added here and readers in files this task does not touch. The inventory file is outside this task's artifacts.",
+    "earlier_ci_failures": "all attempt 1. Runtime mirror guard/Diff budget (b66272b6); sweep shard 2 test_retention_dry_run (193c0be0); Smoke/Storage manifest check (35cbe805); Smoke/source ingestion tests raw_hash_mismatch (7ac0cf0a); sweep shard 1 test_dev_tw_market_refresh 600s timeout (8410bcbd). Each rechecked above.",
+    "hosted": "Not run."
   }
 }
