@@ -270,36 +270,12 @@
   "local_full_suite": "458 passed in 426.71s (429s wall), single-file command, timeout 600"
  },
  "verification": [
-  {
-   "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check",
-   "exit_code": 0,
-   "result": "ok"
-  },
-  {
-   "command": "pytest scripts/test_dev_tw_market_refresh.py",
-   "exit_code": 0,
-   "result": "458 passed in 426.71s"
-  },
-  {
-   "command": "pytest 9 source_ingestion suites (chip schedule, controller, broker x2, finmind, official x2, taifex forms, provider adapter)",
-   "exit_code": 0,
-   "result": "783 passed, 1 skipped"
-  },
-  {
-   "command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py",
-   "exit_code": 0,
-   "result": "166 passed"
-  },
-  {
-   "command": "pytest test_deploy_nonprod_vm.py in 4 batches",
-   "exit_code": 1,
-   "result": "362 passed, 2 skipped, 1 failed: test_preflight_and_readback_take_shared_helpers_from_running_script_not_hosted_checkout, which also fails on 7dda4416fe (margin receipt fixture had no storage manifest)"
-  },
-  {
-   "command": "that test alone after adding storage_refs and latest_run to the fixture (assertions unchanged)",
-   "exit_code": 0,
-   "result": "1 passed"
-  }
+  {"command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check", "exit_code": 0, "result": "ok"},
+  {"command": "pytest scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "458 passed in 426.71s"},
+  {"command": "pytest 9 source_ingestion suites (chip schedule, controller, broker x2, finmind, official x2, taifex forms, provider adapter)", "exit_code": 0, "result": "783 passed, 1 skipped"},
+  {"command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py", "exit_code": 0, "result": "166 passed"},
+  {"command": "pytest test_deploy_nonprod_vm.py in 4 batches", "exit_code": 1, "result": "362 passed, 2 skipped, 1 failed: test_preflight_and_readback_take_shared_helpers_from_running_script_not_hosted_checkout, which also fails on 7dda4416fe (margin receipt fixture had no storage manifest)"},
+  {"command": "that test alone after adding storage_refs and latest_run to the fixture (assertions unchanged)", "exit_code": 0, "result": "1 passed"}
  ],
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
