@@ -28,7 +28,9 @@ Modes:
           consistency and `deploymentState`, expected backend/frontend SHAs & image digest).
         - Validates actual bound session runtime schema/version/digest evidence
           (`pantheon-persona-tools`, `llm_input_observed`, canonical SHA-256 recomputation over
-          the returned parameter schema, core tools never falsely verified).
+          the returned parameter schema). For native sessions_spawn use the snapshot taken
+          with include_schema_ref=sessions_spawn after tool_describe. This verifies availability
+          only. Delegation, completion and artifact readback are checked by acceptance/persona_day.py.
         - Validates independent Persona owner `/api/personas/{persona_id}/action-capability`
           readback (and optional broker `/api/openclaw-adapter/agents/persona-tools/runs/{run_ref}`
           readback) with matching `snapshot_id`, `persona_id`, `tenant_id`, and allowed tools.
@@ -62,6 +64,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
+from integrations.openclaw.persona_agent_sync import research_child_agent_id  # noqa: E402
 from scripts.disposable_container import label_args  # noqa: E402
 
 PLUGIN_DIR = REPO_ROOT / "integrations" / "openclaw" / "plugins" / "pantheon-persona-tools"
@@ -72,7 +75,7 @@ PINNED_OPENCLAW_IMAGE = (
 VERIFIED_PLUGIN_ID = "pantheon-persona-tools"
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ACCEPTED_DEPLOYMENT_STATES = frozenset({"accepted", "functional-accepted"})
-_CORE_FORBIDDEN_VERIFIED_TOOLS = frozenset({"read", "write", "edit", "exec", "bash", "shell"})
+_CORE_FORBIDDEN_VERIFIED_TOOLS = frozenset({"read", "write", "edit", "exec", "bash", "shell", "sessions_yield"})
 
 
 def _free_port() -> int:
@@ -960,6 +963,7 @@ def _validate_session_snapshot(
     if expected_run_ref and run_ref and run_ref != expected_run_ref:
         failures.append(f"session_snapshot_run_ref_mismatch:expected={expected_run_ref},observed={run_ref}")
 
+    runtime_obj = snap.get("runtime") if isinstance(snap.get("runtime"), dict) else {}
     raw_effective = snap.get("effective")
     effective_map: Dict[str, Dict[str, Any]] = {}
     observed_versions: List[str] = []
@@ -981,9 +985,22 @@ def _validate_session_snapshot(
             if str(entry.get("availability_status") or "").strip() != "verified":
                 failures.append(f"session_snapshot_effective_not_verified:{cap_id}")
             server_id = str(entry.get("server_id") or "").strip()
+            version = str(entry.get("version") or "").strip()
+            if cap_id == "sessions_spawn":
+                try:
+                    approved_child = research_child_agent_id(persona_id)
+                except ValueError:
+                    approved_child = None
+                if (not approved_child or entry.get("approved_child_agent_id") != approved_child
+                        or server_id != "openclaw-gateway-core" or version != "2026.7.1"
+                        or version != runtime_obj.get("deployed_version")
+                        or entry.get("schema_provenance") != "tool_describe_observed"
+                        or cap_id in effective_map):
+                    failures.append("session_snapshot_native_spawn_unverified")
+                effective_map[cap_id] = entry
+                continue
             if server_id != VERIFIED_PLUGIN_ID:
                 failures.append(f"session_snapshot_unexpected_server_id:{cap_id}:{server_id or 'missing'}")
-            version = str(entry.get("version") or "").strip()
             if not version or version.lower() == "unknown":
                 failures.append(f"session_snapshot_version_unverified:{cap_id}")
             else:
@@ -1002,7 +1019,7 @@ def _validate_session_snapshot(
     loaded_version = unique_versions[0] if len(unique_versions) == 1 else ""
     if len(unique_versions) > 1:
         failures.append(f"session_snapshot_split_plugin_versions:{','.join(unique_versions)}")
-    if expected_plugin_version and loaded_version and loaded_version != expected_plugin_version:
+    if expected_plugin_version and loaded_version != expected_plugin_version:
         failures.append(
             f"session_snapshot_plugin_version_mismatch:expected={expected_plugin_version},observed={loaded_version}"
         )
@@ -1025,13 +1042,24 @@ def _validate_session_snapshot(
         sl_prov = str(sl.get("schema_provenance") or "").strip()
         sl_digest = str(sl.get("schema_digest") or "").strip()
         sl_schema = sl.get("schema")
-        if sl_server != VERIFIED_PLUGIN_ID:
+        if "sessions_spawn" in effective_map and sl_cap != "sessions_spawn":
+            failures.append("schema_lookup_native_spawn_required")
+        if sl_cap == "sessions_spawn":
+            properties = sl_schema.get("properties") if isinstance(sl_schema, dict) else None
+            if (sl_server != "openclaw-gateway-core" or sl_ver != runtime_obj.get("deployed_version")
+                    or sl_prov != "tool_describe_observed" or not isinstance(properties, dict)
+                    or sl_schema.get("type") != "object" or not isinstance(sl_schema.get("required"), list)
+                    or "task" not in sl_schema["required"] or any(
+                        not isinstance(properties.get(key), dict) or properties[key].get("type") != "string"
+                        for key in ("agentId", "task"))):
+                failures.append("schema_lookup_native_spawn_unverified")
+        elif sl_server != VERIFIED_PLUGIN_ID:
             failures.append(f"schema_lookup_unexpected_server_id:{sl_server or 'missing'}")
         if not sl_ver or sl_ver.lower() == "unknown":
             failures.append("schema_lookup_version_unverified")
-        elif loaded_version and sl_ver != loaded_version:
+        elif sl_cap != "sessions_spawn" and loaded_version and sl_ver != loaded_version:
             failures.append(f"schema_lookup_version_mismatch:effective={loaded_version},lookup={sl_ver}")
-        if sl_prov != "llm_input_observed":
+        if sl_cap != "sessions_spawn" and sl_prov != "llm_input_observed":
             failures.append(f"schema_lookup_unverified_provenance:{sl_prov or 'missing'}")
         if not isinstance(sl_schema, dict) or not sl_schema:
             failures.append("schema_lookup_missing_parameter_schema_object")
@@ -1054,7 +1082,6 @@ def _validate_session_snapshot(
             "schema_transformed": sl.get("schema_transformed"),
         }
 
-    runtime_obj = snap.get("runtime") if isinstance(snap.get("runtime"), dict) else {}
     summary = {
         "persona_id": persona_id,
         "tenant_id": tenant_id,
@@ -1063,7 +1090,7 @@ def _validate_session_snapshot(
         "purpose": purpose,
         "profile_revision": profile_revision,
         "deployed_version": runtime_obj.get("deployed_version"),
-        "server_id": VERIFIED_PLUGIN_ID if effective_map else "",
+        "server_id": schema_lookup_summary.get("server_id", ""),
         "loaded_plugin_version": loaded_version,
         "effective_tools": sorted(effective_map.keys()),
         "schema_lookup": schema_lookup_summary,
@@ -1112,6 +1139,11 @@ def _validate_owner_readback(
         if s_revision and owner_revision and owner_revision != s_revision:
             failures.append(f"owner_session_profile_revision_mismatch:session={s_revision},owner={owner_revision}")
         for tool_name in session_summary.get("effective_tools") or []:
+            if tool_name == "sessions_spawn" and (
+                not {"sessions_spawn", "tool_describe", "tool_call"} <= set(owner.get("effective_tools") or [])
+                or {"sessions_spawn", "tool_describe", "tool_call"}.intersection(owner.get("revoked_tools") or [])
+            ):
+                failures.append("owner_native_spawn_not_authorized")
             if owner_tools and tool_name not in owner_tools:
                 failures.append(f"owner_session_tool_not_permitted:{tool_name}")
 

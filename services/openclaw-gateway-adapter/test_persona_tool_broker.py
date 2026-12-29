@@ -423,6 +423,109 @@ def _delegations(broker, ref):
     return [e["payload"] for e in broker._store.list_child_events_for_run(ref) if e["kind"] == "_child_delegation"]
 
 
+@pytest.mark.parametrize("case", [
+    "verified", "directory_only", "digest_only", "fake_digest", "mismatched_digest", "plugin_source",
+    "different_gateway", "different_version", "stale", "different_run", "different_session", "other_persona",
+    "untrusted_call", "other_child", "wrong_parent", "wrong_tenant", "revoked", "dispatch_revoked", "at_capacity",
+    "expired", "no_agent_field", "plugin_version", "yield_description", "ambiguous",
+])
+def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(tmp_path, monkeypatch, case):
+    import main as adapter
+    from persona_tool_broker import _schema_digest
+
+    now = time.time()
+    tools = list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"])
+    owner = {"persona_id": ALPHA, "status": "allowed", "executable": True, "run_purpose": "daily_cycle",
+             "snapshot_id": "snap", "effective_tools": tools}
+    records = adapter._extract_runtime_tool_records({"tools": [
+        {"id": name, "label": name, "source": "core", "description": "Gateway directory"}
+        for name in ("read", "sessions_spawn", "sessions_yield")
+    ]}, gateway_version="2026.7.1")
+    gw = next(item for item in records if item["name"] == "sessions_spawn")
+    assert gw["schema_digest"] == "unknown"
+    broker, agents = _delegating_broker(
+        tmp_path, clock=lambda: now, capability_get=lambda *a, **kw: owner,
+        gateway_catalog_get=_ok_gateway_catalog(records))
+    agents[ALPHA]["subagents"] = {"allowAgents": [CHILD_AGENT]}
+    ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")["run_ref"]
+    schema = {"type": "object", "required": ["task"], "properties": {
+        "task": {"type": "string"}, "agentId": {"type": "string"}}}
+    if case == "no_agent_field":
+        del schema["properties"]["agentId"]
+    native = {"id": CORE_SPAWN, "source": "openclaw", "source_name": "core", "tool_call_id": "describe",
+              "provenance": "tool_describe_observed", "gateway_version": "2026.7.1", "observed_at_ms": int(now * 1000),
+              "parameters": schema, "schema_digest": _schema_digest(schema)}
+    hook = {"plugin_id": "pantheon-persona-tools", "plugin_version": "1.0.0", "agent_id": ALPHA,
+            "session_key": SESSION_KEY, "run_id": "run-a", "observed_at_ms": int(now * 1000),
+            "provenance": "llm_input_observed", "tools": [{"name": "sessions_spawn", "parameters": schema}]}
+    factory = {**hook, "provenance": "tool_factory_registered"}
+    if case == "untrusted_call":
+        factory["native_spawn"] = native
+    elif case != "directory_only":
+        hook["native_spawn"] = native
+    if case == "digest_only":
+        gw["schema_digest"] = native["schema_digest"]
+        del native["parameters"]
+    elif case == "fake_digest":
+        native["schema_digest"] = "sha256:" + "0" * 64
+    elif case == "mismatched_digest":
+        gw["schema_digest"] = "sha256:" + "1" * 64
+    elif case == "plugin_source":
+        gw.update(source="plugin", plugin_id="pantheon-persona-tools")
+    elif case == "different_gateway":
+        gw["version"] = "2026.7.2"
+    elif case == "different_version":
+        native["gateway_version"] = "2026.7.2"
+    elif case == "stale":
+        native["observed_at_ms"] -= 301000
+    elif case == "different_run":
+        hook["run_id"] = "another"
+    elif case == "different_session":
+        hook["session_key"] += "-another"
+    elif case == "other_persona":
+        hook["agent_id"] = BETA
+    elif case == "other_child":
+        agents[ALPHA]["subagents"]["allowAgents"] = ["other-child"]
+    elif case == "wrong_parent":
+        agents[CHILD_AGENT]["parent_persona_id"] = BETA
+    elif case == "wrong_tenant":
+        agents[CHILD_AGENT]["tenant_id"] = "another"
+    elif case == "revoked":
+        owner["revoked_tools"] = ["sessions_spawn"]
+    elif case == "dispatch_revoked":
+        owner["revoked_tools"] = ["tool_call"]
+    elif case == "at_capacity":
+        monkeypatch.setattr(broker, "_active_child_count", lambda _: 2)
+    elif case == "expired":
+        owner["access_status"] = "expired"
+    elif case == "plugin_version":
+        factory["plugin_version"] = "1.0.1"
+    elif case == "yield_description":
+        native["id"] = "openclaw:core:sessions_yield"
+    elif case == "ambiguous":
+        records.append(dict(gw))
+    body = {"agent_id": ALPHA, "session_key": SESSION_KEY, "run_id": "run-a", "tool_call_id": "snap-call",
+            "tool": "persona_capability_snapshot", "params": {"include_schema_ref": "sessions_spawn"}}
+    auth = broker.handle(authorization=f"Bearer {TOKEN}", authorize_only=True, body={**body, "plugin_runtime": hook})
+    if case == "expired":
+        assert auth.status_code == 403 and auth.body["reason"] == "capability_expired"
+        return
+    assert auth.status_code == 200
+    response = broker.handle(authorization=f"Bearer {TOKEN}", body={**body, "plugin_runtime": factory})
+    assert response.status_code == 200
+    result = response.body["result"]
+    assert _delegations(broker, ref) == []
+    if case == "verified":
+        assert [entry["capability_id"] for entry in result["effective"]] == ["sessions_spawn"]
+        assert result["effective"][0]["approved_child_agent_id"] == CHILD_AGENT
+        assert result["schema_lookup"]["schema"] == schema
+        assert result["schema_lookup"]["server_id"] == "openclaw-gateway-core"
+    else:
+        assert result["effective"] == []
+        assert result["schema_lookup"]["schema"] == "unknown"
+        assert all(not row["invocable"] for row in result["unknown_or_degraded"])
+
+
 def test_wrapped_spawn_reserves_correlates_and_returns_once(tmp_path):
     def owner_read(persona_id, **query):
         return {**{k: query[k] for k in ("ticket_id", "kind", "artifact_id")}, "checksum": "a" * 64}

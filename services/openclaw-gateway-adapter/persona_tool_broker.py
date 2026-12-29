@@ -70,6 +70,7 @@ from integrations.openclaw.persona_agent_sync import (
     assert_persona_research_child_tool_profile,
     assert_persona_research_readonly_tool_profile,
     persona_tool_profile_revision,
+    research_child_agent_id,
 )
 from integrations.openclaw.persona_memory_bridge import normalize_retrieval_hits
 from services.governance.approval_targets import (
@@ -761,6 +762,7 @@ MAX_CAPABILITY_CURSOR_CHARS = 512
 CAPABILITY_CURSOR_TTL_SECONDS = 300.0
 CAPABILITY_SNAPSHOT_SCHEMA_VERSION = "persona_capability_snapshot.v1"
 PLUGIN_ID = "pantheon-persona-tools"
+_NATIVE_SPAWN_ID = "openclaw:core:sessions_spawn"
 MAX_PLUGIN_RUNTIME_BYTES = 32768
 PLUGIN_RUNTIME_MAX_AGE_SECONDS = 300.0
 
@@ -3250,6 +3252,9 @@ class PersonaToolBroker:
             "profile_scope": profile_scope,
             "pantheon_tool_grants": tool_grants,
         }
+        subagents = entry.get("subagents")
+        if isinstance(subagents, Mapping) and isinstance(subagents.get("allowAgents"), list):
+            resolved["allowed_child_agents"] = list(subagents["allowAgents"])
         if isinstance(entry.get("tenant_id"), str) and entry["tenant_id"].strip():
             resolved["tenant_id"] = entry["tenant_id"].strip()
         if isinstance(entry.get("parent_persona_id"), str) and entry["parent_persona_id"].strip():
@@ -8290,6 +8295,71 @@ class PersonaToolBroker:
         return {**gw, "server_id": observed["server_id"], "version": observed["version"],
                 "schema_digest": observed["schema_digest"], "schema": schema, "schema_provenance": provenance}
 
+    def _native_spawn_entry(
+        self, gw: Mapping[str, Any], observation: Any, *, deployed_version: str,
+        agent: Mapping[str, Any], owner: Mapping[str, Any], run: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Read-only preview of the native route. Never reserve or authorize a child here."""
+        if (gw.get("source") != "core" or gw.get("server_id") != "openclaw-gateway-core"
+                or gw.get("plugin_id") or gw.get("ambiguous")
+                or deployed_version != "2026.7.1" or gw.get("version") != deployed_version):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        persona_id, tenant = agent["persona_id"], run["tenant_id"]
+        if (run["purpose"] != PURPOSE_DAILY_CYCLE or owner.get("run_purpose") != PURPOSE_DAILY_CYCLE
+                or owner.get("snapshot_id") != run["snapshot_id"] or owner.get("tenant_id", tenant) != tenant
+                or agent.get("tenant_id") != tenant):
+            raise BrokerRefusal(403, "daily_cycle_not_authorized")
+        _, _, tools = self._verify_daily_cycle_owner_payload(
+            persona_id, owner, expected_snapshot_id=run["snapshot_id"], required_tool="sessions_spawn")
+        if not {"tool_call", "tool_describe"} <= tools or any(
+            not self._profile_allows(agent["profile"], name) for name in ("tool_call", "tool_describe")
+        ):
+            raise BrokerRefusal(403, "tool_not_authorized_by_owner")
+        try:
+            child_id = research_child_agent_id(persona_id)
+        except ValueError as exc:
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child") from exc
+        if agent.get("allowed_child_agents") != [child_id]:
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
+        child = self.resolve_agent(child_id)
+        if (child["profile_scope"] != PURPOSE_RESEARCH_CHILD or child.get("parent_persona_id") != persona_id
+                or child.get("tenant_id") != tenant):
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
+        limits = self.config.limits or DEFAULT_RUN_LIMITS
+        remaining = sum(int(n) for n in limits.values()) - self._store.count_calls_for_run(run["run_ref"])
+        if remaining <= 0:
+            raise BrokerRefusal(429, "run_call_limit_exceeded")
+        compute_research_child_intersection(
+            parent_profile=agent["profile"], child_profile=child["profile"],
+            parent_tenant=tenant, child_tenant=child["tenant_id"], parent_effective_tools=tools,
+            parent_remaining_calls=remaining, active_children=self._active_child_count(run["run_ref"]),
+        )
+        # A directory digest alone cannot prove the actual parameters of a hidden tool.
+        if not isinstance(observation, Mapping):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        at = observation.get("observed_at_ms")
+        call_id = observation.get("tool_call_id")
+        schema = observation.get("parameters")
+        if (observation.get("provenance") != "tool_describe_observed"
+                or observation.get("id") != _NATIVE_SPAWN_ID or observation.get("source") != "openclaw"
+                or observation.get("source_name") != "core" or observation.get("gateway_version") != deployed_version
+                or not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 200
+                or type(at) is not int or not -60000 <= self._clock() * 1000 - at <= PLUGIN_RUNTIME_MAX_AGE_SECONDS * 1000
+                or not isinstance(schema, dict) or schema.get("type") != "object"
+                or not isinstance(schema.get("required"), list) or "task" not in schema["required"]
+                or not isinstance(schema.get("properties"), dict)):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        for name in ("task", "agentId"):
+            field = schema["properties"].get(name)
+            if not isinstance(field, dict) or field.get("type") != "string":
+                raise BrokerRefusal(403, "runtime_identity_unverified")
+        digest = _schema_digest(schema)
+        if (observation.get("schema_digest") != digest or gw.get("schema_digest") not in (None, "", "unknown", digest)
+                or (gw.get("schema") is not None and gw["schema"] != schema)):
+            raise BrokerRefusal(403, "schema_digest_mismatch")
+        return {**gw, "schema_digest": digest, "schema": schema, "schema_provenance": "tool_describe_observed",
+                "input_type": "object{agentId:string,task:string}", "approved_child_agent_id": child_id}
+
     def _capability_snapshot(
         self,
         params: Dict[str, Any],
@@ -8473,7 +8543,7 @@ class PersonaToolBroker:
                                 # The name only selects a candidate. Check its source separately.
                                 name = MCP_CANONICAL_NAMES.get(name, name)
                                 if name and not _is_forbidden_capability(name, str(item.get("side_effects") or "")):
-                                    if name in MCP_CONTRACTS and name in gateway_tools:
+                                    if (name in MCP_CONTRACTS or name == "sessions_spawn") and name in gateway_tools:
                                         item = {"ambiguous": True}
                                     gateway_tools[name] = item
             except GatewayCatalogError as exc:
@@ -8484,6 +8554,7 @@ class PersonaToolBroker:
                 degraded_reasons.append(f"gateway_catalog_unavailable:{type(exc).__name__}")
 
         registrations = []
+        native_spawn = None
         # 2b. Reconcile verified host-authenticated plugin runtime metadata with tools.effective.
         # Only attests tools owned by pantheon-persona-tools (source=="plugin", plugin_id==PLUGIN_ID)
         # whose post-normalization schema was directly observed on this exact (agent, session, run).
@@ -8525,6 +8596,9 @@ class PersonaToolBroker:
                     # Separate from plugin tools. Only a fresh, same-version hook +
                     # single-use factory call can supply the registration evidence.
                     if verified_call is not None and run_id:
+                        # Native descriptions share the one-use authorization envelope only.
+                        # They never inherit plugin schema, server id or version.
+                        native_spawn = hook_runtime.get("native_spawn")
                         rows = call_runtime.get("mcp_registrations")
                         if isinstance(rows, list) and len(rows) <= len(MCP_CONTRACTS):
                             registrations = rows
@@ -8685,6 +8759,22 @@ class PersonaToolBroker:
                     unknown_items.append(entry)
                     _index_schema(entry, summary)
                     continue
+                if tool_name == "sessions_spawn":
+                    try:
+                        gw_entry = self._native_spawn_entry(
+                            gw_entry, native_spawn, deployed_version=runtime_info["deployed_version"],
+                            agent=agent, owner=owner_data, run=run)
+                    except BrokerRefusal as exc:
+                        entry, summary = self._build_tool_entry(
+                            tool_name, category="unknown_or_degraded", invocable=False, discoverable=True,
+                            availability_status="unknown", reason=exc.reason, run_ref=str(run["run_ref"]))
+                        if exc.reason == "runtime_identity_unverified" and gw_entry.get("source") == "core":
+                            entry["discovery"] = {"tool_describe": {"id": _NATIVE_SPAWN_ID},
+                                                  "recheck": {"include_schema_ref": tool_name}}
+                        unknown_items.append(entry)
+                        _index_schema(entry, summary)
+                        degraded_reasons.append(f"{exc.reason}:{tool_name}")
+                        continue
                 pin = owner_pins.get(tool_name) or {}
                 pin_conflict = str(pin.get("pin_conflict") or "").strip()
                 if pin_conflict:
@@ -8781,6 +8871,8 @@ class PersonaToolBroker:
                     gateway_entry=gw_entry,
                     run_ref=str(run["run_ref"]),
                 )
+                if tool_name == "sessions_spawn":
+                    entry["approved_child_agent_id"] = gw_entry["approved_child_agent_id"]
                 effective_items.append(entry)
                 _index_schema(entry, summary)
             # Tools present in the bound historical snapshot that current owner authority
