@@ -284,6 +284,8 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
     returns = _returns(rows, holidays)
     ladder: Optional[dict[str, Any]] = None
     peak = None
+    proven_high = 0.0  # highest initial cash or equity a proven row shows
+    refused_high = 0.0  # highest unproven peak bound that may be a read the ledger refused
     for index, row in enumerate(rows):
         nulls = dict(row.get("nulls_base") or {})
         equity = row.get("equity")
@@ -306,6 +308,8 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
                                              as_of=row["as_of"], seed_peak=seed)
             ladder_known = thresholds is not None
             peak = ladder["peak"]
+            proven_high = max(proven_high, _finite(seed) or 0.0, 0.0 if row.get("measurement_unverified") else equity)
+            refused_high = max(refused_high, _finite(row.get(_REFUSED_PEAK)) or 0.0)
         row["peak_equity"] = peak if equity is not None else None
         if equity is None or peak is None:
             row["drawdown_pct"] = None
@@ -313,6 +317,12 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
         elif row.get("measurement_unverified"):
             row["drawdown_pct"] = None
             nulls["drawdown_pct"] = row["measurement_unverified"]
+            ladder_known = False
+        elif proven_high < peak <= refused_high:
+            # Only unproven readings reach this peak, and the amount is one the journal also read: a
+            # history where it happened and one where it did not persist the same legacy summary.
+            row["drawdown_pct"] = None
+            nulls["drawdown_pct"] = MEASUREMENT_UNVERIFIED
             ladder_known = False
         else:
             row["drawdown_pct"] = round(max(0.0, (peak - equity) / peak), 10)
@@ -1126,6 +1136,7 @@ UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refus
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
 _PRECLOSE_REFUSAL = "_preclose_refusal"  # row refused for a pre-close read; judged again on every pass
+_REFUSED_PEAK = "_refused_read_peak"  # unproven peak bound whose amount the journal also read
 ACCOUNT_JOURNAL_KEY = "_pool_risk_account_journal"  # {binding: [[at, fills, revision, initial_cash, cash]]}
 _MAX_ACCOUNT_JOURNAL_READS = 128
 _MAX_ACCOUNT_JOURNAL_BINDINGS = 4
@@ -2154,9 +2165,9 @@ def _legacy_row_revisions(
     """Highest revision the inventory's own events can give each day's pre-upgrade flat row.
 
     Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order(day, pair, needed)`` tries
-    orders of that day's events and counts only those ending on ``pair``; ``late`` also lets other days' account
-    reads arrive between them. Without ``late`` only a judgement that replaces no amount may rely on it; with it,
-    only one replacing a value the ledger refused. The search stops at ``needed`` or at its bound, keeping what it has proven.
+    orders of that day's events and counts only those ending on ``pair``. Only a judgement that replaces no amount
+    may rely on it: a possible arrival order is not evidence that an amount was overwritten. The search stops at
+    ``needed`` or at its bound, keeping what it has proven.
     """
     by_day: dict[str, list[tuple[Any, ...]]] = {}
     for ev in events:
@@ -2175,19 +2186,13 @@ def _legacy_row_revisions(
         if state[7]:
             in_order[day] = state[7]
 
-    def any_order(day: str, pair: tuple[float, float], needed: int, *, late: bool = False) -> int:
+    def any_order(day: str, pair: tuple[float, float], needed: int) -> int:
         steps = by_day.get(day)
         if not steps:
             return 1
         kinds: dict[tuple[Any, ...], int] = {}
         for step in steps:
             kinds[step] = kinds.get(step, 0) + 1
-        if late:  # another day's read only moves the account: it writes no row of this day
-            for other, other_steps in by_day.items():
-                for step in other_steps if other != day else ():
-                    if step[4] is not None:
-                        moved = (step[0], False, None, None, step[4])
-                        kinds[moved] = 1
         order = list(kinds)
         first = (*before[day][:6], None, 0)
         seen = {(first, tuple(kinds[k] for k in order))}
@@ -3510,9 +3515,6 @@ def _judge_stored_measurement(
         explained = rewrites_explained
         stale = plan["stale_closes"].get((bid, day_iso)) or ()
         superseded = stored in closing or stored in stale
-        # The ledger refused the stored value and adopted another: a late delivery explains the rewrite.
-        if not explained and stored in stale and stored not in closing and latest in closing:
-            explained = revision <= any_order(day_iso, stored, revision, late=True)
         # With no adopted read of its own, a day's refused read is only what the legacy writer left.
         # A legacy writer may also have kept a refused read of an earlier day since the adopted one.
         if (bid, day_iso) in plan["carried_days"]:
@@ -5816,6 +5818,17 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
             source.update(initial_cash=read[3], cash=read[4], equity=read[4], valuation_as_of=None)
         if any(row.get(k) != v for k, v in source.items()):
             row.update(source)
+            changed.append(day_iso)
+    for row in rows:
+        high = _finite(row.get("_peak_equity_candidate"))
+        if high is None or str(row.get("pool_id") or "").strip() != pool_str or row.get(_REFUSED_PEAK) == high:
+            continue
+        # A peak bound the journal read may be one the ledger never showed; one it never read is an
+        # account-only reading and stands.
+        day_iso = str(row.get("as_of") or "")
+        reads = journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or []
+        if any(r[4] == high and _read_day(r) <= day_iso for r in reads):
+            row[_REFUSED_PEAK] = high
             changed.append(day_iso)
     account = current.get(ACCOUNT_KEY)
     if isinstance(account, Mapping) and not current.get(ACCOUNT_UNVERIFIED_KEY):

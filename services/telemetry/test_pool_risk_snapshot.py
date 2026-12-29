@@ -8218,6 +8218,30 @@ _R29_ORDERS = [
 ]
 
 
+_R30_REFUSED_ORDERS = {
+    ("late_day_rewrite", (0, 1, 2)),
+    *(("late_day_rewrite_after_zero", o) for o in ((0, 1, 2, 3), (0, 1, 3, 2), (0, 3, 1, 2), (3, 0, 1, 2))),
+}
+
+
+def _r30_assert_refused(monkeypatch, fresh, served, last_day):
+    """An upgrade may refuse what a fresh replay knows; whatever it reports as known must match."""
+    want = {r["as_of"]: r["drawdown_utilisation"] for r in fresh["pool_risk_snapshots"]}
+    for row in served["pool_risk_snapshots"]:
+        assert row["drawdown_utilisation"] in (None, want[row["as_of"]]), row["as_of"]
+    if len(served["pool_risk_snapshots"]) < 20:
+        assert None in [r["drawdown_utilisation"] for r in served["pool_risk_snapshots"]]
+        return
+    health = _r15_health(served)
+    assert health["status"] == "unknown"
+    pool_policy = _pool_health_module()
+    for check in (_load_daily_check(), _load_parent_acceptance_check()):
+        if check is not None:
+            report, code = _run_daily_main(monkeypatch, check, served, pool_policy.pool_health(
+                [], {}, served["pool_observations"], pool_policy.load_policy()), last_day)
+            assert (report["verdict"], code) == ("failed", 1)
+
+
 @pytest.mark.parametrize("name,order", _R29_ORDERS)
 def test_round29_upgrade_replay_and_redelivery_agree(tmp_path, monkeypatch, name, order):
     reads, count = _R29_CASES[name]
@@ -8240,11 +8264,17 @@ def test_round29_upgrade_replay_and_redelivery_agree(tmp_path, monkeypatch, name
     window = [r["as_of"] for r in fresh["pool_risk_snapshots"]]
     if days:
         assert window[-1] == days[-1].isoformat() and len(window) >= 19
+    if (name, order) in _R30_REFUSED_ORDERS:  # fresh needed a cross-day arrival order nobody retained
+        # served[1:1 + len(middle)] are redeliveries to the fresh store: those must still equal it.
+        upgrades = [served[0], *served[1 + len(middle):]]
+        for later in upgrades:
+            _r30_assert_refused(monkeypatch, fresh, later, days[-1] if days else None)
+        served = served[1:1 + len(middle)]
     for later in served:
         assert [r["as_of"] for r in later["pool_risk_snapshots"]] == window
         assert _r13_measurements(later) == _r13_measurements(fresh)
         assert _r15_health(later) == _r15_health(fresh)
-    if days:
+    if days and (name, order) not in _R30_REFUSED_ORDERS:
         expected = ("failed", 1) if _r15_health(fresh)["status"] == "unknown" else ("passed", 0)
         _r19_probes(monkeypatch, fresh, upgraded, days[-1], *expected)
     # The verdicts themselves, so agreement on a wrong answer cannot pass.
@@ -8289,3 +8319,118 @@ def test_round29_row_cap_holds_after_the_journal_seeds_rows(tmp_path):
     assert all(kept == [d.isoformat() for d in days[1:]] for kept in stored)
     assert _r13_measurements(upgraded) == _r13_measurements(fresh)
     assert _r15_health(upgraded) == _r15_health(fresh)
+
+
+def _r30_reads(rt, reads):
+    return [_r23_read(rt, date(2026, 12, day), hour, cash, f"m{i}", fills, revision)
+            for i, (day, hour, cash, fills, revision) in enumerate(reads)]
+
+
+def _r30_account_only(rt, day, hour, cash, fills, revision):
+    event = _r12_account_only_heartbeat(rt, date(2026, 12, day), hour, cash)
+    event["metadata"]["account_facts"].update(fill_count=fills, ledger_revision=revision)
+    return event
+
+
+def _r30_legacy_summary(path, seq, rt):
+    _write_real_b9495a9d_summary(path, seq)
+    store = _load_frozen_b9495a9d()[0](path=str(path))
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+# name: (inventory reads, window, tail cash on its second day, the history with an account-only read as
+# (inventory read order, that read), the order of the history without one)
+_R30_TWINS = {
+    # R30 finding 1: the cross-day order that explains the rewrite is also explained by an unseen read.
+    "cross_day_rewrite": (((9, "04", 93500.0, 2, None), (10, "07", 100000.0, 2, 9), (10, "08", 93500.0, 1, 9)),
+                          21, 100000.0, ((0, 1, 2), (10, "09", 93500.0, 2, 13)), (1, 0, 2)),
+    # R30 finding 2: a ledger-monotonic pair whose rewrite count one account-only read also explains.
+    "extra_rewrite": (((8, "08", 96000.0, 2, 12), (8, "07", 100000.0, 2, 11)),
+                      20, 99000.0, ((1, 0), (8, "09", 100000.0, 2, 13)), (0, 1)),
+    # R30 finding 3: the refused 150000 read may equally have been an account-only reading.
+    "refused_peak": (((10, "07", 96000.0, 1, None), (10, "06", 150000.0, 1, 11), (9, "04", 100000.0, 2, 11)),
+                     23, 99000.0, ((0, 1, 2), (10, "09", 150000.0, 2, 13)), (0, 1, 2)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R30_TWINS))
+def test_round30_histories_with_one_legacy_summary_stay_refused(tmp_path, monkeypatch, name):
+    """Two complete histories persist the same b9495a9d summary and replay to different risk."""
+    reads, count, second_cash, (order, unseen), plain = _R30_TWINS[name]
+    rt = f"rt-r30-{name}"
+    days = _trading_days_from(date(2026, 12, 8), count)
+    start = max(r[0] for r in reads) - 7
+    tail = _r23_tail(rt, days, start, 2)
+    tail[1]["metadata"]["account_facts"].update(cash=second_cash, realized_pnl=second_cash - 100000.0)
+    # The same last heartbeat on both paths, so no summary field remembers the unseen one.
+    last = _r30_account_only(rt, days[start].day, "07", 100000.0, 2, 20 + start)
+    last["metadata"]["risk_policy_facts"] = copy.deepcopy(tail[0]["metadata"]["risk_policy_facts"])
+    tail.insert(1, last)
+    d0 = _r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10)
+    middle = _r30_reads(rt, reads)
+    seq = [d0, *[middle[i] for i in plain], *tail]
+    twin = [d0, *[middle[i] for i in order], _r30_account_only(rt, *unseen), *tail]
+    assert _r30_legacy_summary(tmp_path / "a.json", seq, rt) == _r30_legacy_summary(tmp_path / "b.json", twin, rt)
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    fresh = _r12_fresh(tmp_path / "one", seq, rt)
+    other = _r12_fresh(tmp_path / "two", twin, rt)
+    assert _r13_measurements(fresh) != _r13_measurements(other)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, middle)):
+        # Neither history's verdict may be claimed: the doubtful day and what rests on it are refused.
+        assert _r15_health(served)["status"] == "unknown" or all(
+            row["drawdown_utilisation"] is None
+            for row, a, b in zip(served["pool_risk_snapshots"], fresh["pool_risk_snapshots"],
+                                 other["pool_risk_snapshots"])
+            if a["drawdown_utilisation"] != b["drawdown_utilisation"]
+        )
+        for truth in (fresh, other):
+            _r30_assert_refused(monkeypatch, truth, served, days[-1])
+
+
+@pytest.mark.parametrize("name,reads", [
+    ("equal_reads_refused_between", ((9, "06", 96000.0, 2, None), (8, "08", 100000.0, 2, None),
+                                     (9, "07", 93500.0, 1, 12))),
+    ("extra_rewrite", _R30_TWINS["extra_rewrite"][0]),
+])
+def test_round30_unexplained_rewrite_refuses_the_day(tmp_path, monkeypatch, name, reads):
+    """R30 finding 2: these stay refused; no retained fact orders the rewrite."""
+    rt = f"rt-r30f2-{name}"
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), *_r30_reads(rt, reads),
+           *_r23_tail(rt, days, max(r[0] for r in reads) - 7, 2)]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert _r15_health(fresh)["status"] == "known"
+    _r30_assert_refused(monkeypatch, fresh, upgraded, days[-1])
+
+
+def _r30_random_history(seed):
+    rng = random.Random(seed)
+    rt = f"rt-r30sw-{seed}"
+    days = _trading_days_from(date(2026, 12, 8), 20 + rng.choice((0, 1, 3)))
+    reads = [(rng.choice((8, 9, 10)), rng.choice(("04", "06", "07", "08")),
+              rng.choice((93500.0, 96000.0, 100000.0, 100000.0, 150000.0)),
+              rng.choice((1, 2)), rng.choice((None, 9, 11, 12))) for _ in range(3)]
+    return rt, days, [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), *_r30_reads(rt, reads),
+                      *_r23_tail(rt, days, max(r[0] for r in reads) - 7, 2)]
+
+
+# A fixed slice of the offline sweep plus every seed that once reported a known value unlike a fresh replay.
+_R30_SEEDS = [*range(30000, 30048), *(30000 + i for i in (75, 362, 395, 504, 855, 1371, 1591))]
+
+
+@pytest.mark.parametrize("seed", _R30_SEEDS)
+def test_round30_upgrade_never_reports_a_known_value_unlike_replay(tmp_path, seed):
+    rt, days, seq = _r30_random_history(seed)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    want = {r["as_of"]: r["drawdown_utilisation"] for r in fresh["pool_risk_snapshots"]}
+    assert [r["as_of"] for r in upgraded["pool_risk_snapshots"]] == list(want)
+    for row in upgraded["pool_risk_snapshots"]:
+        assert row["drawdown_utilisation"] in (None, want[row["as_of"]]), row["as_of"]
+    health = _r15_health(upgraded)
+    assert health["status"] == "unknown" or health == _r15_health(fresh)
