@@ -1892,15 +1892,23 @@ FULL_CI_WORKFLOW_NAME = "Branch CI Gate"
 FULL_CI_MERGE_PIN_JOB = "Pin dispatch merge base"
 FULL_CI_MERGE_PIN_STEP = "Validate PR and pin merge base"
 FULL_CI_MERGE_TREE_STEP = "Prepare merged PR tree"
-# The required aggregate job never prepares a tree; its failed legs must.
+# The required aggregate job never prepares a tree; one of its legs must. Only
+# these exact job names count: an unknown or renamed job proves nothing.
 FULL_CI_AGGREGATE_JOB = "Service suites"
-FULL_CI_AGGREGATE_LEG_PREFIXES = (
-    "Service suites (",
-    "Test sweep (",
-    "Test inventory guard",
-    "Python packaging provision",
-    "Research suite",
-    "Persona Owner Contract / ",
+FULL_CI_AGGREGATE_LEGS = frozenset(
+    {
+        "Service suites (postgres)",
+        "Service suites (heavy installs)",
+        "Service suites (runtime)",
+        "Service suites (misc)",
+        "Test inventory guard",
+        "Test sweep (shard 0)",
+        "Test sweep (shard 1)",
+        "Test sweep (shard 2)",
+        "Python packaging provision",
+        "Research suite",
+        "Persona Owner Contract / Persona provisioning owner contracts",
+    }
 )
 FULL_CI_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})
 
@@ -1927,8 +1935,10 @@ def missing_required_only(
 
 def _job_step_succeeded(job: Mapping[str, Any], name: str) -> bool:
     return [
-        step["conclusion"] for step in job["steps"] if step["name"] == name
-    ] == ["success"]
+        (step["status"], step["conclusion"])
+        for step in job["steps"]
+        if step["name"] == name
+    ] == [("completed", "success")]
 
 
 def confirmed_full_ci_failure(
@@ -1939,14 +1949,16 @@ def confirmed_full_ci_failure(
     head_sha: str,
     head_branch: str,
     base: str,
-    missing: Sequence[str],
+    required_contexts: Sequence[str],
 ) -> tuple[str | None, str]:
     """Prove that the dispatched full CI of this exact PR head failed.
 
     A ``workflow_dispatch`` run never joins the PR status rollup, so its failed
     required jobs stay "unreported" there. Returns ``(failure, "")`` only for a
     proven failure and ``(None, reason)`` otherwise. It never reports success:
-    a context absent from the rollup stays unmet.
+    a context absent from the rollup stays unmet. Each required job of the run
+    is judged on its own, including ones the rollup reports green from the
+    pre-review checks.
     """
 
     try:
@@ -2013,6 +2025,8 @@ def confirmed_full_ci_failure(
         by_name = {job["name"]: job for job in jobs}
         if len(by_name) != len(jobs):
             return None, "job names are not unique"
+        if len({job["id"] for job in jobs}) != len(jobs):
+            return None, "job ids are not unique"
         pin = by_name.get(FULL_CI_MERGE_PIN_JOB)
         # Without this proof the run never established which tree it tested.
         if not (
@@ -2024,27 +2038,29 @@ def confirmed_full_ci_failure(
         failed = [
             job for job in jobs if job["conclusion"] in FULL_CI_FAILED_CONCLUSIONS
         ]
-        legs = [
-            job
-            for job in failed
-            if job["name"].startswith(FULL_CI_AGGREGATE_LEG_PREFIXES)
-        ]
-        for job in failed:
-            if job["name"] not in missing:
-                continue
-            tested = legs if job["name"] == FULL_CI_AGGREGATE_JOB else [job]
-            if not tested or not all(
-                _job_step_succeeded(item, FULL_CI_MERGE_TREE_STEP) for item in tested
-            ):
-                return None, f"{job['name']} failed without a proven merge tree"
-        required = [job for job in failed if job["name"] in missing]
+        required = [job for job in failed if job["name"] in required_contexts]
         if not required:
-            return None, "no missing required job failed"
-        named = ", ".join(f"{job['name']} (job {job['id']})" for job in required)
-        others = ", ".join(job["name"] for job in failed if job not in required)
+            return None, "no required job failed"
+        proven = [
+            job
+            for job in required
+            if any(
+                _job_step_succeeded(item, FULL_CI_MERGE_TREE_STEP)
+                for item in (
+                    [leg for leg in failed if leg["name"] in FULL_CI_AGGREGATE_LEGS]
+                    if job["name"] == FULL_CI_AGGREGATE_JOB
+                    else [job]
+                )
+            )
+        ]
+        if not proven:
+            unproven = ", ".join(job["name"] for job in required)
+            return None, f"{unproven} failed without a proven merge tree"
+        named = ", ".join(f"{job['name']} (job {job['id']})" for job in proven)
+        others = ", ".join(job["name"] for job in failed if job not in proven)
         return (
             f"full CI run {run['id']}/{attempt} failed required {named}"
-            + (f"; failed legs: {others}" if others else "")
+            + (f"; other failed jobs: {others}" if others else "")
         ), ""
     except (
         github_review_bridge.GitHubReviewBridgeError,
@@ -4936,7 +4952,7 @@ def _integrate_candidate_body(
                 head_sha=decision.head_oid,
                 head_branch=str(pr.get("headRefName") or ""),
                 base=candidate.target_branch,
-                missing=missing,
+                required_contexts=repo_required_checks,
             )
             if failure:
                 if observation_cache is not None:

@@ -8776,6 +8776,7 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 "steps": [
                     {
                         "name": steps.get(name, "Prepare merged PR tree"),
+                        "status": "completed",
                         "conclusion": "success",
                     }
                 ],
@@ -8896,9 +8897,13 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 ]
             }
 
-        def step(name: str, conclusion: str) -> dict[str, Any]:
+        def step(name: str, conclusion: str, **changes: Any) -> dict[str, Any]:
             steps = next(j for j in self._jobs() if j["name"] == name)["steps"]
-            return job(name, steps=[{**steps[0], "conclusion": conclusion}])
+            return job(name, steps=[{**steps[0], "conclusion": conclusion, **changes}])
+
+        def unknown_leg(name: str) -> dict[str, Any]:
+            jobs = self._jobs(**{"Test sweep (shard 1)": "skipped", name: "failure"})
+            return {"jobs": jobs}
 
         cases = {
             "missing run": {"runs": []},
@@ -8923,6 +8928,19 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 + [{**self._jobs()[-1], "id": 1, "conclusion": "success"}]
             },
             "pin step skipped": step("Pin dispatch merge base", "skipped"),
+            "pin step running": step(
+                "Pin dispatch merge base", "success", status="in_progress"
+            ),
+            "leg tree step running": step(
+                "Test sweep (shard 1)", "success", status="in_progress"
+            ),
+            "leg and aggregate share a job id": job(
+                "Service suites", id=self._jobs()[2]["id"]
+            ),
+            "unknown leg with a known prefix": unknown_leg(
+                "Research suite experimental"
+            ),
+            "shard outside the matrix": unknown_leg("Test sweep (shard 99)"),
             "leg tree not prepared": step("Test sweep (shard 1)", "failure"),
             "leg without steps": job("Test sweep (shard 1)", steps=[]),
             "aggregate without failed leg": {
@@ -8963,6 +8981,31 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 self.assertIsNone(result.unblock_task_id)
                 self.assertEqual(self._requests(Path(tmp)), [])
                 self._assert_no_write(runner)
+
+    def test_each_required_job_is_judged_on_its_own_evidence(self) -> None:
+        skipped = {
+            "Smoke acceptance": "skipped",
+            "Test sweep (shard 1)": "skipped",
+        }
+        unprepared_shard = self._jobs(**{"Smoke acceptance": "failure"})
+        unprepared_shard[2]["steps"][0]["conclusion"] = "failure"
+        second_shard = self._jobs(**{"Test sweep (shard 2)": "failure"})
+        second_shard[-1]["steps"][0]["conclusion"] = "failure"
+        cases = {
+            name: (name, self._jobs(**skipped, **{name: "failure"}))
+            for name in ("Runtime mirror guard", "Commit trailers")
+        }
+        cases["smoke beside unprepared shard"] = ("Smoke acceptance", unprepared_shard)
+        cases["one proven shard of two"] = ("Service suites", second_shard)
+        for label, (failed, jobs) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                for _ in range(2):
+                    runner = self._runner(jobs=jobs)
+                    result = self._integrate(runner, Path(tmp))
+                    self.assertEqual(result.action, "blocked", result.detail)
+                    self.assertIn(f"failed required {failed} (job ", result.detail)
+                    self._assert_no_write(runner)
+                self.assertEqual(len(self._requests(Path(tmp))), 1)
 
     def test_query_error_waits_as_unknown(self) -> None:
         runner = self._runner()
