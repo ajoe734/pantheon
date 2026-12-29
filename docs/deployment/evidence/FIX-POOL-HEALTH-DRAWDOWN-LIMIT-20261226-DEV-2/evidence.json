@@ -339,16 +339,11 @@
   "finding_4": "Time parsing cached, journal prefixes by bisection, one verdict per prefix per pass, held days skipped before judging; pool_policy test module cached. 401-day case kept.",
   "acceptance_2_limit": "Upgrade equals a full replay or refuses. Where the b9495a9d summary holds no heartbeat for the current binding, every account read came in an inventoried snapshot and the earlier supersession proof stands. Where it holds one, an unseen account-only read can repeat any amount the day read without adding a revision, so a stored amount that differs from replay, or a day with two amounts, is refused. Assumption for a single-amount day: the ledger revision does not run against event time.",
   "order_sweep": {
-   "note": "The earlier 43/2640 probe was never committed, so its groups cannot be rebuilt. Replaced by the seeded generator _r30_random_history; CI runs seeds 30000-30047 plus seven former counterexamples.",
-   "offline_seeds_30000_31599": {
-    "equal": 1565,
-    "health_refused": 29,
-    "row_only_refused": 6
-   },
-   "offline_seeds_770000_771599": {
-    "equal": 1578,
-    "health_refused": 17,
-    "row_only_refused": 5
+   "note": "Re-run for r31 with _r30_random_history; the earlier offline counts described the previous judgement and are dropped. CI still runs seeds 30000-30047 plus seven former counterexamples.",
+   "offline_seeds_30000_30299": {
+    "equal": 294,
+    "health_refused": 6,
+    "row_only_refused": 0
    },
    "known_value_unlike_replay": 0,
    "window_differences": 0
@@ -373,7 +368,12 @@
    }
   },
   "verification": {
-   "local": "see the R31 handoff for the run on this head",
+   "local": "telemetry in batches: 1744 passed, 7 skipped; persona test_pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital test_risk_policy: 123 passed",
+   "diff_budget_vs_origin_dev_before_this_entry": {
+    "production_net": 6690,
+    "test_net": 11046,
+    "docs_evidence_net": 391
+   },
    "hosted_actions": "none"
   },
   "backfill_refusal_marks": {
