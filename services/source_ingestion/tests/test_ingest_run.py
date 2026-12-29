@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Callable
+
 import pytest
 
 from services.source_ingestion import IngestManager
+from services.source_ingestion.connectors.collector_bundle import CollectorDelivery
 from services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore
 from services.foundation import DeadLetterQueue
 from services.source_ingestion.connectors import (
@@ -12,6 +16,13 @@ from services.source_ingestion.connectors import (
     SourceEvidenceError,
     SourceRecord,
 )
+
+
+@dataclass(frozen=True)
+class ReleasableDelivery(CollectorDelivery):
+    """Isolated #9380 contract, using the native proof and validation."""
+
+    release: Callable[[], None] | None = None
 
 
 def test_connector_requires_source_type_provider_and_license_scope() -> None:
