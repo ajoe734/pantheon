@@ -225,12 +225,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import types
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -536,6 +537,10 @@ def _canonical_telemetry_table_dependency() -> dict[str, Any]:
 
 
 _MAX_LADDER_INVENTORY_BYTES = 32 * 1024 * 1024
+_RFC3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?"
+    r"(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -551,6 +556,17 @@ class _LadderEventBindings(dict):
     """event_id -> binding_id, with the instant the inventory's account reads are complete to."""
 
     account_reads_covered_through: str | None = None
+
+
+def _is_rfc3339_instant(value: Any) -> bool:
+    """A strict RFC 3339 timestamp whose instant stays representable in any local zone."""
+    if not isinstance(value, str) or len(value) > 40 or not _RFC3339.fullmatch(value):
+        return False
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return False
+    return 1970 <= instant.year < 9999
 
 
 def _load_pool_risk_ladder_event_inventory():
@@ -613,11 +629,7 @@ def _load_pool_risk_ladder_event_inventory():
             # Optional declaration, never inferred: the entry was taken before retention and lists
             # every event carrying account_facts (heartbeats included) up to this instant.
             through = entry.get("account_reads_covered_through")
-            if through is not None and (
-                not isinstance(through, str)
-                or len(through) > 40
-                or datetime.fromisoformat(through.replace("Z", "+00:00")).tzinfo is None
-            ):
+            if through is not None and not _is_rfc3339_instant(through):
                 return None
             scope = (tenant_id, runtime_id, capital_pool_id)
             if scope in indexed:

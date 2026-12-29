@@ -3341,15 +3341,80 @@ def has_unproven_account_reads(summary: Mapping[str, Any]) -> bool:
     )
 
 
+def is_close_witness(event: Mapping[str, Any]) -> bool:
+    """A heartbeat that reads no account or policy: it only shows the runtime alive after a close."""
+    return event.get("event_type") == "heartbeat" and not (
+        {"risk_policy_facts", "account_facts"} & set(event.get("metadata") or {})
+    )
+
+
+def within_coverage(event: Mapping[str, Any], covered_through: Any) -> bool:
+    return _ts_compare(event.get("created_at"), covered_through) in (-1, 0)
+
+
+def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
+    """True when the summary holds an account amount that none of the events ever read."""
+    reads: list[tuple[Any, str, Any, tuple[float, float]]] = []
+    for ev in events:
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        facts = meta.get("account_facts")
+        pair, day = _account_pair(facts), _taipei_date(ev.get("created_at"))
+        if pair is not None and day is not None:
+            reads.append((ev.get("created_at"), day.isoformat(), facts.get("ledger_revision"), pair))
+
+    book = stored.get("ledger_book")
+    if isinstance(book, Mapping) and _ledger_count(book.get("revision")) is not None:
+        pair = _account_pair(book.get("account_facts"))
+        if pair is not None and not any(
+            revision == book.get("revision") and amounts == pair
+            and _ts_compare(at, book.get("event_time")) == 0
+            for at, _, revision, amounts in reads
+        ):
+            return True
+    account = stored.get(ACCOUNT_KEY)
+    pair = _account_pair(account)
+    if pair is not None and not _unbounded_counters(account) and not any(
+        amounts == pair and day == (account.get("as_of") or day) for _, day, _, amounts in reads
+    ):
+        return True
+    pool_str = str(stored.get("capital_pool_id") or "").strip()
+    for row in stored.get(ROWS_KEY) or []:
+        pair = _account_pair(row)
+        if (
+            pair is not None and str(row.get("pool_id") or "").strip() == pool_str
+            and int(row.get("_rank", 0)) == 1 and row.get("equity_basis") == "flat_cash_ledger"
+            and not any(amounts == pair and day <= str(row.get("as_of") or "") for _, day, _, amounts in reads)
+        ):
+            return True
+    return False
+
+
+def refuse_contradicted_reads(current: dict[str, Any]) -> None:
+    """Refuse every peak up to the latest thing stored, until a replay accounts for it."""
+    pool_str = str(current.get("capital_pool_id") or "").strip()
+    rows = [dict(r) for r in current.get(ROWS_KEY) or [] if isinstance(r, Mapping)]
+    pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
+    days = [str(r.get("as_of") or "") for r in pool_rows]
+    until = max([*days, str(current.get(UNSEEN_READ_KEY) or "")]) or "9999-12-31"
+    current[UNSEEN_READ_KEY] = until
+    if pool_rows:
+        finalize(pool_rows, holidays={date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []},
+                 budget_full=_budget_full(), unseen_until=until)
+        current[ROWS_KEY] = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str] + pool_rows
+
+
 def replay_proves_account_reads(
-    stored: Mapping[str, Any], replayed: Mapping[str, Any], covered_through: Any
+    stored: Mapping[str, Any], replayed: Mapping[str, Any], covered_through: Any,
+    events: Sequence[Mapping[str, Any]] = (),
 ) -> bool:
     """True when a replay of the proven inventory accounts for everything the stored summary holds.
 
-    The inventory must reach every time the summary has seen, end on the same binding, and lose no
-    retained day or fill. Anything less leaves the older writer's refusals in place.
+    The inventory must reach every time the summary has seen and every event replayed, read every
+    stored amount, end on the same binding, and lose no retained day or fill. Anything less leaves the older writer's refusals in place.
     """
     if _parse(covered_through) is None or replayed.get("pool_risk_snapshot_error"):
+        return False
+    if not all(within_coverage(e, covered_through) for e in events) or stored_reads_contradicted(stored, events):
         return False
     book = stored.get("ledger_book")
     seen = [stored.get(k) for k in ("last_heartbeat_at", "last_event_at", "_binding_latest_event_at")]
@@ -4370,6 +4435,8 @@ def record_replayed_ladder_events(
     binding_order: Sequence[str] = (),
     binding_effective_days: Optional[Mapping[str, str]] = None,
     binding_effective_ats: Optional[Mapping[str, str]] = None,
+    outcome: Optional[dict[str, Any]] = None,
+    journal_reads: bool = True,
 ) -> bool:
     """Fold replayed ladder history events into pool-scoped LADDER_EVIDENCE_KEY.
 
@@ -4420,6 +4487,8 @@ def record_replayed_ladder_events(
             if verified_plan is None:
                 verified_complete = False
                 replay_events = events
+    if outcome is not None:
+        outcome["verified"] = verified_complete
     before = json.dumps(entry, sort_keys=True, default=str)
     if verified_complete:
         rebuilt: dict[str, Any] = {}
@@ -4471,7 +4540,7 @@ def record_replayed_ladder_events(
         retired_bindings=retired_bids,
         verified_plan=verified_plan,
     )
-    if verified_complete and _journal_replayed_reads(current, pool_str, replay_events):
+    if verified_complete and journal_reads and _journal_replayed_reads(current, pool_str, replay_events):
         reconciled = True
     return preserved or ev_changed or reconciled
 

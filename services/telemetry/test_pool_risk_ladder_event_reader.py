@@ -409,8 +409,13 @@ def test_r34_unproven_account_reads_refuse_until_the_proof_is_supplied(
 def test_r34_account_heartbeat_is_read_and_a_plain_one_is_not(postgres, tmp_path):
     events, _ = _upgrade_case(tmp_path, 0, True)
     plain = dict(events[-1], event_id="plain-hb", metadata={})
-    result = postgres([*events, plain]).pool_risk_ladder_events(**_scope(events))
-    assert result == {"complete": True, "events": events}
+    later = dict(plain, event_id="plain-hb-later", created_at="2026-12-24T08:00:00+00:00")
+    early = dict(plain, event_id="plain-hb-early", created_at="2026-12-24T05:00:00+00:00")
+    result = postgres([early, *events, plain, later]).pool_risk_ladder_events(**_scope(events))
+    # Only the first plain heartbeat after that day's close is returned besides the inventory.
+    assert result["complete"] is True
+    assert [e for e in result["events"] if e["event_id"] != "plain-hb"] == events
+    assert len(result["events"]) == len(events) + 1
 
 
 @pytest.mark.parametrize("through", [5, "", "not-a-time", "2026-12-24T06:00:00", "2026-12-24T06:00:00." + "0" * 30 + "Z"])
@@ -434,3 +439,109 @@ def test_r34_replay_must_account_for_everything_stored(change, proven):
     }
     stored = {**replayed, "last_heartbeat_at": "2026-12-24T07:00:00Z", **change}
     assert prs.replay_proves_account_reads(stored, replayed, "2026-12-24T07:00:00Z") is proven
+
+
+def _r35_case(tmp_path, *, last_type="heartbeat"):
+    """One-fill history whose last account read, after the last snapshot, lost 6500."""
+    events = snap._hosted_shaped_history(0, True, fill_count=0)
+    for event in events:
+        meta = event["metadata"]
+        meta["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+        meta["account_facts"]["fill_count"] = 1
+        meta["performance_telemetry"] = {"status": "unchanged", "fill_count": 1}
+    last = events[-1]
+    facts = copy.deepcopy(last["metadata"]["account_facts"])
+    facts.update(ledger_revision=facts["ledger_revision"] + 1, cash=93500.0, realized_pnl=-6500.0)
+    events.append(dict(
+        last, event_id="account-hb", event_type=last_type, metrics={},
+        created_at=last["created_at"].replace("T06:", "T07:"),
+        metadata={"runtime_binding_id": last["binding_id"], "account_facts": facts}))
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    return events, path
+
+
+@pytest.mark.parametrize("last_type", ["heartbeat", "runtime_state_snapshot"])
+def test_r35_a_stored_read_the_evidence_never_made_is_not_overwritten(
+    postgres, tmp_path, monkeypatch, last_type,
+):
+    events, path = _r35_case(tmp_path, last_type=last_type)
+    fresh = _fresh(tmp_path, events)
+    assert fresh["pool_risk_snapshots"][-1]["drawdown_utilisation"] == 1.3
+    source = postgres(events[:-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events[:-1], events[-1]["created_at"])
+        assert served["pool_risk_snapshots"][-1]["drawdown_utilisation"] is None
+        assert served["pool_risk_snapshots"][-1]["cash"] == 93500.0
+    _assert_probes(monkeypatch, served, fresh, events, passes=False)
+
+    served = _upgrade(path, events, postgres(events), events, _through(events))
+    assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+def test_r35_coverage_must_reach_every_replayed_event(postgres, tmp_path, monkeypatch):
+    events, path = _upgrade_case(tmp_path, 0, True)
+    older = [e for e in events if e["created_at"] < "2026-12-24"]
+    snap._write_real_b9495a9d_summary(path.with_name("older.json"), older)
+    path = path.with_name("older.json")
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[:-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events[:-1], _through(older))
+        assert all(r["drawdown_utilisation"] is None for r in served["pool_risk_snapshots"])
+    _assert_probes(monkeypatch, served, fresh, events, passes=False)
+
+
+def test_r35_a_lineage_contradiction_keeps_the_refusals(postgres, tmp_path, monkeypatch):
+    events, path = _upgrade_case(tmp_path, 0, True)
+    source = postgres(events)
+    fresh = _fresh(tmp_path, events)
+    catalog = snap._r8_catalog(
+        events[0]["runtime_id"], events, pool=events[0]["capital_pool_id"],
+        eff_by_bid={events[-1]["binding_id"]: "2026-12-14T02:00:00Z"})
+    for _ in range(2):
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        stats = store.backfill_pool_risk_ladder_history(
+            source, binding_store=catalog,
+            expected_event_inventory=_load_inventory(path, events, events, _through(events)))
+        served = store.get(events[0]["runtime_id"], tenant_id="tenant-dev")
+        store.close()
+        assert stats["verified"] == 0
+        assert all(r["drawdown_utilisation"] is None for r in served["pool_risk_snapshots"])
+    _assert_probes(monkeypatch, served, fresh, events, passes=False)
+
+
+@pytest.mark.parametrize("today_only", [False, True])
+@pytest.mark.parametrize("idle", [True, False])
+def test_r35_the_plain_heartbeat_after_a_close_completes_that_day(
+    postgres, tmp_path, monkeypatch, idle, today_only,
+):
+    events, path = _upgrade_case(tmp_path, 0, idle, heartbeat=False)
+    last = events[-1]
+    plain = dict(last, event_id="plain-hb", event_type="heartbeat", metrics={},
+                 metadata={"runtime_binding_id": last["binding_id"]})
+    if today_only:
+        del events[-1]
+    else:
+        last["created_at"] = last["created_at"].replace("T06:", "T01:")
+    events.append(plain)
+    snap._write_real_b9495a9d_summary(path.with_name("plain.json"), events)
+    path = path.with_name("plain.json")
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events)
+    listed = events[:-1]
+    for _ in range(2):
+        served = _upgrade(path, events, source, listed, _through(events))
+        assert _risk(served) == _risk(fresh)
+    # A valuation read before the close is no owner valuation, fresh or upgraded.
+    _assert_probes(monkeypatch, served, fresh, events, passes=idle)
+
+
+@pytest.mark.parametrize("through", [
+    "2026-12-24X07:00:00Z", "9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00",
+    "2026-12-24 07:00:00Z", "2026-12-24T07:00:00+0800", "2026-12-24T07:00Z",
+])
+def test_r35_coverage_time_is_strict_rfc3339_within_utc_range(tmp_path, through):
+    events = _history(0, True)
+    assert _load_inventory(tmp_path / "s.json", events, events, through) is None

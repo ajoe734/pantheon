@@ -2889,7 +2889,9 @@ class RuntimeSummaryProjectionStore:
             seen[eid] = bid
             validated.append(event)
         if expected_event_bindings is not None:
-            if seen != expected_event_bindings or set(seen.values()) != allowed_set:
+            witnesses = {e["event_id"] for e in validated if _pool_risk_snapshot.is_close_witness(e)}
+            listed = {k: v for k, v in seen.items() if k in expected_event_bindings or k not in witnesses}
+            if listed != expected_event_bindings or set(seen.values()) != allowed_set:
                 return None
         return validated
 
@@ -3209,7 +3211,13 @@ class RuntimeSummaryProjectionStore:
                         expected_event_bindings=expected_event_bindings,
                     )
                     if validated is not None:
-                        replay_events = validated
+                        # A witness past the declared coverage is not part of the history replayed.
+                        replay_events = [
+                            e for e in validated
+                            if covered_through is None
+                            or e["event_id"] in expected_event_bindings
+                            or _pool_risk_snapshot.within_coverage(e, covered_through)
+                        ]
                         verified_complete = True
                         mode = "verified"
                 if not verified_complete and isinstance(result.get("retained_events"), list):
@@ -3262,14 +3270,26 @@ class RuntimeSummaryProjectionStore:
                 )
                 if verified_complete and not effective_verified:
                     mode = "retained_only"
-                accounts_covered = effective_verified and replayed is not None and (
-                    _pool_risk_snapshot.replay_proves_account_reads(live, replayed, covered_through)
-                )
-                if not needed and not accounts_covered:
-                    stats["skipped"] += 1
-                    continue
                 updated = _clone_json_value(live)
+                accounts_covered = False
+                outcome: dict[str, Any] = {}
                 try:
+                    # An inventory declaring its account reads complete yet lacking a stored amount
+                    # is wrong about them: the replay's amounts never replace the stored ones.
+                    contradicted = (
+                        effective_verified and covered_through is not None
+                        and _pool_risk_snapshot.stored_reads_contradicted(live, replay_events)
+                    )
+                    if contradicted:
+                        _pool_risk_snapshot.refuse_contradicted_reads(updated)
+                        mode = "incomplete"
+                    accounts_covered = effective_verified and replayed is not None and (
+                        _pool_risk_snapshot.replay_proves_account_reads(
+                            live, replayed, covered_through, replay_events)
+                    )
+                    if not needed and not accounts_covered and _json_value_equal(live, updated):
+                        stats["skipped"] += 1
+                        continue
                     _pool_risk_snapshot.record_replayed_ladder_events(
                         updated,
                         replay_events,
@@ -3278,8 +3298,16 @@ class RuntimeSummaryProjectionStore:
                         binding_order=binding_ids,
                         binding_effective_days=binding_effective_days,
                         binding_effective_ats=binding_effective_ats,
+                        outcome=outcome,
+                        journal_reads=not contradicted,
                     )
-                    if accounts_covered:
+                    # Only the lineage and replay plan's final verdict may end the refusals.
+                    if effective_verified and not outcome.get("verified"):
+                        mode = "incomplete"
+                        if not needed:
+                            stats["skipped"] += 1
+                            continue
+                    elif accounts_covered:
                         _pool_risk_snapshot.adopt_proven_replay(updated, replayed)
                 except Exception as exc:  # noqa: BLE001 - one pool never stops the others' backfill
                     log.warning("pool risk ladder replay failed for %s: %s", runtime_id, exc)

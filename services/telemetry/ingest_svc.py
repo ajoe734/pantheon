@@ -1211,25 +1211,42 @@ def build_postgres_event_reader(
     ) -> dict[str, Any]:
         # Include legacy snapshots without facts and both valuation legs. A heartbeat
         # counts when it carries policy or account facts; a plain one witnesses nothing.
+        # Of the plain ones, the first after each Taipei day's close is kept: it
+        # witnesses that close, which the live projection valued from it.
         # Probe the binding expression index and payload GIN for aliases.
         # An alias conflict must reach validation even if only one id matches.
+        owned = """(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
+                           OR payload->'correlation_envelope'->>'tenant_id' = $2)
+                      AND (payload->>'binding_id' = bid
+                           OR payload @> jsonb_build_object('runtime_binding_id', bid)
+                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))
+                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('runtime_binding_id', bid)))"""
         sql = f"""
             WITH history AS (
                 SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
                 CROSS JOIN LATERAL (
                     SELECT event_id, event_type, created_at, ingested_seq, payload
                     FROM {table}
-                    WHERE (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
-                           OR payload->'correlation_envelope'->>'tenant_id' = $2)
-                      AND (payload->>'binding_id' = bid
-                           OR payload @> jsonb_build_object('runtime_binding_id', bid)
-                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))
-                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('runtime_binding_id', bid)))
+                    WHERE {owned}
                       AND (event_type IN ('runtime_state_snapshot', 'pnl_snapshot', 'drawdown_snapshot')
                            OR payload->'metadata' ? 'risk_policy_facts'
                            OR (event_type = 'heartbeat' AND payload->'metadata' ? 'account_facts'))
                     LIMIT 5001
-                ) probe LIMIT 5001
+                ) probe
+                UNION ALL
+                SELECT witness.* FROM unnest($1::text[]) AS ids(bid)
+                CROSS JOIN LATERAL (
+                    SELECT DISTINCT ON ((created_at AT TIME ZONE 'Asia/Taipei')::date)
+                           event_id, event_type, created_at, ingested_seq, payload
+                    FROM {table}
+                    WHERE {owned}
+                      AND event_type = 'heartbeat'
+                      AND (created_at AT TIME ZONE 'Asia/Taipei')::time >= TIME '13:30'
+                      AND NOT COALESCE(payload->'metadata' ?| array['risk_policy_facts', 'account_facts'], false)
+                    ORDER BY (created_at AT TIME ZONE 'Asia/Taipei')::date, created_at, ingested_seq, event_id
+                    LIMIT 5001
+                ) witness
+                LIMIT 5001
             )
             SELECT event_id, event_type, created_at, ingested_seq,
                    count(*) OVER () AS total, row_number() OVER ordered AS ordinal,
@@ -1283,11 +1300,18 @@ def build_postgres_event_reader(
             return {"complete": False, "reason": "ladder_page_gap"}
         if set(seen.values()) != set(binding_ids):
             return {"complete": False, "reason": "ladder_binding_gap"}
+        witnesses = {
+            e["event_id"] for e in events
+            if e["event_type"] == "heartbeat"
+            and not {"risk_policy_facts", "account_facts"} & set(e.get("metadata") or {})
+        }
         if expected is None:
             # A complete cursor cannot prove that retention never removed an
             # earlier read, including another read on the same trading day.
-            return {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": events}
-        if seen != expected:
+            return {"complete": False, "reason": "ladder_coverage_unverified",
+                    "retained_events": [e for e in events if e["event_id"] not in witnesses]}
+        # A retained close witness reads no account or policy, so an inventory need not list it.
+        if {k: v for k, v in seen.items() if k in expected or k not in witnesses} != expected:
             return {"complete": False, "reason": "ladder_coverage_gap"}
         return {"complete": True, "events": events}
 
@@ -1300,7 +1324,8 @@ def build_postgres_event_reader(
         Pass the summary's full current and retired binding set and, for a
         completeness claim, the independent pre-retention event_id -> binding_id
         inventory of snapshots, policy-bearing events and heartbeats carrying
-        account facts. Never derive that
+        account facts; the plain heartbeat that first
+        follows a day's close is returned whether listed or not. Never derive that
         inventory from this reader. Retained-only reads can supply positive
         evidence but cannot establish absence or authorize warmup.
         """
