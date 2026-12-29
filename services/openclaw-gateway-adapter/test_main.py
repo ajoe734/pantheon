@@ -4150,11 +4150,16 @@ def test_governed_mcp_runner_failure_cannot_look_like_empty_registration(
     assert b"private" not in response.body and b"registered" not in response.body
 
 
-@_pytest_chain.mark.parametrize("name", [
-    "entry_not_object", "command", "args_extra", "entry_keys",
-    "env_list", "ref_expanded", "env_unknown_key", "flag_value",
+@_pytest_chain.mark.parametrize("sid,name", [
+    *(("pantheon-market-data-mcp", name) for name in (
+        "entry_not_object", "command", "args_extra", "entry_keys",
+        "env_list", "ref_expanded", "env_unknown_key", "flag_value",
+    )),
+    *(("pantheon-research-worker-gateway-mcp", name) for name in (
+        "ref_missing", "ref_expanded", "ref_redacted", "ref_substituted",
+    )),
 ])
-def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monkeypatch, name):
+def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monkeypatch, sid, name):
     from io import BytesIO
     from urllib.error import HTTPError
 
@@ -4164,8 +4169,10 @@ def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monke
     from integrations.openclaw.test_governed_mcp_registration import ON, UNSAFE_SHAPES
 
     shape, mutate = UNSAFE_SHAPES[name]
-    sid = "pantheon-market-data-mcp"
-    servers = {sid: mutate(sync.build_governed_mcp_server_entry(sid, ON))}
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    servers = {key: sync.build_governed_mcp_server_entry(key, env) for key in sync.GOVERNED_MCP_SERVERS}
+    servers[sid] = mutate(servers[sid])
+    servers["unmanaged"] = {"command": "private"}
     path = tmp_path / "openclaw.json"
     path.write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": servers}}))
     before = path.read_bytes()
@@ -4176,7 +4183,7 @@ def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monke
     monkeypatch.setattr(adapter_main.subprocess, "run", lambda *a, **k: _pytest_chain.fail("unexpected CLI call"))
 
     with _pytest_chain.raises(sync.GovernedMcpShapeError) as caught:
-        sync.ensure_governed_mcp_servers(adapter_main._gateway_state_agent_runner, env=ON)
+        sync.ensure_governed_mcp_servers(adapter_main._gateway_state_agent_runner, env=env)
     assert (caught.value.server_id, caught.value.shape) == (sid, shape)
     client = TestClient(adapter_main.app)
     url = "/api/openclaw-adapter/agents/mcp/governed-servers"
@@ -4196,6 +4203,48 @@ def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monke
         f"invalid_governed_mcp_server:{sid}:{shape}"
     ]
     assert path.read_bytes() == before
+
+
+def test_governed_mcp_runner_upgrades_legacy_worker_once(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+
+    from acceptance.persona_mcp_registration_check import verify_mcp_registration
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import CONSULT, ON
+
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+    monkeypatch.setattr(adapter_main, "_governed_mcp_reconcile_state", {})
+    sid = "pantheon-research-worker-gateway-mcp"
+    expected = {key: sync.build_governed_mcp_server_entry(key, env) for key in sync.GOVERNED_MCP_SERVERS}
+    expected["unmanaged"] = {"command": "other", "env": {"X": "${OTHER}"}}
+    legacy = copy.deepcopy(expected)
+    for key in sync.MCP_BROKER_REFS:
+        del legacy[sid]["env"][key]
+    path = tmp_path / "openclaw.json"
+    path.write_text(json.dumps({"agents": {"list": [CONSULT]}, "mcp": {"servers": legacy}}))
+    writes = []
+
+    def write(args, **kwargs):
+        assert args[:4] == ["openclaw", "config", "set", "mcp.servers"]
+        assert args[5:] == ["--strict-json", "--replace"]
+        cfg = json.loads(path.read_text())
+        cfg["mcp"]["servers"] = json.loads(args[4])
+        writes.append(cfg["mcp"]["servers"])
+        path.write_text(json.dumps(cfg))
+        return CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(adapter_main.subprocess, "run", write)
+    first = adapter_main.reconcile_governed_mcp_servers_once(env=env)
+    assert first["receipt"]["registered"] == [sid]
+    assert adapter_main.reconcile_governed_mcp_servers_once(env=env)["receipt"]["registered"] == []
+    assert writes == [expected]
+    response = adapter_main.readback_governed_mcp_servers_http()
+    assert response.status_code == 200 and b"unmanaged" not in response.body
+    assert verify_mcp_registration(lambda _: json.loads(response.body))["passed"]
 
 
 @_pytest_chain.mark.parametrize("server_id,shape", [
