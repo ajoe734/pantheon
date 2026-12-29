@@ -173,6 +173,7 @@
     "latest_dev_push_branch_ci_run": {"id": 51999335135, "head_sha": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e", "status": "pending", "created_at": "2026-12-26T19:46:54Z"}
   },
   "validation": {
+    "reopen_after_e151bc20c3": "Claude2 after reopen at e151bc20c3 (AC4): (1) when the only red checks are Smoke acceptance / Service suites commit statuses naming a run, both gates ask the latest attempt for this PR head first: running, missing, unreadable or unproven attempts wait without ci-red, merge or re-dispatch; a proven failure or workflow drift still returns the source; a publication-only failure still re-runs just the publication job; other red checks are unchanged. A completed attempt that failed without proof therefore waits for an operator rerun instead of being re-dispatched. (2) The merge lock judges success and failure from one snapshot. (3) Both gates wait on mergeStateStatus=UNKNOWN for dev PRs needing full CI. Fakes only; no real dispatch or merge. Nine CI and integrator test files: 659 passed, 1094 subtests. test_auto_deploy_dev_pair -k 'reader_guard or branch_ci or workflow or scope_edit_outside_delivery_paths': 27 passed, 1 failed (the reader-guard replay, 5 unmodified sites).",
     "reopen_after_c0901a38e5": {
       "findings_fixed": [
         "Both gates (integrate_candidate and locked revalidate_before_merge) require bound job proof whatever the rollup says, including green or SKIPPED contexts, another base and another PR number.",
