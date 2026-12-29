@@ -1,0 +1,316 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-4",
+  "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "base": "270f00f978efbcdcc5c94cb186126ca6fed342fd",
+  "base_note": "Child of b2827a6430982f45a55617a095a8ecc3e00f11f0 (origin/dev at task start, zero drift before commit).",
+  "prior_evidence_checked": {
+    "pr_9459": "c72c30fb32b57e3773be4d7823d2e16f54e4f9ba",
+    "pr_9467": "21954b62a0991d5f70844b2d1c18c08f4ee2c2b2",
+    "pr_9475": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+    "run_52474144098_attempt_1": {
+      "member": "acceptance-state-verdict.json",
+      "member_sha256": "df42914d277059d9e7e3439f5f9b6d60c38bc470d9b332c95efee384c729fb3d",
+      "generatedAt": "2026-12-29T07:45:48Z",
+      "servedPair": {"backendSha": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c", "frontendSha": "66d9aaea3ca81e7ec381db0b97691c37c411e66e"},
+      "probeRevision": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+      "checkoutRevision": "414ac9b301a7f3bfb1b36541f7b026ad6caa213e",
+      "acceptance": "failed",
+      "counts": {"total": 19, "passed": 11, "failed": 3, "skipped": 5},
+      "target_probes": {
+        "persona-tool-mcp-registration-readback": {
+          "status": "failed",
+          "exit_code": 1,
+          "detail_len": 302,
+          "summary": "Still returned 503 GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server:pantheon-research-worker-gateway-mcp:broker_refs with desired_active=null and registered=null."
+        },
+        "persona-tool-profile-revision-readback": {
+          "status": "failed",
+          "exit_code": 1,
+          "detail_len": 2000,
+          "summary": "Tail clipped mid-label at 2000 chars ('gest_mismatch\",'), hiding pre-MCP profile_readback_passed=false causes and leading MCP reasons."
+        }
+      },
+      "de_identification": "No hosted persona IDs, tenant IDs, request/decision/snapshot IDs, tokens, or raw config values copied into this evidence."
+    }
+  },
+  "pre_fix_reproduction": {
+    "method": "Fictional 3-persona cohort routed through acceptance/probes/persona-tool-profile-revision-readback main(), run_per_persona, scripts.dev_acceptance_stage.redact, and scripts.dev_acceptance_stage._clip before any source edits.",
+    "exit_code": 1,
+    "raw_len": 4000,
+    "redacted_len": 4000,
+    "clipped_len": 2000,
+    "detail_limit": 2000,
+    "lost_labels": ["gateway_profile_revision_mismatch", "request_readback_failed"],
+    "clipped_starts_with": "reasons\": [\n            \"governance:schema_digest_mismatch\",\n            \"governance:data_entitlement_denied\",\n         "
+  },
+  "profile_tail_summary": {
+    "surface": "acceptance/persona_tool_profile_revision_check.py and acceptance/probes/persona-tool-profile-revision-readback",
+    "contract_preserved": "verify_profile_revision_readback return schema, strict checks, and probe exit codes (0/1/77) are unchanged. Single JSON output with existing reports retained; summary key sorts alphabetically to the tail.",
+    "budget": {"detail_limit": 2000, "summary_budget": 1900, "global_clip_unchanged": true, "second_report_added": false},
+    "compact_encoding": {
+      "mcp": "Maps allowlisted MCP reason code to concatenated layer letters (g=governance, r=revision, d=daily, w=gateway, s=snapshot, a=approved_delta), accompanied by top-level 'layers' legend whenever any kept persona has 'mcp'.",
+      "mcp_general": "Sorted allowlisted non-layer MCP reason codes (e.g. broker_contract_unavailable, unknown_mcp_reason)."
+    },
+    "allowlists": {
+      "pre_mcp_exact_codes": 25,
+      "pre_mcp_prefix_codes": 8,
+      "mcp_general_codes": 5,
+      "mcp_layers": ["governance", "revision", "daily", "gateway", "snapshot", "approved_delta"],
+      "mcp_layer_reason_codes": 10,
+      "skip_reasons": ["no_grant_bound_revision", "no_applicable_persona_evidence", "probe_env_incomplete"],
+      "unknown_fallbacks": ["unknown_profile_failure", "unknown_mcp_reason", "unknown_skip_reason"]
+    },
+    "persona_indexing": "Stable 0-based index 'i' only; zero persona IDs, tenant IDs, decision/request/snapshot/revision IDs, raw config, or arbitrary exception class names in summary.",
+    "overflow_behavior": "Fair multi-persona trimming within PROFILE_REVISION_SUMMARY_BUDGET (capped at detail_limit-2): Phase 1 drops redundant MCP codes (zero layer loss), Phase 2 trims extra mcp_general codes (keeping >=1), Phase 3 trims extra pre-MCP profile codes (keeping >=1, strictly after Phases 1 and 2), Phase 4 drops passed then skipped personas, Phase 5a trims non-redundant MCP codes (keeping >=1), Phase 5b drops highest-index excess personas, Phase 5c empties mcp_general/mcp, Phase 5d empties profile last, Phase 5e drops final empty persona. Sets incomplete=true with omitted_personas and omitted_reasons.",
+    "downstream_parsers_checked": "git grep across scripts/, .github/, acceptance/, services/, integrations/ confirmed no other caller parses stdout of either probe beyond scripts/dev_acceptance_stage.py (which treats stdout as opaque text for redact/_clip) and unit tests."
+  },
+  "broker_ref_classification": {
+    "surface": ["integrations/openclaw/persona_agent_sync.py", "services/openclaw-gateway-adapter/main.py", "acceptance/persona_mcp_registration_check.py"],
+    "existing_shapes_reused": ["entry_not_object", "command", "args", "entry_keys", "env_not_object", "broker_refs", "env_keys", "env_flag_values"],
+    "field_codes": ["broker_url", "broker_token"],
+    "states": ["missing", "redacted", "mismatch"],
+    "safety": "Value-free fixed field/state labels only. Fail-closed allowlist filtering in GovernedMcpShapeError, adapter 503 response, and probe _http_error_detail/entry_failures. Never emits raw env keys, URLs, tokens, sentinel values, or untrusted text. Does not infer provenance or auto-rewrite untrusted entries.",
+    "verified_scenarios": [
+      "All 3 governed servers (market-data, research-worker-gateway, research-authority)",
+      "Both trusted shapes (current spec with both exact refs; flags-only legacy shape reconcilable on ensure while rejected on probe readback as missing both refs)",
+      "Partial missing, single/dual redaction, expanded/substituted/empty/non-string mismatch, mixed combinations",
+      "Untrusted broker_ref_issues payloads filtered or ignored on exception and HTTP 503 paths, and ignored for non-broker_refs shapes",
+      "Unreadable config / runner failures remain 503 (never empty registration)",
+      "Missing or invalid service token remains 401 AGENT_SERVICE_AUTH_DENIED",
+      "Cross-tenant denials, deny-all violations, and zero writes on untrusted shapes preserved"
+    ]
+  },
+  "review_remediation_a78558c686": {
+    "reviewer": "Claude2",
+    "pr": 9490,
+    "prior_head": "a78558c686b5d6aec8c94ab86ee6fbc92ca8fda8",
+    "findings_fixed": [
+      "Compact code->layer_letters MCP encoding with 'layers' legend and summary_budget=1900 (inside unchanged DETAIL_LIMIT=2000) preserves all 3 failing personas, pre-MCP profile codes, and all 6 MCP layers with incomplete=false.",
+      "Fair multi-persona trimming protects pre-MCP profile codes: redundant MCP codes (zero layer loss) and mcp_general trim first, profile codes trim only after MCP redundancy and empty last on single persona.",
+      "Added 3-persona all-fail multi-reason CLI regressions (with/without data_classes_mismatch, shared/distinct labels), 6-persona fair-trimming check (all 6 kept, profile_counts spread <=1, all 6 layers covered), 25-persona overflow bound check, and tight-budget profile-over-MCP priority checks."
+    ],
+    "measured_repros": {
+      "three_persona_all_fail_without_data_classes_mismatch": {
+        "raw_len": 6179,
+        "clipped_len": 2000,
+        "summary_len": 997,
+        "incomplete": false,
+        "detail_truncated": true,
+        "all_3_personas_profile_and_6_layers_intact": true
+      },
+      "three_persona_all_fail_with_data_classes_mismatch": {
+        "raw_len": 7064,
+        "clipped_len": 2000,
+        "summary_len": 1087,
+        "incomplete": false,
+        "detail_truncated": true,
+        "all_3_personas_profile_and_6_layers_intact": true
+      },
+      "six_persona_full_matrix_overflow": {
+        "summary_len": 1871,
+        "omitted_personas": 0,
+        "omitted_reasons": 442,
+        "profile_counts": [6, 6, 5, 5, 5, 5],
+        "mcp_layers_per_persona": [6, 6, 6, 6, 6, 6]
+      },
+      "twenty_five_persona_overflow": {"summary_len": 1876, "kept_personas": 11, "omitted_personas": 14, "omitted_reasons": 523}
+    }
+  },
+  "out_of_scope_observations": [
+    "services/persona/probe_tool_profile_revision_readback.py is a manual CLI wrapper not invoked by hosted dev_acceptance_stage.py; deliberately left untouched as outside the declared 9-artifact scope."
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "hosted_added_records": 0,
+    "hosted_added_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "retention_cap_bytes": 0,
+    "cleanup": "Request-local and in-memory formatting only; no new files, queues, tables, or caches."
+  },
+  "manifest_sync_required": false,
+  "validation": {
+    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON. Fictional fixtures only; no hosted access.",
+    "batch_1": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py",
+      "result": "431 passed, 11 warnings, 35 subtests passed in 79.28s (0:01:19)",
+      "exit_code": 0,
+      "prior_run_note": "Initial post-edit Batch 1 run had 430 passed, 1 failed in test_p1b_summary_protects_profile_reasons_over_mcp_under_tight_budget because incomplete=true adds omitted_* overhead (+41 chars) exceeding one 31-char MCP entry; switched equal-length check to direct _trim_fair_step assertion and updated request_readback_failed fixture suffix and bare_profile budget (320), then re-ran full Batch 1 cleanly."
+    },
+    "batch_2": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+      "result": "519 passed, 1 warning in 314.76s (0:05:14)",
+      "exit_code": 0,
+      "prior_untouched_suites_note": "integrations/openclaw/test_persona_agent_sync.py and services/persona/test_tool_profile_revisions.py are untouched since a78558c686 and passed in the prior 3-suite run (626 passed, 5 warnings in 447.57s, exit 0)."
+    },
+    "loopback_cli_replay": {
+      "profile_loopback": {
+        "exit_code": 1,
+        "raw_len": 3553,
+        "clipped_len": 2000,
+        "summary_matches": true,
+        "detail_truncated": true,
+        "incomplete": false,
+        "counts": {"cohort": 3, "applicable": 1, "passed": 0, "failed": 1, "skipped": 2, "profile_failed": 1, "mcp_failed": 1}
+      },
+      "mcp_ok": {"exit_code": 0, "passed": true},
+      "mcp_ref_503": {
+        "exit_code": 1,
+        "failure": "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server:pantheon-research-worker-gateway-mcp:broker_refs:broker_url=redacted,broker_token=missing"
+      }
+    },
+    "allowlist_audit": {
+      "profile_failure_labels_covered": true,
+      "mcp_general_and_layer_labels_covered": true,
+      "note": "AST/regex audit verified every exact/prefix profile failure (excluding f-string placeholder {layer}_missing_v3_tools whose three concrete layers are listed) and every MCP general/layer code is present in the allowlists."
+    }
+  },
+  "dev_refresh": {
+    "synced_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
+    "merge_commit": "7e233b207f1886ad18ba79c2c0d6f659a8b47075",
+    "runtime_and_test_code_unchanged_since": "1b3e1836f36028c9926b4dfb4eef7cd20a514037",
+    "prior_head_ci_audit": {
+      "pr": 9490,
+      "head": "1b3e1836f36028c9926b4dfb4eef7cd20a514037",
+      "passed": [
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Python packaging provision",
+        "Service suites (postgres)",
+        "Service suites (heavy installs)",
+        "Service suites (runtime)",
+        "Service suites (misc)",
+        "Test inventory guard",
+        "Test sweep (shard 0)",
+        "Test sweep (shard 2)",
+        "Research suite",
+        "Pantheon canonical review gate"
+      ],
+      "in_progress_at_return": "Smoke acceptance (job 162376796020); must be verified green on the new head.",
+      "failed": "Service suites (job 162391504963) solely due to Test sweep (shard 1) (job 162376798977)."
+    },
+    "reruns": {
+      "batch_1": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py",
+        "result": "431 passed, 11 warnings, 35 subtests passed in 43.58s",
+        "exit_code": 0
+      },
+      "batch_2": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+        "result": "519 passed, 1 warning in 372.72s (0:06:12)",
+        "exit_code": 0
+      },
+      "batch_3": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py",
+        "result": "107 passed, 5 warnings in 49.33s",
+        "exit_code": 0
+      }
+    }
+  },
+  "residual_findings": [
+    {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52494857930/job/162402711824",
+      "finding": "On prior PR #9490 head 92f0a7381dc3e9bd34dff0e17049cc5ca5bea95c (and 1b3e1836f3 job 162376798977), Test sweep (shard 1) reported 333 passed and 1 failure: scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, causing Service suites (162424488551) to fail.",
+      "blob_identity_vs_origin_dev_544f6ac577": {
+        "scripts/test_dev_tw_market_refresh.py": "e4c03dd64b6f54b6c3c4d38327c0036cea651881",
+        "scripts/deploy_nonprod_vm.sh": "d52580d334cd241f2eb8dfca2e6a6a726adc943d",
+        "scripts/ci_test_inventory.py": "0ce3fe78430a826bab00034cb2ea7568987fb8f8",
+        ".github/workflows/branch-ci.yml": "c377be0c3cd7d5f9c1d005673586023548ee2289"
+      },
+      "status": "resolved_upstream",
+      "resolved_by": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230 (PR #9506, merged b6dae1fdb11b3a16699f0e53835b6cd2c9bd0942, status=done); scripts/ci_test_inventory.py blob 1798da9207be563ffc6a1c1ebed33cbaf3a673cb active on synced origin/dev."
+    },
+    {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52494857930/job/162402711822",
+      "finding": "On prior PR #9490 head 92f0a7381dc3e9bd34dff0e17049cc5ca5bea95c, Research suite was cancelled during the 'Run research suite' step.",
+      "follow_up": "Must be verified complete and passing on the refreshed head's post-approval Branch CI Gate run."
+    }
+  ],
+  "return_to_parent": "After Claude2 cross-family exact-head review, required CI checks, and supervisor merge into dev, return PR/merge SHA and this evidence to FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228. Parent retains Governance disposition for old grant-bound revisions, value-free change attribution for hosted broker_refs drift, original branch preservation, and authoritative hosted rerun of both read-only probes on the exact served pair. No hosted verdict is claimed by this child task.",
+  "dev_refresh_post_ci_sweep_split": {
+    "prerequisite_verified": {
+      "task_id": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230",
+      "status": "done",
+      "pr": 9506,
+      "merge_commit": "b6dae1fdb11b3a16699f0e53835b6cd2c9bd0942",
+      "reviewed_head": "76258bed7e0e76a8c4935a6c4cdcbd93da413a68",
+      "inventory_blob": "1798da9207be563ffc6a1c1ebed33cbaf3a673cb",
+      "sweep_splits_active": {"scripts/test_dev_tw_market_refresh.py": 3},
+      "inventory_tests_and_check": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "result": "38 passed in 8.06s; test inventory ok",
+        "exit_code": 0
+      }
+    },
+    "synced_dev_sha": "296205e31f1133dfe8048d261037cd99e5ede5fa",
+    "merge_commit": "8b80769335f29535da04036dcc01e7568af1d5ba",
+    "upstream_changes_preserved": true,
+    "runtime_and_test_blobs_identical_to": ["1b3e1836f36028c9926b4dfb4eef7cd20a514037", "92f0a7381dc3e9bd34dff0e17049cc5ca5bea95c"],
+    "prior_head_92f0a7381d_ci_audit": {
+      "pr": 9490,
+      "branch_ci_run": 52494857930,
+      "canonical_review_gate_run": 52497624747,
+      "passed_jobs": [
+        {"name": "Runtime mirror guard", "job_id": 162401872855},
+        {"name": "Classify docs-only change", "job_id": 162401873188},
+        {"name": "Commit trailers", "job_id": 162401873245},
+        {"name": "Test inventory guard", "job_id": 162402568926},
+        {"name": "Python packaging provision", "job_id": 162402568938},
+        {"name": "Service suites (misc)", "job_id": 162402711699},
+        {"name": "Smoke acceptance", "job_id": 162402711726},
+        {"name": "Service suites (runtime)", "job_id": 162402711795},
+        {"name": "Service suites (heavy installs)", "job_id": 162402711798},
+        {"name": "Test sweep (shard 2)", "job_id": 162402711834},
+        {"name": "Test sweep (shard 0)", "job_id": 162402711864},
+        {"name": "Service suites (postgres)", "job_id": 162402711962}
+      ],
+      "canonical_review_gate": {"job_id": 162411142523, "conclusion": "success"},
+      "failed_jobs": [
+        {
+          "name": "Test sweep (shard 1)",
+          "job_id": 162402711824,
+          "conclusion": "failure",
+          "summary": "333 passed, 1 failed solely due to scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s (now split by PR #9506)."
+        },
+        {
+          "name": "Service suites",
+          "job_id": 162424488551,
+          "conclusion": "failure",
+          "summary": "Aggregate failed due to shard-1 timeout and cancelled Research suite."
+        }
+      ],
+      "cancelled_jobs": [
+        {
+          "name": "Research suite",
+          "job_id": 162402711822,
+          "conclusion": "cancelled",
+          "summary": "Cancelled during 'Run research suite' step; must complete cleanly on the new head's post-approval Branch CI Gate run."
+        }
+      ],
+      "post_approval_requirement": "After Claude2 exact-head approval on the refreshed head, full Branch CI Gate (including Research suite, Test sweep (shard 1) with PR #9506 split, and all required checks) must pass completely."
+    },
+    "reruns": {
+      "batch_1": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py",
+        "result": "431 passed, 11 warnings, 35 subtests passed in 148.37s (0:02:28)",
+        "exit_code": 0
+      },
+      "batch_2": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+        "result": "527 passed, 1 warning in 341.49s (0:05:41)",
+        "exit_code": 0
+      },
+      "batch_3": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py",
+        "result": "107 passed, 5 warnings in 82.65s (0:01:22)",
+        "exit_code": 0
+      },
+      "batch_4": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "result": "38 passed in 8.06s; test inventory ok",
+        "exit_code": 0
+      }
+    }
+  }
+}
