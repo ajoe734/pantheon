@@ -4259,3 +4259,50 @@ def test_a_repaired_bundle_is_recovered_once_while_the_tail_stays_unreadable(
     assert seen[-1][0] == "completed" and seen[-1][2] == _TAIL_RUN, seen
     assert _stored(root) == _expected("2330"), seen
     assert len(_lines(root, "normalized")) == 4, seen
+
+
+@pytest.mark.parametrize("publish", [_publish_price_again, _publish_same_price_again])
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("cadence", [0, 600, 1800])
+def test_an_intact_tail_is_consumed_and_stored_once(tmp_path, monkeypatch, cadence, max_records, publish):
+    """Control for the unproven-tail cases: the same sequence with nothing broken."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    publish(host)
+    _publish_tail(host)
+
+    seen = [tick() for _ in range(8)]
+    assert seen[-1][0] == "completed" and seen[-1][2] == _TAIL_RUN, seen
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+
+
+@pytest.mark.parametrize("hindrance", ["store_busy", "capacity_full"])
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("cadence", [0, 600, 1800])
+def test_a_held_store_or_full_capacity_beside_an_unproven_tail_recovers_once(
+        tmp_path, monkeypatch, cadence, max_records, hindrance):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    _publish_components(host, _items(), run_id=_FRONT_RUN)
+    _publish_price_again(host)
+    _publish_tail(host)
+    _break_bundle(host, _TAIL_RUN, "manifest.json")
+
+    with monkeypatch.context() as patch:
+        if hindrance == "capacity_full":
+            patch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 0)
+            seen = [tick() for _ in range(3)]
+        else:
+            with collector_bundle.lock_volume_components(root):
+                seen = [tick() for _ in range(3)]
+    assert any(mark == PRICE_RUN + "-later" for _, _, mark, _ in seen), seen
+    assert not _stored(root), seen
+    assert not any(_TAIL_RUN in mark for _, _, mark, _ in seen), seen
+
+    seen = [tick() for _ in range(8)]
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+    assert not any(_TAIL_RUN in mark for _, _, mark, _ in seen), seen
