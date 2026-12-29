@@ -21,8 +21,8 @@
     "pnl_history_only": "A book whose ledger sample exists only in quarter_equity_observations kept metric_reasons.pnl=not_observed after the value was filled, which blocked the carry."
   },
   "change": {
-    "pnl": "A stale paper row joins the subtotal only with an unresumed market_input_stale pause, fill_cash_ledger_mark_to_market, a published empty ledger book (position_count 0), and book cash = row cash = portfolio value = initial cash + pnl. Row stays stale; group carries source_status=stale and stale_runtime_count; a carried total needs every runtime covered.",
-    "ranking_evidence": "Quarterly rows with no telemetry reference cite the dated owner summary of the same runtime, tenant and binding lineage, with its stale/degraded resolution. No score, coverage, eligibility or rank change.",
+    "pnl": "A stale paper row joins the subtotal only with an unresumed market_input_stale pause, fill_cash_ledger_mark_to_market, a published empty ledger book (position_count 0), and book cash = row cash = portfolio value = initial cash + pnl, book initial_cash = valuation initial_cash, and no explicit non-paper book account. Row stays stale; group carries source_status=stale and stale_runtime_count; a carried total needs every runtime covered.",
+    "ranking_evidence": "Quarterly rows with no telemetry reference cite the owner summary only when it names the same runtime, the caller's tenant and the row's binding (or a lineage holding both bindings), is dated no later than now and before the quarter ends, and is stale or degraded. No score, coverage, eligibility or rank change.",
     "pnl_history_only": "The not_observed reason is removed when the valuation history supplies pnl; other reasons and ledger refusals are unchanged."
   },
   "local_proof": {
@@ -35,7 +35,7 @@
       "cockpit idle and hosted-scale suites: 23 passed",
       "strategy suites: 277 passed, 1 skipped, 1 failed (test_strategy_ranking_router spec projection; also fails on an export of origin/dev)"
     ],
-    "test_run_note": "Run on the tree after merging origin/dev; only this evidence file and the problem register changed afterwards. Two larger batches hit the 590s shell bound and were rerun in smaller batches.",
+    "test_run_note": "The counts in local_proof.tests are from the first handoff head and were not all repeated; review_round_2.tests_at_fix lists what ran on the fixed code.",
     "history_only_control": "Positive: two of three books without scalar pnl, cash or portfolio_value pass the unchanged probe checks. Negative: the same shape with ledger_book.refusal stays out of the total."
   },
   "unverified": [
@@ -45,5 +45,21 @@
   "new_persistent_outputs": [],
   "manifest_sync_required": false,
   "trading_behavior_changed": false,
-  "register": "docs/operations/problem-register.md: note added to the cross-page class row and the scheduled market_input_stale row"
+  "register": "docs/operations/problem-register.md: note added to the cross-page class row and the scheduled market_input_stale row",
+  "review_round_2": {
+    "reviewed_head": "398f4747082119db0ea61b57855a4bbce881db2e",
+    "findings": [
+      "Book initial_cash was not reconciled with valuation initial_cash; a non-paper book identity was not rejected.",
+      "Exclusion refs accepted summaries with no tenant or binding, a binding outside the lineage, or a future timestamp."
+    ],
+    "controls": "Full trading-pulse and quarterly-ranking reads. With the two production files reverted to the reviewed head, 9 of the new controls fail; with the fix all pass.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "87 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed (run from repo root)",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed"
+    }
+  }
 }
