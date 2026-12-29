@@ -1629,6 +1629,22 @@ def test_container_timeout_terminates_in_container_probe_and_children_without_di
                 pass
 
 
+_LEDGER_SIGNING_KEY = "test-only-ledger-probe-key"
+
+
+def _assert_ledger_viewer(authorization, tenant):
+    from services.runtime_auth_inbound import validate_request_auth
+
+    context = validate_request_auth(
+        authorization=authorization, required_roles=("viewer",), allow_shared_secret=True,
+        env={"PANTHEON_RUNTIME_AUTH_MODE": "strict", "PANTHEON_RUNTIME_JWT_SECRET": _LEDGER_SIGNING_KEY},
+    )
+    assert context.roles == {"viewer"}
+    assert context.claims["tenant_id"] == tenant == "tenant-dev"
+    assert context.claims["allowed_tenants"] == [tenant]
+    assert context.claims["exp"] - context.claims["iat"] == 120
+
+
 def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names(tmp_path):
     """End-to-end proof that daily-bars-volume and paper-parked-decision-superseded work with their real
     compose container env names (SOURCE_INGEST_API_URL; PANTHEON_TELEMETRY_API_URL + PANTHEON_TELEMETRY_SERVICE_TOKEN
@@ -1737,6 +1753,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
         # verifies stdin streaming preserves len(sys.argv)==1 and reads PANTHEON_PERFORMANCE_STATE_ROOT / URLs.
         led_path = repo_root / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
         _, led_stdin = stage._probe_exec_plan(led_path, led_path.read_text(encoding="utf-8"))
+        seen_requests.clear()
         led_run = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
             input=led_stdin, cwd=fake_ws,
@@ -1745,6 +1762,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
                 "PANTHEON_PERFORMANCE_STATE_ROOT": str(tmp_path),
                 "PANTHEON_RUNTIME_MANAGER_URL": base_url,
                 "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
+                "PANTHEON_RUNTIME_JWT_SECRET": _LEDGER_SIGNING_KEY,
                 "PANTHEON_TELEMETRY_URL": base_url,
                 "PANTHEON_TELEMETRY_SERVICE_TOKEN": "telemetry-service-internal",
                 "PANTHEON_TENANT_ID": "tenant-dev",
@@ -1755,8 +1773,9 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
         # NOT exit 77 "paper_account_read_only_inputs_unavailable".
         assert led_run.returncode == 1, led_run.stdout + led_run.stderr
         assert json.loads(led_run.stdout) == {"status": "failed", "code": "paper_account_ledger_audit_failed"}
-        assert any(path == "/api/runtime-bindings" and auth == "Bearer runtime-control-internal" and tid == "tenant-dev"
-                   for path, auth, tid in seen_requests)
+        [(path, auth, tenant)] = seen_requests
+        assert path == "/api/runtime-bindings"
+        _assert_ledger_viewer(auth, tenant)
     finally:
         server.shutdown()
         server.server_close()
@@ -1979,6 +1998,7 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
         "PATH": os.environ.get("PATH", ""),
         "PANTHEON_RUNTIME_MANAGER_URL": base_url,
         "PANTHEON_RUNTIME_MANAGER_TOKEN": rm_token,
+        "PANTHEON_RUNTIME_JWT_SECRET": _LEDGER_SIGNING_KEY,
         "PANTHEON_TELEMETRY_URL": base_url,
         "PANTHEON_TELEMETRY_SERVICE_TOKEN": tel_token,
         "PANTHEON_TENANT_ID": "tenant-dev",
@@ -2017,6 +2037,8 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
             ("GET", "/api/telemetry/paper-accounts/rt-3252fa75/history", "binding_id=rb-8d0d3156"),
             ("GET", "/api/telemetry/paper-accounts/rt-ad81501b/history", "binding_id=rb-4da67abc"),
         ]
+        _assert_ledger_viewer(*seen_requests[0][3:])
+        assert [request[3:] for request in seen_requests[1:]] == [(f"Bearer {tel_token}", "tenant-dev")] * 3
 
         # 2. One active current binding with retired predecessor and failed terminal sibling passes and reports active.
         server_state["catalog"] = list(active_bindings) + [active_failed_sibling]

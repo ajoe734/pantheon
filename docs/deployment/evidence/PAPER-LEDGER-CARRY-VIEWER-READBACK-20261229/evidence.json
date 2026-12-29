@@ -1,0 +1,54 @@
+{
+  "task_id": "PAPER-LEDGER-CARRY-VIEWER-READBACK-20261229",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "problem_register_class": "RC2 WP2.3 paper ledger continuity across binding replacements, docs/operations/problem-register.md line 1489, PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+  "related_work": "RC4 strict Runtime Manager read authentication, FIX-PAPER-PROBES-STRICT-RUNTIME-MANAGER-JWT-20261228 (#9457)",
+  "incident": {
+    "source": "Coordinator read-only report from 2026-12-29 04:56 UTC, dev run 52422273728, BE 0e906dbeee, FE 66d9aaea3c, artifact 18105203564",
+    "observation": "The catalog GET returned 401 before auditing. With the sibling viewer, histories were complete (10, 6, 8 events) and the original audit passed for each account and all three together."
+  },
+  "change": "Only the online GET /api/runtime-bindings uses a fresh 120-second viewer JWT from services.runtime_auth. The authenticated tenant matches X-Tenant-Id and the sole allowed tenant. Static and file credentials are excluded. Telemetry retains its service bearer.",
+  "validation": [
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=short acceptance/test_paper_ledger_carry_viewer.py -k strict_runtime_manager",
+      "before_fix": "On a1deff5972 with the regression test added, strict inbound validation rejected the legacy bearer at owner_snapshot line 116 with HTTP 401 AUTH_TOKEN_FORMAT. The test failed as expected.",
+      "exit": 1
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=short acceptance/test_paper_ledger_carry_viewer.py",
+      "passed": 7,
+      "exit": 0,
+      "controls": "Real strict manager and telemetry validators. Inherited operator roles, file, legacy seed, other tenant and long TTL cannot change the viewer. Missing signing or blank, wildcard or multiple tenants prevent HTTP. Denied 401 and 403 produce only paper_account_ledger_audit_failed with exit 1, empty stderr and no retry."
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py::test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names scripts/test_dev_acceptance_stage.py::test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_rejects_ambiguous_catalogs services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest",
+      "passed": 20,
+      "subtests_passed": 47,
+      "exit": 0,
+      "controls": "The streamed bootstrap reads one catalog and three histories for rt-3b65a843, rt-3252fa75 and rt-ad81501b. All three paused accounts pass with ledger bytes unchanged. Active passes, empty and ambiguous catalogs fail, tampered cash fails."
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=short acceptance/test_paper_ledger_carry_viewer.py scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_ledger or PaperAccountCarryTest or real_hosted_input_probes_execute_via_stdin_bootstrap'",
+      "passed": 335,
+      "subtests_passed": 47,
+      "deselected": 395,
+      "exit": 0,
+      "controls": "Includes the two focused selections above, offline --snapshot, replacement continuity, resets, lineage, BFF readbacks, absent inputs (77) and CLI misuse (2)."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Unchanged release probe. One in-memory viewer token per existing catalog GET. Each owner read retains its 35 second timeout and 32 MiB input cap.",
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "additional_hosted_objects": 0,
+    "additional_hosted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No persistent state. The probe discards credentials after the read."
+  },
+  "manifest_sync_required": false,
+  "hosted": "Local verification only. Coordinator owns the hosted re-test. No hosted changes or trades.",
+  "residual_findings": []
+}

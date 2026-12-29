@@ -1887,6 +1887,191 @@ GATE_REDISPATCH_ACTIVE_MAX_AGE_SECONDS = 60 * 60
 GATE_REDISPATCH_MIN_INTERVAL_SECONDS = 10 * 60
 
 
+FULL_CI_WORKFLOW_FILE = "branch-ci.yml"
+FULL_CI_WORKFLOW_NAME = "Branch CI Gate"
+FULL_CI_MERGE_PIN_JOB = "Pin dispatch merge base"
+FULL_CI_MERGE_PIN_STEP = "Validate PR and pin merge base"
+FULL_CI_MERGE_TREE_STEP = "Prepare merged PR tree"
+# The required aggregate job never prepares a tree; one of its legs must. Only
+# these exact job names count: an unknown or renamed job proves nothing.
+FULL_CI_AGGREGATE_JOB = "Service suites"
+FULL_CI_AGGREGATE_LEGS = frozenset(
+    {
+        "Service suites (postgres)",
+        "Service suites (heavy installs)",
+        "Service suites (runtime)",
+        "Service suites (misc)",
+        "Test inventory guard",
+        "Test sweep (shard 0)",
+        "Test sweep (shard 1)",
+        "Test sweep (shard 2)",
+        "Python packaging provision",
+        "Research suite",
+        "Persona Owner Contract / Persona provisioning owner contracts",
+    }
+)
+FULL_CI_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})
+
+
+def missing_required_only(
+    rollup: Any, checks: CheckSummary, required_contexts: Sequence[str]
+) -> tuple[str, ...]:
+    """Required contexts absent from the rollup, if they alone keep it pending."""
+
+    if checks.state != "pending" or not isinstance(rollup, list):
+        return ()
+    # Also reads entries that a newer same-name run superseded.
+    if incomplete_rollup_checks(rollup):
+        return ()
+    present = {check_name(item) for item in rollup if isinstance(item, Mapping)}
+    missing = tuple(
+        context
+        for context in required_contexts
+        if context not in present
+        and context != github_review_bridge.CANONICAL_REVIEW_CONTEXT
+    )
+    return missing if set(checks.pending) <= set(missing) else ()
+
+
+def _job_step_succeeded(job: Mapping[str, Any], name: str) -> bool:
+    return [
+        (step["status"], step["conclusion"])
+        for step in job["steps"]
+        if step["name"] == name
+    ] == [("completed", "success")]
+
+
+def confirmed_full_ci_failure(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    repository: str,
+    pr_number: int,
+    head_sha: str,
+    head_branch: str,
+    base: str,
+    required_contexts: Sequence[str],
+) -> tuple[str | None, str]:
+    """Prove that the dispatched full CI of this exact PR head failed.
+
+    A ``workflow_dispatch`` run never joins the PR status rollup, so its failed
+    required jobs stay "unreported" there. Returns ``(failure, "")`` only for a
+    proven failure and ``(None, reason)`` otherwise. It never reports success:
+    a context absent from the rollup stays unmet. Each required job of the run
+    is judged on its own, including ones the rollup reports green from the
+    pre-review checks.
+    """
+
+    try:
+        payload = json_runner.run_json(
+            [
+                "gh",
+                "api",
+                f"repos/{repository}/actions/workflows/{FULL_CI_WORKFLOW_FILE}/runs"
+                f"?head_sha={head_sha}&per_page=100",
+            ]
+        )
+        runs = payload["workflow_runs"]
+        if payload["total_count"] != len(runs):
+            return None, "run list is truncated"
+        if not runs:
+            return None, "no run for this head"
+        if any(run["status"] != "completed" for run in runs):
+            return None, "a run for this head is not completed"
+        started = [_parse_github_timestamp(run["run_started_at"]) for run in runs]
+        if None in started or started.count(max(started)) != 1:
+            return None, "the latest run cannot be determined"
+        run = runs[started.index(max(started))]
+        slug = repository.casefold()
+        bound_prs = run["pull_requests"]
+        if not (
+            run["event"] == "workflow_dispatch"
+            and run["path"].split("@")[0]
+            == f".github/workflows/{FULL_CI_WORKFLOW_FILE}"
+            and run["repository"]["full_name"].casefold() == slug
+            and run["head_repository"]["full_name"].casefold() == slug
+            and run["head_sha"] == head_sha
+            and run["head_branch"] == head_branch
+            and run["display_title"]
+            == f"{FULL_CI_WORKFLOW_NAME} PR#{pr_number} {head_sha}"
+            and len(bound_prs) == 1
+            and bound_prs[0]["number"] == pr_number
+            and bound_prs[0]["head"]["sha"] == head_sha
+            and bound_prs[0]["head"]["ref"] == head_branch
+            and bound_prs[0]["base"]["ref"] == base
+        ):
+            return None, "the latest run is not uniquely bound to this PR head"
+        if run["conclusion"] not in FULL_CI_FAILED_CONCLUSIONS:
+            return None, f"the latest run concluded {run['conclusion']}"
+        attempt = run["run_attempt"]
+        payload = json_runner.run_json(
+            [
+                "gh",
+                "api",
+                f"repos/{repository}/actions/runs/{run['id']}/attempts/{attempt}"
+                "/jobs?per_page=100",
+            ]
+        )
+        jobs = payload["jobs"]
+        if payload["total_count"] != len(jobs):
+            return None, "job list is truncated"
+        if any(
+            (job["run_id"], job["run_attempt"], job["head_sha"])
+            != (run["id"], attempt, head_sha)
+            for job in jobs
+        ):
+            return None, "a job belongs to another run, attempt or head"
+        if any(job["status"] != "completed" for job in jobs):
+            return None, "a job of the latest run is not completed"
+        by_name = {job["name"]: job for job in jobs}
+        if len(by_name) != len(jobs):
+            return None, "job names are not unique"
+        if len({job["id"] for job in jobs}) != len(jobs):
+            return None, "job ids are not unique"
+        pin = by_name.get(FULL_CI_MERGE_PIN_JOB)
+        # Without this proof the run never established which tree it tested.
+        if not (
+            pin
+            and pin["conclusion"] == "success"
+            and _job_step_succeeded(pin, FULL_CI_MERGE_PIN_STEP)
+        ):
+            return None, "the merge tree under test is not proven"
+        failed = [
+            job for job in jobs if job["conclusion"] in FULL_CI_FAILED_CONCLUSIONS
+        ]
+        required = [job for job in failed if job["name"] in required_contexts]
+        if not required:
+            return None, "no required job failed"
+        proven = [
+            job
+            for job in required
+            if any(
+                _job_step_succeeded(item, FULL_CI_MERGE_TREE_STEP)
+                for item in (
+                    [leg for leg in failed if leg["name"] in FULL_CI_AGGREGATE_LEGS]
+                    if job["name"] == FULL_CI_AGGREGATE_JOB
+                    else [job]
+                )
+            )
+        ]
+        if not proven:
+            unproven = ", ".join(job["name"] for job in required)
+            return None, f"{unproven} failed without a proven merge tree"
+        named = ", ".join(f"{job['name']} (job {job['id']})" for job in proven)
+        others = ", ".join(job["name"] for job in failed if job not in proven)
+        return (
+            f"full CI run {run['id']}/{attempt} failed required {named}"
+            + (f"; other failed jobs: {others}" if others else "")
+        ), ""
+    except (
+        github_review_bridge.GitHubReviewBridgeError,
+        subprocess.TimeoutExpired,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as exc:
+        return None, f"state is unknown ({type(exc).__name__})"
+
+
 def _parse_github_timestamp(value: Any) -> float | None:
     if not isinstance(value, str) or not value:
         return None
@@ -4755,6 +4940,52 @@ def _integrate_candidate_body(
         )
     if checks.state in {"pending", "empty"}:
         detail = f"PR #{number} checks are {checks.state}; not merging."
+        missing = missing_required_only(rollup, checks, repo_required_checks)
+        # An unchanged cache hit has the same check runs as the pass that
+        # already looked, so it spends no further API budget.
+        if missing and not pr_from_unchanged_cache:
+            failure, reason = confirmed_full_ci_failure(
+                GitHubJsonCommandRunner(runner, root=target_root),
+                repository=github_review_bridge.repository_from_pull_request_url(url)
+                or candidate.repository_slug,
+                pr_number=number,
+                head_sha=decision.head_oid,
+                head_branch=str(pr.get("headRefName") or ""),
+                base=candidate.target_branch,
+                required_contexts=repo_required_checks,
+            )
+            if failure:
+                if observation_cache is not None:
+                    observation_cache.evict_task(candidate)
+                detail = f"PR #{number} {failure}."
+                unblock = (
+                    open_unblock_task(
+                        candidate,
+                        "ci-red",
+                        detail,
+                        settings,
+                        runner,
+                        root=status_root_dir,
+                        execute=execute,
+                    )
+                    if open_unblock
+                    else None
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "blocked",
+                    detail,
+                    number,
+                    url,
+                    unblock,
+                    not execute,
+                    runner.commands[:],
+                )
+            # A failed query is not an observation: an unchanged cache hit
+            # would otherwise never ask again.
+            if reason.startswith("state is unknown") and observation_cache is not None:
+                observation_cache.evict_task(candidate)
+            detail += f" Unreported {', '.join(missing)}; full CI: {reason}."
         detail += ignored_diagnostic_note(checks)
         return IntegrationResult(
             candidate.task_id,
