@@ -237,6 +237,22 @@
      "file": "services/telemetry/pool_risk_snapshot.py",
      "contains": "def note_unseen_reads("
     }
+   },
+   {
+    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore startup backfill writes)",
+    "kind": "json_summary_field",
+    "register_class": "RC2",
+    "name": "PoolRiskSnapshot pre-quarantine claim",
+    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_snapshot_rows[*]._pre_quarantine_policy",
+    "cadence": "Once per legacy row, at the first startup without a complete inventory; never per event.",
+    "size": "696 B per row max (indent=2, sort_keys, as stored); 278,400 B at 400 rows per pool; 835,200 B for three pools",
+    "growth_per_day": "0 B (only rows written before this writer get one)",
+    "cap": "400 rows per pool; policy id<=64, version<=32, policy digest, row digest and previous_digest<=64 bytes after JSON escaping, else {\"oversize\": true}",
+    "cleanup": "removed when the row is reconciled or leaves 400-day retention; leaves with the summary",
+    "bound_proof": {
+     "file": "services/telemetry/pool_risk_snapshot.py",
+     "contains": "def _bounded_claim("
+    }
    }
   ],
   "unseen_read_marks": {
@@ -353,6 +369,62 @@
    }
   ],
   "ci_runtime_residual": "Local telemetry runs serially well over 480s on this host; CI took 394s of the 480s bound on fd0f9664ee and later rounds added tests. branch-ci.yml is unchanged: the granted split applies only if CI shows the bound exceeded.",
+  "manifest_sync_required": true
+ },
+ "r45": {
+  "scope": "Codex R44 reopen of #9452 @de35367f82.",
+  "fixes": [
+   "P1: a valued row is exact only when one arrival order gives its facts, policy, revision, digest (actual pool_id and persona binding) and previous_digest (replaced flat or valued row), read from the pre-quarantine claim when present. Otherwise unexplained; the equal-policy fallback no longer releases it.",
+   "Simulated flat row now carries the policy nulls_base that a merged valuation takes into its digest.",
+   "P2: row digests in _bounded_claim are bounded after JSON escaping, like the policy strings."
+  ],
+  "persisted_state": {
+   "supersedes": "r40.persisted_state and r40.manifest_proposal sizes (511 B/row, 27448 B), measured before the claim kept the two row digests",
+   "bytes_per_row_max": 696,
+   "rows_cap_per_pool": 400,
+   "max_bytes_per_pool": 278400,
+   "max_bytes_three_pools": 835200,
+   "hosted_shaped_rows": [
+    23,
+    23,
+    27
+   ],
+   "hosted_shaped_bytes_three_pools": 33757,
+   "hosted_shaped_bytes_per_row_max": 499,
+   "daily_increment_bytes": 0,
+   "new_writers": 0,
+   "measurement": "json indent=2 sort_keys as stored, idle and active equal; a row with a previous_digest adds 62 B (561 B observed). Synthetic local data, hosted not inspected.",
+   "proof": "test_r45_a_kept_claim_stays_within_its_byte_bound, test_r45_hosted_shaped_claims_of_three_pools_stay_within_the_bound"
+  },
+  "limits": [
+   "A valued row whose writes no modelled order produces (including past the search bounds) is now refused when account reads are covered."
+  ],
+  "verification": [
+   {
+    "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
+    "result": "191 passed, exit 0"
+   },
+   {
+    "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
+    "result": "955 passed, 4 skipped, exit 0"
+   },
+   {
+    "command": "pytest -q test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+    "result": "150 passed, 123 subtests, exit 0"
+   },
+   {
+    "command": "pytest -q <the other services/telemetry test files, two batches>",
+    "result": "726 passed, 3 skipped, 197 subtests, both exit 0"
+   },
+   {
+    "command": "test_r44_one_order_explains_a_valued_row_and_the_row_it_replaced against de35367f82",
+    "result": "12 failed (red before the fix)"
+   },
+   {
+    "command": "random same-day arrival orders written by the real b9495a9d store, seeds 1 and 2 (ad hoc)",
+    "result": "1378 valued rows, 0 rejected as unexplained"
+   }
+  ],
   "manifest_sync_required": true
  }
 }

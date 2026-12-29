@@ -1326,3 +1326,51 @@ def test_r44_a_valued_day_without_the_unlisted_write_is_accepted(
         served = _upgrade(path, events, source, events, _through(events))
         assert _risk(served) == _risk(fresh)
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+# The largest claim one row can keep, as the store writes it; 400 retained rows per pool.
+_R45_CLAIM_BYTES_PER_ROW = 696
+
+
+def _claim_bytes(document, row):
+    """What ``row``'s kept claim adds to the store file that holds ``document``."""
+    size = len(json.dumps(document, indent=2, sort_keys=True))
+    claim = row.pop(prs._PRE_QUARANTINE_KEY)
+    without = len(json.dumps(document, indent=2, sort_keys=True))
+    row[prs._PRE_QUARANTINE_KEY] = claim
+    return size - without
+
+
+@pytest.mark.parametrize("escaped", ["x", "\\", "\x01", "中"])
+def test_r45_a_kept_claim_stays_within_its_byte_bound(escaped):
+    def filled(cap):
+        width = len(json.dumps(escaped)) - 2
+        return escaped * (cap // width) + "x" * (cap % width)
+
+    longest = -2.2250738585072014e-308
+    source = {
+        "policy_ref": {"risk_policy_id": filled(64), "risk_policy_version": filled(32),
+                       "risk_policy_digest": filled(64)},
+        "drawdown_limit": longest, "drawdown_warn_limit": longest, "revision": 2**63 - 1,
+        "digest": filled(64), "previous_digest": filled(64),
+    }
+    row = {"as_of": "2026-12-18", prs._PRE_QUARANTINE_KEY: prs._bounded_claim(source)}
+    assert _claim_bytes({"key": {prs.ROWS_KEY: [row]}}, row) == _R45_CLAIM_BYTES_PER_ROW
+    for key in ("digest", "previous_digest"):
+        assert prs._bounded_claim({**source, key: escaped * 65}) == {"oversize": True}
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_r45_hosted_shaped_claims_of_three_pools_stay_within_the_bound(tmp_path, idle):
+    counts = []
+    for index in range(3):
+        events = snap._hosted_shaped_history(index, idle, fill_count=1)
+        path = tmp_path / f"legacy-{index}.json"
+        snap._write_real_b9495a9d_summary(path, events)
+        _boot_without_inventory(path, events)
+        document = json.loads(path.read_text(encoding="utf-8"))
+        rows = [r for summary in document.values() for r in summary[prs.ROWS_KEY]
+                if prs._PRE_QUARANTINE_KEY in r]
+        counts.append(len(rows))
+        assert all(_claim_bytes(document, r) <= _R45_CLAIM_BYTES_PER_ROW for r in rows)
+    assert counts == [23, 23, 27]

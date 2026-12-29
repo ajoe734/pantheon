@@ -4464,14 +4464,16 @@ def _bounded_claim(row: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(text, str) or len(json.dumps(text)) - 2 > cap:
             return {"oversize": True}
         kept[key] = text
+    digests = {key: row.get(key) if isinstance(row.get(key), str) else None for key in ("digest", "previous_digest")}
+    if any(v is not None and len(json.dumps(v)) - 2 > _MAX_LADDER_POLICY_DIGEST_BYTES for v in digests.values()):
+        return {"oversize": True}
     return {
         "policy_ref": kept,
         "drawdown_limit": _finite(row.get("drawdown_limit")),
         "drawdown_warn_limit": _finite(row.get("drawdown_warn_limit")),
         "revision": _ledger_count(row.get("revision")),
         # The rewrite below replaces these, and they say which row the older writer had replaced.
-        **{k: v if isinstance(v, str) and len(v) == 64 else None
-           for k, v in ((k, row.get(k)) for k in ("digest", "previous_digest"))},
+        **digests,
     }
 
 
