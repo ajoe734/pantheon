@@ -14,10 +14,10 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "44893e242c8d6c12f4efdc8f917957ab6142597f",
+  "frozen_review_base_dev_sha": "09cfce597842fd5920470c498045ce8e1236c1a8",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
-  "r12_tests_code_head": "c7072e83f3 (merge-base and origin/dev = frozen base; later commits change only this file and the problem register)"
+  "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; the last dev sync (09cfce5978) changed only acceptance/, openclaw and docs, none of the files under test"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -129,67 +129,41 @@
  },
  "round_12": {
   "reviewed_head": "1507a5bd04b6aac8612be014b6e6e50d60fa1bfe",
-  "reviewer_failures_at_reviewed_head": [
-   "one missing session still dated by exclusion; readback checked only the length of missing_sessions",
-   "SSF JSON text/bytes tables and FinMind data.data/results/items envelopes skipped the outer/inner check",
-   "a repeated SSF keyed receipt and provider_listed_count below the stored count passed and skipped",
-   "redirect test resolved external DNS (put-call 2/0 instead of 6/24 when blocked); refresh subset 245 passed, 1 failed",
-   "diff_budget exit 1 (evidence 423 added lines); stale exit 0 and base in this file",
-   "first source batch timed out at 180s (not counted); split run 443+433 passed, 1 skipped"
-  ],
-  "fixes": {
-   "1": "gap bridging removed: a dateless margin batch is dated only against the stored session directly before; gap_bridged chains are refused at readback",
-   "2": "SSF tables merge raw_row after parsing in every form; broker envelopes are compared with rows from every supported form",
-   "3": "one keyed receipt per partition; more stored rows than provider_listed_count is count_conflict",
-   "4": "every wrapper in the redirect test passes its own resolver; no assertion changed"
-  },
-  "changed_existing_tests": "gap tests that asserted a bridged write now assert refusal and no partition (wired adapter, full market multiday/zero-overlap/undated/one-symbol/r11 anchor 12/22); two unit tests of the removed bridge function in test_chip_publication_schedule.py are deleted, their replays covered at adapter level; the earlier-lookup test uses the plural lookup"
+  "result": "fixes delivered at d7dce4acd9; rejected in round 13 (full text in git blob of this file at d7dce4acd9)"
  },
  "verification": [
   {
-   "command": "pytest scripts/test_dev_tw_market_refresh.py, timeout 599, PYTHONPATH sitecustomize that raises on any non-loopback getaddrinfo; no host was blocked",
-   "result": "505 passed, 1 warning in 453.54s (0:07:33)",
+   "command": "pytest scripts/test_dev_tw_market_refresh.py, timeout 599, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "514 passed in 374.55s",
    "exit_code": 0,
-   "log_sha256": "39dc669ad0f2f39d68a48b271f2f1603f9626e27fe4286f1fb840968de474adf"
+   "log_sha256": "a591d91d37f4d90ef9012b0bbd5262d0cc40b99091996fe7c58a486a0aee9cdc"
   },
   {
-   "command": "pytest the 10 changed files under services/source_ingestion/tests/, same DNS block (blocked only the fixture host source-ingest.test)",
-   "result": "863 passed, 1 skipped, 1 warning in 359.28s (0:05:59)",
+   "command": "pytest the changed files under services/source_ingestion/tests plus test_datasets_keyed_write, test_controller_readback, test_controller_worker_dlq_backlog, test_taiwan_official_fetch_retry, test_taifex_tx_daily_response_forms, test_finmind_broker_readback_provenance, test_finmind_broker_whole_market, test_chip_readback_published_session_freshness, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "1081 passed, 1 skipped in 303.47s",
    "exit_code": 0,
-   "log_sha256": "dd5a54b7f659139a7d58ecea8894e244db7e414253b4b6a6abcb4023017a6aa0"
+   "log_sha256": "56215b91c5bd4f092d05e7b0fea74aba0c0ad24bb7a79dfe72f785afa9fbc9e1"
   },
   {
-   "command": "pytest test_datasets_keyed_write, test_controller_readback, test_controller_worker_dlq_backlog, test_taiwan_official_fetch_retry, test_taifex_tx_daily_response_forms, test_finmind_broker_readback_provenance, test_finmind_broker_whole_market, test_chip_readback_published_session_freshness, same DNS block",
-   "result": "200 passed, 1 warning in 109.67s (0:01:49)",
+   "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "56 passed in 122.89s",
    "exit_code": 0,
-   "log_sha256": "7569ad6743336794ac0f4c0316d6407c6b10c2df5d07601facf0124e532dbadf"
+   "log_sha256": "da4cad0534df63ac6f8e2d2ab1e0dbb4cabb02040264308ffc63861bbca67407"
   },
   {
-   "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py",
-   "result": "56 passed in 169.88s (0:02:49)",
+   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'margin or chip or finmind or source_ingest or taiwan or bounded_source or shared_helpers or refresh', PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "115 passed, 250 deselected in 371.08s",
    "exit_code": 0,
-   "log_sha256": "684732bfd0d963d9f61907e10251c2ef04c35518f96e2d56dc9b0a6caf8b1e73"
+   "log_sha256": "c0ecfd8a569540d08f1d0d4db01e6988b68d9dbd9a16323fc0a6292259de588c"
   },
   {
-   "command": "pytest scripts/test_dev_tw_market_refresh_workflow.py",
-   "result": "110 passed in 211.48s (0:03:31)",
-   "exit_code": 0,
-   "log_sha256": "a7e9642de50e4f8cc1a7f1852cca40ace6d26b81a57f780e73b88edd81c48d6e"
+   "command": "pytest diagnostics contract and test_dev_tw_market_refresh_workflow.py before the last fixture edit",
+   "result": "164 passed, 2 failed (both diagnostics fixtures without freshness source_timestamp_status, rerun above); all workflow tests passed",
+   "exit_code": 1
   },
   {
-   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'margin or chip or finmind or source_ingest or taiwan or bounded_source or shared_helpers or refresh'",
-   "result": "115 passed, 250 deselected in 260.50s (0:04:20)",
-   "exit_code": 0,
-   "log_sha256": "b348f40b0bbfc28093e80b931e483045d82da339d1eda7af5bd5b8ca1b138cf9"
-  },
-  {
-   "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check <frozen base>...HEAD",
+   "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; python3 scripts/git/diff_budget.py --base <frozen base>",
    "exit_code": 0
-  },
-  {
-   "command": "one batch of 31 source test files, timeout 590",
-   "result": "timed out, not counted; rerun as the two batches above",
-   "exit_code": 124
   },
   {
    "command": "test_scheduled_connector.py, test_intraday_*.py, rest of test_deploy_nonprod_vm.py",
@@ -208,7 +182,7 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "44893e242c8d6c12f4efdc8f917957ab6142597f",
+  "base_dev_sha": "09cfce597842fd5920470c498045ce8e1236c1a8",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -259,5 +233,16 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it."
+ "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
+ "round_13": {
+  "reviewed_head": "d7dce4acd9ae9f2f29d58dd9d7ed84cd2d87a660",
+  "fixes": {
+   "1": "a stored row whose session_chain the readback refuses, with no provider raw date, cannot anchor the next margin session and is not treated as a first load",
+   "2": "broker per-symbol and whole-day JSON bodies read every adapter envelope form through broker_payload_rows; two filled containers, unknown filled fields or another date are not an empty day",
+   "3": "a margin row stating a contract month other than the joined month is refused before writing; an SSF empty set carrying raw margin/market evidence is refused; raw_row wrappers are checked like the raw fields",
+   "4": "one stored-receipt verdict for preflight and terminal: every receipt of the run, provider source time, freshness and latest_receipt state, keyed generation/content_digest, omitted entries; preflight requires the SSF schema_hash"
+  },
+  "behaviour_change": "a stored run lacking any of this evidence is now judged incomplete and collected again",
+  "changed_existing_tests": "no assertion changed; stored-run fixtures gained receipt source time, keyed generation and content_digest, freshness source_timestamp_status and SSF schema_hash"
+ }
 }
