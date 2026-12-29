@@ -1,0 +1,81 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "LESSON-ENDORSED-RISK-REVIEW-STEP-20261229",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_ref": "origin/dev",
+  "tested_base_sha": "09cfce597842fd5920470c498045ce8e1236c1a8",
+  "tested_source_commit": "4a1fe7008f1d4eada83061e18fba95e696c7d2e5",
+  "scope": "RC2 Memory & Knowledge. The dispatch reports four human endorsements (9fdb7fd8, 5652100a, 44f6a369, 55c2155b) stopped at risk_review_missing on 2026-12-29 at 10:00 UTC. All verification here used offline fixtures.",
+  "hosted_access": false,
+  "hosted_writes": 0,
+  "acceptance": [
+    "An unexpired endorsed paper candidate in the requested tenant and persona first uses Memory merge. Only HTTP 422 with detail.error merge_failed and the exact leading message code risk_review_missing can spend one shared risk turn. The existing risk identity records the verdict. Approval permits one merge retry within the existing cap. No paper endorsement replaces the human receipt.",
+    "A rejected review ends the attempt. The next merge returns risk_review_invalid and cannot trigger a new turn. An existing approval needs no turn. The Memory and Governance authorization, latest verdict, receipt and journal checks are unchanged.",
+    "The five-turn limit includes proposed, pending and endorsed lessons. At the limit, missing reviews wait. If attempt 20 discovers the missing verdict, any recorded approval survives for the next pass. Other errors, expired rows and non-paper targets cannot trigger this review.",
+    "The existing daily job and stores keep their budgets below. The serialized manifest owner must reconcile these entries. Independent review and GitHub checks are separate delivery steps."
+  ],
+  "verification": [
+    {
+      "command": "timeout 210 $py -m pytest -q -p no:cacheprovider --tb=short -rs --basetemp=$(mktemp -d) services/persona/test_lesson_cycle.py services/persona/test_lesson_governance.py services/memory/test_lesson_governance_api.py services/persona/tests/test_trade_lesson_loop_integration.py",
+      "environment": "Checkout distribution provisioned by scripts/dev/provision_python_distribution.py under TMPDIR using the supervisor dependency interpreter. Temporary stores and loopback owner APIs.",
+      "result": "205 passed in 55.88 s, one Starlette TestClient deprecation warning.",
+      "exit_code": 0
+    },
+    {
+      "test": "services/memory/test_lesson_governance_api.py::test_missing_risk_review_on_human_endorsements_is_recorded_once_across_cycles",
+      "result": "Four synthetic endorsements without reviews per scenario. Approve produced four version-bound reviews and four persona entries with original receipts, then an empty replay. Reject recorded four rejections, left all candidates endorsed and produced zero entries. Replay returned four risk_review_invalid errors without a turn. Review and Governance files stayed byte-identical across replay."
+    },
+    {
+      "test": "services/persona/test_lesson_cycle.py",
+      "result": "Checks exact request order, refusal and malformed replies, retry limit, budget sharing, direct merges and response identity. A second missing verdict stops without looping."
+    }
+  ],
+  "changed_test_justifications": [
+    "The four-endorsement fixture previously prohibited any turn even for missing reviews. It now allows an explicitly supplied failing turn in the unavailable case and a scripted decision in the two new replay cases. All other fixture uses fail on an unexpected turn."
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "One existing daily govern pass per trading persona. Three personas give at most 15 risk turns and 60 endorsed merge requests including retries per scheduled day. Manual calls are outside these counts.",
+    "count_and_size_at_hosted_scale": "Offline four-row estimate for the reported backlog. Approve produced 1486 bytes of reviews, 6034 bytes of persona entries and 3506 bytes of updated candidates. Reject produced 1482 bytes of reviews, zero persona entries and 3514 bytes of unchanged candidates. Each JSON store uses one file. These are fixture measurements, not hosted readings.",
+    "growth_per_day": "At fixture size, 0 to 15 reviews add about 0 to 5.6 kB/day across both review paths. The new path can enable up to 15 additional persona entries (about 22.6 kB/day) within the 60 endorsed attempts. All endorsed merges together can add up to 60 distinct entries (about 91 kB/day). No new candidate, Governance or institutional records. Replay adds zero rows.",
+    "cap": "MAX_REVIEWS_PER_CYCLE = 5 and MAX_MERGES_PER_CYCLE = 20 per persona. One persona entry per lesson. The existing stores have no global history byte cap. Row sizes vary. Atomic JSON replacement temporarily needs another copy of a store.",
+    "retention_and_cleanup": "Review history and candidates persist without automatic purge. Candidate expiry stops processing. Existing persona archive and supersession policies continue. Successful atomic replacement consumes the temporary file. No new cleanup process."
+  },
+  "proposed_manifest_entries": [
+    {
+      "owner": "memory",
+      "kind": "file",
+      "pattern": "trade_lesson_risk_reviews.json",
+      "cadence": "On a recorded verdict, up to 15 scheduled rows/day across three personas, about 372 bytes each.",
+      "growth_per_day": "0 to 5.6 kB estimated",
+      "bound_proof": "LessonCycle.govern shares MAX_REVIEWS_PER_CYCLE. RiskReviewStore.record adds a server-minted row. require_approval distinguishes missing and invalid latest evidence. No global cap.",
+      "cleanup": "Retain audit history. Atomic replacement consumes the temporary file. No automatic record purge."
+    },
+    {
+      "owner": "memory",
+      "kind": "file",
+      "pattern": "trade_lesson_candidates.json",
+      "cadence": "On successful merge, up to 60 scheduled endorsed transitions/day at about 877 bytes per fixture row.",
+      "growth_per_day": "Zero new rows for this flow. State and timestamp replace existing values.",
+      "bound_proof": "TradeLessonCandidateStore.update replaces a candidate by ID. MAX_MERGES_PER_CYCLE bounds scheduled endorsed attempts. No global cap.",
+      "cleanup": "Retain existing rows after expiry. No new retention or purge."
+    },
+    {
+      "owner": "memory",
+      "kind": "existing persona store",
+      "pattern": "persona_memory_entries.json / memory.persona_memory_entries",
+      "cadence": "On successful merge, up to 60 scheduled endorsed entries/day at about 1509 bytes per fixture entry.",
+      "growth_per_day": "0 to 91 kB estimated across endorsed merges, including up to 22.6 kB enabled by this flow.",
+      "bound_proof": "LessonGovernanceService._write_or_adopt uses pmem-lesson-<candidate_id>. MAX_MERGES_PER_CYCLE includes retries. No global byte cap.",
+      "cleanup": "Existing archive and supersession policies apply. No new purge."
+    }
+  ],
+  "residual_findings": [
+    "Coordinator to attach the 2026-12-29 incident to the existing RC2 Memory & Knowledge human endorsement entry in docs/operations/problem-register.md. The serialized manifest owner should reconcile the proposed entries and existing uncapped history.",
+    "MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113 can monitor later cycles read-only for the four reported lessons. Natural observation is non-blocking. No hosted acceptance is claimed.",
+    "The existing merge check and review POST are separate requests. A concurrent reviewer can record a verdict between them. Memory checks the latest verdict at merge, but its review POST has no atomic missing-only condition. Coordinator to assess concurrent review handling under RC2."
+  ]
+}
