@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "74d384609a3382877b8d7c5e2880b85384eecdcd",
+ "base": "6ae498cccd489afaa169e7957d22530cbabeb9fc",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -318,37 +318,26 @@
   "manifest_sync_required": true
  },
  "r45": {
-  "scope": "Codex R44 reopen of #9452 @de35367f82.",
+  "note": "r45 is verbatim under r45 in this blob (git cat-file -p <blob>); r45.persisted_state stands.",
+  "blob": "5d4f7b790fb2c0b53f26934a4647dbba36abcede",
+  "manifest_sync_required": true
+ },
+ "r46": {
+  "scope": "Codex reopen of #9452 @2339e251e8: a flat (rank 1) row was released by facts, policy and revision alone when the search was incomplete or no state rebuilt its digest.",
   "fixes": [
-   "P1: a valued row is exact only when one arrival order gives its facts, policy, revision, digest (actual pool_id and persona binding) and previous_digest (replaced flat or valued row), read from the pre-quarantine claim when present. Otherwise unexplained; the equal-policy fallback no longer releases it.",
-   "Simulated flat row now carries the policy nulls_base that a merged valuation takes into its digest.",
-   "P2: row digests in _bounded_claim are bounded after JSON escaping, like the policy strings."
+   "A flat row is exact only when one state gives facts, policy, revision, digest and previous_digest (pre-quarantine claim when present). The only other replaced row accepted is the same facts and policy under the other calendar_basis.",
+   "Not exact is unexplained when the search is incomplete, or the row was written more than once and the day can leave its amounts.",
+   "Publication times that no order can tell apart are made equal, so N repeats of one write cost their count: complete lists with N=12/65 are fully searched and accepted."
   ],
-  "persisted_state": {
-   "supersedes": "r40.persisted_state and r40.manifest_proposal sizes (511 B/row, 27448 B), measured before the claim kept the two row digests",
-   "bytes_per_row_max": 696,
-   "rows_cap_per_pool": 400,
-   "max_bytes_per_pool": 278400,
-   "max_bytes_three_pools": 835200,
-   "hosted_shaped_rows": [
-    23,
-    23,
-    27
-   ],
-   "hosted_shaped_bytes_three_pools": 33757,
-   "hosted_shaped_bytes_per_row_max": 499,
-   "daily_increment_bytes": 0,
-   "new_writers": 0,
-   "measurement": "json indent=2 sort_keys as stored, idle and active equal; a row with a previous_digest adds 62 B (561 B observed). Synthetic local data, hosted not inspected.",
-   "proof": "test_r45_a_kept_claim_stays_within_its_byte_bound, test_r45_hosted_shaped_claims_of_three_pools_stay_within_the_bound"
-  },
+  "persisted_state": "unchanged from r45: no new field, writer, table or schedule; daily increment 0 B",
   "limits": [
-   "A valued row whose writes no modelled order produces (including past the search bounds) is now refused when account reads are covered."
+   "Other days' late deliveries are not modelled. A row written once, or holding amounts its fully searched day never leaves, still goes to the amount and same-policy checks; requiring a full match there refused complete inventories (73 snapshot tests).",
+   "A day past the search bounds now refuses a row no tried order leaves in full, even from a complete list (random check: 1 flat row of 333, 14 writes in the day)."
   ],
   "verification": [
    {
     "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
-    "result": "191 passed, exit 0"
+    "result": "215 passed, exit 0"
    },
    {
     "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
@@ -359,16 +348,16 @@
     "result": "150 passed, 123 subtests, exit 0"
    },
    {
-    "command": "pytest -q <the other services/telemetry test files, two batches>",
-    "result": "726 passed, 3 skipped, 197 subtests, both exit 0"
+    "command": "pytest -q <all other services/telemetry/test_*.py>",
+    "result": "689 passed, 3 skipped, 197 subtests, exit 0"
    },
    {
-    "command": "test_r44_one_order_explains_a_valued_row_and_the_row_it_replaced against de35367f82",
-    "result": "12 failed (red before the fix)"
+    "command": "test_r46_* against 2339e251e8 pool_risk_snapshot.py",
+    "result": "18 failed, 6 passed (red before the fix)"
    },
    {
-    "command": "random same-day arrival orders written by the real b9495a9d store, seeds 1 and 2 (ad hoc)",
-    "result": "1378 valued rows, 0 rejected as unexplained"
+    "command": "1200 random same-day arrival orders written by the real b9495a9d store (ad hoc)",
+    "result": "333 flat and 858 valued rows; no complete list refused on a fully searched day; 1 flat and 25 valued refused, all past the search bounds"
    }
   ],
   "manifest_sync_required": true

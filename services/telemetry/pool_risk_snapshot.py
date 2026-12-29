@@ -3716,7 +3716,8 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
 
     The returned function gives ``(exact, unexplained)`` for an older writer's row: ``exact`` when one order
     ends on its amounts, policy (a missing limit included), revision and both its digests; ``unexplained``
-    when no order searched does.
+    when no order searched does, except a flat row of a fully searched day that was written once or holds
+    amounts the day never leaves.
     """
     end_states = _legacy_row_revisions(events)[2]
 
@@ -3769,10 +3770,16 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
         exact = any(
             state[:3] == target
             and written in _flat_row_digests(row, facts, state[3])
-            and (replaced is None if state[4] is None else replaced in _flat_row_digests(row, *state[4]))
+            and (
+                (replaced is None if state[4] is None else replaced in _flat_row_digests(row, *state[4]))
+                # The same row under the other calendar basis is a rewrite the simulation does not count.
+                or replaced in _flat_row_digests(row, facts, state[3]) - {written}
+            )
             for state in states
         )
-        return exact, not exact
+        # Other days' deliveries are not modelled. They decide what a row first holds, not what the day's own
+        # writes replaced: a row written once, or with an amount the day never leaves, is for the callers' checks.
+        return exact, not exact and (not complete or (revision > 1 and any(state[0] == facts for state in states)))
 
     return verdict
 
