@@ -237,7 +237,106 @@ def test_unsafe_shapes_are_classified_and_never_written(name):
     with pytest.raises(sync.GovernedMcpShapeError, match="^invalid_governed_mcp_server$") as caught:
         sync.ensure_governed_mcp_servers(gw, env=ON)
     assert (caught.value.server_id, caught.value.shape) == (sid, shape)
+    if shape != "broker_refs":
+        assert caught.value.broker_ref_issues == {}
+    else:
+        assert caught.value.broker_ref_issues
+        assert "private" not in json.dumps(caught.value.broker_ref_issues).lower()
     assert not gw.sets and gw.cfg["mcp.servers"] == current
+
+
+BROKER_REF_CASES = [
+    ("url_missing", lambda env: _drop(env, URL_REF), {"broker_url": "missing"}),
+    ("token_missing", lambda env: _drop(env, TOKEN_REF), {"broker_token": "missing"}),
+    ("url_redacted", lambda env: {**env, URL_REF: sync.OPENCLAW_REDACTED_VALUE}, {"broker_url": "redacted"}),
+    ("token_redacted", lambda env: {**env, TOKEN_REF: sync.OPENCLAW_REDACTED_VALUE}, {"broker_token": "redacted"}),
+    (
+        "both_redacted",
+        lambda env: {**env, URL_REF: sync.OPENCLAW_REDACTED_VALUE, TOKEN_REF: sync.OPENCLAW_REDACTED_VALUE},
+        {"broker_url": "redacted", "broker_token": "redacted"},
+    ),
+    ("url_expanded", lambda env: {**env, URL_REF: "http://private.invalid"}, {"broker_url": "mismatch"}),
+    ("url_substituted", lambda env: {**env, URL_REF: "${PRIVATE_URL}"}, {"broker_url": "mismatch"}),
+    ("url_empty", lambda env: {**env, URL_REF: ""}, {"broker_url": "mismatch"}),
+    ("url_non_string", lambda env: {**env, URL_REF: 123}, {"broker_url": "mismatch"}),
+    ("token_expanded", lambda env: {**env, TOKEN_REF: "private-token"}, {"broker_token": "mismatch"}),
+    ("token_substituted", lambda env: {**env, TOKEN_REF: "${PRIVATE_TOKEN}"}, {"broker_token": "mismatch"}),
+    ("token_empty", lambda env: {**env, TOKEN_REF: ""}, {"broker_token": "mismatch"}),
+    ("token_non_string", lambda env: {**env, TOKEN_REF: ["private"]}, {"broker_token": "mismatch"}),
+    (
+        "url_missing_token_redacted",
+        lambda env: {**_drop(env, URL_REF), TOKEN_REF: sync.OPENCLAW_REDACTED_VALUE},
+        {"broker_url": "missing", "broker_token": "redacted"},
+    ),
+    (
+        "url_mismatch_token_missing",
+        lambda env: {**_drop(env, TOKEN_REF), URL_REF: "http://private.invalid"},
+        {"broker_url": "mismatch", "broker_token": "missing"},
+    ),
+    (
+        "url_redacted_token_mismatch",
+        lambda env: {**env, URL_REF: sync.OPENCLAW_REDACTED_VALUE, TOKEN_REF: "private-token"},
+        {"broker_url": "redacted", "broker_token": "mismatch"},
+    ),
+]
+
+
+@pytest.mark.parametrize("sid", sync.GOVERNED_MCP_SERVERS)
+@pytest.mark.parametrize("case_name,mutate_env,expected_issues", BROKER_REF_CASES)
+def test_broker_ref_issues_classify_without_values_or_writes(sid, case_name, mutate_env, expected_issues):
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    entry = sync.build_governed_mcp_server_entry(sid, env)
+    entry["env"] = mutate_env(entry["env"])
+    current = {sid: entry, "other": {"command": "keep"}}
+    gw = FakeGateway(servers=json.loads(json.dumps(current)))
+    with pytest.raises(sync.GovernedMcpShapeError, match="^invalid_governed_mcp_server$") as caught:
+        sync.ensure_governed_mcp_servers(gw, env=env)
+    assert (caught.value.server_id, caught.value.shape) == (sid, "broker_refs")
+    assert caught.value.broker_ref_issues == expected_issues
+    assert "private" not in json.dumps(caught.value.broker_ref_issues).lower()
+    assert not gw.sets and gw.cfg["mcp.servers"] == current
+
+
+def test_governed_mcp_shape_error_filters_untrusted_broker_ref_issues():
+    err = sync.GovernedMcpShapeError(
+        "pantheon-market-data-mcp",
+        "broker_refs",
+        broker_ref_issues={
+            "broker_url": "redacted",
+            "broker_token": "private_state",
+            "private_key": "missing",
+        },
+    )
+    assert err.broker_ref_issues == {"broker_url": "redacted"}
+    non_ref = sync.GovernedMcpShapeError(
+        "pantheon-market-data-mcp",
+        "args",
+        broker_ref_issues={"broker_url": "missing"},
+    )
+    assert non_ref.broker_ref_issues == {}
+
+
+def test_both_trusted_shapes_reconcile_without_losing_unmanaged():
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    current = {sid: sync.build_governed_mcp_server_entry(sid, env) for sid in sync.GOVERNED_MCP_SERVERS}
+    legacy_worker = {
+        **current["pantheon-research-worker-gateway-mcp"],
+        "env": {
+            k: v for k, v in current["pantheon-research-worker-gateway-mcp"]["env"].items()
+            if k not in sync.MCP_BROKER_REFS
+        },
+    }
+    assert sync.governed_mcp_broker_ref_issues(legacy_worker["env"]) == {}
+    assert sync.governed_mcp_broker_ref_issues(legacy_worker["env"], require_both=True) == {
+        "broker_url": "missing",
+        "broker_token": "missing",
+    }
+    gw = FakeGateway(servers={**current, "pantheon-research-worker-gateway-mcp": legacy_worker, "keep": {"command": "x"}})
+    receipt = sync.ensure_governed_mcp_servers(gw, env=env)
+    assert receipt["registered"] == ["pantheon-research-worker-gateway-mcp"]
+    assert gw.cfg["mcp.servers"]["pantheon-research-worker-gateway-mcp"] == current["pantheon-research-worker-gateway-mcp"]
+    assert gw.cfg["mcp.servers"]["keep"] == {"command": "x"}
+    assert sync.ensure_governed_mcp_servers(gw, env=env)["registered"] == []
 
 
 @pytest.mark.parametrize("sid", sync.GOVERNED_MCP_SERVERS)

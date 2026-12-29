@@ -3285,3 +3285,70 @@ def test_check_wait_evidence_readback_data_items_id_status_and_legacy_fallback()
     )
     assert res_vo["passed"] is False and res_vo["verdict"] == "violation", res_vo
     assert "viewer_meetings_list_item_not_object" in res_vo["failed"], res_vo
+
+
+def _as_round_dispatch(docs):
+    m = docs[MP]["data"]
+    row, = m["actions"]
+    ticket = docs[TP]
+    row.update(downstream={"target": "research_tickets", "id": TID, "href": TP},
+               live_owner_status={"status": "ok", "ticket": {"ticket_id": TID, "action_id": TID,
+                   "meeting_id": M1, "state": ticket["action_state"], "revision": ticket["revision"]}})
+    m.update(actions=[], in_round_actions=[row])
+    return row
+
+
+def test_round_ticket_probe_checks_open_owner_and_viewer_without_claiming_acceptance():
+    d = hosted()
+    docs = d["operator"]
+    _as_round_dispatch(docs)
+    m2 = copy.deepcopy(docs[MP]["data"])
+    m2.update(meeting_id=M2, created_at="2026-11-27T10:00:00Z", in_round_actions=[],
+              prior_actions=[dict(meeting_id=M1, ticket_id=TID, action_id=TID, owner=docs[TP]["owner"],
+                                  state="open", revision=0)])
+    docs[maf.MEETING_PATH.format(M2)] = {"data": m2}
+    report = probe.observe(maf, fetch(docs), viewer_get(d["viewer"]), M1, M2, SCOPE, [PID],
+                           evidence_mode="deterministic_replay")
+    assert report["verdict"] == "pending" and report["m1_valid"], report
+    ticket, = report["tickets"]
+    assert ticket["ticket_id"] == TID and not ticket["submitted"] and not ticket["accepted"]
+    assert report["viewer_negative"]["denied_ticket_ids"] == [TID]
+    assert report["next_meeting"]["presented"] == [TID]
+    assert report["next_meeting"]["decision_answered"] == []
+    d["viewer"][TP] = docs[TP]
+    leak = probe.observe(maf, fetch(docs), viewer_get(d["viewer"]), M1, M2, SCOPE, [PID])
+    assert f"unrelated_viewer_read_private_ticket:{TID}" in leak["failed"]
+
+
+def test_round_dispatch_requires_the_same_complete_chain():
+    docs = component_chain()
+    row = _as_round_dispatch(docs)
+    assert run(docs, M2)["passed"]
+    docs[MP]["data"]["actions"] = [row]
+    assert "m1_duplicate_or_excess_actions" in run(docs, M2)["failed"]
+    docs[MP]["data"]["actions"] = []
+    docs[MP]["data"]["case_file_items"] = []
+    assert f"recorded_source_unresolved:{TID}" in run(docs, M2)["failed"]
+
+
+@pytest.mark.parametrize("value", [[], [{}], [TID], TID, None, [{"action_id": TID}], [{}, {}]])
+def test_unissued_round_work_cannot_discharge_original_ticket_check(value):
+    docs = component_chain()
+    docs[MP]["data"].update(actions=[], in_round_actions=value, wait_state={"ticket_id": TID},
+                            prior_actions=[{"ticket_id": TID}], no_action_reason=TID)
+    assert run(docs, M2)["verdict"] == "violation"
+
+
+@pytest.mark.parametrize("change,verdict", [
+    (lambda r: r.update(dispatch_error="pending"), "violation"),
+    (lambda r: r.update(source_action_id="swapped"), "violation"),
+    (lambda r: r.update(tenant_id="other"), "violation"),
+    (lambda r: r["downstream"].update(id="other"), "violation"),
+    (lambda r: r["live_owner_status"]["ticket"].update(meeting_id="other"), "violation"),
+    (lambda r: r.update(live_owner_status={"status": "denied"}), "denied"),
+    (lambda r: r.update(live_owner_status={"status": "unavailable"}), "unavailable"),
+])
+def test_round_dispatch_rejects_bad_binding_and_missing_live_read(change, verdict):
+    docs = component_chain()
+    change(_as_round_dispatch(docs))
+    assert run(docs, M2)["verdict"] == verdict
