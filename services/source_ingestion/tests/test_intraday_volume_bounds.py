@@ -541,7 +541,8 @@ def test_cached_rows_the_shrunk_list_leaves_unstored_stay_degraded_until_sealed(
     assert _deliver(adapter, root, cursor=price.next_cursor, run="settled").observed["health_state"] == "healthy"
 
 
-def _publish_price_again(host: Path, *, status: str = "complete") -> None:
+def _publish_price_again(host: Path, *, status: str = "complete", run_id: str = PRICE_RUN + "-later",
+                         at: str = "2026-12-22T10:30:00Z") -> None:
     """A later complete price run, so a price pull follows the consumed components bundle."""
     bundle, config, reports = _collector_modules()
     (first,) = [p for p in (host / "bundles").rglob("manifest.json") if p.parent.name == PRICE_RUN]
@@ -552,9 +553,9 @@ def _publish_price_again(host: Path, *, status: str = "complete") -> None:
     transport.register(spider.build_date_url(reports.DAY),
                        json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
     bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
-        policy=policy, run_id=PRICE_RUN + "-later", items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
-        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z", status=status)
-    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+        policy=policy, run_id=run_id, items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
+        started_at=at, finished_at=at, status=status)
+    _host_status(host, last_run_id=run_id, last_run_at=at)
 
 
 @pytest.mark.parametrize("field", ["volume", "symbol", "response_sha256", "fields", "source_rows"])
@@ -4381,3 +4382,52 @@ def test_a_repaired_bundle_is_recovered_behind_a_paused_price_run(tmp_path, monk
     seen = [tick() for _ in range(9)]
     assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
     assert not any(mark == PRICE_RUN + "-later" for _, _, mark, _ in seen), seen
+
+
+@pytest.mark.parametrize("blocker", ["fetch_failed", "no_data_for_date", "nonempty", "paused"])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("front_at", ["ahead_of_cursor", "behind_cursor"])
+def test_an_unresolved_price_run_never_starves_the_components_before_it(
+        tmp_path, monkeypatch, front_at, max_records, restart, blocker):
+    """The later price run cannot move the cursor; what lies before it is still read again."""
+    bundle, _, reports = _collector_modules()
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    _publish_components(host, _items(), run_id=_FRONT_RUN)
+    repair = _break_bundle(host, _FRONT_RUN, "manifest.json")
+    later = PRICE_RUN + "-later"
+    if front_at == "behind_cursor":
+        _publish_price_again(host)
+        seen = [tick() for _ in range(2)]
+        assert any(mark == later for _, _, mark, _ in seen), seen
+        later, at = "run-20261222T104000Z", "2026-12-22T10:40:00Z"
+    else:
+        at = "2026-12-22T10:30:00Z"
+    if blocker == "nonempty":
+        _publish_price_again(host, status="partial", run_id=later, at=at)
+    else:
+        config = _collector_modules()[1]
+        policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+        status = "paused" if blocker == "paused" else "partial"
+        bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+            policy=policy, run_id=later, items=[], status=status, started_at=at, finished_at=at,
+            **({"paused_reason": "robots"} if status == "paused" else {"reason": blocker}))
+        _host_status(host, status=status, last_run_id=later, last_run_at=at)
+    seen = [tick() for _ in range(3)]
+    assert not _stored(root), seen
+    assert any("volume_components_unreadable" in r for *_, reasons in seen for r in reasons), seen
+
+    repair()
+    if restart:
+        _restart()
+    seen = [tick() for _ in range(9)]
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+    assert seen[-1][0] != "completed", seen  # the unresolved price run is still not passed off as done
+
+    _publish_price_again(host, run_id=later, at=at)  # the price run itself is now complete
+    seen = [tick() for _ in range(6)]
+    assert any(status == "completed" and mark == later for status, _, mark, _ in seen), seen
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen

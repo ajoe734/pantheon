@@ -4223,12 +4223,10 @@ class CollectorBundleAdapter:
         malformed_component_entries: Sequence[Mapping[str, Any]] = (),
         store_busy: int = 0,
     ) -> CollectorPullResult:
-        replays: list[tuple[datetime, str, Mapping[str, Any]]] = []
-        if (source_entries and self._owns_components()
-                and all(_is_component_run_id_candidate(_raw_run_id(e)) for _, _, e in pending)):
-            # Only when no price run waits: bundles refused for capacity, and components bundles at or
-            # behind the cursor that were never stored and sealed. Those were consumed without rows,
-            # interrupted before their acknowledgement, or registered late with their original time.
+        def waiting_replays() -> list[tuple[datetime, str, Mapping[str, Any]]]:
+            # Bundles refused for capacity, and components bundles at or behind the cursor that were
+            # never stored and sealed. Those were consumed without rows, interrupted before their
+            # acknowledgement, or registered late with their original time.
             deferred = self._deferred_components()
             wanted = deferred | self._unstored_components(source_entries, base_cursor)
             wanted -= {k for _, k, _ in pending}
@@ -4242,8 +4240,12 @@ class CollectorBundleAdapter:
             with _COMPONENT_LOCK:
                 blocked = {k: (keys[k] not in _COMPONENT_PROVING, _COMPONENT_BLOCKED.get(keys[k], (0,))[0])
                            for k, _ in waiting_entries}
-            replays = sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
-                              for k, e in waiting_entries), key=lambda t: (blocked[t[1]], t[1]))
+            return sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
+                           for k, e in waiting_entries), key=lambda t: (blocked[t[1]], t[1]))
+
+        price_keys = [k for _, k, e in pending if not _is_component_run_id_candidate(_raw_run_id(e))]
+        # A waiting price run goes first: these are read only once it is found unable to move the cursor.
+        replays = waiting_replays() if source_entries and self._owns_components() and not price_keys else []
         replay_keys = {k for _, k, _ in replays}
         replay = bool(replays) and not pending
         # Replays that share a pull with waiting components never move the cursor.
@@ -4287,22 +4289,44 @@ class CollectorBundleAdapter:
             deadline = time.monotonic() + max(self.read_budget_seconds, 0.0)
         queue = list(pending)
         deferred_failed: list[tuple[datetime, str, Mapping[str, Any]]] = []  # failed reads held for a retry
-        retried = False
+        held_keys: set[str] = set()
+        stalled_replays: list[tuple[datetime, str, Mapping[str, Any]]] | None = None
         position = 0
+
+        def moves_cursor(b: VerifiedBundle) -> bool:
+            skipped = partial_skip if b.cursor == base_cursor else 0
+            return bool(b.resolution) or b.status == "complete" or (b.status == "partial" and len(b.items) > skipped)
+
+        def price_stalled() -> bool:
+            # An unresolved price run holds the cursor, and nothing else in this pull moves it.
+            return (not any(map(moves_cursor, verified))
+                    and any(b.cursor in price_keys and b.status in {"paused", "partial"} for b in verified))
+
         while True:
             if position == len(queue):
-                # Nothing later moved the cursor: the held ones are read again, oldest failure first.
-                if not deferred_failed or any(b.status != "paused" or b.resolution for b in verified):
+                # Nothing moved the cursor: the held ones are read again, oldest failure first.
+                if any(map(moves_cursor, verified)):
                     break
-                queue += sorted(deferred_failed, key=lambda t: self._turn(transport, t[2])[0])
-                deferred_failed, retried = [], True
+                extra = sorted(deferred_failed, key=lambda t: self._turn(transport, t[2])[0])
+                held_keys.update(k for _, k, _ in extra)
+                deferred_failed = []
+                if stalled_replays is None and self._owns_components() and price_stalled():
+                    # So are the ones behind the cursor; none past the unresolved price run is read.
+                    stalled_replays = [t for t in waiting_replays() if t[1] < min(price_keys)]
+                    replay_keys.update(t[1] for t in stalled_replays)
+                    behind = behind | {t[1] for t in stalled_replays}
+                    extra += stalled_replays
+                if not extra:
+                    break
+                queue += extra
             finished, key, entry = queue[position]
             position += 1
             is_replay = key in replay_keys
             if is_replay:
                 if hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
                     continue  # the rest is read by later pulls
-                if any(b.items and b.cursor not in replay_keys for b in verified):
+                if any(len(b.items) > (partial_skip if b.cursor == base_cursor else 0)
+                       and b.cursor not in replay_keys for b in verified):
                     continue  # new rows go first
             if (verified or hold.rereads) and deadline is not None and time.monotonic() >= deadline:
                 # Budget spent between bundles: the rest stays pending behind the cursor.
@@ -4321,7 +4345,7 @@ class CollectorBundleAdapter:
                 continue
             skip = partial_skip if key == base_cursor else 0
             claimed, admitted, reserved_bytes = set(hold.claimed), set(hold.admitted), hold.reserved_bytes  # returned if this bundle cannot be read
-            retrying = retried and position > len(pending)
+            retrying = key in held_keys and position > len(pending)
             if retrying and hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
                 continue  # the failure order gives the others their turn in a later pull
             replayed_component = is_replay and is_component_entry
@@ -4627,14 +4651,16 @@ class CollectorBundleAdapter:
             if bundle.status in {"paused", "partial"}:
                 # Material after an unresolved bundle must remain pending.
                 unverified_pending = True
-                if bundle.status == "paused" and deferred_failed:
-                    del queue[position:]  # it does not move the cursor: the held reads still get a turn
+                if key in price_keys and (deferred_failed or (self._owns_components() and price_stalled())):
+                    del queue[position:]  # nothing past it is read; the ones before it get a turn
                     continue
+                if key in held_keys or (stalled_replays and key in replay_keys):
+                    continue  # one of those: the others still get theirs
                 break
             if bundle.status != "paused":
                 remaining -= max(len(bundle.items) - skip, 0)
 
-        if retried and not replays:
+        if stalled_replays or (held_keys and (not replays or price_keys)):
             verified.sort(key=lambda b: b.cursor)  # a retried bundle was read after later ones
         all_records: list[SourceRecord] = []
         paused: list[str] = []
