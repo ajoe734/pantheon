@@ -864,6 +864,20 @@ def _close_refresh_stubs():
         _STUB_TEARDOWNS.pop()()
 
 
+def _stub_state_with_ssf_evidence(state: dict) -> dict:
+    """Give the stub API's stored SSF runs the storage evidence a real run persists."""
+    state = dict(state)
+    for records_key, receipts_key in (("readback_connectors", "receipts"), ("post_run_readback_connectors", "post_run_receipts")):
+        if not state.get(records_key):
+            continue
+        readback, derived = _ssf_readback_evidence({"connectors": state[records_key]})
+        state[records_key] = readback["connectors"]
+        refs = {r["ingest_run_id"]: r["storage_refs"] for r in derived if "storage_refs" in r}
+        given = state.get(receipts_key) or derived
+        state[receipts_key] = [{**r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})} for r in given]
+    return state
+
+
 def _setup_refresh_stub_docker(
     tmp_path: Path, initial_state: dict[str, Any], *, start_server: bool = True
 ) -> tuple[Path, Path, Path, Path, int]:
@@ -893,7 +907,7 @@ def _setup_refresh_stub_docker(
         server.events_file = events_file
     output_file = tmp_path / "refresh_output.json"
 
-    state_file.write_text(json.dumps(initial_state))
+    state_file.write_text(json.dumps(_stub_state_with_ssf_evidence(initial_state)))
     # Optional real Compose config interpolation/merge, without a Docker daemon.
     # This catches a new default that a no-op mock of compose would silently miss.
     compose_fixture = tmp_path / "compose.json"
@@ -1344,6 +1358,50 @@ def _shared_tw_refresh_helpers_py(script: str | None = None) -> str:
     return text.split("<<'SHARED_TW_REFRESH_HELPERS_PY'\n", 1)[1].split("\nSHARED_TW_REFRESH_HELPERS_PY", 1)[0]
 
 
+def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
+    """Add what a real stored SSF run carries (only where the fixture is silent); return (meta, storage_refs)."""
+    meta = dict(meta)
+    nr = dict(meta.get("normalized_row") or {})
+    day = str(nr.get("date") or meta.get("date") or nr.get("snapshot_market_date") or "")[:10]
+    meta.setdefault("ingest_job", {"run_date": day})
+    ids = nr.get("snapshot_contract_ids") or []
+    cid = str(nr.get("contract_id") or meta.get("contract_id") or (ids[0] if ids else ""))
+    if not (nr.get("tombstone") or meta.get("tombstone")) and cid.count(":") == 2:
+        _, contract, month = cid.split(":")
+        nr.setdefault("contract", str(meta.get("contract") or contract))
+        nr.setdefault("contract_month", month)
+        nr["raw_market_row"] = {"Date": day.replace("-", ""), "Contract": nr["contract"], "ContractMonth(Week)": month,
+                                **(nr.get("raw_market_row") or {})}
+    meta["normalized_row"] = nr
+
+    def _ref(tree: str) -> dict:
+        return {"ref_type": f"{tree}_rows", "dataset": "taifex_ssf_contracts", "date": day, "row_count": count,
+                "uri": f"/data/{tree}/taifex_ssf_contracts/date={day}/{run_id}.jsonl"}
+
+    meta.setdefault("raw_storage_refs", [_ref("raw")])
+    return meta, {"ingest_run_id": run_id, "raw_refs": [_ref("raw")], "normalized_refs": [_ref("normalized")]}
+
+
+def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
+    """Complete a readback fixture and build the matching /receipts body."""
+    readback = json.loads(json.dumps(readback))
+    receipts = []
+    items = readback.get("connectors")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("freshness") or {}, dict):
+            continue
+        freshness = item.get("freshness") or {}
+        latest = freshness.get("latest_receipt") or {}
+        run_id, count = latest.get("ingest_run_id"), latest.get("normalized_count")
+        receipt = {"connector_id": item.get("connector_id"), "ingest_run_id": run_id, "normalized_count": count}
+        record = item.get("latest_source_record") or {}
+        if item.get("connector_id") == "tw-taifex-futures-options-chip" and record.get("metadata"):
+            record["metadata"], receipt["storage_refs"] = _ssf_evidence(record["metadata"], run_id, count)
+            freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
+        receipts.append(receipt)
+    return readback, receipts
+
+
 def _run_preflight_script(
     force: bool,
     now_dt: datetime,
@@ -1360,6 +1418,7 @@ def _run_preflight_script(
     script_text=None,
     seen_paths=None,
     active_symbols="2330.TW,2317.TW",
+    receipts=None,
 ) -> dict[str, Any]:
     """Execute the maintained shell heredoc; only I/O and the test clock are injected.
 
@@ -1370,6 +1429,9 @@ def _run_preflight_script(
     code = content.split("<<'PREFLIGHT_PY'\n", 1)[1].split("\nPREFLIGHT_PY", 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(content)
     connector, dataset = profile
+    stored_receipts = receipts
+    if receipts is None and readback is not None:
+        readback, stored_receipts = _ssf_readback_evidence(readback)
 
     def urlopen(request, *, timeout):
         parsed = urllib.parse.urlparse(request.full_url)
@@ -1395,6 +1457,9 @@ def _run_preflight_script(
                         payload = {"frontier": [it for it in all_items if isinstance(it, dict) and it.get("status") == wanted_status]}
                 else:
                     status, payload = 200, {"frontier": all_items}
+        elif parsed.path == "/api/source-ingest/receipts":
+            assert urllib.parse.parse_qs(parsed.query) == {"connector_id": [connector]}
+            status, payload = 200, {"receipts": stored_receipts or []}
         else:
             assert parsed.path == "/api/source-ingest/controller/readback"
             assert urllib.parse.parse_qs(parsed.query) == {"connector_id": [connector], "dataset": [dataset]}
@@ -3865,16 +3930,18 @@ def _run_embedded_readback_verifier(
         int(nr["snapshot_record_count"]) if isinstance(nr.get("snapshot_record_count"), int) else 1
     )
     receipt_at = receipt_at_override or (datetime.fromisoformat(started.replace("Z", "+00:00")) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta, storage_refs = _ssf_evidence(meta, run, rec_count)
     receipts = {"receipts": [{
         "connector_id": "tw-taifex-futures-options-chip", "status": "completed", "typed_failure": None,
         "source_timestamp": "2026-11-12T07:15:00Z", "source_timestamp_status": "valid",
         "created_at": receipt_at, "finished_at": receipt_at, "ingest_run_id": run,
-        "normalized_count": rec_count,
+        "normalized_count": rec_count, "storage_refs": storage_refs,
     }]}
     eff_sid = source_id or ("tw-taifex:taifex_ssf_contracts:QFF:202611:abc" if not has_snap else "tw-taifex:taifex_ssf_contracts:AAF:202701:abc")
     readback = {"connectors": [{
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {**(freshness_payload or {}), "latest_receipt": {"ingest_run_id": run, "normalized_count": rec_count}, "source_timestamp_status": "valid"},
+        "freshness": {**(freshness_payload or {}), "latest_receipt": {"ingest_run_id": run, "normalized_count": rec_count}, "source_timestamp_status": "valid",
+                      "latest_run": {"ingest_run_id": run, "normalized_count": rec_count, "status": "completed"}},
         "latest_source_record": {
             "source_id": eff_sid, "status": "normalized",
             "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},

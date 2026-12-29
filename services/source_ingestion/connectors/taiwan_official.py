@@ -3129,6 +3129,25 @@ def _has_any_key(row: Mapping[str, Any], *keys: str) -> bool:
     return any(_squash_key(key) in squashed for key in keys)
 
 
+_TAIFEX_SSF_COLUMN_ALIASES = (
+    ("Contract", "契約代號"),
+    ("UnderlyingSecurityCode", "標的證券代號"),
+    ("ContractMonth(Week)", "ContractMonth", "到期月份(週別)"),
+    ("TradingSession", "交易時段"),
+    ("SettlementPrice", "結算價"),
+    ("Volume", "合計成交量"),
+    ("OpenInterest", "未沖銷契約數"),
+    ("TheFinalSettlementDay", "最後結算日"),
+)
+
+
+def _refuse_conflicting_ssf_aliases(table: str, row: Mapping[str, Any]) -> None:
+    for aliases in _TAIFEX_SSF_COLUMN_ALIASES:
+        values = {_text(row[key]) for key in aliases if _text(row.get(key))}
+        if len(values) > 1:
+            raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(values)!r}")
+
+
 def taifex_ssf_normalized_rows(
     payload: Mapping[str, Any],
     *,
@@ -3171,6 +3190,7 @@ def taifex_ssf_normalized_rows(
         if table not in payload:
             continue
         for row in _ssf_payload_rows(table, payload.get(table), _TAIFEX_SSF_MARGIN_REQUIRED):
+            _refuse_conflicting_ssf_aliases(table, row)
             margin_date = _extract_strict_chip_raw_date(row, connector_id=table, dataset=TAIFEX_SSF_DATASET)
             latest_margin_date = max(latest_margin_date, margin_date)
             code = _text(_first(row, "Contract", "契約代號"))
@@ -3225,6 +3245,7 @@ def taifex_ssf_normalized_rows(
         else _ssf_payload_rows("FinalSettlementPriceSSF", payload.get("FinalSettlementPriceSSF"), _TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED)
     )
     for row in final_settlement_rows:
+        _refuse_conflicting_ssf_aliases("FinalSettlementPriceSSF", row)
         code = _text(_first(row, "Contract", "契約代號"))
         day = _roc_date_to_iso(_first(row, "TheFinalSettlementDay", "最後結算日"))
         if code and day and (code not in last_final or day > last_final[code]["day"]):
@@ -3246,6 +3267,7 @@ def taifex_ssf_normalized_rows(
     parsed_ssf_regular_rows = 0
     seen_ssf_keys: set[tuple[str, str]] = set()
     for row in market_rows:
+        _refuse_conflicting_ssf_aliases("DailyMarketReportFut", row)
         code = _text(_first(row, "Contract", "契約代號"))
         month = _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)"))
         session = _text(_first(row, "TradingSession", "交易時段"))
@@ -3360,9 +3382,6 @@ def taifex_ssf_normalized_rows(
         )
     snapshot_contracts = sorted({r["contract"] for r in results if r.get("contract")})
     snapshot_contract_ids = sorted({r["contract_id"] for r in results if r.get("contract_id")})
-    snapshot_contract_underlyings = {
-        r["contract"]: r["underlying_code"] for r in sorted(results, key=lambda x: x["contract"])
-    }
     snapshot_underlyings = sorted(
         scope
         if scope
@@ -3420,13 +3439,11 @@ def taifex_ssf_normalized_rows(
             item["snapshot_scope_mode"] = scope_mode
             item["snapshot_scope"] = scope_list
             item["snapshot_underlyings"] = snapshot_underlyings
-            item["snapshot_observed_underlyings"] = snapshot_observed_underlyings
             item["snapshot_empty_underlyings"] = snapshot_empty_underlyings
             item["snapshot_record_count"] = snapshot_record_count
             item["snapshot_market_date"] = ssf_market_date
             item["snapshot_contracts"] = snapshot_contracts
             item["snapshot_contract_ids"] = snapshot_contract_ids
-            item["snapshot_contract_underlyings"] = dict(snapshot_contract_underlyings)
             item["snapshot_absent_contracts"] = snapshot_absent
     elif scope or absent_contracts or units:
         if not ssf_market_date:
@@ -3452,6 +3469,8 @@ def taifex_ssf_normalized_rows(
                 "contract_family": "",
                 "contract_month": "",
                 "contract_id": "",
+                # Keyed-store identity of an empty set (no contract): one row per scope and date.
+                "symbol": "ssf-empty:" + hashlib.sha256(",".join(scope_list).encode()).hexdigest()[:16],
                 "underlying_code": scope_list[0] if len(scope_list) == 1 else "",
                 "kind": "stock_future_tombstone",
                 "market": "TW",

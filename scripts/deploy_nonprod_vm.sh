@@ -2224,6 +2224,11 @@ if connector_id == "tw-taifex-futures-options-chip":
   _scope_error = chip_ssf_scope_error(record_metadata, priority_csv.split(","), {**latest_receipt, "normalized_count": receipt["normalized_count"]} if "normalized_count" in receipt else latest_receipt, provenance, _record_session, source_id)
   if _scope_error:
    raise SystemExit(_scope_error)
+if chip_verdict is not None and chip_verdict.status in {"published", "published_early"}:
+ _stored = receipt["normalized_count"] if "normalized_count" in receipt else latest_receipt.get("normalized_count")
+ _storage_error = chip_receipt_storage_error(connector_id, expected_dataset, receipts, run_id, chip_verdict.provider_session, _stored, record_metadata, freshness.get("latest_run"))
+ if _storage_error:
+  raise SystemExit(_storage_error)
 projection = load(projection_path)
 rows = projection.values() if isinstance(projection, dict) else []
 projected = next(
@@ -2638,10 +2643,10 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
  if md!="scoped":return e(f"underlying {c!r} mode={md!r}")
  sc,er=gl("snapshot_scope",bs)
  if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
- obs,er=gl("snapshot_observed_underlyings",bs)
- if er:return er
  emp,er=gl("snapshot_empty_underlyings",bs)
  if er:return er
+ obs,er=gl("snapshot_observed_underlyings",bs) if any("snapshot_observed_underlyings" in s for s in(m,row)) else(sc-emp,None)
+ if er or obs!=sc-emp:return er or e(f"observed={sorted(obs)} != scope-empty")
  cids,er=gl("snapshot_contract_ids",sl)
  if er:return er
  rcnt,er=gl("snapshot_record_count",lambda v:v if type(v) is int and v>=1 else None)
@@ -2676,8 +2681,70 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
  tc=next(iter(id_evs)).split(":")[1]
  sct,er=gl("snapshot_contracts",sl)
  if er or sct!=c_cts or tc not in sct:return er or e("snapshot_contracts mismatch")
- scu,er=gl("snapshot_contract_underlyings",lambda v:{str(k).strip():b(x) for k,x in v.items()} if isinstance(v,dict) and v and all(isinstance(k,str) and k.strip() and b(x) for k,x in v.items()) else None)
- if er or set(scu)!=c_cts or set(scu.values())!=obs or scu.get(tc)!=c:return er or e("snapshot_contract_underlyings mismatch")
+ if any("snapshot_contract_underlyings" in s for s in(m,row)):
+  scu,er=gl("snapshot_contract_underlyings",lambda v:{str(k).strip():b(x) for k,x in v.items()} if isinstance(v,dict) and v and all(isinstance(k,str) and k.strip() and b(x) for k,x in v.items()) else None)
+  if er or set(scu)!=c_cts or set(scu.values())!=obs or scu.get(tc)!=c:return er or e("snapshot_contract_underlyings mismatch")
+ return None
+def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
+ # What the run really stored: its own receipt manifest (keyed refusals) and, for SSF, run/partition/date/count refs.
+ import os as _os
+ ssf = connector_id == "tw-taifex-futures-options-chip"
+ e = lambda msg: f"{connector_id} storage evidence for run {run_id!r}: {msg}"
+ found = [r for r in receipts or () if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == connector_id]
+ refs = found[-1].get("storage_refs") if found else None
+ if not isinstance(refs, dict) or not refs:
+  return e("receipt has no storage manifest") if ssf else None
+ refused = [r for r in refs.get("keyed_rejections") or () if not isinstance(r, dict) or r.get("dataset") == dataset]
+ if refused:
+  return e(f"keyed partition refused {refused!r}")
+ if not ssf:
+  return None
+ if refs.get("ingest_run_id") != run_id or found[-1].get("normalized_count") != count:
+  return e(f"manifest run={refs.get('ingest_run_id')!r} receipt count={found[-1].get('normalized_count')!r} != {count!r}")
+ run = latest_run if isinstance(latest_run, dict) else {}
+ if run.get("ingest_run_id") != run_id or run.get("normalized_count") != count or run.get("status") != "completed":
+  return e(f"latest_run {run.get('ingest_run_id')!r}/{run.get('normalized_count')!r}/{run.get('status')!r} disagrees")
+ meta = metadata if isinstance(metadata, dict) else {}
+ row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+ if any(x.get("source_ingest_run_id") not in (None, run_id) for x in (meta, row)):
+  return e("record names another source_ingest_run_id")
+ day = str(session)[:10]
+ job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
+ try:
+  if _sd.fromisoformat(str(job.get("run_date") or "")).isoformat() < day: raise ValueError("older")
+ except ValueError:
+  return e(f"ingest_job.run_date {job.get('run_date')!r} is missing or before session {day}")
+ if not (row.get("tombstone") or meta.get("tombstone")):
+  contract, month = str(row.get("contract") or meta.get("contract") or ""), str(row.get("contract_month") or meta.get("contract_month") or "")
+  raws = [x for x in (meta.get("raw_market_row"), row.get("raw_market_row")) if isinstance(x, dict)]
+  if not raws or not contract:
+   return e("record has no raw market row for its contract")
+  for raw in raws + [x for x in (meta.get("raw_margin_row"), row.get("raw_margin_row")) if isinstance(x, dict)]:
+   names = {str(raw[k]).strip() for k in ("Contract", "契約代號") if raw.get(k)}
+   months = {str(raw[k]).strip() for k in ("ContractMonth(Week)", "ContractMonth", "到期月份(週別)") if raw.get(k)}
+   days = {"".join(c for c in str(raw[k]) if c.isdigit()) for k in ("Date", "日期") if raw.get(k)}
+   if names != {contract} or months - {month} or days - {day.replace("-", ""), f"{int(day[:4]) - 1911}{day[5:7]}{day[8:]}"}:
+    return e(f"raw row {sorted(names)} {sorted(months)} {sorted(days)} != {contract} {month} {day}")
+ if (_os.environ.get("PANTHEON_KEYED_DATASETS_WRITE") or "dual").strip().lower() == "keyed_only":
+  return None  # the keyed store is the only store: a failed write fails the run, a refusal is checked above
+ compact = "compact_schema" in refs
+ if refs.get("unlisted_ref_count"):
+  return e("manifest has unlisted refs")
+ for label, entries in (("raw", None), ("normalized", None), ("record raw", meta.get("raw_storage_refs"))):
+  if label != "record raw":
+   if compact:
+    entries = list((refs.get("stores") or {}).get(label) or ()) + list((refs.get("inline_refs") or {}).get(label) or ())
+   else:
+    entries = refs.get(f"{label}_refs")
+  rows, mine = 0, [x for x in entries or () if isinstance(x, dict) and x.get("dataset") == dataset]
+  for x in mine:
+   uri = str(x.get("uri") or x.get("uri_pattern") or "").replace("{date}", day)
+   dates = {x.get("first_date"), x.get("last_date")} if "uri_pattern" in x else {x.get("date")}
+   if dates != {day} or f"date={day}/" not in uri or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int:
+    return e(f"{label} ref is not this run's {day} partition: {x!r}")
+   rows += x["row_count"]
+  if not mine or rows != count:
+   return e(f"{label} refs hold {rows} rows, expected {count}")
  return None
 def finmind_bare_symbol(value):
  text = str(value).strip().upper()
@@ -3487,6 +3554,14 @@ if connector_id in CHIP_CONNECTORS:
   emit("proceed", reason="closed_session_missing", **cd, session_date=str(session_date))
  if connector_id == "tw-taifex-futures-options-chip" and chip_ssf_scope_error(metadata, symbols, latest_receipt, provenance, record_session_date, source_id):
   emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
+ if connector_id in CHIP_PUBLICATION_SCHEDULES and connector_id != "tw-finmind-broker-daily-report":
+  try:
+   with _urlopen_waiting_for_source_ingest(urllib.request.Request(f"{api_url}/api/source-ingest/receipts?connector_id={urllib.parse.quote(connector_id)}", headers={"Accept": "application/json"})) as r:
+    stored_receipts = json.loads(r.read().decode("utf-8"))["receipts"]
+  except Exception:
+   emit("proceed", reason="coverage_readback_unavailable", **cd, session_date=str(session_date))
+  if chip_receipt_storage_error(connector_id, bounded_dataset, stored_receipts, run_id, record_session_date, stored, metadata, freshness.get("latest_run")):
+   emit("proceed", reason="coverage_incomplete", **cd, session_date=str(session_date))
  if connector_id == "tw-finmind-broker-daily-report":
   records_path = os.environ.get("FINMIND_SOURCE_RECORDS_PATH", "").strip()
   try:
