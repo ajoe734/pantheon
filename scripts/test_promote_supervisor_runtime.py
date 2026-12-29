@@ -4116,10 +4116,10 @@ def test_drain_cleanup_grace_with_concurrent_task_generation_advance_consumes_wi
 
 
 @pytest.mark.parametrize("case", ["exit_53_8s", "exhaust_135s", "state_mutated_20s", "marker_revoked_20s"])
-def test_drain_cleanup_grace_large_state_read_count_and_wall_bound(
+def test_drain_cleanup_grace_large_state_read_count_and_clock_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """At live state.json scale (>=5,183,833 bytes), stat-token gating keeps reads O(1) and bounded."""
+    """At live state.json scale (>=5,183,833 bytes), stat-token gating keeps reads O(1) under a controlled clock."""
     rs = promotion.runtime_state
     config, worker = _seed_bound_drain_worker(tmp_path)
     state_path = Path(config["paths"]["state_file"])
@@ -4139,7 +4139,23 @@ def test_drain_cleanup_grace_large_state_read_count_and_wall_bound(
         read_count[0] += 1
         return real_load(cfg)
 
+    real_stat_token = promotion._regular_file_stat_token
+    stat_token_count = [0]
+
+    def counting_stat_token(path: Path):
+        stat_token_count[0] += 1
+        return real_stat_token(path)
+
+    real_marker_check = promotion._marker_matches_prepared_receipt
+    marker_check_count = [0]
+
+    def counting_marker_check(*args, **kwargs):
+        marker_check_count[0] += 1
+        return real_marker_check(*args, **kwargs)
+
     monkeypatch.setattr(rs, "load_runtime_state", counting_load)
+    monkeypatch.setattr(promotion, "_regular_file_stat_token", counting_stat_token)
+    monkeypatch.setattr(promotion, "_marker_matches_prepared_receipt", counting_marker_check)
 
     marker_path = Path(worker["runner_status_path"])
     digest_holder: list[str] = []
@@ -4167,37 +4183,38 @@ def test_drain_cleanup_grace_large_state_read_count_and_wall_bound(
     monkeypatch.setattr(promotion, "_worker_pid_start_ticks", lambda _pid: 33333)
     monkeypatch.setattr(promotion.os, "kill", lambda _pid, _sig: None)
 
-    t0 = time.perf_counter()
     if case == "exit_53_8s":
         result = promotion.qualify_and_drain_incumbent_writers(config)
-        wall = time.perf_counter() - t0
         assert result["cleanup_grace_run_ids"] == ["run-1"]
+        assert result["cleanup_grace_waited_seconds"]["run-1"] == pytest.approx(39.0, abs=0.001)
+        assert clock[0] == pytest.approx(54.0, abs=0.001)
         assert read_count[0] == 1
-        assert wall < 3.0
+        assert stat_token_count[0] == 314
+        assert marker_check_count[0] == 1
         assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "drained"
     elif case == "exhaust_135s":
         with pytest.raises(RuntimeError, match="did not finish verified drain cleanup within 120s"):
             promotion.qualify_and_drain_incumbent_writers(config)
-        wall = time.perf_counter() - t0
         assert clock[0] == pytest.approx(135.0, abs=0.001)
         assert read_count[0] == 1
-        assert wall < 3.0
+        assert stat_token_count[0] == 962
+        assert marker_check_count[0] == 1
         assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
     elif case == "state_mutated_20s":
         with pytest.raises(RuntimeError, match="lost verified planned drain binding during cleanup"):
             promotion.qualify_and_drain_incumbent_writers(config)
-        wall = time.perf_counter() - t0
         assert clock[0] == pytest.approx(20.0, abs=0.25)
         assert read_count[0] == 2
-        assert wall < 3.0
+        assert stat_token_count[0] == 44
+        assert marker_check_count[0] == 1
         assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
     else:
         with pytest.raises(RuntimeError, match="lost verified planned drain binding during cleanup"):
             promotion.qualify_and_drain_incumbent_writers(config)
-        wall = time.perf_counter() - t0
         assert clock[0] == pytest.approx(20.0, abs=0.25)
         assert read_count[0] == 1
-        assert wall < 3.0
+        assert stat_token_count[0] == 44
+        assert marker_check_count[0] == 2
         assert real_load(config)["promotion"]["receipts"]["run-1"]["status"] == "prepared"
     assert len(observed_sizes) == read_count[0]
     assert all(size >= 5_183_833 for size in observed_sizes)

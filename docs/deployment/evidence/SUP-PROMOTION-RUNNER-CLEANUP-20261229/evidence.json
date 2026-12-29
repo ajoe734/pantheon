@@ -3,7 +3,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "delivery_state": "in_review_candidate",
-  "base_sha": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
+  "base_sha": "8af40b8681799c5d31a189bd8329ba826dee5861",
   "host_modified": false,
   "live_runtime_modified": false,
   "journal_modified": false,
@@ -100,6 +100,45 @@
     "live_state_reference_bytes": 5183833,
     "poll_interval_seconds": 0.25,
     "mechanism": "os.lstat regular-file token (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) guards both state.json and marker_file; load_runtime_state runs once on cleanup-grace entry and re-runs only if state.json stat token changes; marker-only changes re-read only marker_file against the cached prepared binding; final exit always re-reads marker_file and performs authoritative runtime_state_update CAS. Padding is stored on active worker run-1 so prune_worker_records retains >=5,183,833 bytes across prepare_promotion_drain and every load_runtime_state call.",
+    "deterministic_test_guard": {
+      "test": "scripts/test_promote_supervisor_runtime.py::test_drain_cleanup_grace_large_state_read_count_and_clock_bound",
+      "rule": "docs/operations/test-wall-clock-baseline/README.md",
+      "wall_clock_assertions": 0,
+      "notes": "Measured wall_seconds below are retained strictly as measurement evidence. The automated test asserts only deterministic structural counts and controlled monotonic clock deadlines.",
+      "cases": {
+        "exit_53_8s": {
+          "load_runtime_state_calls": 1,
+          "stat_token_calls": 314,
+          "marker_check_calls": 1,
+          "simulated_clock_seconds": 54.0,
+          "cleanup_grace_waited_seconds": 39.0,
+          "receipt_status": "drained"
+        },
+        "exhaust_135s": {
+          "load_runtime_state_calls": 1,
+          "stat_token_calls": 962,
+          "marker_check_calls": 1,
+          "simulated_clock_seconds": 135.0,
+          "receipt_status": "prepared"
+        },
+        "state_mutated_20s": {
+          "load_runtime_state_calls": 2,
+          "stat_token_calls": 44,
+          "marker_check_calls": 1,
+          "simulated_clock_seconds": 20.0,
+          "simulated_clock_abs": 0.25,
+          "receipt_status": "prepared"
+        },
+        "marker_revoked_20s": {
+          "load_runtime_state_calls": 1,
+          "stat_token_calls": 44,
+          "marker_check_calls": 2,
+          "simulated_clock_seconds": 20.0,
+          "simulated_clock_abs": 0.25,
+          "receipt_status": "prepared"
+        }
+      }
+    },
     "measured_cases": {
       "exit_53_8s": {
         "initial_state_bytes": 5203285,
@@ -204,16 +243,44 @@
       "status": "passed",
       "tested_blobs": {
         "scripts/promote_supervisor_runtime.py": "71ee468837ccf540e3be86ea9479def3b45728a3",
-        "scripts/test_promote_supervisor_runtime.py": "75a3e7670f0df185f99ed0e95526459c336f023b",
+        "scripts/test_promote_supervisor_runtime.py": "347ef041d51d4147ca03d12b7738322b3dc70f5c",
         "docs/operations/supervisor-runtime-promotion-drain.md": "704d684fafd6e4779e16be47cde95210cf5740f7",
         "docs/operations/problem-register.md": "8fb18efb5d392ec041cfd62bd886f1cadd04b189"
       },
+      "prior_unchanged_product_blob_note": "The 3 deadlock tests (scripts/test_promote_supervisor_runtime.py -k test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync: 3 passed, 171 deselected in 161.62s) and runtime_state/supervisor/native_rollout/worker_runner_heartbeat suites (4, 14, 25, 3 passed) were executed on identical unchanged scripts/promote_supervisor_runtime.py blob 71ee468837ccf540e3be86ea9479def3b45728a3.",
       "commands": [
+        {
+          "command": "python3 scripts/check_test_wall_clock.py check",
+          "exit_code": 0,
+          "summary": "test wall-clock check: ok"
+        },
+        {
+          "command": "python3 scripts/ci_test_inventory.py check",
+          "exit_code": 0,
+          "summary": "test inventory ok"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py",
+          "exit_code": 0,
+          "summary": "53 passed in 6.51s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"test_drain_cleanup_grace_large_state_read_count_and_clock_bound\"",
+          "exit_code": 0,
+          "summary": "4 passed, 170 deselected in 4.86s"
+        },
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"not test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync\"",
           "exit_code": 0,
-          "summary": "171 passed, 3 deselected in 45.84s"
+          "summary": "171 passed, 3 deselected in 44.27s"
         },
+        {
+          "command": "git diff --check",
+          "exit_code": 0,
+          "summary": "clean"
+        }
+      ],
+      "prior_commands_on_unchanged_product_blob": [
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_promote_supervisor_runtime.py -k \"test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync\"",
           "exit_code": 0,
@@ -239,11 +306,6 @@
           "exit_code": 0,
           "summary": "3 passed, 82 deselected in 18.15s",
           "note": "PANTHEON_WORKER_TEMP_ROOT set to writable subdir inside worker sandbox where parent /tmp/pantheon-worker-temp is mounted read-only."
-        },
-        {
-          "command": "git diff --check",
-          "exit_code": 0,
-          "summary": "clean"
         }
       ]
     },
@@ -251,7 +313,9 @@
       "status": "pending_codex_re_review",
       "reviewer": "Codex",
       "previous_reopened_head": "11ce674e8a0b6afa8162da9353fce213164f6185",
-      "review_focus": "Verify fixed deadline enforcement (no second-query flip at 135.00s/135.01s, sleep overshoot 134.75s->137s with exit at 136s rolls back with zero receipts) and >=5,183,833-byte state.json retained on active run-1 across every counting_load call (read counts 1/1/2/1)."
+      "previous_ci_failed_head": "e11126dc96e0a6ad9a7952859322ef29fd9eb90f",
+      "previous_ci_failed_job": "https://github.com/ajoe734/pantheon/actions/runs/52556661464/job/162613543797",
+      "review_focus": "Verify replacement of the 4 real-clock `assert wall < 3.0` checks in test_drain_cleanup_grace_large_state_read_count_and_clock_bound with deterministic load_runtime_state (1/1/2/1), _regular_file_stat_token (314/962/44/44), _marker_matches_prepared_receipt (1/1/1/2), and controlled monotonic clock deadline assertions (54.0s with 39.0s waited, 135.0s, 20.0s, 20.0s) while preserving >=5,183,833-byte state checks and receipt outcomes with zero product-code or wall-clock baseline changes."
     },
     "ci_checks": {
       "status": "pending_pr_ci"
