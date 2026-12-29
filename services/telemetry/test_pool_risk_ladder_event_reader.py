@@ -979,7 +979,7 @@ def test_r41_repeated_writes_cost_one_shared_search_per_day():
     searched = prs._day_end_states.cache_info().misses
     end_states = prs._legacy_row_revisions(burst)[2]
     days = {event["created_at"][:10] for event in burst}
-    assert all(end_states(day)[1] and max(n for _, n in end_states(day)[0]) == 8 for day in days)
+    assert all(end_states(day)[1] and max(n for _, n, _ in end_states(day)[0]) == 8 for day in days)
     assert searched == len(days) == prs._day_end_states.cache_info().misses
 
 
@@ -1119,3 +1119,114 @@ def test_r42_a_complete_inventory_explains_what_earlier_arrivals_left(
         served = _upgrade(path, events, source, events, _through(events))
         assert _risk(served) == _risk(fresh)
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+def _r43_cases():
+    """Codex's #9452 @086bc15aba cases: ``(arrivals, omitted)``; omitted is None when the list is complete."""
+    def idle_snapshot(close, at, event_id, revision):
+        event = copy.deepcopy(next(
+            e for e in _r38_history(True)[0] if e["created_at"][:10] == close["created_at"][:10]))
+        event.update(event_id=event_id, created_at=f"{close['created_at'][:10]}T{at}:00Z")
+        facts = event["metadata"]["account_facts"]
+        if revision is _MISSING:
+            facts.pop("ledger_revision", None)
+        else:
+            facts["ledger_revision"] = revision
+        return event
+
+    def unpublished(revision):
+        events, close = _r38_history(False)
+        idle = idle_snapshot(close, "05:31", "idle-book", revision)
+        late = _r38_again(close, "07:00", "no-limit")
+        _no_limit(late)
+        at = events.index(close)
+        events[at:at + 1] = [idle, late, close]
+        return events, late
+
+    def older_book():
+        events, close = _r38_history(False)
+        prior = next(e for e in events if e["created_at"].startswith("2026-12-17"))
+        flat_revision = next(
+            e for e in _r38_history(True)[0] if e["created_at"][:10] == prior["created_at"][:10]
+        )["metadata"]["account_facts"]["ledger_revision"]
+        held = idle_snapshot(prior, "05:00", "held-book", flat_revision + 50)
+        held["metadata"]["account_facts"]["positions"] = [{"symbol": "2330", "quantity": 1, "notional": 1000}]
+        events.insert(events.index(prior), held)
+        idle = idle_snapshot(close, "05:31", "idle-book", flat_revision + 49)
+        late = _r38_again(close, "07:00", "no-limit")
+        _no_limit(late)
+        at = events.index(close)
+        events[at:at + 1] = [idle, late, close]
+        return events, late
+
+    def interleaved(pre_close):
+        events, close = _r38_history(True)
+        prior = next(e for e in events if e["created_at"].startswith("2026-12-17"))
+        state = _r38_again(close, "04:00", "pre-close")
+        state["metadata"]["account_facts"]["ledger_revision"] -= 1
+        delayed = copy.deepcopy(prior)
+        delayed.update(event_id="delayed", created_at="2026-12-17T05:31:00Z")
+        delayed["metadata"]["account_facts"]["ledger_revision"] -= 1
+        _v4(delayed)
+        at = events.index(close)
+        events[at:at + 1] = ([state] if pre_close else []) + [
+            _r42_beat(close, "05:31", "beat-1"), delayed, _r42_beat(close, "05:45", "beat-2"), close]
+        return events, None
+
+    def carried(flip):
+        events, close = _r38_history(True)
+        prior = next(e for e in events if e["created_at"].startswith("2026-12-17"))
+        other = copy.deepcopy(prior)
+        other.update(event_id="v4", created_at="2026-12-17T05:31:00Z")
+        other["metadata"]["account_facts"]["ledger_revision"] -= 1
+        _v4(other)
+        late = _r38_again(close, "07:00", "x")
+        _no_limit(late)
+        at = events.index(prior)
+        events[at:at + 1] = [prior, other] if flip else [other, prior]
+        at = events.index(close)
+        events[at:at + 1] = [late, _r42_beat(close, "05:31", "warm"), close]
+        return events, late
+
+    return {
+        "no_ledger_revision": lambda: unpublished(_MISSING),
+        "null_ledger_revision": lambda: unpublished(None),
+        "older_book": older_book,
+        "delayed_day_with_pre_close": lambda: interleaved(True),
+        "delayed_day_beats_only": lambda: interleaved(False),
+        "carried_digest": lambda: carried(False),
+        "carried_digest_flipped": lambda: carried(True),
+    }
+
+
+_MISSING = object()
+
+
+_R43_CROSS_DAY = pytest.mark.xfail(strict=True, reason=(
+    "open: a read delivered during a later Taipei day is not replayed, so a complete inventory is refused"))
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", [
+    pytest.param(name, marks=_R43_CROSS_DAY) if name.startswith("delayed_day") else name
+    for name in sorted(_r43_cases())
+])
+def test_r43_older_writer_publication_order_and_digest(postgres, tmp_path, monkeypatch, case, start):
+    arrivals, omitted = _r43_cases()[case]()
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    listed = [e for e in events if e is not omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(listed), None, None)
+    if omitted is None:
+        fresh = _fresh(tmp_path, events)
+        source = postgres(events[::-1])
+        for _ in range(2):
+            served = _upgrade(path, events, source, events, _through(events))
+            assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, events, passes=True)
+    else:
+        _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
