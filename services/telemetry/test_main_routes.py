@@ -6228,6 +6228,20 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                     raw2 = next(iter(svc2._runtime_summary_store._summaries.values()))
                     self.assertEqual(raw2[prs.ACCOUNT_KEY]["cash"], 100000.0)
                     svc2._runtime_summary_store.close()
+                    if not tprs._r31_parity_or_proven_ambiguity(seq, fresh_served, s2):
+                        # The stored 100000 may be an account-only read: refused, never claimed known.
+                        for check in (dev_check, parent_check):
+                            if check is None:
+                                continue
+                            mp = pytest.MonkeyPatch()
+                            try:
+                                with redirect_stdout(io.StringIO()):
+                                    report, code = tprs._run_daily_main(mp, check, s2, pool_policy.pool_health(
+                                        [], {}, s2["pool_observations"], policy), days[-1])
+                            finally:
+                                mp.undo()
+                            self.assertEqual((report["verdict"], code), ("failed", 1))
+                        continue
                     self.assertEqual(s2["pool_risk_snapshots"][0]["equity"], 98500.0)
                     self.assertEqual(s2["pool_risk_snapshots"][1]["equity"], 98500.0)
                     self.assertEqual(s2["pool_risk_snapshots"][0]["drawdown_pct"], 0.015)

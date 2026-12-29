@@ -3518,7 +3518,15 @@ def _judge_stored_measurement(
         stored == latest and revision <= any_order(day_iso, stored, revision)
     )
     closing = plan["close_reads"].get((bid, day_iso)) or ()
-    if account_probe:  # ACCOUNT_KEY is not a row: it has no close and no revision
+    # The inventory holds every snapshot but no account-only heartbeat. Where one may have been taken, it can
+    # have written any amount the day also read, leaving the same legacy row: only a day with one amount stands.
+    if not (bid == plan["cur_binding"] and plan["no_heartbeat"]):
+        explained = (bid, source) not in doubted_days if account_probe else (
+            rewrites_explained and (source == day_iso or (bid, source) not in doubted_days)
+            and all(pair == latest for pair in reads.get((bid, source)) or ())
+        )
+        superseded = False
+    elif account_probe:  # ACCOUNT_KEY is not a row: it has no close and no revision
         explained = (bid, source) not in doubted_days
         superseded = any(stored in pairs for (b, d), pairs in reads.items() if b == bid and d <= source)
     elif source == day_iso and stored == latest:  # nothing to replace; only the revision can raise doubt
@@ -3777,6 +3785,9 @@ def _reconcile_rows_from_events(
             retired_bindings=retired_bindings,
         )
 
+    # The legacy writer kept the last heartbeat it accepted until a rollover: none means every account read
+    # of the current binding came in a snapshot, so the inventory holds them all.
+    plan["no_heartbeat"] = not (current.get("last_heartbeat_at") or current.get("last_heartbeat_event_id"))
     holidays = plan["holidays"]
     first_holiday_day = plan.get("first_holiday_day")
     sim_by_day = plan["sim_by_day"]

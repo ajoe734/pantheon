@@ -337,7 +337,7 @@
   "finding_2": "Not changed to parity; both cases stay refused. extra_rewrite: proven ambiguous, a history with an account-only 100000 read persists an equal b9495a9d summary and replays to a different verdict (test_round30_histories_with_one_legacy_summary_stay_refused). equal_reads_refused_between: no such twin found and no retained fact ordering the rewrite found either; refused, not proven ambiguous.",
   "finding_3": "Fixed as refusal, not as the expected known 0: an account-only 150000 history persists an equal legacy summary and replays to utilisation 6.666666666. A drawdown whose peak only unproven readings reach, at an amount the account journal also read, is now refused. An amount the journal never read (R15) still stands.",
   "finding_4": "Time parsing cached, journal prefixes by bisection, one verdict per prefix per pass, held days skipped before judging; pool_policy test module cached. 401-day case kept.",
-  "acceptance_2_limit": "Upgrade equals a full replay or refuses. Exact parity is not reachable for the twin histories; needs the reviewer's ruling.",
+  "acceptance_2_limit": "Upgrade equals a full replay or refuses. Where the b9495a9d summary holds no heartbeat for the current binding, every account read came in an inventoried snapshot and the earlier supersession proof stands. Where it holds one, an unseen account-only read can repeat any amount the day read without adding a revision, so a stored amount that differs from replay, or a day with two amounts, is refused. Assumption for a single-amount day: the ledger revision does not run against event time.",
   "order_sweep": {
    "note": "The earlier 43/2640 probe was never committed, so its groups cannot be rebuilt. Replaced by the seeded generator _r30_random_history; CI runs seeds 30000-30047 plus seven former counterexamples.",
    "offline_seeds_30000_31599": {
@@ -354,7 +354,7 @@
    "window_differences": 0
   },
   "new_persisted_state": {
-   "row_marker": "_refused_read_peak: <=44 B per marked row compact, <=17600 B per pool at 400 rows; leaves with its row; stripped from served_view",
+   "row_marker": "_refused_read_peak: <=45 B per marked row compact including its comma (widest positive float), <=18000 B per pool at 400 rows; leaves with its row; stripped from served_view",
    "manifest_sync_required": true,
    "proposed_manifest_entry": {
     "name": "PoolRiskSnapshot per-row doubtful peak marker",
@@ -363,7 +363,7 @@
     "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_snapshot_rows[*]._refused_read_peak",
     "writer": "existing runtime summary projection writer",
     "cadence": "account reads and startup backfill",
-    "growth_per_day": "<=44 B per pool, 0 B once 400 rows are retained",
+    "growth_per_day": "<=45 B per pool per day; one startup backfill may mark all retained rows at once, <=18000 B per pool; 0 B/day once 400 rows are retained",
     "cap": "400 rows per pool",
     "cleanup": "leaves with its row or summary",
     "bound_proof": {
@@ -373,14 +373,19 @@
    }
   },
   "verification": {
-   "ci_run": "https://github.com/ajoe734/pantheon/actions/runs/52421583363 at 435d35a3e4: telemetry 1741 passed, 7 skipped, 320 subtests, 406.66s of the 480s limit",
-   "local": "test_pool_risk_snapshot.py 901 passed, 4 skipped; persona test_pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital test_risk_policy: 123 passed",
-   "diff_budget_vs_origin_dev_before_this_entry": {
-    "production_net": 6679,
-    "test_net": 10889,
-    "docs_evidence_net": 278
-   },
+   "local": "see the R31 handoff for the run on this head",
    "hosted_actions": "none"
+  },
+  "backfill_refusal_marks": {
+   "note": "R31: more legacy rows are refused. measurement_unverified + _peak_equity_candidate are existing row fields written by the existing writer: <=115 B per row compact, a one-time backfill of <=46000 B per pool at 400 rows, 0 B on a repeated run.",
+   "manifest_sync_required": true
+  },
+  "r31": {
+   "finding_1": "Cause: an amount found among inventoried closing or stale reads was taken as superseded. Fixed by the coverage rule above; the 150000 and 96000 reproductions are in _R30_TWINS.",
+   "finding_2": "Known rows are now compared on equity, cash, peak, drawdown_pct and utilisation; the reproduction is test_round30_unexplained_rewrite_refuses_the_day[older_revision_amount_last].",
+   "finding_3": "_refused_read_peak bound corrected from 44 to 45 B per row.",
+   "tests_changed": "Cases that now refuse pass only through _r31_parity_or_proven_ambiguity, which builds a second history (one unseen account-only heartbeat plus a shared tail) with the identical b9495a9d summary and another replay.",
+   "operational_effect": "A hosted summary with heartbeats keeps a legacy day known only when the day's inventoried amounts agree with the stored one."
   }
  }
 }

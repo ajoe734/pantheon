@@ -10,6 +10,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -6273,6 +6274,10 @@ def test_round11_finding1_measurement_vs_policy_chronology_and_next_day_heartbea
     up_served = up.get(rt, tenant_id="tenant-dev")
     up.close()
 
+    if not _r31_parity_or_proven_ambiguity(seq, fresh_served, up_served):
+        _r30_assert_refused(monkeypatch, fresh_served, up_served, days[-1])
+        return
+
     assert set(up_raw[prs.ACCOUNT_KEY].keys()) <= {"initial_cash", "cash", "fill_count", "as_of"}
     assert all("_sim_measured" not in r for r in up_raw[prs.ROWS_KEY])
     assert fresh_raw[prs.ACCOUNT_KEY] == up_raw[prs.ACCOUNT_KEY]
@@ -6925,9 +6930,11 @@ def test_round16_carried_day_keeps_a_value_only_a_preclose_read_matches(tmp_path
         *_r16_days(rt, days, 2, base),
     ]
     values = [base, odd, *[base] * 18]
-    _r16_assert_served(_r12_fresh(tmp_path, seq, rt), days, values, refused=[1])
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _r16_assert_served(fresh, days, values, refused=[1])
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    _r16_assert_served(upgraded, days, values, refused=[1])
+    if _r31_parity_or_proven_ambiguity(seq, fresh, upgraded):
+        _r16_assert_served(upgraded, days, values, refused=[1])
 
 
 @pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
@@ -7459,12 +7466,17 @@ def test_round21_read_behind_never_closes_a_preclose_day(tmp_path, monkeypatch, 
     seq = [_r12_idle(rt, 0, days[0]), first, stale, *rest]
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    for served in (fresh, upgraded, _r21_redeliver(path, rt, [first, stale])):
+    redelivered = _r21_redeliver(path, rt, [first, stale])
+    parity = _r31_parity_or_proven_ambiguity(seq, fresh, upgraded)
+    for served in (fresh, upgraded, redelivered):
         assert _r18_row(served, days[1])["drawdown_utilisation"] is None
         if carry == "heartbeat":
             assert _r18_row(served, days[2])["drawdown_utilisation"] is None
         assert _r15_health(served)["status"] == "unknown"
-    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "failed", 1)
+    if parity:
+        _r19_probes(monkeypatch, fresh, upgraded, days[-1], "failed", 1)
+    else:
+        _r30_assert_refused(monkeypatch, fresh, upgraded, days[-1])
 
 
 @pytest.mark.parametrize("order", ["BC", "CB", "CBJ", "CJB"])
@@ -7490,7 +7502,12 @@ def test_round21_ledger_order_outranks_time_in_every_delivery_order(tmp_path, od
         seq.append(ev)
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    for served in (fresh, upgraded, _r21_redeliver(path, rt, [c, b])):
+    redelivered = _r21_redeliver(path, rt, [c, b])
+    checked = [fresh, upgraded, redelivered]
+    if not _r31_parity_or_proven_ambiguity(seq, fresh, upgraded):
+        _r31_assert_known_values_match(fresh, redelivered)
+        checked = [fresh]
+    for served in checked:
         row = _r18_row(served, days[1])
         assert row["equity"] == odd
         if kind == "preclose":
@@ -7658,7 +7675,12 @@ def test_round22_order_without_revision_survives_a_carried_day(tmp_path, carry_h
     seq = [_r12_idle(rt, 0, days[0]), b, carry, c, *rest]
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    for served in (fresh, upgraded, _r21_redeliver(path, rt, [c])):
+    redelivered = _r21_redeliver(path, rt, [c])
+    checked = [fresh, upgraded, redelivered]
+    if not _r31_parity_or_proven_ambiguity(seq, fresh, upgraded):
+        _r31_assert_known_values_match(fresh, redelivered)
+        checked = [fresh]
+    for served in checked:
         row = _r18_row(served, days[2])
         assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
 
@@ -7686,7 +7708,12 @@ def _r23_assert_parity(tmp_path, monkeypatch, seq, rt, redeliver, last_day):
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     stored = upgraded.get("_pool_risk_account_facts") or {}
     assert 0 <= stored.get("fill_count", 0) <= 2**63 - 1
-    for served in (upgraded, _r21_redeliver(path, rt, redeliver)):
+    redelivered = _r21_redeliver(path, rt, redeliver)
+    if not _r31_parity_or_proven_ambiguity(seq, fresh, upgraded):
+        _r30_assert_refused(monkeypatch, fresh, upgraded, last_day)
+        _r30_assert_refused(monkeypatch, fresh, redelivered, last_day)
+        return fresh
+    for served in (upgraded, redelivered):
         assert _r13_measurements(served) == _r13_measurements(fresh)
         assert _r15_health(served) == _r15_health(fresh)
     expected = ("failed", 1) if _r15_health(fresh)["status"] == "unknown" else ("passed", 0)
@@ -7898,6 +7925,9 @@ def test_round25_order_and_redelivery_keep_known_amounts(tmp_path, monkeypatch, 
     path = tmp_path / "legacy.json"
     for event in redeliver:  # each one alone, after the restarts above
         served = _r21_redeliver(path, rt, [event])
+        _r31_assert_known_values_match(fresh, served)
+        if any(r["drawdown_utilisation"] is None for r in served["pool_risk_snapshots"]):
+            continue  # _r23_assert_parity already proved the refusal
         assert _r13_measurements(served) == _r13_measurements(fresh)
         assert _r15_health(served) == _r15_health(fresh)
     row = _r18_row(fresh, days[1])
@@ -8225,11 +8255,118 @@ _R30_REFUSED_ORDERS = {
 }
 
 
+def _r31_values(row):
+    return tuple(row.get(k) for k in ("as_of", "equity", "cash", "peak_equity", "drawdown_pct", "drawdown_utilisation"))
+
+
+def _r31_assert_known_values_match(fresh, served):
+    """A known row matches replay in amounts, peak and verdict; a refused one shows an amount really read."""
+    want = {r["as_of"]: r for r in fresh["pool_risk_snapshots"]}
+    assert [r["as_of"] for r in served["pool_risk_snapshots"]] == list(want)
+    for row in served["pool_risk_snapshots"]:
+        assert row.get("policy_ref") == want[row["as_of"]].get("policy_ref"), row["as_of"]
+        if row["drawdown_pct"] is not None:
+            assert _r31_values(row) == _r31_values(want[row["as_of"]])
+
+
+_R31_RECIPES: list[tuple] = []
+
+
+def _r31_twin(seq):
+    """A history with the same b9495a9d summary as ``seq`` but another replay, both ending in one shared tail.
+
+    The twin adds one account-only heartbeat the event inventory never holds. The shared tail (another amount,
+    then an account-only heartbeat) is delivered to both, as the R30 reproductions do.
+    """
+    rt = seq[0].get("runtime_id") or seq[0]["metadata"].get("runtime_id")
+    reads = [e for e in seq if "cash" in (e["metadata"].get("account_facts") or {})]
+
+    def counter(event, key):
+        value = event["metadata"]["account_facts"].get(key)
+        return value if isinstance(value, int) and value < 2**62 else 0
+
+    def carrier(day, at, cash, revision, fills, key):
+        event = _r12_account_only_heartbeat(rt, day, "09", cash)
+        event["created_at"] = f"{day}T{at}:00Z"
+        event["event_id"] = f"{rt}-r31-{key}"
+        event["metadata"]["account_facts"]["fill_count"] = fills
+        if revision is None:
+            event["metadata"]["account_facts"].pop("ledger_revision", None)
+        else:
+            event["metadata"]["account_facts"]["ledger_revision"] = revision
+        return event
+
+    top = max(counter(e, "ledger_revision") for e in reads)
+    fills = max(counter(e, "fill_count") for e in reads)
+    after = _trading_days_from(date.fromisoformat(max(e["created_at"][:10] for e in seq)) + timedelta(days=1), 1)[0]
+    tail = [carrier(after, "06:00", 99000.0, top + 100 if top else None, fills, "shared-a"),
+            carrier(after, "07:00", 100000.0, top + 101 if top else None, fills, "shared-b")]
+    def stored(store_cls, history):
+        store = store_cls()  # in memory: the search writes hundreds of histories
+        for event in history:
+            store.project_event(copy.deepcopy(event))
+        served = store.get(rt, tenant_id="tenant-dev")
+        store.close()
+        served.pop("projection_updated_at", None)
+        (served.get("staleness") or {}).pop("age_seconds", None)
+        return served
+
+    def legacy(history):
+        return stored(_load_frozen_b9495a9d()[0], history)
+
+    def replay(history):
+        return _r13_measurements(stored(RuntimeSummaryProjectionStore, history))
+
+    base, truth = legacy(seq + tail), replay(seq + tail)
+    def amounts(events):
+        return {e["metadata"]["account_facts"]["cash"] for e in events}
+
+    by_day = {d: [e for e in reads if e["created_at"][:10] == d] for d in sorted({e["created_at"][:10] for e in reads})}
+    def candidates():
+        yield from list(_R31_RECIPES)  # what imitated an earlier history of the same shape
+        # A day that read two amounts is where a twin is found soonest.
+        for day_iso in sorted(list(by_day)[:4], key=lambda d: -len(amounts(by_day[d]))):
+            for cash in sorted(amounts(reads), key=lambda c: (c not in amounts(by_day[day_iso]), c)):
+                for at in ("09:30", "04:00"):
+                    for position in range(1, min(len(seq), 7) + 1):
+                        yield day_iso, at, cash, position
+
+    for recipe in candidates():
+        day_iso, at, cash, position = recipe
+        if day_iso not in by_day or cash not in amounts(reads) or position > len(seq):
+            continue
+        upto = [e for e in reads if e["created_at"][:10] <= day_iso]
+        revision = max(counter(e, "ledger_revision") for e in upto) + 1 if top else None
+        day_fills = max(counter(e, "fill_count") for e in by_day[day_iso])
+        unseen = carrier(date.fromisoformat(day_iso), at, cash, revision, day_fills, "unseen")
+        twin = [*seq[:position], unseen, *seq[position:], *tail]
+        if legacy(twin) == base and replay(twin) != truth:
+            with tempfile.TemporaryDirectory() as scratch:  # confirm on the persisted writer
+                one, two = Path(scratch) / "a.json", Path(scratch) / "b.json"
+                assert _r30_legacy_summary(one, seq + tail, rt) == _r30_legacy_summary(two, twin, rt)
+            if recipe not in _R31_RECIPES:
+                _R31_RECIPES.append(recipe)
+            return twin
+    return None
+
+
+def _r31_parity_or_proven_ambiguity(seq, fresh, served):
+    """Whether ``served`` equals replay. Otherwise it may only refuse, and only where a twin history exists."""
+    _r31_assert_known_values_match(fresh, served)
+    if [_r31_values(r) for r in served["pool_risk_snapshots"]] == [_r31_values(r) for r in fresh["pool_risk_snapshots"]]:
+        return True
+    amounts = {e["metadata"]["account_facts"]["cash"] for e in seq
+               if "cash" in (e["metadata"].get("account_facts") or {})}
+    for row, truth in zip(served["pool_risk_snapshots"], fresh["pool_risk_snapshots"]):
+        if _r31_values(row) != _r31_values(truth):
+            assert row["drawdown_pct"] is None and row["cash"] in amounts, row["as_of"]
+    assert _r31_twin(seq) is not None, "refused a history that no unseen read can imitate"
+    return False
+
+
 def _r30_assert_refused(monkeypatch, fresh, served, last_day):
     """An upgrade may refuse what a fresh replay knows; whatever it reports as known must match."""
-    want = {r["as_of"]: r["drawdown_utilisation"] for r in fresh["pool_risk_snapshots"]}
-    for row in served["pool_risk_snapshots"]:
-        assert row["drawdown_utilisation"] in (None, want[row["as_of"]]), row["as_of"]
+    _r31_assert_known_values_match(fresh, served)
     if len(served["pool_risk_snapshots"]) < 20:
         assert None in [r["drawdown_utilisation"] for r in served["pool_risk_snapshots"]]
         return
@@ -8355,6 +8492,10 @@ _R30_TWINS = {
     # R30 finding 3: the refused 150000 read may equally have been an account-only reading.
     "refused_peak": (((10, "07", 96000.0, 1, None), (10, "06", 150000.0, 1, 11), (9, "04", 100000.0, 2, 11)),
                      23, 99000.0, ((0, 1, 2), (10, "09", 150000.0, 2, 13)), (0, 1, 2)),
+    # R31 finding 1: an account-only read repeating the stored amount adds no revision, high or low.
+    **{f"repeated_amount_{int(amount)}": (((9, "06", amount, 2, 11), (9, "07", 100000.0, 2, 12)),
+                                          20, 99000.0, ((1, 0), (9, "08", amount, 2, 13)), (1, 0))
+       for amount in (150000.0, 96000.0)},
 }
 
 
@@ -8398,6 +8539,8 @@ def test_round30_histories_with_one_legacy_summary_stay_refused(tmp_path, monkey
     ("equal_reads_refused_between", ((9, "06", 96000.0, 2, None), (8, "08", 100000.0, 2, None),
                                      (9, "07", 93500.0, 1, 12))),
     ("extra_rewrite", _R30_TWINS["extra_rewrite"][0]),
+    # R31 finding 2: the amounts differ too, not only the verdict.
+    ("older_revision_amount_last", ((9, "07", 96000.0, 1, 9), (9, "06", 93500.0, 1, 12), (9, "08", 96000.0, 1, 9))),
 ])
 def test_round30_unexplained_rewrite_refuses_the_day(tmp_path, monkeypatch, name, reads):
     """R30 finding 2: these stay refused; no retained fact orders the rewrite."""
@@ -8409,6 +8552,7 @@ def test_round30_unexplained_rewrite_refuses_the_day(tmp_path, monkeypatch, name
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     assert _r15_health(fresh)["status"] == "known"
     _r30_assert_refused(monkeypatch, fresh, upgraded, days[-1])
+    assert not _r31_parity_or_proven_ambiguity(seq, fresh, upgraded)
 
 
 def _r30_random_history(seed):
@@ -8431,9 +8575,6 @@ def test_round30_upgrade_never_reports_a_known_value_unlike_replay(tmp_path, see
     rt, days, seq = _r30_random_history(seed)
     fresh = _r12_fresh(tmp_path, seq, rt)
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    want = {r["as_of"]: r["drawdown_utilisation"] for r in fresh["pool_risk_snapshots"]}
-    assert [r["as_of"] for r in upgraded["pool_risk_snapshots"]] == list(want)
-    for row in upgraded["pool_risk_snapshots"]:
-        assert row["drawdown_utilisation"] in (None, want[row["as_of"]]), row["as_of"]
+    _r31_assert_known_values_match(fresh, upgraded)
     health = _r15_health(upgraded)
     assert health["status"] == "unknown" or health == _r15_health(fresh)
