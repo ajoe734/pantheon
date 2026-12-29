@@ -188,6 +188,7 @@ const NATIVE_DYNAMIC_AUTH_TOOLS = new Set<string>([
 export const MAX_CAPABILITY_CURSOR_CHARS = 512;
 export const PLUGIN_RUNTIME_TTL_MS = 300_000;
 const MAX_RUNTIME_SCHEMA_BYTES = 16_384;
+const SPAWN_ID = "openclaw:core:sessions_spawn";
 
 const DEFAULT_AUTHORIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -673,6 +674,8 @@ interface ObservedLlmRuntime {
   provider?: string;
   model?: string;
   tools: ObservedToolRuntime[];
+  pendingDescribe?: { callId: string; id: string; version: string };
+  nativeSpawn?: Json;
 }
 
 interface LlmOutputEvent {
@@ -729,6 +732,7 @@ async function registrationEvidence(gateway: GatewayConfig | undefined, config: 
 }
 
 export interface PluginApi {
+  runtime?: { version?: string };
   config?: GatewayConfig;
   id?: string;
   version?: string;
@@ -1091,6 +1095,10 @@ export function createPlugin(deps: PluginDeps = {}) {
       ): void {
         const key = llmRunCacheKey(agentId, sessionKey, runId);
         if (!key) return;
+        // Tool Search hides native parameters from the provider tool list. Keep the
+        // separate describe receipt across model steps without refreshing its age.
+        const previous = observedLlmTools.get(key);
+        if (previous?.nativeSpawn) entry.nativeSpawn = previous.nativeSpawn;
         observedLlmTools.delete(key);
         observedLlmTools.set(key, entry);
         while (observedLlmTools.size > PERSONA_SESSION_CACHE_MAX) {
@@ -1287,6 +1295,30 @@ export function createPlugin(deps: PluginDeps = {}) {
       api.on(
         "after_tool_call",
         async (event, ctx) => {
+          if (event?.toolName === "tool_describe") {
+            const key = llmRunCacheKey(ctx.agentId, ctx.sessionKey, ctx.runId);
+            const obs = key ? observedLlmTools.get(key) : undefined;
+            const pending = obs?.pendingDescribe;
+            if (!obs || !pending || event.toolCallId !== pending.callId) return;
+            delete obs.pendingDescribe;
+            if (event.error || ctx.toolName !== event.toolName || ctx.toolCallId !== pending.callId ||
+                event.runId !== ctx.runId || event.params?.id !== pending.id ||
+                api.runtime?.version !== pending.version) return;
+            // Only the host's structured result, never model arguments or rendered text.
+            const result = event.result as Json | undefined;
+            const details = result?.details as Json | undefined;
+            if (result?.isError || details?.id !== SPAWN_ID || details.name !== "sessions_spawn" ||
+                details.source !== "openclaw" || details.sourceName !== "core") return;
+            const parameters = sanitizeSchemaObject(details.parameters);
+            if (!parameters) return;
+            obs.nativeSpawn = {
+              provenance: "tool_describe_observed", id: details.id, source: details.source,
+              source_name: details.sourceName, gateway_version: pending.version,
+              observed_at_ms: now(), tool_call_id: pending.callId,
+              parameters, schema_digest: computeSchemaDigest(parameters),
+            };
+            return;
+          }
           if (event?.toolName !== "sessions_spawn") {
             return;
           }
@@ -1605,6 +1637,18 @@ export function createPlugin(deps: PluginDeps = {}) {
                 if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
                 }
+                if (tool === "tool_describe" && (sanitizedParams.id === SPAWN_ID || sanitizedParams.id === "sessions_spawn")) {
+                  const key = llmRunCacheKey(agentId, sessionKey, runId);
+                  const obs = key ? observedLlmTools.get(key) : undefined;
+                  if (obs) {
+                    delete obs.nativeSpawn;
+                    delete obs.pendingDescribe;
+                    const version = api.runtime?.version;
+                    if (version && toolCallId && toolCallId.length <= 200 && purpose === "daily_cycle") {
+                      obs.pendingDescribe = { callId: toolCallId, id: sanitizedParams.id, version };
+                    }
+                  }
+                }
                 if (tool === "sessions_spawn") {
                   const spawnedChildAgent =
                     typeof result["child_agent_id"] === "string" && result["child_agent_id"].trim()
@@ -1739,6 +1783,9 @@ export function createPlugin(deps: PluginDeps = {}) {
                   ...(obs.provider ? { provider: obs.provider } : {}),
                   ...(obs.model ? { model: obs.model } : {}),
                   tools: obs.tools,
+                  ...(obs.nativeSpawn && obs.nativeSpawn.gateway_version === api.runtime?.version &&
+                      now() - Number(obs.nativeSpawn.observed_at_ms) <= PLUGIN_RUNTIME_TTL_MS
+                    ? { native_spawn: obs.nativeSpawn } : {}),
                 };
               }
             }
