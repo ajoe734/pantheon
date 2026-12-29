@@ -2,9 +2,52 @@
   "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
   "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
   "register_class": "RC2",
-  "base": "8af40b8681799c5d31a189bd8329ba826dee5861",
+  "base": "74d384609a3382877b8d7c5e2880b85384eecdcd",
   "delivery_state": "ready_for_review",
   "hosted_mutation_performed": false,
+  "upstream_dev_sync": {
+    "previous_approved_head_sha": "d1751e2c0a7972204c9a3737a410a383937b9d13",
+    "previous_ci_failure": {
+      "run_id": 52577222262,
+      "shard_job_id": 162694706110,
+      "service_suites_job_id": 162707596642,
+      "reason": "shared scripts/test_dev_tw_market_refresh.py 600s timeout on Test sweep (shard 1)"
+    },
+    "upstream_prerequisite": {
+      "task_id": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230",
+      "pr": 9506,
+      "merge_commit": "b6dae1fdb11b3a16699f0e53835b6cd2c9bd0942",
+      "status": "done"
+    },
+    "synced_origin_dev_sha": "74d384609a3382877b8d7c5e2880b85384eecdcd",
+    "sync_merge_commit": "ecd12c79365b62989c7744001a7e5f9f31184ce1",
+    "intermediate_sync_merges": [
+      {
+        "origin_dev_sha": "296205e31f1133dfe8048d261037cd99e5ede5fa",
+        "sync_merge_commit": "8b0393ba9d000ea2eeb01d4d65bf61c6f9dc1222"
+      },
+      {
+        "origin_dev_sha": "74d384609a3382877b8d7c5e2880b85384eecdcd",
+        "sync_merge_commit": "ecd12c79365b62989c7744001a7e5f9f31184ce1"
+      }
+    ],
+    "ci_test_inventory_blob": "1798da9207be563ffc6a1c1ebed33cbaf3a673cb",
+    "sweep_split_verified": {
+      "path": "scripts/test_dev_tw_market_refresh.py",
+      "parts": 3,
+      "collected_total": 297,
+      "part_counts": [
+        99,
+        99,
+        99
+      ]
+    },
+    "scoped_artifacts_only": [
+      "services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/09_DEPLOYMENT_AND_ROLLBACK.md",
+      "docs/deployment/evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5/evidence.json"
+    ]
+  },
   "input_evidence": {
     "rollback_lab": {
       "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-rollback-20261229T122156Z.json",
@@ -75,32 +118,53 @@
     ]
   },
   "validation": {
+    "ci_test_inventory_split_verification": {
+      "commands": [
+        ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_ci_test_inventory.py",
+        ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        ".venv-pantheon/bin/python3 -c \"from pathlib import Path; import scripts.ci_test_inventory as inv; parts = inv._collect_parts(Path('.'), 'scripts/test_dev_tw_market_refresh.py', 600); print('SWEEP_SPLITS:', inv.SWEEP_SPLITS, 'part_counts:', [len(p) for p in parts], 'total:', sum(len(p) for p in parts), 'unique:', len({n for p in parts for n in p}))\""
+      ],
+      "result": "38 passed in 16.30s (rerun on 74d384609a: 38 passed in 4.34s); test inventory ok; SWEEP_SPLITS: {'scripts/test_dev_tw_market_refresh.py': 3} part_counts: [99, 99, 99] total: 297 unique: 297",
+      "exit_code": 0
+    },
     "baseline_real_openclaw": {
       "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
-      "result": "2 passed in 192.00s (0 skipped)",
+      "result": "2 passed in 192.00s (0 skipped) (prior baseline before adding recovery regressions)",
       "exit_code": 0
     },
     "adjacent_mcp_and_adapter": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py -k \"governed_mcp or mcp_servers or readback\"",
-      "result": "61 passed, 144 deselected, 9 warnings in 11.19s",
+      "result": "61 passed, 144 deselected, 9 warnings in 38.82s",
       "exit_code": 0
     },
     "compose_contract_sync_and_probes": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_persona_tool_mcp_runtime_compose_contract.py integrations/openclaw/test_persona_agent_sync.py acceptance/test_persona_tool_probes.py",
-      "result": "197 passed, 2 warnings in 21.04s",
-      "exit_code": 0
-    },
-    "refusal_and_post_write_fault_cases": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py -k \"refuses_untrusted or post_write_and_rollback_faults\"",
-      "result": "97 passed, 4 deselected, 224 warnings in 56.21s",
+      "result": "197 passed, 2 warnings in 12.97s (serial rerun; prior concurrent run hit wall-clock timing flake in out-of-scope test_registry_lock_read_only_existing_file_still_shared_across_processes: 0.472 < 0.5)",
       "exit_code": 0
     },
     "full_real_openclaw_suite": {
       "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
-      "result": "101 passed, 232 warnings in 500.58s (0:08:20) (0 skipped)",
+      "result": "101 passed, 232 warnings in 398.95s (0:06:38) (0 skipped)",
+      "exit_code": 0
+    },
+    "repo_hygiene_and_guards": {
+      "commands": [
+        "git diff --check origin/dev...HEAD",
+        "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge",
+        "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "git diff --name-only origin/dev...HEAD | python3 scripts/check_staged_generated_files.py",
+        "python3 scripts/check_test_wall_clock.py check"
+      ],
+      "result": "DIFF_CHECK_OK; TRAILERS_OK; production +0/-0, test +1743/-21, docs/evidence +191/-0; Runtime mirror guard exit 0; test wall-clock check: ok",
       "exit_code": 0
     }
   },
+  "residual_findings": [
+    {
+      "test": "integrations/openclaw/test_persona_agent_sync.py::test_registry_lock_read_only_existing_file_still_shared_across_processes",
+      "detail": "Inline _LOCK_CHILD subprocess measures elapsed lock wait with time.monotonic() and asserts float(out.strip()) >= 0.5; failed once with 0.472 under concurrent local CPU load (not tracked in docs/operations/test-wall-clock-baseline/), then passed on serial rerun (197 passed in 12.97s). Left untouched as an out-of-scope shared test."
+    }
+  ],
   "uncovered_and_limits": [
     "No hosted dev read/write, grant change, pilot reopen, or deployment was executed by this task.",
     "Byte deltas alone do not prove the content of hosted fields; live owner execution still requires pre-flight raw-shape, provenance, release-pair, and lease verification.",
