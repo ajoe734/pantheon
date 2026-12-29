@@ -1202,8 +1202,9 @@ def _demand_world(registry, clock, **env):
             return registry.transport(method, service, path, tenant, body)
 
         def reconcile_demands(self, persona, members):
-            return [{"demand_id": "d1", "status": "open", "tried_families": [], "missing_datasets": []},
-                    {"demand_id": "d2", "status": "open", "tried_families": [], "missing_datasets": []}]
+            return [{"demand_id": key, "status": "open", "tenant_id": persona["tenant_id"],
+                     "persona_id": persona["persona_id"], "tried_families": [], "missing_datasets": []}
+                    for key in ("d1", "d2")]
 
         def record_discovery(self, persona, demand_id, record):
             self.recorded.append((demand_id, record))
@@ -1235,6 +1236,29 @@ def test_capped_spec_read_is_recorded_partial_never_no_match_and_failed_read_una
     assert first["matched"] == 0 and "spec_read" not in first
     # a failed read is not reused: the next demand reads again (one bounded read per demand at most)
     assert second["spec_read"]["specs_seen"] == 1 and len(failing.requests) == 2
+
+
+@pytest.mark.parametrize("status", [400, 422, 503])
+def test_later_registry_error_records_only_status_and_resets_only_rejected_position(status):
+    registry = FakeRegistry([reg_entry(i) for i in range(2)])
+    transport = registry.transport
+
+    def reject_second(*args):
+        if registry.requests:
+            exc = RuntimeError("private-url")
+            exc.error_code = "private-reference"
+            exc.status_code = status
+            raise exc
+        return transport(*args)
+
+    registry.transport = reject_second
+    world = _demand_world(registry, Clock(), PERSONA_DISCOVERY_SPEC_PAGE_SIZE=1)
+    PoolAutonomyCycle(world)._discover(PERSONA, {"members": []})
+    _, first = world.recorded[0]
+    assert first["partial"] and first["spec_pages"] == first["specs_seen"] == 1
+    assert first["spec_read"]["stop_reason"] == first["spec_partial_reason"] == f"page_failed:RuntimeError:http_{status}"
+    assert first.get("read_resume", {}).get("spec") == ("reg-00000" if status == 503 else None)
+    assert "private-" not in str(world.recorded)
 
 
 def _previous_read_strategy_specs(rows):
@@ -1736,7 +1760,7 @@ class _ClientError(RuntimeError):
 @pytest.mark.parametrize("code", ["seed_store_unconfigured", "seed_store_credential_unconfigured"])
 def test_unconfigured_owner_read_keeps_its_own_safe_code(code):
     exc = RuntimeError(code)
-    exc.error_code = code  # as persona/main.py _source_read_unconfigured builds it
+    exc.error_code = code  # as persona/main.py _source_read_unavailable builds it
     ports = _need_ports(exc)
     ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
     assert ports.last_missing_reasons == [f"data_needs_unavailable:RuntimeError:{code}"]
@@ -1745,11 +1769,24 @@ def test_unconfigured_owner_read_keeps_its_own_safe_code(code):
 @pytest.mark.parametrize("status,code,reason", [
     (0, "SOURCE_UNREACHABLE", "data_needs_unavailable:_ClientError:SOURCE_UNREACHABLE"),
     (401, "AUTH_REQUIRED", "data_needs_unavailable:_ClientError:AUTH_REQUIRED:http_401"),
+    (503, "private-reference", "data_needs_unavailable:_ClientError:http_503"),
+    (999, "private-reference", "data_needs_unavailable:_ClientError"),
 ])
 def test_client_failures_stay_distinguishable_without_leaking_the_message(status, code, reason):
     ports = _need_ports(_ClientError(status, code))
     ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
     assert ports.last_missing_reasons == [reason]
+
+
+@pytest.mark.parametrize("section,expected", [
+    ({"status": "unavailable", "reason": "private-reference"}, "data_needs_unavailable:section_unavailable"),
+    ({"status": "ok", "by_market": {}, "market_unattributed": {"private-reference": 1}},
+     "data_needs_excluded:market_unattributed"),
+])
+def test_data_needs_does_not_copy_unknown_owner_reasons(section, expected):
+    ports = _need_ports({"tenant_id": "t1", "data_needs": section})
+    ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
+    assert ports.last_missing_reasons == [expected]
 
 
 def test_demand_evidence_ref_round_trips_the_compiler_added_datasets():
@@ -1968,3 +2005,101 @@ def test_qualified_hint_is_exact_and_subordinate_to_any_declaration():
                _news_spec("noise", ["tw_price_daily.close", "tw_monthly_revenue.mom", "tw_price_daily.volume_z",
                                     "other.volume", "tw_price_daily.volume in news", {"field": "volume"}])],
     ) == {"seed": ["volume"], "declared": ["reversal"], "spec": ["volume"], "unsupported": ["carry"], "noise": []}
+
+
+def test_demand_windows_reuse_only_the_same_tenant_and_position_and_wrap_independently():
+    from services.control_plane.bff.source_management_client import SeedMatchRead
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, governed_discovery_loader
+
+    registry = FakeRegistry([reg_entry(i, tenant=t) for t in ("t1", "t2") for i in range(3)])
+    positions = []
+
+    def seeds(persona, page_token=None, page_token_tenant_id=None):
+        tenant = persona["tenant_id"]
+        assert page_token_tenant_id == (tenant if page_token else None)
+        positions.append((tenant, page_token))
+        following = {None: "one", "one": "two", "two": None}[page_token]
+        return SeedMatchRead(pages=1, tenant_id=tenant, next_page_token=following, resumed=bool(page_token),
+                             partial=True, stop_reason="page_cap" if following else "resumed_tail")
+
+    ports = HttpPoolCyclePorts(registry.transport, spec_clock=Clock(),
+                               env={"PERSONA_DISCOVERY_SPEC_PAGE_SIZE": "1", "PERSONA_DISCOVERY_SPEC_MAX_PAGES": "1"},
+                               discovery_loader=governed_discovery_loader(seeds=seeds, route_policy=lambda p: {},
+                                                                          capability_snapshot=lambda p: {}))
+    demands = [dict(tenant_id="t1", persona_id=pid, demand_id=did, status="open", missing_datasets=["news"])
+               for pid, did in (("p1", "a"), ("p1", "b"), ("p2", "c"))]
+
+    def step(demand):
+        persona = {**PERSONA, "persona_id": demand["persona_id"], "tenant_id": demand["tenant_id"]}
+        found = ports.discover_for_demand(persona, demand)
+        demand["discovery"] = {"last_run": found}
+        return found
+
+    for i in (0, 1, 2, 0):
+        for demand in demands:
+            result = step(demand)
+            assert result["partial"] and result["excluded"][0]["matched_object_id"] == f"spec-{i}"
+            assert result["seed_read"]["resumed"] == result["spec_read"]["resumed"] == bool(i)
+    assert len(registry.requests) == 4
+    assert positions == [("t1", pos) for pos in (None, "one", "two", None) for _ in demands]
+    for field in ("tenant_id", "persona_id", "demand_id"):
+        with pytest.raises(ValueError, match="cursor_scope_mismatch"):
+            step({**demands[0], field: "other"})
+    assert len(positions) == 12 and len(registry.requests) == 4
+    # A freshly opened demand cannot borrow a resumed tenant window or vice versa.
+    assert step(demands[0])["spec_read"]["resumed"]
+    assert not step({**demands[0], "discovery": {}, "demand_id": "new"})["spec_read"]["resumed"]
+    assert not step({**demands[0], "discovery": {}, "tenant_id": "t2"})["spec_read"]["resumed"]
+    assert registry.requests[-1][0] == "t2" and len(registry.requests) == 7
+
+
+@pytest.mark.parametrize("case", ["initial", "resumed", "malformed", "wrong_demand", "extra_field", "non_object"])
+def test_discovery_failure_keeps_only_a_verified_start_position(monkeypatch, case):
+    from services.control_plane.persona.persona_strategy_discovery import PersonaStrategyDiscoveryService
+    from services.persona.pool_autonomy_cycle import _read_resume
+
+    registry = FakeRegistry([reg_entry(i) for i in range(3)])
+    ports = _demand_world(registry, Clock(), PERSONA_DISCOVERY_SPEC_PAGE_SIZE=1, PERSONA_DISCOVERY_SPEC_MAX_PAGES=1)
+    demand = ports.reconcile_demands(PERSONA, [])[0]
+    start = _read_resume(PERSONA, demand, spec="reg-00000")
+    if case != "initial":
+        resume = {
+            "resumed": start,
+            "malformed": {**start, "seed": "Bearer private-token"},
+            "wrong_demand": _read_resume(PERSONA, {**demand, "demand_id": "other"}, spec="reg-00000"),
+            "extra_field": {**start, "payload": "private-field"},
+            "non_object": ["private-token"],
+        }[case]
+        demand["discovery"] = {"last_run": {"read_resume": resume}}
+    monkeypatch.setattr(ports, "reconcile_demands", lambda *args: [demand])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private-message")
+
+    monkeypatch.setattr(PersonaStrategyDiscoveryService, "_rank_candidates", fail)
+    entry, = PoolAutonomyCycle(ports)._discover(PERSONA, {"members": []})
+    (_, record), = ports.recorded
+    assert entry["recorded"] and not record["actions"] and "private-" not in str((entry, record))
+    if case in ("initial", "resumed"):
+        assert record["reason"] == "discovery_unavailable:RuntimeError" and record["partial"]
+        assert len(registry.requests) == 1
+    else:
+        assert record["reason"] == "discovery_unavailable:ValueError" and not registry.requests
+    if case == "resumed":
+        assert record["read_resume"] == start
+    else:
+        assert "read_resume" not in record
+
+
+@pytest.mark.parametrize("bad", [None, "registry-credential", "Bearer opaque", "a.b.c", "a" * 1025, {}, ""])
+def test_registry_invalid_page_is_unavailable_and_never_cached_or_checkpointed(bad):
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+    page = {"items": []}
+    if bad is not None:
+        page["next_page_token"] = bad
+    ports = HttpPoolCyclePorts(lambda *args: page, env={"PERSONA_REGISTRY_SERVICE_TOKEN": "registry-credential"})
+    with pytest.raises(RuntimeError, match="strategy_spec_read_unavailable") as caught:
+        ports.read_strategy_specs(PERSONA)
+    assert "credential" not in str(caught.value)
+    page.update(items=[{"entry": reg_entry(0)}], next_page_token=None)
+    assert len(ports.read_strategy_specs(PERSONA)) == 1
