@@ -35,6 +35,18 @@
   ],
   "hosted_actions": "none"
  },
+ "source_gap_r34": {
+  "status": "open; needs a coordinator decision on the source contract",
+  "reviewed_head": "52247cb22001b908c913c58d13659bddb0850674",
+  "reproduced": "_hosted_shaped_history index 0..2 x idle/active, fill_count=0, last v3 policy on every row, real b9495a9d persistence, stub #9448 reader and full inventory, two startups: all six upgrade to history_complete=true with 20/20 limits and 0/20 drawdown_utilisation; fresh replay has 20/20.",
+  "gap": [
+   "note_unseen_reads refuses peaks after a pre-upgrade rollover or heartbeat and nothing can lift it.",
+   "pool_risk_ladder_events excludes plain heartbeats, so it cannot show that no heartbeat carried account_facts.",
+   "heartbeat_retention deletes raw heartbeats and non-anchor runtime_state_snapshot rows after 3 days by default, so a wider reader alone cannot cover a hosted 20 trading day window.",
+   "Current PaperRuntime heartbeats carry no account_facts (paper_runtime.py _maybe_emit_heartbeat_locked); this is a code fact, not a runtime coverage proof."
+  ],
+  "not_done": "No positive upgrade test on real b9495a9d data with the unreplaced judgement: it cannot pass without the source proof."
+ },
  "review_reopen_history": {
   "note": "Rounds 1-16 findings, fixes, summaries and measurement logs are kept verbatim in the referenced blob (git cat-file -p <blob>); it references the rounds 1-9 blob.",
   "blob": "430f91efba7da8c3bd9540a540d899e0af8bafd3",

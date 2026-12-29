@@ -72,12 +72,6 @@ def rows_of(store, runtime="rt-paper-001"):
     return store.get(runtime)["pool_risk_snapshots"]
 
 
-@pytest.fixture(autouse=True)
-def _no_fsync(monkeypatch):
-    """Scratch stores only: no case here depends on durability, and fsync dominated runtime."""
-    monkeypatch.setattr(os, "fsync", lambda _fd: None)
-
-
 def make(tmp_path):
     return RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
 
