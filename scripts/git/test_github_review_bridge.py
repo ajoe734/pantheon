@@ -3321,6 +3321,30 @@ class PreDispatchConfirmationTests(unittest.TestCase):
                         self.assertEqual(outcome.status, "dispatched")
                         self.assertEqual(outcome.run_id, sample[3])
 
+    def test_untitled_first_answer_not_resolved_by_id_never_dispatches(self) -> None:
+        for sample in self.SAMPLES:
+            manual = self._run(sample, id=1, display_title=f"Branch CI Gate {sample[1]}")
+            for state in ({}, {"status": "completed", "conclusion": "success"}):
+                untitled = self._run(sample, display_title="Branch CI Gate", **state)
+                ended = {**untitled, "status": "completed", "conclusion": "failure"}
+                for label, second in (("omitted", []), ("manual_only", [manual]), ("ended", [ended])):
+                    with self.subTest(pr=sample[0], second=label, state=state):
+                        outcome, posts = self._dispatch(
+                            sample=sample, workflow_view=[untitled], repository_view=second
+                        )
+                        self.assertEqual((outcome.status, posts), ("unknown", 0), outcome.detail)
+
+    def test_untitled_run_later_titled_as_someone_else_still_dispatches(self) -> None:
+        head = self.SAMPLES[0][1]
+        untitled = self._run(display_title="Branch CI Gate")
+        for label, title in (("other_pr", f"Branch CI Gate PR#1 {head}"), ("manual", f"Branch CI Gate {head}")):
+            with self.subTest(label):
+                outcome, posts = self._dispatch(
+                    workflow_view=[untitled],
+                    repository_view=[{**untitled, "display_title": title}],
+                )
+                self.assertEqual((outcome.status, posts), ("dispatched_now", 1), outcome.detail)
+
     def test_unconfirmable_second_view_never_dispatches(self) -> None:
         failed = self._run(status="completed", conclusion="failure")
         rerun = {**failed, "run_attempt": 2, "status": "waiting_for_something_new"}

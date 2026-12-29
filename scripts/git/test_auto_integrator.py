@@ -11458,6 +11458,36 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         self.assertIn("52571193334", result.detail)
         self.assertEqual(runner.branch_ci_dispatches, [])
 
+    def test_untitled_workflow_view_run_not_resolved_by_id_is_not_redispatched(self) -> None:
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-UNTITLED-ONCE")
+        pr = {**base_pr, "statusCheckRollup": self._fast_only_rollup()}
+        untitled = {
+            "id": 52571193334,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-UNTITLED-ONCE",
+            "display_title": "Branch CI Gate",
+            "status": "queued",
+            "conclusion": None,
+        }
+
+        class UntitledRunner(FakeRunner):
+            def run(self, args, **kwargs):  # type: ignore[override]
+                endpoint = str(args[-1])
+                for view, runs in (("/actions/workflows/456/runs", [untitled]), ("/actions/runs?", [])):
+                    if view in endpoint:
+                        self.commands.append([str(arg) for arg in args])
+                        return completed(args, stdout=json.dumps({"workflow_runs": runs}))
+                return super().run(args, **kwargs)
+
+        runner = UntitledRunner(pr=pr)
+        result = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertIn("52571193334", result.detail)
+        self.assertNotEqual(result.action, "merged", result.detail)
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
     def test_same_sha_push_and_missing_pr_number_dispatch_never_satisfy_pr_gate(
         self,
     ) -> None:

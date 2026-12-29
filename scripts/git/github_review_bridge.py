@@ -2240,7 +2240,8 @@ def _confirm_branch_ci_dispatch_absent(
 
     One workflow-runs answer can omit a run, or list it before its PR title is
     set. Returns None only when this second read-only view holds nothing that
-    ``state`` did not already account for, so the POST may proceed.
+    ``state`` did not already account for, and identifies by run id every run
+    ``state`` could not, so the POST may proceed.
     """
 
     def unconfirmed(reason: str) -> FullCiDispatchOutcome:
@@ -2251,6 +2252,26 @@ def _confirm_branch_ci_dispatch_absent(
                 f"pre-dispatch confirmation for PR #{binding.pr} "
                 f"({binding.head_sha[:12]}): {reason}"
             ),
+        )
+
+    # A dispatched run is titled with its PR and/or head SHA.
+    def identified(run: Mapping[str, Any]) -> bool:
+        title = str(run.get("display_title") or run.get("name") or "")
+        return bool(re.search(r"\bPR#\d+\b|\b[0-9a-fA-F]{40}\b", title))
+
+    # An active or green run of this head and branch with neither yet may be
+    # ours: its identity is unknown, not someone else's.
+    def undecided(run: Mapping[str, Any]) -> bool:
+        status = str(run.get("status") or "").strip().lower()
+        return (
+            (
+                status in FULL_CI_DISPATCH_ACTIVE_STATUSES
+                or (status == "completed" and str(run.get("conclusion") or "").lower() == "success")
+            )
+            and str(run.get("event") or "workflow_dispatch") == "workflow_dispatch"
+            and str(run.get("head_sha") or binding.head_sha).lower() == binding.head_sha
+            and str(run.get("head_branch") or binding.head_branch) == binding.head_branch
+            and not identified(run)
         )
 
     listed, problem = _list_branch_ci_runs(
@@ -2277,11 +2298,14 @@ def _confirm_branch_ci_dispatch_absent(
         )
 
     accounted = {signature(run) for run in state.fetched_runs or () if matches(run)}
+    pending_ids = {str(run.get("id") or "") for run in state.fetched_runs or () if undecided(run)}
     seen_ids: set[str] = set()
     for run in listed:
         if str(run.get("workflow_id") or state.workflow_id) != state.workflow_id:
             continue
         seen_ids.add(signature(run)[0])
+        if identified(run):
+            pending_ids.discard(signature(run)[0])
         status = str(run.get("status") or "").strip().lower()
         conclusion = str(run.get("conclusion") or "").strip().lower()
         live_or_green = status in FULL_CI_DISPATCH_ACTIVE_STATUSES or (
@@ -2303,17 +2327,13 @@ def _confirm_branch_ci_dispatch_absent(
                     run_id=int(raw_id) if raw_id.isdigit() else None,
                 )
             return unconfirmed(f"run {raw_id} differs from the workflow runs view")
-        # A dispatched run is titled with its PR and/or head SHA. Neither yet
-        # means its identity is unknown, not that it belongs to someone else.
-        title = str(run.get("display_title") or run.get("name") or "")
-        if (
-            live_or_green
-            and str(run.get("event") or "workflow_dispatch") == "workflow_dispatch"
-            and str(run.get("head_sha") or binding.head_sha).lower() == binding.head_sha
-            and str(run.get("head_branch") or binding.head_branch) == binding.head_branch
-            and not re.search(r"\bPR#\d+\b|\b[0-9a-fA-F]{40}\b", title)
-        ):
+        if undecided(run):
             return unconfirmed(f"run {signature(run)[0]} has no PR identity yet")
+    if pending_ids:
+        return unconfirmed(
+            f"run {', '.join(sorted(pending_ids))} of the workflow runs view "
+            "still cannot be told apart from this PR"
+        )
     if any(signature_[0] not in seen_ids for signature_ in accounted):
         return unconfirmed("a run of this head is missing from the repository runs view")
     return None
