@@ -3433,3 +3433,103 @@ def test_zero_lag_cache_resolves_actual_source_without_twse_shadowing_and_falls_
     )["factor_values"]
     assert fast_nested == pytest.approx([300.0, 301.0])
     assert step_nested == pytest.approx([300.0, 301.0])
+
+
+INDEX = "tw_index_daily"
+VALUATION = "tw_valuation_bwibbu"
+TAIEX = "發行量加權股價指數"
+
+
+def _mixed_artifact(ds, field):
+    return _screened_card_artifact(
+        "mixed-" + field,
+        inputs=[
+            {"name": "earnings", "dataset": QUARTERLY, "field": "eps", "availability_lag_days": 45},
+            {"name": "daily", "dataset": ds, "field": field, "availability_lag_days": 0},
+        ],
+        screen_steps=[{"kind": "rank", "side": "top", "count": {"const_param": "pool_count"},
+                       "refresh": "quarterly", "expression": {"ref": "earnings"}}],
+        signal={"ref": "daily"},
+    )
+
+
+def _index_row(value, *, name=TAIEX, available=AVAILABLE, ingest=INGEST, **extra):
+    return {"source_id": "collector-tw-twse-taiex-history", "metadata": {
+        "dataset": INDEX, "available_time": available, "ingest_time": ingest,
+        "normalized_row": {"dataset": INDEX, "market": "TW", "series_id": name, "index_name": name,
+                           "date": "2026-05-15", "close": value, **extra},
+    }}
+
+
+@pytest.fixture
+def mixed_store(tmp_path, monkeypatch):
+    symbols = ["2330.TW", "2317.TW"]
+    _write_listing(tmp_path, symbols)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    root = tmp_path / "store"
+    _write(root, STATEMENTS, "2026-05-20", *(_filing(STATEMENTS, s, eps=5) for s in symbols))
+    return root, _daily_dataset(symbols, _trading_days(10, "2026-06-12"))
+
+
+def test_mixed_probe_quantifies_only_real_gaps(mixed_store, tmp_path):
+    from scripts import probe_gate_market_fundamentals as probe
+
+    root, dataset = mixed_store
+    _write(root, INDEX, "2026-05-20", _index_row(20001), _index_row(999, name="電子類指數"))
+    _write(root, VALUATION, "2026-05-20", _filing(VALUATION, pe_ratio=12),
+           _filing(VALUATION, "2317.TPEX", pe_ratio=13), _filing(VALUATION, "2317.TWSE", pb_ratio=2))
+    cards = [_draft_card_entry(ds, _mixed_artifact(ds, fld)) for ds, fld in
+             [(INDEX, "close"), (VALUATION, "pe_ratio")]]
+    path = tmp_path / "cards.json"
+    path.write_text(json.dumps(cards))
+    with mock.patch.object(probe.governed, "load_settled_market_dataset", return_value=dataset):
+        code, report = probe.run_probe(store_root=root, cards_file=path)
+    assert report["datasets"][QUARTERLY]["fields"]["eps"]["coverage"] == "2/2"
+    assert [(c["verdict"], c["reason"]) for c in report["cards"]] == [
+        ("served", None), ("held", f"needs_data:{VALUATION}.pe_ratio:coverage=1/2:uncovered=2317.TW"),
+    ]
+    assert code == 0 and report["summary"]["served_cards"] == report["summary"]["held_cards"] == 1
+    assert {f"normalized/{INDEX}", f"normalized/{VALUATION}"} <= set(report["source_refs"])
+
+
+@pytest.mark.parametrize("ds,field", [(INDEX, "close"), (VALUATION, "pe_ratio")])
+def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
+    from services.research import governed_market_dataset as gmd
+
+    root, dataset = mixed_store
+    artifact = _mixed_artifact(ds, field)
+    logic = artifact["strategy_logic"]
+    binding = {"dataset_id": GOVERNED_MARKET_DATASET_ID, "scope": "all_governed_tw",
+               "strategy_inputs": logic["inputs"]}
+    resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(root)})
+    revision = "2026-06-03T08:00:00.000001Z"
+    rows = []
+    for value, avail, ingest in [(21, revision, "2026-06-04T10:00:00Z"), (20, AVAILABLE, INGEST),
+                                 (99, AVAILABLE, "2026-05-20T16:00:00+08:00")]:
+        if ds == INDEX:
+            rows.append(_index_row(value, available=avail, ingest=ingest))
+        else:
+            rows.append(_filing(ds, event="2026-05-15", pe_ratio=value, available_time=avail, ingest_time=ingest))
+    if ds == VALUATION:
+        rows.append(_filing(ds, "2317.TWSE", pe_ratio=15))
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        with pytest.raises(gmd.GovernedMarketDatasetError, match=f"{ds}.{field}:coverage=0/2"):
+            resolver(binding)
+        _write(root, ds, "2026-06-04", *rows, rows[0])
+        resolved = resolver(binding)
+    market = resolved["candidate_pool_market"]
+    first, second = (market["symbols"][s] for s in ("2330.TW", "2317.TW"))
+    key = f"{ds}.{field}"
+    series = first["features"][key]
+    assert [o["value"] for o in series] == [20, 21]
+    assert series[0]["event_time"] == "2026-05-15" and series[0]["available_time"] == AVAILABLE
+    assert (series is second["features"][key]) == (ds == INDEX)
+    assert second["features"][key][0]["value"] == (20 if ds == INDEX else 15)
+    for when, expected in [("2026-06-03T08:00:00Z", 20), (revision, 21)]:
+        cutoff = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        features, closes = cp._features(first, cutoff)
+        dated = cp._dated_input_features(logic["inputs"], features, cutoff)
+        env = fr.resolve_point_in_time_inputs(logic, closes, features=dated, decision_time=cutoff)
+        assert env["daily"] == (expected,) and env["earnings"] == (5,)
+        assert closes and closes[-1] != expected
+    assert _measure_pit_history(resolved, artifact)[:2] == (11, 10)
