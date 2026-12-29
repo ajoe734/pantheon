@@ -1348,14 +1348,14 @@ class PaperFleetReconciler:
                     self._cycle_count += 1
                     self._last_reconcile_at = _iso_now()
                     return self._snapshot()
-                removed_retired_ids = set(
-                    self._cleanup_retired_state_files(
-                        raw_excluded,
-                        desired_ids=set(desired),
-                        active_ids=active_worker_ids,
-                        require_fence=True,
-                        expected_fence=original_fence,
-                    )
+                cleanup_protected_retired_ids: Set[str] = set()
+                self._cleanup_retired_state_files(
+                    raw_excluded,
+                    desired_ids=set(desired),
+                    active_ids=active_worker_ids,
+                    require_fence=True,
+                    expected_fence=original_fence,
+                    protected_retired_ids=cleanup_protected_retired_ids,
                 )
                 if not self._cleanup_fence_valid(
                     require_fence=True,
@@ -1374,7 +1374,7 @@ class PaperFleetReconciler:
                         and str(b.get("binding_id") or "")
                         and (
                             b.get("status") != "retired"
-                            or str(b.get("binding_id") or "") not in removed_retired_ids
+                            or str(b.get("binding_id") or "") in cleanup_protected_retired_ids
                         )
                     }
                     if self._inactive_temp_sweep_retry_fence != fence_key:
@@ -1709,7 +1709,7 @@ class PaperFleetReconciler:
         target_sig: Optional[tuple[int, int, int, int, int, int]] = (
             pre_target_state[1] if pre_target_state[0] == "regular" else None
         )
-        cache_target_sig = None if is_outbox else target_sig
+        cache_target_sig = target_sig
         removed: List[Path] = []
         kept: List[Path] = list(unverifiable_entries)
         sorted_candidates = sorted(candidates)
@@ -1766,6 +1766,12 @@ class PaperFleetReconciler:
                         and not inspection["has_duplicate_keys"]
                     ):
                         reason = "empty_pending"
+                    elif (
+                        inspection["status"] == "valid"
+                        and target_sig is not None
+                        and files_byte_identical(temp_path, target)
+                    ):
+                        reason = "identical"
                 else:
                     status = classify_json_object_file(temp_path)
                     if status == "invalid":
@@ -1862,6 +1868,7 @@ class PaperFleetReconciler:
         active_ids: Set[str],
         require_fence: bool = False,
         expected_fence: Optional[int] = None,
+        protected_retired_ids: Optional[Set[str]] = None,
     ) -> List[str]:
         """Remove state/outbox/temp files of retired bindings with nothing pending.
 
@@ -1907,6 +1914,8 @@ class PaperFleetReconciler:
             pre_state_temps = self._list_temp_sibling_entries(state)
             pre_outbox_temps = self._list_temp_sibling_entries(outbox)
             if pre_state_temps is None or pre_outbox_temps is None:
+                if protected_retired_ids is not None:
+                    protected_retired_ids.add(binding_id)
                 continue
             # Legacy per-binding *.lifecycle-outbox.json.member-books.json files
             # are intentionally kept so MemberVirtualBooks can lazily carry in
@@ -1945,6 +1954,8 @@ class PaperFleetReconciler:
                     if lp_state[0] == "unverifiable":
                         lock_unverifiable = True
             if lock_unverifiable:
+                if protected_retired_ids is not None:
+                    protected_retired_ids.add(binding_id)
                 continue
             any_kept = False
             for target in targets:
@@ -1966,9 +1977,13 @@ class PaperFleetReconciler:
                 if kept:
                     any_kept = True
             if any_kept:
+                if protected_retired_ids is not None:
+                    protected_retired_ids.add(binding_id)
                 continue
             with atomic_write_guard(outbox, blocking=False) as acquired:
                 if not acquired:
+                    if protected_retired_ids is not None:
+                        protected_retired_ids.add(binding_id)
                     continue
                 if not self._cleanup_fence_valid(
                     require_fence=require_fence,
@@ -1988,25 +2003,37 @@ class PaperFleetReconciler:
                     pre_outbox_status,
                     pre_outbox_sig,
                 ):
+                    if protected_retired_ids is not None:
+                        protected_retired_ids.add(binding_id)
                     continue
                 post_outbox_temps = self._list_temp_sibling_entries(outbox)
                 post_state_temps = self._list_temp_sibling_entries(state)
                 if post_outbox_temps is None or post_state_temps is None:
+                    if protected_retired_ids is not None:
+                        protected_retired_ids.add(binding_id)
                     continue
                 if post_outbox_temps:
+                    if protected_retired_ids is not None:
+                        protected_retired_ids.add(binding_id)
                     continue
                 if state in targets:
                     if post_state_temps:
+                        if protected_retired_ids is not None:
+                            protected_retired_ids.add(binding_id)
                         continue
                 elif any(
                     name not in pre_state_temps or pre_state_temps[name] != sig
                     for name, sig in post_state_temps.items()
                 ):
+                    if protected_retired_ids is not None:
+                        protected_retired_ids.add(binding_id)
                     continue
                 if any(
                     self._lstat_file_state(lp) != pre_lock_state
                     for lp, pre_lock_state in pre_locks.items()
                 ):
+                    if protected_retired_ids is not None:
+                        protected_retired_ids.add(binding_id)
                     continue
                 target_pre = {
                     outbox: (pre_outbox_status, pre_outbox_sig),
@@ -2053,6 +2080,8 @@ class PaperFleetReconciler:
                         break
                 if not binding_aborted:
                     removed_for.append(binding_id)
+                elif protected_retired_ids is not None:
+                    protected_retired_ids.add(binding_id)
         return removed_for
 
     def _sweep_inactive_binding_stale_temps(

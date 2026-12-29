@@ -1284,3 +1284,223 @@ def test_queue_cap_wal_sidecar_over_cap_defers_under_pinned_reader_then_checkpoi
     assert re_enqueued.job_id == old_real_job.job_id
     assert re_enqueued.status == storage.DistillationJobStatus.DONE
     assert queue.count() == count_before
+
+
+def test_busy_tick_reserves_maintenance_window_and_compacts_over_cap_queue(
+    tmp_path, monkeypatch
+):
+    """Busy ticks must reserve tail budget so catch_up cannot starve due VACUUM."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    monkeypatch.setattr(storage, "QUEUE_CAP_BYTES", 2_000_000)
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1_000_000)
+    clock = [20_000_000.0]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+
+    # Seed expired (>7d) terminal backlog that crosses QUEUE_CAP_BYTES.
+    _seed_queue_pages(queue, 300, 12_000)
+    old_done = _tenant_src("old_done_perm", "live")
+    old_done_job = queue.enqueue_source_record(old_done)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (clock[0] - 10 * 86400, old_done_job.job_id),
+        )
+    # Pre-prune so vacuum_due is already True at tick start (over-cap sparse/free DB).
+    pruned = queue.prune(batch=500)
+    assert pruned["payloads"] == 301
+    before = queue.compaction_status()
+    assert before["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert queue.vacuum_due(before, full_batch=False)
+
+    # Seed a backlog of live pending jobs that would consume the whole tick if unreserved.
+    for i in range(40):
+        queue.enqueue_source_record(_tenant_src(f"busy-{i:02d}", "live"))
+
+    config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "state.json",
+        alive_path=None,
+        job_queue_path=queue.path,
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3-reserve",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.0]
+
+    def fake_read(**kwargs):
+        elapsed[0] += 60.0
+        return []
+
+    def fake_sync(request):
+        elapsed[0] += 5.0
+        return storage.RegistrySyncResult(
+            registry_id=f"reg-{request.job.job_id}",
+            strategy_id=f"strat-{request.job.source_id}",
+            version="1.0.0",
+            checksum="chk",
+            status="synced",
+        )
+
+    monkeypatch.setattr(controller, "read_source_records_for_tenant", fake_read)
+    monkeypatch.setattr(controller, "_make_registry_sync", lambda _: fake_sync)
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+
+    result = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )
+    reconcile = result["reconcile"]
+    # Whole tick budget is 210s (300 - 60 - 30); source read took 60s.
+    # Reserve is 20s -> work_deadline = 190s -> at most 26 jobs * 5s = 130s (elapsed 190s).
+    assert elapsed[0] <= 210.0 - controller.COMPACT_MIN_REMAINING_SECONDS
+    assert reconcile["processed"] == 26
+    assert reconcile.get("maintenance_deferred") is False
+    assert reconcile["compacted"] is True
+    packed = reconcile["queue_storage"]
+    assert packed["file_bytes"] <= storage.QUEUE_CAP_BYTES
+    assert packed["wal_bytes"] == 0
+    # Remaining live pending work and permanent deduplication identity survive intact.
+    metrics = queue.metrics()
+    assert metrics["done"] == 301 + 26
+    assert metrics["pending"] == 14
+    re_enqueued = queue.enqueue_source_record(old_done)
+    assert re_enqueued.job_id == old_done_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+
+
+def test_below_cap_or_packed_floor_does_not_reduce_catch_up_deadline(
+    tmp_path, monkeypatch
+):
+    """Normal below-cap/packed queues reserve 0s; WAL-over-cap reserves maintenance tail."""
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    # 1. Below-cap queue -> 0s reserve.
+    queue = storage.DistillationJobQueue(tmp_path / "small.jsonl")
+    assert controller._maintenance_reserve_seconds(queue, 210.0) == 0.0
+
+    # 2. Whole budget <= reserve -> 0s reserve (never produce a negative/non-positive window).
+    assert controller._maintenance_reserve_seconds(queue, 15.0) == 0.0
+
+    # 3. Packed over-cap protected floor (vacuum_due=False, _checkpoint_due=False) -> 0s reserve.
+    monkeypatch.setattr(
+        queue,
+        "compaction_status",
+        lambda: {
+            "file_bytes": 150_000_000,
+            "wal_bytes": 0,
+            "page_bytes": 150_000_000,
+            "free_bytes": 0,
+            "pruned_bytes": 0,
+            "batches": 0,
+            "last_packed_bytes": 150_000_000,
+            "cap_bytes": 100_000_000,
+        },
+    )
+    assert controller._maintenance_reserve_seconds(queue, 210.0) == 0.0
+
+    # 4. WAL >= 8 MiB pushing file_bytes + wal_bytes > cap_bytes -> reserves full maintenance tail.
+    calls: list[bool] = []
+    wal_state = {"wal": 10 * 1024 * 1024}
+    monkeypatch.setattr(
+        queue,
+        "compaction_status",
+        lambda: {
+            "file_bytes": 95 * 1024 * 1024,
+            "wal_bytes": wal_state["wal"],
+            "page_bytes": 95 * 1024 * 1024,
+            "free_bytes": 0,
+            "pruned_bytes": 0,
+            "batches": 0,
+            "last_packed_bytes": 95 * 1024 * 1024,
+            "cap_bytes": 100_000_000,
+        },
+    )
+    assert (
+        controller._maintenance_reserve_seconds(queue, 210.0)
+        == controller.COMPACT_MAINTENANCE_RESERVE_SECONDS
+    )
+
+    monkeypatch.setattr(
+        queue,
+        "prune",
+        lambda **kwargs: {"payloads": 0, "inbox": 0, "dead_letters": 0, "bytes": 0},
+    )
+    monkeypatch.setattr(
+        queue,
+        "compact",
+        lambda *, checkpoint_only=False, deadline=None, monotonic=None: (
+            calls.append(checkpoint_only),
+            wal_state.__setitem__("wal", 0),
+        ),
+    )
+    for i in range(40):
+        queue.enqueue_source_record(_tenant_src(f"wal-busy-{i:02d}", "live"))
+    config = controller.DistillationControllerConfig(
+        database_url="unused",
+        registry_url="unused",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "wal-state.json",
+        alive_path=None,
+        job_queue_path=queue.path,
+        seed_store_path=tmp_path / "wal-seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3-wal-reserve",
+        controller_name="distillation",
+        environment="dev",
+        tenant_id="live",
+        deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.0]
+    monkeypatch.setattr(
+        controller,
+        "read_source_records_for_tenant",
+        lambda **kwargs: (elapsed.__setitem__(0, elapsed[0] + 60.0) or []),
+    )
+    monkeypatch.setattr(
+        controller,
+        "_make_registry_sync",
+        lambda _: lambda req: (
+            elapsed.__setitem__(0, elapsed[0] + 5.0)
+            or storage.RegistrySyncResult(
+                registry_id=f"reg-{req.job.job_id}",
+                strategy_id=f"strat-{req.job.source_id}",
+                version="1.0.0",
+                checksum="chk",
+                status="synced",
+            )
+        ),
+    )
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+    result = controller.run_controller_tick(
+        config=config,
+        state=state,
+        store=controller.ControllerStateStore(config.state_path),
+        writer=DummyLoopWriter(),
+        queue=queue,
+        monotonic=lambda: elapsed[0],
+    )
+    assert calls == [True]
+    assert result["reconcile"]["compacted"] is False
+    assert result["reconcile"].get("maintenance_deferred") is False
+    assert result["reconcile"]["queue_storage"]["wal_bytes"] == 0
+    assert result["reconcile"]["processed"] == 26
+    assert queue.metrics()["pending"] == 14
