@@ -1859,13 +1859,14 @@ _CLOSE_SNAP = "2026-12-29T06:13:00Z"
 _CLOSE_PNL = {"close-a": 16661.592196249985, "close-b": 1905.277125, "close-c": -588.754687}
 
 
-def _close_summary(name, pnl, *, positions=()):
+def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0):
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
     from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
 
     binding_id, cash = f"rb-{name}", 1_000_000.0 + pnl
     published = facts(5, cash=cash, rows=positions, binding_lineage=(binding_id,))
-    published.update(fill_count=2, realized_pnl=pnl, total_costs=0.0)
+    published.update(fill_count=2, initial_cash=book_initial_cash, total_costs=0.0,
+                     realized_pnl=cash - (book_initial_cash or 1_000_000.0))
     beat = heartbeat(published, binding=binding_id, at="2026-12-29T05:30:00Z")
     beat.update(runtime_id=f"rt-{name}", capital_pool_id=f"pool-{name}", tenant_id="pantheon-dev")
     valuation = {
@@ -2019,6 +2020,22 @@ def _close_refused_history_only(store):
     store.summaries["rt-close-a"]["ledger_book"]["refusal"] = "ledger_book_revision_mismatch"
 
 
+def _close_set_book(key, value):
+    def apply(store):
+        store.summaries["rt-close-a"]["ledger_book"][key] = value
+    return apply
+
+
+def _close_book_capital(initial_cash, *, history_only=False):
+    """A self-consistent book whose capital contradicts the valuation's."""
+    def apply(store):
+        store.summaries["rt-close-a"] = _close_summary(
+            "close-a", _CLOSE_PNL["close-a"], book_initial_cash=initial_cash)
+        if history_only:
+            _close_history_only(store, "close-a")
+    return apply
+
+
 def _close_admission(**changes):
     def apply(store):
         store.runtime_bindings[0]["metadata"]["session_admission"].update(changes)
@@ -2040,9 +2057,15 @@ def _close_admission(**changes):
     lambda store: store.summaries.pop("rt-close-a"),
     _close_set("pnl_currency", "USD"),
     _close_refused_history_only,
+    _close_book_capital(1_010_000.0),
+    _close_book_capital(None),
+    _close_book_capital(1_010_000.0, history_only=True),
+    _close_set_book("paper_account", {"tenant_id": "pantheon-dev", "deployment_mode": "live"}),
 ], ids=["open_book", "no_book", "unknown_positions", "unpublished_book", "unreconciled_pnl",
         "other_definition", "operator_pause", "resumed", "active_but_stale",
-        "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency", "refused_history_only"])
+        "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency", "refused_history_only",
+        "book_capital_mismatch", "book_capital_missing", "book_capital_mismatch_history_only",
+        "non_paper_book"])
 def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
     store = _ClosePauseStore()
     break_one(store)
@@ -2055,20 +2078,50 @@ def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
         assert "pnl_carry_basis" not in row["performance_context"]
 
 
-@pytest.mark.parametrize("changes", [
-    {"tenant_id": "other"}, {"runtime_id": "rt-elsewhere"},
-    {"binding_id": "rb-elsewhere", "runtime_binding_id": "rb-elsewhere", "paper_account_lineage_binding_ids": []},
-    {"collected_at": None, "bucket_start": None, "timestamp": None, "updated_at": None, "created_at": None},
-], ids=["tenant", "runtime", "binding", "undated"])
-def test_exclusion_evidence_is_never_taken_from_a_mismatched_summary(changes):
-    record = {**_close_summary("close-a", 1.0), **changes}
-    row = {"runtime_binding_id": "rb-close-a"}
-    from services.control_plane.bff.core.owner_reads import selected_tenant
+def _close_bare_record(store):
+    store.summaries["rt-close-a"] = {
+        "runtime_id": "rt-close-a", "state": "degraded", "collected_at": "2026-12-29T05:30:00Z"}
 
-    token = selected_tenant.set("pantheon-dev")
-    try:
-        refs = personas_service._pm12_exclusion_telemetry_refs(row, ["rt-close-a"], {"rt-close-a": record})
-        assert refs == []
-        assert personas_service._pm12_exclusion_telemetry_refs(row, ["rt-close-a"], {}) == []
-    finally:
-        selected_tenant.reset(token)
+
+def _close_record(**changes):
+    def apply(store):
+        store.summaries["rt-close-a"].update(changes)
+    return apply
+
+
+def _close_dated(at):
+    return _close_record(**dict.fromkeys(
+        ("collected_at", "bucket_start", "timestamp", "updated_at", "created_at"), at))
+
+
+_OTHER_BINDING = {"binding_id": "different", "runtime_binding_id": "different"}
+
+
+@pytest.mark.parametrize("break_one", [
+    _close_bare_record,
+    _close_record(tenant_id=None),
+    _close_record(tenant_id="other"),
+    _close_record(runtime_id="rt-elsewhere"),
+    _close_record(binding_id=None, runtime_binding_id=None),
+    _close_record(**_OTHER_BINDING, paper_account_lineage_binding_ids=["rb-close-a"]),
+    _close_record(**_OTHER_BINDING, paper_account_lineage_binding_ids=["different"]),
+    _close_dated(None),
+    _close_dated("2027-03-01T00:00:00Z"),
+    lambda store: store.summaries.pop("rt-close-a"),
+], ids=["bare", "no_tenant", "wrong_tenant", "wrong_runtime", "no_binding", "outside_lineage",
+        "lineage_without_row_binding", "undated", "future", "no_telemetry"])
+def test_ranking_cites_no_unverifiable_exclusion_evidence(break_one, tmp_path):
+    store = _ClosePauseStore()
+    break_one(store)
+    items = {i["persona_id"]: i for i in _close_ranking(store, tmp_path)["items"]}
+    assert set(items) == set(_CLOSE_PNL)
+    assert not items["close-a"]["evidence_refs"]
+    assert items["close-a"]["eligible"] is False and items["close-a"]["rank"] is None
+    assert [r["ref_id"] for r in items["close-b"]["evidence_refs"]] == ["telemetry-summary:rt-close-b"]
+
+
+def test_ranking_cites_a_summary_from_the_same_binding_lineage(tmp_path):
+    store = _ClosePauseStore()
+    _close_record(**_OTHER_BINDING, paper_account_lineage_binding_ids=["rb-close-a", "different"])(store)
+    items = {i["persona_id"]: i for i in _close_ranking(store, tmp_path)["items"]}
+    assert [r["ref_id"] for r in items["close-a"]["evidence_refs"]] == ["telemetry-summary:rt-close-a"]

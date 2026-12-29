@@ -2678,8 +2678,9 @@ def _pulse_flat_book_at_market_pause(
     """True when a stale cumulative ledger P&L provably cannot have moved.
 
     Needs all of: the reconciler's unresumed market_input_stale pause, a
-    published all-cash book, and a valuation equal to that book's cash. The
-    row stays stale; any missing or contradicting fact keeps it out.
+    published all-cash book, and a valuation whose cash and initial capital
+    equal that book's. The row stays stale; any missing or contradicting fact,
+    or a book that names a non-paper account, keeps it out.
     """
     ctx = row.get("performance_context") or {}
     if (_strategy_runtime_status(binding) != ("paused_market_input", "market_input_stale")
@@ -2693,17 +2694,22 @@ def _pulse_flat_book_at_market_pause(
             or book.get("refusal") is not None or raw.get("position_count") != 0
             or raw.get("positions") not in (None, [])):
         return False
+    account = book.get("paper_account")
+    if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
+        return False
     facts = book.get("account_facts")
     if (not isinstance(facts, dict) or facts.get("unavailable_reason") is not None
             or facts.get("positions", book.get("positions")) != []):
         return False
     pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
-    book_cash, cash, value, initial = (
-        _pulse_number(v) for v in (facts.get("cash"), row.get("cash"), row.get("portfolio_value"), row.get("initial_cash"))
+    book_cash, book_initial, cash, value, initial = (
+        _pulse_number(v) for v in (facts.get("cash"), facts.get("initial_cash"),
+                                   row.get("cash"), row.get("portfolio_value"), row.get("initial_cash"))
     )
-    if any(v is None for v in (pnl, book_cash, cash, value, initial)):
+    if any(v is None for v in (pnl, book_cash, book_initial, cash, value, initial)):
         return False
-    return max(abs(book_cash - value), abs(cash - value), abs(value - initial - pnl)) <= 1e-5
+    return max(abs(book_cash - value), abs(cash - value),
+               abs(book_initial - initial), abs(value - initial - pnl)) <= 1e-5
 
 
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
