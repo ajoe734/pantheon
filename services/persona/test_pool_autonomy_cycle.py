@@ -2053,6 +2053,44 @@ def test_demand_windows_reuse_only_the_same_tenant_and_position_and_wrap_indepen
     assert registry.requests[-1][0] == "t2" and len(registry.requests) == 7
 
 
+@pytest.mark.parametrize("case", ["initial", "resumed", "malformed", "wrong_demand", "extra_field", "non_object"])
+def test_discovery_failure_keeps_only_a_verified_start_position(monkeypatch, case):
+    from services.control_plane.persona.persona_strategy_discovery import PersonaStrategyDiscoveryService
+    from services.persona.pool_autonomy_cycle import _read_resume
+
+    registry = FakeRegistry([reg_entry(i) for i in range(3)])
+    ports = _demand_world(registry, Clock(), PERSONA_DISCOVERY_SPEC_PAGE_SIZE=1, PERSONA_DISCOVERY_SPEC_MAX_PAGES=1)
+    demand = ports.reconcile_demands(PERSONA, [])[0]
+    start = _read_resume(PERSONA, demand, spec="reg-00000")
+    if case != "initial":
+        resume = {
+            "resumed": start,
+            "malformed": {**start, "seed": "Bearer private-token"},
+            "wrong_demand": _read_resume(PERSONA, {**demand, "demand_id": "other"}, spec="reg-00000"),
+            "extra_field": {**start, "payload": "private-field"},
+            "non_object": ["private-token"],
+        }[case]
+        demand["discovery"] = {"last_run": {"read_resume": resume}}
+    monkeypatch.setattr(ports, "reconcile_demands", lambda *args: [demand])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private-message")
+
+    monkeypatch.setattr(PersonaStrategyDiscoveryService, "_rank_candidates", fail)
+    entry, = PoolAutonomyCycle(ports)._discover(PERSONA, {"members": []})
+    (_, record), = ports.recorded
+    assert entry["recorded"] and not record["actions"] and "private-" not in str((entry, record))
+    if case in ("initial", "resumed"):
+        assert record["reason"] == "discovery_unavailable:RuntimeError" and record["partial"]
+        assert len(registry.requests) == 1
+    else:
+        assert record["reason"] == "discovery_unavailable:ValueError" and not registry.requests
+    if case == "resumed":
+        assert record["read_resume"] == start
+    else:
+        assert "read_resume" not in record
+
+
 @pytest.mark.parametrize("bad", [None, "registry-credential", "Bearer opaque", "a.b.c", "a" * 1025, {}, ""])
 def test_registry_invalid_page_is_unavailable_and_never_cached_or_checkpointed(bad):
     from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts

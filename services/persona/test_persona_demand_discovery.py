@@ -1022,6 +1022,55 @@ def test_restart_discovery_covers_both_owner_windows_and_matches_only_at_tail(mo
     assert len(world.tickets.list_research_tickets()) == 2
 
 
+def test_restart_scoring_failure_replays_only_the_unscored_window(monkeypatch, tmp_path):
+    from unittest.mock import patch
+    from services.control_plane.persona.persona_strategy_discovery import PersonaStrategyDiscoveryService
+    from services.persona.test_pool_autonomy_cycle import FakeRegistry, reg_entry
+
+    world = World(tmp_path, [], live_member=True)
+    for owner in ("SEED", "SPEC"):
+        monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_MAX_PAGES", "1")
+        monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_PAGE_SIZE", "1")
+    registry = FakeRegistry([reg_entry(0), reg_entry(1)])
+    registry.entries[0]["metadata"]["strategy_spec"]["data_dependencies"] = [{"ref": "news"}]
+    registry.entries[1].update(_registry_view("spec-1", "reg-00001", "momentum")["entry"])
+    requests = []
+
+    def page(cursor, size):
+        requests.append(cursor)
+        if cursor is None:
+            return {"items": [], "next_page_token": "s1"}
+        return {"items": [seed("seed-tail").to_dict()], "next_page_token": None}
+
+    def run():
+        return _restart_discovery(monkeypatch, tmp_path, world, registry, page)
+
+    first = run()
+    assert first["matched"] == 0 and first["read_resume"]["seed"] == "s1"
+    assert first["read_resume"]["spec"] == "reg-00000"
+    with patch.object(PersonaStrategyDiscoveryService, "_rank_candidates",
+                      side_effect=ValueError("private-scoring-message")) as rank:
+        failed = run()
+        rank.assert_called_once()
+    assert failed["reason"] == "discovery_unavailable:ValueError"
+    assert failed.get("read_resume") == first["read_resume"] and failed["partial"]
+    assert failed["matched"] == failed["candidates_considered"] == 0 and not failed.get("match_requests")
+    assert "private-scoring-message" not in world.demands.path.read_text()
+    assert not only_demand(world)["discovery"]["actions"] and not world.tickets.list_research_tickets()
+
+    recovered = run()
+    assert recovered["matched"] == 2 and "read_resume" not in recovered
+    assert requests == [None, "s1", "s1"]
+    assert [q.get("page_token") for _, q in registry.requests] == [None, "reg-00000", "reg-00000"]
+    actions = only_demand(world)["discovery"]["actions"]
+    assert {a["matched_object_id"] for a in actions} == {"seed-tail", "spec-1"}
+    assert run()["read_resume"] == first["read_resume"]
+    assert run()["matched"] == 2
+    assert only_demand(world)["discovery"]["actions"] == actions
+    assert len(world.tickets.list_research_tickets()) == 2
+    assert world.http.count(("POST", "research", "/api/research/tickets")) == 2
+
+
 def test_restart_empty_partial_seed_windows_never_backfill_until_full_head(monkeypatch, tmp_path):
     from services.persona.test_pool_autonomy_cycle import FakeRegistry
     world = World(tmp_path, [], live_member=True)
