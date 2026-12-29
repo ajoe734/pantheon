@@ -4900,10 +4900,11 @@ class CollectorBundleAdapter:
                 and any(_is_component_run_id_candidate(b.run_id) for b in verified)
                 and all(b.cursor in acknowledged_only_keys for b in verified)
                 and next_cursor == verified[-1].cursor != cursor
-                and not queue_damaged and not symbol_list_degraded and not hold.damaged_run_caches):
+                and not symbol_list_degraded and not hold.damaged_run_caches):
             # The read deadline cut the pull behind a verified prefix that stores nothing (refused for
             # capacity, or already stored). Failing it would read the same prefix on every retry and
             # never reach the bundles behind it. The cursor stops before the first unverified bundle.
+            # A damaged queue stays degraded; a passed bundle has no receipt, so it is still found.
             no_new_data = True
             observed = {**observed, "continuation_pending": True, "reasons": (
                 *observed["reasons"], "collector_volume_components_deadline_continuation")}

@@ -3842,3 +3842,31 @@ def test_a_delivery_that_fails_before_its_acknowledgement_frees_the_store_lock(t
         gc.enable()
 
     assert retry.run.raw_count == 4 and _stored(root) == _expected("2330")
+
+
+# ---- a damaged replay queue must not hold back a verified prefix -----------------------------------
+
+
+def test_a_damaged_queue_does_not_hold_back_a_verified_prefix(tmp_path, monkeypatch):
+    world, transport, last = _ordered_backlog_world(tmp_path, monkeypatch, cost=0.041)
+    queue = world.raw_root / f"volume-components-deferred-{collector_bundle._slug(world.connector_id)}.json"
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    damaged = '{"cursors": "not-a-list"}'
+    queue.write_text(damaged, encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 300_000)
+        for _ in range(8):
+            done = world.run_tick()
+            if str(done.watermark and done.watermark.value).endswith(last):
+                break
+        reasons = world.fetch_state()["collector_outcome"]["observed"]["reasons"]
+
+    assert done.watermark.value.endswith(last), (done.watermark.value, reasons)
+    assert done.run.raw_count == 4, done.run.raw_count  # the bundle behind the refused prefix
+    assert "collector_volume_components_queue_damaged:1" in reasons, reasons
+    assert queue.read_text(encoding="utf-8") == damaged
+
+    # Nothing passed over is lost: with room again a bundle without a receipt is delivered.
+    transport.cost = 0
+    assert world.run_tick().run.raw_count > 0
+    assert queue.read_text(encoding="utf-8") == damaged
