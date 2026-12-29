@@ -20,6 +20,9 @@ from .connectors.base import SourceConnector, SourceRecord
 
 logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
+# Entries of ``keyed_receipts`` kept per run (the run receipt persists them); the rest are counted by status only.
+KEYED_RECEIPTS_MAX = 32
+_KEYED_PROVEN = ("written", "unchanged")
 
 
 # SOURCE-MARKET-STORE-BACKFILL-AND-CLEANUP-20261118-R2: two named settings, both default to today's behaviour.
@@ -283,6 +286,23 @@ class MarketDataStorageManifest:
     skipped_unchanged_fundamentals_count: int = 0
     # Keyed partitions of this run refused by their section 6A day budget (dual mode: the run files were written).
     keyed_rejections: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    # What the keyed writer answered for this run, per dataset and partition (see ``_write_keyed``). Only
+    # ``written`` and ``unchanged`` entries prove that rows are stored; no entry proves nothing.
+    keyed_receipts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+
+    def _keyed_receipts_dict(self) -> dict[str, Any]:
+        if not self.keyed_receipts:
+            return {}
+        # Failures first, then the newest partitions, so the bound never hides a failure behind successes.
+        ordered = sorted(self.keyed_receipts, key=lambda r: str(r.get("partition") or ""), reverse=True)
+        ordered.sort(key=lambda r: r["status"] in _KEYED_PROVEN)
+        omitted: dict[str, int] = {}
+        for entry in ordered[KEYED_RECEIPTS_MAX:]:
+            omitted[entry["status"]] = omitted.get(entry["status"], 0) + 1
+        out: dict[str, Any] = {"keyed_receipts": [dict(r) for r in ordered[:KEYED_RECEIPTS_MAX]]}
+        if omitted:
+            out["keyed_receipts_omitted"] = omitted
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         unchanged = {"unchanged_company_profile_venues": list(self.unchanged_company_profile_venues)} \
@@ -292,6 +312,7 @@ class MarketDataStorageManifest:
         refused = {"keyed_rejections": [dict(r) for r in self.keyed_rejections]} if self.keyed_rejections else {}
         return {
             **refused,  # top level: a receipt compacts the ref lists and replaces no other key
+            **self._keyed_receipts_dict(),
             "schema_version": self.schema_version,
             "ingest_run_id": self.ingest_run_id,
             "created_at": self.created_at,
@@ -314,11 +335,21 @@ def _compact_keyed_record(record: SourceRecord, dataset: str) -> dict[str, Any]:
     """Record shape of the keyed store = the normalized run-file shape, minus what the run-file tree
     already holds per run: ``content_ref`` (a per-run raw pointer) and metadata entries that repeat
     the same value inside ``normalized_row``. Readers read ``metadata.normalized_row`` and fall back to
-    the row for ``available_time`` / ``ingest_time``, so values are unchanged."""
+    the row for ``available_time`` / ``ingest_time``, so values are unchanged.
+
+    ``taifex_ssf_contracts`` also drops two copies of ``normalized_row`` when they are exactly restorable from it:
+    ``body`` = ``json.dumps(normalized_row, ensure_ascii=False, sort_keys=True)`` and ``raw_row`` =
+    ``{"margin": normalized_row["raw_margin_row"], "market": normalized_row["raw_market_row"]}``."""
     meta = dict(record.metadata)
     nrow = meta.get("normalized_row")
     if isinstance(nrow, Mapping):
         meta = {k: v for k, v in meta.items() if k == "normalized_row" or k not in nrow or nrow[k] != v}
+        if dataset == "taifex_ssf_contracts":
+            if meta.get("body") == json.dumps(dict(nrow), ensure_ascii=False, sort_keys=True):
+                del meta["body"]
+            raw = {"margin": nrow.get("raw_margin_row") or {}, "market": nrow.get("raw_market_row") or {}}
+            if meta.get("raw_row") == raw:
+                del meta["raw_row"]
     return {"source_id": record.source_id, "connector_id": record.connector_id, "dataset": dataset, "metadata": meta}
 
 
@@ -882,16 +913,23 @@ class MarketDataStorageWriter:
         ingest_run_id: str,
         fail_closed: bool = False,
         rejections: list[dict[str, Any]] | None = None,
+        receipts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Write one declared 6A dataset through the keyed partition writer. In dual mode a failure is
         recorded in ``keyed_errors`` and does not fail the run; in keyed_only or fail_closed mode it raises.
-        A day budget refusal that does not raise is also appended to ``rejections`` (this run's readback)."""
+        A day budget refusal that does not raise is also appended to ``rejections`` (this run's readback).
+
+        ``receipts`` gets one entry per partition the writer answered for, with status ``written`` or ``unchanged``
+        (``stored_row_count`` = rows of the committed partition, ``run_key_count`` = distinct keys of this call in
+        it) or ``preserved`` (stored under another key version, this call's rows are not in it). Rows without a key
+        give one ``no_key`` entry; a failure gives one ``refused`` or ``error`` entry."""
         from .daily_bars_store import DailyBudgetError, keyed_dataset_store
 
         store = keyed_dataset_store(self.root, dataset)
         if store is None:
             return None
         rows = [_compact_keyed_record(r, dataset) for r in dataset_records]
+        identity = {"dataset": dataset, "ingest_run_id": ingest_run_id}
         try:
             out = store.write_records(rows, ingest_run_id=ingest_run_id)
         except Exception as exc:  # noqa: BLE001
@@ -900,10 +938,30 @@ class MarketDataStorageWriter:
             self.keyed_errors[dataset] = f"{type(exc).__name__}: {exc}"[:300]
             if rejections is not None and isinstance(exc, DailyBudgetError):
                 rejections.append(exc.rejection())
+            if receipts is not None:
+                refused = isinstance(exc, DailyBudgetError)
+                receipts.append({**identity, "status": "refused" if refused else "error",
+                                 "partition": exc.partition if refused else None,
+                                 **({} if refused else {"run_date": run_date, "error": self.keyed_errors[dataset]})})
             return None
         self.keyed_counters["partitions_written"] += len(out["partitions_written"])
         self.keyed_counters["partitions_unchanged"] += len(out["partitions_unchanged"])
         self.keyed_counters["rejected_no_key"] += out["rejected_no_key"]
+        if receipts is not None:
+            keys: dict[str, set[tuple[str, ...]]] = {}
+            for keyed in filter(None, map(store.key_of, rows)):
+                keys.setdefault(keyed[1], set()).add(keyed[0])
+            for status in (*_KEYED_PROVEN, "preserved"):
+                for partition in out[f"partitions_{status}"]:
+                    entry = {**identity, "status": status, "partition": partition}
+                    if status in _KEYED_PROVEN:
+                        ref = out["partition_refs"][partition]
+                        entry.update(uri=ref["uri"], generation=ref["generation"], content_digest=ref["content_digest"],
+                                     stored_row_count=ref["row_count"], run_key_count=len(keys.get(partition, ())))
+                    receipts.append(entry)
+            if out["rejected_no_key"]:
+                receipts.append({**identity, "status": "no_key", "partition": None,
+                                 "record_count": out["rejected_no_key"]})
         return out
 
     def _dual_write_daily_bars(self, grouped, *, result: Any, connector: SourceConnector) -> None:
@@ -1030,6 +1088,7 @@ class MarketDataStorageWriter:
             normalized_refs: list[dict[str, Any]] = []
             feature_refs: list[dict[str, Any]] = []
             keyed_rejections: list[dict[str, Any]] = []
+            keyed_receipts: list[dict[str, Any]] = []
             source = _slug(connector.connector_id)
             has_corporate_action = any(
                 _slug(dataset) in CORPORATE_ACTION_RUN_FILE_DATASETS for dataset, _ in grouped
@@ -1056,6 +1115,7 @@ class MarketDataStorageWriter:
                     all_records = [rec for _, _, recs in date_groups for rec in recs]
                     out = self._write_keyed(
                         dataset_slug, "", all_records, ingest_run_id=result.run.ingest_run_id, fail_closed=True,
+                        receipts=keyed_receipts,
                     )
                     part_refs = (out or {}).get("partition_refs") or {}
                     for dataset, run_date, dataset_records in date_groups:
@@ -1084,7 +1144,7 @@ class MarketDataStorageWriter:
 
                 if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
                     self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id,
-                                      rejections=keyed_rejections)
+                                      rejections=keyed_rejections, receipts=keyed_receipts)
                     if keyed_mode == "keyed_only":
                         continue  # the keyed store is the only store of this dataset
                 raw_policy = _raw_storage_policy(dataset_records, connector, dataset)
@@ -1196,6 +1256,7 @@ class MarketDataStorageWriter:
             unchanged_company_profile_venues=unchanged_venues,
             skipped_unchanged_fundamentals_count=skipped_fundamentals,
             keyed_rejections=tuple(keyed_rejections),
+            keyed_receipts=tuple(keyed_receipts),
         )
 
 
