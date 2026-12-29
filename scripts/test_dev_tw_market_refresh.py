@@ -874,7 +874,8 @@ def _stub_state_with_ssf_evidence(state: dict) -> dict:
         state[records_key] = readback["connectors"]
         refs = {r["ingest_run_id"]: r["storage_refs"] for r in derived if "storage_refs" in r}
         given = state.get(receipts_key) or derived
-        state[receipts_key] = [{"status": "completed", **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})} for r in given]
+        counts = {r["ingest_run_id"]: r["normalized_count"] for r in derived}
+        state[receipts_key] = [{"status": "completed", "normalized_count": counts.get(r.get("ingest_run_id")), **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})} for r in given]
     return state
 
 
@@ -1413,6 +1414,13 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
             day = str(nrow.get("date") or meta.get("date") or provenance.get("trade_date")
                       or next(iter(re.findall(r"\d{4}-\d{2}-\d{2}$", str(record.get("source_id") or ""))), "")
                       or meta.get("available_time") or latest.get("source_timestamp") or "")[:10]
+            fetched = str(meta.get("available_time") or "")
+            if (not (nrow.get("date") or meta.get("date") or provenance.get("trade_date"))
+                    and item.get("connector_id") == "tw-official-twse-margin-balances" and fetched.endswith("Z")):
+                from services.source_ingestion.chip_publication_schedule import latest_published_chip_session
+
+                day = latest_published_chip_session(
+                    item["connector_id"], datetime.fromisoformat(fetched.replace("Z", "+00:00"))).isoformat()
             receipt.update(status="completed", typed_failure=None,
                            storage_refs=_storage_refs(meta.get("dataset"), run_id, count, day))
             freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
