@@ -27,7 +27,7 @@ from functools import lru_cache
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from services.capital.risk_policy import drawdown_ladder_step
+from services.capital.risk_policy import LADDER_REDUCE_ONLY, drawdown_ladder_step
 
 _LOG = logging.getLogger(__name__)
 SCHEMA_VERSION = "pool_risk_snapshot.v1"
@@ -287,8 +287,13 @@ def _stdev(values: Sequence[float]) -> float:
 
 
 def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None,
-             budget_full: Optional[float] = None) -> list[dict[str, Any]]:
-    """Recompute every history dependent field from the retained series (deterministic)."""
+             budget_full: Optional[float] = None, unseen_from: Optional[str] = None) -> list[dict[str, Any]]:
+    """Recompute every history dependent field from the retained series (deterministic).
+
+    ``unseen_from`` is the day of an account read nothing retained measures: no peak from then on is
+    bounded. An unproven reading leaves every later ladder state unproven, and the peak too once a
+    policy version change may or may not have reset it.
+    """
     holidays = holidays or set()
     rows.sort(key=lambda r: r["as_of"])
     returns = _returns(rows, holidays)
@@ -296,6 +301,9 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
     peak = None
     proven_high = 0.0  # highest initial cash or equity a proven row shows
     refused_high = 0.0  # highest unproven peak bound that may be a read the ledger refused
+    doubted = unbounded = False
+    if unseen_from and len(rows) >= RETENTION_TRADING_DAYS and rows[0]["as_of"] > unseen_from:
+        unseen_from = None  # retention dropped that day, and a full replay drops it too
     for index, row in enumerate(rows):
         nulls = dict(row.get("nulls_base") or {})
         equity = row.get("equity")
@@ -303,6 +311,8 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
             equity = None
             nulls["equity"] = "equity_not_positive"
         ladder_known = False
+        unverified = bool(row.get("measurement_unverified"))
+        unbounded = unbounded or bool(unseen_from and row["as_of"] >= unseen_from)
         if equity is not None:
             ref = row.get("policy_ref") if isinstance(row.get("policy_ref"), Mapping) else {}
             policy_key = (f"{ref.get('risk_policy_id')}@{ref.get('risk_policy_version')}"
@@ -310,6 +320,11 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
             warn, risk_off = row.get("drawdown_warn_limit"), row.get("drawdown_limit")
             thresholds = (warn, risk_off) if (warn and risk_off and 0.0 < warn < risk_off < 1.0) else None
             seed = row.get("initial_cash") if row.get("initial_cash") else None
+            prior = ladder or {}
+            if prior.get("policy_key") and policy_key and prior["policy_key"] != policy_key and (
+                (doubted and equity < prior["peak"]) or (unverified and prior["state"] == LADDER_REDUCE_ONLY)
+            ):  # only a reduce_only ladder resets its peak here, and whether it was one is not proven
+                unbounded = True
             high = _finite(row.get("_peak_equity_candidate"))
             if high is not None and high > equity:  # an unproven higher reading still bounds later drawdown
                 ladder, _ = drawdown_ladder_step(ladder, equity=high, thresholds=thresholds, policy_key=policy_key,
@@ -320,13 +335,15 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
             peak = ladder["peak"]
             proven_high = max(proven_high, _finite(seed) or 0.0, 0.0 if row.get("measurement_unverified") else equity)
             refused_high = max(refused_high, _finite(row.get(_REFUSED_PEAK)) or 0.0)
-        row["peak_equity"] = peak if equity is not None else None
+        doubted = doubted or unverified
+        ladder_known = ladder_known and not doubted and not unbounded
+        row["peak_equity"] = peak if equity is not None and not unbounded else None
         if equity is None or peak is None:
             row["drawdown_pct"] = None
             nulls["drawdown_pct"] = nulls.get("equity", "equity_missing")
-        elif row.get("measurement_unverified"):
+        elif unverified or unbounded:
             row["drawdown_pct"] = None
-            nulls["drawdown_pct"] = row["measurement_unverified"]
+            nulls["drawdown_pct"] = row.get("measurement_unverified") or MEASUREMENT_UNVERIFIED
             ladder_known = False
         elif proven_high < peak <= refused_high:
             # Only unproven readings reach this peak, and the amount is one the journal also read: a
@@ -380,7 +397,8 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
             row["ladder_state"] = ladder["state"]
         else:
             row["ladder_state"] = None
-            nulls["ladder_state"] = (nulls.get("equity") or "policy_drawdown_ladder_missing")
+            nulls["ladder_state"] = nulls.get("equity") or (
+                MEASUREMENT_UNVERIFIED if doubted or unbounded else "policy_drawdown_ladder_missing")
         row["breaches"] = None
         nulls["breaches"] = "no_rejections_retained"
         row["nulls"] = nulls
@@ -1143,6 +1161,8 @@ PRECLOSE_READS_KEY = "_pool_risk_preclose_reads"  # latest account read per day 
 PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
 _MAX_PRECLOSE_READ_DAYS = 64
 UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refused for its counters (64 days)
+UNSEEN_READ_KEY = "_pool_risk_unseen_read_day"  # day of a pre-upgrade account read the inventory cannot see
+HEARTBEAT_SEEN_KEY = "_pool_risk_heartbeat_seen"  # last heartbeat this writer folded (its reads are journaled)
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
 _PRECLOSE_REFUSAL = "_preclose_refusal"  # row refused for a pre-close read; judged again on every pass
@@ -3269,6 +3289,33 @@ def _refuse_unbounded_rows(current: Mapping[str, Any], rows: Sequence[dict[str, 
     return changed
 
 
+def _unseen_heartbeat_day(current: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Day of the summary's last heartbeat when it may have carried an account read nothing retains.
+
+    Heartbeats are outside the inventory unless they carry policy. The paper runtime release that stamps
+    ``state_digest`` on its snapshots sends account facts only in snapshots, so once one precedes the
+    heartbeat the heartbeat carried none. Heartbeats this writer folded are journaled already.
+    """
+    beat_id, beat_at = current.get("last_heartbeat_event_id"), current.get("last_heartbeat_at")
+    day = _taipei_date(beat_at)
+    if day is None or beat_id == current.get(HEARTBEAT_SEEN_KEY):
+        return None
+    cur_binding = _current_runtime_binding_id(current)
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        if ev.get("event_id") == beat_id:
+            return None
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        if (
+            ev.get("event_type") == "runtime_state_snapshot" and meta.get("state_digest")
+            and str(ev.get("binding_id") or meta.get("runtime_binding_id") or "") == str(cur_binding or "")
+            and _ts_compare(ev.get("created_at"), beat_at) in (-1, 0)
+        ):
+            return None
+    return day.isoformat()
+
+
 def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
     if not isinstance(facts, Mapping):
         return None
@@ -3737,7 +3784,8 @@ def _reconcile_rows_from_events(
                 holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
                 pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
                 others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
-                finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+                finalize(pool_rows, holidays=holidays, budget_full=_budget_full(),
+                         unseen_from=current.get(UNSEEN_READ_KEY))
                 current[ROWS_KEY] = others + pool_rows
                 changed = True
         cur_binding = _current_runtime_binding_id(current)
@@ -3986,7 +4034,8 @@ def _reconcile_rows_from_events(
         if rows_changed or holidays_changed:
             pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
             others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
-            finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+            finalize(pool_rows, holidays=holidays, budget_full=_budget_full(),
+                     unseen_from=current.get(UNSEEN_READ_KEY))
             current[ROWS_KEY] = others + pool_rows
             changed = True
     else:
@@ -4129,7 +4178,8 @@ def _reconcile_rows_from_events(
     if refused:
         pool_rows = [r for r in judged_rows if str(r.get("pool_id") or "").strip() == pool_str]
         others = [r for r in judged_rows if str(r.get("pool_id") or "").strip() != pool_str]
-        finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+        finalize(pool_rows, holidays=holidays, budget_full=_budget_full(),
+                 unseen_from=current.get(UNSEEN_READ_KEY))
         current[ROWS_KEY] = others + pool_rows
         changed = True
 
@@ -4344,6 +4394,15 @@ def record_replayed_ladder_events(
     )
     if verified_complete and _journal_replayed_reads(current, pool_str, replay_events):
         reconciled = True
+    unseen = _unseen_heartbeat_day(current, events) if verified_complete else None
+    if unseen is not None and unseen < str(current.get(UNSEEN_READ_KEY) or "9999-12-31"):
+        current[UNSEEN_READ_KEY] = unseen
+        rows = [dict(r) for r in current.get(ROWS_KEY) or []]
+        pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
+        finalize(pool_rows, holidays={date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []},
+                 budget_full=_budget_full(), unseen_from=unseen)
+        current[ROWS_KEY] = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str] + pool_rows
+        reconciled = True
     return preserved or ev_changed or reconciled
 
 
@@ -4384,7 +4443,8 @@ def _journal_replayed_reads(current: dict[str, Any], pool_str: str, events: Sequ
     rows, _ = _prune_unvalued(rows, pool_str)
     pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
     others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
-    finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+    finalize(pool_rows, holidays=holidays, budget_full=_budget_full(),
+             unseen_from=current.get(UNSEEN_READ_KEY))
     current[ROWS_KEY] = others + pool_rows
     return True
 
@@ -5974,6 +6034,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     out_of_order = account_is_event = not_equity = False
     event_order: list[Any] = []
     event_acc: Optional[dict[str, Any]] = None
+    if event_type == "heartbeat":
+        current[HEARTBEAT_SEEN_KEY] = event.get("event_id")
     if event_type in ("runtime_state_snapshot", "heartbeat"):
         raw_account = metadata.get("account_facts")
         if isinstance(raw_account, Mapping):
@@ -6722,7 +6784,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     rows = enforce_retention(rows)
     pool_rows = [r for r in rows if r["pool_id"] == str(pool_id)]
     others = [r for r in rows if r["pool_id"] != str(pool_id)]
-    finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+    finalize(pool_rows, holidays=holidays, budget_full=_budget_full(),
+             unseen_from=current.get(UNSEEN_READ_KEY))
     _emit_ladder_transitions(current, pool_rows, pool_id=str(pool_id))
     current[ROWS_KEY] = others + pool_rows
     _prune_policy_history(current, pool_rows)
@@ -7015,6 +7078,8 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         PRECLOSE_READS_KEY,
         PRECLOSE_CONFIRMED_KEY,
         UNBOUNDED_READS_KEY,
+        UNSEEN_READ_KEY,
+        HEARTBEAT_SEEN_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
@@ -7042,7 +7107,8 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
                     masked_any = True
         if masked_any:
             holidays = {date.fromisoformat(d) for d in summary.get(HOLIDAYS_KEY) or []}
-            finalize(masked_rows, holidays=holidays, budget_full=_budget_full())
+            finalize(masked_rows, holidays=holidays, budget_full=_budget_full(),
+                     unseen_from=summary.get(UNSEEN_READ_KEY))
             display_rows = masked_rows
     tail = list(display_rows)[-OBSERVATION_ROWS:]
     out["pool_risk_snapshots"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in tail]

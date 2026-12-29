@@ -3648,8 +3648,21 @@ def test_round5_finding3_late_policy_recomputes_affected_derived_rows(tmp_path, 
     assert v_rows[days[3].isoformat()]["drawdown_limit"] == 0.05
 
 
+def _current_release(monkeypatch, *builders):
+    """Stamp snapshots as the paper runtime release that sends account facts only in snapshots does."""
+    for name in builders:
+        def stamped(*args, _build=globals()[name], **kwargs):
+            event = _build(*args, **kwargs)
+            if event["event_type"] == "runtime_state_snapshot":
+                event["metadata"]["state_digest"] = event["event_id"]
+            return event
+
+        monkeypatch.setitem(globals(), name, stamped)
+
+
 def test_round5_finding4_heartbeat_carry_forward_and_stale_unavail_unified(tmp_path, monkeypatch):
     """Codex R5 Finding 4: carry-forward heartbeat != same-day resolved; 04Z _unavail cleared by 06Z resolved."""
+    _current_release(monkeypatch, "_ladder_event")
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -4228,8 +4241,9 @@ def test_round6_finding4_verified_replay_clears_transient_quarantine_keeps_real_
 
 
 @pytest.mark.parametrize("fill_count", [0, 1])
-def test_round6_finding5_late_resolved_before_later_failure_recomputes_gap_day(tmp_path, fill_count):
+def test_round6_finding5_late_resolved_before_later_failure_recomputes_gap_day(tmp_path, fill_count, monkeypatch):
     """Codex R6 Finding 5: 12/09 04Z missing delivered last beats 12/09 07Z failure and clears 12/10."""
+    _current_release(monkeypatch, "_ladder_event")
     days = _trading_days_from(date(2026, 12, 8), 4)
     rt = "rt-3252fa75"
     start_at = f"{days[0].isoformat()}T00:00:00Z"
@@ -5569,10 +5583,9 @@ def test_round9_finding2e_flat_heartbeat_without_policy_after_nonflat_resolved(t
     assert up_served["pool_risk_snapshots"][0]["drawdown_limit"] == 0.05
     assert fresh_served["pool_risk_snapshots"][0].get("policy_unavailable") is None
     assert up_served["pool_risk_snapshots"][0].get("policy_unavailable") is None
-    _r9_assert_parity(
-        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
-        expected_verdict="passed", expected_code=0,
-    )
+    # The b9495a9d summary cannot tell the 08Z account read from one of held positions, so it is refused.
+    assert [r["drawdown_utilisation"] for r in up_served["pool_risk_snapshots"]] == [None] * len(days)
+    _r30_assert_refused(monkeypatch, fresh_served, up_served, days[-1])
 
 
 @pytest.mark.parametrize("order", ["07_then_04", "04_then_07", "07_then_06"])
@@ -6572,13 +6585,14 @@ def test_round12_upgrade_keeps_account_facts_outside_event_inventory(tmp_path, c
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     # With later snapshots the ledger book no longer times the d0 read: values stay, health is refused.
-    for row in upgraded["pool_risk_snapshots"][:2]:
-        expected = None if trailing_snapshots else utilisation
+    # The d1 heartbeat is the summary's last and outside the inventory: d1 and every later day are refused.
+    for i, row in enumerate(upgraded["pool_risk_snapshots"][:2]):
+        expected = None if trailing_snapshots or i else utilisation
         assert (row["equity"], row["cash"], row["drawdown_utilisation"]) == (cash, cash, expected)
     if trailing_snapshots:
-        _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days[:2])
+        _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days)
     else:
-        assert upgraded["pool_observations"] == fresh["pool_observations"]
+        _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days[1:2])
         assert upgraded["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
 
     if not trailing_snapshots:  # ACCOUNT_KEY must still hold the newer book for the next heartbeat
@@ -6601,7 +6615,7 @@ def test_round12_newer_ledger_book_outside_inventory_wins_over_equal_older_value
     fresh = _r12_fresh(tmp_path, seq, rt)
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     assert upgraded["pool_risk_snapshots"][0]["cash"] == 100000.0
-    assert upgraded["pool_observations"] == fresh["pool_observations"]
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]])
 
 
 @pytest.mark.parametrize("first_day_kind", ["resolved_05", "missing_limits"])
@@ -6666,7 +6680,7 @@ def test_round13_equal_value_elsewhere_in_inventory_never_authorises_overwrite(
     # Later snapshots moved the ledger book on, so the account-only read on d0 has no timed evidence.
     assert _r13_measurements(upgraded)[0] == (days[0].isoformat(), expected_first, expected_first, None)
     assert _r13_measurements(fresh)[0][3] == expected_utilisation
-    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]])
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days)
 
 
 @pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1), (2, 0, 1), (2, 1, 0), (1, 0, 2), (1, 2, 0)])
@@ -6705,15 +6719,16 @@ def test_round14_late_older_read_gives_way_and_later_account_update_survives(tmp
     # An account-only write leaves only an unexplained revision: refused. A late older read is restored.
     expected = (100000.0, None) if trailing_account_only else (93500.0, 1.3)
     assert _r13_measurements(upgraded)[0][2:] == expected
-    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]] if trailing_account_only else [])
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days if trailing_account_only else [])
 
 
 _R14_REFUSED_D1 = frozenset({"0231", "0312", "0321", "1023", "1032", "1203", "2031", "2103"})
 
 
 @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
-def test_round14_account_read_later_never_backfills_an_earlier_day(tmp_path, order):
+def test_round14_account_read_later_never_backfills_an_earlier_day(tmp_path, order, monkeypatch):
     """R14 finding 2: a plain heartbeat on d1 must not copy the account observed on d2 back to d1."""
+    _current_release(monkeypatch, "_r12_idle")
     days = _trading_days_from(date(2026, 12, 8), 3)
     name = "".join(map(str, order))
     rt = f"rt-r14f2-{name}"
@@ -6800,7 +6815,7 @@ def test_round15_account_only_peak_survives_and_its_day_is_refused(tmp_path, sna
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     assert upgraded["pool_risk_snapshots"][0]["equity"] == 110000.0
-    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]])
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days)
 
     store = RuntimeSummaryProjectionStore(path=str(path))  # restart, then the next idle day
     store.project_event(_r11_plain_hb(rt, days[-1] + timedelta(days=1), "06", f"{rt}-next"))
@@ -6809,7 +6824,7 @@ def test_round15_account_only_peak_survives_and_its_day_is_refused(tmp_path, sna
     assert served["pool_risk_snapshots"][-1]["cash"] == last_equity
 
 
-def test_round15_unproven_account_is_refused_until_a_new_account_read(tmp_path):
+def test_round15_unproven_account_keeps_every_later_peak_refused(tmp_path):
     days = _trading_days_from(date(2026, 12, 8), 3)
     rt = "rt-r15f2-account"
     seq = [_r12_idle(rt, 0, days[0]), _r12_account_only_heartbeat(rt, days[0], "07", 93500.0)]
@@ -6820,7 +6835,7 @@ def test_round15_unproven_account_is_refused_until_a_new_account_read(tmp_path):
     store.project_event(_r12_idle(rt, 2, days[2]))
     served = store.get(rt, tenant_id="tenant-dev")["pool_risk_snapshots"]
     store.close()
-    assert [r["drawdown_utilisation"] for r in served] == [None, 0.0, 0.0]
+    assert [r["drawdown_utilisation"] for r in served] == [None, None, None]
     assert [r["equity"] for r in served] == [93500.0, 100000.0, 100000.0]
 
 
@@ -6831,7 +6846,8 @@ _R15_REFUSED_D2 = frozenset({"ACHB", "AHBC", "AHCB", "BACH", "BAHC", "BCAH", "CA
 
 
 @pytest.mark.parametrize("order", list(itertools.permutations("ABCH")))
-def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order):
+def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order, monkeypatch):
+    _current_release(monkeypatch, "_r12_idle")
     days = _trading_days_from(date(2026, 12, 8), 4)
     name = "".join(order)
     rt = f"rt-r15f3-{name}"
@@ -6921,7 +6937,7 @@ def test_round16_preclose_read_and_event_count_never_authorise_overwrite(tmp_pat
     values = [odd, *[base] * 19]
     _r16_assert_served(_r12_fresh(tmp_path, seq, rt), days, values)
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    _r16_assert_served(upgraded, days, values, refused=[0])
+    _r16_assert_served(upgraded, days, values, refused=range(20))
 
 
 @pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
@@ -6958,11 +6974,11 @@ def test_round16_late_event_never_lifts_an_unproven_refusal(tmp_path, odd, base)
     values = [odd, odd, *[base] * 18]
     _r16_assert_served(_r12_fresh(tmp_path, [*seq, late], rt), days, values)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    _r16_assert_served(upgraded, days, values, refused=[0, 1])
+    _r16_assert_served(upgraded, days, values, refused=range(20))
     for _ in range(2):  # the late event, then its redelivery after a restart
         store = RuntimeSummaryProjectionStore(path=str(path))
         store.project_event(copy.deepcopy(late))
-        _r16_assert_served(store.get(rt, tenant_id="tenant-dev"), days, values, refused=[0, 1])
+        _r16_assert_served(store.get(rt, tenant_id="tenant-dev"), days, values, refused=range(20))
         store.close()
 
 
@@ -8262,7 +8278,8 @@ _R30_REFUSED_ORDERS = {
 
 
 def _r31_values(row):
-    return tuple(row.get(k) for k in ("as_of", "equity", "cash", "peak_equity", "drawdown_pct", "drawdown_utilisation"))
+    return tuple(row.get(k) for k in ("as_of", "equity", "cash", "peak_equity", "drawdown_pct", "drawdown_utilisation",
+                                      "ladder_state"))
 
 
 def _r31_assert_known_values_match(fresh, served):
@@ -8272,7 +8289,9 @@ def _r31_assert_known_values_match(fresh, served):
     for row in served["pool_risk_snapshots"]:
         assert row.get("policy_ref") == want[row["as_of"]].get("policy_ref"), row["as_of"]
         if row["drawdown_pct"] is not None:
-            assert _r31_values(row) == _r31_values(want[row["as_of"]])
+            assert _r31_values(row)[:-1] == _r31_values(want[row["as_of"]])[:-1], row["as_of"]
+        if row["ladder_state"] is not None:
+            assert row["ladder_state"] == want[row["as_of"]]["ladder_state"], row["as_of"]
 
 
 _R31_RECIPES: list[tuple] = []
@@ -8359,12 +8378,13 @@ def _r31_twin(seq):
 def _r31_parity_or_proven_ambiguity(seq, fresh, served):
     """Whether ``served`` equals replay. Otherwise it may only refuse, and only where a twin history exists."""
     _r31_assert_known_values_match(fresh, served)
-    if [_r31_values(r) for r in served["pool_risk_snapshots"]] == [_r31_values(r) for r in fresh["pool_risk_snapshots"]]:
+    values = [[_r31_values(r)[:-1] for r in s["pool_risk_snapshots"]] for s in (served, fresh)]
+    if values[0] == values[1]:
         return True
     amounts = {e["metadata"]["account_facts"]["cash"] for e in seq
                if "cash" in (e["metadata"].get("account_facts") or {})}
     for row, truth in zip(served["pool_risk_snapshots"], fresh["pool_risk_snapshots"]):
-        if _r31_values(row) != _r31_values(truth):
+        if _r31_values(row)[:-1] != _r31_values(truth)[:-1]:
             assert row["drawdown_pct"] is None and row["cash"] in amounts, row["as_of"]
     assert _r31_twin(seq) is not None, "refused a history that no unseen read can imitate"
     return False
@@ -8584,3 +8604,77 @@ def test_round30_upgrade_never_reports_a_known_value_unlike_replay(tmp_path, see
     _r31_assert_known_values_match(fresh, upgraded)
     health = _r15_health(upgraded)
     assert health["status"] == "unknown" or health == _r15_health(fresh)
+
+
+def _r32_case(rt, name):
+    """R32 reproductions: ``(sequence, day count, events to redeliver)``."""
+    count = {"non_equity_held": 20, "non_equity_flat_zero": 20, "lost_peak": 21, "lost_peak_left_window": 22,
+             "doubted_ladder": 20, "doubted_ladder_new_version": 22}[name]
+    days = _trading_days_from(date(2026, 12, 8), count)
+    d0 = _r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10)
+    tail = _r23_tail(rt, days, 2, 4)
+    for event in tail:
+        if "fill_count" in (event["metadata"].get("performance_telemetry") or {}):
+            event["metadata"]["performance_telemetry"]["fill_count"] = 4
+    if name.startswith("non_equity"):
+        held = name == "non_equity_held"
+        snap = _r23_read(rt, days[1], "07", 96000.0, "s", 2, 12)
+        only = _r30_account_only(rt, 9, "08", 46000.0 if held else 0.0, 3, 13)
+        only["metadata"]["account_facts"].update(positions=_R27_HELD if held else [], realized_pnl=-4000.0)
+        return [d0, snap, only, *tail], count, [snap]
+    if name.startswith("lost_peak"):
+        only = _r30_account_only(rt, 9, "08", 150000.0, 2, 13)
+        snap = _r23_read(rt, days[1], "07", 96000.0, "s", 2, 12)
+        early = _r23_read(rt, days[1], "06", 96000.0, "e", 2, 11)
+        if name == "lost_peak":
+            early["metadata"].pop("account_facts")
+        return [d0, only, snap, early, *tail], count, [snap, early]
+    beat = _r22_heartbeat(_r23_read(rt, days[1], "07", 100000.0, "h", 2, 12))
+    beat["metadata"]["risk_policy_facts"] = copy.deepcopy(d0["metadata"]["risk_policy_facts"])
+    snap = _r23_read(rt, days[1], "06", 93500.0, "s", 2, 11)
+    for event in tail:
+        event["metadata"]["account_facts"].update(cash=96000.0, realized_pnl=-4000.0)
+        if name == "doubted_ladder_new_version":
+            event["metadata"]["risk_policy_facts"].update(risk_policy_version="4.0", risk_policy_digest="4" * 64)
+    return [d0, beat, snap, *tail], count, [beat, snap]
+
+
+_R32_CASES = ["non_equity_held", "non_equity_flat_zero", "lost_peak", "lost_peak_left_window",
+              "doubted_ladder", "doubted_ladder_new_version"]
+
+
+@pytest.mark.parametrize("name", _R32_CASES)
+def test_round32_upgrade_never_claims_what_replay_contradicts(tmp_path, monkeypatch, name):
+    """R32: unseen account reads and doubted readings stay out of every known value and ladder verdict."""
+    rt = f"rt-r32-{name}"
+    seq, count, redeliver = _r32_case(rt, name)
+    last = _trading_days_from(date(2026, 12, 8), count)[-1]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, redeliver)):
+        _r31_assert_known_values_match(fresh, served)
+        health = _r15_health(served)
+        assert health["status"] == "unknown" or health == _r15_health(fresh)
+    rows = upgraded["pool_risk_snapshots"]
+    if name != "doubted_ladder":
+        _r30_assert_refused(monkeypatch, fresh, upgraded, last)
+        assert rows[-1]["drawdown_utilisation"] is None and rows[-1]["ladder_state"] is None
+    else:  # amounts and peak are proven on later days; only the ladder they were reached through is not
+        assert [r["drawdown_utilisation"] for r in rows[2:]] == pytest.approx([0.8] * len(rows[2:]))
+        assert all(r["ladder_state"] is None for r in rows[2:])
+
+
+@pytest.mark.parametrize("beat_day", [1, 19])
+def test_round32_current_release_heartbeats_keep_the_history_known(tmp_path, monkeypatch, beat_day):
+    """A state_digest snapshot before the heartbeat proves it carried no account facts: replay parity holds."""
+    _current_release(monkeypatch, "_r12_idle")
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r32-release-{beat_day}"
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), *_r23_tail(rt, days, 1, 1)]
+    seq.insert(beat_day + 1, _r11_plain_hb(rt, days[beat_day], "08", f"{rt}-hb"))
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, [seq[-1]])):
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
