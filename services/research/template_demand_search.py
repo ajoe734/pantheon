@@ -338,6 +338,108 @@ FIRST_RELEASE_VALUE_REVISION = "first_release"
 PROVIDER_LATEST_VALUE_REVISION = "provider_latest_revision_not_first_release"
 
 
+# These are field-specific companions of fundamental cards, never standalone
+# additions to GATE_MARKET_SERVED_DATASETS.
+_INDEX = "tw_index_daily"
+_MIXED_FIELDS = {_INDEX: "close", "tw_valuation_bwibbu": "pe_ratio"}
+
+
+def _mixed_inputs(inputs: Sequence[Mapping[str, Any]] | None) -> set[tuple[str, str]]:
+    pairs = {(str(i.get("dataset") or "").strip(), str(i.get("field") or "").strip())
+             for i in inputs or () if isinstance(i, Mapping)}
+    if not any(field in GATE_MARKET_FUNDAMENTAL_FIELDS.get(ds, ()) for ds, field in pairs):
+        return set()
+    return pairs.intersection(_MIXED_FIELDS.items())
+
+
+def _read_mixed_series(root: Path, dataset: str, symbols: Collection[str]) -> dict[str, list[dict]]:
+    """Stream the feed's normalized partitions through its catalogue reader.
+
+    The generic non-filing batch reader materializes all entities and fields
+    and permits catalogue default times. Here require a recorded publication
+    (on collector metadata for the index) before converting each relevant row.
+    """
+    from services.research.regime.features import TAIEX_ENTITY
+    from services.source_ingestion.candidate_pool_market_feed import (
+        _canonical, _parse_stored_available_time, _partitions,
+    )
+    from services.source_ingestion.feature_catalogue import FeatureCatalogueError, observations_from_row
+    from services.source_ingestion.market_data_storage import _iter_normalized_rows
+
+    field = _MIXED_FIELDS[dataset]
+    latest: dict[tuple[str, str, datetime], tuple[datetime, float]] = {}
+    for path in _partitions(root, dataset):
+        for record in _iter_normalized_rows(path):
+            meta = record.get("metadata")
+            if not isinstance(meta, Mapping) or meta.get("dataset", dataset) != dataset:
+                continue
+            row = meta.get("normalized_row")
+            if not isinstance(row, Mapping) or row.get(field) is None or row.get("market", "TW") != "TW":
+                continue
+            venue = str(row.get("venue") or row.get("exchange") or "").upper()
+            if dataset == _INDEX:
+                if (row.get("series_id") != TAIEX_ENTITY or row.get("index_name", TAIEX_ENTITY) != TAIEX_ENTITY
+                        or venue not in ("", "TWSE")):
+                    continue
+                entity = TAIEX_ENTITY
+            else:
+                entity = _canonical(row.get("symbol_canonical") or row.get("symbol"))
+                if entity not in symbols or (venue and venue != _VENUE_OF_KEY[entity.split(".")[1]].upper()):
+                    continue
+            available = _parse_stored_available_time(row.get("available_time", meta.get("available_time")))
+            ingest = _parse_stored_available_time(row.get("ingest_time", meta.get("ingest_time")))
+            if available is None or ingest is None:
+                continue
+            try:
+                observations = observations_from_row(
+                    dataset, {**row, "available_time": available.isoformat()}, ingest_time=ingest.isoformat())
+            except (FeatureCatalogueError, OverflowError):
+                continue
+            for obs in observations:
+                if obs["field"] != field or obs["value"] <= 0:
+                    continue
+                # Preserve subsecond stored times, any later catalogue floor,
+                # and distinct releases. Compare ingest instants, not ISO strings.
+                release = max(available, datetime.fromisoformat(obs["available_time"].replace("Z", "+00:00")))
+                key = (entity, obs["event_time"], release)
+                if key not in latest or ingest > latest[key][0]:
+                    latest[key] = (ingest, obs["value"])
+
+    series: dict[str, list[dict]] = {}
+    for (entity, event, release), (_, value) in sorted(latest.items()):
+        series.setdefault(entity, []).append({
+            "event_time": event, "available_time": release.isoformat().replace("+00:00", "Z"), "value": value,
+        })
+    if dataset == _INDEX and series:
+        return dict.fromkeys(symbols, series[TAIEX_ENTITY])
+    return series
+
+
+class _CardMarket(dict):
+    """Keep the trusted store path local to this market, outside its serialized payload."""
+
+    def __init__(self, market: dict, root: Path):
+        super().__init__(market)
+        self._root = root
+        self.mixed_reads: dict[str, str | None] = {}
+
+    def attach_mixed(self, dataset: str) -> None:
+        if dataset in self.mixed_reads:
+            return
+        try:
+            series = _read_mixed_series(self._root, dataset, self["symbols"])
+        except (OSError, EOFError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            self.mixed_reads[dataset] = f"fundamentals_read_error:{type(exc).__name__}:{exc}"[:512]
+            return
+        key = f"{dataset}.{_MIXED_FIELDS[dataset]}"
+        for symbol, rows in series.items():
+            self["symbols"][symbol].setdefault("features", {})[key] = rows
+        ref = f"normalized/{dataset}"
+        if series and ref not in self["source_refs"]:
+            self["source_refs"].append(ref)
+        self.mixed_reads[dataset] = None
+
+
 def unserved_gate_market_datasets(
     inputs: Sequence[Mapping[str, Any]] | None,
     *,
@@ -345,10 +447,12 @@ def unserved_gate_market_datasets(
 ) -> tuple[str, ...]:
     """Sorted unique dataset names in ``strategy_logic.inputs`` not carried by ``market_from_dataset``."""
     available = GATE_MARKET_SERVED_DATASETS if served is None else served
+    mixed = _mixed_inputs(inputs) if served is None else set()
     missing = {
         str(item.get("dataset") or "").strip()
         for item in (inputs or ())
         if isinstance(item, Mapping)
+        and (str(item.get("dataset") or "").strip(), str(item.get("field") or "").strip()) not in mixed
     }
     missing.discard("")
     return tuple(sorted(ds for ds in missing if ds not in available))
@@ -713,17 +817,19 @@ def gate_market_fundamental_coverage_gaps(
     market: Mapping[str, Any] | None,
     *,
     dataset: Mapping[str, Any] | None = None,
+    load_mixed: bool = True,
 ) -> list[dict[str, Any]]:
-    """Return coverage gaps for fundamental inputs where any filer lacks a pre-IS observation."""
+    """Check filings on filers and mixed daily inputs on the full PIT history boundary."""
     from services.registry.candidate_pool import _cutoff
 
+    mixed = _mixed_inputs(inputs)
     requested_lags: dict[tuple[str, str], tuple[str, int | None]] = {}
     for item in (inputs or ()):
         if not isinstance(item, Mapping):
             continue
         ds = str(item.get("dataset") or "").strip()
         fld = str(item.get("field") or "").strip()
-        if ds not in GATE_MARKET_FUNDAMENTAL_DATASETS or not fld:
+        if (ds not in GATE_MARKET_FUNDAMENTAL_DATASETS and (ds, fld) not in mixed) or not fld:
             continue
         lag_unit, lag_val = _effective_fundamental_input_lag(item, ds, fld)
         key = (ds, fld)
@@ -761,7 +867,8 @@ def gate_market_fundamental_coverage_gaps(
         if all(d is not None for d in parsed_sessions):
             market_first_day = min(d for d in parsed_sessions if d is not None)
 
-    boundary = sorted(record_symbols | set(market_by_sym))
+    full_boundary = sorted(record_symbols | set(market_by_sym))
+    boundary = full_boundary
     if boundary:
         universe = market.get("fundamental_universe") if isinstance(market, Mapping) else None
         if not isinstance(universe, Mapping) or not universe.get("listing_date"):
@@ -803,19 +910,30 @@ def gate_market_fundamental_coverage_gaps(
     gaps: list[dict[str, Any]] = []
     for (ds, fld), (lag_unit, effective_lag) in requested:
         feature_key = f"{ds}.{fld}"
+        is_mixed = (ds, fld) in mixed
+        # Match vectorbt._measure_pit_history. The non-filer exemption
+        # belongs only to disclosures, never to daily inputs.
+        required = full_boundary if is_mixed else boundary
+        boundary_count = len(required)
+        read_error = None
+        if is_mixed and isinstance(market, _CardMarket):
+            if load_mixed:
+                market.attach_mixed(ds)
+            read_error = market.mixed_reads.get(ds)
         covered = 0
         uncovered: list[str] = []
-        for sym in boundary:
+        checked: dict[int, bool] = {}
+        for sym in required:
             payload = market_by_sym.get(sym)
             feats = payload.get("features") if isinstance(payload, Mapping) else None
             series = feats.get(feature_key) if isinstance(feats, Mapping) else None
-            ok = _series_has_visible_pre_is_observation(
-                series,
-                in_sample_cutoff=in_sample_cutoff,
-                lag_unit=lag_unit,
-                effective_lag=effective_lag,
-            )
-            if ok:
+            if is_mixed and (not isinstance(market, _CardMarket) or ds not in market.mixed_reads or read_error):
+                series = None  # an inline feature alone cannot establish the source entity
+            if id(series) not in checked:
+                checked[id(series)] = _series_has_visible_pre_is_observation(
+                    series, in_sample_cutoff=in_sample_cutoff, lag_unit=lag_unit, effective_lag=effective_lag,
+                )
+            if checked[id(series)]:
                 covered += 1
             else:
                 uncovered.append(sym)
@@ -831,6 +949,8 @@ def gate_market_fundamental_coverage_gaps(
             ds_meta = fund_meta.get(ds) if isinstance(fund_meta, Mapping) else None
             if isinstance(ds_meta, Mapping) and ds_meta.get("read_error"):
                 gap_entry["read_error"] = ds_meta["read_error"]
+            if read_error:
+                gap_entry["read_error"] = read_error
             gaps.append(gap_entry)
     return gaps
 
@@ -923,7 +1043,7 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     for ref in extra_source_refs:
         if ref not in source_refs:
             source_refs.append(ref)
-    return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
+    market = {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": source_refs, "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
             "fundamentals": fundamentals_meta,
@@ -936,6 +1056,7 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
             "survivorship_attestation": attestation, "survivorship_read": measurement,
             **({"price_adjustment": copy.deepcopy(dataset["price_adjustment"])}
                if isinstance(dataset.get("price_adjustment"), Mapping) else {})}
+    return _CardMarket(market, store_path) if classify_filers else market
 
 
 def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
