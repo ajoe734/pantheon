@@ -84,6 +84,7 @@ run-name: ${{ github.workflow }} ${{ github.event.inputs.head_sha || github.even
 permissions:
   contents: read
   statuses: write
+  actions: write
 
 concurrency:
   group: canonical-review-gate-${{ github.event.pull_request.number || github.event.inputs.head_sha }}
@@ -120,6 +121,9 @@ jobs:
           HEAD_REF: ${{ github.event.inputs.head_ref || github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.inputs.head_sha || github.event.pull_request.head.sha }}
           DELIVERY_CLASS: ${{ contains(github.event.pull_request.labels.*.name, 'delivery:tooling') && 'tooling' || 'product' }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || 'dev' }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           # Exit 0: head is approved, a success status was posted.
@@ -150,4 +154,13 @@ jobs:
           fi
           if [[ "$gate_rc" -ne 0 && "$gate_rc" -ne 1 ]]; then
             exit "$gate_rc"
+          fi
+          if [[ "$gate_rc" -eq 0 && "$EVENT_NAME" == "pull_request" && "$DELIVERY_CLASS" == "tooling" && "$BASE_REF" == "dev" && -n "$PR_NUMBER" ]]; then
+            echo "Ensuring full Branch CI Gate is dispatched once for delivery:tooling PR #${PR_NUMBER} (${HEAD_REF} @ ${HEAD_SHA})"
+            python3 scripts/git/github_review_bridge.py dispatch-full-ci \
+              --repository "$REPO" \
+              --pr "$PR_NUMBER" \
+              --head-sha "$HEAD_SHA" \
+              --head-branch "$HEAD_REF" \
+              --base "$BASE_REF"
           fi

@@ -1,0 +1,131 @@
+{
+  "task_id": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229",
+  "work_packages": [
+    "RC2 WP2.1",
+    "RC3 WP3.4"
+  ],
+  "scope": "Local deterministic verification only. No hosted read, write, deployment or acceptance. Independent review and hosted verification remain with the reviewer and coordinator.",
+  "base": "25a7571191d02cd8e22b711d2074089319c66560",
+  "prerequisites": {
+    "seed_client": "#9481 merged at abd43b475f2c31b57e75e9a210b80376912ce359. No diff from 953a6885ee7ae5cd8dbd9d0cf66a1a1bf999740c for the client, its tests or the child evidence.",
+    "search_order": "#9486 merged at fd8b74bc630f6436d6f63333f96fe5a4520d761b. The demand search hold, release and action gates are unchanged."
+  },
+  "replay": {
+    "test": "test_restart_discovery_covers_both_owner_windows_and_matches_only_at_tail",
+    "boundary": "Rebuild persona_lifespan, HttpPoolCyclePorts, SourceManagementClient and ResearchDemandStore on each pass. Use the same temporary demand file. Dispatch seed HTTP calls to StrategySpecSeedStore.read_window and the match projection. Use FakeRegistry keyset pages and the real scorer, Research demand reconciliation and action recording. Ticket writes use a local in-memory store.",
+    "baseline": "Offline replay of pool_autonomy_cycle.py and persona/main.py from fd8b74bc63 in a temporary directory. With a new lifespan and ResearchDemandStore on the same demand file twice, the seed client read 10000 rows but only 5000 distinct IDs. FakeRegistry saw two identical 40-request prefixes over 3672 entries. Both times seeds_seen=5000, specs_seen=2000, spec_read.resumed=false and matched=0. The loader had no seed continuation and the previous ports held the only registry position.",
+    "windows": [
+      {
+        "seeds": 5000,
+        "seed_pages": 50,
+        "specs": 2000,
+        "spec_pages": 40,
+        "considered": 7000,
+        "matched": 0,
+        "resumed": false,
+        "partial": true,
+        "both_stops": "page_cap"
+      },
+      {
+        "seeds": 5000,
+        "seed_pages": 50,
+        "specs": 1672,
+        "spec_pages": 34,
+        "considered": 6672,
+        "matched": 2,
+        "resumed": true,
+        "partial": true,
+        "both_stops": "resumed_tail"
+      },
+      {
+        "seeds": 5000,
+        "seed_pages": 50,
+        "specs": 2000,
+        "spec_pages": 40,
+        "resumed": false,
+        "partial": true,
+        "both_stops": "page_cap"
+      }
+    ],
+    "outcome": "The first 100 seed requests returned exactly 10000 ordered distinct IDs. The second registry window started after reg-01999. Only seed-9999 and spec-3671 matched. Two review/evaluation tickets remained after wrap. No admission or registration was inferred from a match.",
+    "negative_checks": [
+      "A one-page empty capped seed read and empty resumed tail suppress backfill. A complete empty head allows the ordinary backfill action.",
+      "One-row pages and a 1 ns elapsed-time budget exercise both time caps. HTTP 422 from seeds and 400 from registry record unavailability, then reset only the rejected position. Seed 503 and registry 403 preserve both unscored positions. No raw owner error or source credential is recorded.",
+      "Three demands across two personas traverse three positions and wrap with four registry reads. A new demand cannot borrow a cached tail. Copied checkpoints for another tenant, persona or demand fail before a source read.",
+      "Invalid, credential-shaped, repeated or missing page tokens fail closed. The seed client checks its original tenant. A registry failure after successful pages reports partial counts and a typed failure without caching a failed window."
+    ]
+  },
+  "review_follow_up": {
+    "previous_head": "19c39ad29160d936e6e6f06c915a02fc6133f408",
+    "implementation": "7d59ec02f53695c1ae97a204cc4fc3e06936cddf",
+    "test": "test_restart_owner_failure_retries_unscored_positions_and_resets_rejected_cursor",
+    "reproduction": "With the previous implementation and the new cases, pytest -k restart_owner_failure reported 4 failed and 4 passed. Route policy HTTP 422 and capability snapshot HTTP 400 both erased s1. Both missing references produced only discovery_inputs_unavailable:RuntimeError.",
+    "restart": "With one page of size one per source, the first boot saves s1 and reg-00000. The next boot reads s1 and fails at a constraint before registry or scoring. The saved positions and scope are unchanged. After recovery seed requests are [null, s1, s1] and registry resumes at reg-00000. There is no in-cycle retry. Only the resumed seed call can signal a rejected seed position. The registry read handles its own position.",
+    "failure_truth": "The four constraint cases record partial discovery with zero candidates scored, no actions, match requests, tickets or memory writes. HTTP status survives. Missing references retain route_policy_unavailable or capability_snapshot_unavailable. The demand file excludes the test ID, URL, authorization and owner message. Separate local World.run checks using the lifespan loader and a fresh demand also saved each missing-reference code with no cursor or ticket.",
+    "focused_rerun": "python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py -k 'restart_owner_failure or lifespan' passed 15 tests, 42 deselected, exit 0."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "trigger": "Existing daily 10:00 UTC persona cycle. One discovery per open demand, assumed four demands on three personas per brief. No new job, store, cache, schema, file, owner request type or persistent write operation.",
+    "reads": "Seeds use fields=match, 50 x 100, 60 s total and 10 s per request. Registry uses view=discovery_candidates, 40 x 50, 30 s total and 15 s per request. Elapsed budgets are checked between requests. One registry window per tenant is reusable at the same position for 600 s by default. Four demands cost up to 200 seed requests and 160 registry requests daily, or 40 registry requests when aligned within the reuse interval. No retry loop on a stale token.",
+    "read_size": "At default caps up to 5000 seed and 2000 spec projections per demand. Response bytes vary by owner row size. The first 40 FakeRegistry pages accounted for 4359060 serialized bytes in the local spec_read metric. The only new retained cache key is a bounded start position on the existing tenant window.",
+    "proposed_manifest_entry": {
+      "task": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229",
+      "name": "research_demands.json discovery.last_run seed_read and read_resume",
+      "owner": "research",
+      "kind": "file",
+      "pattern": "/data/research-orchestrator/research_demands.json",
+      "writer": "HttpPoolCyclePorts.record_discovery via ResearchDemandStore.record_discovery in services/research/research_demand.py",
+      "cadence": "One existing atomic whole-document rewrite per recorded discovery. Four daily at the stated scale.",
+      "count_at_hosted_scale": "Four active demand slots with one current seed summary and at most two opaque continuation positions each.",
+      "size": "Measured in the indent=2 owner file by subtracting the same document without seed_read and read_resume. The wrapped 7000-exclusion fixture added 374 bytes per row (1496 B for four). Substituting two 1024-character positions and the longest ordinary seed stop label gave 2396 B per row. Budget 2560 B per row or 10240 B for four active rows, excluding pre-existing fields such as excluded and actions.",
+      "growth_per_day": "Zero additional records for an unchanged set of demands. Overwrite rather than append on each run. Up to 10240 B initially for four rows. New retained rows add up to 2560 B each, or 7680 B/day at one newly opened row per persona per daily cycle for three personas.",
+      "cap": "Two ASCII tokens of at most 1024 characters each plus a 64-character scope digest and scalar seed counts, flags and stop label. The existing demand document has no global byte cap.",
+      "cleanup": "Replace last_run on discovery. Drop each exhausted or rejected cursor, and omit read_resume when neither remains. Closed or expired demands are skipped after satisfaction or the 30-day TTL. Closed rows retain their final summary under existing Research retention. No extra cleanup schedule.",
+      "bound_proof": {
+        "file": "services/persona/pool_autonomy_cycle.py",
+        "contains": "def _page_token("
+      }
+    }
+  },
+  "residual_findings": [
+    "Existing Research retention keeps closed demand rows and their final last_run indefinitely. The global file has no total cap. This is the existing RC3 Research retention follow-up, also noted in storage-manifest.json. The coordinator must carry this forward and serialize the manifest sync."
+  ],
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "recorded_on": "2026-12-29",
+  "verification": {
+    "python": "Checkout-scoped distribution from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
+    "commands": [
+      "python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/control-plane/bff/test_datastrat_seed_review_bff.py",
+      "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'cycle_match_is_recorded_before or cycle_searches_each_open or reconcile_without_the_search or failed_first_read_searches or research_that_ignores_the_flag or no_open_demand_adds or new_demand_is_searched'",
+      "python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_card_production_wiring.py",
+      "python -m pytest -q --disable-warnings --tb=short services/source_ingestion/tests/test_hypothesis_compiler_wiring.py -k 'compiler_need_reaches_persona or market_attribution_through_worker'",
+      "git diff --check origin/dev"
+    ],
+    "code_blobs": {
+      "services/control-plane/persona/main.py": "407c8f9d78a978ba748135120f1f2ed18cb3b82f",
+      "services/persona/pool_autonomy_cycle.py": "1eed86ad5b604f075ce3cf6d9659708c3a38a847",
+      "services/persona/test_persona_demand_discovery.py": "01d2dfaa8b51e0030d1c39afec12d57c7e7f6c61",
+      "services/persona/test_pool_autonomy_cycle.py": "06799fa77f5b44fbc0b31a8d9eb984610763f2f5"
+    },
+    "results": [
+      "213 passed, 155 warnings in 175.21s (0:02:55), exit 0",
+      "19 passed, 126 deselected, 245 warnings in 35.90s, exit 0",
+      "43 passed, 17 warnings in 110.12s (0:01:50), exit 0",
+      "29 passed, 10 deselected in 18.58s, exit 0",
+      "clean, exit 0"
+    ],
+    "regression_notes": "Initial runs exposed a test double missing owner scope and a legacy specs-only loader. The double now supplies real demand scope and the loader still allows omitted seeds while retaining empty SeedMatchRead instances. Results above are the full rerun after both corrections."
+  },
+  "loader_contract_follow_up": {
+    "previous_head": "be9e74137fef77dae4f969ad59abdd9e65ed2f6b",
+    "implementation": "d537c56852ced113111f993784e1067bcb3e7d0f",
+    "ci_failure": "https://github.com/ajoe734/pantheon/actions/runs/52512745707/job/162464797365",
+    "reproduction": "On be9e74137f, python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_card_production_wiring.py -k matcher_resolves_exactly_as_the_persona_daily_cycle returned 3 failed, 3 passed, 37 deselected, exit 1. Cases persona_extra2 and persona_extra3 lost the policy ID and persona_extra4 lost the snapshot ID.",
+    "contract": "Persona lifespan now raises RuntimeError with the original code and reference ID for direct loader callers. Its separate error_code contains only the constant. The Research matcher and its tests are unchanged.",
+    "consumers": "The cycle reads the loader through HttpPoolCyclePorts.discover_for_demand. Only a rejected seed or registry position can reset that position. Constraint failures leave both intact. Owner exception details use the exception type, allowlisted codes and valid HTTP status. No exception message is copied into the discovery fallback, record error, later registry page diagnostics, action reason or data needs diagnostic. Summary reasons and unattributed market keys use known owner values.",
+    "negative_checks": "The fresh and resumed lifespan tests verify both missing references without scoring, queued matches, tickets, actions or memory writes. The file-backed demand tests check last_run and action attempts for a non-allowlisted code, URL, authorization and payload. Later registry failures retain counts and only reset the position on 400 or 422. A 503 keeps it. The source compiler tests verify known attribution codes survive.",
+    "runtime_delta": "Same writer, cadence, read limits and checkpoint size as the budget below. Existing failure reason fields are replaced in place. No extra records or requests."
+  }
+}

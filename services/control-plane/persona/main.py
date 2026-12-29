@@ -369,9 +369,10 @@ async def persona_lifespan(app):
         from services.control_plane.cron.persona_cron_registrar import PersonaCronRegistrar
         from services.persona.pool_autonomy_cycle import governed_discovery_loader
 
-        def _source_read_unconfigured(code):
-            # Bounded code the cycle can report (data_needs_unavailable:RuntimeError:<code>); no message text.
-            exc = RuntimeError(code)
+        def _source_read_unavailable(code, reference=None):
+            # Keep the loader's reference-specific exception in sync with the Research matcher.
+            # Only the separate code may be recorded by the cycle.
+            exc = RuntimeError(f"{code}:{reference}" if reference else code)
             exc.error_code = code
             return exc
 
@@ -383,12 +384,12 @@ async def persona_lifespan(app):
             from services.service_token_file import configured_service_token
             client = SourceManagementClient(**client_options)
             if not client.configured:
-                raise _source_read_unconfigured("seed_store_unconfigured")
+                raise _source_read_unavailable("seed_store_unconfigured")
             token = configured_service_token("PERSONA_SOURCE_INGEST_SERVICE_TOKEN") or configured_service_token(
                 "PERSONA_POOL_SOURCE_READ_TOKEN"
             )
             if not token:
-                raise _source_read_unconfigured("seed_store_credential_unconfigured")
+                raise _source_read_unavailable("seed_store_credential_unconfigured")
             auth_mark = authorization.set("Bearer " + token)
             tenant_mark = selected_tenant.set(persona["tenant_id"])
             try:
@@ -397,9 +398,10 @@ async def persona_lifespan(app):
                 selected_tenant.reset(tenant_mark)
                 authorization.reset(auth_mark)
 
-        def _seed_store_reads(persona) -> list:
+        def _seed_store_reads(persona, *, page_token=None, page_token_tenant_id=None) -> list:
             # Bounded background read (own per-page and total budget, not the 2 s interactive limit).
             return _source_ingest_read(persona, lambda client: client.list_all(), background_seed_read={
+                "page_token": page_token, "page_token_tenant_id": page_token_tenant_id,
                 "page_size": int(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_SIZE", "100")),
                 "max_pages": int(os.getenv("PERSONA_DISCOVERY_SEED_MAX_PAGES", "50")),
                 "page_timeout_seconds": float(os.getenv("PERSONA_DISCOVERY_SEED_PAGE_TIMEOUT_SECONDS", "10")),
@@ -437,7 +439,7 @@ async def persona_lifespan(app):
                         str(policy.get("policy_id") or "").strip(), str(policy.get("id") or "").strip()} - {""}:
                     return policy
             # referenced policy unreadable/mismatched: never score without (or with other) constraints
-            raise RuntimeError(f"route_policy_unavailable:{policy_id}")
+            raise _source_read_unavailable("route_policy_unavailable", policy_id)
 
         def _capability_snapshot(persona):
             inline = persona.get("capability_snapshot")
@@ -446,7 +448,7 @@ async def persona_lifespan(app):
             snapshot = _owner_surface_reads(persona, lambda surface, pid: surface.get_capability_snapshot_for_persona(pid))
             snapshot_id = str(persona.get("capability_snapshot_id") or "").strip()
             if not snapshot and snapshot_id:
-                raise RuntimeError(f"capability_snapshot_unavailable:{snapshot_id}")
+                raise _source_read_unavailable("capability_snapshot_unavailable", snapshot_id)
             return snapshot or {}
 
         # StrategySpec candidates come from the registry owner through the cycle ports (specs=None).

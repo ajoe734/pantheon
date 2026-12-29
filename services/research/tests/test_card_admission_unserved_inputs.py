@@ -891,3 +891,33 @@ def test_has_waiting_preserves_last_full_pass_held_counts_and_deferred_mid_pass_
         "tw_index_daily": 1,
         "tw_margin_transactions": 1,
     }
+
+
+@pytest.mark.parametrize("ds,field,unsupported", [
+    ("tw_index_daily", "close", "change_percent"),
+    ("tw_valuation_bwibbu", "pe_ratio", "pb_ratio"),
+])
+def test_mixed_support_is_field_scoped_and_requires_readiness(tmp_path, ds, field, unsupported):
+    def draft(name):
+        return _draft_entry("reg-mixed", _two_unserved_datasets_artifact(
+            "mixed", first=("tw_quarterly_statements", "eps", 45, "quarterly"),
+            second=(ds, name, 0, "daily"),
+        ))
+
+    registrar, calls = _recording_registrar()
+    matcher = mock.Mock(return_value=True)
+    owner = CardSpecAdmissionOwner(registrar=registrar, store=ReplicationAdmissionStore(tmp_path),
+                                   matcher=matcher)
+    demands = [{"tenant_id": TENANT, "demand_id": "dem-1", "persona_id": "persona-1"}]
+    bad = draft(unsupported)
+    assert owner.admit(bad, demands)["reason"] == f"needs_data:{ds}"
+    matcher.assert_not_called()
+    good = draft(field)
+    assert card_unserved_datasets(good) == ()
+    outcome = owner.admit(good, demands)
+    assert outcome["status"] == "draft" and f"needs_data:{ds}.{field}:coverage=0/0" in outcome["reason"]
+    assert not calls
+    inputs = good["metadata"]["strategy_spec"]["metadata"]["strategy_artifact"]["strategy_logic"]["inputs"]
+    assert tds.unserved_gate_market_datasets([inputs[-1]]) == (ds,)
+    for unknown in (unsupported, "", "unknown"):
+        assert tds.unserved_gate_market_datasets([*inputs, {**inputs[-1], "field": unknown}]) == (ds,)

@@ -20,6 +20,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -134,6 +136,10 @@ class GitHubReviewBridgeError(RuntimeError):
 
 class ReviewBindingMismatch(GitHubReviewBridgeError):
     """The bound PR identity definitively differs from GitHub's current PR."""
+
+
+class IncompatibleBranchCiWorkflowError(GitHubReviewBridgeError):
+    """The PR head carries a confirmed legacy/incompatible branch-ci.yml schema."""
 
 
 class JsonRunner(Protocol):
@@ -269,6 +275,8 @@ class BridgeResult:
     recorded_at: str
     intent_nonce: str = ""
     review_error: str = ""
+    full_ci_dispatched: bool | None = None
+    full_ci_dispatch_error: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         payload = {
@@ -291,6 +299,10 @@ class BridgeResult:
         }
         if self.review_error:
             payload["review_error"] = self.review_error
+        if self.full_ci_dispatched is not None:
+            payload["full_ci_dispatched"] = self.full_ci_dispatched
+        if self.full_ci_dispatch_error:
+            payload["full_ci_dispatch_error"] = self.full_ci_dispatch_error
         return {key: value for key, value in payload.items() if value not in (None, "")}
 
 
@@ -1704,8 +1716,656 @@ def _push_review_proof_tag(
 CANONICAL_REVIEW_GATE_WORKFLOW_NAMES = frozenset(
     {"Canonical Review Gate", "Pantheon canonical review gate"}
 )
+BRANCH_CI_WORKFLOW_NAMES = frozenset({"Branch CI Gate"})
+BRANCH_CI_REQUIRED_FULL_CONTEXTS = ("Smoke acceptance", "Service suites")
+FULL_CI_DISPATCH_ACTIVE_STATUSES = frozenset(
+    {"queued", "in_progress", "requested", "waiting", "pending"}
+)
+FULL_CI_DISPATCH_RECENT_MIN_INTERVAL_SECONDS = 10 * 60
+FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS = frozenset(
+    {"failure", "cancelled", "timed_out", "startup_failure", "stale"}
+)
+FULL_CI_STATUS_DISPATCHED = "dispatched"
+FULL_CI_STATUS_NOT_DISPATCHED = "not_dispatched"
+FULL_CI_STATUS_UNKNOWN = "unknown"
+FULL_CI_STATUS_UNSUPPORTED = "unsupported"
+FULL_CI_OUTCOME_INCOMPATIBLE_HEAD = "incompatible_head"
+FULL_CI_RUNS_PER_PAGE = 100
+FULL_CI_RUNS_MAX_PAGES = 10
 WORKFLOW_DISPATCH_DELIVERY_CLASS_INPUT = "delivery_class"
 WORKFLOW_DISPATCH_PRODUCT_DELIVERY_CLASS = "product"
+
+
+def _incompatible_branch_ci_dispatch_reason(exc: Exception | str) -> str | None:
+    """Return a short reason when HTTP 422 proves a legacy branch-ci.yml schema.
+
+    Only matches confirmed GitHub workflow_dispatch schema-mismatch responses
+    (HTTP 422 with no conflicting non-422 status code and no transport/server
+    error phrase). Transient failures, auth/rate limits, missing refs, disabled
+    workflows, and generic 422 responses return None so callers keep retrying.
+    """
+
+    text = str(exc or "").strip()
+    if not text:
+        return None
+    codes = [int(m) for m in _HTTP_STATUS_CODE_RE.findall(text)]
+    if codes and any(code != 422 for code in codes):
+        return None
+    text_lower = text.casefold()
+    has_422 = (422 in codes) or bool(re.search(r"\b422\s+unprocessable\b", text_lower))
+    if not has_422:
+        return None
+    for phrase in _SERVER_TRANSPORT_ERROR_PHRASES:
+        if phrase in text_lower:
+            return None
+    if "no ref found" in text_lower or "workflow is disabled" in text_lower:
+        return None
+    if "unexpected inputs provided" in text_lower:
+        return "unexpected inputs provided"
+    if "required input" in text_lower and "promote_pr_number" in text_lower:
+        return "required legacy input 'promote_pr_number' not provided"
+    if (
+        "does not have 'workflow_dispatch' trigger" in text_lower
+        or 'does not have "workflow_dispatch" trigger' in text_lower
+    ):
+        return "workflow lacks 'workflow_dispatch' trigger"
+    return None
+
+
+def _is_incompatible_branch_ci_dispatch_error(exc: Exception | str) -> bool:
+    """True when a dispatch error is a confirmed legacy branch-ci.yml HTTP 422."""
+
+    return _incompatible_branch_ci_dispatch_reason(exc) is not None
+
+
+@dataclass(frozen=True)
+class FullCiDispatchState:
+    status: str
+    detail: str = ""
+    workflow_id: str | None = None
+    run_id: int | None = None
+    run_status: str = ""
+    run_conclusion: str = ""
+    fetched_runs: tuple[Mapping[str, Any], ...] | None = None
+
+    @property
+    def is_succeeded(self) -> bool:
+        return (
+            self.status == FULL_CI_STATUS_DISPATCHED
+            and self.run_status == "completed"
+            and self.run_conclusion == "success"
+        )
+
+
+@dataclass(frozen=True)
+class FullCiDispatchOutcome:
+    status: str
+    dispatched: bool | None
+    detail: str = ""
+    run_id: int | None = None
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _workflow_run_matches_pr_head(
+    run: Mapping[str, Any],
+    *,
+    pr_number: int,
+    head_sha: str,
+    head_branch: str = "",
+) -> bool:
+    """Return True if ``run`` is a ``workflow_dispatch`` for ``(pr_number, head_sha)``."""
+    target_sha = str(head_sha or "").strip().lower()
+    try:
+        target_pr = int(pr_number)
+    except (TypeError, ValueError):
+        return False
+    if target_pr <= 0 or not target_sha:
+        return False
+    run_event = str(run.get("event") or "").strip().lower()
+    if run_event and run_event != "workflow_dispatch":
+        return False
+    run_head = str(run.get("head_sha") or "").strip().lower()
+    if run_head and run_head != target_sha:
+        return False
+    title = str(run.get("display_title") or run.get("name") or "")
+    pr_match = re.search(r"\bPR#(\d+)\b", title)
+    if not pr_match or int(pr_match.group(1)) != target_pr:
+        return False
+    title_sha_match = re.search(r"\b([0-9a-f]{40})\b", title.lower())
+    if title_sha_match and title_sha_match.group(1) != target_sha:
+        return False
+    if run_head != target_sha and not (
+        title_sha_match and title_sha_match.group(1) == target_sha
+    ):
+        return False
+    run_branch = str(run.get("head_branch") or "").strip()
+    if run_branch.startswith("promote/"):
+        return False
+    if run_branch and head_branch and run_branch != head_branch:
+        return False
+    return True
+
+
+def _branch_ci_workflow_id(
+    runner: JsonRunner,
+    *,
+    repository: str,
+) -> str | None:
+    """Return the active Branch CI Gate workflow id, or None if absent.
+
+    Repositories such as ``execute-plans`` do not expose ``Branch CI Gate``;
+    returning None lets shared review-bridge callers skip full-CI dispatch
+    cleanly while still failing closed on unreadable inventory or ambiguity.
+    """
+
+    payload = runner.run_json(
+        ["gh", "api", f"repos/{repository}/actions/workflows?per_page=100"]
+    )
+    workflows = payload.get("workflows") if isinstance(payload, Mapping) else None
+    if not isinstance(workflows, list):
+        raise GitHubReviewBridgeError(
+            "GitHub workflow inventory is unavailable for Branch CI dispatch"
+        )
+    candidates = [
+        workflow
+        for workflow in workflows
+        if isinstance(workflow, Mapping)
+        and str(workflow.get("name") or "").strip() in BRANCH_CI_WORKFLOW_NAMES
+        and str(workflow.get("state") or "").strip().lower() == "active"
+        and str(workflow.get("id") or "").strip().isdigit()
+    ]
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise GitHubReviewBridgeError(
+            "GitHub repository must expose at most one active "
+            f"Branch CI Gate workflow; found {len(candidates)}"
+        )
+    return str(candidates[0]["id"])
+
+
+def inspect_branch_ci_dispatch_state(
+    runner: JsonRunner,
+    *,
+    repository: str,
+    binding: Mapping[str, Any] | ReviewBinding,
+    now: float | None = None,
+    recent_min_interval_seconds: int = FULL_CI_DISPATCH_RECENT_MIN_INTERVAL_SECONDS,
+) -> FullCiDispatchState:
+    """Inspect whether full Branch CI Gate is already dispatched for ``(pr, head_sha)``.
+
+    Distinguishes four states so callers never treat lookup failures or
+    unconfirmed run states as "no run":
+    - ``unsupported``: base != ``dev`` or repository has no active Branch CI Gate
+    - ``dispatched``: active run (regardless of age), succeeded run, or
+      confirmed terminal non-success run still inside the cooldown window
+    - ``unknown``: workflow inventory/runs query failed, returned malformed or
+      truncated JSON, or matched a run whose terminal state cannot be confirmed
+    - ``not_dispatched``: query succeeded completely and confirmed no matching
+      active, succeeded, recent-cooldown, or unconfirmed run
+    """
+
+    normalized = (
+        binding if isinstance(binding, ReviewBinding) else ReviewBinding.from_mapping(binding)
+    )
+    if normalized.base != "dev":
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNSUPPORTED,
+            detail=f"base {normalized.base!r} does not use dispatched full CI",
+        )
+    try:
+        workflow_id = _branch_ci_workflow_id(runner, repository=repository)
+    except Exception as exc:
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNKNOWN,
+            detail=f"Branch CI workflow lookup failed: {exc}",
+        )
+    if workflow_id is None:
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNSUPPORTED,
+            detail="repository has no active Branch CI Gate workflow",
+        )
+    runs: list[Mapping[str, Any]] = []
+    seen_run_ids: set[int] = set()
+    reported_total_count: int | None = None
+    prev_page_runs: list[Mapping[str, Any]] | None = None
+    no_progress_truncated = False
+    hit_page_cap_without_total = False
+    for page in range(1, FULL_CI_RUNS_MAX_PAGES + 1):
+        endpoint = (
+            f"repos/{repository}/actions/workflows/{workflow_id}/runs"
+            f"?event=workflow_dispatch&head_sha={normalized.head_sha}"
+            f"&per_page={FULL_CI_RUNS_PER_PAGE}"
+        )
+        if page >= 2:
+            endpoint += f"&page={page}"
+        try:
+            payload = runner.run_json(["gh", "api", endpoint])
+        except Exception as exc:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=f"Branch CI runs query failed (page {page}): {exc}",
+                workflow_id=workflow_id,
+            )
+        page_runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
+        if not isinstance(page_runs, list):
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=f"Branch CI runs query returned malformed payload (page {page})",
+                workflow_id=workflow_id,
+            )
+        raw_total = payload.get("total_count")
+        if raw_total is not None:
+            if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+                return FullCiDispatchState(
+                    status=FULL_CI_STATUS_UNKNOWN,
+                    detail=f"Branch CI runs query returned invalid total_count (page {page})",
+                    workflow_id=workflow_id,
+                )
+            reported_total_count = (
+                max(reported_total_count, raw_total)
+                if reported_total_count is not None
+                else raw_total
+            )
+        if not page_runs:
+            break
+        added_this_page = 0
+        for item in page_runs:
+            if not isinstance(item, Mapping):
+                continue
+            raw_id = item.get("id")
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                if raw_id in seen_run_ids:
+                    continue
+                seen_run_ids.add(raw_id)
+            elif isinstance(raw_id, str) and raw_id.isdigit():
+                parsed_id = int(raw_id)
+                if parsed_id in seen_run_ids:
+                    continue
+                seen_run_ids.add(parsed_id)
+            runs.append(item)
+            added_this_page += 1
+        if page >= 2 and (added_this_page == 0 or page_runs == prev_page_runs):
+            no_progress_truncated = True
+            break
+        prev_page_runs = page_runs
+        if reported_total_count is not None:
+            if len(runs) >= reported_total_count or page >= FULL_CI_RUNS_MAX_PAGES:
+                break
+        else:
+            if len(page_runs) < FULL_CI_RUNS_PER_PAGE:
+                break
+            if page >= FULL_CI_RUNS_MAX_PAGES:
+                hit_page_cap_without_total = True
+                break
+    is_truncated = (
+        no_progress_truncated
+        or hit_page_cap_without_total
+        or (reported_total_count is not None and reported_total_count > len(runs))
+    )
+    if is_truncated:
+        total_note = (
+            f"{len(runs)} of {reported_total_count}"
+            if reported_total_count is not None
+            else f"{len(runs)}+, page cap {FULL_CI_RUNS_MAX_PAGES}"
+        )
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNKNOWN,
+            detail=(
+                f"Branch CI runs query was truncated ({total_note} runs); "
+                "refusing to assume full CI state"
+            ),
+            workflow_id=workflow_id,
+        )
+    runs_snapshot = tuple(runs)
+    current = time.time() if now is None else now
+    active_matches: list[tuple[tuple[float, int, int], FullCiDispatchState]] = []
+    terminal_matches: list[tuple[int, float | None, int | None, str, str]] = []
+    unknown_matches: list[tuple[float | None, FullCiDispatchState]] = []
+    for idx, run in enumerate(runs):
+        if not isinstance(run, Mapping):
+            continue
+        if not _workflow_run_matches_pr_head(
+            run,
+            pr_number=normalized.pr,
+            head_sha=normalized.head_sha,
+            head_branch=normalized.head_branch,
+        ):
+            continue
+        raw_id = run.get("id")
+        run_id = int(raw_id) if isinstance(raw_id, (int, str)) and str(raw_id).isdigit() else None
+        status = str(run.get("status") or "").strip().lower()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        created = _parse_iso_timestamp(run.get("created_at"))
+        updated = _parse_iso_timestamp(run.get("updated_at"))
+        ref_ts = updated if updated is not None else created
+        age = max(0.0, current - created) if created is not None else None
+        if status in FULL_CI_DISPATCH_ACTIVE_STATUSES:
+            age_note = f" ({int(age // 60)}m old)" if age is not None else ""
+            sort_key = (
+                ref_ts if ref_ts is not None else float("-inf"),
+                run_id if run_id is not None else -1,
+                -idx,
+            )
+            active_matches.append(
+                (
+                    sort_key,
+                    FullCiDispatchState(
+                        status=FULL_CI_STATUS_DISPATCHED,
+                        detail=(
+                            f"dispatched full CI run {run_id} for PR #{normalized.pr} "
+                            f"({normalized.head_sha[:12]}) is {status}{age_note}"
+                        ),
+                        workflow_id=workflow_id,
+                        run_id=run_id,
+                        run_status=status,
+                        run_conclusion="",
+                        fetched_runs=runs_snapshot,
+                    ),
+                )
+            )
+            continue
+        if status == "completed" and conclusion == "success":
+            terminal_matches.append((-idx, ref_ts, run_id, conclusion, status))
+            continue
+        if (
+            status == "completed"
+            and conclusion in FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS
+        ):
+            if ref_ts is None:
+                unknown_matches.append(
+                    (
+                        None,
+                        FullCiDispatchState(
+                            status=FULL_CI_STATUS_UNKNOWN,
+                            detail=(
+                                f"full CI run {run_id} for PR #{normalized.pr} "
+                                f"({normalized.head_sha[:12]}) ended as {conclusion} "
+                                "without a usable timestamp; refusing to assume cooldown elapsed"
+                            ),
+                            workflow_id=workflow_id,
+                            run_id=run_id,
+                            run_status=status,
+                            run_conclusion=conclusion,
+                            fetched_runs=runs_snapshot,
+                        ),
+                    )
+                )
+                continue
+            terminal_matches.append((-idx, ref_ts, run_id, conclusion, status))
+            continue
+        unknown_matches.append(
+            (
+                ref_ts,
+                FullCiDispatchState(
+                    status=FULL_CI_STATUS_UNKNOWN,
+                    detail=(
+                        f"full CI run {run_id} for PR #{normalized.pr} "
+                        f"({normalized.head_sha[:12]}) has unconfirmed state "
+                        f"(status={status or 'empty'}, conclusion={conclusion or 'empty'})"
+                    ),
+                    workflow_id=workflow_id,
+                    run_id=run_id,
+                    run_status=status,
+                    run_conclusion=conclusion,
+                    fetched_runs=runs_snapshot,
+                ),
+            )
+        )
+    if active_matches:
+        return max(active_matches, key=lambda item: item[0])[1]
+    latest_terminal: tuple[int, float | None, int | None, str, str] | None = None
+    terminal_timestamps_complete = True
+    if terminal_matches:
+        if len(terminal_matches) > 1 and any(item[1] is None for item in terminal_matches):
+            terminal_timestamps_complete = False
+        else:
+            latest_terminal = max(
+                terminal_matches,
+                key=lambda item: (
+                    item[1] if item[1] is not None else float("-inf"),
+                    item[2] if item[2] is not None else -1,
+                    item[0],
+                ),
+            )
+    if unknown_matches:
+        newest_success_beats_unknown = (
+            terminal_timestamps_complete
+            and latest_terminal is not None
+            and latest_terminal[3] == "success"
+            and latest_terminal[1] is not None
+            and all(u_ts is not None for u_ts, _ in unknown_matches)
+            and latest_terminal[1] > max(u_ts for u_ts, _ in unknown_matches if u_ts is not None)
+        )
+        if not newest_success_beats_unknown:
+            return unknown_matches[0][1]
+    if terminal_matches:
+        if not terminal_timestamps_complete or latest_terminal is None:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"multiple terminal full CI runs matched PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) without usable timestamps; "
+                    "refusing to determine latest outcome"
+                ),
+                workflow_id=workflow_id,
+                fetched_runs=runs_snapshot,
+            )
+        _, latest_ts, latest_run_id, latest_conclusion, latest_status = latest_terminal
+        if latest_conclusion == "success":
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_DISPATCHED,
+                detail=(
+                    f"dispatched full CI run {latest_run_id} for PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) already succeeded"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+                fetched_runs=runs_snapshot,
+            )
+        if latest_ts is None:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"full CI run {latest_run_id} for PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) ended as {latest_conclusion} "
+                    "without a usable timestamp; refusing to assume cooldown elapsed"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+                fetched_runs=runs_snapshot,
+            )
+        ref_age = max(0.0, current - latest_ts)
+        if ref_age < recent_min_interval_seconds:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_DISPATCHED,
+                detail=(
+                    f"full CI run {latest_run_id} for PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) ended as {latest_conclusion} "
+                    f"{int(ref_age // 60)}m ago"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+                fetched_runs=runs_snapshot,
+            )
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_NOT_DISPATCHED,
+            detail=(
+                f"confirmed no active/recent Branch CI dispatch for PR #{normalized.pr} "
+                f"({normalized.head_sha[:12]}); latest run {latest_run_id} ended as "
+                f"{latest_conclusion} {int(ref_age // 60)}m ago"
+            ),
+            workflow_id=workflow_id,
+            run_id=latest_run_id,
+            run_status=latest_status,
+            run_conclusion=latest_conclusion,
+            fetched_runs=runs_snapshot,
+        )
+    return FullCiDispatchState(
+        status=FULL_CI_STATUS_NOT_DISPATCHED,
+        detail=(
+            f"confirmed no active/recent Branch CI dispatch for PR #{normalized.pr} "
+            f"({normalized.head_sha[:12]})"
+        ),
+        workflow_id=workflow_id,
+        fetched_runs=runs_snapshot,
+    )
+
+
+def dispatch_branch_ci_if_needed(
+    runner: JsonRunner,
+    *,
+    repository: str,
+    binding: Mapping[str, Any] | ReviewBinding,
+    now: float | None = None,
+    prechecked_state: FullCiDispatchState | None = None,
+    recover: bool = False,
+) -> FullCiDispatchOutcome:
+    """Dispatch full ``Branch CI Gate`` only when confirmed ``not_dispatched``.
+
+    Approvals, operator accepts and labels only start the first run of a
+    ``(pr, head)``, so replaying them never re-runs it. ``recover`` is for the
+    integrator, which classifies the earlier failure and bounds the retries.
+    """
+
+    normalized = (
+        binding if isinstance(binding, ReviewBinding) else ReviewBinding.from_mapping(binding)
+    )
+    state = prechecked_state or inspect_branch_ci_dispatch_state(
+        runner, repository=repository, binding=normalized, now=now
+    )
+    if state.status == FULL_CI_STATUS_UNSUPPORTED:
+        return FullCiDispatchOutcome(
+            status="unsupported",
+            dispatched=None,
+            detail=state.detail,
+        )
+    if state.status == FULL_CI_STATUS_DISPATCHED or (
+        state.status == FULL_CI_STATUS_NOT_DISPATCHED
+        and state.run_id is not None
+        and not recover
+    ):
+        return FullCiDispatchOutcome(
+            status="dispatched",
+            dispatched=True,
+            detail=state.detail,
+            run_id=state.run_id,
+        )
+    if state.status == FULL_CI_STATUS_UNKNOWN:
+        return FullCiDispatchOutcome(
+            status="unknown",
+            dispatched=False,
+            detail=state.detail,
+        )
+    if not state.workflow_id:
+        return FullCiDispatchOutcome(
+            status="unknown",
+            dispatched=False,
+            detail="missing Branch CI workflow id after dispatch-state check",
+        )
+    try:
+        runner.run_json(
+            [
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repository}/actions/workflows/{state.workflow_id}/dispatches",
+                "--input",
+                "-",
+            ],
+            payload={
+                "ref": normalized.head_branch,
+                "inputs": {
+                    "expected_head_sha": normalized.head_sha,
+                    "pr_number": str(normalized.pr),
+                    "base_ref": normalized.base,
+                },
+            },
+        )
+    except GitHubReviewBridgeError as exc:
+        incompatible_reason = _incompatible_branch_ci_dispatch_reason(exc)
+        if incompatible_reason is not None:
+            return FullCiDispatchOutcome(
+                status=FULL_CI_OUTCOME_INCOMPATIBLE_HEAD,
+                dispatched=False,
+                detail=(
+                    f"PR #{normalized.pr} ({normalized.head_sha[:12]}) head branch "
+                    f"{normalized.head_branch!r} carries an incompatible legacy "
+                    f".github/workflows/branch-ci.yml ({incompatible_reason}, HTTP 422); "
+                    f"refresh the PR branch from {normalized.base}, push a new head, "
+                    "and re-handoff for review."
+                ),
+            )
+        return FullCiDispatchOutcome(
+            status="dispatch_failed",
+            dispatched=False,
+            detail=str(exc)[:600],
+        )
+    return FullCiDispatchOutcome(
+        status="dispatched_now",
+        dispatched=True,
+        detail=(
+            f"dispatched Branch CI Gate for PR #{normalized.pr} "
+            f"({normalized.head_sha[:12]})"
+        ),
+    )
+
+
+def _dispatch_branch_ci_workflow(
+    runner: JsonRunner,
+    *,
+    repository: str,
+    binding: ReviewBinding,
+    required: bool = True,
+    prechecked_state: FullCiDispatchState | None = None,
+    recover: bool = False,
+) -> bool:
+    """Dispatch full ``Branch CI Gate`` on the exact PR head branch with dedup.
+
+    Only applies to PRs targeting ``dev`` (``master`` PRs still run via the
+    native ``pull_request`` trigger). Returns ``True`` when a dispatch POST
+    succeeded or a matching run was already dispatched, ``False`` when the
+    repo/base does not use dispatched full CI (or on error when
+    ``required=False``), and raises on ``unknown`` / ``dispatch_failed`` when
+    ``required=True``.
+    """
+
+    outcome = dispatch_branch_ci_if_needed(
+        runner,
+        repository=repository,
+        binding=binding,
+        prechecked_state=prechecked_state,
+        recover=recover,
+    )
+    if outcome.status == "unsupported":
+        return False
+    if outcome.status in {"dispatched", "dispatched_now"}:
+        return True
+    if outcome.status == FULL_CI_OUTCOME_INCOMPATIBLE_HEAD:
+        if required:
+            raise IncompatibleBranchCiWorkflowError(outcome.detail)
+        return False
+    if required:
+        raise GitHubReviewBridgeError(outcome.detail)
+    return False
 
 
 def _canonical_review_gate_workflow_id(
@@ -1950,6 +2610,25 @@ def bridge_operator_acceptance(
         binding=normalized,
         required=True,
     )
+    full_ci_dispatched: bool | None = None
+    full_ci_dispatch_error = ""
+    try:
+        dispatched = _dispatch_branch_ci_workflow(
+            client,
+            repository=repository,
+            binding=normalized,
+            required=True,
+        )
+        if dispatched:
+            full_ci_dispatched = True
+    except GitHubReviewBridgeError as exc:
+        full_ci_dispatched = False
+        full_ci_dispatch_error = str(exc)[:600]
+        print(
+            f"warning: failed to dispatch full Branch CI Gate for PR #{normalized.pr} "
+            f"({normalized.head_sha[:12]}): {full_ci_dispatch_error}",
+            file=sys.stderr,
+        )
     result = {
         "repository": repository,
         "pr": normalized.pr,
@@ -1964,6 +2643,10 @@ def bridge_operator_acceptance(
         "recorded_at": _utc_now(),
         "intent_nonce": nonce,
     }
+    if full_ci_dispatched is not None:
+        result["full_ci_dispatched"] = full_ci_dispatched
+    if full_ci_dispatch_error:
+        result["full_ci_dispatch_error"] = full_ci_dispatch_error
     if current_admission is not None:
         frozen_base_sha = (
             str(binding.get("base_sha") or "").strip().lower()
@@ -2098,6 +2781,27 @@ def bridge_review_decision(
             required=True,
         )
 
+    full_ci_dispatched: bool | None = None
+    full_ci_dispatch_error = ""
+    if decision == APPROVE:
+        try:
+            dispatched = _dispatch_branch_ci_workflow(
+                runner,
+                repository=repository,
+                binding=normalized_binding,
+                required=True,
+            )
+            if dispatched:
+                full_ci_dispatched = True
+        except GitHubReviewBridgeError as exc:
+            full_ci_dispatched = False
+            full_ci_dispatch_error = str(exc)[:600]
+            print(
+                f"warning: failed to dispatch full Branch CI Gate for PR #{normalized_binding.pr} "
+                f"({normalized_binding.head_sha[:12]}): {full_ci_dispatch_error}",
+                file=sys.stderr,
+            )
+
     mode = "pull_request_review"
 
     result = BridgeResult(
@@ -2118,6 +2822,8 @@ def bridge_review_decision(
         recorded_at=_utc_now(),
         intent_nonce=intent_nonce,
         review_error="",
+        full_ci_dispatched=full_ci_dispatched,
+        full_ci_dispatch_error=full_ci_dispatch_error,
     )
     validate_result_evidence(
         result.as_dict(),
@@ -2148,8 +2854,56 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_dispatch_full_ci_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Deduplicated dispatch of full Branch CI Gate for a PR head."
+    )
+    parser.add_argument("--repository", required=True)
+    parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument("--head-sha", required=True)
+    parser.add_argument("--head-branch", required=True)
+    parser.add_argument("--base", default="dev")
+    return parser
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "dispatch-full-ci":
+        dargs = _build_dispatch_full_ci_parser().parse_args(args_list[1:])
+        repository = _require_repository_slug(dargs.repository)
+        binding = ReviewBinding.from_mapping(
+            {
+                "pr": dargs.pr,
+                "head_sha": dargs.head_sha,
+                "head_branch": dargs.head_branch,
+                "base": dargs.base,
+            }
+        )
+        outcome = dispatch_branch_ci_if_needed(
+            GhJsonRunner(),
+            repository=repository,
+            binding=binding,
+        )
+        print(
+            json.dumps(
+                {
+                    "status": outcome.status,
+                    "dispatched": outcome.dispatched,
+                    "detail": outcome.detail,
+                    "run_id": outcome.run_id,
+                },
+                sort_keys=True,
+            )
+        )
+        if outcome.status in {
+            "unknown",
+            "dispatch_failed",
+            FULL_CI_OUTCOME_INCOMPATIBLE_HEAD,
+        }:
+            print(f"::error::{outcome.detail}", file=sys.stderr)
+            return 1
+        return 0
+    args = build_parser().parse_args(args_list)
     result = bridge_review_decision(
         repository=args.repository,
         task_id=args.task_id,

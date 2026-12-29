@@ -1098,3 +1098,124 @@ def test_successful_empty_owner_read_replaces_old_pending_rows(parallel_owners_s
     _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()), review=False)
     _force_contributor_timeout(service, monkeypatch)
     _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()), review=False)
+
+
+@pytest.mark.parametrize("prewarm", [False, True])
+def test_ready_research_survives_late_consultation_projection(
+    parallel_owners_stack, monkeypatch, prewarm,
+):
+    client, service, state, controls = parallel_owners_stack
+    path = "/bff/management/human-inbox?source_type=meeting&page_size=200"
+    if prewarm:
+        controls["research_status"] = 503
+        first = client.get(path, headers=_auth_headers())
+        _assert_owner_items(first, action=False)
+        stamp = _consultation_surface(first.json())["snapshot_at"]
+        controls["research_status"] = 200
+        controls["events"].clear()
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    project = meetings_client.project_human_inbox_meeting_items
+
+    def paused(**kwargs):
+        entered.set()
+        try:
+            assert release.wait(timeout=10)
+            return project(**kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.4")
+    monkeypatch.setattr(meetings_client, "project_human_inbox_meeting_items", paused)
+    try:
+        response = client.get(path, headers=_auth_headers())
+        assert entered.is_set() and not finished.is_set()
+        assert len(controls["events"]) == 4
+        research, = [e for e in controls["events"] if e["owner"] == "research"]
+        assert research["finished"].is_set() and research["end"] < research["deadline"]
+        _assert_owner_items(response, review=prewarm)
+        action, = [row for row in response.json()["data"]["items"] if row["kind"] == "meeting_action"]
+        assert action["ticket_id"] == action["source_id"] == "rt-action-" + "a" * 32
+        assert action["revision"] == 3 and action["can_respond"] is True
+        assert action["links"]["ticket"] == "/api/v1/research/tickets/" + action["ticket_id"]
+        surface = _meeting_surface(response)
+        assert response.json()["meta"]["partial"] is True and surface["status"] == "degraded"
+        fresh = surface["surfaces"]["research"]
+        assert fresh["status"] == "ok" and "staleness" not in fresh
+        slow = surface["surfaces"]["consultation"]
+        assert slow["reason"] == "read_timeout:project_human_inbox_meeting_items"
+        assert all(row["status"] == "ok" for row in slow["reads"].values())
+        if prewarm:
+            assert slow["status"] == "degraded"
+            assert slow["staleness"] == {"served_from": "cache", "last_known_at": stamp}
+        else:
+            assert slow["status"] == "unavailable" and "staleness" not in slow
+
+        # Publish a newer empty page before releasing the old pending review.
+        monkeypatch.setattr(meetings_client, "project_human_inbox_meeting_items", project)
+        state.update(meetings=[], proposals=[], catalogue={"types": [], "schedule": [], "refusals": []})
+        newer = client.get(path, headers=_auth_headers())
+        _assert_owner_items(newer, review=False)
+        new_stamp = _consultation_surface(newer.json())["snapshot_at"]
+    finally:
+        release.set()
+        assert finished.wait(timeout=10)
+    _force_contributor_timeout(service, monkeypatch)
+    cached = client.get(path, headers=_auth_headers())
+    _assert_owner_items(cached, review=False)
+    assert _consultation_surface(cached.json())["staleness"]["last_known_at"] == new_stamp
+
+
+@pytest.mark.parametrize("slow", ["names", "research"])
+def test_names_and_research_projection_have_independent_deadlines(
+    parallel_owners_stack, monkeypatch, slow,
+):
+    from services.control_plane.bff.core.display_names import DisplayNameResolver
+
+    client, service, _, controls = parallel_owners_stack
+    path = "/bff/management/human-inbox?source_type=meeting"
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    lookups = []
+    project = meetings_client._human_input_ticket_items
+
+    def pause():
+        entered.set()
+        try:
+            assert release.wait(timeout=10)
+        finally:
+            finished.set()
+
+    def personas():
+        lookups.append(selected_tenant.get())
+        if slow == "names":
+            pause()
+        return [{"persona_id": "persona-alpha", "display_name": "Alpha Trader"}]
+
+    def tickets(*args, **kwargs):
+        if slow == "research":
+            pause()
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(meetings_client, "current_resolver", lambda: DisplayNameResolver(persona_loader=personas))
+    monkeypatch.setattr(meetings_client, "_human_input_ticket_items", tickets)
+    monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.5")
+    try:
+        response = client.get(path, headers=_auth_headers())
+        assert entered.is_set() and not finished.is_set()
+        assert len(controls["events"]) == 4 and lookups == ["tenant-a"]
+        _assert_owner_items(response, review=slow == "research", action=slow == "names")
+        owners = _meeting_surface(response)["surfaces"]
+        if slow == "research":
+            assert owners["research"]["reason"] == "read_timeout:human_input_ticket_items"
+            assert owners["consultation"]["status"] == "ok"
+            proposal, = [row for row in response.json()["data"]["items"] if row["kind"] == "meeting_proposal"]
+            assert proposal["sponsor_persona_display_name"] == "Alpha Trader"
+        else:
+            assert owners["consultation"]["reason"] == "read_timeout:project_human_inbox_meeting_items"
+            assert owners["research"]["status"] == "ok"
+    finally:
+        release.set()
+        assert finished.wait(timeout=10)
+    _force_contributor_timeout(service, monkeypatch)
+    cached = client.get(path, headers=_auth_headers())
+    _assert_owner_items(cached, review=slow == "research", action=slow == "names")
