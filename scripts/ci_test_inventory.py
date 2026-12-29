@@ -391,7 +391,10 @@ HEAVY_SOLO_ORDER: tuple[str, ...] = (
 _HEAVY_SOLO_RANK: dict[str, int] = {path: idx for idx, path in enumerate(HEAVY_SOLO_ORDER)}
 HEAVY_SOLO_FILES: frozenset[str] = frozenset(HEAVY_SOLO_ORDER)
 
-ISOLATED_FILES: frozenset[str] = ISOLATED_STATE_FILES | HEAVY_SOLO_FILES
+# Keep the original file shard and batch position. Spread adjacent parametrized
+# cases over separate processes in the shard's existing worker pool.
+SWEEP_SPLITS = {"scripts/test_dev_tw_market_refresh.py": 3}
+ISOLATED_FILES: frozenset[str] = ISOLATED_STATE_FILES | HEAVY_SOLO_FILES | frozenset(SWEEP_SPLITS)
 
 
 def shard_of(path: str, shards: int) -> int:
@@ -461,23 +464,50 @@ def _parse_junit_by_file(junit_path: Path) -> tuple[dict[str, dict[str, float | 
     return by_file, has_bad
 
 
-def run_one(root: Path, path: str, timeout: float) -> dict:
+def _pytest(root: Path, args: list[str], timeout: float) -> tuple[int, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [".orchestrator", env.get("PYTHONPATH", "")]))
-    start = time.time()
     try:
         p = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", "--tb=short", path],
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", "--tb=short", *args],
             cwd=root, env=env, capture_output=True, text=True, timeout=timeout,
         )
-        rc, out = p.returncode, p.stdout
+        return p.returncode, p.stdout or p.stderr
     except subprocess.TimeoutExpired:
-        rc, out = -9, f"TIMEOUT after {timeout:.0f}s"
+        return -9, f"TIMEOUT after {timeout:.0f}s"
+
+
+def run_one(root: Path, path: str, timeout: float, nodes: list[str] | None = None) -> dict:
+    start = time.time()
+    rc, out = _pytest(root, [path] if nodes is None else nodes, timeout)
     lines = out.splitlines()
     failed = [l.split(" ", 1)[1].split(" - ")[0] for l in lines if l.startswith(("FAILED ", "ERROR "))]
-    # exit 5 = file collected no tests (all skipped or helper module): not a failure
-    return {"file": path, "rc": rc, "ok": rc in (0, 5), "secs": round(time.time() - start, 1),
+    # A helper file may collect nothing, but an explicit node selection must run.
+    ok = rc == 0 or (rc == 5 and nodes is None)
+    return {"file": path, "rc": rc, "ok": ok, "secs": round(time.time() - start, 1),
             "summary": lines[-1] if lines else "", "failed": failed, "output": out[-4000:]}
+
+
+def _collect_parts(root: Path, path: str, timeout: float) -> list[list[str]]:
+    rc, out = _pytest(root, ["--collect-only", "--color=no", path], timeout)
+    nodes = [line for line in out.splitlines() if line.startswith(path + "::")]
+    count = re.search(r"^(\d+) tests? collected\b", out, re.M)
+    parts = SWEEP_SPLITS[path]
+    if (rc or not count or int(count[1]) != len(nodes)
+            or len(set(nodes)) != len(nodes) or len(nodes) < parts):
+        raise ValueError(f"invalid collection for {path} (exit {rc}, {len(nodes)} node ids)\n{out[-4000:]}")
+    return [nodes[i::parts] for i in range(parts)]
+
+
+def _combine_parts(path: str, parts: list[dict]) -> dict:
+    bad = [p for p in parts if not p["ok"]]
+    return {
+        "file": path, "rc": bad[0]["rc"] if bad else 0, "ok": not bad,
+        "secs": round(sum(p["secs"] for p in parts), 1),
+        "summary": " | ".join(f"part {i}: {p['secs']:.1f}s {p['summary']}" for i, p in enumerate(parts, 1)),
+        "failed": [node for p in bad for node in p["failed"]],
+        "output": "\n".join(p["output"] for p in bad),
+    }
 
 
 def run_batch(root: Path, batch: list[str], timeout: float) -> list[dict]:
@@ -582,14 +612,36 @@ def run_shard(
     )
     t0 = time.time()
     res: list[dict] = []
+
+    def record(r: dict) -> None:
+        res.append(r)
+        print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['secs']:6.1f}s {r['file']}  {r['summary']}", flush=True)
+        if not r["ok"]:
+            print(r["output"], flush=True)
+
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-        futs = [ex.submit(run_batch, root, batch, timeout) for batch in batches]
+        futs = []
+        split_futs = {}
+        for batch in batches:
+            path = batch[0]
+            if path not in SWEEP_SPLITS:
+                futs.append(ex.submit(run_batch, root, batch, timeout))
+                continue
+            # Collection occupies a worker too. Only the coordinator waits on
+            # futures, so even --jobs 1 can run all parts without deadlocking.
+            start = time.time()
+            try:
+                groups = ex.submit(_collect_parts, root, path, timeout).result()
+            except ValueError as exc:
+                record({"file": path, "rc": 1, "ok": False, "secs": round(time.time() - start, 1),
+                        "summary": "collection failed", "failed": [], "output": str(exc)})
+                continue
+            split_futs[path] = [ex.submit(run_one, root, path, timeout, nodes) for nodes in groups]
         for fut in as_completed(futs):
             for r in fut.result():
-                res.append(r)
-                print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['secs']:6.1f}s {r['file']}  {r['summary']}", flush=True)
-                if not r["ok"]:
-                    print(r["output"], flush=True)
+                record(r)
+        for path, parts in split_futs.items():
+            record(_combine_parts(path, [f.result() for f in parts]))
     res.sort(key=lambda r: r["file"])
     bad = [r for r in res if not r["ok"]]
     print(

@@ -14,7 +14,7 @@ family trial count rises once per template, not once per template per day.
 from __future__ import annotations
 
 import copy
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -29,7 +29,11 @@ import time
 from typing import Any, Collection, Mapping, Sequence
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
-from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
+from services.registry.alpha_template import (
+    AlphaTemplateValidationError,
+    alpha_template_definition_checksum,
+    validate_alpha_template,
+)
 from services.registry.candidate_pool import (
     GATE_MARKET_FUNDAMENTAL_DATASETS,
     GATE_MARKET_FUNDAMENTAL_FIELDS,
@@ -1361,6 +1365,54 @@ def _match_evaluations(requests, attempts, entries, tenant_id, seen, tried, excl
     return out
 
 
+def _ordered_template_views(entries, priority, tenant_id, seen):
+    """Keep the original family slots, rotating untried variants within each family."""
+    def order(view):
+        entry = view["entry"]
+        tpl = (entry.get("metadata") or {}).get("alpha_template") or {}
+        return (str(tpl.get("family") or "").lower() not in priority, entry["registry_id"])
+
+    ordered = sorted(entries, key=order)
+    slots = defaultdict(list)
+    first = {}
+    seen_counts = Counter()
+    for index, view in enumerate(ordered):
+        entry = view["entry"]
+        if (entry.get("artifact_type") != "alpha_template"
+                or entry.get("owner_tenant") not in (tenant_id, "__builtin__")):
+            continue
+        tpl = (entry.get("metadata") or {}).get("alpha_template") or {}
+        if tpl.get("scope") != "time_series" or tpl.get("status") in ("retired", "rejected"):
+            continue
+        # Leave invalid entries at their original positions for the usual refusal path.
+        try:
+            if alpha_template_definition_checksum(tpl) != entry.get("checksum"):
+                continue
+        except AlphaTemplateValidationError:
+            continue
+        family = (tpl["origin"]["library"], tpl["family"])
+        # The expression references parameter names. Their values vary across siblings.
+        shape = _digest([family, tpl["expression"], sorted(tpl["inputs"], key=lambda inp: inp["name"])])
+        first.setdefault(shape, index)
+        if tpl["template_id"] in seen:
+            seen_counts[shape] += 1
+        else:
+            slots[family].append((index, shape))
+
+    for positions in slots.values():
+        # One of each shape per round. Resume a partial round with the least
+        # represented shapes first, breaking ties by their first registry id.
+        rounds = Counter()
+        ranked = []
+        for index, shape in positions:
+            ranked.append((rounds[shape], seen_counts[shape], first[shape], index))
+            rounds[shape] += 1
+        variants = [ordered[index] for *_, index in sorted(ranked)]
+        for (index, _), view in zip(positions, variants):
+            ordered[index] = view
+    return ordered
+
+
 class TemplateDemandSearch:
     """One bounded search, using the same durable gate counters as replication."""
 
@@ -1516,11 +1568,8 @@ class TemplateDemandSearch:
             # first; the evaluation, gate and registrar are the unchanged template path below.
             priority = {fam for req in pending_requests for fam in req["families"]}
 
-            def _order(view):
-                tpl = (view["entry"].get("metadata") or {}).get("alpha_template") or {}
-                return (0 if str(tpl.get("family") or "").lower() in priority else 1, view["entry"]["registry_id"])
             release_free_memory()
-            for view in sorted(entries, key=_order):
+            for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen):
                 entry = view["entry"]
                 if entry.get("artifact_type") != "alpha_template":
                     continue
