@@ -196,7 +196,12 @@ source task via `ci-red` (refresh from `dev`, push a new head, re-handoff)
 instead of looping on invalid requests while transient errors remain retryable
 in `waiting`; and a failed run for
 this PR+head blocks via `ci-red`/`final-ci-red` even if another PR left green
-rollup checks. Inside `branch-ci.yml`, the root
+rollup checks. When a dispatched full CI run for the exact PR head completes
+with a proven required-job failure on the latest attempt and proven merge tree
+(while `Smoke acceptance` / `Service suites` remain unreported in the PR
+rollup), `auto_integrator.py` returns the source task once via `ci-red` without
+re-dispatching; unproven, running, unknown, other-head, or newer-attempt states
+remain `waiting`. Inside `branch-ci.yml`, the root
 `prepare-merge` job validates the open `dev` PR binding (state, base ref, head
 ref, head SHA), pins a single `base_sha` and `merge_tree` that all 12
 downstream jobs and both docs-only classifiers share even if `dev` advances

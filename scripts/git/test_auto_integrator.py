@@ -8759,6 +8759,19 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             def __init__(self) -> None:
                 super().__init__(small_passing_pr, full_101_pr)
                 self.view_calls = 0
+                self.branch_ci_runs = [
+                    {
+                        "id": 456044,
+                        "event": "workflow_dispatch",
+                        "head_sha": APPROVED_HEAD,
+                        "head_branch": candidate.branch,
+                        "display_title": f"Branch CI Gate PR#44 {APPROVED_HEAD}",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "created_at": "2026-06-12T00:46:00Z",
+                        "updated_at": "2026-06-12T00:55:00Z",
+                    }
+                ]
 
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                 command = [str(arg) for arg in args]
@@ -8954,17 +8967,32 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
             f"repos/{self.REPO}/actions/workflows/branch-ci.yml/runs"
             f"?head_sha={APPROVED_HEAD}&per_page=100"
         )
+        dispatched_runs_prefix = f"repos/{self.REPO}/actions/workflows/456/runs"
         jobs_path = f"repos/{self.REPO}/actions/runs/{self.RUN_ID}/attempts/"
 
         class Runner(FakeRunner):
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                 command = [str(arg) for arg in args]
                 endpoint = command[-1]
-                if endpoint == runs_path:
-                    body = runs if isinstance(runs, dict) else {
-                        "total_count": len(runs),
-                        "workflow_runs": runs,
-                    }
+                if endpoint == runs_path or (
+                    endpoint.startswith(dispatched_runs_prefix) and "POST" not in command
+                ):
+                    if isinstance(runs, dict):
+                        body = runs
+                    elif endpoint.startswith(dispatched_runs_prefix):
+                        page_match = auto_integrator.re.search(r"[?&]page=(\d+)", endpoint)
+                        page = int(page_match.group(1)) if page_match else 1
+                        per_page = auto_integrator.github_review_bridge.FULL_CI_RUNS_PER_PAGE
+                        start = (page - 1) * per_page
+                        body = {
+                            "total_count": len(runs),
+                            "workflow_runs": list(runs[start : start + per_page]),
+                        }
+                    else:
+                        body = {
+                            "total_count": len(runs),
+                            "workflow_runs": runs,
+                        }
                 elif endpoint.startswith(jobs_path):
                     body = jobs if isinstance(jobs, dict) else {
                         "total_count": len(jobs),
@@ -9018,22 +9046,34 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
         self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in runner.commands))
 
     def test_proven_failure_returns_the_source_once_across_replays(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            results = []
-            for _ in range(3):
-                runner = self._runner()
-                results.append(self._integrate(runner, Path(tmp)))
-                self._assert_no_write(runner)
-                self.assertEqual(len(self._actions_queries(runner)), 2)
-            requests = self._requests(Path(tmp))
-            self.assertEqual(len(requests), 1)
-            request = json.loads(requests[0].read_text(encoding="utf-8"))
-        self.assertEqual({r.action for r in results}, {"blocked"})
-        self.assertEqual(len({r.unblock_task_id for r in results}), 1)
-        self.assertEqual(request["reason"], "ci-red")
-        self.assertEqual(request["head_sha"], APPROVED_HEAD)
-        self.assertIn(f"{self.RUN_ID}/1 failed required Service suites", request["detail"])
-        self.assertIn("Test sweep (shard 1)", request["detail"])
+        from datetime import datetime, timedelta, timezone
+
+        old_ts = (
+            (datetime.now(timezone.utc) - timedelta(minutes=30))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        for label, run_overrides in (
+            ("without_timestamps", {}),
+            ("older_than_10m_cooldown", {"created_at": old_ts, "updated_at": old_ts}),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                results = []
+                for _ in range(3):
+                    runner = self._runner(runs=[self._run(**run_overrides)])
+                    results.append(self._integrate(runner, Path(tmp)))
+                    self._assert_no_write(runner)
+                    self.assertEqual(runner.branch_ci_dispatches, [])
+                    self.assertEqual(len(self._actions_queries(runner)), 3)
+                requests = self._requests(Path(tmp))
+                self.assertEqual(len(requests), 1)
+                request = json.loads(requests[0].read_text(encoding="utf-8"))
+                self.assertEqual({r.action for r in results}, {"blocked"})
+                self.assertEqual(len({r.unblock_task_id for r in results}), 1)
+                self.assertEqual(request["reason"], "ci-red")
+                self.assertEqual(request["head_sha"], APPROVED_HEAD)
+                self.assertIn(f"{self.RUN_ID}/1 failed required Service suites", request["detail"])
+                self.assertIn("Test sweep (shard 1)", request["detail"])
 
     def test_unproven_evidence_keeps_waiting(self) -> None:
         other = "f" * 40
@@ -9129,6 +9169,14 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 "jobs": self._jobs(**{"Service suites": "success", "Test sweep (shard 1)": "success"}),
             },
         }
+        dispatchable_labels = {
+            "missing run",
+            "other head",
+            "other PR title",
+            "other head title",
+            "other branch",
+            "not a dispatch",
+        }
         for label, kwargs in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
                 runner = self._runner(**kwargs)
@@ -9138,6 +9186,10 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
                 self.assertIsNone(result.unblock_task_id)
                 self.assertEqual(self._requests(Path(tmp)), [])
                 self._assert_no_write(runner)
+                if label in dispatchable_labels:
+                    self.assertEqual(len(runner.branch_ci_dispatches), 1, label)
+                else:
+                    self.assertEqual(runner.branch_ci_dispatches, [], label)
 
     def test_each_required_job_is_judged_on_its_own_evidence(self) -> None:
         skipped = {
@@ -9220,27 +9272,213 @@ class DispatchedFullCiFailureTests(unittest.TestCase):
     def test_unchanged_cache_hit_spends_no_query(self) -> None:
         pr = self._pr()
         pr["url"] = f"https://github.com/{self.REPO}/pull/44"
-        cache = auto_integrator.PrObservationCache()
-        queries = []
-        for _ in range(2):
-            runner = self._runner(runs=[], pr=pr)
-            healthy = runner.run
+        for label, runs, expected_queries, expected_dispatches in (
+            (
+                "active_run",
+                [self._run(status="in_progress", conclusion=None)],
+                [2, 0],
+                0,
+            ),
+            ("missing_run", [], [2, 0], 1),
+        ):
+            with self.subTest(label):
+                cache = auto_integrator.PrObservationCache()
+                queries = []
+                dispatches = 0
+                for _ in range(2):
+                    runner = self._runner(runs=runs, pr=pr)
+                    healthy = runner.run
 
-            def run(args: Sequence[str], healthy=healthy, runner=runner, **kwargs: Any):
-                command = [str(arg) for arg in args]
-                if command[:3] == ["gh", "api", "-i"]:
-                    runner.commands.append(command)
-                    if "-H" in command:
-                        return completed(command, stdout="HTTP/2.0 304 Not Modified\n\n", returncode=1)
-                    return GitHubApiQuotaBudgetTests._rest_response_for_pr(command, pr)
-                return healthy(args, **kwargs)
+                    def run(args: Sequence[str], healthy=healthy, runner=runner, **kwargs: Any):
+                        command = [str(arg) for arg in args]
+                        if command[:3] == ["gh", "api", "-i"]:
+                            runner.commands.append(command)
+                            if "-H" in command:
+                                return completed(
+                                    command,
+                                    stdout="HTTP/2.0 304 Not Modified\n\n",
+                                    returncode=1,
+                                )
+                            return GitHubApiQuotaBudgetTests._rest_response_for_pr(command, pr)
+                        return healthy(args, **kwargs)
 
-            runner.run = run
-            with tempfile.TemporaryDirectory() as tmp:
-                result = self._integrate(runner, Path(tmp), observation_cache=cache)
-            self.assertEqual(result.action, "waiting", result.detail)
-            queries.append(len(self._actions_queries(runner)))
-        self.assertEqual(queries, [1, 0])
+                    runner.run = run
+                    with tempfile.TemporaryDirectory() as tmp:
+                        result = self._integrate(runner, Path(tmp), observation_cache=cache)
+                    self.assertEqual(result.action, "waiting", result.detail)
+                    queries.append(len(self._actions_queries(runner)))
+                    dispatches += len(runner.branch_ci_dispatches)
+                self.assertEqual(queries, expected_queries)
+                self.assertEqual(dispatches, expected_dispatches)
+
+    def test_all_green_full_ci_waits_when_rollup_unreported_and_merges_when_green(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        green_run = self._run(
+            status="completed",
+            conclusion="success",
+            created_at=ts(20),
+            updated_at=ts(5),
+        )
+        green_jobs = self._jobs(
+            **{"Service suites": "success", "Test sweep (shard 1)": "success"}
+        )
+
+        # (1) 5 pre-review checks green + full CI run succeeded, but Smoke/Service still unreported -> wait.
+        with tempfile.TemporaryDirectory() as tmp:
+            wait_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=self._pr())
+            wait_res = self._integrate(wait_runner, Path(tmp))
+            self.assertEqual(wait_res.action, "waiting", wait_res.detail)
+            self.assertIn("checks are pending", wait_res.detail)
+            self.assertEqual(wait_runner.branch_ci_dispatches, [])
+            self.assertEqual(self._requests(Path(tmp)), [])
+            self._assert_no_write(wait_runner)
+
+        # (2) Full rollup green + confirmed succeeded PR-bound full CI run -> passes revalidation & merges.
+        full_green_pr = self._pr()
+        full_green_pr["mergeStateStatus"] = "CLEAN"
+        full_green_pr["statusCheckRollup"] = full_green_pr["statusCheckRollup"] + [
+            {"name": "Smoke acceptance", "conclusion": "SUCCESS", "status": "COMPLETED"},
+            {"name": "Service suites", "conclusion": "SUCCESS", "status": "COMPLETED"},
+        ]
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch=self.BRANCH,
+            repository_slug=self.REPO,
+            raw_task={
+                "generation": 1,
+                "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD},
+            },
+        )
+        gate = approved_gate()
+        prior_decision = gate.decide(candidate, full_green_pr, auto_integrator.Settings())
+        reval_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=full_green_pr)
+        _, _, fresh_checks = auto_integrator.revalidate_before_merge(
+            candidate,
+            auto_integrator.Settings(),
+            reval_runner,
+            root=REPO_ROOT,
+            status_root=REPO_ROOT,
+            canonical_state_file=None,
+            prior_gate=gate,
+            prior_decision=prior_decision,
+            prior_pr_number=44,
+            config=self.CONFIG,
+        )
+        self.assertEqual(fresh_checks.state, "green")
+
+        merge_runner = self._runner(runs=[green_run], jobs=green_jobs, pr=full_green_pr)
+        with tempfile.TemporaryDirectory() as tmp:
+            merge_res = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(
+                    status_identity_sha256="d" * 64,
+                    command_runtime_sha="b" * 40,
+                ),
+                merge_runner,
+                status_root=Path(tmp),
+                execute=False,
+                gate=gate,
+                config=self.CONFIG,
+            )
+            self.assertEqual(merge_res.action, "would_merge", merge_res.detail)
+            self.assertEqual(merge_runner.branch_ci_dispatches, [])
+            self.assertEqual(self._requests(Path(tmp)), [])
+
+    def test_standalone_confirmed_full_ci_failure_without_pre_fetched_runs(self) -> None:
+        runner = self._runner()
+        failure, reason = auto_integrator.confirmed_full_ci_failure(
+            auto_integrator.GitHubJsonCommandRunner(runner, root=REPO_ROOT),
+            repository=self.REPO,
+            pr_number=44,
+            head_sha=APPROVED_HEAD,
+            head_branch=self.BRANCH,
+            base="dev",
+            required_contexts=self.CONFIG["branch_workflow"]["task_pr"]["required_status_checks"],
+        )
+        self.assertEqual(reason, "")
+        assert failure is not None
+        self.assertIn(f"{self.RUN_ID}/1 failed required Service suites", failure)
+        self.assertEqual(len(self._actions_queries(runner)), 2)
+
+    def test_timed_out_full_ci_returns_ci_red_and_fails_final_revalidation(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        timed_out_run = self._run(
+            status="completed",
+            conclusion="timed_out",
+            created_at=ts(45),
+            updated_at=ts(25),
+        )
+        timed_out_jobs = self._jobs(
+            **{"Service suites": "timed_out", "Test sweep (shard 1)": "timed_out"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(runs=[timed_out_run], jobs=timed_out_jobs)
+            result = self._integrate(runner, Path(tmp))
+            self.assertEqual(result.action, "blocked", result.detail)
+            self.assertIn(f"{self.RUN_ID}/1 failed required Service suites", result.detail)
+            self.assertEqual(runner.branch_ci_dispatches, [])
+            self._assert_no_write(runner)
+            requests = self._requests(Path(tmp))
+            self.assertEqual(len(requests), 1)
+            request = json.loads(requests[0].read_text(encoding="utf-8"))
+            self.assertEqual(request["reason"], "ci-red")
+            self.assertEqual(request["head_sha"], APPROVED_HEAD)
+
+        full_green_pr = self._pr()
+        full_green_pr["mergeStateStatus"] = "CLEAN"
+        full_green_pr["statusCheckRollup"] = full_green_pr["statusCheckRollup"] + [
+            {"name": "Smoke acceptance", "conclusion": "SUCCESS", "status": "COMPLETED"},
+            {"name": "Service suites", "conclusion": "SUCCESS", "status": "COMPLETED"},
+        ]
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch=self.BRANCH,
+            repository_slug=self.REPO,
+            raw_task={
+                "generation": 1,
+                "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD},
+            },
+        )
+        gate = approved_gate()
+        prior_decision = gate.decide(candidate, full_green_pr, auto_integrator.Settings())
+        reval_runner = self._runner(
+            runs=[timed_out_run], jobs=timed_out_jobs, pr=full_green_pr
+        )
+        with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+            auto_integrator.revalidate_before_merge(
+                candidate,
+                auto_integrator.Settings(),
+                reval_runner,
+                root=REPO_ROOT,
+                status_root=REPO_ROOT,
+                canonical_state_file=None,
+                prior_gate=gate,
+                prior_decision=prior_decision,
+                prior_pr_number=44,
+                config=self.CONFIG,
+            )
+        self.assertEqual(ctx.exception.reason, "final-ci-red")
+        self.assertFalse(ctx.exception.waiting)
 
 
 class FullCiPostApprovalDispatchTests(unittest.TestCase):

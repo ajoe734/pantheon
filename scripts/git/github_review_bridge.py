@@ -1786,6 +1786,7 @@ class FullCiDispatchState:
     run_id: int | None = None
     run_status: str = ""
     run_conclusion: str = ""
+    fetched_runs: tuple[Mapping[str, Any], ...] | None = None
 
     @property
     def is_succeeded(self) -> bool:
@@ -2027,6 +2028,7 @@ def inspect_branch_ci_dispatch_state(
             ),
             workflow_id=workflow_id,
         )
+    runs_snapshot = tuple(runs)
     current = time.time() if now is None else now
     active_matches: list[tuple[tuple[float, int, int], FullCiDispatchState]] = []
     terminal_matches: list[tuple[int, float | None, int | None, str, str]] = []
@@ -2069,6 +2071,7 @@ def inspect_branch_ci_dispatch_state(
                         run_id=run_id,
                         run_status=status,
                         run_conclusion="",
+                        fetched_runs=runs_snapshot,
                     ),
                 )
             )
@@ -2095,6 +2098,7 @@ def inspect_branch_ci_dispatch_state(
                             run_id=run_id,
                             run_status=status,
                             run_conclusion=conclusion,
+                            fetched_runs=runs_snapshot,
                         ),
                     )
                 )
@@ -2115,6 +2119,7 @@ def inspect_branch_ci_dispatch_state(
                     run_id=run_id,
                     run_status=status,
                     run_conclusion=conclusion,
+                    fetched_runs=runs_snapshot,
                 ),
             )
         )
@@ -2155,6 +2160,7 @@ def inspect_branch_ci_dispatch_state(
                     "refusing to determine latest outcome"
                 ),
                 workflow_id=workflow_id,
+                fetched_runs=runs_snapshot,
             )
         _, latest_ts, latest_run_id, latest_conclusion, latest_status = latest_terminal
         if latest_conclusion == "success":
@@ -2168,6 +2174,7 @@ def inspect_branch_ci_dispatch_state(
                 run_id=latest_run_id,
                 run_status=latest_status,
                 run_conclusion=latest_conclusion,
+                fetched_runs=runs_snapshot,
             )
         if latest_ts is None:
             return FullCiDispatchState(
@@ -2181,6 +2188,7 @@ def inspect_branch_ci_dispatch_state(
                 run_id=latest_run_id,
                 run_status=latest_status,
                 run_conclusion=latest_conclusion,
+                fetched_runs=runs_snapshot,
             )
         ref_age = max(0.0, current - latest_ts)
         if ref_age < recent_min_interval_seconds:
@@ -2195,6 +2203,7 @@ def inspect_branch_ci_dispatch_state(
                 run_id=latest_run_id,
                 run_status=latest_status,
                 run_conclusion=latest_conclusion,
+                fetched_runs=runs_snapshot,
             )
         return FullCiDispatchState(
             status=FULL_CI_STATUS_NOT_DISPATCHED,
@@ -2207,6 +2216,7 @@ def inspect_branch_ci_dispatch_state(
             run_id=latest_run_id,
             run_status=latest_status,
             run_conclusion=latest_conclusion,
+            fetched_runs=runs_snapshot,
         )
     return FullCiDispatchState(
         status=FULL_CI_STATUS_NOT_DISPATCHED,
@@ -2215,6 +2225,7 @@ def inspect_branch_ci_dispatch_state(
             f"({normalized.head_sha[:12]})"
         ),
         workflow_id=workflow_id,
+        fetched_runs=runs_snapshot,
     )
 
 

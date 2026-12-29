@@ -3082,6 +3082,102 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
         self.assertIn("1001", cap_state.detail)
         self.assertEqual(cap_runner.branch_ci_dispatches, [])
 
+    def test_inspect_branch_ci_dispatch_state_exposes_fetched_runs_only_when_complete(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        def mk_run(run_id: int, status: str, conclusion: str | None, age_m: int) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "event": "workflow_dispatch",
+                "head_sha": HEAD,
+                "head_branch": "task/AUDIT-001",
+                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                "status": status,
+                "conclusion": conclusion,
+                "created_at": ts(age_m + 5),
+                "updated_at": ts(age_m),
+            }
+
+        class _SnapRunner(self._FullCiFakeRunner):
+            def __init__(
+                self,
+                *,
+                pages: Mapping[int, Any],
+                total_count: int | None = None,
+                error: str = "",
+            ) -> None:
+                super().__init__()
+                self.pages = dict(pages)
+                self.total_count = total_count
+                self.error = error
+
+            def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+                joined = " ".join(str(arg) for arg in args)
+                if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined:
+                    if self.error:
+                        raise bridge.GitHubReviewBridgeError(self.error)
+                    match = re.search(r"[?&]page=(\d+)", str(args[-1]))
+                    page = int(match.group(1)) if match else 1
+                    body = self.pages.get(page, {"workflow_runs": []})
+                    if isinstance(body, dict) and "workflow_runs" not in body:
+                        return body
+                    result: dict[str, Any] = {"workflow_runs": list(body)}
+                    if self.total_count is not None:
+                        result["total_count"] = self.total_count
+                    return result
+                return super().run_json(args, payload=payload)
+
+        hundred = [mk_run(i, "completed", "success", 200 - i) for i in range(1, 101)]
+        latest = mk_run(101, "completed", "failure", 1)
+
+        complete = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={1: hundred, 2: [latest]}, total_count=101),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertIsNotNone(complete.fetched_runs)
+        assert complete.fetched_runs is not None
+        self.assertEqual(len(complete.fetched_runs), 101)
+        self.assertEqual(complete.fetched_runs[-1]["id"], 101)
+
+        errored = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={}, error="HTTP 502 Bad Gateway"),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(errored.status, "unknown")
+        self.assertIsNone(errored.fetched_runs)
+
+        malformed = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={1: {"total_count": 1}}),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(malformed.status, "unknown")
+        self.assertIsNone(malformed.fetched_runs)
+
+        truncated = bridge.inspect_branch_ci_dispatch_state(
+            _SnapRunner(pages={1: hundred, 2: []}, total_count=101),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(truncated.status, "unknown")
+        self.assertIsNone(truncated.fetched_runs)
+
 
 if __name__ == "__main__":
     unittest.main()
