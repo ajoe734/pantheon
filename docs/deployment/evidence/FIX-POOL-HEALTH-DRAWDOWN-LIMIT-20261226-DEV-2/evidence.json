@@ -306,30 +306,9 @@
      "contains": "def _raised_revision_floor("
     }
    },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot unseen account read marks",
-    "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_heartbeat_seen, _pool_risk_unseen_read_day",
-    "cadence": "per heartbeat overwrite; once at startup backfill",
-    "size": "<=66 B + 12 B per paper summary",
-    "growth_per_day": "0 B",
-    "cap": "one value per summary; heartbeat id <=64 B",
-    "cleanup": "leaves with summary on retirement; stripped from served_view",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "current[HEARTBEAT_SEEN_KEY] = _bounded_ladder_text("
-    }
-   }
+   {"owner": "telemetry (services/telemetry/pool_risk_snapshot.py)", "kind": "json_summary_field", "register_class": "RC2", "name": "PoolRiskSnapshot unseen account read marks", "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_heartbeat_seen, _pool_risk_unseen_read_day", "cadence": "per heartbeat overwrite; once at startup backfill", "size": "<=66 B + 12 B per paper summary", "growth_per_day": "0 B", "cap": "one value per summary; heartbeat id <=64 B", "cleanup": "leaves with summary on retirement; stripped from served_view", "bound_proof": {"file": "services/telemetry/pool_risk_snapshot.py", "contains": "current[HEARTBEAT_SEEN_KEY] = _bounded_ladder_text("}}
   ],
-  "unseen_read_marks": {
-   "new_writers": 0,
-   "manifest_sync_required": true,
-   "cadence": "_pool_risk_heartbeat_seen: overwritten per heartbeat by the existing summary write. _pool_risk_unseen_read_day: set at most once by startup backfill.",
-   "size": "<=66 B value (64 B content cap) and a 10-character date per paper summary; 3 hosted trading pools; 0 B growth per day.",
-   "cleanup": "leaves with the summary on retirement; stripped from served_view"
-  }
+  "unseen_read_marks": {"new_writers": 0, "manifest_sync_required": true, "cadence": "_pool_risk_heartbeat_seen: overwritten per heartbeat by the existing summary write. _pool_risk_unseen_read_day: set at most once by startup backfill.", "size": "<=66 B value (64 B content cap) and a 10-character date per paper summary; 3 hosted trading pools; 0 B growth per day.", "cleanup": "leaves with the summary on retirement; stripped from served_view"}
  },
  "review_independence": {
   "owner": "Claude2",
@@ -411,27 +390,5 @@
    "operational_effect": "A hosted summary with heartbeats keeps a legacy day known only when the day's inventoried amounts agree with the stored one."
   }
  },
- "review_reopen_round_32": {
-  "reopened_head": "057b3a123cd7d75fd46fe1dfca5e1b6118405a99",
-  "reviewer": "Codex",
-  "cases": "test_round32_upgrade_never_claims_what_replay_contradicts: the five review cases plus the flat cash=0 variant; all six failed before the fix.",
-  "findings_1_2": "A last heartbeat outside the inventory may have carried an unretained account read: every row from its day on reports no peak, drawdown or ladder state.",
-  "finding_3": "An unproven reading leaves every later ladder state null; a policy version change after one, below the peak, also leaves the peak unproven.",
-  "exemption_for_review": "The heartbeat is taken to carry no account facts when a runtime_state_snapshot with metadata.state_digest on the current binding is timed at or before it: paper_runtime.py adds account_facts to snapshots only (git log -S finds no heartbeat that ever did). Without this, every upgraded summary with a current-release heartbeat would be unknown. Hosted events were not inspected.",
-  "tests_changed": "Plain-heartbeat regressions (rounds 5, 6, 14, 15) now stamp state_digest. Regressions whose last uncovered heartbeat carries account facts (rounds 9, 12, 13, 14, 15, 16 and test_main_routes round11 case 2e) now expect refusal from that day. _r31_values compares ladder_state; a null ladder alone counts as a ladder refusal only.",
-  "operational_effect": "A refused peak or ladder state stays refused until the causing row leaves the 400-row retention.",
-  "not_covered": "An account-only heartbeat overwritten by a later covered or release-proven heartbeat, or cleared by a binding switch, leaves no field to detect it.",
-  "verification": {
-   "note": "local, offline, PANTHEON_DEPENDENCY_PYTHON; each batch exit 0",
-   "batches": [
-    "test_pool_risk_snapshot.py: 912 passed, 4 skipped (before the marker length bound)",
-    "acceptance pool_risk_snapshot_day + drawdown ladder, capital risk_policy, persona pool_policy, ladder reader, ledger_book: 163 passed, 4 subtests",
-    "test_main_routes.py + test_runtime_summary_projection.py: 218 passed, 179 subtests",
-    "other test_runtime_summary*.py: 109 passed, 1 skipped, 63 subtests",
-    "other services/telemetry tests: 436 passed, 2 skipped, 74 subtests",
-    "rounds 9, 12, 14-16, 32 after the marker length bound: 172 passed"
-   ],
-   "timeouts_not_counted": "two combined batches exceeded 590 s (exit 124) and were split"
-  }
- }
+ "review_reopen_round_32": {"reopened_head": "057b3a123cd7d75fd46fe1dfca5e1b6118405a99", "reviewer": "Codex", "cases": "test_round32_upgrade_never_claims_what_replay_contradicts: the five review cases plus the flat cash=0 variant; all six failed before the fix.", "findings_1_2": "A last heartbeat outside the inventory may have carried an unretained account read: every row from its day on reports no peak, drawdown or ladder state.", "finding_3": "An unproven reading leaves every later ladder state null; a policy version change after one, below the peak, also leaves the peak unproven.", "exemption_for_review": "The heartbeat is taken to carry no account facts when a runtime_state_snapshot with metadata.state_digest on the current binding is timed at or before it: paper_runtime.py adds account_facts to snapshots only (git log -S finds no heartbeat that ever did). Without this, every upgraded summary with a current-release heartbeat would be unknown. Hosted events were not inspected.", "tests_changed": "Plain-heartbeat regressions (rounds 5, 6, 14, 15) now stamp state_digest. Regressions whose last uncovered heartbeat carries account facts (rounds 9, 12, 13, 14, 15, 16 and test_main_routes round11 case 2e) now expect refusal from that day. _r31_values compares ladder_state; a null ladder alone counts as a ladder refusal only.", "operational_effect": "A refused peak or ladder state stays refused until the causing row leaves the 400-row retention.", "not_covered": "An account-only heartbeat overwritten by a later covered or release-proven heartbeat, or cleared by a binding switch, leaves no field to detect it.", "verification": {"note": "local, offline, PANTHEON_DEPENDENCY_PYTHON; each batch exit 0", "batches": ["test_pool_risk_snapshot.py: 912 passed, 4 skipped (before the marker length bound)", "acceptance pool_risk_snapshot_day + drawdown ladder, capital risk_policy, persona pool_policy, ladder reader, ledger_book: 163 passed, 4 subtests", "test_main_routes.py + test_runtime_summary_projection.py: 218 passed, 179 subtests", "other test_runtime_summary*.py: 109 passed, 1 skipped, 63 subtests", "other services/telemetry tests: 436 passed, 2 skipped, 74 subtests", "rounds 9, 12, 14-16, 32 after the marker length bound: 172 passed"], "timeouts_not_counted": "two combined batches exceeded 590 s (exit 124) and were split"}}
 }
