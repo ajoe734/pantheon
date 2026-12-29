@@ -315,12 +315,19 @@ def _upgrade(path, events, source, inventory, through):
     return served
 
 
+_FRESH: dict[str, dict] = {}  # a replay of the same events is the same for every way of starting
+
+
 def _fresh(tmp_path, events):
+    key = json.dumps(events, sort_keys=True)
+    if key in _FRESH:
+        return copy.deepcopy(_FRESH[key])
     store = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
     for event in events:
         store.project_event(copy.deepcopy(event))
     served = store.get(events[0]["runtime_id"], tenant_id="tenant-dev")
     store.close()
+    _FRESH[key] = copy.deepcopy(served)
     return served
 
 
@@ -1443,8 +1450,11 @@ def _r47_cases():
     }
 
 
-@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
-@pytest.mark.parametrize("case", sorted(_r47_cases()))
+# The omitted-read cases start all three ways; the complete-list ones are refused by the upgrade itself.
+@pytest.mark.parametrize("case, start", [
+    (case, start) for case in sorted(_r47_cases())
+    for start in (["upgrade", "no_source", "retained"] if case.startswith("foreign") else ["upgrade"])
+])
 def test_r47_stored_rows_and_digests_need_a_reachable_order(
     postgres, tmp_path, monkeypatch, case, start,
 ):

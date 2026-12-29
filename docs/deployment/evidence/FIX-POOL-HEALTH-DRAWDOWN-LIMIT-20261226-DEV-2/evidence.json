@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "6ae498cccd489afaa169e7957d22530cbabeb9fc",
+ "base": "6c8ce73c9786c6661b3680b70c0284235f563919",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -323,43 +323,51 @@
   "manifest_sync_required": true
  },
  "r46": {
-  "scope": "Codex reopen of #9452 @2339e251e8: a flat (rank 1) row was released by facts, policy and revision alone when the search was incomplete or no state rebuilt its digest.",
+  "note": "r46 is verbatim under r46 in this blob (git cat-file -p <blob>).",
+  "blob": "dd59f3286361bc6c2c156da71843deaf489f009f",
+  "manifest_sync_required": true
+ },
+ "r47": {
+  "scope": "Codex reopen of #9452 @ee73829525, four findings on the older writer's flat rows.",
   "fixes": [
-   "A flat row is exact only when one state gives facts, policy, revision, digest and previous_digest (pre-quarantine claim when present). The only other replaced row accepted is the same facts and policy under the other calendar_basis.",
-   "Not exact is unexplained when the search is incomplete, or the row was written more than once and the day can leave its amounts.",
-   "Publication times that no order can tell apart are made equal, so N repeats of one write cost their count: complete lists with N=12/65 are fully searched and accepted."
+   "1-2: a non-exact flat row also stays unexplained unless listed amounts and policies (missing limit and gross_limit included) can spell both its digest and its previous_digest.",
+   "3: the policy or failed policy read of any earlier listed day may be delivered late, not only the previous day's; only that fact is carried, at most 8 distinct ones.",
+   "4: without a refusal in the list, neighbouring ledger revisions with the same flatness count as one, so repeats that differ only by revision cost their count."
   ],
   "persisted_state": "unchanged from r45: no new field, writer, table or schedule; daily increment 0 B",
   "limits": [
-   "Other days' late deliveries are not modelled. A row written once, or holding amounts its fully searched day never leaves, still goes to the amount and same-policy checks; requiring a full match there refused complete inventories (73 snapshot tests).",
-   "A day past the search bounds now refuses a row no tried order leaves in full, even from a complete list (random check: 1 flat row of 333, 14 writes in the day)."
+   "Removing the written-once / amount-in-states release outright refused complete inventories (72 snapshot tests), so it stays for rows whose every value is listed: an omitted write that carries no value absent from the list is left to the amount and same-policy checks.",
+   "A day whose distinct writes still exceed the search bound, or an inventory holding a refusal where revisions are not merged, stays refused (fail closed).",
+   "Earlier days with more than 8 distinct deliverable policy reads get no late delivery beyond the previous day's, and stay refused.",
+   "An incomplete list that is once certified is not rechecked by a later startup (unchanged)."
   ],
   "verification": [
    {
+    "command": "test_r47_* against ee73829525 pool_risk_snapshot.py (first 27 cases)",
+    "result": "15 failed, 12 passed (red before the fix)"
+   },
+   {
     "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
-    "result": "215 passed, exit 0"
+    "result": "242 passed, exit 0"
    },
    {
     "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
     "result": "955 passed, 4 skipped, exit 0"
    },
    {
-    "command": "pytest -q test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-    "result": "150 passed, 123 subtests, exit 0"
-   },
-   {
     "command": "pytest -q <all other services/telemetry/test_*.py>",
-    "result": "689 passed, 3 skipped, 197 subtests, exit 0"
+    "result": "789 passed, 3 skipped, 320 subtests, exit 0"
    },
    {
-    "command": "test_r46_* against 2339e251e8 pool_risk_snapshot.py",
-    "result": "18 failed, 6 passed (red before the fix)"
+    "command": "pytest -q persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+    "result": "50 passed, exit 0"
    },
    {
-    "command": "1200 random same-day arrival orders written by the real b9495a9d store (ad hoc)",
-    "result": "333 flat and 858 valued rows; no complete list refused on a fully searched day; 1 flat and 25 valued refused, all past the search bounds"
+    "command": "1500 random two-day write sets, all arrival orders, with and without merging revisions (ad hoc)",
+    "result": "465 had writes merged; rows and revision counts identical in all 1500"
    }
   ],
+  "ci_runtime_risk": "Not proven either way. CI took 394s of the 480s bound on fd0f9664ee; the ladder reader file has grown from 54s to 235s on this host since. branch-ci.yml is unchanged: the granted split applies only if the post-approval runtime job times out. Tests now reuse one fresh replay per event set.",
   "manifest_sync_required": true
  }
 }
