@@ -2409,6 +2409,7 @@ def _add_component_report_row(reports: dict, record: Mapping[str, Any], fetched_
             f"collector bundle rows of the {day} {category} report add up to more than its total")
 
 
+@_reports_malformed
 def _component_reports_proven(transport: BundleTransport, bundle: VerifiedBundle, *,
                               check_row: Callable[[Mapping[str, Any]], Any],
                               deadline: float | None, raw_read_concurrency: int) -> bool:
@@ -4284,7 +4285,19 @@ class CollectorBundleAdapter:
         deadline = _OP_DEADLINE.get()
         if deadline is None and self.read_budget_seconds is not None:
             deadline = time.monotonic() + max(self.read_budget_seconds, 0.0)
-        for _, key, entry in pending:
+        queue = list(pending)
+        deferred_failed: list[tuple[datetime, str, Mapping[str, Any]]] = []  # failed reads held for a retry
+        retried = False
+        position = 0
+        while True:
+            if position == len(queue):
+                # Nothing later moved the cursor: the held ones are read again, oldest failure first.
+                if not deferred_failed or any(b.status != "paused" or b.resolution for b in verified):
+                    break
+                queue += sorted(deferred_failed, key=lambda t: self._turn(transport, t[2])[0])
+                deferred_failed, retried = [], True
+            finished, key, entry = queue[position]
+            position += 1
             is_replay = key in replay_keys
             if is_replay:
                 if hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
@@ -4308,18 +4321,28 @@ class CollectorBundleAdapter:
                 continue
             skip = partial_skip if key == base_cursor else 0
             claimed, admitted, reserved_bytes = set(hold.claimed), set(hold.admitted), hold.reserved_bytes  # returned if this bundle cannot be read
+            retrying = retried and position > len(pending)
+            if retrying and hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
+                continue  # the failure order gives the others their turn in a later pull
             replayed_component = is_replay and is_component_entry
             has_later_bundle = (not is_replay) and any(k > key for _, k, _ in pending)
             # A bad bundle must not end a pull that still has something else to recover.
-            isolate_component_errors = is_component_entry and bool(replays or has_later_bundle or verified)
-            if not is_replay and is_component_entry and has_later_bundle and self._turn(transport, entry)[1]:
+            isolate_component_errors = is_component_entry and bool(
+                replays or has_later_bundle or verified or deferred_failed or isolated_component_keys)
+            if (not is_replay and not retrying and is_component_entry and (has_later_bundle or deferred_failed)
+                    and self._turn(transport, entry)[1]):
                 logger.error(
                     "volume components %s previously failed; isolating to advance later bundles",
                     raw_entry_run_id,
                 )
                 unreadable.add(key)
                 isolated_component_keys.add(key)
+                deferred_failed.append((finished, key, entry))
                 continue
+            if retrying:
+                unreadable.discard(key)
+                isolated_component_keys.discard(key)
+                hold.rereads += 1
             hold.rereads += replayed_component  # charged before the first read, so a failed one counts too
             try:
                 if self._priority_latest_enabled() and priority_state.get("items") and key < str(priority_state.get("key") or ""):
@@ -4604,10 +4627,15 @@ class CollectorBundleAdapter:
             if bundle.status in {"paused", "partial"}:
                 # Material after an unresolved bundle must remain pending.
                 unverified_pending = True
+                if bundle.status == "paused" and deferred_failed:
+                    del queue[position:]  # it does not move the cursor: the held reads still get a turn
+                    continue
                 break
             if bundle.status != "paused":
                 remaining -= max(len(bundle.items) - skip, 0)
 
+        if retried and not replays:
+            verified.sort(key=lambda b: b.cursor)  # a retried bundle was read after later ones
         all_records: list[SourceRecord] = []
         paused: list[str] = []
         for bundle in verified:
@@ -5665,6 +5693,7 @@ class CollectorBundleAdapter:
         )
         return validate_external_source_record(record, connector=self.connector(), force=True)
 
+    @_reports_malformed
     def _volume_component_row(
         self, item_id: str, row: Mapping[str, Any], manifest_item: Mapping[str, Any],
     ) -> dict[str, Any]:

@@ -231,5 +231,16 @@
     "advisory_guard": "build-input reader inventory guard (continue-on-error in branch-ci.yml) fails locally: it lists readers added here and readers in files this task does not touch. The inventory file is outside this task's artifacts.",
     "earlier_ci_failures": "all attempt 1. Runtime mirror guard/Diff budget (b66272b6); sweep shard 2 test_retention_dry_run (193c0be0); Smoke/Storage manifest check (35cbe805); Smoke/source ingestion tests raw_hash_mismatch (7ac0cf0a); sweep shard 1 test_dev_tw_market_refresh 600s timeout (8410bcbd). Each rechecked above.",
     "hosted": "Not run."
+  },
+  "review_findings_082179e755": [
+    "P1-1: with no later price run, a broken tail component raised every pull while the repaired earlier one, which had failed once, was skipped for good.",
+    "P1-2: an unparsable url in a component row raised ValueError out of the whole-report check and held the price cursor, also for unlisted symbols."
+  ],
+  "verification_082179e755_fixes": {
+    "P1-1": "A held failed read is read again in the same pull when nothing later moves the cursor (also behind a paused run), oldest failure first, within the reread cap and read deadline.",
+    "P1-2": "_volume_component_row and _component_reports_proven report malformed fields as SourceEvidenceError, so the component is isolated.",
+    "regressions": "30 cases through _runtime_world in test_intraday_volume_bounds.py; the 24 reproductions of the two findings failed before the fix.",
+    "local": "bounds, basis and retention 649 passed; the other collector_bundle test files 1850 passed, 6 skipped (split batches; two combined runs hit 590s and are not counted); hosted probes and retention dry run 652 passed.",
+    "hosted": "Not run."
   }
 }

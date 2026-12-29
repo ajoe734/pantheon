@@ -10,6 +10,7 @@ import gc
 import hashlib
 import json
 import os
+import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -540,7 +541,7 @@ def test_cached_rows_the_shrunk_list_leaves_unstored_stay_degraded_until_sealed(
     assert _deliver(adapter, root, cursor=price.next_cursor, run="settled").observed["health_state"] == "healthy"
 
 
-def _publish_price_again(host: Path) -> None:
+def _publish_price_again(host: Path, *, status: str = "complete") -> None:
     """A later complete price run, so a price pull follows the consumed components bundle."""
     bundle, config, reports = _collector_modules()
     (first,) = [p for p in (host / "bundles").rglob("manifest.json") if p.parent.name == PRICE_RUN]
@@ -552,7 +553,7 @@ def _publish_price_again(host: Path) -> None:
                        json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
     bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
         policy=policy, run_id=PRICE_RUN + "-later", items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
-        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z")
+        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z", status=status)
     _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
 
 
@@ -4306,3 +4307,77 @@ def test_a_held_store_or_full_capacity_beside_an_unproven_tail_recovers_once(
     seen = [tick() for _ in range(8)]
     assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
     assert not any(_TAIL_RUN in mark for _, _, mark, _ in seen), seen
+
+
+@pytest.mark.parametrize("fault", ["manifest.json", "items.jsonl", "raw"])
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("cadence", [0, 600, 1800])
+def test_a_repaired_bundle_is_recovered_with_no_later_price_run_and_a_broken_tail(
+        tmp_path, monkeypatch, cadence, max_records, fault):
+    """Both components lie past the cursor, and the earlier one already failed a read."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    _publish_components(host, _items(), run_id=_FRONT_RUN)
+    _publish_components(host, _items(), run_id=_TAIL_RUN)
+    _host_status(host)
+    repair = _break_bundle(host, _FRONT_RUN, fault)
+    _break_bundle(host, _TAIL_RUN, "manifest.json")
+    seen = [tick() for _ in range(2)]
+    assert not _stored(root), seen
+
+    repair()
+    seen = [tick() for _ in range(9)]
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+    assert not any(_TAIL_RUN in str(path) for d in _cache_dirs(root) for path in d.rglob("*boundary*")), seen
+
+
+@pytest.mark.parametrize("symbol", ["0050", "2330"])
+@pytest.mark.parametrize("cadence, max_records", [(1800, 500), (600, 500), (0, 1)])
+def test_a_component_row_with_an_unparsable_url_never_holds_the_price_cursor(
+        tmp_path, monkeypatch, cadence, max_records, symbol):
+    """0050 is off the list here, so its row is only judged by the whole-report check."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    intact = _items()
+    bad = [replace(item, url="https://[twse")
+           if f"-{symbol}-" in item.item_id and "intraday_odd" in item.item_id else item
+           for item in intact]
+    assert bad != intact
+    _publish_components(host, bad, run_id=_FRONT_RUN)
+    _publish_price_again(host)
+
+    seen = [tick() for _ in range(5)]
+    assert any(mark == PRICE_RUN + "-later" for _, _, mark, _ in seen), seen
+    assert not _stored(root), seen
+    assert any("volume_components_unreadable" in r for *_, reasons in seen for r in reasons), seen
+
+    shutil.rmtree(next(p.parent for p in (host / "bundles").rglob("manifest.json") if p.parent.name == _FRONT_RUN))
+    _publish_components(host, intact, run_id=_FRONT_RUN)
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+    assert seen[-1][0] == "completed", seen
+
+
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("cadence", [0, 600, 1800])
+def test_a_repaired_bundle_is_recovered_behind_a_paused_price_run(tmp_path, monkeypatch, cadence, max_records):
+    """A paused later run does not move the cursor, so the held read cannot wait for it."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    _publish_components(host, _items(), run_id=_FRONT_RUN)
+    repair = _break_bundle(host, _FRONT_RUN, "manifest.json")
+    _publish_price_again(host, status="paused")
+    seen = [tick() for _ in range(2)]
+    assert not _stored(root), seen
+
+    repair()
+    seen = [tick() for _ in range(9)]
+    assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+    assert not any(mark == PRICE_RUN + "-later" for _, _, mark, _ in seen), seen
