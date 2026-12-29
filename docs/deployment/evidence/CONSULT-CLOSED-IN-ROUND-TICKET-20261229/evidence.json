@@ -1,0 +1,60 @@
+{
+  "task_id": "CONSULT-CLOSED-IN-ROUND-TICKET-20261229",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "root_cause_class": "RC2 WP2.3 / RC6 WP6.1 WP6.4",
+  "functional_evidence_only": true,
+  "baseline": {
+    "dev": "c879518a9dc439a1dff43adf5ba879b1a0e5fdb9",
+    "dependency": "BFF-INBOX-PRESERVE-READY-MEETING-WORK-20261229 (#9494)",
+    "reproduction": "Isolated PostgreSQL 16, coordinator test_round_join.py. Exit 1, both persona and human cases failed at the empty issuing meeting array after a single dispatch and successful next-meeting read.",
+    "cause": "Consultation kept the round-two receipt but only enriched adoption and prior work. BFF omitted that receipt and the probe checked only closing adoptions."
+  },
+  "contract": [
+    "Verify the closed round-two wait and successful dispatch receipt against the tenant, meeting, source, deterministic Research ticket and downstream pointer. Never infer issuance from a wait, narrative or prior work.",
+    "Retain the original assignment alongside its separate current owner read. Suppress duplicates and apply existing viewer, evidence and failed review rules. Strip display enrichment on executor load.",
+    "Check the same Research ticket, evidence, viewer denial and next-meeting opportunity through acceptance/probes/meeting-action-followthrough. An open revision zero ticket remains pending submission and independent acceptance."
+  ],
+  "runtime_budget": {
+    "trigger": "Existing detail GET only. No extra list reads. At most one extra Research GET per eligible detail, zero for a ticket already represented by an adoption or prior snapshot.",
+    "storage": "Request-local projection. No new or changed persistent writer, schedule, queue, cache or service. Zero persistent objects and zero bytes of daily growth. Request memory is released on return."
+  },
+  "manifest_sync_required": false,
+  "hosted": "Coordinator owns read-only verification of the deployed exact version. No hosted probes, deployment, data edits or ticket issuance by the worker.",
+  "residual_findings": [
+    {
+      "owner": "RC6 WP6.3 ACCEPTANCE-COCKPIT-READ-MODEL-20261209",
+      "finding": "Coordinator reported probe:cockpit-roster-under-concurrent-reads as the sole failure on Root 52513352578. The official same-version read-only rerun at 13:34Z passed 5+2. Original verdict retained. No cockpit changes."
+    }
+  ],
+  "validation": {
+    "base": "cf4152fbeae5700b7b0aa00305f5e61f9631d74a",
+    "isolation": "Checkout-scoped interpreter provisioned via scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. PG runs used scripts.disposable_container.postgres_container with postgres:16-alpine, RESEARCH_MEETING_TEST_DSN on loopback and per-test disposable schemas. Coordinator fixtures ran with bytecode and pytest cache disabled. EVD is the coordinator's read-only check-20261226-PyhrFe70 directory from the brief.",
+    "batches": [
+      {
+        "cmd": "python3 -m pytest -q --tb=short --disable-warnings acceptance/test_meeting_action_followthrough.py",
+        "passed": 426,
+        "exit": 0
+      },
+      {
+        "cmd": "python3 -m pytest -q --tb=short -rs --disable-warnings services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/test_workflow_executor.py",
+        "passed": 147,
+        "exit": 0
+      },
+      {
+        "cmd": "python3 -B -m pytest -p no:cacheprovider -q --tb=short --disable-warnings -rs services/consultation/tests/test_persona_meeting_action_loop.py \"$EVD/test_round_join.py\" \"$EVD/test_round_inbox.py\"",
+        "passed": 135,
+        "exit": 0,
+        "pg16": true
+      },
+      {
+        "cmd": "python3 -m pytest -p no:cacheprovider -q --tb=short --disable-warnings -rs services/control-plane/bff/meetings services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_management_display_names.py acceptance/test_meeting_review_disposition.py",
+        "pg16": true,
+        "first_attempt": "215 s timeout, wrapper exit 1, excluded from totals. Entire batch repeated with a 430 s bound.",
+        "passed": 422,
+        "exit": 0
+      }
+    ],
+    "passed": 1130
+  }
+}
