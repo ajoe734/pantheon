@@ -4,7 +4,7 @@
   "owner": "Codex2",
   "reviewer": "Claude",
   "scope": "RC2 strategy discovery, follow-up to #8902, #8982 and #9398",
-  "code_commit_sha": "9caa684d22bce077104482fd9b0329b0d5cd7c6b",
+  "code_commit_sha": "39be67b1756139a36150989e6bedd215f2fcdf20",
   "base_dev_sha": "25a7571191d02cd8e22b711d2074089319c66560",
   "reproduction": {
     "commit": "be898eea41",
@@ -12,6 +12,13 @@
     "exit": 1,
     "expected_failures": 3,
     "observed": "With EPS 2/2 the original offline probe reported the two datasets as unsupported even with TAIEX present and P/E 1/2. The resolver alone failed to flag either absent series."
+  },
+  "review_follow_up": {
+    "previous_head": "9f09d56e997caabb503f50ed6268b58b05b4ec41",
+    "command": "timeout 150 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_gate_market_fundamentals.py -k 'mixed_controller_tally or mixed_admission_loads'",
+    "before": "New assertions on the previous implementation failed in all 4 cases (exit 1). With TAIEX and both P/E values present, _admit_card_specs reported two holds after admitting EPS first and one after admitting the index card first.",
+    "after": "4 passed (exit 0), included in the full suite below. Both orders gave zero holds and empty missing_datasets. Only the admitted index card read an index partition. Neither order read valuation partitions. Once attempted, genuine coverage gaps were still counted.",
+    "semantics": "The in-memory tally omits unchecked companion fields on a trusted market. Admission and the probe still request actual reads. Unsupported fields and unverified inline series still fail closed."
   },
   "verification_scope": "Local isolated normalized JSONL gzip fixtures, provisioned Python 3.12.3. No hosted reads, deployment, backfill, running service or Registry mutation.",
   "results": [
@@ -51,6 +58,7 @@
   },
   "manifest_sync_required": false,
   "residual_findings": [
+    "Controller memory guard follow-up for RC2. In an isolated card_evaluation_readiness(reuse_loaded_market=True) check, EPS then two TAIEX readiness calls produced one _read_mixed_series call. MARKET_EVALUATION_LOCK.locked() was false there and the memory probe had zero new calls since EPS. The cached branch in replication_controller.py can start a first companion read outside the guard. The controller owner should guard those allocations. The post-admission tally performs no such reads.",
     "The generic non-filing feed._read_observations path can substitute the catalogue default for collector envelope availability. In the isolated index check it yielded May 15 10:00Z for a May 16 10:00Z release. This gate uses the same partition, normalized row and catalogue readers with explicit stored timestamps. Other consumers remain with the source owner for review.",
     "Historical P/E coverage and the other filing deficits remain source-owner work. The dispatch's two early valuation entities do not establish coverage of the market. No hosted served count inferred."
   ],
@@ -59,26 +67,26 @@
     {
       "command": "timeout 1100 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_{gate_market_fundamentals,card_admission_unserved_inputs}.py --durations=5",
       "exit": 0,
-      "passed": 63,
-      "seconds": 296.62
+      "passed": 65,
+      "seconds": 237.56
     },
     {
       "command": "timeout 480 python -m pytest -q --disable-warnings --tb=short services/registry/test_{candidate_pool,factor_rule}.py services/source_ingestion/tests/test_{candidate_pool_market_feed,feature_catalogue}.py -k 'index or valuation or point_in_time or fundamental or regime or dated_input or qualified or availability or alias' --durations=5",
       "exit": 0,
       "passed": 53,
-      "seconds": 128.11
+      "seconds": 115.44
     },
     {
       "command": "timeout 480 python -m pytest -q --disable-warnings --tb=short services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py::test_completed_backfill_satisfies_gate_market_fundamental_coverage_gaps",
       "exit": 0,
       "passed": 1,
-      "seconds": 127.66
+      "seconds": 81.68
     },
     {
       "command": "timeout 360 python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_{admission,replication_controller}.py services/research/tests/test_template_demand_search.py -k 'test_admission or card_readiness or attach_market_fundamentals or market_from_dataset' --durations=5",
       "exit": 0,
       "passed": 15,
-      "seconds": 15.78
+      "seconds": 15.73
     }
   ],
   "incomplete_batches": [
@@ -108,6 +116,6 @@
       "follow_up": "Last working directory was the paper admission integration test. Its batch is excluded from passing counts. Reran affected admission, controller readiness and market attachment tests separately."
     }
   ],
-  "passed_total": 132,
+  "passed_total": 134,
   "commands_note": "Bash brace expansion. python denotes the provisioned checkout interpreter. Only exit 0 batches count."
 }
