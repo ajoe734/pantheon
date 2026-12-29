@@ -2204,6 +2204,27 @@ _LEGACY_LATE = 8  # distinct writes of the previous day tried as delivered late;
 _LEGACY_START = (None, -1, None, None, None, None, None, None, None)  # see _legacy_apply
 
 
+def _untimed_publications(steps: Sequence[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """``steps`` with the publication times no order can tell apart made equal, so repeats cost their count.
+
+    A time only decides which of two books of one revision stands, or how it ranks against a refusal.
+    """
+    publications = [step[5] for step in steps if step[5] is not None]
+    if any(refused_at is not None for _, _, refused_at in publications):
+        return list(steps)
+    flats: dict[int, set[bool]] = {}
+    times: dict[int, str] = {}
+    for _, book, _ in publications:
+        if book is not None:
+            flats.setdefault(book[0], set()).add(book[2])
+            times[book[0]] = min(book[1], times.get(book[0], book[1]))
+    return [
+        step if step[5] is None or step[5][1] is None or len(flats[step[5][1][0]]) > 1 else
+        (*step[:5], (step[5][0], (step[5][1][0], times[step[5][1][0]], step[5][1][2]), None), *step[6:])
+        for step in steps
+    ]
+
+
 def _legacy_row_revisions(
     events: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, int], Callable[..., int], Callable[..., tuple[set[Any], bool]]]:
@@ -2217,9 +2238,8 @@ def _legacy_row_revisions(
     was overwritten.
     """
     by_day: dict[str, list[tuple[Any, ...]]] = {}
-    for ev in events:
-        for step in _legacy_steps(ev):
-            by_day.setdefault(step[0].isoformat(), []).append(step)
+    for step in _untimed_publications([step for ev in events for step in _legacy_steps(ev)]):
+        by_day.setdefault(step[0].isoformat(), []).append(step)
     state = _LEGACY_START
     before: dict[str, tuple[Any, ...]] = {}
     in_order: dict[str, int] = {}
@@ -3694,10 +3714,9 @@ def _replaced_row_digests(row: Mapping[str, Any], replaced: Optional[tuple[Any, 
 def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tuple[bool, bool]]:
     """Ask whether the older writer could have left a row, given these events in any arrival order.
 
-    The returned function gives ``(exact, unexplained)``: ``exact`` when some order ends on the row's
-    amounts, policy (a missing limit included) and revision, and for a valued row on both its digests;
-    ``unexplained`` when no order leaves a valued row, when a flat row has more writes than any order gives
-    it or replaced another row, or when the orders are too many to search and none tried leaves it.
+    The returned function gives ``(exact, unexplained)`` for an older writer's row: ``exact`` when one order
+    ends on its amounts, policy (a missing limit included), revision and both its digests; ``unexplained``
+    when no order searched does.
     """
     end_states = _legacy_row_revisions(events)[2]
 
@@ -3745,27 +3764,15 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
                 for state in states
             )
             return exact, not exact
-        if rank == 1:
-            # A replaced row left its digest behind: the arrival order must also have replaced that row.
-            target = (facts, _policy_claim(claim), revision)
-            matching = [state for state in states if state[:3] == target]
-            # Only states that rebuild the stored row itself can speak about the one it replaced.
-            rebuilt = [state for state in matching if written in _flat_row_digests(row, facts, state[3])]
-            states = {state[:3] for state in states}
-            # The same facts under the other calendar basis are a replaced row the simulation does not count.
-            if complete and rebuilt and replaced not in _flat_row_digests(row, facts, rebuilt[0][3]) - {written} \
-                    and not any(
-                        replaced is None if state[4] is None else replaced in _flat_row_digests(row, *state[4])
-                        for state in rebuilt
-                    ):
-                return False, True  # every order that leaves this row replaced another one
-        if (facts, _policy_claim(claim), revision) in states:
-            return True, False
-        if not complete:
-            return False, True
-        # One end state must explain the amounts, the policy and the revision together.
-        counts = [n for f, p, n in states if f == facts and p == _policy_claim(claim)]
-        return False, bool(counts) and revision > max(counts)
+        # A flat row, the same way: a matching triple alone, searched out or not, is no proof.
+        target = (facts, _policy_claim(claim), revision)
+        exact = any(
+            state[:3] == target
+            and written in _flat_row_digests(row, facts, state[3])
+            and (replaced is None if state[4] is None else replaced in _flat_row_digests(row, *state[4]))
+            for state in states
+        )
+        return exact, not exact
 
     return verdict
 
