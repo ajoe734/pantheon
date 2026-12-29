@@ -2573,6 +2573,38 @@ def _attempted(row):
     return [r['template_id'] for r in row['discovery']['template_search']['attempts'].values()]
 
 
+@pytest.mark.parametrize('legacy_start', [False, True])
+def test_volume_variants_share_each_round_and_resume_across_restarts(tmp_path, legacy_start):
+    volume = [view for view in entries()
+              if (tpl := view['entry']['metadata']['alpha_template'])['origin']['library'] == 'qlib_alpha158'
+              and tpl['family'] == 'volume' and tpl['scope'] == 'time_series']
+    assert len(volume) == 40
+    family = 'template:qlib_alpha158:volume'
+    formulas = ['CORD', 'CORR', 'VMA', 'VSTD', 'VSUMD', 'VSUMN', 'VSUMP', 'WVMA']
+    windows = [10, 20, 30, 5, 60]  # registry-id order within each formula
+    if legacy_start:
+        # Reproduce the ten attempts already on disk before this ordering change.
+        prior = sorted(volume, key=lambda view: view['entry']['registry_id'])[:10]
+        search, _, demand, _ = setup_search(tmp_path, templates=prior)
+        assert set(_attempted(search.run(demand))) == {
+            f'qlib_alpha158:{name}{d}' for name in formulas[:2] for d in windows}
+        formulas = formulas[2:]
+
+    expected = [f'qlib_alpha158:{name}{d}' for d in windows for name in formulas]
+    for start in range(0, len(expected) + 1, RUN_BUDGET):
+        # Reload both stores, alternating catalog order even across partial rounds.
+        catalog = volume if start % (2 * RUN_BUDGET) == 0 else volume[::-1]
+        search, _, demand, _ = setup_search(tmp_path, templates=catalog)
+        record = search.run(demand)['discovery']['template_search']
+        batch = [record['attempts'][aid]['template_id'] for aid in record['run_attempt_ids']]
+        assert batch == expected[start:start + RUN_BUDGET]
+        assert record['templates_attempted'] == len(batch)
+        assert search.gate.get_family_total_trial_count(family) == len(record['attempts'])
+    assert len(record['attempts']) == 40
+    assert {r['template_id'] for r in record['attempts'].values()} == {
+        view['entry']['metadata']['alpha_template']['template_id'] for view in volume}
+
+
 def test_one_search_evaluates_ten_new_templates_and_the_next_one_continues(tmp_path):
     gate = _PassGate(passed=False)
     search, store, demand, _ = setup_search(tmp_path, gate=gate, templates=entries())
