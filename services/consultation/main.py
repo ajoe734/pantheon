@@ -1752,10 +1752,14 @@ def _enrich_meeting_detail_failed_chair_reviews(
             act["last_failed_chair_review"] = ref
 
     current_actions = detail.get("actions")
-    if isinstance(current_actions, list):
-        for act in current_actions:
+    for key in ("actions", "in_round_actions", "prior_actions"):
+        if key == "in_round_actions" and detail.get("status") != "closed":
+            continue
+        if not isinstance(detail.get(key), list):
+            continue
+        for act in detail[key]:
             if isinstance(act, dict):
-                _apply_to_item(act, is_issuing=True)
+                _apply_to_item(act, is_issuing=key != "prior_actions")
     synth = detail.get("synthesis")
     if isinstance(synth, dict) and isinstance(synth.get("actions"), list):
         by_id = {
@@ -1772,11 +1776,6 @@ def _enrich_meeting_detail_failed_chair_reviews(
                 act["last_failed_chair_review"] = dict(ref)
             else:
                 act.pop("last_failed_chair_review", None)
-    prior_actions = detail.get("prior_actions")
-    if isinstance(prior_actions, list):
-        for pa in prior_actions:
-            if isinstance(pa, dict):
-                _apply_to_item(pa, is_issuing=False)
     detail["chair_review_readback"] = {"status": "ok", "source": "consultation"}
     return detail
 
