@@ -1,0 +1,138 @@
+{
+  "task_id": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229-DEV-2",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "recorded_on": "2026-12-29",
+  "work_packages": [
+    "RC2 WP2.1",
+    "RC2 WP2.3"
+  ],
+  "base": "cf4152fbeae5700b7b0aa00305f5e61f9631d74a",
+  "scope": "Local deterministic replay and regression tests for the #9493 scoring failure. The coordinator owns hosted release identity and read-only window verification. No hosted operations performed.",
+  "baseline": "The restart test at 3bccd7d972 on #9493 failed before the fix (1 failed, 62 deselected, exit 1). A single ValueError from _rank_candidates left last_run without the s1 and reg-00000 checkpoint.",
+  "change": "Both the HTTP reader and the cycle failure handler rebuild the original checkpoint and require exact agreement with its stored shape, token bounds and tenant, persona and demand scope. A failed score records partial progress with zero matches and no new position. Invalid checkpoints are discarded. Owner-specific rejection handling remains in the read path.",
+  "verification": {
+    "environment": "Checkout-scoped Python provisioned with scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR.",
+    "checks": [
+      {
+        "command": "python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py -k 'restart_scoring_failure or discovery_failure_keeps_only'",
+        "result": "7 passed, 193 deselected, exit 0"
+      },
+      {
+        "command": "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_research_demand.py services/research/tests/test_template_demand_search.py -k 'test_research_demand or cycle_match_is_recorded_before or cycle_searches_each_open or reconcile_without_the_search or failed_first_read_searches or research_that_ignores_the_flag or no_open_demand_adds or new_demand_is_searched'",
+        "result": "27 passed, 126 deselected, 257 warnings in 68.81s, exit 0"
+      },
+      {
+        "command": "python -m pytest -q --disable-warnings --tb=short acceptance/test_persona_pool_refill_day.py",
+        "result": "297 passed, 89 warnings in 163.03s, exit 0"
+      },
+      {
+        "command": "python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/control-plane/persona/test_persona_strategy_discovery.py",
+        "result": "216 passed, 193 warnings in 289.10s, exit 0"
+      },
+      {
+        "command": "git diff --check origin/dev",
+        "result": "clean, exit 0"
+      }
+    ],
+    "tests": [
+      "test_restart_scoring_failure_replays_only_the_unscored_window uses fresh lifespan ports and reopens the same ResearchDemandStore file on each pass. One ranking call fails. No private error text, action, match request or ticket survives the failed run. The next pass matches both tail candidates and the following wrap keeps two ticket POSTs in total.",
+      "test_discovery_failure_keeps_only_a_verified_start_position checks initial failure, a spec-only start with a later page available, malformed input, a different demand, an extra field and a non-object position. Invalid inputs stop before a registry read.",
+      "Existing restart cases cover seed and registry rejections, transient source failures and independent policy and capability failures."
+    ],
+    "implementation": "77171f2a38aadd99ce1d2f00e6f3ceec7af43215",
+    "code_blobs": {
+      "services/persona/pool_autonomy_cycle.py": "442da568cd5e827b580253855832237a889fb772",
+      "services/persona/test_persona_demand_discovery.py": "b41b85e87643235c6e6ce8c23a00daa56d4366ac",
+      "services/persona/test_pool_autonomy_cycle.py": "2da66074bdf4182e7be7fe21bb8ba2a34f8f8791"
+    },
+    "incomplete_batch": {
+      "command": "timeout 540 python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/control-plane/persona/test_persona_strategy_discovery.py acceptance/test_persona_pool_refill_day.py",
+      "result": "Exceeded the combined batch time limit, exit 124. Excluded from pass counts. Rerun as separate Persona and refill batches."
+    }
+  },
+  "replay": {
+    "method": "Additional local five-pass replay using the 10000-seed StrategySpecSeedStore, match projection and 3672-entry FakeRegistry fixture from test_restart_discovery_covers_both_owner_windows_and_matches_only_at_tail. Call _restart_discovery for each pass. Patch PersonaStrategyDiscoveryService._rank_candidates only on pass 2 to raise ValueError once. Verify the ordered seed IDs, registry start and request count, unchanged checkpoint on failure, typed reason, tail actions and ticket POST count. Exit 0.",
+    "columns": [
+      "first_seed",
+      "last_seed",
+      "registry_pages",
+      "matched",
+      "checkpoint_saved",
+      "cumulative_ticket_posts"
+    ],
+    "passes": [
+      [
+        0,
+        4999,
+        40,
+        0,
+        true,
+        0
+      ],
+      [
+        5000,
+        9999,
+        34,
+        0,
+        true,
+        0
+      ],
+      [
+        5000,
+        9999,
+        34,
+        2,
+        false,
+        2
+      ],
+      [
+        0,
+        4999,
+        40,
+        0,
+        true,
+        2
+      ],
+      [
+        5000,
+        9999,
+        34,
+        2,
+        false,
+        2
+      ]
+    ],
+    "outcome": "Pass 2 recorded discovery_unavailable:ValueError. Pass 3 scored 6672 candidates and found seed-9999 and spec-3671. Pass 5 found both again without new ticket writes."
+  },
+  "manifest_sync_required": true,
+  "manifest_sync_owner": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
+  "residual_findings": [
+    "Existing RC3 Research retention remains open. Closed demand rows retain their last summary indefinitely and the whole file has no global byte cap. No additional writer or retention requirement introduced."
+  ],
+  "runtime_budget": {
+    "trigger": "Existing daily 10:00 UTC persona cycle. One discovery per open demand, assumed four demands on three personas per brief. No new job, store, cache, schema, file, owner request type or persistent write operation.",
+    "reads": "Seeds use fields=match, 50 x 100, 60 s total and 10 s per request. Registry uses view=discovery_candidates, 40 x 50, 30 s total and 15 s per request. Elapsed budgets are checked between requests. One registry window per tenant is reusable at the same position for 600 s by default. Four demands cost up to 200 seed requests and 160 registry requests daily, or 40 registry requests when aligned within the reuse interval. No retry loop on a stale token.",
+    "read_size": "At default caps up to 5000 seed and 2000 spec projections per demand. Response bytes vary by owner row size. The first 40 FakeRegistry pages accounted for 4359060 serialized bytes in the local spec_read metric. The only new retained cache key is a bounded start position on the existing tenant window.",
+    "proposed_manifest_entry": {
+      "task": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229",
+      "name": "research_demands.json discovery.last_run seed_read and read_resume",
+      "owner": "research",
+      "kind": "file",
+      "pattern": "/data/research-orchestrator/research_demands.json",
+      "writer": "HttpPoolCyclePorts.record_discovery via ResearchDemandStore.record_discovery in services/research/research_demand.py",
+      "cadence": "One existing atomic whole-document rewrite per recorded discovery. Four daily at the stated scale.",
+      "count_at_hosted_scale": "Four active demand slots with one current seed summary and at most two opaque continuation positions each.",
+      "size": "Measured in the indent=2 owner file by subtracting the same document without seed_read and read_resume. The wrapped 7000-exclusion fixture added 374 bytes per row (1496 B for four). Substituting two 1024-character positions and the longest ordinary seed stop label gave 2396 B per row. Budget 2560 B per row or 10240 B for four active rows, excluding pre-existing fields such as excluded and actions.",
+      "growth_per_day": "Zero additional records for an unchanged set of demands. Overwrite rather than append on each run. Up to 10240 B initially for four rows. New retained rows add up to 2560 B each, or 7680 B/day at one newly opened row per persona per daily cycle for three personas.",
+      "cap": "Two ASCII tokens of at most 1024 characters each plus a 64-character scope digest and scalar seed counts, flags and stop label. The existing demand document has no global byte cap.",
+      "cleanup": "Replace last_run on discovery. Drop each exhausted or rejected cursor, and omit read_resume when neither remains. Closed or expired demands are skipped after satisfaction or the 30-day TTL. Closed rows retain their final summary under existing Research retention. No extra cleanup schedule.",
+      "bound_proof": {
+        "file": "services/persona/pool_autonomy_cycle.py",
+        "contains": "def _page_token("
+      }
+    },
+    "delta": "Reuse the existing #9493 writer and proposed manifest entry. Failure records reuse at most the two original positions with no additional read, write, timer or cache. No parallel manifest edit.",
+    "failure_measurement": "Local World with file-backed ResearchDemandStore and two 1024-character positions built by _read_resume. Force discover_for_demand to raise ValueError on two successive cycles. Compare the owner file with the indent=2 representation omitting only read_resume and partial. Both runs added 2239 bytes per row (8956 for four) and retained one demand. Two calls total, exit 0."
+  }
+}
