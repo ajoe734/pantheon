@@ -9,9 +9,9 @@
  "delivery_state": "in_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
+ "base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
  "tests_verified_on_base_sha": "9a78b17e7147b69678ee31b104ef312634ec3782",
- "verified_base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
+ "verified_base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "parent_pr": 9427,
@@ -258,9 +258,9 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
+  "base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
   "tests_verified_on_base_sha": "9a78b17e7147b69678ee31b104ef312634ec3782",
-  "verified_base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
+  "verified_base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -296,7 +296,7 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "tests_verified_on_head": "b5f6295a96; later commits merge dev (no file of this task changed) and this evidence/register text",
+ "tests_verified_on_head": "b5f6295a96; after merging dev #9473 (4d8a6c6a95): refresh 435 passed in 397.35s, scheduler/pipeline and chip suites 477 passed 1 skipped + 383 passed",
  "earlier_review_rounds": "Round 1-5 rejection fix narratives: git history of this file at 6669ad29642a and PR #9453.",
  "writer_runtime_budget": {
   "manifest_sync_required": true,
