@@ -288,16 +288,8 @@
   "manifest_sync_required": true
  },
  "r40": {
-  "fixes": [
-   "A stored row is also checked by replaying its day's events through the older writer in every arrival order: an exact amounts/policy/revision match is accepted, so a complete inventory delivered out of order is not refused.",
-   "Orders that end on the stored amounts and policy with too few revisions mean a write is missing. Not applied when the inventory declares no coverage and the older writer retained a heartbeat.",
-   "A stated policy without a limit is checked like any other claim, and quarantine keeps the claim of rows with no limit.",
-   "The claim caps measure the JSON-escaped length."
-  ],
-  "limits": [
-   "Where listed events in some arrival order produce exactly the stored row, an omitted read is indistinguishable and accepted.",
-   "Orders are searched per day up to 64 distinct writes and 20000 states; past that no order is inferred."
-  ],
+  "note": "r40 fixes, limits and verification are verbatim under r40 in this blob (git cat-file -p <blob>).",
+  "blob": "4eadf1fa4e5fb2b75b344194db23fb7a1f0e65ae",
   "persisted_state": {
    "field": "_pool_risk_snapshot_rows[]._pre_quarantine_policy",
    "writer": "existing runtime summary projection (no new writer, table or schedule)",
@@ -321,13 +313,7 @@
    "retention": "with its snapshot row, 400 trading days",
    "bound_proof": "test_r38_an_oversized_stored_policy_is_not_saved_again; 511 B/row x 400 rows"
   },
-  "manifest_sync_required": true,
-  "verification": [
-   {
-    "command": "pytest -q -n 8 services/telemetry",
-    "result": "1883 passed, 7 skipped, 320 subtests passed in 333.32s (local, offline, loaded host)"
-   }
-  ]
+  "manifest_sync_required": true
  },
  "r41": {
   "review": "Codex reopen of #9452 @1603cf0e1a, findings 1-4",
