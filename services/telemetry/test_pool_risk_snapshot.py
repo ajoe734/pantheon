@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import importlib
@@ -1769,8 +1770,9 @@ def test_real_b9495a9d_never_filled_sameday_04z_06z_reconciled_on_replay(tmp_pat
 
 
 @pytest.mark.parametrize("index", range(3))
-def test_real_b9495a9d_hosted_shaped_idle_fill_count_zero_reconciled(tmp_path, index):
+def test_real_b9495a9d_hosted_shaped_idle_fill_count_zero_reconciled(monkeypatch, tmp_path, index):
     """Finding 1B: real b9495a9d fill_count=0 corrupted 12/02..12/04; verified replay restores 12/07."""
+    _assume_account_coverage(monkeypatch)
     events = _hosted_shaped_history(index, True, fill_count=0)
     rt = events[0]["runtime_id"]
     all_bindings = list(dict.fromkeys(e["binding_id"] for e in events))
@@ -2205,8 +2207,9 @@ def test_round2_finding2_rank2_replay_matches_build_base_mark_date_and_precedenc
         assert rep_p["verdict"] == "failed" and code_p == 1
 
 
-def test_round2_finding3_effective_boundary_no_retired_carryover_and_no_backfill(tmp_path):
+def test_round2_finding3_effective_boundary_no_retired_carryover_and_no_backfill(monkeypatch, tmp_path):
     """Codex R2 Finding 3: honor effective boundaries, never carry over retired A, never backfill future policy."""
+    _assume_account_coverage(monkeypatch)
     rt = "rt-3252fa75"
     # Case 3A: A 12/08 .05, B effective 12/09 01Z with first snapshot 12/11 06Z missing thresholds.
     ev_a = _ladder_event(
@@ -2608,6 +2611,7 @@ def test_round3_finding3_mixed_rank1_and_rank2_same_binding_preserved_on_upgrade
 )
 def test_round3_finding4_cross_binding_same_day_no_policy_merge(tmp_path, monkeypatch, case_name, mode_a, mode_b):
     """Codex R3 Finding 4: binding A .05 then binding B effective 07Z + 08Z _unavail never merge."""
+    _assume_account_coverage(monkeypatch)
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -3282,6 +3286,7 @@ def test_round4_finding6_policy_history_type_and_byte_bounds(tmp_path):
 @pytest.mark.parametrize("mode", ["idle", "valuation"])
 def test_round5_finding1_retired_binding_reclaim_rejected_in_replay_and_contradictions(tmp_path, monkeypatch, mode):
     """Codex R5 Finding 1: retired binding A cannot reclaim d0 after B takes over; contradictions fail closed."""
+    _assume_account_coverage(monkeypatch)
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -3662,6 +3667,7 @@ def _current_release(monkeypatch, *builders):
 
 def test_round5_finding4_heartbeat_carry_forward_and_stale_unavail_unified(tmp_path, monkeypatch):
     """Codex R5 Finding 4: carry-forward heartbeat != same-day resolved; 04Z _unavail cleared by 06Z resolved."""
+    _assume_account_coverage(monkeypatch)
     _current_release(monkeypatch, "_ladder_event")
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
@@ -3794,6 +3800,7 @@ def test_round5_finding4_heartbeat_carry_forward_and_stale_unavail_unified(tmp_p
 @pytest.mark.parametrize("mode", ["idle", "valuation"])
 def test_round6_finding1_three_binding_per_event_retired_state(tmp_path, monkeypatch, mode):
     """Codex R6 Finding 1: A(00Z) -> B(07Z, missing) -> C(12/09 00Z) keeps d0 B/None on replay."""
+    _assume_account_coverage(monkeypatch)
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -3897,6 +3904,7 @@ def test_round6_finding1_three_binding_per_event_retired_state(tmp_path, monkeyp
 @pytest.mark.parametrize("mode", ["idle", "valuation"])
 def test_round6_finding2_catalog_validates_only_never_resurrects_rejected_rollover(tmp_path, monkeypatch, mode):
     """Codex R6 Finding 2: catalog effective_at never substitutes for missing per-event rollover proof."""
+    _assume_account_coverage(monkeypatch)
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -4090,6 +4098,7 @@ def test_round6_finding3_quarantine_rejects_resent_and_delayed_same_day_reads(tm
 
 def test_round6_finding4_verified_replay_clears_transient_quarantine_keeps_real_errors(tmp_path, monkeypatch):
     """Codex R6 Finding 4: retained_only -> restart -> verified=1 clears quarantine sentinel, keeps real errors."""
+    _assume_account_coverage(monkeypatch)
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -4243,6 +4252,7 @@ def test_round6_finding4_verified_replay_clears_transient_quarantine_keeps_real_
 @pytest.mark.parametrize("fill_count", [0, 1])
 def test_round6_finding5_late_resolved_before_later_failure_recomputes_gap_day(tmp_path, fill_count, monkeypatch):
     """Codex R6 Finding 5: 12/09 04Z missing delivered last beats 12/09 07Z failure and clears 12/10."""
+    _assume_account_coverage(monkeypatch)
     _current_release(monkeypatch, "_ladder_event")
     days = _trading_days_from(date(2026, 12, 8), 4)
     rt = "rt-3252fa75"
@@ -5190,6 +5200,7 @@ def test_round9_finding1_idle_policy_facts_ignores_unlabelled_rows():
 @pytest.mark.parametrize("variant", ["direct_b", "gap_day", "rollover_to_c"])
 def test_round9_finding1_persists_proven_binding_and_isolates_rollover_history(tmp_path, monkeypatch, variant):
     """Codex R9 Finding 1: proven sim_row=None rows persist bounded _runtime_binding_id across rollover."""
+    _assume_account_coverage(monkeypatch)
     pool_policy = _pool_health_module()
     policy = pool_policy.load_policy()
     dev_check = _load_daily_check()
@@ -6526,6 +6537,42 @@ def test_round11_finding3_policyless_rank2_does_not_block_derived_recompute(
     )
 
 
+_REAL_NOTE_UNSEEN_READS = prs.note_unseen_reads
+
+
+def _assume_account_coverage(monkeypatch):
+    """Exercise the reconciliation behind the coverage refusal.
+
+    A b9495a9d summary with a heartbeat or a rollover proves no account-read coverage, and no shipped
+    source contract supplies it, so this stands in for one. ``_r12_upgrade_twice`` also runs the real
+    gate and requires it to differ only by refusing.
+    """
+    def proven(current):
+        current.setdefault(prs.HEARTBEAT_SEEN_KEY, "")
+        return False
+
+    monkeypatch.setattr(prs, "note_unseen_reads", proven)
+
+
+@contextlib.contextmanager
+def _account_coverage():
+    """``_assume_account_coverage`` for one ``with`` block."""
+    with pytest.MonkeyPatch.context() as patch:
+        _assume_account_coverage(patch)
+        yield
+
+
+def _assert_only_refuses(refused, assumed):
+    """``refused`` keeps every amount and policy of ``assumed``; a risk value is the same or unknown."""
+    rows, others = refused["pool_risk_snapshots"], assumed["pool_risk_snapshots"]
+    assert [r["as_of"] for r in rows] == [r["as_of"] for r in others]
+    for row, other in zip(rows, others):
+        for key in ("equity", "cash", "policy_ref", "drawdown_limit", "drawdown_warn_limit"):
+            assert row.get(key) == other.get(key), (row["as_of"], key)
+        for key in ("peak_equity", "drawdown_pct", "drawdown_utilisation", "ladder_state"):
+            assert row.get(key) in (None, other.get(key)), (row["as_of"], key)
+
+
 def _r12_upgrade_twice(tmp_path, seq, rt):
     """Real b9495a9d persistence, then two startups against the #9448 reader and inventory."""
     reader_ev = _r8_reader_events(seq)
@@ -6542,6 +6589,11 @@ def _r12_upgrade_twice(tmp_path, seq, rt):
         served.append(store.get(rt, tenant_id="tenant-dev"))
         store.close()
     assert served[0]["pool_risk_snapshots"] == served[1]["pool_risk_snapshots"]
+    if prs.note_unseen_reads is not _REAL_NOTE_UNSEEN_READS:
+        (tmp_path / "gated").mkdir(exist_ok=True)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(prs, "note_unseen_reads", _REAL_NOTE_UNSEEN_READS)
+            _assert_only_refuses(_r12_upgrade_twice(tmp_path / "gated", seq, rt)[1], served[1])
     return path, served[1]
 
 
@@ -6584,17 +6636,10 @@ def test_round12_upgrade_keeps_account_facts_outside_event_inventory(tmp_path, c
     ]
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    # With later snapshots the ledger book no longer times the d0 read: values stay, health is refused.
-    # The d1 heartbeat is the summary's last and outside the inventory: d1 and every later day are refused.
-    for i, row in enumerate(upgraded["pool_risk_snapshots"][:2]):
-        expected = None if trailing_snapshots or i else utilisation
-        assert (row["equity"], row["cash"], row["drawdown_utilisation"]) == (cash, cash, expected)
-    if trailing_snapshots:
-        _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days)
-    else:
-        _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days[1:2])
-        assert upgraded["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
-
+    # The b9495a9d heartbeats leave account-read coverage unproven: amounts stay, every peak is refused.
+    for row in upgraded["pool_risk_snapshots"][:2]:
+        assert (row["equity"], row["cash"], row["drawdown_utilisation"]) == (cash, cash, None)
+    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=days)
     if not trailing_snapshots:  # ACCOUNT_KEY must still hold the newer book for the next heartbeat
         store = RuntimeSummaryProjectionStore(path=str(path))
         store.project_event(_r11_plain_hb(rt, days[2], "06", f"{rt}-d2-hb"))
@@ -6728,6 +6773,7 @@ _R14_REFUSED_D1 = frozenset({"0231", "0312", "0321", "1023", "1032", "1203", "20
 @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
 def test_round14_account_read_later_never_backfills_an_earlier_day(tmp_path, order, monkeypatch):
     """R14 finding 2: a plain heartbeat on d1 must not copy the account observed on d2 back to d1."""
+    _assume_account_coverage(monkeypatch)
     _current_release(monkeypatch, "_r12_idle")
     days = _trading_days_from(date(2026, 12, 8), 3)
     name = "".join(map(str, order))
@@ -6847,6 +6893,7 @@ _R15_REFUSED_D2 = frozenset({"ACHB", "AHBC", "AHCB", "BACH", "BAHC", "BCAH", "CA
 
 @pytest.mark.parametrize("order", list(itertools.permutations("ABCH")))
 def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order, monkeypatch):
+    _assume_account_coverage(monkeypatch)
     _current_release(monkeypatch, "_r12_idle")
     days = _trading_days_from(date(2026, 12, 8), 4)
     name = "".join(order)
@@ -7010,6 +7057,7 @@ def test_round16_preclose_read_survives_every_arrival_order(tmp_path, monkeypatc
     d1 was read only before its close (B) and closed by H without account facts. An account-only
     read after B cannot be excluded, so d1 shows B's value and is refused on every path.
     """
+    _assume_account_coverage(monkeypatch)
     days = _trading_days_from(date(2026, 12, 8), 20)
     rt = f"rt-r16f4-{order}-{int(odd)}"
     read_b = _r12_idle(rt, 1, days[1], "04", odd)
@@ -7131,6 +7179,7 @@ def test_round18_repeated_events_never_explain_a_legacy_rewrite(tmp_path, name, 
 @pytest.mark.parametrize("name", ["APQCHB", "APBCQH", "APHQCB"])
 def test_round18_newer_read_of_an_equal_value_outranks_a_late_older_read(tmp_path, monkeypatch, name, odd):
     """R18 finding 2: 05Z repeats 03Z's value, so 04Z arriving later is stale, also past the window."""
+    _assume_account_coverage(monkeypatch)
     rt, days, seq, events = _r18_case(name, 22, odd, 100000.0)
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
@@ -7157,6 +7206,7 @@ def test_round18_newer_read_of_an_equal_value_outranks_a_late_older_read(tmp_pat
 def test_round18_refusal_follows_the_read_to_the_day_that_carries_it(
     tmp_path, monkeypatch, name, odd, base, length
 ):
+    _assume_account_coverage(monkeypatch)
     rt, days, seq, events = _r18_case(name, length, odd, base)
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
@@ -7253,6 +7303,7 @@ _R19_LEGITIMATE = {
 @pytest.mark.parametrize("case", list(_R19_LEGITIMATE))
 def test_round19_inventoried_rewrites_upgrade_like_a_fresh_projection(tmp_path, monkeypatch, odd, base, case):
     """R19 finding 2: every legacy write is an inventoried event, so nothing is refused."""
+    _assume_account_coverage(monkeypatch)
     days, fresh, upgraded, redelivered = _r19_run(tmp_path, case, _R19_LEGITIMATE[case](odd, base), base)
     assert _r15_health(fresh)["status"] == "known"
     for served in (upgraded, redelivered):
@@ -7265,6 +7316,7 @@ def test_round19_inventoried_rewrites_upgrade_like_a_fresh_projection(tmp_path, 
 @pytest.mark.parametrize("name", ["APEHC", "APHEC", "APHJEC", "APHCEJ"])
 def test_round19_close_read_lifts_a_preclose_refusal_in_any_order(tmp_path, monkeypatch, name, odd, base):
     """R19 finding 3: H (no account) before E leaves d1 pre-close only until E's close read arrives."""
+    _assume_account_coverage(monkeypatch)
     rt, days, seq, events = _r18_case(name, 20, base, base)
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
@@ -8646,6 +8698,8 @@ _R32_CASES = ["non_equity_held", "non_equity_flat_zero", "lost_peak", "lost_peak
 @pytest.mark.parametrize("name", _R32_CASES)
 def test_round32_upgrade_never_claims_what_replay_contradicts(tmp_path, monkeypatch, name):
     """R32: unseen account reads and doubted readings stay out of every known value and ladder verdict."""
+    if name == "doubted_ladder":  # the doubted-reading rule itself, behind the coverage refusal
+        _assume_account_coverage(monkeypatch)
     rt = f"rt-r32-{name}"
     seq, count, redeliver = _r32_case(rt, name)
     last = _trading_days_from(date(2026, 12, 8), count)[-1]
@@ -8664,17 +8718,101 @@ def test_round32_upgrade_never_claims_what_replay_contradicts(tmp_path, monkeypa
         assert all(r["ladder_state"] is None for r in rows[2:])
 
 
+def _r33_case(rt, name, variant):
+    """R33: an account-only heartbeat hidden behind a state_digest snapshot (A) or a later heartbeat (B)."""
+    seq, count, redeliver = _r32_case(rt, name)
+    days = _trading_days_from(date(2026, 12, 8), count)
+    if variant == "digest":
+        from services.execution.lean_runtime import paper_runtime
+
+        meta = seq[0]["metadata"]
+        meta["runtime_package"] = "paper_execution_runtime"
+        meta["state_digest"] = paper_runtime._state_change_digest({
+            k: meta.get(k) for k in ("performance_telemetry", "member_virtual_books", "account_facts",
+                                     "risk_policy_facts")})
+    else:
+        beat = _r11_plain_hb(rt, days[1], "09", f"{rt}-later")
+        beat["metadata"]["risk_policy_facts"] = copy.deepcopy(seq[0]["metadata"]["risk_policy_facts"])
+        seq.insert(4, beat)
+    return seq, days, redeliver
+
+
+@pytest.mark.parametrize("variant", ["digest", "later_heartbeat"])
+@pytest.mark.parametrize("name", ["non_equity_held", "non_equity_flat_zero", "lost_peak"])
+def test_round33_no_digest_or_later_heartbeat_proves_earlier_account_reads(tmp_path, monkeypatch, name, variant):
+    rt = f"rt-r33-{name}-{variant}"
+    seq, days, redeliver = _r33_case(rt, name, variant)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, redeliver)):
+        _r30_assert_refused(monkeypatch, fresh, served, days[-1])
+        assert all(r["peak_equity"] is None and r["drawdown_utilisation"] is None and r["ladder_state"] is None
+                   for r in served["pool_risk_snapshots"])
+
+
+@pytest.mark.parametrize("name", ["lost_peak", "non_equity_flat_zero"])
+def test_round33_gap_survives_a_replaced_heartbeat_before_the_inventory_arrives(tmp_path, monkeypatch, name):
+    """A start without an inventory, then a heartbeat of this writer, then verified restarts."""
+    rt = f"rt-r33-later-inventory-{name}"
+    seq, count, _ = _r32_case(rt, name)
+    last = _trading_days_from(date(2026, 12, 8), count)[-1]
+    beat = _r11_plain_hb(rt, last, "09", f"{rt}-new-writer")
+    fresh = _r12_fresh(tmp_path, [*seq, beat], rt)
+    reader_ev = _r8_reader_events(seq)
+    path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(path, seq)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.backfill_pool_risk_ladder_history(_r8_reader(reader_ev), binding_store=_r8_catalog(rt, reader_ev),
+                                            expected_event_inventory=None)
+    store.project_event(copy.deepcopy(beat))
+    store.close()
+    full = _r8_reader_events([*seq, beat])
+    for _ in range(2):
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.backfill_pool_risk_ladder_history(
+            _r8_reader(full), binding_store=_r8_catalog(rt, full),
+            expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in full},
+        )
+        served = store.get(rt, tenant_id="tenant-dev")
+        store.close()
+        _r30_assert_refused(monkeypatch, fresh, served, last)
+        assert served["pool_risk_snapshots"][-1]["peak_equity"] is None
+
+
 @pytest.mark.parametrize("beat_day", [1, 19])
-def test_round32_current_release_heartbeats_keep_the_history_known(tmp_path, monkeypatch, beat_day):
-    """A state_digest snapshot before the heartbeat proves it carried no account facts: replay parity holds."""
-    _current_release(monkeypatch, "_r12_idle")
+def test_round33_a_summary_this_writer_started_keeps_its_history_known(tmp_path, beat_day):
+    """The proven path: this writer folds every heartbeat, so restarts refuse nothing."""
     days = _trading_days_from(date(2026, 12, 8), 20)
-    rt = f"rt-r32-release-{beat_day}"
+    rt = f"rt-r33-own-{beat_day}"
     seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), *_r23_tail(rt, days, 1, 1)]
     seq.insert(beat_day + 1, _r11_plain_hb(rt, days[beat_day], "08", f"{rt}-hb"))
     fresh = _r12_fresh(tmp_path, seq, rt)
-    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
-    for served in (upgraded, _r21_redeliver(path, rt, [seq[-1]])):
-        assert _r13_measurements(served) == _r13_measurements(fresh)
-        assert _r15_health(served) == _r15_health(fresh)
-    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
+    served = _r21_redeliver(tmp_path / "fresh.json", rt, [seq[-1]])
+    assert _r13_measurements(served) == _r13_measurements(fresh)
+    assert _r15_health(served) == _r15_health(fresh)
+    assert fresh["pool_risk_snapshots"][-1]["drawdown_utilisation"] is not None
+
+
+@pytest.mark.parametrize("retention_passed", [False, True])
+def test_round33_refusal_ends_only_when_retention_passes_the_gap(retention_passed):
+    days = _trading_days_from(date(2025, 1, 2), prs.RETENTION_TRADING_DAYS)
+    rows = [{"as_of": d.isoformat(), "pool_id": POOL, "equity": 100000.0, "initial_cash": 100000.0} for d in days]
+    until = (days[0] - timedelta(days=1) if retention_passed else days[0]).isoformat()
+    prs.finalize(rows, unseen_until=until)
+    assert [r["peak_equity"] for r in rows] == [100000.0 if retention_passed else None] * len(rows)
+
+
+@pytest.mark.parametrize("seen,rolled,refused", [
+    (None, False, False),  # one binding and never a heartbeat: every account read came in a snapshot
+    (None, True, True),  # the older writer dropped the heartbeat at the rollover
+    ("", False, False),  # this writer's own summary
+])
+def test_round33_only_an_older_writer_leaves_a_gap(seen, rolled, refused):
+    current = {"capital_pool_id": POOL, "deployment_stage": "paper", "binding_id": "rtb-b",
+               "last_event_at": "2026-12-09T06:00:00Z"}
+    if rolled:
+        current["_retired_binding_ids"] = ["rtb-a"]
+    if seen is not None:
+        current[prs.HEARTBEAT_SEEN_KEY] = seen
+    prs.note_unseen_reads(current)
+    assert current.get(prs.UNSEEN_READ_KEY) == ("2026-12-09" if refused else None)

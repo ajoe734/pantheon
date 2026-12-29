@@ -1595,6 +1595,7 @@ class RuntimeSummaryProjectionStore:
         with self._lock:
             prior_summary = self._summaries.get(summary_key)
             current = dict(prior_summary) if isinstance(prior_summary, dict) else {}
+            _pool_risk_snapshot.note_unseen_reads(current)  # before anything of the older writer is replaced
             existing_binding = str(
                 current.get("binding_id") or current.get("runtime_binding_id") or ""
             ).strip()

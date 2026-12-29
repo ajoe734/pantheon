@@ -4977,7 +4977,8 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
 
         # Finding 4: 3 hosted-shaped pools: retained_only -> restart -> verified=1 clears quarantine error_without_day.
         for index in range(3):
-            with self.subTest(finding=4, pool_index=index), tempfile.TemporaryDirectory() as tmp_dir:
+            with self.subTest(finding=4, pool_index=index), tempfile.TemporaryDirectory() as tmp_dir, tprs._account_coverage():
+                # b9495a9d heartbeats prove no account-read coverage: this case checks the replay behind that gate.
                 events = self._hosted_history(index, True, fill_count=0)
                 rt = events[0]["runtime_id"]
                 pool_id = events[0]["capital_pool_id"]
@@ -5639,7 +5640,8 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                     self.assertEqual((rep_u["verdict"], code_u), (expected_verdict, expected_code))
 
         # Finding 1: A(12/08 04Z .05, 06Z hb) -> B(12/09 04Z no pol, 12/10 06Z .05) -> double startup -> 12/09 07Z B hb + 17d.
-        with self.subTest(finding=1), tempfile.TemporaryDirectory() as tmp_dir:
+        with self.subTest(finding=1), tempfile.TemporaryDirectory() as tmp_dir, tprs._account_coverage():
+            # b9495a9d heartbeats prove no account-read coverage: this case checks the replay behind that gate.
             rt = "rt-r9m1"
             pool_id = "pool-r9m1"
             eff_a = f"{days[0].isoformat()}T00:00:00Z"
