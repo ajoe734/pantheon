@@ -2325,8 +2325,61 @@ def _close_admission(**changes):
     return apply
 
 
+def _close_book_binding(booked_by, lineage):
+    def apply(store):
+        summary = store.summaries["rt-close-a"]
+        summary["ledger_book"]["binding_id"] = booked_by
+        summary["ledger_book"]["account_facts"]["binding_lineage"] = lineage
+        summary["paper_account_lineage_binding_ids"] = lineage
+    return apply
+
+
+def _close_rollback_keeps_predecessor_book(store):
+    """rb-old publishes revision 5; its replacement's revision 4 never displaces that book."""
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
+
+    pnl = _CLOSE_PNL["close-a"]
+    cash, sample = _close_valuation(pnl)
+    projection = RuntimeSummaryProjectionStore(None)
+    for number, (binding, revision, lineage) in enumerate(
+            [("rb-old", 5, ("rb-old",)), ("rb-close-a", 4, ("rb-old", "rb-close-a"))]):
+        at = f"2026-12-29T05:{28 + number}:00Z"
+        published = facts(revision, cash=cash, rows=(), binding_lineage=lineage)
+        published.update(fill_count=2, total_costs=0.0, realized_pnl=pnl)
+        beat = heartbeat(published, n=number, binding=binding, at=at)
+        beat.update(runtime_id="rt-close-a", capital_pool_id="pool-close-a", tenant_id="pantheon-dev",
+                    rollback_parent="rb-old" if number else None, binding_effective_at=at)
+        projection.project_event(beat)
+        projection.project_event({**beat, "event_id": f"valuation-{number}", "event_type": "pnl_snapshot",
+                                  "pnl_as_of": at, **sample})
+    served = projection.get("rt-close-a", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
+    assert served["binding_id"] == "rb-close-a" and served["ledger_book"]["binding_id"] == "rb-old"
+    store.summaries["rt-close-a"] = served
+
+
 @pytest.mark.parametrize("break_one", [
     _close_open_book,
+    _close_book_binding("rb-old", ["rb-old"]),
+    _close_book_binding("rb-old", None),
+    _close_book_binding("rb-close-a", ["rb-old"]),
+    _close_book_binding("rb-old", ["rb-close-a"]),
+    _close_book_binding(None, ["rb-close-a"]),
+    _close_book_binding("rb-close-a", "rb-close-a"),
+    _close_rollback_keeps_predecessor_book,
+    lambda store: store.runtime_bindings[0].update(status="pending_pause"),
+    _close_set("_counted_fill_ahead", "unknown"),
+    _close_set("_counted_fill_ahead", 1),
+    _close_set("_counted_fill_ahead", "-1"),
+    _close_set("_counted_fill_through", "unknown"),
+    _close_set("_counted_fill_through", -1),
+    _close_set("executed_trade_count", "unknown"),
+    _close_set("ledger_fill_count", 2.5),
+    _close_set("_fills_since_book", [[]]),
+    _close_set("_fills_since_book", [["3", "2330", 1.0]]),
+    _close_set("_fills_since_book", {}),
+    _close_set("_fills_since_book", [None]),
+    _close_set("last_fill", "unknown"),
     _close_set("ledger_book", None),
     _close_set("position_count", None),
     _close_set("positions_source", "heartbeat"),
@@ -2349,7 +2402,11 @@ def _close_admission(**changes):
     _close_fill_after_book("2026-12-29T05:29:50Z", ledger_fill_count=None),
     _close_set("binding_id", "rb-elsewhere"),
     _close_set_book("binding_id", "rb-elsewhere"),
-], ids=["open_book", "no_book", "unknown_positions", "unpublished_book", "unreconciled_pnl",
+], ids=["open_book", "predecessor_book", "predecessor_book_no_lineage", "lineage_without_current",
+        "lineage_without_book_binding", "unbound_book", "malformed_lineage", "rollback_predecessor_book",
+        "pending_pause", "ahead_not_hex", "ahead_not_text", "ahead_negative", "through_not_count",
+        "through_negative", "executed_not_count", "ledger_fills_fraction", "empty_fill_row",
+        "fill_count_not_number", "fill_rows_not_list", "fill_row_not_list", "last_fill_not_record", "no_book", "unknown_positions", "unpublished_book", "unreconciled_pnl",
         "other_definition", "operator_pause", "resumed", "active_but_stale",
         "wrong_tenant", "wrong_binding", "no_telemetry", "other_currency", "refused_history_only",
         "book_capital_mismatch", "book_capital_missing", "book_capital_mismatch_history_only",
@@ -2365,6 +2422,15 @@ def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
     assert sum(g["covered_runtime_count"] for g in twd) == 2
     if row["performance_context"].get("pnl_currency") != "USD":
         assert "pnl_carry_basis" not in row["performance_context"]
+        group, = twd
+        assert group["value"] == pytest.approx(1316.522438)
+
+
+@pytest.mark.parametrize("booked_by", ["rb-close-a", "rb-old"], ids=["current_book", "covered_predecessor"])
+def test_close_pause_sums_a_book_whose_lineage_covers_both_bindings(booked_by):
+    store = _ClosePauseStore()
+    _close_book_binding(booked_by, ["rb-old", "rb-close-a"])(store)
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
 
 
 def _close_bare_record(store):

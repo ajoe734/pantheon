@@ -155,5 +155,19 @@
       "test_bff_management_cockpit.py": "37 passed",
       "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed"
     }
+  },
+  "review_round_8": {
+    "reviewed_head": "8e1c7ee05e64b889767fd124c37fc93be1a381d4",
+    "findings": [
+      "A predecessor binding's book whose lineage did not cover the current binding was carried and summed.",
+      "A pending_pause binding, whose worker is not yet stopped, carried stale P&L.",
+      "A non-hex _counted_fill_ahead or a malformed _fills_since_book row raised ValueError for the whole Trading Pulse."
+    ],
+    "change": "The paused-book proof requires the book to name its binding; a predecessor book or any published lineage must be a list covering both the current and the book's binding. The stale carry requires binding status paused (pending_pause keeps the proof requirement but never carries). Counters, fill rows, last_fill and holdings of another shape refuse that row only, with no zero substitution.",
+    "controls": "Full Trading Pulse reads, including a RuntimeSummaryProjectionStore rollback that retains rb-old's book: B/C 1316.522438 TWD and total_pnl null. A current or predecessor book whose lineage covers both bindings still sums 3/3. With the production file at the reviewed head 17 of the new cases fail; with the fix all pass.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py + test_bff_b3_trading_pulse.py + test_ranking_evidence_surfaces_default_composition.py": "272 passed",
+      "test_quarterly_ranking_read_latency.py + test_bff_pm12_portfolio_book_contract.py + test_probe_management_cross_page_invariants.py + test_runtime_summary_ledger_book.py + test_bff_management_cockpit.py": "283 passed, 4 subtests passed"
+    }
   }
 }

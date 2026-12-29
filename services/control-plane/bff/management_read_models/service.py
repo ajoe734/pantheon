@@ -2702,20 +2702,36 @@ def _pulse_paused_book_is_proven(
     facts = book.get("account_facts")
     if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
         return False
+    # The book must name its binding. A predecessor's book, or any published
+    # lineage, has to cover this binding as well as the book's own.
+    booked_by, lineage = book.get("binding_id"), facts.get("binding_lineage")
+    if not isinstance(booked_by, str) or not booked_by or (lineage is None and booked_by != bid):
+        return False
+    if lineage is not None and (not isinstance(lineage, list) or bid not in lineage or booked_by not in lineage):
+        return False
     positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
     if (not isinstance(positions, list) or not isinstance(open_count, int)
             or isinstance(open_count, bool) or bool(open_count) != bool(positions)
             or (not positions and raw.get("positions") not in (None, []))):
         return False
-    covered = facts.get("fill_count")
-    if not isinstance(covered, int) or isinstance(covered, bool):
-        return False
     # Fills delivered before the first book raise only the event counters: their
     # number and the highest ledger sequence seen must fit inside the book too.
-    sequence = int(raw.get("_counted_fill_through") or 0) + int(raw.get("_counted_fill_ahead") or "0", 16).bit_length()
-    observed = [sequence, *(_pulse_number(raw.get(k)) or 0 for k in ("executed_trade_count", "ledger_fill_count"))]
-    observed += [count for count, _, _ in raw.get("_fills_since_book") or []]
-    if max(observed) > covered:
+    # A counter or fill row of any other shape proves nothing, so it refuses.
+    def _count(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    covered, ahead, since = facts.get("fill_count"), raw.get("_counted_fill_ahead"), raw.get("_fills_since_book")
+    counts = [raw[k] for k in ("_counted_fill_through", "executed_trade_count", "ledger_fill_count")
+              if raw.get(k) is not None]
+    if ahead is not None and (not isinstance(ahead, str) or not re.fullmatch("[0-9a-f]+", ahead)):
+        return False
+    if since is not None and (not isinstance(since, list) or not all(
+            isinstance(fill, list) and len(fill) == 3 and _count(fill[0]) for fill in since)):
+        return False
+    if not _count(covered) or not all(map(_count, counts)):
+        return False
+    sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
+    if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
         return False
     unknown = _parse_time(None)
     booked_at = _parse_time(book.get("event_time"))
@@ -2723,6 +2739,8 @@ def _pulse_paused_book_is_proven(
     if booked_at == unknown or booked_at > max(_parse_time(ctx.get("snapshot_at")), collected_at):
         return False
     if raw.get("last_fill") is not None:
+        if not isinstance(raw["last_fill"], dict):
+            return False
         filled_at = _parse_time(raw["last_fill"].get("at"))
         if filled_at == unknown or filled_at >= booked_at:
             return False
@@ -2742,6 +2760,8 @@ def _pulse_paused_book_is_proven(
         return False
     holdings = 0.0
     for item in held:
+        if not isinstance(item, dict):
+            return False
         worth = _pulse_number(item.get("market_value"))
         if worth is not None and item.get("kind") == "stock_future":
             quantity, multiplier, entry = (
@@ -5164,7 +5184,7 @@ class ManagementService:
             symbol = symbols[0] if isinstance(symbols, list) and len(symbols) == 1 else None
             row.update(tenant_id=binding.get("tenant_id"), persona_name=_persona_label(person) or None,
                        strategy_name=strategy.get("name") or strategy.get("title"),
-                       underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (raw or {}).get("last_fill", {}).get("symbol"))
+                       underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (last_fill if isinstance(last_fill := (raw or {}).get("last_fill"), dict) else {}).get("symbol"))
             _pulse_performance(row, raw, snap)
             if (_trading_pulse_stage(row) == "paper"
                     and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")):
@@ -5172,7 +5192,9 @@ class ManagementService:
                 # No usable summary (missing, other tenant or binding) is unproven too.
                 if not raw or not _pulse_paused_book_is_proven(binding, raw, row):
                     ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
-                elif ctx.get("source_status") == "stale" and raw.get("position_count") == 0:
+                elif (ctx.get("source_status") == "stale" and raw.get("position_count") == 0
+                        # pending_pause has not stopped the worker: its book can still move.
+                        and str(binding.get("status") or "").strip().lower() == "paused"):
                     # A stale cumulative total on a proven all-cash book cannot have moved.
                     ctx["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
             row["latest_outcome"] = (enriched.get(("outcome", index), (False, None))[1]
