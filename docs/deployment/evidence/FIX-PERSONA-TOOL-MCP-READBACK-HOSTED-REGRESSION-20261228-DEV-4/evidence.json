@@ -59,9 +59,13 @@
     "contract_preserved": "verify_profile_revision_readback return schema, strict checks, and probe exit codes (0/1/77) are unchanged. Single JSON output with existing reports retained; summary key sorts alphabetically to the tail.",
     "budget": {
       "detail_limit": 2000,
-      "summary_budget": 1700,
+      "summary_budget": 1900,
       "global_clip_unchanged": true,
       "second_report_added": false
+    },
+    "compact_encoding": {
+      "mcp": "Maps allowlisted MCP reason code to concatenated layer letters (g=governance, r=revision, d=daily, w=gateway, s=snapshot, a=approved_delta), accompanied by top-level 'layers' legend whenever any kept persona has 'mcp'.",
+      "mcp_general": "Sorted allowlisted non-layer MCP reason codes (e.g. broker_contract_unavailable, unknown_mcp_reason)."
     },
     "allowlists": {
       "pre_mcp_exact_codes": 25,
@@ -88,7 +92,7 @@
       ]
     },
     "persona_indexing": "Stable 0-based index 'i' only; zero persona IDs, tenant IDs, decision/request/snapshot/revision IDs, raw config, or arbitrary exception class names in summary.",
-    "overflow_behavior": "Sets incomplete=true, packs failed personas before skipped before passed in ascending index order, trims longest reason lists while incrementing omitted_reasons, records omitted_personas, and keeps summary inside PROFILE_REVISION_SUMMARY_BUDGET.",
+    "overflow_behavior": "Fair multi-persona trimming within PROFILE_REVISION_SUMMARY_BUDGET (capped at detail_limit-2): Phase 1 drops redundant MCP codes (zero layer loss), Phase 2 trims extra mcp_general codes (keeping >=1), Phase 3 trims extra pre-MCP profile codes (keeping >=1, strictly after Phases 1 and 2), Phase 4 drops passed then skipped personas, Phase 5a trims non-redundant MCP codes (keeping >=1), Phase 5b drops highest-index excess personas, Phase 5c empties mcp_general/mcp, Phase 5d empties profile last, Phase 5e drops final empty persona. Sets incomplete=true with omitted_personas and omitted_reasons.",
     "downstream_parsers_checked": "git grep across scripts/, .github/, acceptance/, services/, integrations/ confirmed no other caller parses stdout of either probe beyond scripts/dev_acceptance_stage.py (which treats stdout as opaque text for redact/_clip) and unit tests."
   },
   "broker_ref_classification": {
@@ -127,6 +131,47 @@
       "Cross-tenant denials, deny-all violations, and zero writes on untrusted shapes preserved"
     ]
   },
+  "review_remediation_a78558c686": {
+    "reviewer": "Claude2",
+    "pr": 9490,
+    "prior_head": "a78558c686b5d6aec8c94ab86ee6fbc92ca8fda8",
+    "findings_fixed": [
+      "Compact code->layer_letters MCP encoding with 'layers' legend and summary_budget=1900 (inside unchanged DETAIL_LIMIT=2000) preserves all 3 failing personas, pre-MCP profile codes, and all 6 MCP layers with incomplete=false.",
+      "Fair multi-persona trimming protects pre-MCP profile codes: redundant MCP codes (zero layer loss) and mcp_general trim first, profile codes trim only after MCP redundancy and empty last on single persona.",
+      "Added 3-persona all-fail multi-reason CLI regressions (with/without data_classes_mismatch, shared/distinct labels), 6-persona fair-trimming check (all 6 kept, profile_counts spread <=1, all 6 layers covered), 25-persona overflow bound check, and tight-budget profile-over-MCP priority checks."
+    ],
+    "measured_repros": {
+      "three_persona_all_fail_without_data_classes_mismatch": {
+        "raw_len": 6179,
+        "clipped_len": 2000,
+        "summary_len": 997,
+        "incomplete": false,
+        "detail_truncated": true,
+        "all_3_personas_profile_and_6_layers_intact": true
+      },
+      "three_persona_all_fail_with_data_classes_mismatch": {
+        "raw_len": 7064,
+        "clipped_len": 2000,
+        "summary_len": 1087,
+        "incomplete": false,
+        "detail_truncated": true,
+        "all_3_personas_profile_and_6_layers_intact": true
+      },
+      "six_persona_full_matrix_overflow": {
+        "summary_len": 1871,
+        "omitted_personas": 0,
+        "omitted_reasons": 442,
+        "profile_counts": [6, 6, 5, 5, 5, 5],
+        "mcp_layers_per_persona": [6, 6, 6, 6, 6, 6]
+      },
+      "twenty_five_persona_overflow": {
+        "summary_len": 1876,
+        "kept_personas": 11,
+        "omitted_personas": 14,
+        "omitted_reasons": 523
+      }
+    }
+  },
   "out_of_scope_observations": [
     "services/persona/probe_tool_profile_revision_readback.py is a manual CLI wrapper not invoked by hosted dev_acceptance_stage.py; deliberately left untouched as outside the declared 9-artifact scope."
   ],
@@ -145,19 +190,20 @@
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON. Fictional fixtures only; no hosted access.",
     "batch_1": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short acceptance/test_persona_tool_probes.py integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py",
-      "result": "425 passed, 11 warnings, 35 subtests passed in 58.09s",
+      "result": "431 passed, 11 warnings, 35 subtests passed in 79.28s (0:01:19)",
       "exit_code": 0,
-      "prior_run_note": "Initial run had 424 passed, 1 failed due to test assertion expecting per-persona skip_reason 'no_grant_bound_revision' at cohort level instead of 'no_applicable_persona_evidence'; test fixed to assert both levels."
+      "prior_run_note": "Initial post-edit Batch 1 run had 430 passed, 1 failed in test_p1b_summary_protects_profile_reasons_over_mcp_under_tight_budget because incomplete=true adds omitted_* overhead (+41 chars) exceeding one 31-char MCP entry; switched equal-length check to direct _trim_fair_step assertion and updated request_readback_failed fixture suffix and bare_profile budget (320), then re-ran full Batch 1 cleanly."
     },
     "batch_2": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py scripts/test_dev_acceptance_stage.py",
-      "result": "626 passed, 5 warnings in 447.57s (0:07:27)",
-      "exit_code": 0
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_dev_acceptance_stage.py",
+      "result": "519 passed, 1 warning in 314.76s (0:05:14)",
+      "exit_code": 0,
+      "prior_untouched_suites_note": "integrations/openclaw/test_persona_agent_sync.py and services/persona/test_tool_profile_revisions.py are untouched since a78558c686 and passed in the prior 3-suite run (626 passed, 5 warnings in 447.57s, exit 0)."
     },
     "loopback_cli_replay": {
       "profile_loopback": {
         "exit_code": 1,
-        "raw_len": 3728,
+        "raw_len": 3553,
         "clipped_len": 2000,
         "summary_matches": true,
         "detail_truncated": true,

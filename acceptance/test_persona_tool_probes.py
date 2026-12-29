@@ -792,6 +792,15 @@ def _extract_tail_summary(tail: str) -> dict:
     return json.loads(raw_summary)
 
 
+def _expand_mcp_layers(summary: dict, persona_row: dict) -> dict[str, list[str]]:
+    legend = summary["layers"]
+    expanded: dict[str, list[str]] = {}
+    for code, letters in (persona_row.get("mcp") or {}).items():
+        for ch in letters:
+            expanded.setdefault(legend[ch], []).append(code)
+    return {layer: sorted(codes) for layer, codes in expanded.items()}
+
+
 def test_p1b_cli_three_persona_clipped_tail_preserves_summary_and_strips_private(monkeypatch, capsys):
     from acceptance import persona_tool_profile_revision_check as p1b_check
     from scripts import dev_acceptance_stage as stage
@@ -895,19 +904,27 @@ def test_p1b_cli_three_persona_clipped_tail_preserves_summary_and_strips_private
     assert tail_summary["status"] == "failed"
     assert tail_summary["incomplete"] is False
     assert tail_summary["detail_truncated"] is True
+    assert tail_summary["layers"] == {
+        "a": "approved_delta", "d": "daily", "g": "governance",
+        "r": "revision", "s": "snapshot", "w": "gateway",
+    }
     assert tail_summary["personas"][0] == {
         "i": 0,
         "status": "failed",
         "profile_readback_passed": False,
         "profile": ["gateway_profile_revision_mismatch", "request_readback_failed"],
         "mcp": {
-            "governance": ["data_entitlement_denied", "schema_digest_mismatch"],
-            "revision": ["data_entitlement_denied", "schema_digest_mismatch"],
-            "daily": ["data_entitlement_denied", "schema_digest_mismatch"],
-            "gateway": ["data_entitlement_denied", "schema_digest_mismatch"],
-            "snapshot": ["schema_digest_mismatch"],
-            "approved_delta": ["data_entitlement_denied", "schema_digest_mismatch"],
+            "data_entitlement_denied": "grdwa",
+            "schema_digest_mismatch": "grdwsa",
         },
+    }
+    assert _expand_mcp_layers(tail_summary, tail_summary["personas"][0]) == {
+        "governance": ["data_entitlement_denied", "schema_digest_mismatch"],
+        "revision": ["data_entitlement_denied", "schema_digest_mismatch"],
+        "daily": ["data_entitlement_denied", "schema_digest_mismatch"],
+        "gateway": ["data_entitlement_denied", "schema_digest_mismatch"],
+        "snapshot": ["schema_digest_mismatch"],
+        "approved_delta": ["data_entitlement_denied", "schema_digest_mismatch"],
     }
     assert tail_summary["personas"][1] == {"i": 1, "status": "skipped", "skip_reason": "no_grant_bound_revision"}
     assert tail_summary["personas"][2] == {"i": 2, "status": "skipped", "skip_reason": "no_grant_bound_revision"}
@@ -1024,7 +1041,11 @@ def test_p1b_summary_distinguishes_unknowns_cross_tenant_v3_and_overflow_bounds(
         "unknown_profile_failure",
     ]
     assert summary["personas"][0]["mcp"] == {
-        "general": ["unknown_mcp_reason"],
+        "grant_missing": "s",
+        "unknown_mcp_reason": "a",
+    }
+    assert summary["personas"][0]["mcp_general"] == ["unknown_mcp_reason"]
+    assert _expand_mcp_layers(summary, summary["personas"][0]) == {
         "snapshot": ["grant_missing"],
         "approved_delta": ["unknown_mcp_reason"],
     }
@@ -1033,12 +1054,12 @@ def test_p1b_summary_distinguishes_unknowns_cross_tenant_v3_and_overflow_bounds(
         "i": 2,
         "status": "failed",
         "profile_readback_passed": True,
-        "mcp": {"revision": ["capability_expired"]},
+        "mcp": {"capability_expired": "r"},
     }
     assert "secret" not in json.dumps(summary)
     assert "private" not in json.dumps(summary)
 
-    # Overflow: many failing personas with all profile and MCP reasons must remain bounded and parseable.
+    # Overflow: 6 failing personas with all profile and MCP reasons remain bounded, fair, and layer-preserving.
     all_profile = sorted(p1b_check.PROFILE_FAILURE_EXACT_CODES)
     all_mcp_reasons = [
         *(f"{layer}:{code}" for layer in p1b_check.MCP_REASON_LAYERS for code in sorted(p1b_check.MCP_LAYER_REASON_CODES))
@@ -1065,7 +1086,270 @@ def test_p1b_summary_distinguishes_unknowns_cross_tenant_v3_and_overflow_bounds(
     assert len(encoded_summary) <= p1b_check.PROFILE_REVISION_SUMMARY_BUDGET
     assert tail_summary["cohort"] == 6 and tail_summary["applicable"] == 6 and tail_summary["failed"] == 6
     assert tail_summary["incomplete"] is True and tail_summary["detail_truncated"] is True
-    assert tail_summary["omitted_personas"] > 0
+    assert tail_summary["omitted_personas"] == 0
     assert tail_summary.get("omitted_reasons", 0) > 0
-    assert [row["i"] for row in tail_summary["personas"]] == sorted(row["i"] for row in tail_summary["personas"])
+    assert [row["i"] for row in tail_summary["personas"]] == list(range(6))
+    profile_counts = [len(row["profile"]) for row in tail_summary["personas"]]
+    assert min(profile_counts) >= 1 and max(profile_counts) - min(profile_counts) <= 1
+    for row in tail_summary["personas"]:
+        assert set("".join(row["mcp"].values())) == set("grdwsa")
     assert "persona-overflow" not in json.dumps(tail_summary)
+
+
+@pytest.mark.parametrize("with_data_classes_mismatch", [False, True])
+@pytest.mark.parametrize("distinct_labels", [False, True])
+def test_p1b_cli_three_persona_all_fail_multi_reason_preserves_all_personas_and_layers(
+    monkeypatch, capsys, with_data_classes_mismatch, distinct_labels,
+):
+    from acceptance import persona_tool_profile_revision_check as p1b_check
+    from scripts import dev_acceptance_stage as stage
+
+    probe = _load("persona-tool-profile-revision-readback")
+    tenant = "tenant-fictional"
+    pids = ("persona-alpha-001", "persona-beta-002", "persona-gamma-003")
+    dec_by_p = {p: f"toolcap-fictional-{idx}" for idx, p in enumerate(pids)}
+    req_by_p = {p: f"tcr-fictional-{idx}" for idx, p in enumerate(pids)}
+    identity = {"server_id": "pantheon-market-data-mcp", "tool_version": "1.0.0", "schema_digest": STALE}
+
+    class PrivateRequestError(RuntimeError):
+        pass
+
+    def _fixtures(idx: int, pid: str):
+        label_suffix = f"-cohort-{idx}" if distinct_labels else "-shared"
+        rev_id = f"persona-tool-profile-v3:long-rev{label_suffix}-" + "a" * 20
+        snap_id = f"snap-fictional{label_suffix}-" + "b" * 20
+        dec, req = dec_by_p[pid], req_by_p[pid]
+        base_grant = {**identity, "data_classes": ["governed_market_bars"], "read_write_behavior": "read_only"}
+        alt_grant = {**identity, "data_classes": ["other_denied_scope"], "read_write_behavior": "read_only"}
+        layer_grant = alt_grant if with_data_classes_mismatch else base_grant
+        expired_pin = {**layer_grant, "governance_decision_id": dec, "expires_at": "2020-01-01T00:00:00Z"}
+        approved_pin = {**base_grant, "governance_decision_id": dec, "expires_at": "2020-01-01T00:00:00Z"}
+        rev = {
+            "state": "effective",
+            "revision_id": rev_id,
+            "allowed_tools": [MARKET],
+            "grant_binding": {"decision_id": dec, "request_id": req, "content_digest": DIGEST},
+            "approved_delta": {"added_tools": [MARKET], "tool_pins": {MARKET: dict(approved_pin)}},
+            "active_grants": {MARKET: dict(expired_pin)},
+        }
+        daily = {
+            "tenant_id": tenant, "persona_id": pid, "snapshot_id": snap_id,
+            "active_profile_revision": rev_id, "effective_tools": [MARKET], "executable": True,
+            "active_grants": {MARKET: dict(expired_pin)},
+            "tool_pins": {MARKET: {**identity, "governance_decision_id": dec, "expires_at": "2020-01-01T00:00:00Z"}},
+        }
+        gov = {
+            "decision_id": dec, "tenant_id": tenant, "persona_id": pid,
+            "target_type": "tool_capability_request", "target_id": req,
+            "proposal_content_digest": DIGEST, "decision_state": "decided", "decision": "approved",
+            "metadata": {"grant_scope": {**base_grant, "granted_tools": [MARKET]}},
+        }
+        gw = {
+            "profile": {
+                "tenant_id": tenant, "agent_id": pid,
+                "profile_revision": f"persona-tool-profile-v3:stale-gw{label_suffix}-" + "c" * 20,
+                "tools": {"allow": [MARKET]},
+                "pantheon_tool_grants": {MARKET: dict(expired_pin)},
+                "mcp_contracts": {MARKET: {
+                    **identity, "schema_digest": CURRENT,
+                    "required_any_scope": ["market_daily", "tw_price_daily"],
+                    "prohibited_scopes": ["revoked"], "connector_enabled": True,
+                }},
+            }
+        }
+        return rev, daily, gov, gw, rev_id, snap_id
+
+    data = {pid: _fixtures(idx, pid) for idx, pid in enumerate(pids)}
+
+    def persona_get(path):
+        base = path.split("?")[0]
+        for pid in pids:
+            rev, daily, _gov, _gw, rev_id, _snap_id = data[pid]
+            if base == f"/api/personas/{pid}/tool-profile":
+                return {"tenant_id": tenant, "persona_id": pid, "active_revision": rev_id, "revisions": [rev]}
+            if base == f"/api/personas/{pid}/action-capability":
+                return daily
+            if base == f"/api/personas/{pid}/tool-capability-requests/{req_by_p[pid]}":
+                raise PrivateRequestError("private-upstream-detail")
+        raise KeyError(path)
+
+    def gov_get(path):
+        for pid in pids:
+            if path.endswith(dec_by_p[pid]):
+                return data[pid][2]
+        raise KeyError(path)
+
+    def gw_get(path):
+        for pid in pids:
+            if f"/persona/{pid}/" in path:
+                return data[pid][3]
+        raise KeyError(path)
+
+    env = {
+        "PANTHEON_PERSONA_READ_TOKEN": "tok-persona-secret",
+        "PANTHEON_GOVERNANCE_READ_TOKEN": "tok-gov-secret",
+        "PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL": "http://adapter.invalid",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "tok-adapter-secret",
+        "PANTHEON_PROBE_TENANT_ID": tenant,
+        "PANTHEON_PROBE_PERSONA_ID": ",".join(pids),
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(probe, "persona_getter", lambda _cfg: persona_get)
+    monkeypatch.setattr(probe, "governance_getter", lambda _cfg: gov_get)
+    monkeypatch.setattr(probe, "adapter_getter", lambda _cfg: gw_get)
+
+    assert probe.main() == 1
+    raw = capsys.readouterr().out.strip()
+    assert len(raw) > stage.DETAIL_LIMIT == p1b_check.PROFILE_REVISION_DETAIL_LIMIT
+    parsed = json.loads(raw)
+    tail = stage._clip(stage.redact(raw, env))
+    assert len(tail) <= stage.DETAIL_LIMIT
+    tail_summary = _extract_tail_summary(tail)
+    assert tail_summary == parsed["summary"]
+    assert tail_summary["cohort"] == 3
+    assert tail_summary["applicable"] == 3
+    assert tail_summary["passed"] == 0
+    assert tail_summary["failed"] == 3
+    assert tail_summary["skipped"] == 0
+    assert tail_summary["profile_failed"] == 3
+    assert tail_summary["mcp_failed"] == 3
+    assert tail_summary["status"] == "failed"
+    assert tail_summary["incomplete"] is False
+    assert tail_summary["detail_truncated"] is True
+    assert "omitted_personas" not in tail_summary
+    assert "omitted_reasons" not in tail_summary
+
+    expected_layers = {
+        "governance": ["data_entitlement_denied", "schema_digest_mismatch"],
+        "revision": sorted(
+            ["capability_expired", "data_entitlement_denied", "schema_digest_mismatch"]
+            + (["data_classes_mismatch"] if with_data_classes_mismatch else [])
+        ),
+        "daily": sorted(
+            ["capability_expired", "data_entitlement_denied", "schema_digest_mismatch"]
+            + (["data_classes_mismatch"] if with_data_classes_mismatch else [])
+        ),
+        "gateway": sorted(
+            ["capability_expired", "data_entitlement_denied", "schema_digest_mismatch"]
+            + (["data_classes_mismatch"] if with_data_classes_mismatch else [])
+        ),
+        "snapshot": ["capability_expired", "schema_digest_mismatch"],
+        "approved_delta": ["capability_expired", "data_entitlement_denied", "schema_digest_mismatch"],
+    }
+    for idx in range(3):
+        row = tail_summary["personas"][idx]
+        assert row["i"] == idx
+        assert row["status"] == "failed"
+        assert row["profile_readback_passed"] is False
+        assert row["profile"] == ["gateway_profile_revision_mismatch", "request_readback_failed"]
+        assert _expand_mcp_layers(tail_summary, row) == expected_layers
+
+    summary_text = json.dumps(tail_summary)
+    for forbidden in (*pids, tenant, *dec_by_p.values(), *req_by_p.values(), "PrivateRequestError", "private", "tok-"):
+        assert forbidden not in summary_text
+    for _rev, _daily, _gov, _gw, rev_id, snap_id in data.values():
+        assert rev_id not in summary_text and snap_id not in summary_text
+
+
+def test_p1b_summary_twenty_five_persona_overflow_stays_bounded_with_reasons():
+    from acceptance import persona_tool_profile_revision_check as p1b_check
+    from scripts import dev_acceptance_stage as stage
+
+    all_profile = sorted(p1b_check.PROFILE_FAILURE_EXACT_CODES)[:6]
+    mcp_reasons = [
+        f"{layer}:{code}"
+        for layer in p1b_check.MCP_REASON_LAYERS
+        for code in ("schema_digest_mismatch", "data_entitlement_denied", "capability_expired")
+    ]
+    huge = {
+        "probe": "persona-tool-profile-revision-readback",
+        "passed": False,
+        "reports": [
+            {
+                "passed": False,
+                "persona_id": f"persona-many-{i}",
+                "profile_readback_passed": False,
+                "failures": [*all_profile, *(f"{MARKET}:{r}" for r in mcp_reasons)],
+                "mcp_tools": {MARKET: {"reasons": list(mcp_reasons)}},
+            }
+            for i in range(25)
+        ],
+    }
+    out = p1b_check.format_profile_revision_output(huge)
+    tail = stage._clip(out)
+    assert len(tail) <= stage.DETAIL_LIMIT
+    tail_summary = _extract_tail_summary(tail)
+    encoded = json.dumps({"summary": tail_summary}, sort_keys=True, separators=(",", ":"))
+    assert len(encoded) <= p1b_check.PROFILE_REVISION_SUMMARY_BUDGET
+    assert tail_summary["cohort"] == 25 and tail_summary["failed"] == 25
+    assert tail_summary["incomplete"] is True and tail_summary["detail_truncated"] is True
+    assert tail_summary["omitted_personas"] > 0
+    assert tail_summary["omitted_reasons"] > 0
+    assert tail_summary["personas"]
+    for row in tail_summary["personas"]:
+        assert row.get("profile") and row.get("mcp")
+    assert "persona-many" not in json.dumps(tail_summary)
+
+
+def test_p1b_summary_protects_profile_reasons_over_mcp_under_tight_budget():
+    from acceptance import persona_tool_profile_revision_check as p1b_check
+
+    # Equal length (2 profile codes vs 2 redundant MCP codes covering 'g' and 'r'):
+    # Phase 1 trims redundant MCP first and keeps both pre-MCP profile codes intact.
+    equal_working = [
+        {
+            "i": 0,
+            "status": "failed",
+            "profile_readback_passed": False,
+            "profile": ["gateway_profile_revision_mismatch", "request_readback_failed"],
+            "mcp": {
+                "data_entitlement_denied": "gr",
+                "schema_digest_mismatch": "gr",
+            },
+        }
+    ]
+    trimmed_by_i = {0: 0}
+    assert p1b_check._trim_fair_step(equal_working, trimmed_by_i) is True
+    row = equal_working[0]
+    assert row["profile"] == ["gateway_profile_revision_mismatch", "request_readback_failed"]
+    assert len(row["mcp"]) == 1
+    assert set("".join(row["mcp"].values())) == {"g", "r"}
+    assert trimmed_by_i[0] == 2
+
+    # 1 profile code vs 2 non-redundant MCP codes on distinct layers + mcp_general: MCP trims before profile.
+    distinct_report = {
+        "probe": "persona-tool-profile-revision-readback",
+        "passed": False,
+        "reports": [
+            {
+                "passed": False,
+                "profile_readback_passed": False,
+                "failures": [
+                    "request_readback_failed:HTTPError",
+                    f"{MARKET}:governance:schema_digest_mismatch",
+                    f"{MARKET}:revision:capability_expired",
+                ],
+                "mcp_tools": {
+                    MARKET: {
+                        "reasons": [
+                            "governance:schema_digest_mismatch",
+                            "revision:capability_expired",
+                            "broker_contract_unavailable",
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    d_full = p1b_check.build_profile_revision_summary(distinct_report)
+    d_full_len = len(json.dumps({"summary": d_full}, sort_keys=True, separators=(",", ":")))
+    d_tight = p1b_check.build_profile_revision_summary(distinct_report, max_chars=d_full_len - 1)
+    assert d_tight["incomplete"] is True
+    assert d_tight["personas"][0]["profile"] == ["request_readback_failed"]
+
+    # Ultra-tight single-persona budget: mcp_general and mcp are emptied BEFORE profile.
+    bare_profile = p1b_check.build_profile_revision_summary(distinct_report, max_chars=320)
+    b_row = bare_profile["personas"][0]
+    assert b_row["profile"] == ["request_readback_failed"]
+    assert "mcp" not in b_row and "mcp_general" not in b_row
