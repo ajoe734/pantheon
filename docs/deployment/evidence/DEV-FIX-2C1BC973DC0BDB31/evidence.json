@@ -8,19 +8,54 @@
   "resume_point": "After merge, #9453 merges dev into its own branch and judges a chip day from manifest.to_dict()[\"keyed_receipts\"]. The other four review groups and the whole refresh round stay with #9453.",
   "receipt_contract": {
     "field": "storage_refs.keyed_receipts (top level of manifest.to_dict, kept by compact_receipt_storage_refs)",
-    "proof_statuses": ["written", "unchanged"],
-    "non_proof_statuses": ["preserved", "refused", "error", "no_key"],
+    "proof_statuses": [
+      "written",
+      "unchanged"
+    ],
+    "non_proof_statuses": [
+      "preserved",
+      "refused",
+      "error",
+      "no_key"
+    ],
     "consumer_rule": "Require an entry with the expected dataset, partition and this run's ingest_run_id, status written or unchanged, and run_key_count equal to the expected identity count. No entry is no proof. stored_row_count is the whole committed partition and may include earlier runs.",
-    "field_meaning": "stored_row_count, generation and content_digest come from KeyedDatasetStore.write_records partition_refs. run_key_count is the number of distinct store keys of this call's rows in a partition the store answered written or unchanged for.",
-    "bound": "16 entries per run, failures first then newest partitions; the rest appear only as keyed_receipts_omitted {status: count} and are not proof. A run that raises (keyed_only refusal or error) returns no manifest.",
+    "field_meaning": "stored_row_count, generation and content_digest come from KeyedDatasetStore.write_records partition_refs. run_key_count is the number of distinct store keys of this run's rows in a partition the store answered written or unchanged for, united over every write call of the run that reached that partition; the latest ref is kept.",
+    "bound": "At most 16 entries per run and only while the compacted storage_refs stays within 12288 serialized bytes (ASCII escaped, as the journal writes it). Failures first, then newest partitions; the rest, possibly all, appear only as keyed_receipts_omitted {status: count} and are not proof. A run that raises (keyed_only refusal or error) returns no manifest; rows without a key are then visible in the writer counter rejected_no_key.",
     "run_files_mode": "no keyed_receipts",
-    "sample_written": {"dataset": "taifex_ssf_contracts", "ingest_run_id": "run-1", "status": "written", "partition": "2026-12-24", "generation": 1, "content_digest": "03ce4475c2abe6ca514772845eb2984e61f29083a27e9c3effa4dea3081a631d", "stored_row_count": 380, "run_key_count": 380},
-    "sample_preserved": {"dataset": "taifex_ssf_contracts", "ingest_run_id": "run-2", "status": "preserved", "partition": "2026-12-24"}
+    "sample_written": {
+      "dataset": "taifex_ssf_contracts",
+      "ingest_run_id": "run-1",
+      "status": "written",
+      "partition": "2026-12-24",
+      "generation": 1,
+      "content_digest": "03ce4475c2abe6ca514772845eb2984e61f29083a27e9c3effa4dea3081a631d",
+      "stored_row_count": 380,
+      "run_key_count": 380
+    },
+    "sample_preserved": {
+      "dataset": "taifex_ssf_contracts",
+      "ingest_run_id": "run-2",
+      "status": "preserved",
+      "partition": "2026-12-24"
+    },
+    "error_entry": "run_date and error_type (exception class name, at most 64 characters); the message is not persisted. A failed call removes earlier proof for partitions of the same dataset it may have replaced before failing."
   },
   "counterexample_old_key_version": {
     "steps": "Official writer, isolated root: 20x5 rows, set partition key_version to test-prior-version, send 21x5.",
-    "base_7470a8f7": {"stored": 100, "sent": 105, "partitions_written_delta": 0, "partitions_unchanged_delta": 0, "keyed_rejections": null, "keyed_receipts": null},
-    "candidate": {"stored": 100, "sent": 105, "keyed_rejections": null, "keyed_receipts": "one preserved entry, no proof"}
+    "base_7470a8f7": {
+      "stored": 100,
+      "sent": 105,
+      "partitions_written_delta": 0,
+      "partitions_unchanged_delta": 0,
+      "keyed_rejections": null,
+      "keyed_receipts": null
+    },
+    "candidate": {
+      "stored": 100,
+      "sent": 105,
+      "keyed_rejections": null,
+      "keyed_receipts": "one preserved entry, no proof"
+    }
   },
   "size_380_rows": {
     "input": "76 underlyings x 5 months through the official adapter; market rows keep all columns of the 30 regular non-spread rows of fixtures/taifex_20261106/DailyMarketReportFut.json, cycled; synthetic margins and stock lists.",
@@ -52,24 +87,35 @@
         "owner": "source_ingestion",
         "kind": "jsonl",
         "pattern": "ingest_schedule.jsonl",
-        "cadence": "existing ingest runs",
-        "hosted_count_and_bytes": "not measured on hosted; one entry is about 260 B",
-        "growth_per_day": "about 260 B per keyed dataset partition per run; at most about 4.5 KB per run",
-        "cap": "16 entries per run; a 60-date run's compacted storage_refs stays under 8192 B; line bound 16384 B unchanged",
+        "cadence": "existing ingest runs; only the final receipt line of a run carries storage_refs (the processing line has none). Collector definition cadences: news 2 x hourly, social 3 x 6-hourly and 2 x daily, other keyed datasets daily",
+        "hosted_count_and_bytes": "not measured on hosted; offline one written entry is about 260 B, one failure entry about 135 B",
+        "growth_per_day": "Estimate from definition cadences, not hosted: news 48 runs x 3 entries, social 14 x 3, about 15 daily runs x 2 = about 216 entries, about 56 KB per day. Upper estimate with every one of about 77 runs at 16 entries: about 0.35 MB per day, about 10 MB over 30 days of retention.",
+        "cap": "per line: at most 16 entries (about 4.3 KB) and never growing storage_refs past 12288 B; above that only keyed_receipts_omitted counts (about 40 to 100 B). Line bound 16384 B unchanged.",
         "cleanup": "existing receipt retention and in-service compaction",
-        "bound_proof": "test_receipts_of_a_many_date_run_stay_small_in_the_run_receipt"
+        "bound_proof": "test_receipt_journal_line_stays_within_budget"
       }
     ]
   },
   "verification": {
     "environment": "temporary venv from services/source_ingestion/requirements.txt plus pytest, numpy, pandas, pyyaml, statsmodels, scikit-learn",
-    "direct": "pytest tests/test_datasets_keyed_write.py tests/test_market_data_storage.py: 80 passed",
-    "adjacent": "Every test file under source_ingestion, lean_runtime, research and scripts that names the storage writer, keyed receipts or SSF (54 files, excluding postgres, test_dev_tw_market_refresh.py and test_deploy_nonprod_vm.py) was run. 46 passed on the first per-file pass. 7 that hit timeouts under load or the short per-test limit passed on rerun. services/research/tests/test_regime_research_route.py: 4 failed, 15 passed, with the same four failing tests on base 7470a8f7. The adjacent run preceded the last trim of the receipt entry (uri removed, bound 32 to 16); the two direct files and test_ingest_receipt_snapshot_refs_bounded.py (18 passed) were rerun after it.",
-    "not_run": "scripts/test_dev_tw_market_refresh.py, deploy tests, postgres tests, hosted or external checks. CI had not run when this file was written."
+    "direct": "tests/test_datasets_keyed_write.py: 77 passed. tests/test_market_data_storage.py with tests/test_ingest_receipt_snapshot_refs_bounded.py: 32 passed.",
+    "adjacent": "test_provider_adapter_chip_session_and_bounds.py 71 passed, test_collector_bundle_connector.py 192 passed 1 skipped, test_daily_bars_store.py 77 passed, scripts/test_cleanup_market_run_files.py 62 passed, scripts/test_rebuild_keyed_broker_top.py 4 passed.",
+    "not_run": "scripts/test_dev_tw_market_refresh.py, deploy tests, postgres tests, hosted or external checks. The wider 54-file adjacent run of the first round was not repeated."
   },
   "residual_findings": [
     "SSF partitions still exceed 100000 B at a larger scope with this fixture (500 rows = 85222 B; 650 rows = 123348 B, refused and reported). snapshot lists repeated on every row drive the growth.",
     "Partitions already written keep body and raw_row on rows whose content does not change.",
-    "keyed_only with a preserved partition still completes the run while storing nothing for it; the receipt now says preserved."
-  ]
+    "keyed_only with a preserved partition still completes the run while storing nothing for it; the receipt now says preserved.",
+    "The 12288 B bound leaves 4096 B for evidence_refs and run fields. A receipt whose other content already exceeds that can still pass 16384 B; the keyed fields then add only the omitted counts. Bounding the whole line would need scheduler.py, outside this task's artifacts.",
+    "A run over many dates whose refs stay inline (the keyed_only survivorship datasets) can keep no keyed entry; a consumer then has no proof for that run."
+  ],
+  "review_round_1": {
+    "reviewed_head": "cc0ac0f70d9ee64264ebec7def25e589f18cf2e9",
+    "fixes": [
+      "Receipt line: keyed fields are bounded by serialized size. Measured full journal lines with empty evidence_refs, dual mode: tw_trading_holidays 35 dates 13452 B, tw_market_status_capture 35 dates 13787 B (both keep no entry, omitted written 35), tw_index_daily 16 dates with a 180 character non-ASCII OSError 3925 B (16 entries kept).",
+      "Calls that reach one actual partition (tw_macro_series) are merged: one entry with the latest generation and the united key count.",
+      "Rows without a key give a no_key entry and count also when the call is refused or raises; strict mode still raises.",
+      "raw_row is dropped only when its JSON text equals the restorable form (true, 1 and 1.0 stay distinct)."
+    ]
+  }
 }

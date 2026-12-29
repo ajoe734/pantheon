@@ -679,7 +679,7 @@ def test_receipts_report_refusal_and_write_error_without_any_proof(tmp_path, mon
     manifest = MarketDataStorageWriter(tmp_path / "error").write_run(
         result=_result([_rec(dataset, 1)]), connector=_connector()).to_dict()
     assert manifest["keyed_receipts"] == [{"dataset": dataset, "ingest_run_id": "run-1", "status": "error",
-                                           "partition": None, "run_date": DAY, "error": "OSError: disk full"}]
+                                           "partition": None, "run_date": DAY, "error_type": "OSError"}]
     monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "keyed_only")
     with pytest.raises(OSError):
         MarketDataStorageWriter(tmp_path / "strict").write_run(result=_result([_rec(dataset, 1)]), connector=_connector())
@@ -716,6 +716,7 @@ def test_receipts_of_a_many_date_run_stay_small_in_the_run_receipt(tmp_path):
     manifest = MarketDataStorageWriter(tmp_path).write_run(result=_result(records), connector=_connector()).to_dict()
     compact, _ = compact_receipt_storage_refs(manifest)
     assert compact["keyed_receipts_omitted"] == {"written": 60 - len(compact["keyed_receipts"])}
+    assert compact["keyed_receipts"]
     assert len(json.dumps(compact)) < 8_192  # half of the 16 KiB receipt line bound
 
 
@@ -755,3 +756,84 @@ def test_380_full_field_ssf_rows_fit_the_budget_and_read_back_the_same(tmp_path,
 
     (again,) = _write_ssf(writer, monkeypatch, 76, "run-2", ingest_time="2026-12-26T01:00:00Z")["keyed_receipts"]
     assert again == {**entry, "ingest_run_id": "run-2", "status": "unchanged"}
+
+
+def _dated(dataset: str, i: int, day: str, **row) -> SourceRecord:
+    rec = _rec(dataset, i)
+    rec.metadata["normalized_row"].update(date=day, event_time=f"{day}T00:00:00Z", **row)
+    rec.metadata["event_time"] = f"{day}T00:00:00Z"
+    return rec
+
+
+@pytest.mark.parametrize("dataset,days,error", [
+    ("tw_trading_holidays", 35, None), ("tw_market_status_capture", 35, None), ("tw_index_daily", 16, "無法寫入" * 45)])
+def test_receipt_journal_line_stays_within_budget(tmp_path, monkeypatch, dataset, days, error):
+    from services.source_ingestion.scheduler import RECEIPT_LINE_BUDGET_BYTES, IngestReceipt, JsonlIngestScheduleStore
+
+    if error:
+        def boom(self, records, *, ingest_run_id=""):
+            raise OSError(error)
+
+        monkeypatch.setattr(KeyedDatasetStore, "write_records", boom)
+    records = [_dated(dataset, i, f"2026-{9 + i // 28:02d}-{i % 28 + 1:02d}") for i in range(days)]
+    writer = MarketDataStorageWriter(tmp_path / "market")
+    manifest = writer.write_run(result=_result(records), connector=_connector()).to_dict()
+    journal = tmp_path / "ingest_schedule.jsonl"
+    JsonlIngestScheduleStore(journal).upsert_receipt(IngestReceipt(
+        ingest_run_id="run-1", connector_id="c1", status="completed", trigger_type="scheduled", trace_id="t",
+        started_at="2026-12-29T00:00:00Z", finished_at="2026-12-29T00:00:01Z", raw_count=days, normalized_count=days,
+        rejected_count=0, watermark=None, source_timestamp=None, storage_refs=manifest))
+    (line,) = journal.read_bytes().splitlines(keepends=True)
+    assert len(line) <= RECEIPT_LINE_BUDGET_BYTES
+    stored = json.loads(line)["payload"]["storage_refs"]
+    status = "error" if error else "written"
+    assert len(stored.get("keyed_receipts", [])) + stored.get("keyed_receipts_omitted", {}).get(status, 0) == days
+    assert error is None or ("無法" not in json.dumps(stored, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+def test_receipts_merge_batches_that_share_an_actual_partition(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    second = _rec("tw_macro_series", 2)  # same period (partition), another record date, so another write call
+    second.metadata["normalized_row"]["event_time"] = "2026-11-14T00:00:00Z"
+    second.metadata["event_time"] = "2026-11-14T00:00:00Z"
+    manifest = MarketDataStorageWriter(tmp_path).write_run(
+        result=_result([_rec("tw_macro_series", 1), second]), connector=_connector()).to_dict()
+    (entry,) = manifest["keyed_receipts"]
+    stored = KeyedDatasetStore(tmp_path, KEYED_DATASETS["tw_macro_series"]).read_manifest("2026-10")
+    assert (entry["status"], entry["partition"], entry["run_key_count"], entry["stored_row_count"]) == (
+        "written", "2026-10", 2, 2)
+    assert (entry["generation"], entry["content_digest"]) == (stored["generation"], stored["content_digest"])
+
+
+@pytest.mark.parametrize("failure", ["refused", "error"])
+def test_rows_without_a_key_stay_visible_when_the_write_fails(tmp_path, monkeypatch, failure):
+    dataset = "tw_market_breadth_daily"
+    missing = _rec(dataset, 99)
+    missing.metadata["normalized_row"].pop("market")
+    records = [missing] + [_bulk_rec(dataset, i, 2_000) for i in range(10)]
+    if failure == "error":
+        def boom(self, records, *, ingest_run_id=""):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(KeyedDatasetStore, "write_records", boom)
+    writer = MarketDataStorageWriter(tmp_path / "dual")
+    entries = writer.write_run(result=_result(records), connector=_connector()).to_dict()["keyed_receipts"]
+    assert {r["status"]: r.get("record_count") for r in entries} == {failure: None, "no_key": 1}
+    assert writer.keyed_counters["rejected_no_key"] == 1
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "keyed_only")
+    strict = MarketDataStorageWriter(tmp_path / "strict")
+    with pytest.raises(DailyBudgetError if failure == "refused" else OSError):
+        strict.write_run(result=_result(records), connector=_connector())
+    assert strict.keyed_counters["rejected_no_key"] == 1
+
+
+@pytest.mark.parametrize("value,dropped", [(1, True), (True, False), (1.0, False), (2, False)])
+def test_ssf_raw_row_is_dropped_only_when_its_json_is_identical(value, dropped):
+    rec = _rec(SSF, 1)
+    rec.metadata["normalized_row"]["raw_margin_row"] = {"value": 1}
+    rec.metadata["raw_row"] = {"margin": {"value": value}, "market": {}}
+    meta = _compact_keyed_record(rec, SSF)["metadata"]
+    assert ("raw_row" not in meta) is dropped
+    if not dropped:
+        assert json.dumps(meta["raw_row"]) == json.dumps(rec.metadata["raw_row"])
