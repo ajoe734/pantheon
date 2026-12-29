@@ -8338,6 +8338,8 @@ def _r30_legacy_summary(path, seq, rt):
     store = _load_frozen_b9495a9d()[0](path=str(path))
     served = store.get(rt, tenant_id="tenant-dev")
     store.close()
+    served.pop("projection_updated_at", None)  # wall clock of the write and of this read
+    (served.get("staleness") or {}).pop("age_seconds", None)
     return served
 
 
