@@ -303,6 +303,38 @@ def test_unconfigured_owners_and_credentials_never_fall_back(stack, monkeypatch)
     assert calls == []
 
 
+@pytest.mark.parametrize("route", ["sessions", "meetings"])
+@pytest.mark.parametrize("on_list,on_detail", [(True, False), (False, True), (True, True), (False, False)])
+def test_committee_page_omits_wait_state_from_summary_and_detail(stack, route, on_list, on_detail):
+    client, calls, control, *_ = stack
+    path = "/api/consult/meetings"
+    row = {
+        "meeting_id": "mtg-wait", "meeting_type": "MT-3", "tenant_id": "tenant-a",
+        "convened_by": {"kind": "agora_user", "id": "alice"},
+        "created_at": "2026-11-16T10:00:00Z", "status": "waiting_for_evidence",
+    }
+    detail = {**row, "rounds": [], "agenda": "Review returns"}
+    newer = {**row, "meeting_id": "mtg-newer", "created_at": "2026-11-17T10:00:00Z"}
+    if on_list:
+        row["wait_state"] = {"question": "PRIVATE_WAIT_LIST"}
+    if on_detail:
+        detail["wait_state"] = {"ticket_id": "PRIVATE_WAIT_DETAIL"}
+    control["response"][("consultation.test", path)] = {"items": [row, newer]}
+    control["response"][("consultation.test", path + "/mtg-wait")] = detail
+
+    response = client.get(f"/bff/agora/committee/{route}?cursor=1&limit=1", headers=headers())
+    assert response.status_code == 200, response.text
+    assert [(method, url) for method, _, url, *_ in calls] == [
+        ("GET", path), ("GET", path + "/mtg-wait"),
+    ]
+    meeting, = response.json()["data"]
+    assert meeting["meeting_id"] == "mtg-wait"
+    assert meeting["status"] == "waiting_for_evidence"
+    assert meeting["agenda"] == "Review returns"
+    assert "wait_state" not in response.text
+    assert "PRIVATE_WAIT_" not in response.text
+
+
 def test_committee_sessions_list_only_the_callers_meetings_newest_first(stack):
     client, _, control, *_ = stack
     control["response"][("consultation.test", "/api/consult/meetings")] = {
