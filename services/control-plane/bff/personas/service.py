@@ -12077,18 +12077,24 @@ def _persona_fleet_telemetry_binding_ids(summary: Mapping[str, Any]) -> Set[str]
         return set()
     ids: Set[str] = set()
     binding_keys = ("runtime_binding_id", "runtimeBindingId", "binding_id", "bindingId")
-    for key in binding_keys:
-        val = str(summary.get(key) or "").strip()
-        if val:
-            ids.add(val)
-    for nested_key in ("metadata", "params"):
+
+    def _collect(mapping: Mapping[str, Any]) -> None:
+        for key in binding_keys:
+            val = str(mapping.get(key) or "").strip()
+            if val:
+                ids.add(val)
+
+    _collect(summary)
+    for nested_key in ("summary", "metadata", "params"):
         nested = summary.get(nested_key)
         if not isinstance(nested, Mapping):
             continue
-        for key in binding_keys:
-            val = str(nested.get(key) or "").strip()
-            if val:
-                ids.add(val)
+        _collect(nested)
+        if nested_key == "summary":
+            for inner_key in ("metadata", "params"):
+                inner = nested.get(inner_key)
+                if isinstance(inner, Mapping):
+                    _collect(inner)
     return ids
 
 

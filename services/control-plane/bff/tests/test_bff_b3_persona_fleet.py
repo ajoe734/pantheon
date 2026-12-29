@@ -3010,3 +3010,171 @@ def test_persona_fleet_and_health_exclude_retired_predecessor_telemetry_on_same_
         assert row["has_trading_telemetry"] is False
         assert row["performance_summary"]["pnl"] is None
         assert row["performance_summary"]["telemetry_runtime_count"] == 0
+
+    def _nested_summary_item(
+        pid: str,
+        rid: str,
+        *,
+        tag_key: str,
+        binding_id: str,
+        collected_at: str,
+        pnl: float,
+        drawdown: float,
+        with_inner_meta: bool = False,
+    ) -> dict[str, Any]:
+        nested: dict[str, Any] = (
+            {"metadata": {tag_key: binding_id}}
+            if with_inner_meta
+            else {tag_key: binding_id}
+        )
+        return {
+            "runtime_id": rid,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": collected_at,
+            "pnl": pnl,
+            "drawdown": drawdown,
+            "summary": nested,
+        }
+
+    # 8. Retired Dec 9 summary tagged only via nested summary.binding_id / summary.runtime_binding_id
+    #    (and nested summary.metadata) must never degrade/criticalize rb-new or leak telemetry.
+    for tag_key in ("binding_id", "runtime_binding_id"):
+        for with_inner_meta in (False, True):
+            rows, health = _run_case([
+                _nested_summary_item(
+                    pid,
+                    rid,
+                    tag_key=tag_key,
+                    binding_id=f"rb-old-{pid}",
+                    collected_at="2026-12-09T12:00:00Z",
+                    pnl=-500.0,
+                    drawdown=0.25,
+                    with_inner_meta=with_inner_meta,
+                )
+                for pid, rid in owners
+            ])
+            for pid, rid in owners:
+                row = rows[pid]
+                assert row["runtime_binding_id"] == f"rb-new-{pid}"
+                assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+                assert row["runtime_binding"]["state"] == "active"
+                assert row["runtime_binding"]["health"] == "healthy"
+                assert row["status"] == "healthy"
+                assert row["health"] == "healthy"
+                assert "negative_pnl" not in row["runtime_health"]["reasons"]
+                assert "drawdown_threshold" not in row["runtime_health"]["reasons"]
+                assert row["has_trading_telemetry"] is False
+                assert row["performance_summary"]["pnl"] is None
+                assert row["performance_summary"]["telemetry_runtime_count"] == 0
+                assert health[pid]["runtime_id"] == rid
+                assert health[pid]["has_trading_telemetry"] is False
+
+    # 9. Fallback get_telemetry_summary path (list raises) with nested summary binding tags
+    for tag_key in ("binding_id", "runtime_binding_id"):
+        rows, _health = _run_case(
+            [
+                _nested_summary_item(
+                    pid,
+                    rid,
+                    tag_key=tag_key,
+                    binding_id=f"rb-old-{pid}",
+                    collected_at="2026-12-09T12:00:00Z",
+                    pnl=-500.0,
+                    drawdown=0.0,
+                )
+                for pid, rid in owners
+            ],
+            fail_list=True,
+        )
+        for pid, _rid in owners:
+            row = rows[pid]
+            assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+            assert row["runtime_binding"]["state"] == "active"
+            assert row["status"] == "healthy"
+            assert row["health"] == "healthy"
+            assert row["runtime_binding"]["health"] == "healthy"
+            assert "negative_pnl" not in row["runtime_health"]["reasons"]
+            assert row["has_trading_telemetry"] is False
+            assert row["performance_summary"]["pnl"] is None
+            assert row["performance_summary"]["telemetry_runtime_count"] == 0
+
+    # 10. Active rb-new telemetry tagged via nested summary.binding_id / summary.runtime_binding_id
+    #     is preserved (solo and paired in both orders with nested-tagged retired rb-old).
+    for tag_key in ("binding_id", "runtime_binding_id"):
+        active_nested = [
+            _nested_summary_item(
+                pid,
+                rid,
+                tag_key=tag_key,
+                binding_id=f"rb-new-{pid}",
+                collected_at="2026-12-29T12:00:00Z",
+                pnl=500.0,
+                drawdown=0.0,
+            )
+            for pid, rid in owners
+        ]
+        rows, health = _run_case(active_nested)
+        for pid, _rid in owners:
+            row = rows[pid]
+            assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+            assert row["status"] == "healthy"
+            assert row["health"] == "healthy"
+            assert row["has_trading_telemetry"] is True
+            assert row["performance_summary"]["pnl"] == 500.0
+            assert row["performance_summary"]["telemetry_runtime_count"] == 1
+            assert health[pid]["has_trading_telemetry"] is True
+
+        for retired_last in (True, False):
+            combined: list[dict[str, Any]] = []
+            for pid, rid in owners:
+                new_item = _nested_summary_item(
+                    pid,
+                    rid,
+                    tag_key=tag_key,
+                    binding_id=f"rb-new-{pid}",
+                    collected_at="2026-12-29T12:00:00Z",
+                    pnl=500.0,
+                    drawdown=0.0,
+                )
+                old_item = _nested_summary_item(
+                    pid,
+                    rid,
+                    tag_key=tag_key,
+                    binding_id=f"rb-old-{pid}",
+                    collected_at="2026-12-09T12:00:00Z",
+                    pnl=-500.0,
+                    drawdown=0.25,
+                )
+                combined.extend([new_item, old_item] if retired_last else [old_item, new_item])
+            rows, health = _run_case(combined)
+            for pid, _rid in owners:
+                row = rows[pid]
+                assert row["runtime_binding"]["id"] == f"rb-new-{pid}"
+                assert row["status"] == "healthy"
+                assert row["health"] == "healthy"
+                assert row["has_trading_telemetry"] is True
+                assert row["performance_summary"]["pnl"] == 500.0
+                assert row["performance_summary"]["telemetry_runtime_count"] == 1
+                assert health[pid]["has_trading_telemetry"] is True
+
+    # 11. Genuinely untagged summary with a nested summary mapping is preserved.
+    rows, health = _run_case([
+        {
+            "runtime_id": rid,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": "2026-12-29T12:00:00Z",
+            "pnl": 125.0,
+            "drawdown": 0.01,
+            "summary": {"total_pnl": 125.0, "binding_id": ""},
+        }
+        for _pid, rid in owners
+    ])
+    for pid, _rid in owners:
+        row = rows[pid]
+        assert row["status"] == "healthy"
+        assert row["has_trading_telemetry"] is True
+        assert row["performance_summary"]["pnl"] == 125.0
+        assert row["performance_summary"]["telemetry_runtime_count"] == 1
+        assert health[pid]["has_trading_telemetry"] is True
