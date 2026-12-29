@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -377,13 +379,318 @@ class BranchCiGateSelectionTests(unittest.TestCase):
             _evaluate_condition(self.conditions["Run product or mixed smoke gate"], result)
         )
 
+    def test_dispatch_boundary_classification_matches_pull_request_when_dev_updates_product(
+        self,
+    ) -> None:
+        from scripts import ci_fast_checks as fast
 
+        boundary_step = next(s for s in self.smoke_steps if s.get("id") == "boundary")
+        step_env = boundary_step.get("env") or {}
+        self.assertEqual(step_env.get("DISPATCH_PR_NUMBER"), "${{ inputs.pr_number || '' }}")
+        self.assertEqual(
+            step_env.get("PINNED_BASE_SHA"), "${{ needs.prepare-merge.outputs.base_sha || '' }}"
+        )
+        self.assertEqual(
+            step_env.get("EXPECTED_HEAD_SHA"), "${{ inputs.expected_head_sha || '' }}"
+        )
+
+        gate_names = (
+            "Run tooling smoke gate",
+            "Run tooling integration-authority gate",
+            "Run delivery diagnostics and exit-status regressions",
+            "Run product or mixed smoke gate",
+        )
+        gate_conditions = {
+            s["name"]: s["if"] for s in self.smoke_steps if s.get("name") in gate_names
+        }
+        self.assertEqual(set(gate_conditions), set(gate_names))
+
+        repo_root = WORKFLOW_PATH.parents[2]
+        py_bin_dir = str(Path(sys.executable).parent)
+
+        def _git(cwd: Path, *args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(cwd), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return proc.stdout.strip()
+
+        def _replay_classify(
+            cwd: Path,
+            output_file: Path,
+            *,
+            base_sha: str,
+            head_sha: str,
+            dispatch_pr_number: str = "",
+            pinned_base_sha: str = "",
+            expected_head_sha: str = "",
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, bool], set[str]]:
+            output_file.write_text("", encoding="utf-8")
+            env = dict(os.environ)
+            env["PATH"] = py_bin_dir + os.pathsep + env.get("PATH", "")
+            env.update(
+                BASE_SHA=base_sha,
+                HEAD_SHA=head_sha,
+                DISPATCH_PR_NUMBER=dispatch_pr_number,
+                PINNED_BASE_SHA=pinned_base_sha,
+                EXPECTED_HEAD_SHA=expected_head_sha,
+                GITHUB_OUTPUT=str(output_file),
+            )
+            proc = subprocess.run(
+                ["bash", "-e", "-c", boundary_step["run"]],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            outputs: dict[str, bool] = {}
+            if proc.returncode == 0:
+                for line in output_file.read_text(encoding="utf-8").splitlines():
+                    key, val = line.split("=", 1)
+                    outputs[key] = val == "true"
+            selected = (
+                {name for name, expr in gate_conditions.items() if _evaluate_condition(expr, outputs)}
+                if outputs
+                else set()
+            )
+            return proc, outputs, selected
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            origin = tmp_path / "origin.git"
+            work = tmp_path / "work"
+            advancer = tmp_path / "advancer"
+            output_file = tmp_path / "github_output"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True)
+            _git(work, "config", "user.email", "ci@example.invalid")
+            _git(work, "config", "user.name", "CI")
+            _git(work, "checkout", "-b", "dev")
+
+            for rel in (
+                "scripts/component_boundary.py",
+                "docs/02-architecture/component-boundary.yaml",
+            ):
+                dst = work / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo_root / rel, dst)
+            wf_dst = work / ".github" / "workflows" / "branch-ci.yml"
+            wf_dst.parent.mkdir(parents=True, exist_ok=True)
+            wf_dst.write_text("name: Branch CI Gate\n", encoding="utf-8")
+            (work / ".orchestrator").mkdir(parents=True, exist_ok=True)
+            (work / ".orchestrator" / "supervisor.py").write_text("v = 1\n", encoding="utf-8")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-m", "initial dev seed")
+            _git(work, "push", "-u", "origin", "dev")
+
+            # PR branch touches tooling + delivery (not branch-ci.yml, not product).
+            _git(work, "checkout", "-b", "task/TOOLING-PR-1", "dev")
+            (work / ".orchestrator" / "supervisor.py").write_text("v = 2\n", encoding="utf-8")
+            (work / ".github" / "workflows" / "pr-fast-ci.yml").write_text(
+                "name: PR Fast CI\n", encoding="utf-8"
+            )
+            _git(work, "add", "-A")
+            _git(work, "commit", "-m", "pr updates tooling and delivery")
+            pr_head = _git(work, "rev-parse", "HEAD")
+
+            # dev independently advances with a product change + evidence (like #9396).
+            subprocess.run(["git", "clone", str(origin), str(advancer)], check=True, capture_output=True)
+            _git(advancer, "config", "user.email", "ci@example.invalid")
+            _git(advancer, "config", "user.name", "CI")
+            _git(advancer, "checkout", "dev")
+            (advancer / "services" / "research").mkdir(parents=True, exist_ok=True)
+            (advancer / "services" / "research" / "new_bounds.py").write_text(
+                "LIMIT = 10\n", encoding="utf-8"
+            )
+            ev_dir = advancer / "docs" / "deployment" / "evidence" / "DEV-PROD-1"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / "evidence.json").write_text("{}\n", encoding="utf-8")
+            _git(advancer, "add", "-A")
+            _git(advancer, "commit", "-m", "dev updates research product")
+            dev_tip = _git(advancer, "rev-parse", "HEAD")
+            _git(advancer, "push", "origin", "dev")
+
+            # Replay 1: pull_request event (merge [dev_tip, pr_head], diff dev_tip..pr_head).
+            _git(work, "fetch", "origin", "dev")
+            _git(work, "checkout", "--detach", dev_tip)
+            _git(work, "merge", "--no-ff", "--no-edit", "-m", "Merge pr", pr_head)
+            pr_proc, pr_outputs, pr_gates = _replay_classify(
+                work, output_file, base_sha=dev_tip, head_sha=pr_head
+            )
+            self.assertEqual(pr_proc.returncode, 0, pr_proc.stderr)
+
+            # Replay 2: workflow_dispatch PR event via prepare_dispatch_merge (pin + downstream).
+            def _pr_loader(pr_num: int, head_ref: str, head_sha: str):
+                def _load(_repo: str, num: int) -> dict:
+                    self.assertEqual(num, pr_num)
+                    return {
+                        "state": "open",
+                        "base": {"ref": "dev"},
+                        "head": {"ref": head_ref, "sha": head_sha},
+                    }
+                return _load
+
+            _git(work, "checkout", "--detach", pr_head)
+            pinned = fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="9399",
+                base_ref="dev",
+                ref_name="task/TOOLING-PR-1",
+                github_sha=pr_head,
+                repo="ajoe734/pantheon",
+                pin_base=True,
+                root=work,
+                pr_loader=_pr_loader(9399, "task/TOOLING-PR-1", pr_head),
+            )
+            _git(work, "checkout", "--detach", pr_head)
+            fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="9399",
+                base_ref="dev",
+                pinned_base_sha=pinned["base_sha"],
+                expected_merge_tree=pinned["merge_tree"],
+                require_pinned_base=True,
+                root=work,
+            )
+            # Tests still run on the merged tree containing both dev and PR changes.
+            self.assertTrue((work / "services" / "research" / "new_bounds.py").is_file())
+            self.assertEqual(
+                (work / ".orchestrator" / "supervisor.py").read_text(encoding="utf-8"),
+                "v = 2\n",
+            )
+
+            disp_proc, disp_outputs, disp_gates = _replay_classify(
+                work,
+                output_file,
+                base_sha="",
+                head_sha=pr_head,
+                dispatch_pr_number="9399",
+                pinned_base_sha=pinned["base_sha"],
+                expected_head_sha=pr_head,
+            )
+            self.assertEqual(disp_proc.returncode, 0, disp_proc.stderr)
+            self.assertEqual(disp_outputs, pr_outputs)
+            self.assertEqual(disp_gates, pr_gates)
+            self.assertTrue(disp_outputs["product_touched"])
+            self.assertTrue(disp_outputs["development_tooling_touched"])
+            self.assertTrue(disp_outputs["delivery_touched"])
+            self.assertFalse(disp_outputs["tooling_only"])
+            self.assertEqual(disp_gates, set(gate_names))
+            self.assertIn("Run product or mixed smoke gate", disp_gates)
+
+            # Counterexample: old HEAD^1..HEAD diff on the same merged checkout drops product smoke.
+            old_proc = subprocess.run(
+                [sys.executable, "scripts/component_boundary.py", "--base", "HEAD^1", "--head", "HEAD", "--json"],
+                cwd=work,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            old_cls = json.loads(old_proc.stdout)
+            self.assertFalse(old_cls["product_touched"])
+            old_gates = {
+                name for name, expr in gate_conditions.items() if _evaluate_condition(expr, old_cls)
+            }
+            self.assertNotIn("Run product or mixed smoke gate", old_gates)
+
+            # Fail-closed checks: empty or mismatched PINNED_BASE_SHA / EXPECTED_HEAD_SHA.
+            for bad_base, bad_head in (
+                ("", pr_head),
+                ("0" * 40, pr_head),
+                (pr_head, pr_head),
+                (pinned["base_sha"], ""),
+                (pinned["base_sha"], "0" * 40),
+                (pinned["base_sha"], dev_tip),
+            ):
+                with self.subTest(bad_base=bad_base, bad_head=bad_head):
+                    bad_proc, _, _ = _replay_classify(
+                        work,
+                        output_file,
+                        base_sha="",
+                        head_sha=pr_head,
+                        dispatch_pr_number="9399",
+                        pinned_base_sha=bad_base,
+                        expected_head_sha=bad_head,
+                    )
+                    self.assertNotEqual(bad_proc.returncode, 0)
+
+            # Control case: tooling-only PR cut from dev_tip with no concurrent product advance.
+            _git(work, "checkout", "-b", "task/TOOLING-ONLY-2", dev_tip)
+            (work / ".orchestrator" / "supervisor.py").write_text("v = 3\n", encoding="utf-8")
+            _git(work, "add", ".orchestrator/supervisor.py")
+            _git(work, "commit", "-m", "tooling only change")
+            ctrl_head = _git(work, "rev-parse", "HEAD")
+
+            _git(work, "checkout", "--detach", dev_tip)
+            _git(work, "merge", "--no-ff", "--no-edit", "-m", "Merge ctrl", ctrl_head)
+            ctrl_pr_proc, ctrl_pr_out, ctrl_pr_gates = _replay_classify(
+                work, output_file, base_sha=dev_tip, head_sha=ctrl_head
+            )
+            self.assertEqual(ctrl_pr_proc.returncode, 0, ctrl_pr_proc.stderr)
+
+            _git(work, "checkout", "--detach", ctrl_head)
+            ctrl_pinned = fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=ctrl_head,
+                pr_number="9400",
+                base_ref="dev",
+                ref_name="task/TOOLING-ONLY-2",
+                github_sha=ctrl_head,
+                repo="ajoe734/pantheon",
+                pin_base=True,
+                root=work,
+                pr_loader=_pr_loader(9400, "task/TOOLING-ONLY-2", ctrl_head),
+            )
+            ctrl_disp_proc, ctrl_disp_out, ctrl_disp_gates = _replay_classify(
+                work,
+                output_file,
+                base_sha="",
+                head_sha=ctrl_head,
+                dispatch_pr_number="9400",
+                pinned_base_sha=ctrl_pinned["base_sha"],
+                expected_head_sha=ctrl_head,
+            )
+            self.assertEqual(ctrl_disp_proc.returncode, 0, ctrl_disp_proc.stderr)
+            self.assertEqual(ctrl_disp_out, ctrl_pr_out)
+            self.assertEqual(ctrl_disp_gates, ctrl_pr_gates)
+            self.assertEqual(
+                ctrl_disp_out,
+                {
+                    "tooling_only": True,
+                    "development_tooling_touched": True,
+                    "product_touched": False,
+                    "delivery_touched": False,
+                },
+            )
+            self.assertEqual(
+                ctrl_disp_gates,
+                {
+                    "Run tooling smoke gate",
+                    "Run tooling integration-authority gate",
+                },
+            )
+
+
+PR_FAST_CI_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pr-fast-ci.yml"
+PERSONA_OWNER_CONTRACT_WORKFLOW_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "persona-owner-contract.yml"
+)
 STAGE0_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "stage-0-ci.yml"
 REQUIRED_DEV_BRANCH_CI_CHECKS = (
     "Commit trailers",
     "Runtime mirror guard",
     "Smoke acceptance",
     "Service suites",
+)
+REQUIRED_DEV_PR_FAST_CHECKS = (
+    "Commit trailers",
+    "Runtime mirror guard",
+    "PR fast checks",
 )
 REQUIRED_SERVICE_SUITE_LEGS = (
     "service-suites-postgres",
@@ -410,7 +717,9 @@ def _evaluate_job_event_if(
     *,
     event_name: str,
     base_ref: str = "",
+    pr_number: str = "",
     docs_only: str = "false",
+    persona_contract_matched: str = "true",
     needs_results: dict[str, str] | None = None,
 ) -> bool:
     """Evaluate a job-level GitHub Actions event/base_ref/docs-only condition."""
@@ -421,14 +730,20 @@ def _evaluate_job_event_if(
         cleaned = cleaned[3:-2].strip()
     if cleaned == "always()":
         return True
-    results = {"trailers": "success", "generated-files": "success"}
+    results = {"prepare-merge": "success", "trailers": "success", "generated-files": "success"}
     if needs_results:
         results.update(needs_results)
     py_expr = cleaned
     py_expr = py_expr.replace("!cancelled()", "True")
+    py_expr = py_expr.replace("always()", "True")
     py_expr = py_expr.replace("github.event_name", repr(event_name))
     py_expr = py_expr.replace("github.base_ref", repr(base_ref))
+    py_expr = py_expr.replace("inputs.pr_number", repr(pr_number))
     py_expr = py_expr.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
+    py_expr = py_expr.replace(
+        "needs.prepare-merge.outputs.persona_owner_contract_matched",
+        repr(persona_contract_matched),
+    )
     py_expr = re.sub(
         r"needs\.([\w-]+)\.result",
         lambda m: repr(results.get(m.group(1), "success")),
@@ -440,15 +755,40 @@ def _evaluate_job_event_if(
     return bool(eval(py_expr))  # noqa: S307 - controlled workflow file expression
 
 
-def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> None:
+def _assert_dev_pr_and_moved_job_contract(
+    branch_ci: dict,
+    stage0_ci: dict,
+    pr_fast_ci: dict | None = None,
+) -> None:
     """Fail when a required dev check disappears/skips dev PRs or a moved job loses dev push/schedule."""
     b_on = _workflow_on(branch_ci)
     b_pr_branches = list((b_on.get("pull_request") or {}).get("branches") or [])
     b_push_branches = list((b_on.get("push") or {}).get("branches") or [])
-    if "dev" not in b_pr_branches:
-        raise AssertionError("branch-ci.yml must trigger on pull_request to dev")
+    b_dispatch_inputs = dict((b_on.get("workflow_dispatch") or {}).get("inputs") or {})
+    if "dev" in b_pr_branches:
+        raise AssertionError("branch-ci.yml must not trigger full suite on pull_request to dev")
+    if "master" not in b_pr_branches:
+        raise AssertionError("branch-ci.yml must keep pull_request trigger on master")
     if "dev" not in b_push_branches:
         raise AssertionError("branch-ci.yml must keep push trigger on dev")
+    for req_input in ("expected_head_sha", "promote_pr_number", "pr_number", "base_ref"):
+        if req_input not in b_dispatch_inputs:
+            raise AssertionError(f"branch-ci.yml workflow_dispatch missing input: {req_input}")
+
+    fast_doc = pr_fast_ci if pr_fast_ci is not None else yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    f_on = _workflow_on(fast_doc)
+    f_pr_branches = list((f_on.get("pull_request") or {}).get("branches") or [])
+    if "dev" not in f_pr_branches:
+        raise AssertionError("pr-fast-ci.yml must trigger on pull_request to dev")
+    f_job_names = {job.get("name") for job in (fast_doc.get("jobs") or {}).values() if job.get("name")}
+    for check_name in REQUIRED_DEV_PR_FAST_CHECKS:
+        if check_name not in f_job_names:
+            raise AssertionError(f"pr-fast-ci.yml missing required fast check: {check_name}")
+    for full_only in ("Smoke acceptance", "Service suites"):
+        if full_only in f_job_names:
+            raise AssertionError(
+                f"pr-fast-ci.yml must not define full-CI required check {full_only!r}"
+            )
 
     b_jobs = branch_ci.get("jobs") or {}
     by_name = {job.get("name"): (jid, job) for jid, job in b_jobs.items() if job.get("name")}
@@ -456,7 +796,9 @@ def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> N
         if check_name not in by_name:
             raise AssertionError(f"Required dev check disappeared from branch-ci.yml: {check_name}")
         _jid, job = by_name[check_name]
-        if not _evaluate_job_event_if(job.get("if"), event_name="pull_request", base_ref="dev"):
+        if not _evaluate_job_event_if(
+            job.get("if"), event_name="workflow_dispatch", base_ref="dev", pr_number="123"
+        ):
             raise AssertionError(f"Required dev check {check_name!r} stopped running on dev pull requests")
 
     service_suites = b_jobs.get("service-suites") or {}
@@ -466,16 +808,20 @@ def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> N
             raise AssertionError(f"Service suites aggregator missing required leg: {leg}")
         if leg not in b_jobs:
             raise AssertionError(f"branch-ci.yml missing required Service suites leg job: {leg}")
-        if not _evaluate_job_event_if(b_jobs[leg].get("if"), event_name="pull_request", base_ref="dev"):
+        if not _evaluate_job_event_if(
+            b_jobs[leg].get("if"), event_name="workflow_dispatch", base_ref="dev", pr_number="123"
+        ):
             raise AssertionError(f"Required Service suites leg {leg!r} stopped running on dev pull requests")
 
-    # Any branch-ci job moved off dev pull requests must retain dev push (or schedule) coverage.
+    # Any branch-ci job moved off dev PR dispatch must retain dev push (or schedule) coverage.
     b_has_schedule = bool(b_on.get("schedule"))
     for jid, job in b_jobs.items():
         runs_on = str(job.get("runs-on") or "")
         if "self-hosted" in runs_on:
             raise AssertionError(f"branch-ci.yml job {jid} must not use self-hosted runner")
-        if not _evaluate_job_event_if(job.get("if"), event_name="pull_request", base_ref="dev"):
+        if not _evaluate_job_event_if(
+            job.get("if"), event_name="workflow_dispatch", base_ref="dev", pr_number="123"
+        ):
             runs_on_dev_push = "dev" in b_push_branches and _evaluate_job_event_if(
                 job.get("if"), event_name="push", base_ref=""
             )
@@ -503,7 +849,21 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         cls.stage0_ci = yaml.safe_load(STAGE0_WORKFLOW_PATH.read_text(encoding="utf-8"))
 
     def test_real_workflows_satisfy_required_checks_and_moved_job_coverage_contract(self) -> None:
-        _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci)
+        pr_fast_ci = yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci, pr_fast_ci)
+
+    def test_contract_rejects_full_checks_in_fast_workflow_or_dev_pr_in_branch_ci(self) -> None:
+        pr_fast_ci = yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        for bad_name in ("Smoke acceptance", "Service suites"):
+            mutated_fast = yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+            mutated_fast["jobs"]["placeholder"] = {"name": bad_name, "if": "false", "runs-on": "ubuntu-24.04"}
+            with self.assertRaisesRegex(AssertionError, f"must not define full-CI required check.*{bad_name}"):
+                _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci, mutated_fast)
+
+        mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        _workflow_on(mutated_branch)["pull_request"]["branches"].append("dev")
+        with self.assertRaisesRegex(AssertionError, "must not trigger full suite on pull_request to dev"):
+            _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci, pr_fast_ci)
 
     def test_packaging_and_research_run_on_dev_pr_like_on_dev_push(self) -> None:
         for job_id in ("packaging", "research-suite"):
@@ -525,7 +885,7 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
                     _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
                 mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-                mutated["jobs"][job_id]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+                mutated["jobs"][job_id]["if"] = "${{ github.event_name != 'workflow_dispatch' || inputs.pr_number == '' }}"
                 with self.assertRaisesRegex(AssertionError, f"{job_id}.*stopped running on dev pull requests"):
                     _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
@@ -536,8 +896,12 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
             ["hotfix/**", "dev", "publish/**", "master"],
         )
         self.assertEqual(
+            self.branch_ci["concurrency"]["group"],
+            "branch-ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && format('pr-{0}-{1}', inputs.pr_number, inputs.expected_head_sha) || format('{0}-{1}', github.event_name, github.ref) }}",
+        )
+        self.assertEqual(
             self.branch_ci["concurrency"]["cancel-in-progress"],
-            "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') }}",
+            "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') && !(github.event_name == 'workflow_dispatch' && inputs.pr_number != '') }}",
         )
 
     def test_contract_fails_when_required_check_name_disappears(self) -> None:
@@ -548,13 +912,13 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
 
     def test_contract_fails_when_required_check_skips_dev_pull_requests(self) -> None:
         mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        mutated["jobs"]["trailers"]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+        mutated["jobs"]["trailers"]["if"] = "${{ github.event_name != 'workflow_dispatch' || inputs.pr_number == '' }}"
         with self.assertRaisesRegex(AssertionError, "stopped running on dev pull requests"):
             _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
     def test_contract_fails_when_moved_job_has_no_dev_push_or_schedule(self) -> None:
         mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        mutated_branch["jobs"]["docs-only"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
+        mutated_branch["jobs"]["docs-only"]["if"] = "${{ github.event_name == 'release' }}"
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci)
 
@@ -562,6 +926,102 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         _workflow_on(mutated_stage0).pop("schedule", None)
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(self.branch_ci, mutated_stage0)
+
+    def test_persona_owner_contract_moved_off_pr_and_called_post_approval_intact(self) -> None:
+        poc = yaml.safe_load(PERSONA_OWNER_CONTRACT_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        poc_on = _workflow_on(poc)
+        self.assertNotIn("pull_request", poc_on)
+        self.assertIn("workflow_call", poc_on)
+        self.assertIn("workflow_dispatch", poc_on)
+        self.assertEqual(poc["name"], "Persona Owner Contract")
+        self.assertEqual(poc["permissions"], {"contents": "read"})
+        contract_job = poc["jobs"]["contract"]
+        self.assertEqual(contract_job["name"], "Persona provisioning owner contracts")
+        self.assertEqual(contract_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(contract_job["timeout-minutes"], 30)
+        self.assertEqual(contract_job["services"]["postgres"]["image"], "postgres:16-alpine")
+        self.assertEqual(
+            contract_job["env"],
+            {
+                "GOV_APPROVAL_TEST_DSN": "postgresql://postgres@127.0.0.1:5432/gov_approval_test",
+                "TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:5432/gov_approval_test",
+            },
+        )
+        steps = contract_job["steps"]
+        names = [s.get("name") for s in steps]
+        self.assertIn("Prepare merged PR tree", names)
+        self.assertIn("Fetch immutable lease controller for compensation fixtures", names)
+        self.assertLess(
+            names.index("Prepare merged PR tree"),
+            names.index("Fetch immutable lease controller for compensation fixtures"),
+        )
+        self.assertIn("Verify shipped Governance image candidate validators", names)
+        verify_step = next(
+            s for s in steps if s.get("name") == "Verify real owners, paper scope, renewal and durable receipt reload"
+        )
+        expected_targets = [
+            "scripts/test_dev_release_artifacts.py",
+            "scripts/test_dev_release_artifact_driver.py",
+            "scripts/test_capture_dev_artifact_baseline.py",
+            "scripts/test_dev_candidate_receipt.py",
+            "scripts/test_dev_remote_guarded_exec.py",
+            "scripts/test_fetch_dev_artifact_evidence.py",
+            "scripts/test_dev_artifact_compensation_evidence.py",
+            "scripts/test_deploy_nonprod_artifact_restore.py",
+            "scripts/test_nonprod_dev_artifact_workflow.py",
+            "scripts/test_dev_deployment_tenant.py",
+            "scripts/test_dev_paper_release_stimulus.py",
+            "scripts/test_bootstrap_dev_paper_baseline.py",
+            "scripts/test_dev_paper_diagnostics_failure_path.py",
+            "services/control-plane/bff/tests/test_persona_*contract.py",
+            "services/control-plane/bff/test_persona_provisioning_coordinator.py",
+            "tests/persona_capital_write_owner/test_persistent_owners.py",
+            "services/persona-evaluator-agent/test_persona_evaluator_agent.py",
+            "scripts/test_issue_dev_paper_principals.py",
+            "scripts/test_dev_paper_principal_renewal.py",
+            "services/governance/test_paper_approval_scope.py",
+            "services/governance/test_decision_journal.py",
+            "services/control-plane/bff/governance/test_decision_journal_write_owner.py",
+            "tests/agora_write_owner/",
+            "services/governance/test_paper_approval_postgres.py",
+            "services/governance/test_approval_authority_postgres.py",
+            "services/governance/test_governance_api.py",
+            "services/registry/test_paper_scope_registry.py",
+            "services/registry/test_owner_durability.py",
+            "services/deployment/test_paper_scope_service.py",
+            "services/runtime-manager/test_paper_scope_deploy_authority.py",
+        ]
+        self.assertEqual(len(expected_targets), 30)
+        for target in expected_targets:
+            self.assertIn(target, verify_step["run"])
+
+        # Caller job in branch-ci.yml runs ONLY on dev PR workflow_dispatch when path-matched.
+        caller = self.branch_ci["jobs"]["persona-owner-contract"]
+        self.assertTrue(
+            _evaluate_job_event_if(
+                caller["if"], event_name="workflow_dispatch", pr_number="9399", persona_contract_matched="true"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="workflow_dispatch", pr_number="9399", persona_contract_matched="false"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="push", pr_number="", persona_contract_matched="true"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="pull_request", base_ref="master", pr_number="", persona_contract_matched="true"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="workflow_dispatch", pr_number="", persona_contract_matched="true"
+            )
+        )
 
     def test_parallel_service_suites_isolate_shared_stores_and_databases(self) -> None:
         # Heavy leg: incidents and postmortems share /tmp/pantheon/incidents by default,
