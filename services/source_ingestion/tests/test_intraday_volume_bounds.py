@@ -2895,11 +2895,12 @@ def test_component_manifest_timeout_over_budget_isolates_across_turns_advances_p
     adapter = replace(adapter, transport=transport, cadence_seconds=cadence, read_budget_seconds=30)
 
     cur = cursor
-    results = []
+    results, before = [], []
     calls_per_pull = []
     for i in range(3):
         clock[0] = i * 100.0
         before_calls = transport.component_manifest_calls
+        before.append(cur)
         res = _deliver(adapter, root, cursor=cur, run=f"slow-timeout-{i}")
         calls_per_pull.append(transport.component_manifest_calls - before_calls)
         results.append(res)
@@ -2909,10 +2910,12 @@ def test_component_manifest_timeout_over_budget_isolates_across_turns_advances_p
     assert any(r.records for r in results)
     assert not _stored(root) and not _cache_dirs(root)
     assert calls_per_pull == [1, 0, 1], calls_per_pull
-    for res in results:
+    for start, res in zip(before, results):
         assert res.observed["health_state"] == "degraded", res.observed
         assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
-        assert not res.no_new_data
+        # Only the step on to the later price is acknowledged without rows; standing still is not.
+        if res.no_new_data:
+            assert not res.records and res.next_cursor != start and res.next_cursor.endswith("-later")
 
     transport.fail_component_manifest = False
     clock[0] = 500.0

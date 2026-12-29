@@ -168,5 +168,30 @@
   "verification_4699ff2050_fixes": {"passed": {"volume bounds+basis": 346, "volume retention": 150}, "new_case": "the damaged queue case fails with collector_bundle.py of the dev merge", "not_run": "collector, connector, reconciliation and hosted-probe suites after the dev merge", "hosted_operations": "none"},
   "review_findings_c3841ef5f1": [{"finding": "P1-1 (#9380) a failure between adapter.pull and the handover (_attach_run_metadata) left the components store lock held while the traceback lived", "fix": "execute_provider_owned_adapter releases the delivery and re-raises the original exception; scope added by Human/Ops", "proof": ["a_failure_after_the_pull_releases_the_components_store (cadence 0 and 1800)"]}],
   "verification_c3841ef5f1_fixes": {"head_tested": "a492416e0b (includes origin/dev merge a502987209)", "new_case": "2 cases fail without the provider_adapters.py change and pass with it", "passed": {"deploy/collector/tests": "864 passed, 8 skipped", "volume bounds / basis / retention": [301, 47, 150], "acceptance hosted / market identity / native records / retention dry run": [361, 42, 102, 147], "test_intraday_official_market_identity.py": "812 in 8 batches", "other test_collector*, test_scheduled*, test_intraday* and provider-adapter caller files": "all exit 0, one file per process"}, "hosted_operations": "none"},
-  "review_findings_7ac5f768c0": [{"finding": "P1 (#9380) a component anomaly held the price cursor: invalid or empty symbol list, a damaged queue, or a preserved torn run, with the read budget cutting the backlog", "fix": "while a price run lies past the cursor these degrade health only; receipts, admission and the preserved evidence are unchanged", "proof": ["a_component_anomaly_never_holds_back_later_prices_and_replays_once (list-empty, list-invalid, torn-run, damaged-queue; cadence 0 and 1800)"]}], "verification_7ac5f768c0_fixes": {"head_tested": "7df5d21b8c plus the merge of origin/dev 544f6ac577 (Agora files only)", "new_case": "6 of 8 cases fail with the previous collector_bundle.py; damaged-queue-0 and torn-run-1800 already passed", "passed": {"volume bounds (before the dev merge)": 309, "volume basis": 47, "volume retention": 150, "acceptance hosted and retention dry run": 652, "test_intraday_reconcil*": 134, "collector connector, outcome, recovery, partial files": "426 passed, 1 skipped", "other test_collector* files": "155 passed, 3 skipped", "collector volume components and auto pause": 292}, "unchanged_limits": "With the cursor at the newest price run, a component anomaly still is not reported as no-new-data (existing cases). An unreadable bundle keeps the previous rule.", "hosted_operations": "none"}
+  "review_findings_7ac5f768c0": [{"finding": "P1 (#9380) a component anomaly held the price cursor: invalid or empty symbol list, a damaged queue, or a preserved torn run, with the read budget cutting the backlog", "fix": "while a price run lies past the cursor these degrade health only; receipts, admission and the preserved evidence are unchanged", "proof": ["a_component_anomaly_never_holds_back_later_prices_and_replays_once (list-empty, list-invalid, torn-run, damaged-queue; cadence 0 and 1800)"]}], "verification_7ac5f768c0_fixes": {"head_tested": "7df5d21b8c plus the merge of origin/dev 544f6ac577 (Agora files only)", "new_case": "6 of 8 cases fail with the previous collector_bundle.py; damaged-queue-0 and torn-run-1800 already passed", "passed": {"volume bounds (before the dev merge)": 309, "volume basis": 47, "volume retention": 150, "acceptance hosted and retention dry run": 652, "test_intraday_reconcil*": 134, "collector connector, outcome, recovery, partial files": "426 passed, 1 skipped", "other test_collector* files": "155 passed, 3 skipped", "collector volume components and auto pause": 292}, "unchanged_limits": "With the cursor at the newest price run, a component anomaly still is not reported as no-new-data (existing cases). An unreadable bundle keeps the previous rule.", "hosted_operations": "none"},
+  "review_findings_62d736170734": [
+    {
+      "finding": "P1 acceptance 5: an unreadable components bundle held back a verified price cursor, and the failed-read memory then kept it from being collected after repair",
+      "fix": "a pull that moves the cursor on towards a newer price run is acknowledged past an unreadable bundle; health stays degraded, the bundle gets no receipt and the idle replay collects it once. A cursor that stands still keeps the strict rule.",
+      "proof": [
+        "an_unreadable_last_backlog_bundle_does_not_stall_a_deadline_cut_walk",
+        "an_unreadable_bundle_is_passed_then_collected_once_after_repair",
+        "a_bundle_that_breaks_between_its_pages_is_passed_then_finished"
+      ],
+      "changed_assertion": "component_manifest_timeout_over_budget: no_new_data is now allowed only on the step on to the later price"
+    }
+  ],
+  "verification_62d736170734_fixes": {
+    "head_tested": "b6ad23e812 plus the test assertion and evidence commit",
+    "results": [
+      "new regressions with the 62d7361707 adapter: 14 failed, 3 passed; with the fix all pass",
+      "test_intraday_volume_bounds.py in four batches: 325 passed, 1 failed (the assertion above), then that case rerun: 2 passed",
+      "test_intraday_volume_retention.py and basis: 197 passed",
+      "deploy/collector/tests: 864 passed, 8 skipped",
+      "test_collector_*: 336 passed, 4 skipped + 127 passed + 118 passed",
+      "other source_ingestion tests naming collector_bundle: 348 + 446 (1 skipped) + 306 (1 skipped) + 183 passed",
+      "two batches hit their time bound and are not counted; rerun split above"
+    ],
+    "hosted": "Not run."
+  }
 }
