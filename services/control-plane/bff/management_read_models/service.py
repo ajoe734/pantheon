@@ -2747,10 +2747,12 @@ def _pulse_paused_book_is_proven(
     capital or cash. A fill stamped at the
     book's own time cannot be ordered against it, so it counts as uncovered.
     Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
-    then the last valued sample stays visible but is not current proof. An open
-    book also needs every holding marked, adding up to the valuation's equity,
-    and every mark sourced and still current at the snapshot: a served summary
-    keeps the ``market_value`` it computed when the mark was fresh.
+    then the last valued sample stays visible but is not current proof. A flat
+    book needs a valuation that used no quote. An open book needs every holding
+    of the booked kind and multiplier, worth quantity times multiplier times its
+    mark, adding up to the valuation's equity, and every mark sourced and still
+    current at the snapshot: a served summary keeps the ``market_value`` it
+    computed when the mark was fresh.
     """
     ctx = row.get("performance_context") or {}
     book = raw.get("ledger_book")
@@ -2823,18 +2825,22 @@ def _pulse_paused_book_is_proven(
     if max(abs(book_cash - cash), abs(book_initial - initial), abs(value - initial - pnl)) > 1e-5:
         return False
     if not positions:
-        return abs(cash - value) <= 1e-5
+        # A quote in the valuation means it still priced a holding.
+        return all(refs == [] for refs in valued_marks) and abs(cash - value) <= 1e-5
     # One booked row, one holding and one valued quote per instrument.
-    unmatched: Dict[str, float] = {}
+    unmatched: Dict[str, Tuple[float, str, float]] = {}
     for booked in positions:
         if not isinstance(booked, dict):
             return False
         instrument = str(booked.get("instrument_id") or "")
         key = instrument if instrument.startswith("ssf:") else booked.get("symbol")
-        quantity = _pulse_number(booked.get("quantity"))
-        if not isinstance(key, str) or not key.strip() or key in unmatched or quantity is None:
+        quantity, multiplier = (_pulse_number(booked.get(k)) for k in ("quantity", "multiplier"))
+        kind = booked.get("kind")
+        if (not isinstance(key, str) or not key.strip() or key in unmatched or quantity is None
+                or kind != ("stock_future" if instrument.startswith("ssf:") else "cash_share")
+                or multiplier is None or multiplier <= 0):
             return False
-        unmatched[key] = quantity
+        unmatched[key] = (quantity, kind, multiplier)
     held = raw.get("positions")
     if (not isinstance(held, list) or not len(held) == open_count == len(unmatched)
             or any(not isinstance(refs, list) or len(refs) != len(held) for refs in valued_marks)):
@@ -2843,22 +2849,20 @@ def _pulse_paused_book_is_proven(
     for item in held:
         if not isinstance(item, dict):
             return False
-        worth = _pulse_number(item.get("market_value"))
-        if worth is not None and item.get("kind") == "stock_future":
-            quantity, multiplier, entry = (
-                _pulse_number(item.get(k)) for k in ("quantity", "multiplier", "average_price"))
-            worth = None if None in (quantity, multiplier, entry) else worth - quantity * multiplier * entry
         # Same symbol key, age and provenance rule Telemetry ages marks with. The
         # symbol picks that rule, so it must be text naming a booked position.
         instrument = str(item.get("instrument_id") or "")
         symbol = instrument if instrument.startswith("ssf:") else item.get("symbol")
         source_ref = item.get("mark_source_ref")
         marked_at = _parse_time(item.get("mark_as_of"))
-        quantity, price = (_pulse_number(item.get(k)) for k in ("quantity", "mark_price"))
+        quantity, multiplier, price, worth = (
+            _pulse_number(item.get(k)) for k in ("quantity", "multiplier", "mark_price", "market_value"))
         if (worth is None or marked_at == unknown or price is None
                 or not isinstance(source_ref, str) or not source_ref.strip()
                 or not isinstance(symbol, str) or not symbol.strip()
-                or symbol not in unmatched or quantity != unmatched.pop(symbol)
+                or symbol not in unmatched
+                or (quantity, item.get("kind"), multiplier) != unmatched.pop(symbol)
+                or abs(worth - quantity * multiplier * price) > 1e-5
                 or not is_portfolio_mark_fresh(
                     symbol=symbol,
                     mark_as_of=marked_at, now_dt=_parse_time(ctx.get("snapshot_at")),
@@ -2873,6 +2877,12 @@ def _pulse_paused_book_is_proven(
                     or _pulse_number(used[0].get("price")) != price
                     or _parse_time(used[0].get("as_of")) != marked_at):
                 return False
+        # A future adds only its gain over entry to equity, not its notional.
+        if item.get("kind") == "stock_future":
+            entry = _pulse_number(item.get("average_price"))
+            if entry is None:
+                return False
+            worth -= quantity * multiplier * entry
         holdings += worth
     # Rows round average entry to six places; a cent absorbs that on futures.
     return abs(value - cash - holdings) <= 0.01

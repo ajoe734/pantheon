@@ -1887,8 +1887,13 @@ def _close_mark(symbol, day):
 
 def _close_valuation(pnl, positions=(), *, mark_day="2026-12-29"):
     """A valuation whose equity is cash plus every holding at its quoted mark."""
-    cash = 1_000_000.0 + pnl - sum(row["quantity"] * _CLOSE_MARK for row in positions)
-    refs = [_close_mark(row["symbol"], mark_day) for row in positions]
+    # A future adds its gain over entry to equity and is quoted by contract.
+    cash = 1_000_000.0 + pnl - sum(
+        row["quantity"] * row["multiplier"]
+        * (_CLOSE_MARK - (row["average_entry_price"] if row["kind"] == "stock_future" else 0))
+        for row in positions)
+    refs = [_close_mark(row["instrument_id"] if row["kind"] == "stock_future" else row["symbol"], mark_day)
+            for row in positions]
     return cash, {
         "metrics": {"pnl": pnl, "portfolio_value": 1_000_000.0 + pnl, "cash": cash,
                     "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
@@ -2090,10 +2095,15 @@ def test_close_pause_satisfies_unchanged_pnl_and_ranking_evidence_checks(tmp_pat
         assert ref["resolution"] == "degraded" and ref["observed_at"] == "2026-12-29T05:30:00Z"
 
 
-def _close_open_book(store):
+def _close_open_book(store, **changes):
     from services.telemetry.test_runtime_summary_ledger_book import ROW_2330
 
-    store.summaries["rt-close-a"] = _close_summary("close-a", _CLOSE_PNL["close-a"], positions=(ROW_2330,))
+    store.summaries["rt-close-a"] = _close_summary(
+        "close-a", _CLOSE_PNL["close-a"], positions=({**ROW_2330, **changes},))
+
+
+_CLOSE_FUTURE = {"instrument_id": "ssf:QFF:202701", "kind": "stock_future", "contract_month": "202701",
+                 "multiplier": 100.0, "quantity": 1.0}
 
 
 def _close_set(key, value):
@@ -2210,13 +2220,13 @@ def test_close_pause_fresh_heartbeat_cannot_total_an_unbooked_fill(late_fill_at,
 _HEARTBEATS = ["2026-12-29T05:30:00Z", "2026-12-29T06:12:58Z"]
 
 
-def _close_projected_events(alive_at, *events, positions=(), fills=None, closed=None, read=None):
+def _close_projected_events(alive_at, *events, positions=(), fills=None, closed=None, read=None, booked=None):
     """close-a as one whole projection: ``fills``, book, valuation, ``events`` and a heartbeat."""
     def apply(store):
         from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
 
         if positions:
-            _close_open_book(store)
+            _close_open_book(store, **(booked or {}))
         held = store.summaries["rt-close-a"]["ledger_book"]["account_facts"]["positions"]
         # With nothing after it, an open book is valued at today's close; otherwise
         # during the session at 05:29, on the previous close.
@@ -2415,11 +2425,11 @@ def _close_edit_holding(**changes):
     (_close_edit_holding(mark_as_of=None), 2),
     (_close_edit_holding(mark_lineage=None), 2),
     (_close_edit_holding(mark_observed_at=None), 2),
-    # A future adds its gain over entry to equity, not its notional.
-    (_close_edit_holding(kind="stock_future", multiplier=1.0, average_price=2140.0, market_value=43_400.0), 3),
-    (_close_edit_holding(kind="stock_future", multiplier=1.0, average_price=None), 2),
+    (_close_edit_holding(kind="stock_future"), 2),
+    (_close_edit_holding(multiplier=100.0), 2),
+    (_close_edit_holding(multiplier=None), 2),
 ], ids=["unmarked", "mark_disagrees_with_equity", "holding_not_listed", "no_mark_source", "undated_mark",
-        "no_mark_lineage", "no_mark_receipt", "future", "future_without_entry"])
+        "no_mark_lineage", "no_mark_receipt", "kind_not_booked", "multiplier_not_booked", "no_multiplier"])
 def test_close_pause_sums_an_open_book_only_with_every_holding_valued(change, covered):
     store = _ClosePauseStore()
     _close_then(partial(_close_projected_events, positions=("2330",)), _HEARTBEATS[1], change)(store)
@@ -2436,6 +2446,32 @@ def test_close_pause_newer_quote_cannot_vouch_for_an_older_valuation(tmp_path, m
     holding, = store.summaries["rt-close-a"]["positions"]
     assert holding["mark_as_of"] == "2026-12-29T05:30:00Z"
     _close_assert_only_flat_books_summed(store)
+
+
+def test_close_pause_market_value_must_be_quantity_times_multiplier_times_quote():
+    def requoted(summary):
+        summary["positions"][0]["mark_price"] = 2100.0
+        _close_sample_refs(lambda refs: refs[0].update(price=2100.0))(summary)
+
+    store = _ClosePauseStore()
+    _close_then(partial(_close_projected_events, positions=("2330",)), _HEARTBEATS[1], requoted)(store)
+    holding, = store.summaries["rt-close-a"]["positions"]
+    assert (holding["quantity"], holding["mark_price"], holding["market_value"]) == (10.0, 2100.0, 22000.0)
+    _close_assert_only_flat_books_summed(store)
+
+
+@pytest.mark.parametrize("change, covered", [
+    (lambda s: None, 3),
+    (_close_edit_holding(average_price=None), 2),
+    (_close_edit_holding(market_value=2200.0), 2),
+    (_close_edit_holding(multiplier=1.0, market_value=2200.0), 2),
+], ids=["consistent", "no_entry", "value_without_multiplier", "multiplier_not_booked"])
+def test_close_pause_sums_an_open_future_by_its_gain_over_entry(change, covered):
+    store = _ClosePauseStore()
+    _close_then(partial(_close_projected_events, positions=("2330",), booked=_CLOSE_FUTURE),
+                _HEARTBEATS[1], change)(store)
+    group, = _close_pulse(store)["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
 
 
 def _close_assert_only_flat_books_summed(store):
@@ -2825,3 +2861,24 @@ def test_close_pause_takes_an_unnamed_valuation_currency_only_from_its_ledger(al
     twd = [g for g in pulse["summary"]["pnl_groups"] if g["currency"] == "TWD"]
     assert sum(g["covered_runtime_count"] for g in twd) == covered
     assert pulse["summary"]["total_pnl"] == (pytest.approx(sum(_CLOSE_PNL.values())) if covered == 3 else None)
+
+
+# A valuation of the now empty book that still priced the sold holding.
+_CLOSE_QUOTED = _close_later_valuation("2026-12-29T05:29:50Z",
+                                       metrics={"valuation_mark_count": 1, "cash": 994_661.59219625},
+                                       metadata={"mark_refs": [_close_mark("2330.TW", "2026-12-28")]})
+_CLOSE_UNQUOTED = _close_later_valuation("2026-12-29T05:29:50Z")
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("events", [
+    (_CLOSE_QUOTED,),
+    (_CLOSE_QUOTED, _CLOSE_UNQUOTED),
+    (_CLOSE_UNQUOTED, _CLOSE_QUOTED),
+    (_close_later_valuation("2026-12-29T05:29:50Z", metadata={"mark_refs": None}),),
+], ids=["quoted", "quoted_then_unquoted", "unquoted_then_quoted", "marks_missing"])
+def test_close_pause_flat_book_needs_a_valuation_without_quotes(events, alive_at):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, *events)(store)
+    assert store.summaries["rt-close-a"]["position_count"] == 0
+    _close_assert_only_flat_books_summed(store)
