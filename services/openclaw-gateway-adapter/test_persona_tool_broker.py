@@ -427,7 +427,7 @@ def _delegations(broker, ref):
     "verified", "directory_only", "digest_only", "fake_digest", "mismatched_digest", "plugin_source",
     "different_gateway", "different_version", "stale", "different_run", "different_session", "other_persona",
     "untrusted_call", "other_child", "wrong_parent", "wrong_tenant", "revoked", "dispatch_revoked", "at_capacity",
-    "expired", "no_agent_field", "plugin_version", "yield_description", "ambiguous",
+    "expired", "expired_time", "budget", "no_agent_field", "plugin_version", "yield_description", "ambiguous",
 ])
 def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(tmp_path, monkeypatch, case):
     import main as adapter
@@ -498,6 +498,10 @@ def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(
         monkeypatch.setattr(broker, "_active_child_count", lambda _: 2)
     elif case == "expired":
         owner["access_status"] = "expired"
+    elif case == "expired_time":
+        owner["expires_at"] = "2000-01-01T00:00:00Z"
+    elif case == "budget":
+        monkeypatch.setattr(broker._store, "count_calls_for_run", lambda _: 10000)
     elif case == "plugin_version":
         factory["plugin_version"] = "1.0.1"
     elif case == "yield_description":

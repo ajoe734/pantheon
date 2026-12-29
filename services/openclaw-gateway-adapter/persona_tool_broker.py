@@ -8311,6 +8311,13 @@ class PersonaToolBroker:
             raise BrokerRefusal(403, "daily_cycle_not_authorized")
         _, _, tools = self._verify_daily_cycle_owner_payload(
             persona_id, owner, expected_snapshot_id=run["snapshot_id"], required_tool="sessions_spawn")
+        if owner.get("expires_at"):
+            try:
+                expiry = datetime.fromisoformat(str(owner["expires_at"]).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise BrokerRefusal(403, "capability_expired") from exc
+            if expiry.tzinfo is None or expiry.timestamp() <= self._clock():
+                raise BrokerRefusal(403, "capability_expired")
         if not {"tool_call", "tool_describe"} <= tools or any(
             not self._profile_allows(agent["profile"], name) for name in ("tool_call", "tool_describe")
         ):
@@ -8326,7 +8333,8 @@ class PersonaToolBroker:
                 or child.get("tenant_id") != tenant):
             raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
         limits = self.config.limits or DEFAULT_RUN_LIMITS
-        remaining = sum(int(n) for n in limits.values()) - self._store.count_calls_for_run(run["run_ref"])
+        # This snapshot itself will be recorded before the next authorization.
+        remaining = sum(int(n) for n in limits.values()) - self._store.count_calls_for_run(run["run_ref"]) - 1
         if remaining <= 0:
             raise BrokerRefusal(429, "run_call_limit_exceeded")
         compute_research_child_intersection(
@@ -8344,7 +8352,7 @@ class PersonaToolBroker:
                 or observation.get("id") != _NATIVE_SPAWN_ID or observation.get("source") != "openclaw"
                 or observation.get("source_name") != "core" or observation.get("gateway_version") != deployed_version
                 or not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 200
-                or type(at) is not int or not -60000 <= self._clock() * 1000 - at <= PLUGIN_RUNTIME_MAX_AGE_SECONDS * 1000
+                or type(at) is not int or not -60_000 <= self._clock() * 1000 - at <= PLUGIN_RUNTIME_MAX_AGE_SECONDS * 1000
                 or not isinstance(schema, dict) or schema.get("type") != "object"
                 or not isinstance(schema.get("required"), list) or "task" not in schema["required"]
                 or not isinstance(schema.get("properties"), dict)):
@@ -8770,7 +8778,7 @@ class PersonaToolBroker:
                             availability_status="unknown", reason=exc.reason, run_ref=str(run["run_ref"]))
                         if exc.reason == "runtime_identity_unverified" and gw_entry.get("source") == "core":
                             entry["discovery"] = {"tool_describe": {"id": _NATIVE_SPAWN_ID},
-                                                  "recheck": {"include_schema_ref": tool_name}}
+                                                  "recheck": {"query": tool_name, "include_schema_ref": tool_name}}
                         unknown_items.append(entry)
                         _index_schema(entry, summary)
                         degraded_reasons.append(f"{exc.reason}:{tool_name}")

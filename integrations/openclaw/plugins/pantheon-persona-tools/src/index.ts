@@ -973,7 +973,7 @@ export function createPlugin(deps: PluginDeps = {}) {
         const cleanSession = typeof sessionKey === "string" ? sessionKey.trim() : "";
         const cleanRun = typeof runId === "string" ? runId.trim() : "";
         if (!cleanAgent || !cleanSession || !cleanRun) return null;
-        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanAgent}|${cleanSession}|${cleanRun}`;
+        return JSON.stringify([hostPluginId, hostPluginVersion, cleanAgent, cleanSession, cleanRun]);
       }
 
       function rememberObservedPersona(agentId: string | undefined, sessionKey: string | undefined): void {
@@ -1295,7 +1295,7 @@ export function createPlugin(deps: PluginDeps = {}) {
       api.on(
         "after_tool_call",
         async (event, ctx) => {
-          if (event?.toolName === "tool_describe") {
+          if (event?.toolName === "tool_describe" && ctx) {
             const key = llmRunCacheKey(ctx.agentId, ctx.sessionKey, ctx.runId);
             const obs = key ? observedLlmTools.get(key) : undefined;
             const pending = obs?.pendingDescribe;
@@ -1644,7 +1644,8 @@ export function createPlugin(deps: PluginDeps = {}) {
                     delete obs.nativeSpawn;
                     delete obs.pendingDescribe;
                     const version = api.runtime?.version;
-                    if (version && toolCallId && toolCallId.length <= 200 && purpose === "daily_cycle") {
+                    if (version && toolCallId && toolCallId.length <= 200 && purpose === "daily_cycle" &&
+                        (!ctx.runId || ctx.runId === runId)) {
                       obs.pendingDescribe = { callId: toolCallId, id: sanitizedParams.id, version };
                     }
                   }

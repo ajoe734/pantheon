@@ -29,6 +29,7 @@ from integrations.openclaw.persona_agent_sync import (
 from integrations.openclaw.persona_ooda_runtime import run_persona_ooda_turn
 from persona_tool_runtime_schema_probe import (
     PINNED_OPENCLAW_IMAGE as IMAGE,
+    _validate_session_snapshot,
     PLUGIN_DIR,
     _free_port,
     _http_json,
@@ -71,6 +72,7 @@ def _delegating_parent(child_returned, found, yields, discovery):
     yield "tool_search", {"query": "spawn a research child session"}
     messages = yield "tool_search", {"query": "yield until the child returns"}
     found += [json.dumps(m["content"]) for m in messages if m["role"] == "tool"]
+
     def read(messages):
         content = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
         return json.loads(content[0]["text"] if isinstance(content, list) else content)
@@ -459,7 +461,10 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     assert lookup["server_id"] == "openclaw-gateway-core"
     assert lookup["version"] == after["runtime"]["deployed_version"] == "2026.7.1"
     assert lookup["schema_provenance"] == "tool_describe_observed"
-    assert {e["capability_id"] for e in after["unknown_or_degraded"] if not e["invocable"]} >= {"read", "sessions_yield"}
+    assert {"runtime_identity_unverified:read", "runtime_identity_unverified:sessions_yield"} <= set(after["degraded_reasons"])
+    summary, failures = _validate_session_snapshot(
+        after, expected_persona_id=AGENT, expected_tenant_id="tenant-dev", expected_run_ref=use["run_ref"])
+    assert not failures and summary["effective_tools"] == ["sessions_spawn"]
     assert [(h["params"].get("id", h["tool"]), why) for h, why in hooks if why] == (
         [(YIELD, "forbidden_tool_target")] if yields else [])
     assert "sessions_yield" not in [h["tool"] for h, _ in hooks]

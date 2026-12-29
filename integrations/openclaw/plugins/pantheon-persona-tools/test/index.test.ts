@@ -613,6 +613,10 @@ test("only a successful authorized core describe on this run enriches a later sn
   assert.equal(native.gateway_version, "2026.7.1");
   assert.equal(native.schema_digest, computeSchemaDigest(parameters));
   assert.deepEqual(native.parameters, parameters);
+  // A different session/run pair cannot reuse the receipt.
+  const alternate = { ...HOOK_CTX, sessionKey: HOOK_CTX.sessionKey + "|x", runId: "y" };
+  await h.hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, toolCallId: "alternate", params: {} }, alternate);
+  assert.equal(h.calls.at(-1)!.body.plugin_runtime, undefined);
   clock += PLUGIN_RUNTIME_TTL_MS + 1;
   await h.llmInputHook(input, HOOK_CTX);
   assert.equal(await snapshot(), undefined);
