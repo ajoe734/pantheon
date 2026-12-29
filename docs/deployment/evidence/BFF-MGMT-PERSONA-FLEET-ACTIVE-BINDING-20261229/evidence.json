@@ -1,0 +1,58 @@
+{
+  "task_id": "BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "phase": "RC2-Management-Truth-Consistency",
+  "functional_evidence_only": true,
+  "base_commit": "09cfce597842fd5920470c498045ce8e1236c1a8",
+  "hosted": "No hosted checks run by worker. Exact-version hosted verification remains with coordinator/acceptance stage after merge and deploy.",
+  "root_cause": "Three runtime binding selection paths could select an older retired/terminal binding instead of a newer active binding for the same capital_pool_id or runtime_id: (1) _runtime_for_pool in services/control-plane/bff/personas/service.py returned the first matching capital_pool_id binding without excluding retired bindings; (2) _build_persona_health_items_impl built runtime_by_pool using first-wins insertion without lifecycle/recency ranking; (3) _persona_fleet_slim_list_payload built runtime_by_pool via a raw dict comprehension and build_cohort_row deduplicated runtimes_by_persona_id by runtime_id using first-wins seen_r_ids before sorting by priority (so older retired lineage bindings sharing the same runtime_id shadowed newer active bindings), did not include pool-only bindings without persona_id, and collected retired runtime_ids alongside active ones.",
+  "changes": [
+    {
+      "path": "services/control-plane/bff/personas/service.py",
+      "summary": "Added shared helpers (_persona_fleet_runtime_is_retired_or_terminal, _persona_fleet_runtime_binding_rank, _select_preferred_runtime_binding, _index_preferred_runtime_bindings_by_pool) preferring active/running/bound/ready non-retired bindings over other non-retired (e.g. paused) and retired/terminal bindings, breaking ties by latest effective_at/updated_at/created_at/activated_at/retired_at. Reused in _persona_fleet_slim_list_payload (runtime_by_pool, runtimes_by_pool_id with owner guard, best-ranked dedupe per runtime_id before selection, non-terminal runtime_ids filtering), _runtime_for_pool, and _build_persona_health_items_impl runtime_by_pool."
+    },
+    {
+      "path": "scripts/probe_management_cross_page_invariants.py",
+      "summary": "Added RETIRED_RUNTIME_STATES and fleet_runtime_bindings invariant in CHECKS asserting no active cockpit trading persona has runtime_binding.state == retired in persona-fleet (case-insensitive), while tolerating fixtures that omit runtime_binding or runtime_status."
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+      "summary": "Added regression tests covering (a) same-runtime_id lineage and pool-only distinct-runtime_id retired/degraded bindings preceding newer active/healthy bindings on GET /bff/management/persona-fleet, (b) selector helpers, _runtime_for_pool, and _build_persona_health_items_impl ranking/tie-breaking/fallback semantics, and (c) cross-page probe rejection of retired fleet runtime_binding for active cockpit trading personas."
+    },
+    {
+      "path": "docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json",
+      "summary": "Task evidence manifest recording root cause, scoped changes, deterministic verification results, and zero new persistent writers."
+    }
+  ],
+  "verification": {
+    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py inheriting $PANTHEON_DEPENDENCY_PYTHON (/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3, Python 3.12).",
+    "commands": [
+      {
+        "command": "git diff --check && python3 -m py_compile services/control-plane/bff/personas/service.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py scripts/probe_management_cross_page_invariants.py",
+        "exit_code": 0,
+        "result": "py_compile OK; no whitespace errors"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py",
+        "exit_code": 0,
+        "result": "148 passed, 3 warnings in 65.02s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page",
+        "exit_code": 0,
+        "result": "9 passed, 518 deselected in 5.58s"
+      }
+    ],
+    "total_passed": 157,
+    "total_failed": 0
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "persistent_growth_bytes_per_day": 0,
+    "cadence": "On demand per BFF read / read-only acceptance probe; no recurring job, emitter, or writer added.",
+    "cleanup": "None required (no persistent state written)."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": []
+}

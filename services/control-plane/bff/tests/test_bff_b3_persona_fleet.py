@@ -1397,3 +1397,330 @@ def test_persona_fleet_rows_identical_with_digest_only_snapshot_identity() -> No
         assert new_data["items"], "fixture must yield fleet rows"
         assert json.dumps(new_data["items"], sort_keys=True, default=str) == json.dumps(old_data["items"], sort_keys=True, default=str)
         assert json.dumps(new_data["summary"], sort_keys=True, default=str) == json.dumps(old_data["summary"], sort_keys=True, default=str)
+
+
+def test_persona_fleet_prefers_active_binding_over_preceding_retired_binding() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: an older retired/degraded
+    binding listed before a newer active/healthy binding for the same
+    capital_pool_id (both same runtime_id lineage and pool-only distinct
+    runtime_ids) must never leak into persona-fleet status or runtime_binding."""
+    with tempfile.TemporaryDirectory() as td:
+        client = _fresh_client(td)
+        store = client.app.state.store
+        personas_service._persona_fleet_shared_cache_clear()
+
+        lineage_pid = "persona-lineage-active-binding"
+        lineage_pool_id = "pool-lineage-shared"
+        lineage_runtime_id = "rt-lineage-shared"
+        store.create_persona(
+            persona_id=lineage_pid,
+            tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+            name="Lineage Trading Persona",
+            actor_id="pantheon-dev-browser",
+            created_at="2026-12-01T00:00:00Z",
+            lifecycle_state="paper_running",
+            status="active",
+            metadata={
+                "persona_class": "trading",
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "capital_pool_id": lineage_pool_id,
+            },
+        )
+
+        pool_only_pid = "persona-pool-only-active-binding"
+        pool_only_id = "pool-only-shared"
+        store.create_persona(
+            persona_id=pool_only_pid,
+            tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+            name="Pool Only Trading Persona",
+            actor_id="pantheon-dev-browser",
+            created_at="2026-12-01T00:00:00Z",
+            lifecycle_state="paper_running",
+            status="active",
+            metadata={
+                "persona_class": "trading",
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "capital_pool_id": pool_only_id,
+            },
+        )
+
+        # Preserve insertion order with retired bindings preceding active ones.
+        runtime_bindings = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {
+            "rb-3823397e": {
+                "id": "rb-3823397e",
+                "binding_id": "rb-3823397e",
+                "runtime_binding_id": "rb-3823397e",
+                "runtime_id": lineage_runtime_id,
+                "persona_id": lineage_pid,
+                "capital_pool_id": lineage_pool_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "retired",
+                "state": "retired",
+                "effective_at": "2026-12-01T00:00:00Z",
+                "retired_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "rb-202ac7f5": {
+                "id": "rb-202ac7f5",
+                "binding_id": "rb-202ac7f5",
+                "runtime_binding_id": "rb-202ac7f5",
+                "runtime_id": lineage_runtime_id,
+                "persona_id": lineage_pid,
+                "capital_pool_id": lineage_pool_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            "rb-pool-old-retired": {
+                "id": "rb-pool-old-retired",
+                "binding_id": "rb-pool-old-retired",
+                "runtime_binding_id": "rb-pool-old-retired",
+                "runtime_id": "rt-old-retired",
+                "capital_pool_id": pool_only_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "retired",
+                "state": "degraded",
+                "effective_at": "2026-12-01T00:00:00Z",
+                "retired_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "rb-pool-new-active": {
+                "id": "rb-pool-new-active",
+                "binding_id": "rb-pool-new-active",
+                "runtime_binding_id": "rb-pool-new-active",
+                "runtime_id": "rt-new-active",
+                "capital_pool_id": pool_only_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            **runtime_bindings,
+        }
+
+        telemetry_map = dict(store.data.get("telemetry_summaries") or {})
+        telemetry_map["rt-old-retired"] = {
+            "runtime_id": "rt-old-retired",
+            "binding_id": "rb-pool-old-retired",
+            "runtime_binding_id": "rb-pool-old-retired",
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": "2026-12-10T00:00:00Z",
+            "pnl": -500.0,
+            "drawdown": 0.25,
+        }
+        telemetry_map["rt-new-active"] = {
+            "runtime_id": "rt-new-active",
+            "binding_id": "rb-pool-new-active",
+            "runtime_binding_id": "rb-pool-new-active",
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "collected_at": "2026-12-29T00:00:00Z",
+            "pnl": 500.0,
+            "drawdown": 0.0,
+        }
+        store.data["telemetry_summaries"] = telemetry_map
+        store.list_telemetry_summaries = lambda **_kw: list(store.data["telemetry_summaries"].values())
+        store.get_telemetry_summary = lambda rid, **_kw: store.data["telemetry_summaries"].get(rid)
+
+        resp = client.get(
+            "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=100",
+            headers=OPERATOR_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+        by_id = {item["id"]: item for item in resp.json()["data"]["items"]}
+
+        lineage_row = by_id[lineage_pid]
+        assert lineage_row["runtime_binding"]["id"] == "rb-202ac7f5"
+        assert lineage_row["runtime_binding"]["runtime_id"] == lineage_runtime_id
+        assert lineage_row["runtime_binding"]["state"] == "active"
+        assert lineage_row["status"] == "healthy"
+        assert lineage_row["health"] == "healthy"
+        assert "runtime_status_attention" not in lineage_row["runtime_health"]["reasons"]
+
+        pool_only_row = by_id[pool_only_pid]
+        assert pool_only_row["runtime_binding"]["id"] == "rb-pool-new-active"
+        assert pool_only_row["runtime_binding"]["runtime_id"] == "rt-new-active"
+        assert pool_only_row["runtime_binding"]["state"] == "active"
+        assert pool_only_row["status"] == "healthy"
+        assert pool_only_row["health"] == "healthy"
+        assert "runtime_status_attention" not in pool_only_row["runtime_health"]["reasons"]
+        assert "drawdown_threshold" not in pool_only_row["runtime_health"]["reasons"]
+
+
+def test_runtime_binding_selector_helpers_and_health_items_prefer_active_latest() -> None:
+    """Shared selector helpers, _runtime_for_pool, and _build_persona_health_items_impl
+    prefer active/running/bound/ready non-retired bindings, break ties by latest
+    effective_at/updated_at/created_at, prefer paused over retired, and fall back
+    to the latest retired binding only when no non-retired binding exists."""
+    retired_old = {
+        "id": "rb-retired-old",
+        "runtime_id": "rt-retired-old",
+        "capital_pool_id": "pool-selector",
+        "status": "retired",
+        "state": "retired",
+        "effective_at": "2026-12-01T00:00:00Z",
+        "retired_at": "2026-12-05T00:00:00Z",
+    }
+    retired_new = {
+        "id": "rb-retired-new",
+        "runtime_id": "rt-retired-new",
+        "capital_pool_id": "pool-only-retired",
+        "status": "retired",
+        "state": "retired",
+        "updated_at": "2026-12-12T00:00:00Z",
+    }
+    retired_earlier = {
+        "id": "rb-retired-earlier",
+        "runtime_id": "rt-retired-earlier",
+        "capital_pool_id": "pool-only-retired",
+        "status": "retired",
+        "state": "retired",
+        "updated_at": "2026-12-02T00:00:00Z",
+    }
+    active_older = {
+        "id": "rb-active-older",
+        "runtime_id": "rt-active-older",
+        "capital_pool_id": "pool-selector",
+        "status": "running",
+        "state": "running",
+        "updated_at": "2026-12-20T00:00:00Z",
+    }
+    active_newer = {
+        "id": "rb-active-newer",
+        "runtime_id": "rt-active-newer",
+        "capital_pool_id": "pool-selector",
+        "status": "ready",
+        "state": "ready",
+        "effective_at": "2026-12-29T00:00:00Z",
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+    paused_binding = {
+        "id": "rb-paused",
+        "runtime_id": "rt-paused",
+        "capital_pool_id": "pool-paused",
+        "status": "paused",
+        "state": "paused",
+        "created_at": "2026-12-10T00:00:00Z",
+    }
+    retired_for_paused_pool = {
+        "id": "rb-paused-pool-retired",
+        "runtime_id": "rt-paused-pool-retired",
+        "capital_pool_id": "pool-paused",
+        "status": "retired",
+        "state": "retired",
+        "effective_at": "2026-12-29T00:00:00Z",
+    }
+
+    assert personas_service._select_preferred_runtime_binding([]) is None
+    assert (
+        personas_service._select_preferred_runtime_binding(
+            [retired_old, active_older, active_newer]
+        )["id"]
+        == "rb-active-newer"
+    )
+    assert (
+        personas_service._select_preferred_runtime_binding(
+            [retired_for_paused_pool, paused_binding]
+        )["id"]
+        == "rb-paused"
+    )
+    assert (
+        personas_service._select_preferred_runtime_binding(
+            [retired_earlier, retired_new]
+        )["id"]
+        == "rb-retired-new"
+    )
+
+    indexed = personas_service._index_preferred_runtime_bindings_by_pool(
+        [
+            retired_old,
+            active_older,
+            active_newer,
+            retired_for_paused_pool,
+            paused_binding,
+            retired_earlier,
+            retired_new,
+        ]
+    )
+    assert indexed["pool-selector"]["id"] == "rb-active-newer"
+    assert indexed["pool-paused"]["id"] == "rb-paused"
+    assert indexed["pool-only-retired"]["id"] == "rb-retired-new"
+
+    with tempfile.TemporaryDirectory() as td:
+        client = _fresh_client(td)
+        store = client.app.state.store
+        store.data["runtime_bindings"] = {
+            retired_old["id"]: retired_old,
+            active_older["id"]: active_older,
+            active_newer["id"]: active_newer,
+            retired_earlier["id"]: retired_earlier,
+            retired_new["id"]: retired_new,
+        }
+        store.create_persona(
+            persona_id="persona-health-selector",
+            tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+            name="Health Selector Persona",
+            actor_id="pantheon-dev-browser",
+            created_at="2026-12-01T00:00:00Z",
+            lifecycle_state="paper_running",
+            status="active",
+            metadata={
+                "persona_class": "trading",
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "capital_pool_id": "pool-selector",
+            },
+        )
+        token = personas_service._current_persona_service.set(client.app.state.service)
+        try:
+            assert personas_service._runtime_for_pool("pool-selector")["id"] == "rb-active-newer"
+            assert personas_service._runtime_for_pool("pool-only-retired")["id"] == "rb-retired-new"
+            health_items = personas_service._build_persona_health_items_impl("2026-12-29T12:00:00Z")
+        finally:
+            personas_service._current_persona_service.reset(token)
+
+        health_row = next(
+            item for item in health_items if item["persona_id"] == "persona-health-selector"
+        )
+        assert health_row["runtime_id"] == "rt-active-newer"
+
+
+def test_cross_page_probe_rejects_retired_fleet_runtime_binding_for_active_cockpit_persona() -> None:
+    from scripts import probe_management_cross_page_invariants as probe
+    from scripts.test_probe_management_cross_page_invariants import sample
+
+    pages = sample()
+    for row in pages["cockpit"]["data"]["today"]["items"]:
+        row["runtime_status"] = "active"
+    for row in pages["fleet"]["data"]["items"]:
+        row["runtime_binding"] = {"id": "rb-202ac7f5", "state": "active"}
+    assert probe.validate(pages) == []
+
+    pages["fleet"]["data"]["items"][0]["runtime_binding"] = {
+        "id": "rb-3823397e",
+        "state": "retired",
+    }
+    assert "fleet_runtime_bindings" in probe.validate(pages)
+
+    # No false failure when cockpit itself marks the runtime retired.
+    pages["cockpit"]["data"]["today"]["items"][0]["runtime_status"] = "retired"
+    assert "fleet_runtime_bindings" not in probe.validate(pages)

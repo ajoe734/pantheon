@@ -11692,6 +11692,86 @@ def _persona_fleet_first_binding_from_index(
     return active[0] if active else (bindings[0] if bindings else {})
 
 
+# --- _select_preferred_runtime_binding ---
+_PERSONA_FLEET_ACTIVE_RUNTIME_STATUSES = frozenset({"active", "running", "bound", "ready"})
+_PERSONA_FLEET_RETIRED_RUNTIME_STATUSES = frozenset({
+    "retired",
+    "terminated",
+    "stopped",
+    "decommissioned",
+    "superseded",
+    "cancelled",
+    "archived",
+    "expired",
+    "revoked",
+})
+
+
+def _persona_fleet_runtime_is_retired_or_terminal(runtime: Dict[str, Any]) -> bool:
+    if not isinstance(runtime, dict):
+        return True
+    if _management_runtime_is_terminal(runtime):
+        return True
+    status = str(runtime.get("status") or "").strip().lower()
+    state = str(runtime.get("state") or "").strip().lower()
+    return (
+        status in _PERSONA_FLEET_RETIRED_RUNTIME_STATUSES
+        or state in _PERSONA_FLEET_RETIRED_RUNTIME_STATUSES
+    )
+
+
+def _persona_fleet_runtime_binding_rank(runtime: Dict[str, Any]) -> Tuple[int, float]:
+    if not isinstance(runtime, dict):
+        return (3, float("inf"))
+    if _persona_fleet_runtime_is_retired_or_terminal(runtime):
+        tier = 2
+    else:
+        normalized_status = (
+            str(runtime.get("status") or "").strip().lower()
+            or str(runtime.get("state") or "").strip().lower()
+        )
+        tier = 0 if normalized_status in _PERSONA_FLEET_ACTIVE_RUNTIME_STATUSES else 1
+    stamp = None
+    for field in ("effective_at", "updated_at", "created_at", "activated_at", "retired_at"):
+        raw_value = runtime.get(field)
+        if raw_value in (None, ""):
+            continue
+        parsed = _audit_datetime(raw_value)
+        if parsed is not None:
+            stamp = parsed
+            break
+    recency = -stamp.timestamp() if stamp is not None else float("inf")
+    return (tier, recency)
+
+
+def _select_preferred_runtime_binding(
+    runtimes: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    valid = [rt for rt in (runtimes or ()) if isinstance(rt, dict)]
+    if not valid:
+        return None
+    return min(valid, key=_persona_fleet_runtime_binding_rank)
+
+
+def _index_preferred_runtime_bindings_by_pool(
+    runtimes: Sequence[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    selected: Dict[str, Dict[str, Any]] = {}
+    for rt in runtimes or ():
+        if not isinstance(rt, dict):
+            continue
+        cpid = str(rt.get("capital_pool_id") or "").strip()
+        if not cpid:
+            continue
+        if (
+            cpid not in selected
+            or _persona_fleet_runtime_binding_rank(rt)
+            < _persona_fleet_runtime_binding_rank(selected[cpid])
+        ):
+            selected[cpid] = rt
+    return selected
+
+
 # --- _persona_fleet_count_by ---
 def _persona_fleet_count_by(items: List[Dict[str, Any]], field: str) -> Dict[str, int]:
     counts: Dict[str, int] = {}
@@ -13084,11 +13164,7 @@ def _persona_fleet_slim_list_payload(
         persona_id = str(binding.get("persona_id") or "").strip()
         if persona_id:
             bindings_by_persona.setdefault(persona_id, []).append(binding)
-    runtime_by_pool = {
-        str(runtime.get("capital_pool_id") or ""): runtime
-        for runtime in runtimes
-        if str(runtime.get("capital_pool_id") or "").strip()
-    }
+    runtime_by_pool = _index_preferred_runtime_bindings_by_pool(runtimes)
     runtime_by_persona = {
         str(runtime.get("persona_id") or ""): runtime
         for runtime in runtimes
@@ -13112,10 +13188,14 @@ def _persona_fleet_slim_list_payload(
     }
 
     runtimes_by_persona_id: Dict[str, List[Dict[str, Any]]] = {}
+    runtimes_by_pool_id: Dict[str, List[Dict[str, Any]]] = {}
     for runtime in runtimes:
         owner_id = str(runtime.get("persona_id") or "").strip()
         if owner_id:
             runtimes_by_persona_id.setdefault(owner_id, []).append(runtime)
+        cpid = str(runtime.get("capital_pool_id") or "").strip()
+        if cpid:
+            runtimes_by_pool_id.setdefault(cpid, []).append(runtime)
 
     def finalize_row(row: Dict[str, Any], persona_id: str, is_retired_persona: bool, persona: Dict[str, Any]) -> None:
         cls = classifications.get(persona_id) or _fleet_cls.persona_classification(persona)
@@ -13202,28 +13282,35 @@ def _persona_fleet_slim_list_payload(
                 if val:
                     p_binding_keys.add(val)
 
-        # Gather all runtimes associated with this persona (handle multiple runtimes)
-        persona_runtimes = []
-        seen_r_ids = set()
-        for r in runtimes_by_persona_id.get(persona_id, ()):
+        # Gather all runtimes associated with this persona (including pool-only
+        # bindings without stealing another persona's binding) and keep the
+        # best-ranked binding per runtime_id so an older retired lineage record
+        # never shadows a newer active binding sharing the same runtime_id.
+        candidate_list = list(runtimes_by_persona_id.get(persona_id, ()))
+        pool_key = str(pool_id or "").strip()
+        if pool_key:
+            for r in runtimes_by_pool_id.get(pool_key, ()):
+                r_owner = str(r.get("persona_id") or "").strip()
+                if not r_owner or r_owner == persona_id:
+                    candidate_list.append(r)
+
+        candidates_by_rid: Dict[str, Dict[str, Any]] = {}
+        for r in candidate_list:
+            if not isinstance(r, dict):
+                continue
             r_id = str(r.get("runtime_id") or r.get("id") or "").strip()
-            if r_id and r_id not in seen_r_ids:
-                persona_runtimes.append(r)
-                seen_r_ids.add(r_id)
+            if not r_id:
+                continue
+            existing = candidates_by_rid.get(r_id)
+            if (
+                existing is None
+                or _persona_fleet_runtime_binding_rank(r)
+                < _persona_fleet_runtime_binding_rank(existing)
+            ):
+                candidates_by_rid[r_id] = r
 
-        # Choose primary runtime for row details based on activity status priority
-        def runtime_priority(rt):
-            if _management_runtime_is_terminal(rt):
-                return 3
-            status = str(rt.get("status") or "").lower()
-            if status == "running":
-                return 0
-            if status in ("active", "bound"):
-                return 1
-            return 2
-
-        sorted_runtimes = sorted(persona_runtimes, key=runtime_priority)
-        runtime = sorted_runtimes[0] if sorted_runtimes else {}
+        persona_runtimes = list(candidates_by_rid.values())
+        runtime = _select_preferred_runtime_binding(persona_runtimes) or {}
 
         binding_ids = {
             str(b.get("id") or b.get("binding_id") or "").strip()
@@ -13236,8 +13323,12 @@ def _persona_fleet_slim_list_payload(
         capital_pool_ids = {str(pool_id or "").strip()}
         capital_pool_ids.discard("")
 
+        non_terminal_runtimes = [
+            rt for rt in persona_runtimes if not _persona_fleet_runtime_is_retired_or_terminal(rt)
+        ]
+        effective_runtimes = non_terminal_runtimes or persona_runtimes
         runtime_ids = set()
-        for rt in persona_runtimes:
+        for rt in effective_runtimes:
             val = str(rt.get("runtime_id") or "").strip()
             if val:
                 runtime_ids.add(val)
@@ -18606,12 +18697,21 @@ def _runtime_for_pool(
 ) -> Optional[Dict[str, Any]]:
     if not pool_id:
         return None
-    for runtime in _get_active_read_store().list_runtime_bindings(
-        include_market_persona_defaults=include_market_persona_defaults,
-    ):
-        if str(runtime.get("capital_pool_id") or "") == str(pool_id):
-            return runtime
-    return None
+    target_pool_id = str(pool_id).strip()
+    if not target_pool_id:
+        return None
+    matches = [
+        runtime
+        for runtime in (
+            _get_active_read_store().list_runtime_bindings(
+                include_market_persona_defaults=include_market_persona_defaults,
+            )
+            or []
+        )
+        if isinstance(runtime, dict)
+        and str(runtime.get("capital_pool_id") or "").strip() == target_pool_id
+    ]
+    return _select_preferred_runtime_binding(matches)
 
 
 @request_read_scope()
@@ -18659,11 +18759,12 @@ def _build_persona_health_items_impl(
         pid = str(b.get("persona_id") or "").strip()
         if pid:
             bindings_by_persona.setdefault(pid, []).append(b)
-    runtime_by_pool: Dict[str, Dict[str, Any]] = {}
-    for rt in read_store.list_runtime_bindings(include_market_persona_defaults=include_market_persona_defaults) or []:
-        cpid = str(rt.get("capital_pool_id") or "").strip()
-        if cpid and cpid not in runtime_by_pool:
-            runtime_by_pool[cpid] = rt
+    runtime_by_pool = _index_preferred_runtime_bindings_by_pool(
+        read_store.list_runtime_bindings(
+            include_market_persona_defaults=include_market_persona_defaults
+        )
+        or []
+    )
     routed_strategy_counts = _routed_strategy_counts_by_persona() if personas_list else {}
     from ..loop_inventory import project_persona_cycle_health
     packet_reader = getattr(read_store, "list_ooda_packets", None)
