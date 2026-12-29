@@ -2197,7 +2197,7 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return None
 
 
-_LEGACY_SEARCH_STEPS = 20000  # per day; past it only the in-order and reversed arrivals prove a row
+_LEGACY_SEARCH_STEPS = 100000  # per day; past it only the in-order and reversed arrivals prove a row
 _LEGACY_SEARCH_KINDS = 64  # distinct writes of one day; more are not reordered
 _LEGACY_START = (None, -1, None, None, None, None, None, False)  # see _legacy_apply
 
@@ -2236,8 +2236,8 @@ def _legacy_row_revisions(
         ends, complete = _day_end_states(before[day], tuple(sorted(kinds.items(), key=repr)))
         if complete:
             return set(ends), True
-        # Unsearched: two arrivals that certainly are possible can prove a row, and nothing can refute one.
-        return {_legacy_run(before[day], order) for order in (steps, steps[::-1])}, False
+        # Partly searched: any order tried can prove a row, and nothing can refute one.
+        return {*ends, *(_legacy_run(before[day], order) for order in (steps, steps[::-1]))}, False
 
     def any_order(day: str, pair: tuple[float, float], needed: int) -> int:
         if day not in by_day:
@@ -2270,7 +2270,8 @@ def _day_end_states(
 
     Orders that consumed the same writes and reached the same state merge, keeping their revisions as bits, so
     repeated writes cost their count and not their permutations. Cached: every judgement of one startup shares
-    one search per day. Past either bound nothing is returned.
+    one search per day. Past the step bound, a depth-first walk of the same size returns the orders it can
+    finish: each is a possible arrival, so it proves its row, and ``complete`` says none of them refutes one.
     """
     if len(kinds) > _LEGACY_SEARCH_KINDS:
         return frozenset(), False
@@ -2286,7 +2287,7 @@ def _day_end_states(
                     continue
                 budget -= 1
                 if budget < 0:
-                    return frozenset(), False
+                    return _some_end_states(first, kinds), False
                 if (state, i) not in applied:
                     applied[(state, i)] = _legacy_apply(state, step)
                 reached, wrote = applied[(state, i)]
@@ -2297,6 +2298,26 @@ def _day_end_states(
         (state, n) for (_, state), revisions in layer.items() for n in range(revisions.bit_length())
         if revisions >> n & 1
     ), True
+
+
+def _some_end_states(first: tuple[Any, ...], kinds: tuple[tuple[tuple[Any, ...], int], ...]) -> frozenset:
+    stack = [(tuple(n for _, n in kinds), first, 0)]
+    seen, ends, budget = set(stack), set(), _LEGACY_SEARCH_STEPS
+    apply = functools.lru_cache(maxsize=None)(_legacy_apply)
+    while stack and budget > 0:
+        left, state, revision = stack.pop()
+        if not any(left):
+            ends.add((state, revision))
+            continue
+        for i, (step, _) in enumerate(kinds):
+            if left[i]:
+                budget -= 1
+                reached, wrote = apply(state, step)
+                node = ((*left[:i], left[i] - 1, *left[i + 1:]), reached, revision + wrote)
+                if node not in seen:
+                    seen.add(node)
+                    stack.append(node)
+    return frozenset(ends)
 
 
 def warm_legacy_writes(events: Sequence[Mapping[str, Any]]) -> None:

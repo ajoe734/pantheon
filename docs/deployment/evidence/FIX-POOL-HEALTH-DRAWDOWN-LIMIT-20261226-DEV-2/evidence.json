@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "6aa9322798c95c8e382999be75a9efb4d64669e3",
+ "base": "8af40b8681799c5d31a189bd8329ba826dee5861",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -388,6 +388,51 @@
     "command": "pytest -q -n 8 services/telemetry",
     "result": "1883 passed, 7 skipped, 320 subtests passed in 333.32s (local, offline, loaded host)"
    }
+  ]
+ },
+ "r41": {
+  "review": "Codex reopen of #9452 @1603cf0e1a, findings 1-4",
+  "fixes": [
+   "Idle writes and closing valuations of a day are replayed together over arrival orders. The extra-revision allowance for any post-close non-pnl event is removed: a flat row needs a published flat ledger book and an account reading, and no write follows a valuation.",
+   "An idle write overwritten by a later valuation now yields the reachable revision, so that legitimate upgrade is accepted.",
+   "Repeated writes merge by count, so 66 alternating valuations are searched in full. Past the bound a row is accepted only when a tried order leaves it; otherwise the pool stays incomplete.",
+   "One cached search per day is shared by every judgement of a startup and is run before the store lock."
+  ],
+  "limits": [
+   "Supersedes r40.limits bound: at most 64 distinct writes and 100000 search steps per day. Past it, in-order, reversed and depth-first orders can prove a row; a legitimate row outside them stays incomplete (conservative).",
+   "12 or more same-day writes that are all distinct can exceed the bound.",
+   "Where some arrival order of the listed events produces exactly the stored row, an omitted read is indistinguishable and accepted."
+  ],
+  "cost_measurements": {
+   "method": "process_time of warm_legacy_writes, local loaded host, synthetic events; search cache cleared before each",
+   "8 alternating writes on each of 23 days": "0.199s cold, 0.096s cached",
+   "66 alternating writes, 1 day": "0.073s cold",
+   "400 alternating writes, 1 day (past bound)": "1.196s cold",
+   "40 distinct writes, 1 day (past bound)": "1.523s cold",
+   "note": "Cached time is the linear per-event step derivation, repeated by each judgement under the lock. Whole-startup cost is bounded per day, not by one global budget."
+  },
+  "persisted_state": "No new or changed persisted field, writer, table or schedule; r40.persisted_state and r40.manifest_proposal stand.",
+  "manifest_sync_required": true,
+  "verification": [
+   {
+    "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
+    "result": "955 passed, 4 skipped, exit 0"
+   },
+   {
+    "command": "pytest -q test_pool_risk_ladder_event_reader.py test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+    "result": "263 passed, 123 subtests, exit 0"
+   },
+   {
+    "command": "the eight r41 finding cases against 1603cf0e1a source",
+    "result": "8 failed before the fix, pass after"
+   },
+   {
+    "command": "scripts/git/diff_budget.py --base origin/dev",
+    "result": "exit 0"
+   }
+  ],
+  "open": [
+   "The whole services/telemetry suite was not run in one serial process here. CI runtime telemetry took 394s of its 480s bound on fd0f9664ee; r40 and r41 added tests since. Full Branch CI after approval is the check; the granted branch-ci.yml split applies only if it exceeds the bound."
   ]
  }
 }
