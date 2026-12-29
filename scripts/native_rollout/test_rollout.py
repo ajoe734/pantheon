@@ -24,6 +24,7 @@ class TestRollout(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.tmp = Path(self.temp.name).resolve()
         for name, value in {
+            "DEPLOY": self.tmp / "deploy",
             "STAGE": self.tmp / "dev-root", "STATE": self.tmp,
             "PAUSES": (self.tmp / "pause", self.tmp / "shared-pause"),
         }.items():
@@ -31,6 +32,9 @@ class TestRollout(unittest.TestCase):
         self.old, self.sha, self.head = "1"*40, "2"*40, "3"*40
         self.sha2 = "4"*40
         self.sha3 = "5"*40
+        self._orig_read_bytes = Path.read_bytes
+        self.real_incumbent = "20384e23e70d90747afb9a7cb351c645cc1e733a"
+        self.real_candidate = "4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8"
         self.task = "DISPATCH-T"
         self.review = dict(pr=7, head_branch="task/" + self.task, base="dev", head_sha=self.head)
         self.fact = dict(status="done", terminal_outcome="completed", generation=1)
@@ -61,12 +65,125 @@ class TestRollout(unittest.TestCase):
         obj.start()
         self.addCleanup(obj.stop)
 
+    def _runtime_id(self, sha):
+        return {"command_root": str(r.DEPLOY / "command-runtimes" / sha), "source_sha": sha}
+
+    def _terminal_promotion(self, admitted_sha, *, phase="ready", incumbent_sha=None, candidate_sha=None, receipts=None):
+        incumbent = incumbent_sha or admitted_sha
+        candidate = candidate_sha or admitted_sha
+        return {
+            "schema_version": 1,
+            "epoch": "test-epoch",
+            "phase": phase,
+            "incumbent": self._runtime_id(incumbent),
+            "candidate": self._runtime_id(candidate),
+            "admitted_runtime": self._runtime_id(admitted_sha),
+            "receipts": {} if receipts is None else receipts,
+        }
+
+    def _setup_healthy_env(self, active_sha, promotion, *, pid=424242, health_runtime=None,
+                           lifecycle="running", heartbeat_delta=0, last_loop_error=None,
+                           health_ok=True, projection_ok=True, caught_up=True,
+                           watchdog_active=True, watchdog_bound=True, cron_bound=True):
+        home = self.tmp / "home"
+        deploy = r.DEPLOY
+        stage = r.STAGE
+        root = deploy / "coordination-root"
+        active = deploy / "command-runtimes" / active_sha
+        python = deploy / "runtime/supervisor-python" / active_sha / "bin/python3"
+        live = deploy / "runtime/live-supervisor-mainroot-config.json"
+        runtime_path = root / ".orchestrator/worker-runtime/state.json"
+        board = root / "ai-status.json"
+        ep = home / "code/execute-plans"
+        authority = deploy / "runtime/supervisor-authority-public.env"
+        for d in (stage, stage / ".git", root / ".orchestrator/worker-runtime", active,
+                  python.parent, live.parent, ep):
+            d.mkdir(parents=True, exist_ok=True)
+        authority.write_text("KEY=VAL\n")
+        authority.chmod(0o600)
+        cmd = [str(python), str(active / ".orchestrator/supervisor.py"), "--config", str(live)]
+        cfg = {
+            "paths": {"state_file": str(runtime_path), "status_file": str(board)},
+            "coordination": {"repositories": {
+                "pantheon": {"local_path": str(stage)},
+                "execute_plans": {"local_path": str(ep)},
+            }},
+            "watchdog": {"supervisor_command": cmd},
+            "supervisor": {"heartbeat_warn_after_seconds": 300},
+        }
+        live.write_text(json.dumps(cfg))
+        board.write_text(json.dumps({"tasks": [], "terminal_facts": {}}))
+        (root / ".orchestrator/supervisor.pid").write_text(f"{pid}\n")
+        stamp = _iso(datetime.now(timezone.utc) - timedelta(seconds=heartbeat_delta))
+        runtime_payload = {
+            "promotion": promotion,
+            "watchdog": {},
+            "host_storage": {"low": False},
+            "workers": {},
+            "supervisor": {
+                "pid": pid,
+                "lifecycle": lifecycle,
+                "last_loop_error": last_loop_error,
+                "last_heartbeat_at": stamp,
+                "last_successful_loop_at": stamp,
+                "command_runtime_health": {
+                    "healthy": health_ok,
+                    "checked_at": stamp,
+                    "runtime": self._runtime_id(active_sha) if health_runtime is None else health_runtime,
+                },
+                "task_state_projection": {
+                    "mode": "authoritative",
+                    "ok": projection_ok,
+                    "caught_up": caught_up,
+                    "last_success_at": stamp,
+                },
+            },
+        }
+        runtime_path.write_text(json.dumps(runtime_payload))
+        for key, value in {
+            "HOME": home, "ROOT": root, "LIVE": live,
+            "RUNTIME": runtime_path, "BOARD": board, "AUTHORITY": authority,
+        }.items():
+            self.bind(key, value)
+        orig_read_bytes = self._orig_read_bytes
+
+        def fake_read_bytes(path_obj):
+            if str(path_obj) == f"/proc/{pid}/cmdline":
+                return ("\0".join(cmd) + "\0").encode()
+            return orig_read_bytes(path_obj)
+
+        def fake_invoke(*args, **kw):
+            if args == ("systemctl", "--user", "is-active", r.TIMER):
+                return "active"
+            if args == ("systemctl", "--user", "is-active", "pantheon-supervisor-watchdog.timer"):
+                return "active" if watchdog_active else "inactive"
+            if args[:3] == ("systemctl", "--user", "show"):
+                return f"ExecStart={active}/scripts/run-supervisor-watchdog.sh" if watchdog_bound else "ExecStart=/wrong"
+            if args == ("crontab", "-l"):
+                return f"* * * * * {active}/scripts/run-auto-integrator.sh" if cron_bound else "* * * * * /wrong"
+            raise AssertionError(f"unexpected invoke {args}")
+
+        if getattr(self, "_proc_patch", None) is not None:
+            self._proc_patch.stop()
+        self._proc_patch = patch.object(Path, "read_bytes", fake_read_bytes)
+        self._proc_patch.start()
+        self.addCleanup(lambda: self._proc_patch.stop() if getattr(self, "_proc_patch", None) is not None else None)
+        self.bind("git", Mock(side_effect=lambda *args, **kw: active_sha if args[0] == "rev-parse" else ""))
+        self.bind("invoke", Mock(side_effect=fake_invoke))
+        return active, runtime_path, runtime_payload, cmd
+
     def _busy_status(self, **delta):
         status = dict(
-            promotion={"phase": "ready"},
+            promotion=self._terminal_promotion(self.old),
             watchdog={},
             host_storage={"low": False},
             workers={"w-1": {"status": "running"}},
+            supervisor={
+                "command_runtime_health": {
+                    "healthy": True,
+                    "runtime": self._runtime_id(self.old),
+                },
+            },
         )
         status.update(delta)
         return status
@@ -117,7 +234,7 @@ class TestRollout(unittest.TestCase):
                 self.ci()
 
     def test_idle_only(self):
-        status = dict(promotion={"phase": "ready"}, watchdog={}, host_storage={"low": False}, workers={})
+        status = dict(promotion=self._terminal_promotion(self.old), watchdog={}, host_storage={"low": False}, workers={})
         r.guards(status)
         for delta in [
             dict(promotion={"phase": "draining"}), dict(host_storage={"low": True}),
@@ -186,10 +303,12 @@ class TestRollout(unittest.TestCase):
         r.STAGE.mkdir()
         (r.STAGE / ".git").mkdir()
 
+        old_active = r.DEPLOY / "command-runtimes" / self.old
+        new_active = r.DEPLOY / "command-runtimes" / self.sha
         self.bind("RUNTIME", runtime)
         self.bind("AUTHORITY", authority)
-        self.bind("healthy", Mock(return_value=(self.tmp / self.old, {"pid": 8})))
-        self.bind("plan", Mock(return_value=(self.tmp / self.old, {
+        self.bind("healthy", Mock(return_value=(old_active, {"pid": 8})))
+        self.bind("plan", Mock(return_value=(old_active, {
             "active": self.old, "pid": 8, "dev": self.sha, "candidate": self.sha, "candidates": [self.sha],
         })))
         self.bind("git", Mock(side_effect=lambda *args, **kw: self.old if args[0] == "rev-parse" else ""))
@@ -204,7 +323,6 @@ class TestRollout(unittest.TestCase):
                                 f"pantheon-native-activate@{self.sha}.service")
 
         # Promote runs native_switch, clears wait.json, and records drain_mode.
-        new = self.tmp / self.sha
         (self.tmp / "hold.json").write_text("{}")
         self.bind("integration_clone", Mock())
         self.bind("native_switch", Mock())
@@ -212,10 +330,10 @@ class TestRollout(unittest.TestCase):
         self.bind("verify_change", Mock(return_value=dict(merge=self.sha, task=self.task)))
         self.bind("changed", Mock(return_value=set()))
         self.bind("healthy", Mock(side_effect=[
-            (self.tmp / self.old, {"pid": 8}),
-            (new, {"pid": 9}),
+            (old_active, {"pid": 8}),
+            (new_active, {"pid": 9}),
         ]))
-        self.bind("git", Mock(side_effect=lambda *args, **kw: self.old if args[0] == "rev-parse" and self.tmp / self.old and kw.get("cwd") is None and r.native_switch.call_count == 0 else self.sha if args[0] == "rev-parse" else ""))
+        self.bind("git", Mock(side_effect=lambda *args, **kw: self.old if args[0] == "rev-parse" and kw.get("cwd") is None and r.native_switch.call_count == 0 else self.sha if args[0] == "rev-parse" else ""))
         with patch.object(r.time, "time", return_value=(t0 + timedelta(seconds=905)).timestamp()), \
              patch.object(r.time, "sleep"):
             receipt = r.run(argparse.Namespace(schedule=False, promote=self.sha, verify=None))
@@ -462,7 +580,7 @@ class TestRollout(unittest.TestCase):
                 self.bind("integration_clone", cloner)
                 self.bind("native_switch", switcher)
                 self.bind("verify_change", Mock(side_effect=fake_verify))
-                self.bind("healthy", Mock(return_value=(self.tmp / self.old, {"pid": 8})))
+                self.bind("healthy", Mock(return_value=(r.DEPLOY / "command-runtimes" / self.old, {"pid": 8})))
 
                 def fake_git_sched(*args, **kw):
                     if args[0] == "rev-list":
@@ -484,9 +602,9 @@ class TestRollout(unittest.TestCase):
 
                 # Promote using real plan() lands only self.sha and clears wait.json.
                 self.bind("healthy", Mock(side_effect=[
-                    (self.tmp / self.old, {"pid": 8}),
-                    (self.tmp / self.old, {"pid": 8}),
-                    (self.tmp / self.sha, {"pid": 9}),
+                    (r.DEPLOY / "command-runtimes" / self.old, {"pid": 8}),
+                    (r.DEPLOY / "command-runtimes" / self.old, {"pid": 8}),
+                    (r.DEPLOY / "command-runtimes" / self.sha, {"pid": 9}),
                 ]))
                 self.bind("git", Mock(side_effect=lambda *args, **kw: (
                     "\n".join([self.sha, self.sha2]) if args[0] == "rev-list"
@@ -559,7 +677,7 @@ class TestRollout(unittest.TestCase):
         self.bind("integration_clone", cloner)
         self.bind("native_switch", switcher)
         self.bind("invoke", Mock(return_value="active"))
-        self.bind("healthy", Mock(return_value=(self.tmp / self.old, {"pid": 8})))
+        self.bind("healthy", Mock(return_value=(r.DEPLOY / "command-runtimes" / self.old, {"pid": 8})))
         self.bind("git", Mock(side_effect=lambda *args, **kw: (
             "\n".join([self.sha, self.sha2]) if args[0] == "rev-list" else self.old if args[0] == "rev-parse" else ""
         )))
@@ -744,6 +862,591 @@ class TestRollout(unittest.TestCase):
         with self.assertRaises(r.Hold):
             r.integration_clone(target, parent)
         self.assertEqual((parent / target / "a").read_text(), "local work")
+
+    def test_runtime_state_parity(self):
+        old_rt = self._runtime_id(self.real_incumbent)
+        new_rt = self._runtime_id(self.real_candidate)
+
+        # Standalone pure-stdlib decision matrix (runs in 5-file release installs
+        # without .orchestrator/runtime_state.py).
+        matrix = [
+            ("empty_promotion", {"promotion": {}}, False, False, True),
+            ("draining", {"promotion": {
+                "schema_version": 1, "epoch": "e1", "phase": "draining",
+                "incumbent": old_rt, "candidate": new_rt,
+                "admitted_runtime": None, "receipts": {},
+            }}, False, False, True),
+            ("verifying", {"promotion": {
+                "schema_version": 1, "epoch": "e1", "phase": "verifying",
+                "incumbent": old_rt, "candidate": new_rt,
+                "admitted_runtime": None, "receipts": {},
+            }}, False, False, True),
+            ("ready_drained", {"promotion": self._terminal_promotion(
+                self.real_candidate, phase="ready",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={"run-1": {"status": "drained"}},
+            )}, False, True, False),
+            ("ready_consumed", {"promotion": self._terminal_promotion(
+                self.real_candidate, phase="ready",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={"run-1": {"status": "consumed"}},
+            )}, False, True, True),
+            ("ready_empty", {"promotion": self._terminal_promotion(
+                self.real_candidate, phase="ready",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={},
+            )}, False, True, True),
+            ("rolled_back_empty", {"promotion": self._terminal_promotion(
+                self.real_incumbent, phase="rolled_back",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={},
+            )}, True, False, True),
+            ("rolled_back_drained", {"promotion": self._terminal_promotion(
+                self.real_incumbent, phase="rolled_back",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={"run-1": {"status": "drained"}},
+            )}, True, False, False),
+            ("rolled_back_consumed", {"promotion": self._terminal_promotion(
+                self.real_incumbent, phase="rolled_back",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={"run-1": {"status": "consumed"}},
+            )}, True, False, True),
+            ("rolled_back_prepared", {"promotion": self._terminal_promotion(
+                self.real_incumbent, phase="rolled_back",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                receipts={"run-1": {"status": "prepared"}},
+            )}, True, False, False),
+        ]
+        for label, state, allow_old, allow_new, receipts_consumed in matrix:
+            with self.subTest(matrix=label):
+                self.assertIs(r.promotion_admission_allowed(state, old_rt), allow_old)
+                self.assertIs(r.promotion_admission_allowed(state, new_rt), allow_new)
+                self.assertIs(r.promotion_receipts_consumed(state), receipts_consumed)
+
+        # In a full repository checkout, verify live parity against
+        # .orchestrator/runtime_state.py.
+        resolved_file = Path(__file__).resolve()
+        runtime_state_path = (
+            resolved_file.parents[2] / ".orchestrator" / "runtime_state.py"
+            if len(resolved_file.parents) > 2
+            else None
+        )
+        if runtime_state_path is not None and runtime_state_path.is_file():
+            orch_dir = str(runtime_state_path.parent)
+            if orch_dir not in sys.path:
+                sys.path.insert(0, orch_dir)
+            import runtime_state
+
+            worker = {
+                "run_id": "run-1", "task_id": "TASK-1", "task_generation": 1,
+                "queue_event_id": "evt-1", "pid": 11, "pid_start_ticks": 22,
+                "process_generation": "gen-1", "lease_acquired_at": "2026-12-29T00:00:00Z",
+                "status_command_runtime": old_rt,
+            }
+
+            # Success path: begin -> draining -> finish(rollback=False) with drained then consumed receipt.
+            st = runtime_state.default_state()
+            epoch = runtime_state.begin_promotion(st, old_rt, new_rt)
+            for rt in (old_rt, new_rt):
+                self.assertFalse(runtime_state.promotion_admission_allowed(st, rt))
+                self.assertFalse(r.promotion_admission_allowed(st, rt))
+            receipt = runtime_state.prepare_promotion_drain(st, worker)
+            receipt["status"] = "drained"
+            runtime_state.finish_promotion(st, epoch, rollback=False)
+            self.assertTrue(runtime_state.promotion_admission_allowed(st, new_rt))
+            self.assertTrue(r.promotion_admission_allowed(st, new_rt))
+            self.assertFalse(runtime_state.promotion_admission_allowed(st, old_rt))
+            self.assertFalse(r.promotion_admission_allowed(st, old_rt))
+            self.assertFalse(runtime_state.promotion_launch_allowed(st, new_rt))
+            self.assertFalse(r.promotion_receipts_consumed(st))
+            with self.assertRaisesRegex(RuntimeError, "unconsumed drain receipts"):
+                runtime_state.begin_promotion(st, new_rt, old_rt)
+            receipt["status"] = "consumed"
+            self.assertTrue(runtime_state.promotion_launch_allowed(st, new_rt))
+            self.assertTrue(r.promotion_receipts_consumed(st))
+            runtime_state.begin_promotion(st, new_rt, old_rt)
+
+            # Rollback path: prepared receipt discarded; drained receipt kept and blocks relaunch until consumed.
+            st_rb = runtime_state.default_state()
+            epoch_rb = runtime_state.begin_promotion(st_rb, old_rt, new_rt)
+            runtime_state.prepare_promotion_drain(st_rb, worker)
+            runtime_state.finish_promotion(st_rb, epoch_rb, rollback=True)
+            self.assertTrue(runtime_state.promotion_admission_allowed(st_rb, old_rt))
+            self.assertTrue(r.promotion_admission_allowed(st_rb, old_rt))
+            self.assertFalse(runtime_state.promotion_admission_allowed(st_rb, new_rt))
+            self.assertFalse(r.promotion_admission_allowed(st_rb, new_rt))
+            self.assertTrue(runtime_state.promotion_launch_allowed(st_rb, old_rt))
+            self.assertTrue(r.promotion_receipts_consumed(st_rb))
+
+            st_rb2 = runtime_state.default_state()
+            epoch_rb2 = runtime_state.begin_promotion(st_rb2, old_rt, new_rt)
+            rec2 = runtime_state.prepare_promotion_drain(st_rb2, worker)
+            rec2["status"] = "drained"
+            runtime_state.finish_promotion(st_rb2, epoch_rb2, rollback=True)
+            self.assertTrue(runtime_state.promotion_admission_allowed(st_rb2, old_rt))
+            self.assertTrue(r.promotion_admission_allowed(st_rb2, old_rt))
+            self.assertFalse(runtime_state.promotion_launch_allowed(st_rb2, old_rt))
+            self.assertFalse(r.promotion_receipts_consumed(st_rb2))
+            rec2["status"] = "consumed"
+            self.assertTrue(runtime_state.promotion_launch_allowed(st_rb2, old_rt))
+            self.assertTrue(r.promotion_receipts_consumed(st_rb2))
+
+    def test_ready_accepts_candidate_and_rejects_stale_or_corrupt(self):
+        promo = self._terminal_promotion(
+            self.real_candidate, phase="ready",
+            incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+        )
+        active, runtime_path, runtime_payload, _ = self._setup_healthy_env(self.real_candidate, promo)
+        got, info = r.healthy()
+        self.assertEqual(got, active)
+        self.assertEqual(info["active"], self.real_candidate)
+        self.assertEqual(r.guards(runtime_payload, self.real_candidate, self.sha)["mode"], "idle")
+        self.assertEqual(r.ready(active, self.sha)["mode"], "idle")
+
+        # Stale incumbent running under ready must be rejected.
+        with self.subTest("stale_incumbent"):
+            inc_active, _, inc_payload, _ = self._setup_healthy_env(self.real_incumbent, promo)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.healthy()
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.guards(inc_payload, self.real_incumbent, self.sha)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.ready(inc_active, self.sha)
+
+        # Corrupt ready where candidate != admitted_runtime must be rejected.
+        with self.subTest("corrupt_ready_candidate_mismatch"):
+            bad = self._terminal_promotion(
+                self.real_candidate, phase="ready",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_incumbent,
+            )
+            bad_active, _, bad_payload, _ = self._setup_healthy_env(self.real_candidate, bad)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.healthy()
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.guards(bad_payload, self.real_candidate, self.sha)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.ready(bad_active, self.sha)
+
+    def test_rolled_back_replays_real_shas_and_rejects_failed_or_corrupt(self):
+        for label, receipts in (
+            ("empty_receipts", {}),
+            ("consumed_receipts", {"run-1": {"status": "consumed"}}),
+        ):
+            with self.subTest(label=label):
+                promo = self._terminal_promotion(
+                    self.real_incumbent, phase="rolled_back",
+                    incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                    receipts=receipts,
+                )
+                active, _, payload, _ = self._setup_healthy_env(self.real_incumbent, promo)
+                got, info = r.healthy()
+                self.assertEqual(got, active)
+                self.assertEqual(info["active"], self.real_incumbent)
+                self.assertEqual(r.guards(payload, self.real_incumbent, self.real_candidate)["mode"], "idle")
+                self.assertEqual(r.ready(active, self.real_candidate)["mode"], "idle")
+
+        promo = self._terminal_promotion(
+            self.real_incumbent, phase="rolled_back",
+            incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+        )
+        # Failed candidate running under rolled_back must be rejected.
+        with self.subTest("failed_candidate_running"):
+            cand_active, _, cand_payload, _ = self._setup_healthy_env(self.real_candidate, promo)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.healthy()
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.guards(cand_payload, self.real_candidate, self.sha)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.ready(cand_active, self.sha)
+
+        # Corrupt rolled_back where incumbent != admitted_runtime (e.g. admitted == candidate).
+        with self.subTest("corrupt_rolled_back_incumbent_mismatch"):
+            bad = self._terminal_promotion(
+                self.real_candidate, phase="rolled_back",
+                incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+            )
+            bad_active, _, bad_payload, _ = self._setup_healthy_env(self.real_candidate, bad)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.healthy()
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.guards(bad_payload, self.real_candidate, self.sha)
+            with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                r.ready(bad_active, self.sha)
+
+    def test_rolled_back_consecutive_two_round_recheck(self):
+        promo = self._terminal_promotion(
+            self.real_incumbent, phase="rolled_back",
+            incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+            receipts={"run-prev": {"status": "consumed"}},
+        )
+        active, runtime_path, _, _ = self._setup_healthy_env(self.real_incumbent, promo)
+        self.bind("staging", Mock())
+        self.bind("tip", Mock(return_value=self.real_candidate))
+        self.bind("changed", Mock(return_value={".orchestrator/supervisor.py"}))
+        self.bind("git", Mock(side_effect=lambda *args, **kw: (
+            self.real_candidate if args[0] == "rev-list"
+            else self.real_incumbent if args[0] == "rev-parse" else ""
+        )))
+        verify_calls = []
+
+        def fake_verify(commit, active_dir):
+            verify_calls.append((commit, active_dir.name))
+            return {"merge": commit, "task": "RETRY-T"}
+
+        self.bind("verify_change", Mock(side_effect=fake_verify))
+        orig_invoke = r.invoke
+        scheduled = []
+
+        def invoke_with_start(*args, **kw):
+            if args[:4] == ("systemctl", "--user", "start", "--no-block"):
+                scheduled.append(args[4])
+                return ""
+            return orig_invoke(*args, **kw)
+
+        self.bind("invoke", Mock(side_effect=invoke_with_start))
+        with patch.object(r.subprocess, "run", return_value=Mock(returncode=0)):
+            # Round 1: dry-run re-evaluates fresh from incumbent.
+            res1 = r.run(argparse.Namespace(schedule=False, promote=None, verify=None))
+            # Round 2: schedule re-evaluates fresh against the same persisted rolled_back state.
+            res2 = r.run(argparse.Namespace(schedule=True, promote=None, verify=None))
+
+        self.assertEqual(res1["outcome"], "eligible")
+        self.assertEqual(res1["active"], self.real_incumbent)
+        self.assertEqual(res1["candidate"], self.real_candidate)
+        self.assertEqual(res2["outcome"], "requested gated validation")
+        self.assertEqual(res2["active"], self.real_incumbent)
+        self.assertEqual(res2["candidate"], self.real_candidate)
+        self.assertEqual(scheduled, [f"pantheon-native-activate@{self.real_candidate}.service"])
+        # Both rounds re-verified freshly (dry-run: plan + explicit verify; schedule: plan).
+        self.assertEqual(verify_calls, [
+            (self.real_candidate, self.real_incumbent),
+            (self.real_candidate, self.real_incumbent),
+            (self.real_candidate, self.real_incumbent),
+        ])
+        self.assertEqual(json.loads(runtime_path.read_text())["promotion"]["phase"], "rolled_back")
+
+        # If the failed candidate's review/CI is revoked, consecutive rounds both hold and never skip.
+        revoked = Mock(side_effect=r.Hold("review proof revoked"))
+        self.bind("verify_change", revoked)
+        self.bind("tip", Mock(return_value=self.sha3))
+        self.bind("git", Mock(side_effect=lambda *args, **kw: (
+            "\n".join([self.real_candidate, self.sha3]) if args[0] == "rev-list"
+            else self.real_incumbent if args[0] == "rev-parse" else ""
+        )))
+        scheduled.clear()
+        with patch.object(r.subprocess, "run", return_value=Mock(returncode=0)):
+            for _ in range(2):
+                with self.assertRaisesRegex(r.Hold, "review proof revoked"):
+                    r.run(argparse.Namespace(schedule=True, promote=None, verify=None))
+        self.assertEqual(scheduled, [])
+        self.assertEqual([c.args[0] for c in revoked.call_args_list], [self.real_candidate, self.real_candidate])
+
+    def test_incomplete_handoff_and_malformed_fence_rejected(self):
+        bad_fences = [
+            ("missing_key", "__DELETE__"),
+            ("empty_dict", {}),
+            ("none", None),
+            ("list", []),
+            ("string", "ready"),
+            ("missing_admitted_legacy_candidate_only", {"phase": "ready", "candidate": self._runtime_id(self.real_incumbent)}),
+            ("admitted_none", {"phase": "ready", "admitted_runtime": None}),
+            ("admitted_empty", {"phase": "ready", "admitted_runtime": {}}),
+        ]
+        for phase in ("draining", "verifying", "failed", "", None, "unknown"):
+            bad_fences.append((f"phase_{phase}", self._terminal_promotion(self.real_incumbent, phase=phase)))
+
+        for label, fence in bad_fences:
+            with self.subTest(case=label):
+                promo = {} if fence == "__DELETE__" else fence
+                active, runtime_path, payload, _ = self._setup_healthy_env(self.real_incumbent, promo)
+                if fence == "__DELETE__":
+                    payload.pop("promotion", None)
+                    runtime_path.write_text(json.dumps(payload))
+                with self.assertRaises(r.Hold):
+                    r.healthy()
+                with self.assertRaises(r.Hold):
+                    r.guards(payload, self.real_incumbent, self.sha)
+                with self.assertRaises(r.Hold):
+                    r.ready(active, self.sha)
+
+    def test_wrong_command_root_or_source_sha_rejected(self):
+        link_dir = self.tmp / "symlink-runtime"
+        real_dir = r.DEPLOY / "command-runtimes" / self.real_incumbent
+        real_dir.mkdir(parents=True, exist_ok=True)
+        link_dir.symlink_to(real_dir)
+        bad_identities = [
+            ("outside_deploy", {"command_root": str(self.tmp / "other" / self.real_incumbent), "source_sha": self.real_incumbent}),
+            ("symlink_root", {"command_root": str(link_dir), "source_sha": self.real_incumbent}),
+            ("trailing_slash", {"command_root": str(real_dir) + "/", "source_sha": self.real_incumbent}),
+            ("dir_sha_mismatch", {"command_root": str(r.DEPLOY / "command-runtimes" / self.real_candidate), "source_sha": self.real_incumbent}),
+            ("wrong_source_sha", self._runtime_id(self.real_candidate)),
+            ("short_sha", {"command_root": str(r.DEPLOY / "command-runtimes" / "20384e23e7"), "source_sha": "20384e23e7"}),
+            ("uppercase_sha", {"command_root": str(r.DEPLOY / "command-runtimes" / self.real_incumbent.upper()), "source_sha": self.real_incumbent.upper()}),
+            ("extra_key", {"command_root": str(real_dir), "source_sha": self.real_incumbent, "extra": "x"}),
+        ]
+        for label, bad_id in bad_identities:
+            with self.subTest(admitted=label):
+                promo = self._terminal_promotion(self.real_incumbent, phase="rolled_back", candidate_sha=self.real_candidate)
+                promo["admitted_runtime"] = bad_id
+                promo["incumbent"] = bad_id
+                active, _, payload, _ = self._setup_healthy_env(self.real_incumbent, promo)
+                with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                    r.healthy()
+                with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                    r.guards(payload, self.real_incumbent, self.sha)
+                with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                    r.ready(active, self.sha)
+
+        # health.runtime.command_root mismatch with valid fence must also be rejected.
+        for label, bad_health in (
+            ("health_outside", {"command_root": str(self.tmp / "other" / self.real_incumbent), "source_sha": self.real_incumbent}),
+            ("health_trailing_slash", {"command_root": str(real_dir) + "/", "source_sha": self.real_incumbent}),
+            ("health_non_dict", "bad"),
+        ):
+            with self.subTest(health=label):
+                promo = self._terminal_promotion(self.real_incumbent, phase="rolled_back", candidate_sha=self.real_candidate)
+                active, _, payload, _ = self._setup_healthy_env(self.real_incumbent, promo, health_runtime=bad_health)
+                with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                    r.healthy()
+                with self.assertRaisesRegex(r.Hold, "wrong dev runtime binding"):
+                    r.ready(active, self.sha)
+
+    def test_unconsumed_receipts_rejected_for_guards_and_ready(self):
+        bad_receipts = [
+            ("drained", {"run-1": {"status": "drained"}}),
+            ("prepared", {"run-1": {"status": "prepared"}}),
+            ("mixed_consumed_drained", {"run-1": {"status": "consumed"}, "run-2": {"status": "drained"}}),
+            ("missing_status", {"run-1": {}}),
+            ("non_dict_receipt", {"run-1": "consumed"}),
+            ("receipts_none", None),
+            ("receipts_list", []),
+        ]
+        for phase in ("ready", "rolled_back"):
+            inc = self.real_incumbent
+            cand = self.real_candidate
+            admitted = cand if phase == "ready" else inc
+            for label, receipts in bad_receipts:
+                with self.subTest(phase=phase, receipts=label):
+                    promo = self._terminal_promotion(
+                        admitted, phase=phase, incumbent_sha=inc, candidate_sha=cand,
+                    )
+                    promo["receipts"] = receipts
+                    active, _, payload, _ = self._setup_healthy_env(admitted, promo)
+                    # healthy() allows valid admitted runtime to report health for receipt recovery.
+                    got, _ = r.healthy()
+                    self.assertEqual(got, active)
+                    with self.assertRaisesRegex(r.Hold, "unconsumed promotion drain receipts"):
+                        r.guards(payload, admitted, self.sha)
+                    with self.assertRaisesRegex(r.Hold, "unconsumed promotion drain receipts"):
+                        r.ready(active, self.sha)
+
+            # All-consumed receipts pass both healthy() and guards()/ready().
+            with self.subTest(phase=phase, receipts="all_consumed"):
+                promo = self._terminal_promotion(
+                    admitted, phase=phase, incumbent_sha=inc, candidate_sha=cand,
+                    receipts={"run-1": {"status": "consumed"}, "run-2": {"status": "consumed"}},
+                )
+                active, _, payload, _ = self._setup_healthy_env(admitted, promo)
+                self.assertEqual(r.healthy()[0], active)
+                self.assertEqual(r.guards(payload, admitted, self.sha)["mode"], "idle")
+                self.assertEqual(r.ready(active, self.sha)["mode"], "idle")
+
+    def test_ready_rejects_concurrent_runtime_mutation(self):
+        for phase, active_sha, other_sha, role_key in (
+            ("rolled_back", self.real_incumbent, self.real_candidate, "incumbent"),
+            ("ready", self.real_candidate, self.real_incumbent, "candidate"),
+        ):
+            mutations = [
+                ("phase_draining", lambda p: p["promotion"].update(phase="draining"), "existing promotion"),
+                ("phase_verifying", lambda p: p["promotion"].update(phase="verifying"), "existing promotion"),
+                ("changed_admitted_sha", lambda p, o=other_sha, rk=role_key: p["promotion"].update(
+                    admitted_runtime=self._runtime_id(o),
+                    **{rk: self._runtime_id(o)},
+                ), "wrong dev runtime binding"),
+                ("changed_admitted_root", lambda p, a=active_sha: p["promotion"].update(
+                    admitted_runtime={"command_root": str(self.tmp / "other" / a), "source_sha": a},
+                ), "wrong dev runtime binding"),
+                ("new_drained_receipt", lambda p: p["promotion"].update(
+                    receipts={"run-late": {"status": "drained"}},
+                ), "unconsumed promotion drain receipts"),
+                ("changed_health_runtime", lambda p, o=other_sha: p["supervisor"]["command_runtime_health"].update(
+                    runtime=self._runtime_id(o),
+                ), "wrong dev runtime binding"),
+                ("deleted_supervisor", lambda p: p.pop("supervisor", None), "wrong dev runtime binding"),
+                ("deleted_command_runtime_health", lambda p: p["supervisor"].pop("command_runtime_health", None),
+                 "wrong dev runtime binding"),
+                ("deleted_health_runtime", lambda p: p["supervisor"]["command_runtime_health"].pop("runtime", None),
+                 "wrong dev runtime binding"),
+                ("health_runtime_non_dict", lambda p: p["supervisor"]["command_runtime_health"].update(runtime="bad"),
+                 "wrong dev runtime binding"),
+                ("health_runtime_alias_only", lambda p, a=active_sha: p["supervisor"]["command_runtime_health"].update(
+                    runtime={"root": str(r.DEPLOY / "command-runtimes" / a), "head": a},
+                ), "wrong dev runtime binding"),
+                ("health_false", lambda p: p["supervisor"]["command_runtime_health"].update(healthy=False),
+                 "native health or projection not current"),
+                ("health_missing", lambda p: p["supervisor"]["command_runtime_health"].pop("healthy", None),
+                 "native health or projection not current"),
+            ]
+            for label, mutate, expected_msg in mutations:
+                with self.subTest(phase=phase, mutation=label):
+                    promo = self._terminal_promotion(
+                        active_sha, phase=phase,
+                        incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                    )
+                    active, runtime_path, _, _ = self._setup_healthy_env(active_sha, promo)
+                    orig_read = r.read
+                    read_count = {"runtime": 0}
+
+                    def racing_read(path, _rt=runtime_path, _orig=orig_read, _cnt=read_count, _mut=mutate):
+                        data = _orig(path)
+                        if path == _rt:
+                            _cnt["runtime"] += 1
+                            if _cnt["runtime"] == 2:
+                                mutated = json.loads(json.dumps(data))
+                                _mut(mutated)
+                                return mutated
+                        return data
+
+                    with patch.object(r, "read", racing_read):
+                        with self.assertRaisesRegex(r.Hold, expected_msg):
+                            r.ready(active, self.sha)
+                    self.assertEqual(read_count["runtime"], 2)
+
+            # native_switch must abort before creating hold.json or invoking sync-dev-root.sh
+            # when its final ready() sees a degraded or missing second snapshot.
+            for label, mutate, expected_msg in (
+                ("deleted_supervisor", lambda p: p.pop("supervisor", None), "wrong dev runtime binding"),
+                ("health_false", lambda p: p["supervisor"]["command_runtime_health"].update(healthy=False),
+                 "native health or projection not current"),
+            ):
+                with self.subTest(phase=phase, native_switch_mutation=label):
+                    promo = self._terminal_promotion(
+                        active_sha, phase=phase,
+                        incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                    )
+                    active, runtime_path, _, _ = self._setup_healthy_env(active_sha, promo)
+                    hold_path = r.STATE / "hold.json"
+                    if hold_path.exists():
+                        hold_path.unlink()
+                    self.bind("git", Mock(side_effect=lambda *args, _a=active_sha, **kw: (
+                        _a if args[0] == "rev-parse" and len(args) == 2 and ":" not in args[1]
+                        else ("b" * 40 if args[0] in ("rev-parse", "hash-object") else "")
+                    )))
+                    orig_read = r.read
+                    read_count = {"runtime": 0}
+
+                    def racing_switch_read(path, _rt=runtime_path, _orig=orig_read, _cnt=read_count, _mut=mutate):
+                        data = _orig(path)
+                        if path == _rt:
+                            _cnt["runtime"] += 1
+                            if _cnt["runtime"] == 2:
+                                mutated = json.loads(json.dumps(data))
+                                _mut(mutated)
+                                return mutated
+                        return data
+
+                    with patch.object(r, "read", racing_switch_read), \
+                         patch.object(r.subprocess, "run") as proc_run:
+                        with self.assertRaisesRegex(r.Hold, expected_msg):
+                            r.native_switch(active, self.sha, {})
+                        proc_run.assert_not_called()
+                    self.assertEqual(read_count["runtime"], 2)
+                    self.assertFalse(hold_path.exists())
+
+            # Live status_command_runtime_record_from_env records include remote and base_ref.
+            with self.subTest(phase=phase, extra_live_health_fields=True):
+                promo = self._terminal_promotion(
+                    active_sha, phase=phase,
+                    incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+                )
+                live_health_runtime = dict(
+                    self._runtime_id(active_sha),
+                    remote=r.REPO,
+                    base_ref="origin/dev",
+                )
+                active, _, _, _ = self._setup_healthy_env(
+                    active_sha, promo, health_runtime=live_health_runtime,
+                )
+                self.assertEqual(r.healthy()[0], active)
+                self.assertEqual(r.ready(active, self.sha)["mode"], "idle")
+
+    def test_preserved_protections_under_rolled_back(self):
+        promo = self._terminal_promotion(
+            self.real_incumbent, phase="rolled_back",
+            incumbent_sha=self.real_incumbent, candidate_sha=self.real_candidate,
+        )
+        # Both pause files block guards()/ready().
+        for pause_path in r.PAUSES:
+            with self.subTest(pause=pause_path.name):
+                active, _, payload, _ = self._setup_healthy_env(self.real_incumbent, promo)
+                pause_path.touch()
+                try:
+                    with self.assertRaisesRegex(r.Hold, "operator pause"):
+                        r.guards(payload, self.real_incumbent, self.sha)
+                    with self.assertRaisesRegex(r.Hold, "operator pause"):
+                        r.ready(active, self.sha)
+                finally:
+                    pause_path.unlink()
+
+        # hold.json blocks plan().
+        with self.subTest("hold_json"):
+            self._setup_healthy_env(self.real_incumbent, promo)
+            self.bind("staging", Mock())
+            (r.STATE / "hold.json").write_text("{}")
+            try:
+                with self.assertRaisesRegex(r.Hold, "prior attempt requires operator inspection"):
+                    r.plan()
+            finally:
+                (r.STATE / "hold.json").unlink()
+
+        # Process/health/watchdog/crontab checks remain enforced under rolled_back.
+        for label, kw, expected in [
+            ("lifecycle_stopped", dict(lifecycle="stopped"), "native health or projection not current"),
+            ("stale_heartbeat", dict(heartbeat_delta=600), "native health or projection not current"),
+            ("loop_error", dict(last_loop_error="boom"), "native health or projection not current"),
+            ("health_false", dict(health_ok=False), "native health or projection not current"),
+            ("projection_false", dict(projection_ok=False), "native health or projection not current"),
+            ("not_caught_up", dict(caught_up=False), "native health or projection not current"),
+            ("watchdog_inactive", dict(watchdog_active=False), "watchdog or auto-integrator binding"),
+            ("watchdog_unbound", dict(watchdog_bound=False), "watchdog or auto-integrator binding"),
+            ("cron_unbound", dict(cron_bound=False), "watchdog or auto-integrator binding"),
+        ]:
+            with self.subTest(health_guard=label):
+                self._setup_healthy_env(self.real_incumbent, promo, **kw)
+                with self.assertRaisesRegex(r.Hold, expected):
+                    r.healthy()
+
+        # PID / HEAD mismatch remain enforced.
+        with self.subTest("git_head_mismatch"):
+            self._setup_healthy_env(self.real_incumbent, promo)
+            self.bind("git", Mock(return_value=self.real_candidate))
+            with self.assertRaisesRegex(r.Hold, "supervisor process mismatch"):
+                r.healthy()
+        with self.subTest("pid_mismatch"):
+            _, runtime_path, payload, cmd = self._setup_healthy_env(self.real_incumbent, promo)
+            payload["supervisor"]["pid"] = 999999
+            runtime_path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(r.Hold, "supervisor process mismatch"):
+                r.healthy()
+
+        # Promotion tooling drift in native_switch and separate control change in candidates().
+        with self.subTest("promotion_tooling_drift_9502"):
+            active, _, _, _ = self._setup_healthy_env(self.real_incumbent, promo)
+            def drift_git(*args, **kw):
+                if args[0] == "rev-parse" and args[1] == f"{self.real_candidate}:scripts/promote_supervisor_runtime.py":
+                    return "b" * 40
+                return "a" * 40
+            self.bind("git", Mock(side_effect=drift_git))
+            with self.assertRaisesRegex(r.Hold, "promotion tooling drift"):
+                r.native_switch(active, self.real_candidate, {})
+
+        with self.subTest("separate_control_change_9502"):
+            self.bind("git", Mock(side_effect=lambda *args, **kw: (
+                self.real_candidate if args[0] == "rev-list" else self.real_incumbent
+            )))
+            self.bind("changed", Mock(return_value={"scripts/promote_supervisor_runtime.py"}))
+            with self.assertRaisesRegex(r.Hold, "separate control change"):
+                r.candidates(self.real_incumbent, self.real_candidate)
 
 
 if __name__ == "__main__":

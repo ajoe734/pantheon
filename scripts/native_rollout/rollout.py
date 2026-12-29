@@ -26,6 +26,7 @@ REPO = "ajoe734/pantheon"
 REVIEW = "Pantheon canonical review gate"
 TIMER = "pantheon-native-rollout.timer"
 IDLE_WORKER_STATUSES = {"completed", "failed", "superseded"}
+TERMINAL_PROMOTION_PHASES = {"ready", "rolled_back"}
 WORKER_WAIT_LIMIT_SECONDS = 900
 ENTRYPOINTS = {
     ".orchestrator/supervisor.py", ".orchestrator/dispatch_policy.py",
@@ -346,9 +347,98 @@ def wait_for_workers_or_drain(runtime, active_sha, candidate_sha, *, record=Fals
     }
 
 
-def guards(runtime, active_sha=None, candidate_sha=None, *, record_wait=False):
+def expected_runtime_identity(version):
+    version = exact(version)
+    return {"command_root": str(DEPLOY / "command-runtimes" / version), "source_sha": version}
+
+
+def promotion_runtime(identity):
+    if not isinstance(identity, dict):
+        return {"command_root": "", "source_sha": ""}
+    command_root = identity.get("command_root") or identity.get("root") or ""
+    source_sha = identity.get("source_sha") or identity.get("head") or ""
+    return {
+        "command_root": command_root if isinstance(command_root, str) else "",
+        "source_sha": source_sha if isinstance(source_sha, str) else "",
+    }
+
+
+def _valid_runtime_identity(identity):
+    return (
+        isinstance(identity, dict)
+        and set(identity.keys()) == {"command_root", "source_sha"}
+        and isinstance(identity["command_root"], str)
+        and isinstance(identity["source_sha"], str)
+        and re.fullmatch("[0-9a-f]{40}", identity["source_sha"]) is not None
+        and identity["command_root"] == str(DEPLOY / "command-runtimes" / identity["source_sha"])
+    )
+
+
+def promotion_admission_allowed(runtime, identity):
+    if not isinstance(runtime, dict):
+        return False
+    fence = runtime.get("promotion")
+    if not isinstance(fence, dict) or not fence:
+        return False
+    phase = fence.get("phase")
+    if phase not in TERMINAL_PROMOTION_PHASES:
+        return False
+    expected = promotion_runtime(identity)
+    if not _valid_runtime_identity(expected):
+        return False
+    admitted = fence.get("admitted_runtime")
+    if not _valid_runtime_identity(admitted) or admitted != expected:
+        return False
+    role_key = "incumbent" if phase == "rolled_back" else "candidate"
+    if role_key in fence and fence.get(role_key) != admitted:
+        return False
+    return True
+
+
+def promotion_receipts_consumed(runtime):
+    if not isinstance(runtime, dict):
+        return False
+    fence = runtime.get("promotion")
+    if not isinstance(fence, dict):
+        return False
+    if "receipts" not in fence:
+        return True
+    receipts = fence["receipts"]
+    return isinstance(receipts, dict) and all(
+        isinstance(receipt, dict) and receipt.get("status") == "consumed"
+        for receipt in receipts.values()
+    )
+
+
+def require_promotion_admitted(runtime, identity=None, *, require_consumed_receipts=False):
+    require(isinstance(runtime, dict), "wrong dev runtime binding")
+    fence = runtime.get("promotion")
+    require(isinstance(fence, dict) and bool(fence), "wrong dev runtime binding")
+    require(fence.get("phase") in TERMINAL_PROMOTION_PHASES, "existing promotion")
+    target = identity
+    if target is None:
+        sup = runtime.get("supervisor")
+        health = sup.get("command_runtime_health") if isinstance(sup, dict) else None
+        if isinstance(health, dict) and "runtime" in health:
+            target = health["runtime"]
+        else:
+            admitted = fence.get("admitted_runtime")
+            require(_valid_runtime_identity(admitted), "wrong dev runtime binding")
+            target = admitted
+    require(promotion_admission_allowed(runtime, target), "wrong dev runtime binding")
+    if require_consumed_receipts:
+        require(promotion_receipts_consumed(runtime), "unconsumed promotion drain receipts")
+    return fence
+
+
+def guards(runtime, active_sha=None, candidate_sha=None, *, record_wait=False, active_runtime=None):
     require(not paused(), "operator pause")
-    require(runtime["promotion"]["phase"] == "ready", "existing promotion")
+    expected_identity = (
+        active_runtime
+        if active_runtime is not None
+        else (expected_runtime_identity(active_sha) if active_sha is not None else None)
+    )
+    require_promotion_admitted(runtime, expected_identity, require_consumed_receipts=True)
     until = runtime["watchdog"].get("safe_mode_until")
     require(not until or age(until) > 0, "watchdog safe mode")
     require(runtime["host_storage"]["low"] is False, "storage pressure")
@@ -362,25 +452,28 @@ def healthy():
     cfg, runtime = read(LIVE), read(RUNTIME)
     sup = runtime["supervisor"]
     health = sup["command_runtime_health"]
-    version = exact(health["runtime"]["source_sha"])
+    health_runtime = health["runtime"]
+    require(isinstance(health_runtime, dict), "wrong dev runtime binding")
+    version = exact(health_runtime.get("source_sha"))
+    active_runtime = expected_runtime_identity(version)
     active = DEPLOY / "command-runtimes" / version
     python = DEPLOY / "runtime/supervisor-python" / version / "bin/python3"
     command = cfg["watchdog"]["supervisor_command"]
     script = str(active / ".orchestrator/supervisor.py")
     require(active.is_dir() and active.resolve() == active and
-            str(active) == health["runtime"]["command_root"] and
-            runtime["promotion"]["candidate"]["source_sha"] == version and
+            health_runtime.get("command_root") == active_runtime["command_root"] and
             cfg["paths"]["state_file"] == str(RUNTIME) and cfg["paths"]["status_file"] == str(BOARD)
             and cfg["coordination"]["repositories"]["pantheon"]["local_path"] == str(STAGE)
             and cfg["coordination"]["repositories"]["execute_plans"]["local_path"] == str(HOME / "code/execute-plans"),
             "wrong dev runtime binding")
+    require_promotion_admitted(runtime, active_runtime, require_consumed_receipts=False)
     pid = int((ROOT / ".orchestrator/supervisor.pid").read_text().strip())
     actual = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
     require(command[0] == str(python) and script in command and str(LIVE) in command
             and actual == command and sup["pid"] == pid and git("rev-parse", "HEAD", cwd=active) == version,
             "supervisor process mismatch")
     projection = sup["task_state_projection"]
-    require(runtime["promotion"]["phase"] == "ready" and sup["lifecycle"] == "running"
+    require(sup["lifecycle"] == "running"
             and not sup.get("last_loop_error") and health["healthy"] is True
             and projection["mode"] == "authoritative" and projection["ok"] is True
             and projection["caught_up"] is True and all(
@@ -449,7 +542,21 @@ def ready(active, sha, *, record_wait=False):
             dest = STAGE / path
             require(not dest.exists() and not dest.is_symlink() and dest.resolve() == dest,
                     "candidate path collision")
-    return guards(read(RUNTIME), active.name, sha, record_wait=record_wait)
+    runtime = read(RUNTIME)
+    active_runtime = expected_runtime_identity(active.name)
+    require(str(active) == active_runtime["command_root"], "wrong dev runtime binding")
+    require(isinstance(runtime, dict), "wrong dev runtime binding")
+    sup = runtime.get("supervisor")
+    health = sup.get("command_runtime_health") if isinstance(sup, dict) else None
+    health_runtime = health.get("runtime") if isinstance(health, dict) else None
+    require(
+        isinstance(health_runtime, dict)
+        and health_runtime.get("command_root") == active_runtime["command_root"]
+        and health_runtime.get("source_sha") == active_runtime["source_sha"],
+        "wrong dev runtime binding",
+    )
+    require(health.get("healthy") is True, "native health or projection not current")
+    return guards(runtime, active.name, sha, record_wait=record_wait, active_runtime=active_runtime)
 
 
 def integration_clone(sha, parent=None):
