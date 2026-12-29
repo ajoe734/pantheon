@@ -24,7 +24,8 @@ class FakeGateway:
     """In-memory `openclaw config get/set` for mcp.servers and agents.list."""
 
     def __init__(self, servers: dict | None = None, agents: list | None = None, fail_set: bool = False) -> None:
-        self.cfg: dict[str, Any] = {"mcp.servers": servers, "agents.list": agents if agents is not None else [CONSULT, PERSONA]}
+        self.cfg: dict[str, Any] = {"mcp.servers": servers if servers is not None else {},
+                                    "agents.list": agents if agents is not None else [CONSULT, PERSONA]}
         self.fail_set = fail_set
         self.sets: list[str] = []
 
@@ -96,6 +97,27 @@ def test_write_failure_and_readback_mismatch_fail_closed():
 
     with pytest.raises(RuntimeError, match="readback_mismatch"):
         sync.ensure_governed_mcp_servers(Lying(), env=ON)
+
+
+@pytest.mark.parametrize("exit_code,body", [(1, "{}"), (0, ""), (0, "null"), (0, "[]"), (0, "false")])
+@pytest.mark.parametrize("after_removal", [False, True])
+def test_unreadable_servers_cannot_authorize_replacement_or_confirm_removal(exit_code, body, after_removal):
+    sid = "pantheon-research-worker-gateway-mcp"
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    current = {sid: sync.build_governed_mcp_server_entry(sid, env)}
+    if not after_removal:
+        current["other"] = {"command": "keep"}
+    gw = FakeGateway(servers=current)
+
+    def run(args):
+        if args[2:4] == ["get", "mcp.servers"] and bool(gw.sets) == after_removal:
+            return subprocess.CompletedProcess(args, exit_code, body, "private")
+        return gw(args)
+
+    with pytest.raises(RuntimeError, match="^gateway_mcp_servers_not_object$"):
+        sync.ensure_governed_mcp_servers(run, env={} if after_removal else env)
+    assert gw.sets == (["mcp.servers"] if after_removal else [])
+    assert gw.cfg["mcp.servers"] == ({} if after_removal else current)
 
 
 def test_consultation_deny_all_preserved_and_violation_rolls_back():
