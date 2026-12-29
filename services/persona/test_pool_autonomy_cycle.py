@@ -1238,6 +1238,29 @@ def test_capped_spec_read_is_recorded_partial_never_no_match_and_failed_read_una
     assert second["spec_read"]["specs_seen"] == 1 and len(failing.requests) == 2
 
 
+@pytest.mark.parametrize("status", [400, 422, 503])
+def test_later_registry_error_records_only_status_and_resets_only_rejected_position(status):
+    registry = FakeRegistry([reg_entry(i) for i in range(2)])
+    transport = registry.transport
+
+    def reject_second(*args):
+        if registry.requests:
+            exc = RuntimeError("private-url")
+            exc.error_code = "private-reference"
+            exc.status_code = status
+            raise exc
+        return transport(*args)
+
+    registry.transport = reject_second
+    world = _demand_world(registry, Clock(), PERSONA_DISCOVERY_SPEC_PAGE_SIZE=1)
+    PoolAutonomyCycle(world)._discover(PERSONA, {"members": []})
+    _, first = world.recorded[0]
+    assert first["partial"] and first["spec_pages"] == first["specs_seen"] == 1
+    assert first["spec_read"]["stop_reason"] == first["spec_partial_reason"] == f"page_failed:RuntimeError:http_{status}"
+    assert first.get("read_resume", {}).get("spec") == ("reg-00000" if status == 503 else None)
+    assert "private-" not in str(world.recorded)
+
+
 def _previous_read_strategy_specs(rows):
     """The unpaged read this task replaced (verbatim logic), kept as the equality reference."""
     from collections.abc import Mapping as _Mapping
@@ -1737,7 +1760,7 @@ class _ClientError(RuntimeError):
 @pytest.mark.parametrize("code", ["seed_store_unconfigured", "seed_store_credential_unconfigured"])
 def test_unconfigured_owner_read_keeps_its_own_safe_code(code):
     exc = RuntimeError(code)
-    exc.error_code = code  # as persona/main.py _source_read_unconfigured builds it
+    exc.error_code = code  # as persona/main.py _source_read_unavailable builds it
     ports = _need_ports(exc)
     ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
     assert ports.last_missing_reasons == [f"data_needs_unavailable:RuntimeError:{code}"]
@@ -1746,11 +1769,24 @@ def test_unconfigured_owner_read_keeps_its_own_safe_code(code):
 @pytest.mark.parametrize("status,code,reason", [
     (0, "SOURCE_UNREACHABLE", "data_needs_unavailable:_ClientError:SOURCE_UNREACHABLE"),
     (401, "AUTH_REQUIRED", "data_needs_unavailable:_ClientError:AUTH_REQUIRED:http_401"),
+    (503, "private-reference", "data_needs_unavailable:_ClientError:http_503"),
+    (999, "private-reference", "data_needs_unavailable:_ClientError"),
 ])
 def test_client_failures_stay_distinguishable_without_leaking_the_message(status, code, reason):
     ports = _need_ports(_ClientError(status, code))
     ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
     assert ports.last_missing_reasons == [reason]
+
+
+@pytest.mark.parametrize("section,expected", [
+    ({"status": "unavailable", "reason": "private-reference"}, "data_needs_unavailable:section_unavailable"),
+    ({"status": "ok", "by_market": {}, "market_unattributed": {"private-reference": 1}},
+     "data_needs_excluded:market_unattributed"),
+])
+def test_data_needs_does_not_copy_unknown_owner_reasons(section, expected):
+    ports = _need_ports({"tenant_id": "t1", "data_needs": section})
+    ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
+    assert ports.last_missing_reasons == [expected]
 
 
 def test_demand_evidence_ref_round_trips_the_compiler_added_datasets():

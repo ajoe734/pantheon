@@ -279,6 +279,30 @@ def test_unavailable_sources_fail_closed_with_recorded_reason(tmp_path):
     assert not world.tickets.list_research_tickets()
 
 
+@pytest.mark.parametrize("method", ["discovery_loader", "discover_for_demand", "execute_match_action"])
+def test_discovery_failure_never_copies_owner_text_to_last_run_or_attempts(tmp_path, monkeypatch, method):
+    from services.control_plane.bff.source_management_client import SourceManagementClientError
+
+    def fail(*args):
+        raise SourceManagementClientError(
+            "https://private-url Authorization: Bearer private-auth", status_code=503,
+            error_code="private-reference", payload={"message": "private-response"})
+
+    world = World(tmp_path, [seed("seed-good")])
+    monkeypatch.setattr(world.ports, method, fail)
+    entry, = world.run()["act"]["discovery"]
+    discovery = only_demand(world)["discovery"]
+    if method == "execute_match_action":
+        action, = discovery["actions"]
+        assert action["status"] == "failed"
+        assert action["reason"] == action["attempts"][0]["reason"] == "SourceManagementClientError:http_503"
+    else:
+        assert entry["reason"] == discovery["last_run"]["reason"]
+        assert entry["reason"].endswith(":http_503") and not discovery["actions"]
+    assert "private-" not in world.demands.path.read_text() + json.dumps(entry)
+    assert not world.tickets.list_research_tickets() and not world.memory
+
+
 def test_ports_without_a_discovery_owner_skip_the_step():
     class Bare:
         def reconcile_demands(self, persona, members):
@@ -485,6 +509,25 @@ def test_lifespan_daily_loader_fails_closed_when_referenced_policy_owner_is_unav
     with pytest.raises(RuntimeError, match="^route_policy_unavailable:rp-block-qlib$") as caught:
         ports.discovery_loader(referenced)
     assert caught.value.error_code == "route_policy_unavailable"
+
+
+@pytest.mark.parametrize("source", ["route_policy", "capability_snapshot"])
+def test_lifespan_missing_reference_is_internal_only_on_first_read(monkeypatch, tmp_path, source):
+    monkeypatch.setitem(PERSONA, source + "_id", "private-reference")
+    ports = _boot_lifespan(monkeypatch, tmp_path, _Surface())
+    code = source + "_unavailable"
+    with pytest.raises(RuntimeError, match=f"^{code}:private-reference$") as caught:
+        ports.discovery_loader(PERSONA)
+    assert caught.value.error_code == code
+    world = World(tmp_path, [])
+    world.ports.discovery_loader = ports.discovery_loader
+    entry, = world.run()["act"]["discovery"]
+    discovery = only_demand(world)["discovery"]
+    last = discovery["last_run"]
+    assert entry["reason"] == last["reason"] == f"discovery_unavailable:RuntimeError: {code}"
+    assert last["partial"] and not last["candidates_considered"] and not last["match_requests"]
+    assert "private-reference" not in world.demands.path.read_text()
+    assert not discovery["actions"] and not world.tickets.list_research_tickets() and not world.memory
 
 
 def test_lifespan_daily_loader_without_the_policy_would_have_recommended_the_blocked_seed(monkeypatch, tmp_path):

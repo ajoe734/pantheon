@@ -886,19 +886,22 @@ def _http_status(exc: BaseException) -> int | None:
     return None
 
 
-def _owner_failure(exc: BaseException, *, registry: bool = False) -> str:
+def _owner_failure(exc: BaseException, *, source: str = "") -> str:
     """Safe for demand last_run and action attempts. Never copy owner text or arbitrary error codes."""
     kind = type(exc).__name__
     code = getattr(exc, "error_code", None)
-    if registry:
+    if source == "registry":
         detail = f"RuntimeError: strategy_spec_read_unavailable:pages=0:specs=0:{kind}"
-    elif code in ("route_policy_unavailable", "capability_snapshot_unavailable"):
-        detail = f"{kind}: {code}"
-    elif code in ("seed_store_unconfigured", "seed_store_credential_unconfigured",
-                  "AUTH_REQUIRED", "SOURCE_UNREACHABLE", "CONNECTION_ERROR", "SERVICE_NOT_CONFIGURED",
-                  "SERVICE_TOKEN_NOT_CONFIGURED", "TENANT_MISMATCH", "INVALID_PAGE_TOKEN",
-                  "SEED_PAGE_REJECTED", "INVALID_SEED_PAGE"):
-        detail = f"{kind}:{code}"
+    elif isinstance(code, str) and code in (
+        "route_policy_unavailable", "capability_snapshot_unavailable",
+        "seed_store_unconfigured", "seed_store_credential_unconfigured",
+        "AUTH_REQUIRED", "SOURCE_UNREACHABLE", "CONNECTION_ERROR", "SERVICE_NOT_CONFIGURED",
+        "SERVICE_TOKEN_NOT_CONFIGURED", "TENANT_MISMATCH", "INVALID_PAGE_TOKEN",
+        "SEED_PAGE_REJECTED", "INVALID_SEED_PAGE",
+    ):
+        detail = f"{kind}: {code}" if source == "inputs" else f"{kind}:{code}"
+    elif source == "inputs":
+        detail = f"{kind}: discovery_inputs_unavailable:{kind}"
     else:
         detail = kind
     status = _http_status(exc)
@@ -1116,7 +1119,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
             if (reading_registry or seed_failed) and _http_status(cause) in (400, 422):
                 retry.pop("spec" if reading_registry else "seed", None)
             return {**metadata, "matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
-                    "reason": "discovery_unavailable:" + _owner_failure(cause, registry=reading_registry),
+                    "reason": "discovery_unavailable:" + _owner_failure(cause, source="registry" if reading_registry else "inputs"),
                     "read_resume": _read_resume(persona, demand, retry.get("seed"), retry.get("spec"))}
         found = module.discover_for_demand(
             persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
@@ -1434,10 +1437,17 @@ class HttpPoolCyclePorts(PoolPublishPort):
                 return set()
             section = summary.get("data_needs") or {}
             if section.get("status") != "ok":
-                reasons.append("data_needs_unavailable:" + str(section.get("reason") or "section_missing"))
+                reason = section.get("reason")
+                if reason not in ("missing_tenant_scope", "compiler_store_missing", "data_needs_not_recorded_yet",
+                                  "only_unattributed_history", "read_time_budget_exceeded", "compiler_store_unreadable"):
+                    reason = "section_unavailable" if reason else "section_missing"
+                reasons.append("data_needs_unavailable:" + reason)
                 return set()
-            if section.get("market_unattributed"):
-                reasons.extend(f"data_needs_excluded:{why}" for why in section["market_unattributed"])
+            for why in section.get("market_unattributed") or ():
+                if why not in ("source_market_unrecognized", "market_not_declared", "universe_unrecognized",
+                               "market_ambiguous", "market_conflict", "cached_need_scope_unproven"):
+                    why = "market_unattributed"
+                reasons.append("data_needs_excluded:" + why)
             return {row["dataset"] for market in sorted(markets)
                     for row in (section["by_market"].get(market) or {}).get("datasets", [])}
         except Exception as exc:  # noqa: BLE001 - an unreadable owner adds no demand
