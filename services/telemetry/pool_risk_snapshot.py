@@ -2198,6 +2198,7 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 
 _LEGACY_SEARCH_STATES = 20000  # per day; past it only the two orderings below count
+_LEGACY_SEARCH_KINDS = 64  # distinct writes of one day; more are not reordered
 
 
 def _legacy_row_revisions(
@@ -2255,7 +2256,37 @@ def _legacy_row_revisions(
                 break
         return best
 
-    return in_order, any_order
+    def end_states(day: str) -> tuple[set[tuple[Any, ...]], bool]:
+        """The states the day's events can leave over their arrival orders, and whether that is all of them."""
+        return _orderings(by_day.get(day) or [], (*before.get(day, start)[:6], None, 0), _legacy_apply)
+
+    return in_order, any_order, end_states
+
+
+def _orderings(
+    steps: Sequence[Any], first: Any, apply: Callable[[Any, Any], Any]
+) -> tuple[set[Any], bool]:
+    """``(states, complete)`` after applying all ``steps`` in any order, within the search bounds."""
+    kinds: dict[Any, list[Any]] = {}
+    for step in steps:
+        kinds.setdefault(repr(step), [step, 0])[1] += 1
+    if len(kinds) > _LEGACY_SEARCH_KINDS:
+        return set(), False
+    order = [step for step, _ in kinds.values()]
+    seen = {(first, tuple(count for _, count in kinds.values()))}
+    stack, ends = list(seen), set()
+    while stack and len(seen) <= _LEGACY_SEARCH_STATES:
+        state, left = stack.pop()
+        if not any(left):
+            ends.add(state)
+            continue
+        for i, step in enumerate(order):
+            if left[i]:
+                node = (apply(state, step), (*left[:i], left[i] - 1, *left[i + 1:]))
+                if node not in seen:
+                    seen.add(node)
+                    stack.append(node)
+    return ends, not stack
 
 
 def _legacy_step(ev: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
@@ -3379,6 +3410,86 @@ def _closing_valuations(events: Sequence[Mapping[str, Any]]) -> dict[str, dict[s
 _CLOSING_FACT_KEYS = ("equity", "initial_cash", "cash", "gross_notional", "net_notional", "top_name_notional")
 
 
+def _row_claim(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    kept = row.get(_PRE_QUARANTINE_KEY)
+    return kept if isinstance(kept, Mapping) else row
+
+
+def _policy_claim(row: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
+    ref = row.get("policy_ref") if isinstance(row.get("policy_ref"), Mapping) else {}
+    if not ref.get("risk_policy_id"):
+        return None
+    return (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"),
+            _finite(row.get("drawdown_limit")), _finite(row.get("drawdown_warn_limit")))
+
+
+def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tuple[bool, bool]]:
+    """Ask whether the older writer could have left a row, given these events in any arrival order.
+
+    The returned function gives ``(exact, overwritten)``: ``exact`` when some order ends on the row's
+    amounts, policy (a missing limit included) and revision; ``overwritten`` when orders end on the
+    amounts and policy but none with that many revisions, so a write is not among the events.
+    """
+    in_day = _legacy_row_revisions(events)[2]
+    valuations: dict[str, list[tuple[dict[str, Any], Any]]] = {}
+    other_days: set[str] = set()  # days where a flat row could have preceded the valuation
+    for ev in events:
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        if ev.get("event_type") != "pnl_snapshot":
+            day = _taipei_day_after_close(ev.get("created_at"))
+            if day is not None:
+                other_days.add(day.isoformat())
+            continue
+        observed = _pnl_snapshot_observation(ev, meta)
+        base, _ = build_base(valuation=observed, metadata=meta, pool_id="pool", binding=None,
+                             event_created_at=ev.get("created_at")) if observed else (None, None)
+        if base is not None:
+            valuations.setdefault(base["as_of"], []).append((base, ev.get("created_at")))
+
+    def write(state: str, step: tuple[dict[str, Any], Any]) -> str:
+        rows, _ = upsert(json.loads(state), dict(step[0]), rank=2, observed_at=step[1])
+        return json.dumps(rows, sort_keys=True)
+
+    def reached(day: str, rank: int) -> tuple[set[tuple[Any, ...]], bool]:
+        if rank == 2:
+            written, complete = _orderings(valuations.get(day) or [], "[]", write)
+            rows = (json.loads(s)[0] for s in written if s != "[]")
+            return {
+                (tuple(r.get(k) for k in _CLOSING_FACT_KEYS), _policy_claim(r), int(r.get("revision") or 1) + extra)
+                for r in rows for extra in ((0, 1) if day in other_days else (0,))
+            }, complete
+        ends = set()
+        states, complete = in_day(day)
+        for state in states:
+            if state[6] is None:
+                continue
+            pair, fields = state[6]
+            policy = (*fields[:3], fields[5], fields[6]) if isinstance(fields, tuple) else None
+            ends.add((pair, policy, state[7]))
+        return ends, complete
+
+    memo: dict[tuple[str, int], tuple[set[tuple[Any, ...]], bool]] = {}
+
+    def verdict(row: Mapping[str, Any]) -> tuple[bool, bool]:
+        rank, day = int(row.get("_rank", 0)), str(row.get("as_of") or "")
+        claim = _row_claim(row)
+        # Only the older writer's own rows: this writer's carry their binding.
+        if "_runtime_binding_id" in row or rank not in (1, 2) or claim.get("oversize"):
+            return False, False
+        if (rank, day) == (1, "") or (rank == 1 and row.get("equity_basis") != "flat_cash_ledger"):
+            return False, False
+        facts = _account_pair(row) if rank == 1 else tuple(row.get(k) for k in _CLOSING_FACT_KEYS)
+        if (day, rank) not in memo:
+            memo[(day, rank)] = reached(day, rank)
+        states, complete = memo[(day, rank)]
+        counts = [n for f, p, n in states if f == facts and p == _policy_claim(claim)]
+        revision = _ledger_count(claim.get("revision")) or 1
+        # A truncated search can prove an order exists, never that none has this many writes.
+        return revision in counts, complete and bool(counts) and revision > max(counts)
+
+    return verdict
+
+
 def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
     """True when the summary holds an amount that the events' reads cannot have left there."""
     reads: list[tuple[Any, str, Any, tuple[float, float]]] = []
@@ -3423,6 +3534,26 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
             for day, order, pair, at, _ in seen
         )
 
+    pool_str = str(stored.get("capital_pool_id") or "").strip()
+    pool_rows = [r for r in stored.get(ROWS_KEY) or [] if str(r.get("pool_id") or "").strip() == pool_str]
+    verdict = _older_writer_rows(events)
+    end_states = _legacy_row_revisions(events)[2]
+
+    def left_by_any_order(account: Mapping[str, Any], amounts: tuple[float, float]) -> bool:
+        """One arrival order of the day ends on both the stored account and that day's row."""
+        day = str(account.get("as_of") or "")
+        rows = [r for r in pool_rows if str(r.get("as_of") or "") == day]
+        if not all(verdict(r)[0] for r in rows):
+            return False
+        return any(
+            state[0] == amounts and all(
+                int(r.get("_rank", 0)) == 2 or (state[6] is not None and state[6][0] == _account_pair(r)
+                                                and state[7] == (_ledger_count(_row_claim(r).get("revision")) or 1))
+                for r in rows
+            )
+            for state in end_states(day)[0]
+        )
+
     book = stored.get("ledger_book")
     if isinstance(book, Mapping) and _ledger_count(book.get("revision")) is not None:
         pair = _account_pair(book.get("account_facts"))
@@ -3436,11 +3567,10 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
     pair = _account_pair(account)
     if pair is not None and not _unbounded_counters(account) and not still_held(
         pair, str(account.get("as_of") or "9999-12-31"), ""
-    ):
+    ) and not left_by_any_order(account, pair):
         return True
-    pool_str = str(stored.get("capital_pool_id") or "").strip()
-    for row in stored.get(ROWS_KEY) or []:
-        if str(row.get("pool_id") or "").strip() != pool_str:
+    for row in pool_rows:
+        if verdict(row)[0]:
             continue
         day_iso, rank = str(row.get("as_of") or ""), int(row.get("_rank", 0))
         pair = _account_pair(row)
@@ -3467,7 +3597,9 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
     return False
 
 
-def stored_policy_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
+def stored_policy_contradicted(
+    stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]], *, reads_covered: bool = False
+) -> bool:
     """True when a stored ladder limit is not explained by the events.
 
     Such an inventory lost the read, however complete it claims to be. A row must state the policy
@@ -3496,19 +3628,26 @@ def stored_policy_contradicted(stored: Mapping[str, Any], events: Sequence[Mappi
     silent -= {day for _, day, _ in reads}
     pool_str = str(stored.get("capital_pool_id") or "").strip()
     closes = _closing_valuations(events)
+    verdict = _older_writer_rows(events)
+    # An account-only heartbeat outside an inventory without coverage can add revisions of its own.
+    unseen_writes = not reads_covered and bool(
+        stored.get("last_heartbeat_at") or stored.get("last_heartbeat_event_id"))
     for row in stored.get(ROWS_KEY) or []:
         if str(row.get("pool_id") or "").strip() != pool_str:
             continue
-        kept = row.get(_PRE_QUARANTINE_KEY)
-        claim = kept if isinstance(kept, Mapping) else row
+        claim = _row_claim(row)
         if claim.get("oversize"):
             return True  # the claim was too long to keep, so nothing can ever explain it
-        if _finite(claim.get("drawdown_limit")) is None:
+        exact, overwritten = verdict(row)
+        if overwritten and not unseen_writes:
+            return True
+        # A stated policy without a limit is a claim too: the read that removed the limit must be listed.
+        if exact or (_finite(claim.get("drawdown_limit")) is None and _policy_claim(claim) is None):
             continue
         held = fact(claim.get("policy_ref"), claim.get("drawdown_limit"), claim.get("drawdown_warn_limit"))
         day_iso = str(row.get("as_of") or "")
         closing = closes.get(day_iso) if int(row.get("_rank", 0)) == 2 else None
-        if closing and closing["drawdown_limit"] is not None:
+        if closing and closing["policy_ref"].get("risk_policy_id"):
             in_force = [fact(closing["policy_ref"], closing["drawdown_limit"], closing["drawdown_warn_limit"])]
         else:
             # Any read of the latest day that states one: which of them the writer folded last is not recorded.
@@ -3840,7 +3979,7 @@ def _judge_stored_measurement(
     reads = plan["account_reads"]
     # A legacy revision beyond what the inventory's events can produce is a write it does not hold.
     # Equal amounts cannot tell that write's reading from an inventoried one, so nothing replaces it.
-    in_order, any_order = plan["legacy_revisions"]
+    in_order, any_order, _ = plan["legacy_revisions"]
     revision = int(row.get("revision") or 1)
     rewrites_explained = revision <= in_order.get(day_iso, 1) or (
         stored == latest and revision <= any_order(day_iso, stored, revision)
@@ -4041,7 +4180,8 @@ def _bounded_claim(row: Mapping[str, Any]) -> dict[str, Any]:
         if ref.get(key) is None:
             continue
         text = ref[key]
-        if not isinstance(text, str) or len(text.encode("utf-8", "surrogatepass")) > cap:
+        # The store escapes non-ASCII and control characters: bound what is written, not the UTF-8 text.
+        if not isinstance(text, str) or len(json.dumps(text)) - 2 > cap:
             return {"oversize": True}
         kept[key] = text
     return {
@@ -4083,8 +4223,7 @@ def _reconcile_rows_from_events(
                     continue
                 if _is_unverified_pre_upgrade_row(row, is_pre_upgrade=is_pre_upgrade):
                     # Keep what the older writer stored, so a later inventory can still be checked against it.
-                    if _finite(row.get("drawdown_limit")) is not None:
-                        row[_PRE_QUARANTINE_KEY] = _bounded_claim(row)
+                    row.setdefault(_PRE_QUARANTINE_KEY, _bounded_claim(row))
                     if _apply_policy_to_row(row, {"unavailable_reason": "pre_upgrade_row_policy_unverified"}):
                         rows_changed = True
             if rows_changed:

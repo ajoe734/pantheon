@@ -58,29 +58,9 @@
  },
  "verification": [
   {
-   "name": "rounds_19_25_offline",
-   "result": "Kept verbatim under verification in the referenced blob (git cat-file -p <blob>).",
-   "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0"
-  },
-  {
-   "name": "round28_offline",
-   "command": "pytest -n 8 services/telemetry/test_pool_risk_snapshot.py; then test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py, persona test_pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital test_risk_policy, telemetry ingest contract tests",
-   "result": "exit 0: 783 passed, 4 skipped; then 622 passed, 2 skipped, 246 subtests passed (local, offline, temporary venv)"
-  },
-  {
-   "name": "r34_offline",
-   "command": "pytest -n 8 services/telemetry/ (with dev merged); pytest acceptance pool_risk_snapshot_day + drawdown ladder, capital test_risk_policy, persona test_pool_policy",
-   "result": "exit 0: 1822 passed, 7 skipped, 320 subtests; then 123 passed (local, offline)"
-  },
-  {
-   "name": "r35_offline",
-   "command": "pytest -n 8 services/telemetry/ (dev merged); pytest acceptance drawdown ladder, capital test_risk_policy, persona test_pool_policy; diff_budget --base origin/dev",
-   "result": "exit 0: 1836 passed, 7 skipped, 320 subtests; then 123 passed; production net +7029 (local, offline)"
-  },
-  {
-   "name": "r36_offline",
-   "command": "pytest -n 8 services/telemetry/ (dev merged); pytest acceptance drawdown ladder and pool_risk_snapshot_day, capital test_risk_policy, persona test_pool_policy; diff_budget --base origin/dev",
-   "result": "exit 0: 1844 passed, 7 skipped, 320 subtests; then 123 passed; production net +7131 (local, offline)"
+   "name": "rounds_19_36_offline",
+   "result": "Kept verbatim under verification in this blob (git cat-file -p <blob>); all recorded runs exit 0, offline.",
+   "blob": "48391bf7eb8aa5fd907683aa1257de6bdd46b5b3"
   }
  ],
  "runtime_budget": {
@@ -291,53 +271,6 @@
   "blob": "a7f9aaf5e46b9ddcf7eb34be9b9ae2a880a56d98",
   "summary": "r30-r33: an older writer's heartbeat or rollover refuses peak, drawdown and ladder because account-only reads were outside the inventory. r34 gap: the six hosted-shape cases upgraded with 0/20 utilisation."
  },
- "r34": {
-  "decision": "A: keep acceptance 2 and 4; extend the source contract.",
-  "reader": "pool_risk_ladder_events also returns heartbeats carrying account_facts; an inventory that omits a retained one is a coverage gap.",
-  "inventory_contract": "Optional per-entry account_reads_covered_through (RFC3339 with offset, <=40 chars): the entry was taken before retention and lists every event carrying account_facts, heartbeats included, for every listed binding up to that instant. A malformed value rejects the whole file. Absent means no account proof.",
-  "lift_rule": "Verified replay, coverage reaches every time the summary holds, same current binding, no retained day or fill lost. The writer then replays the events in a store that persists nothing and adopts its pool-risk state, so marks left by an earlier unproven startup do not survive.",
-  "limit": "The declaration is trusted: an entry that omits an account heartbeat already purged, leaving no trace in the summary, cannot be detected.",
-  "online_status": "No hosted inventory or run was inspected. Retention deletes raw heartbeats and most state snapshots after 3 days, so the current 20 trading days stay unknown unless a pre-retention inventory exists. Parent card must list this.",
-  "tests": "Real postgres reader, real b9495a9d persistence, production inventory loader: six hosted-shape idle/active cases equal a fresh replay over two startups and pass both probes; no inventory, old inventory, stale coverage, purged heartbeat and purged snapshot fail both probes, then recover when the proof is supplied.",
-  "offline_sweep": "Ad hoc, not in CI: seeds 30000-30299 and the 18 r32/r33 variants, each with no earlier startup, an old-inventory startup and a no-inventory startup: every verdict equal to fresh replay."
- },
- "r35": {
-  "fixes": [
-   "With declared coverage, a stored ledger book, account or flat-cash row amount that no event read refuses every peak; the replay's amounts are not journaled over it. Coverage must also reach every replayed event.",
-   "The replay is adopted only after the lineage check and replay plan succeed.",
-   "The reader also returns the first plain heartbeat after each Taipei day's close per binding; an inventory need not list it. It is dropped from retained-only reads and past the declared coverage.",
-   "Coverage time must be strict RFC 3339 with a UTC year in 1970-9998; a per-pool check error no longer stops later pools."
-  ],
-  "read_cost": "Local postgres, one binding, plain heartbeats over 4 days: 10k 0.26 s, 100k 1.09 s, 300k 3.62 s; a timeout stays fail-closed. No new persisted field, writer or schedule.",
-  "manifest_sync_required": true
- },
- "r36": {
-  "fixes": [
-   "A stored ladder limit no replayed event stated by that row's day (never-filled and policy-silent late days excepted: stated at all) is a contradiction. So is a flat-cash or account amount that a later day's read should have replaced, or a rank 2 equity no valuation of that day states.",
-   "A contradicted summary only gets its peaks refused. It is not replayed or reconciled, so each later startup sees the same contradiction and a complete inventory can still recover it.",
-   "The reader also returns, per binding, the first plain heartbeat carrying each distinct rollover boundary or fill count."
-  ],
-  "tests": "Real postgres reader, b9495a9d persistence, production inventory loader, two startups: the three R36 findings in idle and valuation shapes; incomplete inventories fail both probes, then match a fresh replay once complete. In the retired-policy case the fresh replay itself fails both probes.",
-  "limits": "An inventory and database that both lost a read leaving no trace in the summary cannot be detected. The two exceptions above are inferred from the older writer's behaviour, not recorded provenance.",
-  "ci_residual": "Run 52491277741 source_ingestion test_failed_bootstrap_stage_line_records_attempts_wait_and_budget (0.662 s against < 0.650) is in files identical to dev; it belongs to TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209 and is not changed here.",
-  "manifest_sync_required": true
- },
- "r37": {
-  "fixes": [
-   "A later limit on a past row is excused only when the older writer's row revision agrees: a never-filled row rewritten at most once per policy change in the events; a policy-silent late day written once.",
-   "A flat-cash or account amount must be one no newer row-forming read replaced, including reads of the same day. A valuation row must equal the last closing valuation of its build_base day.",
-   "A pre-upgrade quarantine keeps the replaced policy_ref, limit, warn limit and revision on the row, so a later inventory is still checked against them."
-  ],
-  "tests": "11 new real-postgres cases over b9495a9d persistence failed before the change. After merging dev: services/telemetry 1855 passed, 7 skipped, 320 subtests; pool_risk_snapshot_day and drawdown ladder acceptance, pool_policy, capital risk_policy 123 passed.",
-  "limits": "A lost read that leaves the stored amounts, limits and row revision unchanged cannot be detected. A late-delivered or rewritten day whose revision does not match is refused (fail closed).",
-  "persisted_state": {
-   "field": "_pre_quarantine_policy on a pool risk row",
-   "trigger": "only when a startup without a complete inventory quarantines a pre-upgrade row holding a drawdown limit",
-   "bound": "at most one per retained row (row retention cap); four bounded values; removed with the row",
-   "new_writer": false
-  },
-  "manifest_sync_required": true
- },
  "r38": {
   "fixes": [
    "A stored ladder limit must be the one in force on its day (the closing valuation's, else a read of the latest day up to it that states a policy); an equal limit read earlier is no proof. Never-filled rewrites and silent late days need a later read.",
@@ -356,14 +289,16 @@
    "hosted_estimate_bytes": 23214,
    "daily_increment_bytes": 0,
    "cleanup": "removed when the row is reconciled or leaves 400-day retention",
-   "measurement": "json indent=2 of the single key; hosted-shaped, hosted itself not inspected"
+   "measurement": "json indent=2 of the single key; hosted-shaped, hosted itself not inspected",
+   "note": "Per-row sizes superseded by r40.persisted_state."
   },
   "manifest_sync_required": true,
   "manifest_proposal": {
    "state": "runtime summary projection: _pre_quarantine_policy",
    "max_bytes_per_pool": 180400,
    "daily_increment_bytes": 0,
-   "retention": "with its snapshot row, 400 trading days"
+   "retention": "with its snapshot row, 400 trading days",
+   "superseded_by": "r40.manifest_proposal"
   },
   "verification": [
    {
@@ -391,31 +326,68 @@
    "not_confirmed": "Smoke acceptance of this run still showed pending at 13:45Z."
   },
   "r38_open_items": "Runtime suite timeout: condition for the granted branch-ci.yml / test_ci_runtime_suite_bounds.py change did not occur, so both are unchanged by this task.",
-  "speedup_lead_not_applied": {
-   "reported": "2026-12-29 13:11Z, fd0f9664ee, test_pool_risk_snapshot.py blob 4661b4fc19",
-   "profile": "test_round22_order_without_revision_survives_a_carried_day[06]: call 39.217s, _r31_twin search 36.192s, 159 stored runs (93 legacy, 66 replay), natural hit ('2026-12-11','04:00',100000.0,1).",
-   "trial": "Same candidate tried first in _R31_RECIPES in a separate process, no source change: [06] 5.628s, [07] 2.405s, 4 stored runs each; _r30_legacy_summary still verified twice. The 401-day ceiling case alone: 1 passed, 73.70s.",
-   "follow_up": "Optional: order that candidate first or name it as a counter-example, keeping the search fallback, real persistence, both orders and all assertions. Single cases, not proof of the suite bound."
-  },
+  "speedup_lead_not_applied": "2026-12-29: trying the hit candidate first in _R31_RECIPES took test_round22 [06] from 39.2s to 5.6s in an isolated run. Optional; no source change.",
   "verification": [
    {
-    "command": "pytest -q -n 8 services/telemetry (merged head)",
-    "result": "1865 passed, 7 skipped, 320 subtests passed in 307.78s (local, offline)"
-   },
-   {
-    "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
-    "result": "84 passed, 0 skipped (local)"
-   },
-   {
-    "command": "pytest -q persona test_pool_policy, capital test_risk_policy, acceptance pool_risk_snapshot_day and drawdown ladder",
-    "result": "123 passed (local, offline)"
-   },
-   {
-    "command": "scripts/ci_fast_checks.py check --base-sha origin/dev --head-sha HEAD",
-    "result": "ok, no errors"
+    "command": "pytest telemetry -n 8; reader file; policy and acceptance files; ci_fast_checks",
+    "result": "1865 passed, 7 skipped, 320 subtests; 84 passed; 123 passed; ok (local, offline)"
    }
   ],
   "ci_new_head": "Per #9399 only fast checks run before review; full Branch CI is dispatched once after exact-head approval and must pass before merge.",
   "manifest_sync_required": true
+ },
+ "earlier_entries_r34_r37": {
+  "note": "r34-r37 are verbatim in this blob (git cat-file -p <blob>): fixes, tests, inventory contract, lift rule, read cost, persisted state, limits and the CI residual.",
+  "blob": "48391bf7eb8aa5fd907683aa1257de6bdd46b5b3",
+  "summary": "r34: heartbeats carrying account_facts are read; optional account_reads_covered_through; a proven replay is adopted. r35-r37: stored amounts, limits and revisions the events cannot explain refuse peaks; quarantine keeps the replaced claim.",
+  "limits": [
+   "account_reads_covered_through is trusted: an omitted, already purged account heartbeat that left no trace cannot be detected.",
+   "A lost read that leaves stored amounts, limits and row revision unchanged cannot be detected. A rewritten or late day with an unmatched revision is refused.",
+   "No hosted inventory or run was inspected. Days past raw retention stay unknown without a pre-retention inventory; the parent card must list this."
+  ],
+  "open": "Run 52491277741 source_ingestion wall-clock assertion belongs to TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209.",
+  "manifest_sync_required": true
+ },
+ "r40": {
+  "fixes": [
+   "A stored row is also checked by replaying its day's events through the older writer in every arrival order: an exact amounts/policy/revision match is accepted, so a complete inventory delivered out of order is not refused.",
+   "Orders that end on the stored amounts and policy with too few revisions mean a write is missing. Not applied when the inventory declares no coverage and the older writer retained a heartbeat.",
+   "A stated policy without a limit is checked like any other claim, and quarantine keeps the claim of rows with no limit.",
+   "The claim caps measure the JSON-escaped length."
+  ],
+  "limits": [
+   "Where listed events in some arrival order produce exactly the stored row, an omitted read is indistinguishable and accepted.",
+   "Orders are searched per day up to 64 distinct writes and 20000 states; past that no order is inferred."
+  ],
+  "persisted_state": {
+   "field": "_pool_risk_snapshot_rows[]._pre_quarantine_policy",
+   "writer": "existing runtime summary projection (no new writer, table or schedule)",
+   "trigger": "a startup without a complete inventory quarantines a pre-upgrade row, with or without a limit",
+   "bytes_per_row_max": 511,
+   "rows_cap_per_pool": 400,
+   "max_bytes_per_pool": 204400,
+   "max_bytes_three_pools": 613200,
+   "hosted_shaped_rows": 73,
+   "hosted_shaped_bytes": 27448,
+   "daily_increment_bytes": 0,
+   "cleanup": "removed when the row is reconciled or leaves 400-day retention",
+   "measurement": "json indent=2 sort_keys, nested as in the store file; hosted-shaped, hosted itself not inspected"
+  },
+  "manifest_proposal": {
+   "state": "runtime summary projection: _pre_quarantine_policy",
+   "owner": "services/telemetry runtime summary projection",
+   "kind": "field in existing state file",
+   "max_bytes_per_pool": 204400,
+   "daily_increment_bytes": 0,
+   "retention": "with its snapshot row, 400 trading days",
+   "bound_proof": "test_r38_an_oversized_stored_policy_is_not_saved_again; 511 B/row x 400 rows"
+  },
+  "manifest_sync_required": true,
+  "verification": [
+   {
+    "command": "pytest -q -n 8 services/telemetry",
+    "result": "1883 passed, 7 skipped, 320 subtests passed in 333.32s (local, offline, loaded host)"
+   }
+  ]
  }
 }

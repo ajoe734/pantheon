@@ -3277,7 +3277,8 @@ class RuntimeSummaryProjectionStore:
                     # A "complete" inventory lacking a stored limit or amount lost that read. Refuse,
                     # and leave the stored evidence unreconciled so every later startup sees it too.
                     if effective_verified and (
-                        _pool_risk_snapshot.stored_policy_contradicted(live, replay_events)
+                        _pool_risk_snapshot.stored_policy_contradicted(
+                            live, replay_events, reads_covered=covered_through is not None)
                         or (covered_through is not None
                             and _pool_risk_snapshot.stored_reads_contradicted(live, replay_events))
                     ):

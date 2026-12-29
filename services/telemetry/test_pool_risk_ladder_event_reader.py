@@ -786,10 +786,15 @@ def test_r38_an_equal_equity_does_not_prove_the_closing_valuation(postgres, tmp_
     _r38_omitted(postgres, tmp_path, monkeypatch, events, late)
 
 
-@pytest.mark.parametrize("field", ["risk_policy_id", "risk_policy_version", "risk_policy_digest"])
-def test_r38_an_oversized_stored_policy_is_not_saved_again(postgres, tmp_path, field):
+@pytest.mark.parametrize("field, value", [
+    ("risk_policy_id", "x" * 8000), ("risk_policy_version", "x" * 8000),
+    ("risk_policy_digest", "x" * 8000),
+    # Within the cap as UTF-8, past it once the store escapes it.
+    ("risk_policy_id", "中" * 21), ("risk_policy_version", "\x01" * 16),
+])
+def test_r38_an_oversized_stored_policy_is_not_saved_again(postgres, tmp_path, field, value):
     events = snap._hosted_shaped_history(0, True, fill_count=1)
-    events[-3]["metadata"]["risk_policy_facts"][field] = "x" * 8000
+    events[-3]["metadata"]["risk_policy_facts"][field] = value
     path = tmp_path / "legacy.json"
     snap._write_real_b9495a9d_summary(path, events)
     for _ in range(2):
@@ -798,4 +803,86 @@ def test_r38_an_oversized_stored_policy_is_not_saved_again(postgres, tmp_path, f
     stored = next(iter(json.loads(path.read_text(encoding="utf-8")).values()))
     kept = [r[prs._PRE_QUARANTINE_KEY] for r in stored[prs.ROWS_KEY] if prs._PRE_QUARANTINE_KEY in r]
     assert any(k.get("oversize") for k in kept)
-    assert "x" * 65 not in json.dumps(kept)
+    assert json.dumps(value)[1:-1] not in json.dumps(kept)
+
+
+def _boot_without_inventory(path, events):
+    _upgrade(path, events, MagicMock(pool_risk_ladder_events=MagicMock(return_value=None)), None, None)
+
+
+def _no_limit(event):
+    event["metadata"]["risk_policy_facts"].update(drawdown_risk_off=None, drawdown_warn=None)
+
+
+def _v4(event):
+    event["metadata"]["risk_policy_facts"].update(
+        risk_policy_version="4.0", risk_policy_digest="4" * 64,
+        drawdown_risk_off=0.03, drawdown_warn=0.015)
+
+
+@pytest.mark.parametrize("boot_first", [True, False])
+@pytest.mark.parametrize("idle, repeated", [(False, False), (True, True), (True, False)])
+def test_r40_an_omitted_read_without_a_limit_is_not_excused(
+    postgres, tmp_path, monkeypatch, idle, repeated, boot_first,
+):
+    events, close = _r38_history(idle)
+    if repeated:
+        events.append(_r38_again(close, "06:30", "same"))
+    late = _r38_again(close, "07:00", "no-limit")
+    _no_limit(late)
+    events = sorted(events + [late], key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    if boot_first:
+        _boot_without_inventory(path, events)
+    # The day's last read states no limit, so the fresh replay is refused by both probes too.
+    _assert_refused_then_recovered(
+        postgres, tmp_path, monkeypatch, events, path,
+        [e for e in events if e is not late], passes=False)
+
+
+@pytest.mark.parametrize("boot_first", [True, False])
+def test_r40_a_repeated_limit_does_not_hide_an_omitted_write(
+    postgres, tmp_path, monkeypatch, boot_first,
+):
+    events, close = _r38_history(True)
+    early, repeat, late = (_r38_again(close, at, at) for at in ("05:31", "06:30", "07:00"))
+    _v4(early)
+    _v4(late)
+    events = sorted(events + [early, repeat, late], key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    if boot_first:
+        _boot_without_inventory(path, events)
+    _assert_refused_then_recovered(
+        postgres, tmp_path, monkeypatch, events, path, [e for e in events if e is not late])
+
+
+@pytest.mark.parametrize("boot_first", [True, False])
+@pytest.mark.parametrize("shape, early_at", [
+    ("policy", "05:31"), ("active_amount", "05:31"), ("idle_amount", "05:31"), ("idle_amount", "04:00"),
+])
+def test_r40_a_complete_inventory_delivered_out_of_order_is_accepted(
+    postgres, tmp_path, monkeypatch, shape, early_at, boot_first,
+):
+    events, close = _r38_history(shape == "idle_amount")
+    early = _r38_again(close, early_at, "early")
+    if shape == "policy":
+        _v4(close)
+    elif shape == "active_amount":
+        close["metrics"].update(portfolio_value=93500.0, cash=92500.0, pnl=-6500.0)
+    else:
+        early["metadata"]["account_facts"]["ledger_revision"] -= 1
+        close["metadata"]["account_facts"].update(cash=93500.0, realized_pnl=-6500.0)
+    at = events.index(close)
+    events.insert(at, early)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events[:at] + [close, early] + events[at + 2:])
+    if boot_first:
+        _boot_without_inventory(path, events)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[::-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)
