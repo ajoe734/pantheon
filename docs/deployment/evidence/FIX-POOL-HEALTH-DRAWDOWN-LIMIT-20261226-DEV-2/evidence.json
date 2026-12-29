@@ -368,11 +368,7 @@
    "Each day is searched from every state earlier days' arrival orders can carry into it, not only the in-order one.",
    "The reader keeps plain post-close heartbeats up to one more than the day's pre-close reads, under the same row and byte bounds."
   ],
-  "limits": [
-   "At most 32 distinct carried start states per day; past it that day and later ones only accept rows a tried order leaves.",
-   "The replay accepts a new binding on a newer stated effective time, rollback parent or lineage; it does not model the older writer's first-event boundary for a binding with no stated effective time.",
-   "r41 limits on distinct writes and search steps stand."
-  ],
+  "limits": "At most 32 distinct carried start states per day; past it that day and later ones only accept rows a tried order leaves. The replay accepts a new binding on a newer stated effective time, rollback parent or lineage; it does not model the older writer's first-event boundary for a binding with no stated effective time. r41 limits on distinct writes and search steps stand.",
   "persisted_state": "No new or changed persisted field, writer, table or schedule; r40.persisted_state and r40.manifest_proposal stand.",
   "manifest_sync_required": true,
   "verification": [
