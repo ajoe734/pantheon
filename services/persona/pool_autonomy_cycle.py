@@ -291,7 +291,8 @@ def _registration_trace(persona, demands, candidates):
     return trace
 
 
-# While the cycle reads demands before recording discovery: collects Research's "I held the search back" answers.
+# While the cycle reads demands before recording discovery: "held" once Research confirmed it holds searches back,
+# "owed" once a held one has a demand to work on.
 _HELD_SEARCHES: ContextVar[list | None] = ContextVar("pool_cycle_held_searches", default=None)
 
 
@@ -382,13 +383,13 @@ class PoolAutonomyCycle:
 
         A search started by an earlier reconcile could read the demand before the requests were saved and spend
         its budget elsewhere. The trigger is one ordinary reconcile, so it also covers a demand opened in this
-        cycle, and a failed cycle still triggers it. It is owed only when Research said it held a search back:
-        a Research that ignores the flag has already started it.
+        cycle, and a failed cycle still triggers it. It is owed only when Research said it held a search back
+        (one that ignores the flag has already started it) and there is a demand to search for.
         """
         held: list = []
 
         def trigger():
-            if held:
+            if "owed" in held:
                 self.ports.reconcile_demands(persona, members)
 
         try:
@@ -979,7 +980,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
     def defer_demand_search(self):
         """Within this block ``reconcile_demands`` asks Research not to start template searches.
 
-        Yields a list that is non-empty once Research confirmed it held one back.
+        Yields a list that records "held" and "owed" (see ``_HELD_SEARCHES``).
         """
         held: list = []
         token = _HELD_SEARCHES.set(held)
@@ -996,17 +997,20 @@ class HttpPoolCyclePorts(PoolPublishPort):
                               **({} if held is None else {"search": False})})
         except Exception as exc:  # an error answer after the demands were saved carries the same confirmation
             if held is not None and (getattr(exc, "headers", None) or {}).get("X-Template-Search") == "deferred":
-                held.append(True)
+                held.append("owed")
             raise
         if held is not None and out.get("search") == "deferred":
-            held.append(True)
+            held.append("owed" if any(d.get("status") == "open" for d in out["demands"]) else "held")
         if any(d.get("tenant_id") != persona["tenant_id"] or d.get("persona_id") != persona["persona_id"]
                for d in out["demands"]):
             raise RuntimeError("research_demand_scope_mismatch")
         return out["demands"]
 
     def open_demand(self, persona, body):
-        return self._call("POST", "research", "/api/research/persona-demands", persona, body)
+        result = self._call("POST", "research", "/api/research/persona-demands", persona, body)
+        if held := _HELD_SEARCHES.get():  # searches are being held, so this new demand's is owed too
+            held.append("owed")
+        return result
 
     def record_discovery(self, persona, demand_id, record):
         return self._call("POST", "research", f"/api/research/persona-demands/{quote(demand_id, safe='')}/actions",

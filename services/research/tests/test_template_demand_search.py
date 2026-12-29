@@ -3227,3 +3227,44 @@ def test_a_research_that_ignores_the_flag_gets_no_extra_search(tmp_path, monkeyp
     assert env.run()['status'] == 'completed'
     # one per cycle read, as before this change; a queued run waiting for the slot absorbs the second
     assert len(env.launches) == len(env.service.store.list_runs()) == (1 if queued else 2)
+
+
+def test_no_open_demand_adds_no_read_before_a_pending_publication(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    env.world.members = [{'stage': 'active', 'artifact_ref': 'existing'}]
+    reads, published, transport = [], [], env.world.ports.transport
+
+    def two_reads_only(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            reads.append(path)
+            if len(reads) > 2:
+                raise TimeoutError('a read with no search work')
+        return transport(method, service_name, path, tenant, body)
+
+    env.world.ports.transport = two_reads_only
+    env.world.ports.propose_evolution = lambda *_: {'status': 'proposed'}
+    env.world.ports.publication_state = lambda _: {'published': {'2': {'status': 'dispatched', 'pool_version': 2}}}
+    env.world.ports.publish_pool = lambda _, version: published.append(version) or {'status': 'dispatched'}
+    persona = env.discovery.PERSONA
+    out = env.world.cycle.run(persona, {'pool': env.world.current(persona['persona_id'], persona['tenant_id']),
+                                        'pool_health': {'demand_reasons': []}, 'unavailable': []}, 'pk1')
+    assert out['status'] == 'completed', out
+    assert len(reads) == 2 and published == [2] and env.launches == []
+
+
+def test_a_new_demand_is_searched_when_the_read_after_it_gets_no_answer(tmp_path, monkeypatch, configured_owners):
+    env = _ordered_cycle(tmp_path, monkeypatch, queued=False)
+    reads, transport = [], env.world.ports.transport
+
+    def lose_second_read(method, service_name, path, tenant, body=None):
+        if path.endswith('/persona-demands/reconcile'):
+            reads.append(path)
+            if len(reads) == 2:
+                raise TimeoutError('no answer')
+        return transport(method, service_name, path, tenant, body)
+
+    env.world.ports.transport = lose_second_read
+    out = env.run()
+    assert (out['status'], out['step']) == ('failed', 'discover'), out
+    row, = env.service.research_demand_store.list(env.discovery.TENANT)
+    assert env.launches == [row['demand_id']]
