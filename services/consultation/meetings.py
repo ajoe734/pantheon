@@ -7011,10 +7011,11 @@ def get_meeting_detail_view(
                    for a in current_actions + prior_actions):
                 receipt = None
         detail["in_round_actions"] = [receipt] if receipt else []
-    from .meeting_outputs import read_action_status
     for action in current_actions + prior_actions + ([receipt] if receipt else []):
         if not isinstance(action, dict) or not action.get("ticket_id"):
             continue
+        from .meeting_outputs import read_action_status
+
         live = read_action_status(tenant_id, str(action["ticket_id"]))
         if action is receipt:
             receipt.pop("last_failed_chair_review", None)

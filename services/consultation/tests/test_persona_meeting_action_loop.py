@@ -17,7 +17,6 @@ import urllib.parse
 import pytest
 
 from services.consultation import meeting_outputs as mo
-from services.consultation.tests.test_persona_meetings import stack  # noqa: F401
 from services.research.tests.test_meeting_action_tickets import (  # noqa: F401  (world is a pytest fixture)
     URL, advance, assignment, command, create, headers, note, world, legacy_internal_request,
 )
@@ -4066,13 +4065,21 @@ def test_closed_round_original_joins_next_meeting_without_redispatch(world, tmp_
     assert not summary["submitted"] and not summary["accepted"]
 
 
-def test_new_round_ticket_returned_before_close_preserves_executor_snapshot(world, monkeypatch, request):
+@pytest.fixture
+def round_stack(tmp_path, monkeypatch, request):
+    # Let pytest collect the other module with its own isolated adapter imports.
+    from services.consultation.tests import test_persona_meetings as cases
+
+    monkeypatch.setattr(cases, "TENANT", TENANT)
+    yield from cases.stack.__wrapped__(tmp_path, monkeypatch, request)
+
+
+def test_new_round_ticket_returned_before_close_preserves_executor_snapshot(world, monkeypatch, round_stack):
     from dataclasses import replace
     from services.consultation import workflow_executor
     from services.consultation.tests import test_persona_meetings as cases
 
-    monkeypatch.setattr(cases, "TENANT", TENANT)
-    ctx = request.getfixturevalue("stack")
+    ctx = round_stack
     transport, calls = _bridge(world[1])
     send = mo._action_request
 
