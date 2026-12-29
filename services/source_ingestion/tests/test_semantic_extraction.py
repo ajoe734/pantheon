@@ -691,6 +691,7 @@ class TestSemanticExtractionClientBoundedFailures:
         clock = _FakeClock()
         monkeypatch.setattr(client_module, "time", clock)
         trickled: list[int] = []
+        handler_done = threading.Event()
 
         class TrickleErrorHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -701,6 +702,7 @@ class TestSemanticExtractionClientBoundedFailures:
                 self.send_header("Content-Length", "20")
                 self.end_headers()
                 trickled.append(_trickle_in_lockstep(self, clock, 20))
+                handler_done.set()
 
             def log_message(self, format, *args):
                 pass
@@ -719,7 +721,9 @@ class TestSemanticExtractionClientBoundedFailures:
         finally:
             server.shutdown()
             t.join()
-            server.server_close()  # joins the handler thread, so ``trickled`` is complete
+            server.server_close()
+        # ThreadingHTTPServer does not join its daemon request handlers on close.
+        assert handler_done.wait(timeout=10), "trickle handler did not record the byte count"
         assert trickled and trickled[0] < 20, trickled
 
     def test_provider_remaining_timeout_and_deadline_enforcement(self, monkeypatch):

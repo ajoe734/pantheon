@@ -4090,11 +4090,12 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     assert expanded.json()["reason"] == "invalid_governed_mcp_server"
     assert expanded.json()["server_id"] == "pantheon-market-data-mcp"
     assert expanded.json()["shape"] == "broker_refs"
+    assert expanded.json()["broker_ref_issues"] == {"broker_token": "mismatch"}
     assert "RuntimeError" not in expanded.text
     assert "fixture-secret-value" not in expanded.text
     assert probe(expanded)["failures"] == [
         "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server"
-        ":pantheon-market-data-mcp:broker_refs"
+        ":pantheon-market-data-mcp:broker_refs:broker_token=mismatch"
     ]
 
     # Foreign server colliding on 30-char prefix -> 503 with ambiguous_governed_mcp_prefix.
@@ -4189,20 +4190,134 @@ def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monke
     url = "/api/openclaw-adapter/agents/mcp/governed-servers"
     response = client.get(url, headers={"X-Pantheon-Service-Token": "svc-token"})
     assert response.status_code == 503
-    assert response.json() == {
+    expected_payload = {
         "status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
         "reason": "invalid_governed_mcp_server", "server_id": sid, "shape": shape,
         "message": "Governed MCP registration unavailable",
     }
+    expected_ref_suffix = ""
+    if shape == "broker_refs":
+        expected_issues = sync.governed_mcp_broker_ref_issues(servers[sid]["env"])
+        expected_payload["broker_ref_issues"] = expected_issues
+        expected_ref_suffix = ":" + ",".join(
+            f"{field}={expected_issues[field]}"
+            for field, _ in sync.GOVERNED_MCP_BROKER_REF_FIELDS
+            if field in expected_issues
+        )
+    assert response.json() == expected_payload
 
     def get(_):
         raise HTTPError(url, 503, "private", {}, BytesIO(response.content))
 
     assert verify_mcp_registration(get)["failures"] == [
         "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:"
-        f"invalid_governed_mcp_server:{sid}:{shape}"
+        f"invalid_governed_mcp_server:{sid}:{shape}{expected_ref_suffix}"
     ]
     assert path.read_bytes() == before
+
+
+@_pytest_chain.mark.parametrize("sid", (
+    "pantheon-market-data-mcp",
+    "pantheon-research-worker-gateway-mcp",
+    "pantheon-research-authority-mcp",
+))
+@_pytest_chain.mark.parametrize("case_name,patch_env,expected_issues", [
+    ("url_missing", lambda env: {k: v for k, v in env.items() if k != "PERSONA_TOOL_BROKER_URL_SECRET"}, {"broker_url": "missing"}),
+    ("token_redacted", lambda env: {**env, "PERSONA_TOOL_BROKER_TOKEN": "__OPENCLAW_REDACTED__"}, {"broker_token": "redacted"}),
+    ("both_redacted", lambda env: {**env, "PERSONA_TOOL_BROKER_URL_SECRET": "__OPENCLAW_REDACTED__", "PERSONA_TOOL_BROKER_TOKEN": "__OPENCLAW_REDACTED__"}, {"broker_url": "redacted", "broker_token": "redacted"}),
+    ("mixed_missing_and_mismatch", lambda env: {**{k: v for k, v in env.items() if k != "PERSONA_TOOL_BROKER_URL_SECRET"}, "PERSONA_TOOL_BROKER_TOKEN": "private-literal"}, {"broker_url": "missing", "broker_token": "mismatch"}),
+])
+def test_governed_mcp_get_reports_broker_ref_issues_for_all_servers(
+    tmp_path, monkeypatch, sid, case_name, patch_env, expected_issues,
+):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from fastapi.testclient import TestClient
+    from acceptance.persona_mcp_registration_check import verify_mcp_registration
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import ON
+
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    servers = {key: sync.build_governed_mcp_server_entry(key, env) for key in sync.GOVERNED_MCP_SERVERS}
+    servers[sid] = {**servers[sid], "env": patch_env(servers[sid]["env"])}
+    path = tmp_path / "openclaw.json"
+    path.write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": servers}}))
+    before = path.read_bytes()
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    client = TestClient(adapter_main.app)
+    url = "/api/openclaw-adapter/agents/mcp/governed-servers"
+    response = client.get(url, headers={"X-Pantheon-Service-Token": "svc-token"})
+    assert response.status_code == 503
+    assert response.json()["broker_ref_issues"] == expected_issues
+    assert "private" not in response.text.lower()
+    assert "__OPENCLAW_REDACTED__" not in response.text
+    assert path.read_bytes() == before
+    suffix = ",".join(
+        f"{field}={expected_issues[field]}"
+        for field, _ in sync.GOVERNED_MCP_BROKER_REF_FIELDS
+        if field in expected_issues
+    )
+    def get(_):
+        raise HTTPError(url, 503, "private", {}, BytesIO(response.content))
+    assert verify_mcp_registration(get)["failures"] == [
+        f"gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server:{sid}:broker_refs:{suffix}"
+    ]
+
+
+def test_governed_mcp_get_filters_untrusted_broker_ref_issues_on_exception(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import ON
+
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    servers = {key: sync.build_governed_mcp_server_entry(key, env) for key in sync.GOVERNED_MCP_SERVERS}
+    (tmp_path / "openclaw.json").write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": servers}}))
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+    err = sync.GovernedMcpShapeError("pantheon-market-data-mcp", "broker_refs")
+    err.broker_ref_issues = {"broker_url": "redacted", "broker_token": "private-state", "private_field": "missing"}
+    client = TestClient(adapter_main.app)
+    with patch.object(adapter_main, "checked_mcp_servers", side_effect=err):
+        response = client.get("/api/openclaw-adapter/agents/mcp/governed-servers", headers={"X-Pantheon-Service-Token": "svc-token"})
+    assert response.status_code == 503
+    assert response.json()["broker_ref_issues"] == {"broker_url": "redacted"}
+    assert "private" not in response.text.lower()
+
+
+def test_governed_mcp_get_reports_flags_only_legacy_as_missing_refs_in_probe(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from acceptance.persona_mcp_registration_check import verify_mcp_registration
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import ON
+
+    env = {**ON, "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    servers = {key: sync.build_governed_mcp_server_entry(key, env) for key in sync.GOVERNED_MCP_SERVERS}
+    worker = "pantheon-research-worker-gateway-mcp"
+    servers[worker] = {
+        **servers[worker],
+        "env": {k: v for k, v in servers[worker]["env"].items() if k not in sync.MCP_BROKER_REFS},
+    }
+    path = tmp_path / "openclaw.json"
+    path.write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": servers}}))
+    before = path.read_bytes()
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    client = TestClient(adapter_main.app)
+    response = client.get("/api/openclaw-adapter/agents/mcp/governed-servers", headers={"X-Pantheon-Service-Token": "svc-token"})
+    assert response.status_code == 200
+    assert path.read_bytes() == before
+    report = verify_mcp_registration(lambda _: response.json())
+    assert not report["passed"]
+    assert report["failures"] == [f"{worker}:invalid_broker_refs:broker_url=missing,broker_token=missing"]
 
 
 def test_governed_mcp_runner_upgrades_legacy_worker_once(tmp_path, monkeypatch):

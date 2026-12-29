@@ -12,6 +12,7 @@ A clean check with no grant-bound revision still skips the P1-B grant verdict.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
@@ -305,3 +306,392 @@ def verify_profile_revision_readback(
             failures.extend(f"{tool}:{reason}" for reason in check["reasons"])
     report["passed"] = not failures
     return report
+
+
+# Mirrors scripts/dev_acceptance_stage.DETAIL_LIMIT without widening global clipping.
+PROFILE_REVISION_DETAIL_LIMIT = 2000
+PROFILE_REVISION_SUMMARY_BUDGET = 1900
+PROFILE_FAILURE_EXACT_CODES = frozenset({
+    "tenant_and_persona_required",
+    "tool_profile_scope_mismatch",
+    "active_revision_missing_from_lineage",
+    "active_revision_not_effective",
+    "active_revision_missing_tool_search_mode",
+    "action_capability_scope_mismatch",
+    "action_capability_revision_mismatch",
+    "gateway_profile_missing",
+    "gateway_profile_scope_mismatch",
+    "gateway_profile_revision_mismatch",
+    "gateway_missing_tool_search_mode",
+    "decision_revision_not_found",
+    "governance_decision_id_mismatch",
+    "governance_tenant_mismatch",
+    "governance_persona_mismatch",
+    "governance_target_type_mismatch",
+    "governance_target_id_mismatch",
+    "governance_digest_mismatch",
+    "revoked_grant_still_in_effective_tools",
+    "revoked_grant_still_in_gateway_allow",
+    "approved_grant_missing_from_effective_tools",
+    "approved_grant_missing_from_gateway_allow",
+    "effective_revision_without_approved_governance_decision",
+    "request_decision_binding_mismatch",
+    "request_governance_digest_mismatch",
+})
+PROFILE_FAILURE_PREFIX_CODES = frozenset({
+    "persona_tool_profile_read_failed",
+    "action_capability_read_failed",
+    "gateway_profile_read_failed",
+    "governance_readback_failed",
+    "request_readback_failed",
+    "active_revision_missing_v3_tools",
+    "daily_cycle_missing_v3_tools",
+    "gateway_missing_v3_tools",
+})
+MCP_GENERAL_REASON_CODES = frozenset({
+    "governance_grant_missing",
+    "broker_contract_unavailable",
+    "connector_unavailable",
+    "owner_not_executable",
+    "tool_not_offered",
+})
+MCP_REASON_LAYERS = ("governance", "revision", "daily", "gateway", "snapshot", "approved_delta")
+MCP_LAYER_SHORT_CODES: dict[str, str] = {
+    "governance": "g",
+    "revision": "r",
+    "daily": "d",
+    "gateway": "w",
+    "snapshot": "s",
+    "approved_delta": "a",
+}
+MCP_SHORT_CODE_LAYERS: dict[str, str] = {
+    short: layer for layer, short in MCP_LAYER_SHORT_CODES.items()
+}
+MCP_LAYER_REASON_CODES = frozenset({
+    "grant_missing",
+    "grant_binding_mismatch",
+    "server_identity_mismatch",
+    "tool_version_mismatch",
+    "schema_digest_mismatch",
+    "data_entitlement_denied",
+    "data_classes_mismatch",
+    "read_write_behavior_mismatch",
+    "capability_expired",
+    "expiry_unverified",
+})
+PROFILE_SKIP_REASONS = frozenset({
+    "no_grant_bound_revision",
+    "no_applicable_persona_evidence",
+    "probe_env_incomplete",
+})
+
+
+def _classify_profile_failure(raw: Any) -> str:
+    if isinstance(raw, str):
+        if raw in PROFILE_FAILURE_EXACT_CODES:
+            return raw
+        prefix, sep, _ = raw.partition(":")
+        if sep and prefix in PROFILE_FAILURE_PREFIX_CODES:
+            return prefix
+    return "unknown_profile_failure"
+
+
+def _classify_skip_reason(raw: Any) -> str:
+    return raw if isinstance(raw, str) and raw in PROFILE_SKIP_REASONS else "unknown_skip_reason"
+
+
+def _classify_mcp_reasons(mcp_tools: Any) -> tuple[dict[str, str], list[str]]:
+    layer_codes: dict[str, set[str]] = {}
+    general_codes: set[str] = set()
+    for check in _mapping(mcp_tools).values():
+        if not isinstance(check, Mapping):
+            continue
+        reasons = check.get("reasons")
+        if not isinstance(reasons, list):
+            continue
+        for reason in reasons:
+            if not isinstance(reason, str):
+                general_codes.add("unknown_mcp_reason")
+                continue
+            if reason in MCP_GENERAL_REASON_CODES:
+                general_codes.add(reason)
+                continue
+            layer, sep, code = reason.partition(":")
+            if sep and layer in MCP_REASON_LAYERS and code in MCP_LAYER_REASON_CODES:
+                layer_codes.setdefault(code, set()).add(layer)
+            elif sep and layer in MCP_REASON_LAYERS:
+                layer_codes.setdefault("unknown_mcp_reason", set()).add(layer)
+            else:
+                general_codes.add("unknown_mcp_reason")
+    compact_mcp = {
+        code: "".join(MCP_LAYER_SHORT_CODES[layer] for layer in MCP_REASON_LAYERS if layer in layers)
+        for code, layers in sorted(layer_codes.items())
+    }
+    return compact_mcp, sorted(general_codes)
+
+
+def _summary_size(summary: Mapping[str, Any]) -> int:
+    return len(json.dumps({"summary": summary}, sort_keys=True, separators=(",", ":")))
+
+
+def _persona_size(row: Mapping[str, Any]) -> int:
+    return len(json.dumps(row, sort_keys=True, separators=(",", ":")))
+
+
+def _count_persona_reasons(row: Mapping[str, Any]) -> int:
+    total = len(row["profile"]) if isinstance(row.get("profile"), list) else 0
+    total += len(row["mcp_general"]) if isinstance(row.get("mcp_general"), list) else 0
+    mcp = row.get("mcp")
+    if isinstance(mcp, Mapping):
+        total += sum(len(v) for v in mcp.values() if isinstance(v, str))
+    return total
+
+
+def _redundant_mcp_codes(mcp: Mapping[str, str]) -> list[str]:
+    if len(mcp) <= 1:
+        return []
+    layer_counts: dict[str, int] = {}
+    for letters in mcp.values():
+        for ch in letters:
+            layer_counts[ch] = layer_counts.get(ch, 0) + 1
+    return [
+        code for code, letters in mcp.items()
+        if all(layer_counts.get(ch, 0) > 1 for ch in letters)
+    ]
+
+
+def _clone_persona_summary(entry: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    if "profile" in out:
+        out["profile"] = list(out["profile"])
+    if "mcp" in out:
+        out["mcp"] = dict(out["mcp"])
+    if "mcp_general" in out:
+        out["mcp_general"] = list(out["mcp_general"])
+    return out
+
+
+def _build_summary_payload(
+    *,
+    base: Mapping[str, Any],
+    personas: list[dict[str, Any]],
+    incomplete: bool,
+    omitted_personas: int,
+    omitted_reasons: int,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {**base, "incomplete": incomplete, "personas": personas}
+    if any("mcp" in row for row in personas):
+        out["layers"] = dict(MCP_SHORT_CODE_LAYERS)
+    if incomplete:
+        out["omitted_personas"] = omitted_personas
+        if omitted_reasons > 0:
+            out["omitted_reasons"] = omitted_reasons
+    return out
+
+
+def _trim_fair_step(working: list[dict[str, Any]], trimmed_by_i: dict[int, int]) -> bool:
+    """Execute one fair trim step across personas, protecting pre-MCP profile causes."""
+    # Phase 1: redundant MCP layer codes (zero layer loss).
+    phase1 = [
+        row for row in working
+        if row.get("status") == "failed" and _redundant_mcp_codes(row.get("mcp") or {})
+    ]
+    if phase1:
+        target = max(phase1, key=lambda r: (len(r["mcp"]), _persona_size(r), r["i"]))
+        mcp = target["mcp"]
+        code = min(_redundant_mcp_codes(mcp), key=lambda c: (len(mcp[c]), -len(c), c))
+        trimmed_by_i[target["i"]] += len(mcp.pop(code))
+        return True
+
+    # Phase 2: extra mcp_general codes (keep >= 1).
+    phase2 = [
+        row for row in working
+        if isinstance(row.get("mcp_general"), list) and len(row["mcp_general"]) > 1
+    ]
+    if phase2:
+        target = max(phase2, key=lambda r: (len(r["mcp_general"]), _persona_size(r), r["i"]))
+        code = max(target["mcp_general"], key=lambda c: (len(c), c))
+        target["mcp_general"].remove(code)
+        trimmed_by_i[target["i"]] += 1
+        return True
+
+    # Phase 3: extra pre-MCP profile codes (keep >= 1; strictly after Phases 1 & 2).
+    phase3 = [
+        row for row in working
+        if isinstance(row.get("profile"), list) and len(row["profile"]) > 1
+    ]
+    if phase3:
+        target = max(phase3, key=lambda r: (len(r["profile"]), _persona_size(r), r["i"]))
+        code = max(target["profile"], key=lambda c: (len(c), c))
+        target["profile"].remove(code)
+        trimmed_by_i[target["i"]] += 1
+        return True
+
+    # Phase 4: drop non-failing personas (passed first, then skipped).
+    for status in ("passed", "skipped"):
+        candidates = [row for row in working if row.get("status") == status]
+        if candidates:
+            victim = max(candidates, key=lambda r: r["i"])
+            working.remove(victim)
+            return True
+
+    # Phase 5a: last-resort non-redundant MCP codes (keep >= 1 MCP code per persona).
+    phase5a = [
+        row for row in working
+        if isinstance(row.get("mcp"), dict) and len(row["mcp"]) > 1
+    ]
+    if phase5a:
+        target = max(phase5a, key=lambda r: (len(r["mcp"]), _persona_size(r), r["i"]))
+        mcp = target["mcp"]
+        code = min(mcp, key=lambda c: (len(mcp[c]), -len(c), c))
+        trimmed_by_i[target["i"]] += len(mcp.pop(code))
+        return True
+
+    # Phase 5b: drop excess personas before emptying the last reasons on kept ones.
+    if len(working) > 1:
+        victim = max(working, key=lambda r: r["i"])
+        working.remove(victim)
+        if victim.get("status") == "failed":
+            trimmed_by_i[victim["i"]] += _count_persona_reasons(victim)
+        return True
+
+    # Phase 5c: single remaining persona — empty MCP before profile.
+    if working:
+        only = working[0]
+        if "mcp_general" in only:
+            trimmed_by_i[only["i"]] += len(only.pop("mcp_general"))
+            return True
+        if "mcp" in only:
+            trimmed_by_i[only["i"]] += sum(len(v) for v in only.pop("mcp").values())
+            return True
+        # Phase 5d: empty profile LAST.
+        if "profile" in only:
+            trimmed_by_i[only["i"]] += len(only.pop("profile"))
+            return True
+        # Phase 5e: drop final empty persona entry.
+        victim = working.pop()
+        if victim.get("status") == "failed":
+            trimmed_by_i[victim["i"]] += _count_persona_reasons(victim)
+        return True
+    return False
+
+
+def build_profile_revision_summary(
+    report: Mapping[str, Any],
+    *,
+    max_chars: int = PROFILE_REVISION_SUMMARY_BUDGET,
+) -> dict[str, Any]:
+    """Build a bounded, allowlist-only summary safe to keep in the clipped report tail."""
+    raw_reports = report.get("reports")
+    reports = [r for r in raw_reports if isinstance(r, Mapping)] if isinstance(raw_reports, list) else []
+    full_personas: list[dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    skipped = 0
+    profile_failed = 0
+    mcp_failed = 0
+    for idx, item in enumerate(reports):
+        if item.get("not_applicable"):
+            skipped += 1
+            full_personas.append({
+                "i": idx,
+                "status": "skipped",
+                "skip_reason": _classify_skip_reason(item.get("reason")),
+            })
+            continue
+        if item.get("passed") is True:
+            passed += 1
+            full_personas.append({"i": idx, "status": "passed"})
+            continue
+        failed += 1
+        mcp_tools = _mapping(item.get("mcp_tools"))
+        mcp_failure_strings = {
+            f"{tool}:{reason}"
+            for tool, check in mcp_tools.items()
+            if isinstance(check, Mapping)
+            for reason in (check.get("reasons") if isinstance(check.get("reasons"), list) else [])
+            if isinstance(reason, str)
+        }
+        raw_failures = item.get("failures") if isinstance(item.get("failures"), list) else []
+        profile_codes = sorted({
+            _classify_profile_failure(f)
+            for f in raw_failures
+            if not (isinstance(f, str) and f in mcp_failure_strings)
+        })
+        mcp_summary, mcp_general = _classify_mcp_reasons(mcp_tools)
+        profile_ok = item.get("profile_readback_passed") is True
+        if not profile_ok or profile_codes:
+            profile_failed += 1
+        if mcp_summary or mcp_general:
+            mcp_failed += 1
+        entry: dict[str, Any] = {
+            "i": idx,
+            "status": "failed",
+            "profile_readback_passed": profile_ok,
+        }
+        if profile_codes:
+            entry["profile"] = profile_codes
+        if mcp_summary:
+            entry["mcp"] = mcp_summary
+        if mcp_general:
+            entry["mcp_general"] = mcp_general
+        full_personas.append(entry)
+
+    overall_status = (
+        "skipped" if report.get("status") == "skipped"
+        else ("passed" if report.get("passed") is True else "failed")
+    )
+    base: dict[str, Any] = {
+        "cohort": len(reports),
+        "applicable": passed + failed,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "profile_failed": profile_failed,
+        "mcp_failed": mcp_failed,
+        "status": overall_status,
+        "detail_truncated": False,
+    }
+    if overall_status == "skipped":
+        base["skip_reason"] = _classify_skip_reason(report.get("reason"))
+    summary = _build_summary_payload(
+        base=base,
+        personas=full_personas,
+        incomplete=False,
+        omitted_personas=0,
+        omitted_reasons=0,
+    )
+    if _summary_size(summary) <= max_chars:
+        return summary
+
+    working = [_clone_persona_summary(row) for row in full_personas]
+    trimmed_by_i: dict[int, int] = {row["i"]: 0 for row in working}
+    while True:
+        current = _build_summary_payload(
+            base=base,
+            personas=working,
+            incomplete=True,
+            omitted_personas=len(full_personas) - len(working),
+            omitted_reasons=sum(trimmed_by_i.values()),
+        )
+        if _summary_size(current) <= max_chars:
+            return current
+        if not _trim_fair_step(working, trimmed_by_i):
+            return current
+
+
+def format_profile_revision_output(
+    report: Mapping[str, Any],
+    *,
+    detail_limit: int = PROFILE_REVISION_DETAIL_LIMIT,
+    summary_budget: int = PROFILE_REVISION_SUMMARY_BUDGET,
+) -> str:
+    """Serialize one JSON report with a bounded allowlist summary sorted to the tail."""
+    effective_budget = min(summary_budget, max(0, detail_limit - 2))
+    summary = build_profile_revision_summary(report, max_chars=effective_budget)
+    payload = {**report, "summary": summary}
+    rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    if len(rendered) > detail_limit:
+        summary["detail_truncated"] = True
+        rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return rendered

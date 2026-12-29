@@ -5990,22 +5990,48 @@ def _integrate_candidate_body(
             dispatch_error: str | None = None
             incompatible_head_error: str | None = None
             dispatched = False
+            already_running: str | None = None
             if execute:
                 try:
-                    dispatched = github_review_bridge._dispatch_branch_ci_workflow(
+                    outcome = github_review_bridge.dispatch_branch_ci_if_needed(
                         json_runner,
                         repository=repo_slug,
                         binding=binding,
-                        required=True,
                         prechecked_state=dispatch_state,
                         # Only this caller has classified the earlier run and
                         # applied the cooldown and attempt budget.
                         recover=True,
                     )
-                except github_review_bridge.IncompatibleBranchCiWorkflowError as exc:
-                    incompatible_head_error = str(exc)
                 except Exception as exc:
                     dispatch_error = str(exc)
+                else:
+                    if outcome.status == "dispatched_now":
+                        dispatched = True
+                    elif outcome.status == "dispatched":
+                        already_running = outcome.detail
+                    elif (
+                        outcome.status
+                        == github_review_bridge.FULL_CI_OUTCOME_INCOMPATIBLE_HEAD
+                    ):
+                        incompatible_head_error = outcome.detail
+                    elif outcome.status != "unsupported":
+                        dispatch_error = outcome.detail
+            if already_running:
+                detail = (
+                    f"PR #{number} checks are {checks.state}; not merging. "
+                    f"{context_note}; not re-dispatching full Branch CI for "
+                    f"{decision.head_oid[:12]}: {already_running}; waiting."
+                )
+                detail += ignored_diagnostic_note(checks)
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    detail,
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
             if incompatible_head_error:
                 if observation_cache is not None:
                     observation_cache.evict_task(candidate)

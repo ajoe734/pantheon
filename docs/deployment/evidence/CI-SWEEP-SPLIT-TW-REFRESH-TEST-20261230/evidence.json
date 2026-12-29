@@ -1,0 +1,77 @@
+{
+  "task_id": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "evidence_class": "functional",
+  "base_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
+  "implementation_commit": "f563c82f184a827e809931a4952522a04e0ee36f",
+  "register": {
+    "class": "RC1 WP1.4 Required check that fails under CI load",
+    "instance": "2026-12-29 Test sweep exceeded 600 seconds on scripts/test_dev_tw_market_refresh.py",
+    "reported_in_task_brief": [
+      {"pr": 9479, "runs": [52556345649, 52566582517]},
+      {"pr": 9499, "job": 162619806434},
+      {"pr": 9502, "run": 52562356684, "attempts": [1, 2]}
+    ],
+    "follow_up": "Coordinator to register this instance and redirect timeout-only waits on #9453 to this task. Keep functional dependencies on #9453."
+  },
+  "sweep": {
+    "path": "scripts/test_dev_tw_market_refresh.py",
+    "unchanged_test_blob": "e4c03dd64b6f54b6c3c4d38327c0036cea651881",
+    "shard": 1,
+    "collection": "pytest -q --collect-only --color=no, unique node IDs checked against the reported total, then nodes[i::3] for i in range(3)",
+    "base_collected": 297,
+    "base_parts": [99, 99, 99],
+    "failure_policy": "Any collection error, incomplete or duplicate list, empty part, nonzero part exit (including exit 5), or timeout fails the single file result. All three processes use the original 600 second timeout.",
+    "isolation": "Both versions use test-local paths for mutable fixtures and ephemeral ports for mock HTTP servers. #9453 adds process-local code and bytecode caches and per-test stub teardown. No ordering dependency found.",
+    "parity": "Compared sweep_files, every shard membership and plan_batches against the base module using the same checkout. All 1007 files matched, including the original solo batch.",
+    "files_per_shard": [352, 335, 320],
+    "batches_per_shard": [78, 77, 81]
+  },
+  "local_validation": [
+    {"command": "python -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py", "passed": 38},
+    {"command": "python -m pytest -p no:cacheprovider -q scripts/test_branch_ci_gate_selection.py::CiTestInventoryBatchingParityTests", "passed": 4},
+    {"command": "python scripts/ci_test_inventory.py check", "exit": 0},
+    {"command": "python scripts/check_test_wall_clock.py check", "exit": 0, "note": "Initial 60 second local batch expired (124). Fresh 240 second batch passed."}
+  ],
+  "offline_pr_9453": {
+    "head": "b1d0a26060d20d9fb0ba2fb6007ef732952349a3",
+    "test_blob": "fa2c5b1b05a63cdcdfa262cc6334b685beae54b6",
+    "method": "Exported the PR head with git archive and provisioned a separate interpreter. Collected the file and ran each stride in a concurrent python -m pytest -q -p no:cacheprovider -rfE --tb=short invocation with a 600 second timeout. Verified _collect_parts from the implementation returned exactly those same three lists in order.",
+    "node_ids_sha256_lf_joined": "b300c687b2f26d34884f4dc48dc7c3a7e2024e550cfadcc514b141a63cf0a12c",
+    "collected": 490,
+    "unique_executed": 490,
+    "parts": [
+      {"part": 1, "passed": 164, "exit": 0, "seconds": 224.3},
+      {"part": 2, "passed": 163, "exit": 0, "seconds": 263.1},
+      {"part": 3, "passed": 163, "exit": 0, "seconds": 224.4}
+    ]
+  },
+  "local_run_shard": {
+    "command": "python scripts/ci_test_inventory.py run-shard --shard 1 --of 3 --jobs 4 --batch-size 10 --timeout 600 --files-from <file containing just the refresh path> --results <temporary JSON>",
+    "result_rows": 1,
+    "passed_per_part": [99, 99, 99],
+    "part_seconds": [338.1, 395.7, 391.6],
+    "wall_seconds": 398,
+    "exit": 0
+  },
+  "full_ci_verification": {
+    "pr": 9506,
+    "measured_head_sha": "fb00505d142c1bff56f2163eab5e5c03b2efe734",
+    "inventory_blob": "1798da9207be563ffc6a1c1ebed33cbaf3a673cb",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/52576630223",
+    "attempt_1_test_sweep": [
+      {"shard": 0, "job": 162684268515, "files_passed": 352, "failed": 0, "wall_seconds": 496},
+      {"shard": 1, "job": 162684268379, "files_passed": 335, "failed": 0, "wall_seconds": 569},
+      {"shard": 2, "job": 162684268362, "files_passed": 320, "failed": 0, "wall_seconds": 817}
+    ],
+    "refresh_passed_per_part": [99, 99, 99],
+    "refresh_part_seconds": [121.6, 160.1, 147.2],
+    "slowest_seconds": 160.1,
+    "target_under_seconds": 400,
+    "residual_finding": "Service suites (misc) job 162684268169 hit execution's 810s limit in services/execution/lean_runtime/test_paper_signal_producer.py. The failed jobs were rerun on the same head. Job 162713321387 passed and attempt 2 concluded success. No change to execution tests or deadlines.",
+    "base_refresh": "Merged dev 44893e242c8d6c12f4efdc8f917957ab6142597f after #9499. Verified identical sweep code, inventory tests, refresh test and workflow blobs. Repeated the 42 focused tests and both guards successfully. The recorded CI run covers the measured head. The refreshed review head requires its own Branch CI Gate."
+  },
+  "runtime_budget": "Per full sweep, one collection and three pytest runs replace one pytest run on shard 1. The four-worker cap, workflows, runners, existing result file option and cleanup are unchanged. Node lists stay in memory. No new persistent writer or hosted job. Hosted count, bytes and daily growth are zero.",
+  "manifest_sync_required": false
+}

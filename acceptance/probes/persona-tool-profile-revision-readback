@@ -8,7 +8,6 @@ persona's effective tools or the Gateway agent profile, when the Gateway lacks t
 or when a revoked grant is still effective. Skips (77) only when a persona has no grant-bound
 revision to verify, or when a required input is absent; it never passes on missing evidence.
 """
-import json
 import sys
 
 from acceptance.persona_tool_probe_support import (
@@ -20,13 +19,16 @@ from acceptance.persona_tool_probe_support import (
     run_per_persona,
     skip_report,
 )
-from acceptance.persona_tool_profile_revision_check import verify_profile_revision_readback
+from acceptance.persona_tool_profile_revision_check import (
+    format_profile_revision_output,
+    verify_profile_revision_readback,
+)
 
 
 def main():
     cfg = resolve_probe_env()
     if cfg["missing"]:
-        print(json.dumps(skip_report("persona-tool-profile-revision-readback", cfg["missing"]), indent=2, sort_keys=True))
+        print(format_profile_revision_output(skip_report("persona-tool-profile-revision-readback", cfg["missing"])))
         return SKIP_EXIT
     persona_get, gov_get, gateway_get = persona_getter(cfg), governance_getter(cfg), adapter_getter(cfg)
     code, report = run_per_persona(
@@ -34,7 +36,7 @@ def main():
         lambda pid: verify_profile_revision_readback(
             persona_get=persona_get, governance_get=gov_get, tenant_id=cfg["tenant_id"],
             persona_id=pid, decision_id=cfg["decision_id"], gateway_get=gateway_get))
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(format_profile_revision_output(report))
     return code
 
 

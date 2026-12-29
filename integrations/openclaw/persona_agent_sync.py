@@ -1769,19 +1769,65 @@ def build_governed_mcp_server_entry(server_id: str, env: Optional[Mapping[str, s
 
 
 # Fixed mismatch categories: safe to report because they never carry registered content.
+OPENCLAW_REDACTED_VALUE = "__OPENCLAW_REDACTED__"
+GOVERNED_MCP_BROKER_REF_FIELDS: tuple[tuple[str, str], ...] = (
+    ("broker_url", "PERSONA_TOOL_BROKER_URL_SECRET"),
+    ("broker_token", "PERSONA_TOOL_BROKER_TOKEN"),
+)
+GOVERNED_MCP_BROKER_REF_STATES: tuple[str, ...] = ("missing", "redacted", "mismatch")
+_GOVERNED_MCP_BROKER_REF_FIELD_CODES = frozenset(field for field, _ in GOVERNED_MCP_BROKER_REF_FIELDS)
 GOVERNED_MCP_SHAPES = (
     "entry_not_object", "command", "args", "entry_keys",
     "env_not_object", "broker_refs", "env_keys", "env_flag_values",
 )
 
 
+def governed_mcp_broker_ref_issues(env: Any, *, require_both: bool = False) -> Dict[str, str]:
+    """Value-free classification of broker reference fields without inferring provenance.
+
+    When ``require_both`` is False, an env containing neither reference key returns ``{}``
+    so the trusted flags-only legacy shape stays reconcilable.
+    """
+    if not isinstance(env, Mapping):
+        return {}
+    if not require_both and not (set(env) & MCP_BROKER_REFS.keys()):
+        return {}
+    issues: Dict[str, str] = {}
+    for field_code, env_key in GOVERNED_MCP_BROKER_REF_FIELDS:
+        if env_key not in env:
+            issues[field_code] = "missing"
+        elif env[env_key] == MCP_BROKER_REFS[env_key]:
+            continue
+        elif env[env_key] == OPENCLAW_REDACTED_VALUE:
+            issues[field_code] = "redacted"
+        else:
+            issues[field_code] = "mismatch"
+    return issues
+
+
 class GovernedMcpShapeError(RuntimeError):
     """A governed entry the reconciler must not overwrite, identified by fixed labels only."""
 
-    def __init__(self, server_id: str, shape: str) -> None:
+    def __init__(
+        self,
+        server_id: str,
+        shape: str,
+        *,
+        broker_ref_issues: Optional[Mapping[str, str]] = None,
+    ) -> None:
         super().__init__("invalid_governed_mcp_server")
         self.server_id = server_id
         self.shape = shape
+        if shape == "broker_refs" and isinstance(broker_ref_issues, Mapping):
+            self.broker_ref_issues: Dict[str, str] = {
+                field: state
+                for field, _ in GOVERNED_MCP_BROKER_REF_FIELDS
+                if isinstance((state := broker_ref_issues.get(field)), str)
+                and field in _GOVERNED_MCP_BROKER_REF_FIELD_CODES
+                and state in GOVERNED_MCP_BROKER_REF_STATES
+            }
+        else:
+            self.broker_ref_issues = {}
 
 
 def governed_mcp_shape_mismatches(server_id: str, entry: Any) -> List[str]:
@@ -1800,7 +1846,7 @@ def governed_mcp_shape_mismatches(server_id: str, entry: Any) -> List[str]:
     env = entry.get("env")
     if not isinstance(env, Mapping):
         return [*out, "env_not_object"]
-    if set(env) & MCP_BROKER_REFS.keys() and not MCP_BROKER_REFS.items() <= env.items():
+    if governed_mcp_broker_ref_issues(env):
         out.append("broker_refs")
     flags = set(env) - MCP_BROKER_REFS.keys()
     if flags - {*spec["activation_envs"], spec["owner_approval_env"]}:
@@ -1822,7 +1868,12 @@ def checked_mcp_servers(servers: Any) -> Dict[str, Any]:
             continue
         mismatches = governed_mcp_shape_mismatches(sid, entry)
         if mismatches:
-            raise GovernedMcpShapeError(sid, mismatches[0])
+            issues = (
+                governed_mcp_broker_ref_issues(entry.get("env"))
+                if mismatches[0] == "broker_refs"
+                else None
+            )
+            raise GovernedMcpShapeError(sid, mismatches[0], broker_ref_issues=issues)
     return servers
 
 

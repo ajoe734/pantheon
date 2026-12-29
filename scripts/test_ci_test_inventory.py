@@ -394,3 +394,91 @@ def test_heavy_solo_order_spreads_across_shards_and_schedules_first():
         [inv.HEAVY_SOLO_ORDER[4]],
         ["pkg/test_regular.py"],
     ]
+
+
+TW_REFRESH = "scripts/test_dev_tw_market_refresh.py"
+
+
+def test_refresh_split_runs_every_collected_node_once(tmp_path, monkeypatch):
+    # Exercise real pytest collection and selection, including spaces in IDs
+    # and a new test that leaves the three groups uneven.
+    source = """
+        import pytest
+
+        @pytest.mark.parametrize("value", range(6), ids=lambda v: f"case {v}")
+        def test_refresh(value):
+            assert value >= 0
+
+        def test_new():
+            pass
+    """
+    neighbors = ["scripts/test_a.py", "scripts/test_b.py"]
+    files = {path: "def test_ok(): pass" for path in neighbors}
+    files[TW_REFRESH] = textwrap.dedent(source)
+    root = make_repo(tmp_path, files, SWEEP_STEP)
+    assert inv.shard_of(TW_REFRESH, 3) == 1
+    assert inv.plan_batches(list(files)) == [[TW_REFRESH], neighbors]
+
+    collected = []
+    selections = []
+    real_pytest = inv._pytest
+
+    def observe(root, args, timeout):
+        assert timeout == 600
+        rc, out = real_pytest(root, args, timeout)
+        if "--collect-only" in args:
+            collected.extend(line for line in out.splitlines() if line.startswith(TW_REFRESH + "::"))
+        else:
+            selections.append(args)
+        return rc, out
+
+    monkeypatch.setattr(inv, "_pytest", observe)
+    results = tmp_path / "results.json"
+    assert inv.run_shard(1, 3, 2, 600, str(results), only=list(files), root=root) == 0
+    assert len(collected) == len(set(collected)) == 7
+    assert sorted(selections) == sorted(collected[i::3] for i in range(3))
+    rows = json.loads(results.read_text())
+    assert [r["file"] for r in rows] == sorted(files)
+    assert all(r["ok"] for r in rows)
+    assert all(r["batched"] for r in rows if r["file"] in neighbors)
+    refresh = next(r for r in rows if r["file"] == TW_REFRESH)
+    assert len(re.findall(r"part [123]: [\d.]+s \d+ passed", refresh["summary"])) == 3
+
+
+@pytest.mark.parametrize("index,rc", [(0, 1), (1, 5), (2, -9)])
+def test_refresh_any_failed_empty_or_timed_out_part_fails_file(tmp_path, monkeypatch, index, rc):
+    nodes = [f"{TW_REFRESH}::test_{i}" for i in range(3)]
+    calls = []
+
+    def fake_pytest(root, args, timeout):
+        assert timeout == 600
+        if "--collect-only" in args:
+            return 0, "\n".join(nodes + ["3 tests collected in 0.1s"])
+        calls.extend(args)
+        if args == [nodes[index]]:
+            return rc, {1: f"FAILED {nodes[index]} - boom", 5: "no tests ran", -9: "TIMEOUT after 600s"}[rc]
+        return 0, "1 passed"
+
+    monkeypatch.setattr(inv, "_pytest", fake_pytest)
+    results = tmp_path / "results.json"
+    assert inv.run_shard(1, 3, 1, 600, str(results), only=[TW_REFRESH], root=tmp_path) == 1
+    assert calls == nodes
+    row, = json.loads(results.read_text())
+    assert row["file"] == TW_REFRESH and not row["ok"] and row["rc"] == rc
+    assert row["failed"] == ([nodes[index]] if rc == 1 else [])
+    assert row["output"] in row["summary"]
+
+
+@pytest.mark.parametrize("rc,ids,count", [(5, "", 0), (2, "abc", 3), (0, "ab", 2), (0, "abb", 3), (0, "abc", 4)])
+def test_refresh_invalid_collection_fails_without_running_parts(tmp_path, monkeypatch, rc, ids, count):
+    def collect(root, args, timeout):
+        assert "--collect-only" in args
+        nodes = [f"{TW_REFRESH}::test_{i}" for i in ids]
+        return rc, "\n".join(nodes + [f"{count} tests collected in 0.1s"])
+
+    monkeypatch.setattr(inv, "_pytest", collect)
+    results = tmp_path / "results.json"
+    assert inv.run_shard(1, 3, 4, 600, str(results), only=[TW_REFRESH], root=tmp_path) == 1
+    row, = json.loads(results.read_text())
+    assert row["file"] == TW_REFRESH and not row["ok"]
+    assert row["summary"] == "collection failed"
