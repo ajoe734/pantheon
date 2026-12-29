@@ -33,9 +33,26 @@
     "case_files": {
       "command": "python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py -k 'meeting or committee' --tb=short",
       "passed": 22
+    },
+    "after_dev_refresh": {
+      "dev": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
+      "tested_commit": "11fc1c15cb3dd46f111cd2dd896a41bbf4e512e1",
+      "reruns": "With #9485 included, all 34 Agora tests passed, including the 11 wait_state cases also run separately. All 22 selected case file tests passed.",
+      "management": {
+        "command": "python3 -m pytest -q services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py -k wait_state --tb=short",
+        "passed": 3,
+        "coverage": "Consultation to Management list and detail readback, operator four-field contract, viewer and trader exclusion, inactive and invalid records."
+      }
     }
   },
   "runtime": "No new calls or writers. The paged fixture asserts one list GET and one existing detail GET for the selected row without rounds. Direct detail uses one GET.",
   "manifest_sync_required": false,
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52467387045/job/162321285002",
+      "finding": "On PR #9487 at b7314063a7, scripts/test_dev_tw_market_refresh.py timed out at 600 seconds. The other 333 files in shard 1 passed. Service suites failed as a result.",
+      "comparison": "On #9484, job 162311851973 ran the same market refresh file in 441.8 seconds with 297 tests passing.",
+      "follow_up": "Track the timeout with the dev market refresh and CI owners. This PR leaves that suite and the time limit unchanged. Check the new PR head independently."
+    }
+  ]
 }
