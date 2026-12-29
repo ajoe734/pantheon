@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "270f00f978efbcdcc5c94cb186126ca6fed342fd",
+ "base": "544f6ac577759b6f4340c981adb50e749844af6a",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -54,7 +54,7 @@
    "Diff remaining undelivered parent changes (acceptance/pool_risk_snapshot_day.py, acceptance/test_pool_risk_snapshot_day.py, services/control-plane/persona/test_pool_policy.py, provenance/account-day additions).",
    "Re-run full independent cross-family review and CI on the merged parent branch before any hosted acceptance."
   ],
-  "note": "Parent card retains original delivery, acceptance/pool_risk_snapshot_day.py changes, and hosted acceptance."
+  "note": "Parent card retains original delivery, acceptance/pool_risk_snapshot_day.py changes, and hosted acceptance. Parent card must record that hosted days without a pre-retention inventory stay unknown."
  },
  "verification": [
   {
@@ -71,6 +71,11 @@
    "name": "r34_offline",
    "command": "pytest -n 8 services/telemetry/ (with dev merged); pytest acceptance pool_risk_snapshot_day + drawdown ladder, capital test_risk_policy, persona test_pool_policy",
    "result": "exit 0: 1822 passed, 7 skipped, 320 subtests; then 123 passed (local, offline)"
+  },
+  {
+   "name": "r35_offline",
+   "command": "pytest -n 8 services/telemetry/ (dev merged); pytest acceptance drawdown ladder, capital test_risk_policy, persona test_pool_policy; diff_budget --base origin/dev",
+   "result": "exit 0: 1836 passed, 7 skipped, 320 subtests; then 123 passed; production net +7029 (local, offline)"
   }
  ],
  "runtime_budget": {
@@ -290,5 +295,15 @@
   "online_status": "No hosted inventory or run was inspected. Retention deletes raw heartbeats and most state snapshots after 3 days, so the current 20 trading days stay unknown unless a pre-retention inventory exists. Parent card must list this.",
   "tests": "Real postgres reader, real b9495a9d persistence, production inventory loader: six hosted-shape idle/active cases equal a fresh replay over two startups and pass both probes; no inventory, old inventory, stale coverage, purged heartbeat and purged snapshot fail both probes, then recover when the proof is supplied.",
   "offline_sweep": "Ad hoc, not in CI: seeds 30000-30299 and the 18 r32/r33 variants, each with no earlier startup, an old-inventory startup and a no-inventory startup: every verdict equal to fresh replay."
+ },
+ "r35": {
+  "fixes": [
+   "With declared coverage, a stored ledger book, account or flat-cash row amount that no event read refuses every peak; the replay's amounts are not journaled over it. Coverage must also reach every replayed event.",
+   "The replay is adopted only after the lineage check and replay plan succeed.",
+   "The reader also returns the first plain heartbeat after each Taipei day's close per binding; an inventory need not list it. It is dropped from retained-only reads and past the declared coverage.",
+   "Coverage time must be strict RFC 3339 with a UTC year in 1970-9998; a per-pool check error no longer stops later pools."
+  ],
+  "read_cost": "Local postgres, one binding, plain heartbeats over 4 days: 10k 0.26 s, 100k 1.09 s, 300k 3.62 s; a timeout stays fail-closed. No new persisted field, writer or schedule.",
+  "manifest_sync_required": true
  }
 }
