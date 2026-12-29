@@ -269,6 +269,66 @@ def test_collector_delivery_retry(tmp_path, delivery_lock, failure, recover):
         )
 
 
+@pytest.mark.parametrize("mode", ["immediate", "deferred", "derived", "rejected", "watermark_error"])
+def test_collector_delivery_ownership(tmp_path, delivery_lock, monkeypatch, mode):
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import CollectorDelivery
+    from services.source_ingestion.scheduler import IngestBatch
+
+    scheduler = _failing_scheduler(tmp_path, max_attempts=2)
+    acknowledgements = []
+
+    def fetch(cursor):
+        lock = delivery_lock()
+
+        def acknowledge():
+            acknowledgements.append(cursor)
+            lock.close()
+
+        records = (SourceRecord("row", "repeat-poller", "macro", "title", "ref",
+                                status="rejected" if mode == "rejected" else "normalized"),)
+        derived = ()
+        if mode == "derived":
+            derived = (SourceRecord("derived", "repeat-poller", "market", "series", "ref",
+                                    metadata={"dataset": "tw_macro_series"}),)
+        delivery = CollectorDelivery(derived + records, acknowledge)
+        weakref.finalize(delivery, lock.close)
+        return IngestBatch(records=records, derived_records=derived, next_watermark="next",
+                           collector_delivery=delivery)
+
+    def run():
+        return scheduler.run_once(connector_id="repeat-poller", trace_id="ownership",
+                                  fetch_batch=fetch, defer_commit=mode == "deferred")
+
+    if mode == "watermark_error":
+        def fail_write(_):
+            raise OSError("watermark unavailable")
+
+        monkeypatch.setattr(scheduler.store, "update_watermark", fail_write)
+        with pytest.raises(OSError, match="watermark unavailable"):
+            run()
+        assert acknowledgements == [None]
+        assert scheduler.store.get_watermark("repeat-poller") is None
+    else:
+        result = run()
+        watermark = scheduler.store.get_watermark("repeat-poller")
+        if mode == "rejected":
+            assert result.run.status.value == "rejected"
+            assert result.typed_failure["code"] == "all_records_rejected"
+            assert not acknowledgements and result.collector_delivery is None and watermark is None
+        else:
+            assert result.run.status.value == "completed"
+            if mode == "immediate":
+                assert watermark.value == "next"
+            else:
+                assert not acknowledgements and watermark is None
+                with pytest.raises(RuntimeError, match="store_busy"):
+                    delivery_lock()
+                result.collector_delivery.acknowledge()
+            assert acknowledgements == [None]
+    delivery_lock().close()
+
+
 def _fail_repeat(scheduler, error='parse blocked', frontier='frontier-one'):
     def fail(_):
         raise ValueError(error)
