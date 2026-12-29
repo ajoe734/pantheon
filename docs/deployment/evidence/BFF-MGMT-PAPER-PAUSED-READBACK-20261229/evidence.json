@@ -136,5 +136,24 @@
     "broad_timeouts": "No hang found: the five named files take about 260s of pytest time together on this host (over 300s wall with startup), above the 180s-300s limits used before. Per-file runs all finish.",
     "preexisting_failures": "10 tests in promotion review governance, management delta routes, architecture boundaries, strategy ranking router, main composition seam and postmortem owner read fail the same on an export of origin/dev. test_cockpit_composition_completes_after_slow_contributor_read is intermittent and failed on origin/dev too. The 92 other files that mention management read models were not all completed locally.",
     "ci_at_reviewed_head": "no failed check on 525e507f4e"
+  },
+  "review_round_7": {
+    "reviewed_head": "c02b770269980b2848963468f7bc602f151e3aed",
+    "findings": [
+      "Fills delivered before the first book (executed_trade_count 3, ledger_fill_count 2) were summed as a 3/3 total at either heartbeat age.",
+      "A paused binding with no usable summary (missing, other tenant, other binding) was not marked, so two fresh peers' subtotal became total_pnl (present on the base too)."
+    ],
+    "change": "The paused-book proof requires executed_trade_count, the highest counted ledger sequence, ledger_fill_count and fills since the book to fit within the book's fill_count. A market_input_stale paused paper row with no usable summary is marked ledger_book_unverified. Active rows are not affected.",
+    "controls": "Full projections, stale and fresh heartbeat: two covered earlier fills total 3/3; three fills, or one with sequence 3, give B/C 1316.522438 TWD and total_pnl null. Fresh B/C with A missing, wrong tenant or wrong binding: same subtotal and null. Before the production change the 7 new negative cases failed and the 2 positives passed.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "141 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed",
+      "test_probe_management_cross_page_invariants.py": "100 passed",
+      "test_bff_management_cockpit.py": "37 passed",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed"
+    }
   }
 }

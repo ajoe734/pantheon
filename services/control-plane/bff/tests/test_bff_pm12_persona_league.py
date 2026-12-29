@@ -1893,7 +1893,7 @@ def _close_valuation(pnl, positions=(), *, mark_day="2026-12-29"):
     }
 
 
-def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0):
+def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, alive_at="2026-12-29T05:30:00Z"):
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
     from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
 
@@ -1912,9 +1912,9 @@ def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0):
     projection.project_event(beat)
     projection.project_event(valuation)
     projection.project_event({**beat, "event_id": f"alive-{name}", "event_type": "heartbeat",
-                              "metrics": {"heartbeat": 1}, "metadata": {}})
+                              "created_at": alive_at, "metrics": {"heartbeat": 1}, "metadata": {}})
     served = projection.get(f"rt-{name}", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
-    assert served["state"] == "degraded" and served["staleness"]["age_seconds"] > 0
+    assert (served["state"] == "degraded") is (alive_at == "2026-12-29T05:30:00Z")
     return served
 
 
@@ -2153,8 +2153,8 @@ def test_close_pause_fresh_heartbeat_cannot_total_an_unbooked_fill(late_fill_at,
 _HEARTBEATS = ["2026-12-29T05:30:00Z", "2026-12-29T06:12:58Z"]
 
 
-def _close_projected_events(alive_at, *events, positions=()):
-    """close-a as one whole projection: book, valuation, then ``events`` and a heartbeat."""
+def _close_projected_events(alive_at, *events, positions=(), fills=()):
+    """close-a as one whole projection: ``fills``, book, valuation, ``events`` and a heartbeat."""
     def apply(store):
         from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
 
@@ -2169,6 +2169,8 @@ def _close_projected_events(alive_at, *events, positions=()):
                 "tenant_id": "pantheon-dev", "deployment_stage": "paper", "environment": "paper"}
         valued = {**base, "created_at": "2026-12-29T05:29:00Z"}
         projection = RuntimeSummaryProjectionStore(None)
+        for number, event in enumerate(fills):
+            projection.project_event({**base, "event_id": f"fill-{number}", **event})
         projection.project_event({
             **valued, "event_id": "book", "event_type": "runtime_state_snapshot", "metrics": {"state_snapshot": 1},
             "metadata": {"account_facts": store.summaries["rt-close-a"]["ledger_book"]["account_facts"]}})
@@ -2425,3 +2427,45 @@ def test_ranking_cites_a_summary_from_the_same_binding_lineage(tmp_path):
     _close_record(**_OTHER_BINDING, paper_account_lineage_binding_ids=["rb-close-a", "different"])(store)
     items = {i["persona_id"]: i for i in _close_ranking(store, tmp_path)["items"]}
     assert [r["ref_id"] for r in items["close-a"]["evidence_refs"]] == ["telemetry-summary:rt-close-a"]
+
+
+def _close_fill(sequence):
+    return {"event_type": "paper_fill_simulated", "created_at": f"2026-12-29T05:{19 + sequence}:00Z",
+            "metadata": {"symbol": "2330.TW", "ledger_fill_count": sequence},
+            "metrics": {"fill_quantity": 100.0, "fill_price": 100.0, "action": "sell" if sequence == 2 else "buy"}}
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("sequences, covered", [
+    ((1, 2), 3), ((1, 2, 3), 2), ((3,), 2),
+], ids=["all_covered", "more_fills_than_book", "later_sequence_than_book"])
+def test_close_pause_requires_the_first_book_to_cover_earlier_fills(alive_at, sequences, covered):
+    """Fills delivered before the first book leave no ``_fills_since_book`` to compare."""
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, fills=[_close_fill(n) for n in sequences])(store)
+    summary = store.summaries["rt-close-a"]
+    assert summary["executed_trade_count"] == max(len(sequences), 2) and summary["ledger_fill_count"] == 2
+    assert not summary.get("_fills_since_book") and summary["last_fill"]["at"] < summary["ledger_book"]["event_time"]
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
+    expected = sum(_CLOSE_PNL.values()) if covered == 3 else 1316.522438
+    assert group["value"] == pytest.approx(expected)
+    assert pulse["summary"]["total_pnl"] == (pytest.approx(expected) if covered == 3 else None)
+
+
+@pytest.mark.parametrize("break_one", [
+    lambda store: store.summaries.pop("rt-close-a"),
+    _close_record(tenant_id="other"),
+    _close_record(binding_id="rb-elsewhere", runtime_binding_id="rb-elsewhere"),
+], ids=["no_telemetry", "wrong_tenant", "wrong_binding"])
+def test_close_pause_fresh_peers_are_not_a_total_without_a_usable_summary(break_one):
+    store = _ClosePauseStore()
+    for name in ("close-b", "close-c"):
+        store.summaries[f"rt-{name}"] = _close_summary(name, _CLOSE_PNL[name], alive_at=_HEARTBEATS[1])
+    break_one(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(1316.522438)
+    assert pulse["summary"]["total_pnl"] is None

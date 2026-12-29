@@ -2708,9 +2708,14 @@ def _pulse_paused_book_is_proven(
             or (not positions and raw.get("positions") not in (None, []))):
         return False
     covered = facts.get("fill_count")
-    if (not isinstance(covered, int) or isinstance(covered, bool)
-            or (_pulse_number(raw.get("ledger_fill_count")) or 0) > covered
-            or any(count > covered for count, _, _ in raw.get("_fills_since_book") or [])):
+    if not isinstance(covered, int) or isinstance(covered, bool):
+        return False
+    # Fills delivered before the first book raise only the event counters: their
+    # number and the highest ledger sequence seen must fit inside the book too.
+    sequence = int(raw.get("_counted_fill_through") or 0) + int(raw.get("_counted_fill_ahead") or "0", 16).bit_length()
+    observed = [sequence, *(_pulse_number(raw.get(k)) or 0 for k in ("executed_trade_count", "ledger_fill_count"))]
+    observed += [count for count, _, _ in raw.get("_fills_since_book") or []]
+    if max(observed) > covered:
         return False
     unknown = _parse_time(None)
     booked_at = _parse_time(book.get("event_time"))
@@ -5161,10 +5166,11 @@ class ManagementService:
                        strategy_name=strategy.get("name") or strategy.get("title"),
                        underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (raw or {}).get("last_fill", {}).get("symbol"))
             _pulse_performance(row, raw, snap)
-            if (raw and _trading_pulse_stage(row) == "paper"
+            if (_trading_pulse_stage(row) == "paper"
                     and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")):
                 ctx = row["performance_context"]
-                if not _pulse_paused_book_is_proven(binding, raw, row):
+                # No usable summary (missing, other tenant or binding) is unproven too.
+                if not raw or not _pulse_paused_book_is_proven(binding, raw, row):
                     ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
                 elif ctx.get("source_status") == "stale" and raw.get("position_count") == 0:
                     # A stale cumulative total on a proven all-cash book cannot have moved.
