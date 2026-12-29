@@ -156,6 +156,7 @@ PINNED_PROBE_IDS = (
     "probe:persona-tool-gap-intake-readback",
     "probe:persona-tool-mcp-registration-readback",
     "probe:persona-tool-profile-revision-readback",
+    "probe:source-retention-dry-run",
     "probe:trade-journey-parked-expired",
     "probe:trade-journey-quantity-adjustment",
     "probe:trade-journey-readable",
@@ -169,7 +170,8 @@ PINNED_CONTAINER_PROBES = {
     "probe:paper-parked-operator-pause": "paper-signal-producer",
     "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
     "probe:paper-risk-facts-available": "paper-signal-producer",
-    "probe:daily-bars-volume": "source-ingest-scheduler",
+    "probe:daily-bars-volume": "persona",
+    "probe:source-retention-dry-run": "persona",
     # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
     "probe:persona-tool-capability-request-readback": "persona",
     "probe:persona-tool-profile-revision-readback": "persona",
@@ -245,6 +247,8 @@ def _assert_release_replay(probes, state):
         if item["id"] in added:  # without container inputs a new state probe skips, never passes
             assert item["status"] == "skipped" and item["exit_code"] == 77, item
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
+                     "probe:daily-bars-volume",
+                     "probe:source-retention-dry-run",
                      "probe:paper-corporate-action-quantity",
                      "probe:paper-ledger-carry-across-bindings",
                      "probe:paper-ledger-published-positions",
@@ -1645,6 +1649,117 @@ def _assert_ledger_viewer(authorization, tenant):
     assert context.claims["exp"] - context.claims["iat"] == 120
 
 
+def test_persona_has_source_url_for_state_probes():
+    import yaml
+
+    services = yaml.safe_load((REPO_ACCEPTANCE.parent / "docker-compose.yml").read_text())["services"]
+    assert services["persona"]["environment"]["SOURCE_INGEST_API_URL"] == "${SOURCE_INGEST_API_URL:-http://source-ingest:8097}"
+
+
+@pytest.mark.parametrize("case, status, code", [
+    ("scheduler_paused", "passed", 0),
+    ("persona_absent", "failed", 253),
+    ("no_source_url", "skipped", 77),
+    ("unreadable", "failed", 1),
+    ("malformed", "failed", 1),
+    ("bad_state", "failed", 1),
+])
+def test_source_state_probes_use_steady_persona(tmp_path, case, status, code):
+    """Replay the market refresh pause with real state dispatch, shell selection and stdin bootstrap."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    probes, state = _repo_probes()
+    release, listed = stage.split_probes(probes, state)
+    owners = {
+        "probe:daily-bars-volume": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125",
+        "probe:source-retention-dry-run": "SOURCE-RETENTION-PINS-WIRED-20261224",
+    }
+    assert not any(p["id"] in owners for p in release)
+    targets = [p for p in listed if p["id"] in owners]
+    assert {p["id"]: p["owner"] for p in targets} == owners
+
+    # Only the selected steady service is running. A live scheduler must not rescue a missing persona.
+    running = "source-ingest-scheduler" if case == "persona_absent" else "persona"
+    probe(tmp_path, "docker", """#!/bin/sh
+case "$1" in
+    ps)
+        for arg in "$@"; do
+            if [ "$arg" = "label=com.docker.compose.service=$RUNNING" ]; then
+                echo 'reader|False'
+            fi
+        done ;;
+    exec)
+        [ "$2" = -i ] && [ "$3" = reader ] || exit 99
+        shift 3
+        exec "$@" ;;
+    *) exit 99 ;;
+esac
+""")
+    volume = {"days_over_threshold": 0, "days": [], "examined_days": 60, "stored_days": 60,
+              "unretained_days": 0, "completion_failed": case == "bad_state"}
+    retention = {
+        "last_run_date": "2026-12-28", "last_run_status": "dry_run", "last_run_mode": "dry_run",
+        "mode": "dry_run", "warrant_step": {"status": "ok"},
+        "stores": {name: {"would_delete_rows": 0, "would_delete_partitions": 0, "would_delete_bytes": 0}
+                   for name in ("daily_bars", "lineage", "snapshot_current", "keyed")},
+    }
+    if case == "malformed":
+        volume = {}
+        retention["last_run_date"] = "invalid"
+    reports = {
+        "/api/source-ingest/health": {"daily_bars": {"volume": volume}},
+        "/api/source-ingest/retention": retention,
+        "/health": {"market_snapshot_store": "dual", "latest_market_snapshot_journal": {
+            "store_mode": "dual", "snapshot_current": {"mismatch_count": int(case == "bad_state")}}},
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_request(self, *args):
+            requests.append((self.command, self.path, self.headers.get("Authorization")))
+
+        def do_GET(self):
+            self.send_response(503 if case == "unreadable" else 200)
+            self.end_headers()
+            self.wfile.write(json.dumps(reports.get(self.path)).encode())
+
+    calls = []
+
+    def transport(command, *, stdin_text, env, timeout):
+        calls.append((json.loads(stdin_text)["probe_rel_path"], env, timeout))
+        done = subprocess.run(["/bin/sh", "-c", command], input=stdin_text, cwd=tmp_path, env=container_env,
+                              capture_output=True, text=True, timeout=30)
+        return done.returncode, done.stdout, done.stderr
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        container_env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNING": running}
+        if case != "no_source_url":
+            container_env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            outcome = stage.run_state(state_probes=targets, fe_url="fe", bff_url="bff", fetch=_served(),
+                                      base_env={}, container_transport=transport)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert calls == [(f"acceptance/probes/{p['id'].removeprefix('probe:')}", {}, 300) for p in targets]
+    rows = outcome["results"][1:]
+    assert [(r["id"], r["status"], r["exit_code"]) for r in rows] == [(pid, status, code) for pid in owners], rows
+    assert outcome["status"] == ("pending" if code == 77 else status)
+    if case == "persona_absent":
+        assert all(r["reason"] == "probe_container_unavailable" for r in rows)
+    if case == "bad_state":
+        assert "completion FAILED" in rows[0]["detail"]
+        assert "mismatch_count is 1" in rows[1]["detail"]
+    paths = [] if case in ("persona_absent", "no_source_url") else list(reports)
+    if case == "unreadable":
+        paths.remove("/health")
+    assert requests == [("GET", path, None) for path in paths]
+
+
 def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names(tmp_path):
     """End-to-end proof that daily-bars-volume and paper-parked-decision-superseded work with their real
     compose container env names (SOURCE_INGEST_API_URL; PANTHEON_TELEMETRY_API_URL + PANTHEON_TELEMETRY_SERVICE_TOKEN
@@ -1694,7 +1809,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}"
     try:
-        # 1. daily-bars-volume streamed on stdin with source-ingest-scheduler's SOURCE_INGEST_API_URL
+        # 1. daily-bars-volume streamed on stdin with persona's SOURCE_INGEST_API_URL
         dbv_path = repo_root / "acceptance" / "probes" / "daily-bars-volume"
         _, dbv_stdin = stage._probe_exec_plan(dbv_path, dbv_path.read_text(encoding="utf-8"))
         dbv_run = subprocess.run(

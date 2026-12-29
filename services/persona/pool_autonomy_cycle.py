@@ -464,21 +464,22 @@ class PoolAutonomyCycle:
                 # ticket opened before this field existed is re-matched, not stranded). Research evaluates them
                 # through its template gate and registrar; the ticket stays an audit record only.
                 record["match_requests"] = self._match_requests(found["matches"])
-                if found.get("spec_read"):
-                    record["spec_read"] = found["spec_read"]
+                for key in ("seed_read", "spec_read", "read_resume"):
+                    if found.get(key):
+                        record[key] = found[key]
                 if found.get("partial"):
                     record.update(partial=True, **{k: found[k] for k in (
                         "seeds_seen", "seed_pages", "partial_reason", "specs_seen", "spec_pages", "spec_partial_reason")
                         if k in found})
             except Exception as exc:  # noqa: BLE001 - fail closed, record why
                 record = {"run_at": self.now(), "matched": 0, "excluded": [], "candidates_considered": 0,
-                          "reason": f"discovery_unavailable:{type(exc).__name__}: {str(exc)[:160]}", "actions": []}
+                          "reason": "discovery_unavailable:" + _owner_failure(exc), "actions": []}
             try:
                 ports.record_discovery(persona, demand["demand_id"], record)
                 entry["recorded"] = True
             except Exception as exc:  # noqa: BLE001
                 entry["recorded"] = False
-                entry["record_error"] = type(exc).__name__
+                entry["record_error"] = _owner_failure(exc)
             entry.update(matched=record["matched"], reason=record["reason"],
                          actions=[{k: a.get(k) for k in ("action", "match_id", "status")} for a in record["actions"]])
             out.append(entry)
@@ -509,7 +510,7 @@ class PoolAutonomyCycle:
         try:
             return {**base, **self.ports.execute_match_action(persona, demand, match)}
         except Exception as exc:  # noqa: BLE001 - the owner refused or was down: record, do not retry blindly
-            return {**base, "status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            return {**base, "status": "failed", "reason": _owner_failure(exc)}
 
     def _publish(self, persona, packet_id) -> dict[str, Any]:
         """Publish the owner's current pool version when it changes what runs; never raises.
@@ -877,17 +878,77 @@ def governed_dataset_loader(env: Mapping[str, str] | None = None) -> Callable[[M
     return load
 
 
-def governed_discovery_loader(*, seeds: Callable[[Mapping], list], specs: Callable[[Mapping], list] | None = None,
+def _http_status(exc: BaseException) -> int | None:
+    for value in (getattr(exc, "status_code", None), getattr(exc, "downstream_status", None),
+                  getattr(exc, "code", None), getattr(getattr(exc, "response", None), "status_code", None)):
+        if isinstance(value, int) and 100 <= value <= 599:
+            return int(value)
+    return None
+
+
+def _owner_failure(exc: BaseException, *, source: str = "") -> str:
+    """Safe for demand last_run and action attempts. Never copy owner text or arbitrary error codes."""
+    kind = type(exc).__name__
+    code = getattr(exc, "error_code", None)
+    if source == "registry":
+        detail = f"RuntimeError: strategy_spec_read_unavailable:pages=0:specs=0:{kind}"
+    elif isinstance(code, str) and code in (
+        "route_policy_unavailable", "capability_snapshot_unavailable",
+        "seed_store_unconfigured", "seed_store_credential_unconfigured",
+        "AUTH_REQUIRED", "SOURCE_UNREACHABLE", "CONNECTION_ERROR", "SERVICE_NOT_CONFIGURED",
+        "SERVICE_TOKEN_NOT_CONFIGURED", "TENANT_MISMATCH", "INVALID_PAGE_TOKEN",
+        "SEED_PAGE_REJECTED", "INVALID_SEED_PAGE",
+    ):
+        detail = f"{kind}: {code}" if source == "inputs" else f"{kind}:{code}"
+    elif source == "inputs":
+        detail = f"{kind}: discovery_inputs_unavailable:{kind}"
+    else:
+        detail = kind
+    status = _http_status(exc)
+    return f"{detail}:http_{status}" if status else detail
+
+
+class _SeedResumeFailed(RuntimeError):
+    """Only the seed call received the seed cursor. Other loader failures cannot invalidate it."""
+
+
+def governed_discovery_loader(*, seeds: Callable[..., list], specs: Callable[[Mapping], list] | None = None,
                               route_policy: Callable[[Mapping], Mapping | None],
-                              capability_snapshot: Callable[[Mapping], Mapping | None]) -> Callable[[Mapping], dict]:
+                              capability_snapshot: Callable[[Mapping], Mapping | None]) -> Callable[..., dict]:
     """Discovery inputs from the existing owners (seed store, registry specs, persona route policy / capability).
 
     Each source is an owner read; one that raises makes the demand's discovery fail closed with that reason.
     """
-    def load(persona: Mapping) -> dict:
-        return {"seeds": seeds(persona), "specs": specs(persona) if specs else None, "route_policy": route_policy(persona) or {},
+    def load(persona: Mapping, **continuation) -> dict:
+        try:
+            seed_rows = seeds(persona, **continuation)
+        except Exception as exc:
+            if continuation.get("page_token"):
+                raise _SeedResumeFailed from exc
+            raise
+        return {"seeds": seed_rows, "specs": specs(persona) if specs else None,
+                "route_policy": route_policy(persona) or {},
                 "capability_snapshot": capability_snapshot(persona) or {}}
     return load
+
+
+def _page_token(value: Any) -> str | None:
+    # Both owner positions fit this alphabet. Exclude bearer headers, JWTs and oversized payloads.
+    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_+./=-]{1,1024}", value)
+                              or value.count(".") >= 2):
+        raise ValueError("invalid_discovery_cursor")
+    return value
+
+
+def _read_resume(persona, demand, seed=None, spec=None):
+    if seed is None and spec is None:
+        return {}
+    if any(demand.get(k) != persona[k] for k in ("tenant_id", "persona_id")):
+        raise ValueError("discovery_cursor_scope_mismatch")
+    # Detect a misplaced checkpoint or a position copied from another demand.
+    # Owner authentication still happens on every request.
+    scope = [persona["tenant_id"], persona["persona_id"], demand["demand_id"], _page_token(seed), _page_token(spec)]
+    return {"scope": hashlib.sha256(json.dumps(scope).encode()).hexdigest(), "seed": seed, "spec": spec}
 
 
 class StrategySpecRead(list):
@@ -929,7 +990,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
 
     def __init__(self, transport: Callable[..., Any] | None = None, *, pool_store: Any = None,
                  dataset_loader: Callable[[Mapping, Mapping], dict] | None = None, env: Mapping[str, str] | None = None,
-                 discovery_loader: Callable[[Mapping], dict] | None = None,
+                 discovery_loader: Callable[..., dict] | None = None,
                  data_needs_loader: Callable[[Mapping], Mapping] | None = None,
                  consultation_factory: Callable[..., Any] | None = None,
                  spec_clock: Callable[[], float] | None = None):
@@ -942,7 +1003,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         self.data_needs_loader = data_needs_loader
         self._entries: dict[tuple[str, str], Mapping] = {}
         self.spec_clock = spec_clock or time.monotonic
-        self._spec_reads: dict[str, tuple[float, StrategySpecRead]] = {}
+        self._spec_reads: dict[str, tuple[float, str | None, StrategySpecRead]] = {}
         self._spec_cursor: dict[str, str] = {}
 
     def _urllib(self, method, service, path, tenant, body=None):
@@ -1029,17 +1090,45 @@ class HttpPoolCyclePorts(PoolPublishPort):
             raise RuntimeError("discovery_sources_unconfigured")
         import importlib
         module = importlib.import_module("services.control_plane.persona.persona_strategy_discovery")
-        sources = self.discovery_loader(persona)
-        # Negative memory is the seed store's own verdict (carried on each seed); the persona's
-        # own failed families arrive through the demand's tried_families.
-        seeds = sources.get("seeds") or []
-        specs = self.read_strategy_specs(persona) if sources.get("specs") is None else sources["specs"]
+        last = (demand.get("discovery") or {}).get("last_run") or {}
+        resume = last.get("read_resume", {})
+        if not isinstance(resume, dict) or resume != _read_resume(persona, demand, resume.get("seed"), resume.get("spec")):
+            raise ValueError("discovery_cursor_scope_mismatch")
+        tenant = persona["tenant_id"]
+        continuation = {"page_token": resume["seed"], "page_token_tenant_id": tenant} if resume.get("seed") else {}
+        reading_registry = False
+        metadata = {}
+        try:
+            sources = self.discovery_loader(persona, **continuation)
+            # A tenant-filtered window can contain zero rows and still have a next page.
+            seeds = sources.get("seeds", [])
+            following = getattr(seeds, "continuation", {})
+            if getattr(seeds, "tenant_id", tenant) != tenant or following.get("page_token_tenant_id", tenant) != tenant:
+                raise ValueError("seed_cursor_scope_mismatch")
+            if hasattr(seeds, "continuation"):
+                metadata["seed_read"] = {"seeds_seen": len(seeds), "pages": seeds.pages, "partial": seeds.partial,
+                                         "stop_reason": seeds.stop_reason, "resumed": seeds.resumed}
+            specs = sources.get("specs")
+            if specs is None:
+                reading_registry = True
+                specs = self.read_strategy_specs(persona, resume=resume)
+        except Exception as exc:  # No scoring occurred. Retry both positions unless the owner rejected a cursor.
+            seed_failed = isinstance(exc, _SeedResumeFailed)
+            cause = exc.__cause__ if (reading_registry or seed_failed) and exc.__cause__ else exc
+            retry = dict(resume)
+            if (reading_registry or seed_failed) and _http_status(cause) in (400, 422):
+                retry.pop("spec" if reading_registry else "seed", None)
+            return {**metadata, "matches": [], "excluded": [], "candidates_considered": 0, "partial": True,
+                    "reason": "discovery_unavailable:" + _owner_failure(cause, source="registry" if reading_registry else "inputs"),
+                    "read_resume": _read_resume(persona, demand, retry.get("seed"), retry.get("spec"))}
         found = module.discover_for_demand(
             persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
             strategy_seeds=seeds, strategy_specs=specs,
             created_at=self.now_iso(), discovery_session_id="psd-demand-" + demand["demand_id"])
+        found["read_resume"] = _read_resume(persona, demand, following.get("page_token"), getattr(specs, "next_token", None))
+        found.update(metadata)
         if isinstance(specs, StrategySpecRead):
-            found = {**found, "spec_read": specs.summary()}
+            found["spec_read"] = specs.summary()
         if getattr(seeds, "partial", False):
             # The seed read stopped at its cap: say so, with how much was seen, and never report "no match".
             found = {**found, "partial": True, "seeds_seen": len(seeds), "seed_pages": getattr(seeds, "pages", None),
@@ -1060,7 +1149,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
     def now_iso():
         return _now()
 
-    def read_strategy_specs(self, persona) -> "StrategySpecRead":
+    def read_strategy_specs(self, persona, *, resume=None) -> "StrategySpecRead":
         """StrategySpec candidates from the registry owner, one bounded page at a time.
 
         Reads ``view=discovery_candidates`` (retired/rejected excluded by the owner, five entry
@@ -1068,17 +1157,21 @@ class HttpPoolCyclePorts(PoolPublishPort):
         Stops at ``max_pages`` or ``budget_seconds`` (``partial`` with ``stop_reason``); a capped
         read resumes from where it stopped on the next read for that tenant, so a large registry
         is covered across cycles. A failed first page raises (unavailable); a failed later page
-        keeps what was read as partial. A read is reused for ``reuse_seconds`` by every demand
-        and persona of the same tenant, so one cycle never walks the registry once per demand.
+        keeps what was read as partial. Demands at the same position share the tenant's
+        bounded read for ``reuse_seconds``. A different position replaces the cached window.
         Each spec keeps only the fields the discovery scorer reads (``SCORER_SPEC_KEYS``).
         """
         tenant = persona["tenant_id"]
         cfg = self.spec_read_limits()
         now = self.spec_clock()
         cached = self._spec_reads.get(tenant)
+        # Standalone readers still advance in memory. For a demand even an empty
+        # checkpoint is authoritative: never borrow a different demand's tail.
         if cached is not None and now - cached[0] < cfg["reuse_seconds"]:
-            return cached[1]
-        start_token = self._spec_cursor.pop(tenant, None)
+            if resume is None or cached[1] == resume.get("spec"):
+                return cached[2]
+        start_token = self._spec_cursor.get(tenant) if resume is None else resume.get("spec")
+        seen = set()
         read = StrategySpecRead(resumed=start_token is not None, limits=cfg)
         token, started = start_token, now
         while True:
@@ -1094,26 +1187,38 @@ class HttpPoolCyclePorts(PoolPublishPort):
             try:
                 page = self._call("GET", "registry", "/api/registry/strategy-specs?" + urlencode(query), persona)
                 items = page["items"]
-                if not isinstance(items, list):
-                    raise TypeError("discovery_candidates items is not a list")
+                if not isinstance(items, list) or len(items) > cfg["page_size"] or not all(
+                    isinstance(item, Mapping) and isinstance(item.get("entry"), Mapping) for item in items
+                ):
+                    raise TypeError("invalid discovery_candidates items")
+                seen.add(token)
+                following = _page_token(page["next_page_token"])
+                if following is not None:
+                    from services.service_token_file import configured_service_token
+                    if following in seen or following == configured_service_token(self.TOKEN_VARIABLE["registry"], self.env):
+                        raise ValueError("invalid_registry_cursor")
             except Exception as exc:  # noqa: BLE001 - an unreadable owner is never an empty registry
                 if not read.pages:
-                    raise RuntimeError(f"strategy_spec_read_unavailable:pages=0:specs=0:{type(exc).__name__}: "
-                                       f"{str(exc)[:120]}") from exc
-                read.stop(f"page_failed:{type(exc).__name__}", None)
+                    raise RuntimeError(f"strategy_spec_read_unavailable:pages=0:specs=0:{type(exc).__name__}") from exc
+                rejected = _http_status(exc) in (400, 422)
+                read.stop("page_failed:" + _owner_failure(exc), None if rejected else token)
                 break
             read.pages += 1
             read.bytes_read += len(json.dumps(page, default=str))
             read.extend(spec for spec in (self._spec_from_view(view) for view in items) if spec is not None)
-            token = page.get("next_page_token")
+            token = following
             if not token:
                 if start_token is not None:
                     read.stop("resumed_tail", None)  # saw only the tail; the next read starts from the beginning
                 break
-        if read.next_token:
-            self._spec_cursor[tenant] = read.next_token
+        if resume is None:
+            if read.next_token:
+                self._spec_cursor[tenant] = read.next_token
+            else:
+                self._spec_cursor.pop(tenant, None)
         read.seconds = round(self.spec_clock() - started, 3)
-        self._spec_reads[tenant] = (now, read)
+        if not (read.stop_reason or "").startswith("page_failed"):
+            self._spec_reads[tenant] = (now, start_token, read)
         return read
 
     # Only what ``persona_strategy_discovery`` reads from a StrategySpec (``_candidate_from_strategy_spec``
@@ -1332,22 +1437,21 @@ class HttpPoolCyclePorts(PoolPublishPort):
                 return set()
             section = summary.get("data_needs") or {}
             if section.get("status") != "ok":
-                reasons.append("data_needs_unavailable:" + str(section.get("reason") or "section_missing"))
+                reason = section.get("reason")
+                if reason not in ("missing_tenant_scope", "compiler_store_missing", "data_needs_not_recorded_yet",
+                                  "only_unattributed_history", "read_time_budget_exceeded", "compiler_store_unreadable"):
+                    reason = "section_unavailable" if reason else "section_missing"
+                reasons.append("data_needs_unavailable:" + reason)
                 return set()
-            if section.get("market_unattributed"):
-                reasons.extend(f"data_needs_excluded:{why}" for why in section["market_unattributed"])
+            for why in section.get("market_unattributed") or ():
+                if why not in ("source_market_unrecognized", "market_not_declared", "universe_unrecognized",
+                               "market_ambiguous", "market_conflict", "cached_need_scope_unproven"):
+                    why = "market_unattributed"
+                reasons.append("data_needs_excluded:" + why)
             return {row["dataset"] for market in sorted(markets)
                     for row in (section["by_market"].get(market) or {}).get("datasets", [])}
         except Exception as exc:  # noqa: BLE001 - an unreadable owner adds no demand
-            # Connection and authorization failures stay distinguishable: the client's own bounded code
-            # and HTTP status, never its message or payload.
-            code = str(getattr(exc, "error_code", "") or "")
-            status = getattr(exc, "status_code", None)
-            safe = re.sub(r"[^A-Za-z0-9_.-]", "", code)[:40]
-            detail = f"{type(exc).__name__}:{safe}" if safe else type(exc).__name__
-            if isinstance(status, int) and status:
-                detail += f":http_{status}"
-            reasons.append(f"data_needs_unavailable:{detail}")
+            reasons.append("data_needs_unavailable:" + _owner_failure(exc))
             return set()
 
     def admission_dataset(self, persona, candidate):

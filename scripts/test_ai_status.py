@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import weakref
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14214,6 +14215,116 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         }
         event["event_id"] = "ai-status-event-" + ai_status._canonical_json_sha256(event)
         return event
+
+    def _archive_audit_rows(self, *events):
+        with self._test_log_file.open("a", encoding="utf-8") as log:
+            for event in events:
+                log.write(json.dumps(event) + "\n")
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            self.assertIsNotNone(_rotate_activity_log_for_test(self._test_log_file))
+
+    def test_assignment_audits_release_unrelated_rows_and_read_through_live_tail(self):
+        class Event(dict):
+            pass
+
+        first = self._first_assignment_event()
+        tied = self._legacy_first_assignment_event(timestamp=first["ts"], new_reviewer="Codex")
+        later = self._first_assignment_event(timestamp="2026-08-19T00:00:00Z")
+        forged = dict(first, ts="2026-08-01T00:00:00Z")
+        hop = self._owner_reassignment_event()
+        self._archive_audit_rows({"type": "note"}, later, forged, hop)
+        self._archive_audit_rows(first, dict(hop, message="tampered"))
+        with self._test_log_file.open("a") as log:
+            log.write(json.dumps(tied) + "\n")
+        kwargs = dict(source="test", unavailable_message="unavailable")
+        for reader in (ai_status._audited_reassignment_events, ai_status._audited_initial_reviewer_assignment):
+            with self.subTest(reader=reader.__name__):
+                unrelated = None
+                reached_tail = False
+
+                def decode(line):
+                    nonlocal unrelated, reached_tail
+                    row = Event(common.strict_activity_json_loads(line))
+                    if row.get("type") == "note":
+                        unrelated = weakref.ref(row)
+                    if row == tied:
+                        reached_tail = True
+                        self.assertIsNotNone(unrelated)
+                        self.assertIsNone(unrelated(), "still holding the first archive's note")
+                    return row
+
+                with mock.patch.object(ai_status, "strict_activity_json_loads", decode):
+                    result = reader("REG-002", **kwargs)
+                self.assertTrue(reached_tail)
+                if reader is ai_status._audited_reassignment_events:
+                    self.assertEqual([row["event_id"] for _, row in result], [hop["event_id"]])
+                else:
+                    self.assertEqual(result[1], first)
+
+    def test_assignment_audits_fail_on_late_parse_or_read_error(self):
+        self._archive_audit_rows(self._first_assignment_event(), self._owner_reassignment_event())
+        tail = self._test_log_file.read_bytes()
+        for reader in (ai_status._audited_reassignment_events, ai_status._audited_initial_reviewer_assignment):
+            with self.subTest(reader=reader.__name__):
+                kwargs = dict(source="test", unavailable_message="audit unavailable")
+                for bad in (b'{bad}\n', b'{"nested":{"k":1,"k":2}}\n'):
+                    self._test_log_file.write_bytes(tail + bad)
+                    with self.assertRaises(ValueError):
+                        reader("REG-002", **kwargs)
+                self._test_log_file.write_bytes(tail)
+                for error in (FileNotFoundError(), RuntimeError()):
+                    with (
+                        mock.patch.object(ai_status, "read_regular_file_bytes", side_effect=error),
+                        self.assertRaisesRegex(SystemExit, "audit unavailable"),
+                    ):
+                        reader("REG-002", **kwargs)
+
+    def test_handoff_shares_only_complete_audit_between_trailers_within_one_call(self):
+        hop = audited_reassignment_event(
+            old_owner="Claude", new_owner="Claude2", old_reviewer="Codex", new_reviewer="Codex",
+            timestamp="2026-11-18T06:00:00Z",
+        )
+        self._archive_audit_rows(hop)
+        task = dict(id="REG-002", owner="Claude2", reviewer="Codex", status="in_progress")
+        repo, base, head = self._owner_trailer_repo(str(self._test_root), [
+            f"REG-002: change {i}\n\nTask-ID: REG-002\nLLM-Agent: {owner}\nReviewer: Antigravity"
+            for i, owner in enumerate(["Claude"] * 9 + ["Claude2"] * 2)
+        ])
+        binding = {
+            "kind": "pull_request", "base_sha": base, "head_sha": head,
+            "evidence_manifest": {"path": "docs/evidence/REG-002/evidence.json"},
+        }
+
+        def handoff():
+            board = dict(tasks=[dict(task)], handoffs=[], blockers=[])
+            ai_status.command_handoff(board, ["REG-002", "Codex", "Review"])
+            self.assertEqual(board["tasks"][0]["status"], "review")
+
+        with (
+            mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+            mock.patch.object(ai_status, "current_actor", return_value="Claude2"),
+            mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                              return_value={ai_status.DELIVERY_BINDING_KEY: binding}),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch.object(ai_status, "_activity_events_across_sources",
+                              wraps=ai_status._activity_events_across_sources) as scans,
+            mock.patch.object(ai_status, "_verified_done_owner_reassignment",
+                              wraps=ai_status._verified_done_owner_reassignment) as verify,
+        ):
+            # Unknown reviewer history falls through to the independent owner checks.
+            handoff()
+            scans.assert_called_once()
+            self.assertEqual(verify.call_count, 9)
+            with (
+                mock.patch.object(ai_status, "read_regular_file_bytes", side_effect=FileNotFoundError),
+                self.assertRaisesRegex(SystemExit, "no audited"),
+            ):
+                handoff()
+            # Neither the previous handoff nor the partial reviewer read supplied proof.
+            self.assertEqual(scans.call_count, 3)
 
     def test_done_reviewer_reassignment_accepts_audited_first_assignment(self) -> None:
         for agent in ("Orchestrator", "Human/Ops"):
