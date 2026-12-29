@@ -1,6 +1,6 @@
 {
   "task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
-  "owner": "Antigravity",
+  "owner": "Claude2",
   "reviewer": "Codex",
   "target_repo": "pantheon",
   "branch": "task/CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
@@ -173,6 +173,8 @@
     "latest_dev_push_branch_ci_run": {"id": 51999335135, "head_sha": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e", "status": "pending", "created_at": "2026-12-26T19:46:54Z"}
   },
   "validation": {
+    "ac4_failed_run_recovery": "Claude2 after reopen at a2f0204149: classify_failed_full_ci_run is shared by integrate_candidate and revalidate_before_merge. Proven test failure or workflow drift returns the source once (ci-red). Publication-only failure re-runs only 'Publish PR full CI status' after the 10-minute cooldown, up to run attempt 4; unproven failures re-dispatch up to 3 attempts; both then report blocked without opening a task. Unreadable or unbound evidence waits. Replayed at 1/30/1440 minutes. These reruns and re-dispatches were exercised with fakes only; job listings of real partial re-runs (runs 52458633029, 52453287818) were read to confirm carried-over jobs keep steps and take the new run_attempt.",
+    "ac4_tests_after_dev_merge": "test_auto_integrator 239 OK, test_github_review_bridge 88 OK, test_canonical_review_gate_workflow 56 OK, test_ci_stage0 44 OK; pytest over test_ci_fast_checks, test_branch_ci_gate_selection, test_branch_ci_postgres_images, test_ci_docs_only_change, test_auto_deploy_dev_pair, test_dev_green_commit_deploy_trigger: 481 passed, 2 failed (the two reader-guard tests in test_auto_deploy_dev_pair, same 5 unmodified sites listed under out_of_scope_residual_findings). ci_fast_checks check and diff_budget against origin/dev exit 0 (production +3392, test +6149 before this evidence commit). Three older tests now supply Actions job evidence because a failed run is no longer judged red without it.",
     "persona_provisioning_reconcile_9436": "PASS (targeted -k test_route_and_background_pass_race_to_terminal_write_without_error: 1 passed, 44 deselected in 6.71s; full file: 45 passed in 45.70s)",
     "bridge_auto_integrator_and_canonical_gate": "PASS (377 passed, 953 subtests passed in 40.13s: test_github_review_bridge, test_auto_integrator, test_canonical_review_gate_workflow)",
     "bridge_canonical_gate_and_trailer_classification": "PASS (165 passed, 68 subtests passed in 19.09s pre-reopen-5 baseline: test_github_review_bridge, test_canonical_review_gate_workflow, test_commit_delivery_classification)",
