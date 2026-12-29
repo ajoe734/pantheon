@@ -2672,6 +2672,22 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
+def _pulse_book_misses_a_fill(raw: Dict[str, Any]) -> bool:
+    """True when an observed fill is provably absent from the published book."""
+    book = raw.get("ledger_book")
+    if not isinstance(book, dict):
+        return False
+    facts = book.get("account_facts")
+    covered = facts.get("fill_count") if isinstance(facts, dict) else None
+    if isinstance(covered, int) and not isinstance(covered, bool) and (
+            (_pulse_number(raw.get("ledger_fill_count")) or 0) > covered
+            or any(count > covered for count, _, _ in raw.get("_fills_since_book") or [])):
+        return True
+    filled_at = _parse_time((raw.get("last_fill") or {}).get("at"))
+    booked_at = _parse_time(book.get("event_time"))
+    return _parse_time(None) not in (filled_at, booked_at) and filled_at > booked_at
+
+
 def _pulse_flat_book_at_market_pause(
     binding: Dict[str, Any], raw: Optional[Dict[str, Any]], row: Dict[str, Any]
 ) -> bool:
@@ -2707,15 +2723,12 @@ def _pulse_flat_book_at_market_pause(
         return False
     # A fill the book does not count may have reopened a position, whatever its timestamp.
     covered = facts.get("fill_count")
-    if not isinstance(covered, int) or isinstance(covered, bool):
-        return False
-    if ((_pulse_number(raw.get("ledger_fill_count")) or 0) > covered
-            or any(count > covered for count, _, _ in raw.get("_fills_since_book") or [])):
+    if not isinstance(covered, int) or isinstance(covered, bool) or _pulse_book_misses_a_fill(raw):
         return False
     last_fill = raw.get("last_fill")
     if last_fill is not None:
         filled_at, booked_at = (_parse_time(v) for v in (last_fill.get("at"), book.get("event_time")))
-        if _parse_time(None) in (filled_at, booked_at) or filled_at > booked_at:
+        if _parse_time(None) in (filled_at, booked_at):
             return False
     pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
     book_cash, book_initial, cash, value, initial = (
@@ -2734,6 +2747,9 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for row in rows:
         ctx = row["performance_context"]
         if ctx.get("source_status") != "available" and not ctx.get("pnl_carry_basis"):
+            continue
+        # A paused book that misses a fill cannot be summed, however fresh its heartbeat.
+        if ctx["metric_reasons"].get("pnl_comparison") == "fill_not_in_ledger_book":
             continue
         # Exact valuation interval and definition: no implicit currency or period.
         key = (row.get("deployment_stage"), ctx.get("pnl_currency"), ctx.get("pnl_period_start_at"), ctx.get("pnl_at"), ctx.get("pnl_definition"))
@@ -5137,6 +5153,9 @@ class ManagementService:
                        strategy_name=strategy.get("name") or strategy.get("title"),
                        underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (raw or {}).get("last_fill", {}).get("symbol"))
             _pulse_performance(row, raw, snap)
+            if (raw and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")
+                    and _pulse_book_misses_a_fill(raw)):
+                row["performance_context"]["metric_reasons"]["pnl_comparison"] = "fill_not_in_ledger_book"
             if _pulse_flat_book_at_market_pause(binding, raw, row):
                 row["performance_context"]["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
             row["latest_outcome"] = (enriched.get(("outcome", index), (False, None))[1]

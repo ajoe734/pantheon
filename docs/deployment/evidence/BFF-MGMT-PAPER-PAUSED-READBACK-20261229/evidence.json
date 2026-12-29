@@ -77,5 +77,23 @@
       "test_probe_management_cross_page_invariants.py + test_bff_management_cockpit.py": "137 passed",
       "before the final removal of a redundant book-binding check": "ranking evidence composition 5, quarterly read latency 36, portfolio book contract 88, ledger book 22 passed"
     }
+  },
+  "review_round_4": {
+    "reviewed_head": "458ce93ca75b383b301cefe5926fc217b9cf94da",
+    "findings": [
+      "A fresh heartbeat made a paused row 'available', which skipped the flat-book proof, so a book missing a fill was summed with the stale books as a 3/3 total."
+    ],
+    "change": "A market_input_stale paused row whose book provably misses a fill (fill counts, fills since the book, or a later last_fill) is marked metric_reasons.pnl_comparison=fill_not_in_ledger_book and left out of pnl groups, whatever its freshness. Active rows are not affected.",
+    "controls": "Whole projections of close-a (book, valuation, optional fill, heartbeat) then a full pulse read. On an export of 458ce93ca7 with the new tests, the two fresh-heartbeat fill cases fail; with the fix all pass.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "98 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed",
+      "test_bff_management_cockpit.py": "37 passed",
+      "test_probe_management_cross_page_invariants.py": "100 passed"
+    }
   }
 }

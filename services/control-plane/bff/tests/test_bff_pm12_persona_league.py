@@ -2065,6 +2065,59 @@ def _close_fill_after_book(at, *, ledger_fill_count=3):
     return apply
 
 
+def _close_projected(late_fill_at=None, alive_at="2026-12-29T06:12:58Z"):
+    """Replace close-a with one whole projection: book, valuation, optional fill, heartbeat."""
+    def apply(store):
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        pnl = _CLOSE_PNL["close-a"]
+        cash = 1_000_000.0 + pnl
+        base = {"runtime_id": "rt-close-a", "binding_id": "rb-close-a", "capital_pool_id": "pool-close-a",
+                "tenant_id": "pantheon-dev", "deployment_stage": "paper", "environment": "paper"}
+        book = store.summaries["rt-close-a"]["ledger_book"]
+        valued = {**base, "created_at": "2026-12-29T05:29:00Z"}
+        projection = RuntimeSummaryProjectionStore(None)
+        projection.project_event({**valued, "event_id": "book", "event_type": "runtime_state_snapshot",
+                                  "metrics": {"state_snapshot": 1},
+                                  "metadata": {"account_facts": book["account_facts"]}})
+        projection.project_event({
+            **valued, "event_id": "valuation", "event_type": "pnl_snapshot", "pnl_as_of": valued["created_at"],
+            "metrics": {"pnl": pnl, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
+                        "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
+                        "valuation_mark_count": 0, "fill_count": 2},
+            "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []}})
+        if late_fill_at:
+            projection.project_event({
+                **base, "event_id": "late-fill", "event_type": "paper_fill_simulated", "created_at": late_fill_at,
+                "metadata": {"symbol": "2330.TW", "ledger_fill_count": 3},
+                "metrics": {"fill_quantity": 100.0, "fill_price": 100.0, "action": "buy"}})
+        projection.project_event({**base, "event_id": "alive", "event_type": "heartbeat", "created_at": alive_at,
+                                  "metrics": {"heartbeat": 1}, "metadata": {}})
+        served = projection.get("rt-close-a", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
+        assert bool(served.get("_fills_since_book")) == bool(late_fill_at)
+        store.summaries["rt-close-a"] = served
+    return apply
+
+
+@pytest.mark.parametrize("late_fill_at, alive_at, status, covered", [
+    ("2026-12-29T05:29:50Z", "2026-12-29T06:12:58Z", "available", 2),
+    ("2026-12-29T05:29:00Z", "2026-12-29T06:12:58Z", "available", 2),
+    ("2026-12-29T05:29:50Z", "2026-12-29T05:30:00Z", "stale", 2),
+    (None, "2026-12-29T06:12:58Z", "available", 3),
+], ids=["fresh_newer_fill", "fresh_same_time_fill", "stale_newer_fill", "fresh_no_new_fill"])
+def test_close_pause_fresh_heartbeat_cannot_total_an_unbooked_fill(late_fill_at, alive_at, status, covered):
+    store = _ClosePauseStore()
+    _close_projected(late_fill_at, alive_at)(store)
+    pulse = _close_pulse(store)
+    row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
+    assert row["performance_context"]["source_status"] == status
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
+    expected = sum(_CLOSE_PNL.values()) - (_CLOSE_PNL["close-a"] if covered == 2 else 0)
+    assert group["value"] == pytest.approx(expected)
+    assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
+
+
 def _close_admission(**changes):
     def apply(store):
         store.runtime_bindings[0]["metadata"]["session_admission"].update(changes)
