@@ -478,37 +478,66 @@ def _one_time_existing_owner_worker_recovery(
 
         reconcile_set_attempted = False
         reconcile_set_succeeded = False
+        guard_refusal: RecoveryRefusal | None = None
         expected_canonical_json = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+        staged_sha256 = _canonical_sha256(staged_servers)
+        expected_sha256 = _canonical_sha256(expected)
+
+        def _abort_guard(reason: str, cause: Exception | None = None) -> None:
+            nonlocal guard_refusal
+            err = RecoveryRefusal(reason, rolled_back=False)
+            guard_refusal = err
+            if cause is not None:
+                raise err from cause
+            raise err
 
         def guarded_reconcile_runner(args):
-            nonlocal reconcile_set_attempted, reconcile_set_succeeded
-            if args[:3] == ["openclaw", "config", "get"] and len(args) >= 4:
-                proc = raw_runner(args)
-                if proc.returncode == 0:
-                    path = args[3]
-                    if path == "mcp.servers":
-                        try:
-                            seen_servers = json.loads((proc.stdout or "").strip())
-                        except Exception:  # noqa: BLE001
-                            return proc
-                        if isinstance(seen_servers, dict):
-                            if reconcile_set_attempted and not reconcile_set_succeeded:
-                                if seen_servers not in (staged_servers, expected):
-                                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
-                            else:
-                                expected_seen = expected if reconcile_set_succeeded else staged_servers
-                                if seen_servers != expected_seen:
-                                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
-                    elif path == "agents.list":
-                        try:
-                            seen_agents = json.loads((proc.stdout or "").strip())
-                        except Exception:  # noqa: BLE001
-                            return proc
-                        if isinstance(seen_agents, list) and (
-                            _canonical_sha256(seen_agents) != pre_agents_sha256
-                            or sync.deny_all_agent_violations(seen_agents) != []
-                        ):
-                            raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+            nonlocal reconcile_set_attempted, reconcile_set_succeeded, guard_refusal
+            if args[:3] == ["openclaw", "config", "get"]:
+                if len(args) < 4 or args[3] not in ("mcp.servers", "agents.list"):
+                    _abort_guard("rollback_skipped_state_unknown")
+                path = args[3]
+                try:
+                    proc = raw_runner(args)
+                except RecoveryRefusal as exc:
+                    guard_refusal = exc
+                    raise
+                except sync.GovernedMcpShapeError as exc:
+                    _abort_guard("rollback_skipped_concurrent_change", exc)
+                except RuntimeError as exc:
+                    if str(exc) in ("gateway_mcp_servers_not_object", "ambiguous_governed_mcp_prefix"):
+                        _abort_guard("rollback_skipped_concurrent_change", exc)
+                    _abort_guard("rollback_skipped_state_unknown", exc)
+                except Exception as exc:  # noqa: BLE001
+                    _abort_guard("rollback_skipped_state_unknown", exc)
+                if getattr(proc, "returncode", None) != 0:
+                    _abort_guard("rollback_skipped_state_unknown")
+                stdout_val = getattr(proc, "stdout", None)
+                if not isinstance(stdout_val, str) or not stdout_val.strip():
+                    _abort_guard("rollback_skipped_state_unknown")
+                try:
+                    seen = json.loads(stdout_val.strip())
+                except Exception as exc:  # noqa: BLE001
+                    _abort_guard("rollback_skipped_state_unknown", exc)
+                if path == "mcp.servers":
+                    if not isinstance(seen, dict):
+                        _abort_guard("rollback_skipped_concurrent_change")
+                    seen_sha256 = _canonical_sha256(seen)
+                    if reconcile_set_attempted and not reconcile_set_succeeded:
+                        if seen not in (staged_servers, expected) or seen_sha256 not in (staged_sha256, expected_sha256):
+                            _abort_guard("rollback_skipped_concurrent_change")
+                    else:
+                        expected_seen = expected if reconcile_set_succeeded else staged_servers
+                        expected_seen_sha256 = expected_sha256 if reconcile_set_succeeded else staged_sha256
+                        if seen != expected_seen or seen_sha256 != expected_seen_sha256:
+                            _abort_guard("rollback_skipped_concurrent_change")
+                else:
+                    if (
+                        not isinstance(seen, list)
+                        or _canonical_sha256(seen) != pre_agents_sha256
+                        or sync.deny_all_agent_violations(seen) != []
+                    ):
+                        _abort_guard("rollback_skipped_concurrent_change")
                 return proc
             if args[:3] == ["openclaw", "config", "set"]:
                 if (
@@ -518,17 +547,21 @@ def _one_time_existing_owner_worker_recovery(
                     or args[5:] != ["--strict-json", "--replace"]
                     or args[4] != expected_canonical_json
                 ):
-                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
+                    _abort_guard("rollback_skipped_concurrent_change")
                 try:
                     target_servers = json.loads(args[4])
                 except Exception as exc:  # noqa: BLE001
-                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False) from exc
+                    _abort_guard("rollback_skipped_concurrent_change", exc)
                 if target_servers != expected:
-                    raise RecoveryRefusal("rollback_skipped_concurrent_change", rolled_back=False)
-                _verify_attributable_locked_state(
-                    attributable_servers=(staged_servers,),
-                    read_error_reason="post_write_state_unknown",
-                )
+                    _abort_guard("rollback_skipped_concurrent_change")
+                try:
+                    _verify_attributable_locked_state(
+                        attributable_servers=(staged_servers,),
+                        read_error_reason="post_write_state_unknown",
+                    )
+                except RecoveryRefusal as exc:
+                    guard_refusal = exc
+                    raise
                 reconcile_set_attempted = True
                 proc = raw_runner(args)
                 reconcile_set_succeeded = proc.returncode == 0
@@ -540,6 +573,8 @@ def _one_time_existing_owner_worker_recovery(
         except RecoveryRefusal:
             raise
         except Exception:  # noqa: BLE001
+            if guard_refusal is not None:
+                raise guard_refusal
             if not reconcile_set_attempted:
                 attributable = (staged_servers,)
             elif not reconcile_set_succeeded:
@@ -547,6 +582,8 @@ def _one_time_existing_owner_worker_recovery(
             else:
                 attributable = (expected,)
             _guarded_rollback("post_recovery_reconcile_failed", attributable_servers=attributable)
+        if guard_refusal is not None:
+            raise guard_refusal
 
         try:
             post_servers, post_agents = _parse_raw_openclaw_config(read_raw_config)
@@ -824,6 +861,68 @@ def test_one_time_existing_owner_recovery_and_failure_rollback_on_real_openclaw(
         assert after_concurrent["mcp"]["servers"][sid] == entry
     assert _canonical_sha256(after_concurrent["agents"]["list"]) == pre_agents_sha
     assert sidecar_path.read_bytes() == sidecar_before
+    # Restore poisoned baseline before failure rollback check 4.
+    _write_config(gateway, pre_cfg)
+
+    # Failure rollback check 4 (real pinned OpenClaw + real adapter _DEFAULT_GATEWAY_STATE_AGENT_RUNNER):
+    # transient worker command drift observed on the 2nd get mcp.servers raises GovernedMcpShapeError
+    # from main.py checked_mcp_servers; restoring expected in finally must NOT authorize a 3rd CLI set.
+    adapter_state_dir = tmp_path / "adapter-state"
+    adapter_state_dir.mkdir()
+    adapter_cfg_path = adapter_state_dir / "openclaw.json"
+    adapter_cfg_path.write_text(_read_raw_config_text(gateway), encoding="utf-8")
+    real_shape_writes = []
+    real_shape_get_mcp_calls = 0
+
+    def real_adapter_shape_runner(args):
+        nonlocal real_shape_get_mcp_calls
+        if args[:3] == ["openclaw", "config", "set"]:
+            real_shape_writes.append(list(args))
+            out = _exec(
+                gateway,
+                ["env", f"PERSONA_TOOL_BROKER_TOKEN={sample['PERSONA_TOOL_BROKER_TOKEN']}", *args],
+            )
+            assert not any(v in out.stdout + out.stderr for v in sample.values())
+            adapter_cfg_path.write_text(_read_raw_config_text(gateway), encoding="utf-8")
+            return out
+        if args == ["openclaw", "config", "get", "mcp.servers", "--json"]:
+            real_shape_get_mcp_calls += 1
+            if real_shape_get_mcp_calls == 2:
+                drifted = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
+                drifted["mcp"]["servers"][WORKER_SERVER_ID]["command"] = "python3"
+                adapter_cfg_path.write_text(json.dumps(drifted, indent=2) + "\n", encoding="utf-8")
+                try:
+                    return adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER(args)
+                finally:
+                    adapter_cfg_path.write_text(_read_raw_config_text(gateway), encoding="utf-8")
+        return adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER(args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", adapter_state_dir)
+        mp.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+        with pytest.raises(RecoveryRefusal, match="^rollback_skipped_concurrent_change$") as exc4:
+            _one_time_existing_owner_worker_recovery(
+                read_raw_config=lambda: _read_raw_config_text(gateway),
+                raw_runner=real_adapter_shape_runner,
+                env=env,
+                provenance_verified=True,
+                code_digests_verified=True,
+                expected_release_pair=pair,
+                get_release_pair=lambda: dict(pair),
+                pre_servers_sha256=pre_servers_sha,
+                pre_agents_sha256=pre_agents_sha,
+            )
+        assert exc4.value.rolled_back is False
+        assert real_shape_get_mcp_calls == 2
+        assert len(real_shape_writes) == 2
+        after_shape = json.loads(_read_raw_config_text(gateway))
+        assert after_shape["mcp"]["servers"] == expected_three
+        assert _canonical_sha256(after_shape["agents"]["list"]) == pre_agents_sha
+        assert sidecar_path.read_bytes() == sidecar_before
+        shape_resp = adapter_main.readback_governed_mcp_servers_http()
+        assert shape_resp.status_code == 200
+        assert not any(v in shape_resp.body.decode("utf-8") for v in sample.values())
+
     # Restore poisoned baseline before the real happy-path recovery.
     _write_config(gateway, pre_cfg)
 
@@ -1113,34 +1212,37 @@ def _make_local_file_mcp_runner(cfg_path: Path, sample_env, *, write_log, on_set
     set_calls = 0
     get_calls = 0
 
+    def _default_get(path, args):
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert not any(v in raw for v in sample_env.values())
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict) or "$include" in parsed:
+            raise RuntimeError("gateway_mcp_raw_config_unavailable")
+        if path == "mcp.servers":
+            mcp = parsed.get("mcp", {})
+            if not isinstance(mcp, dict) or "$include" in mcp:
+                raise RuntimeError("gateway_mcp_raw_config_unavailable")
+            servers = sync.checked_mcp_servers(mcp.get("servers", {}))
+            if "$include" in servers:
+                raise RuntimeError("gateway_mcp_raw_config_unavailable")
+            return subprocess.CompletedProcess(args, 0, json.dumps(servers), "")
+        if path == "agents.list":
+            agents = parsed.get("agents", {})
+            if not isinstance(agents, dict) or "$include" in agents:
+                raise RuntimeError("agents_list_unreadable")
+            return subprocess.CompletedProcess(args, 0, json.dumps(agents.get("list", [])), "")
+        raise AssertionError(f"unexpected config get path: {path}")
+
     def cli(args):
         nonlocal set_calls, get_calls
         if args[:3] == ["openclaw", "config", "get"] and len(args) >= 4:
             get_calls += 1
             path = args[3]
             if on_get is not None:
-                outcome = on_get(get_calls, path, args, cfg_path)
+                outcome = on_get(get_calls, path, args, cfg_path, lambda: _default_get(path, args))
                 if outcome is not None:
                     return outcome
-            raw = cfg_path.read_text(encoding="utf-8")
-            assert not any(v in raw for v in sample_env.values())
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict) or "$include" in parsed:
-                raise RuntimeError("gateway_mcp_raw_config_unavailable")
-            if path == "mcp.servers":
-                mcp = parsed.get("mcp", {})
-                if not isinstance(mcp, dict) or "$include" in mcp:
-                    raise RuntimeError("gateway_mcp_raw_config_unavailable")
-                servers = sync.checked_mcp_servers(mcp.get("servers", {}))
-                if "$include" in servers:
-                    raise RuntimeError("gateway_mcp_raw_config_unavailable")
-                return subprocess.CompletedProcess(args, 0, json.dumps(servers), "")
-            if path == "agents.list":
-                agents = parsed.get("agents", {})
-                if not isinstance(agents, dict) or "$include" in agents:
-                    raise RuntimeError("agents_list_unreadable")
-                return subprocess.CompletedProcess(args, 0, json.dumps(agents.get("list", [])), "")
-            raise AssertionError(f"unexpected config get path: {path}")
+            return _default_get(path, args)
         if args[:3] == ["openclaw", "config", "set"] and args[3] == "mcp.servers":
             set_calls += 1
             write_log.append(list(args))
@@ -1199,6 +1301,29 @@ POST_WRITE_FAULT_CASES = (
     "release_pair_invalid_before_stage_readback",
     "release_pair_invalid_before_rollback",
     "quantlib_pricing_disabled_before_rollback",
+    "reconcile_get1_transient_command_shape_error",
+    "reconcile_get1_transient_redacted_token_shape_error",
+    "reconcile_get1_transient_servers_not_object_error",
+    "reconcile_get1_transient_servers_not_object_json",
+    "reconcile_get1_transient_raw_config_unavailable",
+    "reconcile_get1_transient_nonzero_exit",
+    "reconcile_get1_transient_invalid_json",
+    "reconcile_get2_transient_command_shape_error",
+    "reconcile_get2_transient_redacted_token_shape_error",
+    "reconcile_get2_transient_servers_not_object_error",
+    "reconcile_get2_transient_servers_not_object_json",
+    "reconcile_get2_transient_raw_config_unavailable",
+    "reconcile_get2_transient_nonzero_exit",
+    "reconcile_get2_transient_invalid_json",
+    "reconcile_get2_transient_foreign_server",
+    "reconcile_get3_agents_list_unreadable",
+    "reconcile_get3_agents_list_nonzero_exit",
+    "reconcile_get3_agents_list_invalid_json",
+    "reconcile_get3_agents_list_empty_stdout",
+    "reconcile_get3_agents_list_not_list_json",
+    "reconcile_get3_agents_list_transient_change",
+    "reconcile_get3_agents_list_oserror",
+    "reconcile_write_nonzero_without_mutation_rolls_back",
 )
 
 
@@ -1324,6 +1449,8 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
             if case_name == "reconcile_write_timeout_after_mutation_rolls_back":
                 apply_write()
                 raise subprocess.TimeoutExpired(args, timeout=120)
+            if case_name == "reconcile_write_nonzero_without_mutation_rolls_back":
+                return subprocess.CompletedProcess(args, 1, "", "injected_reconcile_write_failure")
             if case_name == "rollback_write_nonzero_leaves_staged_http_200_and_second_reconcile_writes":
                 return subprocess.CompletedProcess(args, 1, "", "injected_rollback_failure")
             if case_name == "rollback_write_timeout":
@@ -1332,7 +1459,15 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
                 raise OSError("injected_rollback_oserror")
         return None
 
-    def on_get(call_index, path, args, _path):
+    def _run_with_transient_cfg_mutation(mutate_fn, run_default):
+        original_text = cfg_path.read_text(encoding="utf-8")
+        _mutate_cfg(mutate_fn)
+        try:
+            return run_default()
+        finally:
+            cfg_path.write_text(original_text, encoding="utf-8")
+
+    def on_get(call_index, path, args, _path, run_default):
         if call_index == 1 and path == "mcp.servers":
             if case_name == "reconcile_get_reads_transient_foreign_server_removed_before_set":
                 cur = json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]
@@ -1344,6 +1479,80 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
             if case_name == "other_writer_restores_expected_before_reconcile_get_succeeds":
                 _mutate_cfg(lambda d: d["mcp"].__setitem__("servers", copy.deepcopy(expected_three)))
                 return None
+            if case_name == "reconcile_get1_transient_command_shape_error":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"]["servers"][WORKER_SERVER_ID].__setitem__("command", "python3"), run_default
+                )
+            if case_name == "reconcile_get1_transient_redacted_token_shape_error":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"]["servers"][WORKER_SERVER_ID]["env"].__setitem__(
+                        "PERSONA_TOOL_BROKER_TOKEN", REDACTED_MARKER
+                    ),
+                    run_default,
+                )
+            if case_name == "reconcile_get1_transient_servers_not_object_error":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"].__setitem__("servers", ["not-a-dict"]), run_default
+                )
+            if case_name == "reconcile_get1_transient_servers_not_object_json":
+                return subprocess.CompletedProcess(args, 0, json.dumps(["not-a-dict"]), "")
+            if case_name == "reconcile_get1_transient_raw_config_unavailable":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d.__setitem__("$include", "other.json"), run_default
+                )
+            if case_name == "reconcile_get1_transient_nonzero_exit":
+                return subprocess.CompletedProcess(args, 1, "", "injected_get_failure")
+            if case_name == "reconcile_get1_transient_invalid_json":
+                return subprocess.CompletedProcess(args, 0, "{not-valid-json", "")
+        if call_index == 2 and path == "mcp.servers":
+            if case_name == "reconcile_get2_transient_command_shape_error":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"]["servers"][WORKER_SERVER_ID].__setitem__("command", "python3"), run_default
+                )
+            if case_name == "reconcile_get2_transient_redacted_token_shape_error":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"]["servers"][WORKER_SERVER_ID]["env"].__setitem__(
+                        "PERSONA_TOOL_BROKER_TOKEN", REDACTED_MARKER
+                    ),
+                    run_default,
+                )
+            if case_name == "reconcile_get2_transient_servers_not_object_error":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["mcp"].__setitem__("servers", ["not-a-dict"]), run_default
+                )
+            if case_name == "reconcile_get2_transient_servers_not_object_json":
+                return subprocess.CompletedProcess(args, 0, json.dumps(["not-a-dict"]), "")
+            if case_name == "reconcile_get2_transient_raw_config_unavailable":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d.__setitem__("$include", "other.json"), run_default
+                )
+            if case_name == "reconcile_get2_transient_nonzero_exit":
+                return subprocess.CompletedProcess(args, 1, "", "injected_get_failure")
+            if case_name == "reconcile_get2_transient_invalid_json":
+                return subprocess.CompletedProcess(args, 0, "{not-valid-json", "")
+            if case_name == "reconcile_get2_transient_foreign_server":
+                cur = json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]
+                transient = {**cur, "unmanaged-extra": copy.deepcopy(foreign_entry)}
+                return subprocess.CompletedProcess(args, 0, json.dumps(transient), "")
+        if call_index == 3 and path == "agents.list":
+            if case_name == "reconcile_get3_agents_list_unreadable":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["agents"].__setitem__("$include", "other.json"), run_default
+                )
+            if case_name == "reconcile_get3_agents_list_nonzero_exit":
+                return subprocess.CompletedProcess(args, 1, "", "injected_agents_get_failure")
+            if case_name == "reconcile_get3_agents_list_invalid_json":
+                return subprocess.CompletedProcess(args, 0, "{not-valid-json", "")
+            if case_name == "reconcile_get3_agents_list_empty_stdout":
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if case_name == "reconcile_get3_agents_list_not_list_json":
+                return subprocess.CompletedProcess(args, 0, json.dumps({"not": "a-list"}), "")
+            if case_name == "reconcile_get3_agents_list_transient_change":
+                return _run_with_transient_cfg_mutation(
+                    lambda d: d["agents"]["list"].append(copy.deepcopy(concurrent_agent)), run_default
+                )
+            if case_name == "reconcile_get3_agents_list_oserror":
+                raise OSError("injected_agents_get_oserror")
         return None
 
     write_log = []
@@ -1442,12 +1651,35 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         "rollback_post_read_oserror": ("rollback_failed", False, 2, previous_servers, agents, 503),
         "reconcile_get_reads_transient_foreign_server_removed_before_set": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
         "reconcile_set_payload_with_foreign_server_rejected_on_staged_disk": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
-        "other_writer_restores_expected_before_reconcile_get_oserror": ("rollback_skipped_concurrent_change", False, 1, expected_three, agents, 200),
+        "other_writer_restores_expected_before_reconcile_get_oserror": ("rollback_skipped_state_unknown", False, 1, expected_three, agents, 200),
         "other_writer_restores_expected_before_reconcile_get_succeeds": ("rollback_skipped_concurrent_change", False, 1, expected_three, agents, 200),
         "other_writer_reverts_to_staged_after_reconcile_set_succeeded_before_exception": ("rollback_skipped_concurrent_change", False, 2, staged_servers, agents, 200),
         "release_pair_invalid_before_stage_readback": ("post_stage_readback_unavailable", False, 1, staged_servers, agents, 200),
         "release_pair_invalid_before_rollback": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
         "quantlib_pricing_disabled_before_rollback": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_command_shape_error": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_redacted_token_shape_error": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_servers_not_object_error": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_servers_not_object_json": ("rollback_skipped_concurrent_change", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_raw_config_unavailable": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_nonzero_exit": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "reconcile_get1_transient_invalid_json": ("rollback_skipped_state_unknown", False, 1, staged_servers, agents, 200),
+        "reconcile_get2_transient_command_shape_error": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_redacted_token_shape_error": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_servers_not_object_error": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_servers_not_object_json": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_raw_config_unavailable": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_nonzero_exit": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_invalid_json": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get2_transient_foreign_server": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_unreadable": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_nonzero_exit": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_invalid_json": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_empty_stdout": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_not_list_json": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_transient_change": ("rollback_skipped_concurrent_change", False, 2, expected_three, agents, 200),
+        "reconcile_get3_agents_list_oserror": ("rollback_skipped_state_unknown", False, 2, expected_three, agents, 200),
+        "reconcile_write_nonzero_without_mutation_rolls_back": ("post_recovery_reconcile_failed", True, 3, previous_servers, agents, 503),
     }
     exp_reason, exp_rolled_back, exp_writes, exp_servers, exp_agents, exp_http = expectations[case_name]
 
@@ -1474,6 +1706,29 @@ def test_one_time_owner_recovery_post_write_and_rollback_faults(tmp_path, monkey
         "stage_write_timeout_first_read_release_pair_changed_then_restored": 2,
         "stage_write_timeout_first_read_activation_changed_then_restored": 2,
         "stage_write_timeout_stable_staged_then_foreign_before_rollback_set": 3,
+        "other_writer_restores_expected_before_reconcile_get_oserror": 2,
+        "reconcile_get1_transient_command_shape_error": 2,
+        "reconcile_get1_transient_redacted_token_shape_error": 2,
+        "reconcile_get1_transient_servers_not_object_error": 2,
+        "reconcile_get1_transient_servers_not_object_json": 2,
+        "reconcile_get1_transient_raw_config_unavailable": 2,
+        "reconcile_get1_transient_nonzero_exit": 2,
+        "reconcile_get1_transient_invalid_json": 2,
+        "reconcile_get2_transient_command_shape_error": 3,
+        "reconcile_get2_transient_redacted_token_shape_error": 3,
+        "reconcile_get2_transient_servers_not_object_error": 3,
+        "reconcile_get2_transient_servers_not_object_json": 3,
+        "reconcile_get2_transient_raw_config_unavailable": 3,
+        "reconcile_get2_transient_nonzero_exit": 3,
+        "reconcile_get2_transient_invalid_json": 3,
+        "reconcile_get2_transient_foreign_server": 3,
+        "reconcile_get3_agents_list_unreadable": 3,
+        "reconcile_get3_agents_list_nonzero_exit": 3,
+        "reconcile_get3_agents_list_invalid_json": 3,
+        "reconcile_get3_agents_list_empty_stdout": 3,
+        "reconcile_get3_agents_list_not_list_json": 3,
+        "reconcile_get3_agents_list_transient_change": 3,
+        "reconcile_get3_agents_list_oserror": 3,
     }
     if case_name in expected_read_calls:
         assert read_calls == expected_read_calls[case_name]
