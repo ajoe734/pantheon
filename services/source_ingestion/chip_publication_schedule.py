@@ -1137,6 +1137,34 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     return None
 
 
+# Sources whose one response legitimately spans several sessions (TAIFEX PutCallRatio returns about 20 days).
+MULTI_SESSION_CHIP_DATASETS = frozenset({"taifex_options_chip"})
+
+
+def _ssf_raw_rows_error(row, meta, day):
+    """The raw rows of one contract record, read with the adapter's own column aliases."""
+    from .connectors.taiwan_official import ssf_raw_row_identity
+
+    def stated(key):
+        return str(row.get(key) or meta.get(key) or "").strip()
+
+    contract, month, underlying = stated("contract"), stated("contract_month"), stated("underlying_code")
+    for key, market in (("raw_market_row", True), ("raw_margin_row", False)):
+        raws = [x for x in (meta.get(key), row.get(key)) if isinstance(x, dict)]
+        if not raws or not contract or not underlying:
+            return f"record has no {key} for its contract and underlying"
+        for raw in raws:
+            try:
+                got = ssf_raw_row_identity(raw)
+            except ValueError as exc:
+                return f"raw row refused: {exc}"
+            if (got["contract"] != contract or got["month"] not in ((month,) if market else ("", month))
+                    or got["date"] not in ((day,) if market else ("", day))
+                    or got["underlying"] not in (("", underlying) if market else (underlying,))):
+                return f"raw row {got!r} != {contract} {month} {day} {underlying}"
+    return None
+
+
 def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
     # What the run really stored: its own successful receipt, the keyed writer's proof and run/partition/date/count refs.
     from .daily_bars_store import KEYED_DATASETS
@@ -1165,56 +1193,91 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     day = str(session)[:10]
     mode = keyed_datasets_write_mode()
     if mode != "run_files" and dataset in KEYED_DATASETS:
-        # No refusal is not proof: the writer must say this run's rows are in this partition.
+        # No refusal is not proof: the writer must say this run's rows are in this partition, and the partition
+        # must be able to hold them (a shared partition may hold more).
         said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
-        if not any(r.get("partition") == day and r.get("ingest_run_id") == run_id and r.get("status") in ("written", "unchanged")
-                   and r.get("run_key_count") == count for r in said) or any(r.get("status") not in ("written", "unchanged") for r in said):
+        here = [r for r in said if r.get("partition") == day]
+        if (not here or type(count) is not int
+                or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id for r in said)
+                or any(r.get("run_key_count") != count or type(r.get("stored_row_count")) is not int
+                       or r["stored_row_count"] < count for r in here)):
             return e(f"keyed store does not prove {count} rows in partition {day}: {said!r}")
     job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
-    try:
-        if not ssf and "ingest_job" not in meta: job = {"run_date": day}  # only SSF rows always come from a fanout job
-        if date.fromisoformat(str(job.get("run_date") or "")).isoformat() < day: raise ValueError("older")
-    except ValueError:
-        return e(f"ingest_job.run_date {job.get('run_date')!r} is missing or before session {day}")
+    # A plain scheduled run of a single-endpoint source carries no session date: its job is absent or names only the
+    # dataset. A fanout job (always the case for SSF) carries the schedule day, which is not the provider's data day:
+    # an early publication is one session ahead of it.
+    plain = not ssf and ("ingest_job" not in meta or meta["ingest_job"] == {"dataset": dataset})
+    if not plain:
+        try:
+            scheduled_day = date.fromisoformat(str(job.get("run_date") or ""))
+            if scheduled_day < previous_chip_session(date.fromisoformat(day), is_session_day=governed_chip_session_day):
+                raise ValueError("older")
+        except ValueError:
+            return e(f"ingest_job.run_date {job.get('run_date')!r} is missing or too old for session {day}")
     if ssf and not (row.get("tombstone") or meta.get("tombstone")):
-        contract, month = str(row.get("contract") or meta.get("contract") or ""), str(row.get("contract_month") or meta.get("contract_month") or "")
-        raws = [x for x in (meta.get("raw_market_row"), row.get("raw_market_row")) if isinstance(x, dict)]
-        if not raws or not contract:
-            return e("record has no raw market row for its contract")
-        underlying = str(row.get("underlying_code") or meta.get("underlying_code") or "").strip()
-        margins = [x for x in (meta.get("raw_margin_row"), row.get("raw_margin_row")) if isinstance(x, dict)]
-        for raw, market in [(x, True) for x in raws] + [(x, False) for x in margins]:
-            names = {str(raw[k]).strip() for k in ("Contract", "契約代號") if raw.get(k)}
-            months = {str(raw[k]).strip() for k in ("ContractMonth(Week)", "ContractMonth", "到期月份(週別)") if raw.get(k)}
-            days = {"".join(c for c in str(raw[k]) if c.isdigit()) for k in ("Date", "日期") if raw.get(k)}
-            codes = {str(raw[k]).strip() for k in ("UnderlyingSecurityCode", "標的證券代號") if raw.get(k)}
-            if (names != {contract} or (months != {month} if market else months - {month}) or (market and not days)
-                    or days - {day.replace("-", ""), f"{int(day[:4]) - 1911}{day[5:7]}{day[8:]}"} or (codes and codes != {underlying})):
-                return e(f"raw row {sorted(names)} {sorted(months)} {sorted(days)} {sorted(codes)} != {contract} {month} {day} {underlying}")
-    if mode == "keyed_only":
-        return None  # the keyed store is the only store and was proven above
+        problem = _ssf_raw_rows_error(row, meta, day)
+        if problem:
+            return e(problem)
+    if mode == "keyed_only" and dataset in KEYED_DATASETS:
+        return None  # the keyed store is the only store of this dataset and was proven above
+    return _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, require_record_raw=ssf)
+
+
+def _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, *, require_record_raw):
+    """Run-file refs of the run: every partition is this run's, the session is present and the rows add up."""
     compact = "compact_schema" in refs
+    multi = dataset in MULTI_SESSION_CHIP_DATASETS
     if refs.get("unlisted_ref_count"):
         return e("manifest has unlisted refs")
-    checked = [("raw", None), ("normalized", None)]
-    if ssf or "raw_storage_refs" in meta:
+    checked = []
+    # The record lists each partition of the run; a compact receipt only groups them, so it goes first.
+    if require_record_raw or "raw_storage_refs" in meta or (multi and compact):
         checked.append(("record raw", meta.get("raw_storage_refs")))
+    for label in ("raw", "normalized"):
+        if compact:
+            entries = list((refs.get("stores") or {}).get(label) or ()) + list((refs.get("inline_refs") or {}).get(label) or ())
+        else:
+            entries = refs.get(f"{label}_refs")
+        checked.append((label, entries))
+    def is_day(text):
+        try:
+            return date.fromisoformat(text).isoformat() == text
+        except ValueError:
+            return False
+
+    partitions = None  # {date: rows} as the first explicit list states them
     for label, entries in checked:
-        if label != "record raw":
-            if compact:
-                entries = list((refs.get("stores") or {}).get(label) or ()) + list((refs.get("inline_refs") or {}).get(label) or ())
-            else:
-                entries = refs.get(f"{label}_refs")
-        rows, mine = 0, [x for x in entries or () if isinstance(x, dict) and x.get("dataset") == dataset]
+        rows, listed = 0, {}
+        tree = "normalized" if label == "normalized" else "raw"
+        mine = [x for x in entries or () if isinstance(x, dict) and x.get("dataset") == dataset]
         for x in mine:
-            uri = str(x.get("uri") or x.get("uri_pattern") or "").replace("{date}", day)
-            dates = {x.get("first_date"), x.get("last_date")} if "uri_pattern" in x else {x.get("date")}
-            tree = "normalized" if label == "normalized" else "raw"
-            if dates != {day} or f"/{dataset}/date={day}/" not in uri or f"/{tree}/" not in uri or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int:
+            grouped = "uri_pattern" in x
+            first = str(x.get("first_date" if grouped else "date"))
+            last = str(x.get("last_date" if grouped else "date"))
+            uri = str(x.get("uri") or x.get("uri_pattern") or "").replace("{date}", first)
+            # A multi-session run lists one partition per session; only a grouped range must span the target day.
+            in_range = is_day(first) and is_day(last) and (
+                first == last == day if not multi else first <= day <= last if grouped else True)
+            if (not in_range or f"/{dataset}/date={first}/" not in uri or f"/{tree}/" not in uri
+                    or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int):
                 return e(f"{label} ref is not this run's {day} partition: {x!r}")
             rows += x["row_count"]
+            if not grouped:
+                listed[first] = listed.get(first, 0) + x["row_count"]
         if not mine or rows != count:
             return e(f"{label} refs hold {rows} rows, expected {count}")
+        if not multi:
+            continue
+        if any("uri_pattern" in x for x in mine):
+            group = mine[0]
+            if (partitions is None or len(mine) != 1 or group.get("count") != len(partitions)
+                    or (group.get("first_date"), group.get("last_date")) != (min(partitions), max(partitions))):
+                return e(f"{label} group {mine!r} disagrees with the record's partitions")
+            continue
+        if (len(listed) != len(mine) or day not in listed or min(listed.values()) < 1
+                or (partitions is not None and listed != partitions)):
+            return e(f"{label} partitions {sorted(listed)!r} lack session {day} or disagree")
+        partitions = listed
     return None
 
 
@@ -1484,13 +1547,18 @@ def _refuse_thin_overlap(label: str, rows: Sequence[Mapping[str, Any]], stored: 
     """Refuse a batch sharing too few symbols with ``stored``; return the outside rows carrying no previous balance."""
     symbols = [str(row.get("symbol") or "").strip().upper() for row in rows]
     shared = sum(1 for symbol in symbols if symbol in stored)
-    if 0 < shared < MARGIN_CHAIN_MIN_OVERLAP_RATIO * min(len(rows), len(stored)):
+    keys = ("margin_previous_balance", "short_previous_balance")
+    unnumbered = sum(1 for symbol, row in zip(symbols, rows)
+                     if symbol not in stored and all(_numeric_balance(row.get(key)) is None for key in keys))
+    # Rows outside the anchor that state a previous balance cannot be checked at all: an anchor holding only a few
+    # of the batch's symbols must not date the rest.
+    numbered_outside = len(rows) - shared - unnumbered
+    if 0 < shared and (shared < MARGIN_CHAIN_MIN_OVERLAP_RATIO * min(len(rows), len(stored))
+                       or shared < MARGIN_CHAIN_MIN_OVERLAP_RATIO * (shared + numbered_outside)):
         raise ChipSessionUndecidable(
             f"{label} shares only {shared} of {len(rows)} payload / {len(stored)} stored symbols; refusing to store"
         )
-    keys = ("margin_previous_balance", "short_previous_balance")
-    return sum(1 for symbol, row in zip(symbols, rows)
-               if symbol not in stored and all(_numeric_balance(row.get(key)) is None for key in keys))
+    return unnumbered
 
 
 def verify_margin_session_chain(

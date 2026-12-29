@@ -1367,7 +1367,7 @@ def _storage_refs(dataset: str, run_id: str, count, day: str) -> dict:
 
     return {"ingest_run_id": run_id, "raw_refs": [_ref("raw")], "normalized_refs": [_ref("normalized")],
             "keyed_receipts": [{"dataset": dataset, "ingest_run_id": run_id, "status": "written",
-                                "partition": day, "run_key_count": count}]}
+                                "partition": day, "run_key_count": count, "stored_row_count": count}]}
 
 
 def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
@@ -1384,6 +1384,8 @@ def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
         nr.setdefault("contract_month", month)
         nr["raw_market_row"] = {"Date": day.replace("-", ""), "Contract": nr["contract"], "ContractMonth(Week)": month,
                                 **(nr.get("raw_market_row") or {})}
+        nr.setdefault("raw_margin_row", {"Contract": nr["contract"], "UnderlyingSecurityCode": str(
+            nr.get("underlying_code") or meta.get("underlying_code") or "")})
     meta["normalized_row"] = nr
 
     refs = _storage_refs("taifex_ssf_contracts", run_id, count, day)
@@ -10019,4 +10021,172 @@ def test_r6_ssf_success_and_skip_need_matching_storage_evidence(tmp_path: Path, 
         # A scope contradiction is refused by the scope check; a failed receipt by the verifier's receipt selection.
         needle = {"snapshot_underlyings": "snapshot_underlyings", "failed_receipt": "receipt"}.get(tamper, "storage evidence")
         assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+def _r8_store_and_replay(tmp_path: Path, call: dict, *, record_date: str, now: str, symbols: str, tamper=None):
+    """Official adapter -> isolated writer -> real manifest -> terminal verifier -> second preflight."""
+    from types import SimpleNamespace
+
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.pipeline import compact_bulk_market_record
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.scheduler import compact_receipt_storage_refs
+
+    connector, run_id = call["connector"], "run-r8-1"
+    records = execute_provider_owned_adapter(**call)
+    manifest = MarketDataStorageWriter(tmp_path / "store").write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)), connector=connector,
+    ).to_dict()
+    record = next(r for r in records if r.metadata["date"] == record_date)
+    meta = json.loads(json.dumps(dict(compact_bulk_market_record(record, manifest).metadata)))
+    stored = json.loads(json.dumps(compact_receipt_storage_refs(manifest)[0]))
+    if tamper is not None:
+        tamper(meta, stored)
+    cid, ds, count = connector.connector_id, call["fetch"]["request"]["dataset"], len(records)
+    now_tpe = datetime.fromisoformat(now)
+    started = now_tpe.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt = {"connector_id": cid, "ingest_run_id": run_id, "normalized_count": count, "status": "completed",
+               "typed_failure": None, "source_timestamp": finished, "source_timestamp_status": "valid",
+               "created_at": finished, "finished_at": finished, "storage_refs": stored}
+    provenance = {"source_ingest_run_id": run_id, "dataset": ds, "schema_hash": meta.get("schema_hash")}
+    readback = {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_run": {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"},
+                      "latest_receipt": {"ingest_run_id": run_id, "finished_at": finished, "normalized_count": count}},
+        "latest_source_record": {"source_id": record.source_id, "status": "normalized", "metadata": meta,
+                                 "provenance": provenance}}]}
+    for name, payload in (("receipts", {"receipts": [receipt]}), ("readback", readback), ("projection", {})):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    proc = _exec_embedded_python(
+        body, [cid, started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+               str(tmp_path / "projection.json"), symbols, ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script)}, label="verify-r8",
+        fixed_now=finished)
+    later = datetime.fromisoformat(now) if record_date == "2026-11-17" else datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    snap = _preflight_snapshot(record_date, calendar_day=later.date().isoformat())
+    preflight = _run_preflight_script(False, later, snap, profile=(cid, ds), readback=readback, receipts=[receipt],
+                                      active_symbols=symbols)
+    return proc, preflight, meta
+
+
+def _r8_plain_call(cid: str, payload: list) -> dict:
+    """The ordinary scheduled run of a single-endpoint profile: provisioned fetch config, no job parameters."""
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
+
+    provider = chip_profile_provider(cid)
+    fetch = SourceProvisioningReconciler._fetch_for_requirement(
+        None, dict(provider.fetch_config()), connector_id=cid, requirement=None)
+    fetch["request"] = {**fetch["request"], "payload": payload}
+    return dict(connector=provider.connector(), fetch=fetch, trace_id="r8", job_parameters={})
+
+
+_R8_TAIFEX = ROOT / "services/source_ingestion/tests/fixtures/taifex_openapi_forms"
+_R8_TX_ROW = {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "一般",
+              "Open": "1", "High": "1", "Low": "1", "Last": "1", "Volume": "1", "SettlementPrice": "1",
+              "OpenInterest": "1"}
+
+
+def _r8_plain_payload(cid: str) -> list:
+    if cid.endswith("margin-balances"):
+        key = "SecuritiesCompanyCode" if "tpex" in cid else "Code"
+        return [{key: "2330", "Date": "1151224", "MarginPurchaseBalance": "10", "ShortSaleBalance": "1"}]
+    if cid == "tw-official-tpex-institutional-flow":
+        return [{"Date": "20261224", "SecuritiesCompanyCode": "6488"}]
+    if cid == "tw-taifex-tx-daily":
+        return [dict(_R8_TX_ROW)]
+    name = "institutional_json_derived.json" if "institutional" in cid else "put_call_ratio_json_recorded.json"
+    row = json.loads((_R8_TAIFEX / name).read_text(encoding="utf-8-sig"))[0]
+    return [{**row, ("日期" if "日期" in row else "Date"): "20261224"}]
+
+
+@pytest.mark.parametrize("cid", [
+    "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow",
+    "tw-taifex-institutional-positions", "tw-taifex-put-call", "tw-taifex-tx-daily",
+])
+def test_r8_plain_scheduled_run_is_complete_and_needs_no_second_fetch(tmp_path: Path, monkeypatch, cid: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    proc, pf, meta = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW")
+    assert set(meta["ingest_job"]) == {"dataset"}
+    assert proc.returncode == 0, proc.stderr
+    assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+@pytest.mark.parametrize("tamper", ["none", "no_refs", "target_partition_missing", "row_short"])
+def test_r8_put_call_multi_session_partitions(tmp_path: Path, monkeypatch, mode: str, tamper: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    payload = json.loads((_R8_TAIFEX / "put_call_ratio_json_recorded.json").read_text(encoding="utf-8-sig"))
+    call = _r8_plain_call("tw-taifex-put-call", payload)
+    call["job_parameters"] = {"dataset": "taifex_options_chip", "run_date": "2026-11-17"}
+
+    def change(meta: dict, stored: dict) -> None:
+        if tamper == "no_refs":
+            for key in ("stores", "inline_refs"):
+                stored.pop(key, None)
+        elif tamper == "target_partition_missing":
+            meta["raw_storage_refs"] = [r for r in meta["raw_storage_refs"] if r["date"] != "2026-11-17"]
+        elif tamper == "row_short":
+            meta["raw_storage_refs"] = meta["raw_storage_refs"][1:]
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-11-17", now="2026-11-18T08:25:00+08:00",
+                                       symbols="2330.TW", tamper=change)
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert pf["status"] != "proceed", pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("mode,tamper", [
+    ("dual", "none"), ("keyed_only", "none"), ("dual", "stored_short"), ("keyed_only", "stored_short"),
+    ("keyed_only", "stored_missing"), ("keyed_only", "other_run"), ("keyed_only", "stored_more"),
+    ("dual", "market_alias"), ("dual", "margin_no_underlying"),
+])
+def test_r8_ssf_early_publication_and_stored_evidence(tmp_path: Path, monkeypatch, mode: str, tamper: str) -> None:
+    """12/25 06:49 the job is scheduled for 12/23 while the provider already serves 12/24."""
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-23"
+
+    def change(meta: dict, stored: dict) -> None:
+        proof = (stored.get("keyed_receipts") or [{}])[0]
+        nrow = meta["normalized_row"]
+        if tamper == "stored_short":
+            proof["stored_row_count"] = 100
+        elif tamper == "stored_missing":
+            del proof["stored_row_count"]
+        elif tamper == "stored_more":
+            proof["stored_row_count"] = 200
+        elif tamper == "other_run":
+            stored["keyed_receipts"].append({**proof, "ingest_run_id": "run-other"})
+        elif tamper == "market_alias":
+            nrow["raw_market_row"]["contract"] = "ZZF"
+        elif tamper == "margin_no_underlying":
+            del nrow["raw_margin_row"]["UnderlyingSecurityCode"]
+
+    proc, pf, meta = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T06:49:00+08:00",
+        symbols=",".join(f"{2000 + i}.TW" for i in range(21)), tamper=change)
+    assert meta["ingest_job"]["run_date"] == "2026-12-23"
+    if tamper in {"none", "stored_more"}:
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
         assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf

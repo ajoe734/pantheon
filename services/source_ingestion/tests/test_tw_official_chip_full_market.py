@@ -975,3 +975,28 @@ def test_full_market_rows_need_an_identity_and_cannot_conflict(connector_id, ven
     with pytest.raises(SourceEvidenceError, match="conflicting rows"):
         parse([row, other])
     assert {r.metadata["provider_listed_count"] for r in parse([row, dict(row)])} == {len(parse([row]))}
+
+
+@pytest.mark.parametrize("skipped_sessions", [False, True])
+def test_r8_one_symbol_anchor_cannot_date_a_batch_with_stated_balances(tmp_path, skipped_sessions) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    stored = records[0].metadata
+    if skipped_sessions:  # the only anchor is one session further back
+        stored = {**stored, "date": "2026-12-22", "event_time": "2026-12-22", "normalized_row": {
+            **stored["normalized_row"], "date": "2026-12-22", "event_time": "2026-12-22", "session_chain": {}}}
+    write("2026-12-22" if skipped_sessions else "2026-12-23", [stored])
+    following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "500"} for row in payload]
+    with pytest.raises(SourceEvidenceError, match="shares only 1"):
+        fetch(following)
+
+
+@pytest.mark.parametrize("connector_id,venue", [(TWSE_MARGIN, "TWSE"), ("tw-official-tpex-margin-balances", "TPEx")])
+def test_r8_margin_symbol_alias_is_stored_and_counted(connector_id, venue) -> None:
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=connector_id)
+    rows = [{"Code": "2330", "Date": "1151224", "MarginPurchaseBalance": "90"},
+            {"symbol": "2317", "Date": "1151224", "MarginPurchaseBalance": "100"}]
+    records = adapter.records_from_payload("tw_margin_short_balance", venue, rows,
+                                           fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ))
+    assert {r.metadata["normalized_row"]["symbol"] for r in records} == {"2330", "2317"}
+    assert {r.metadata["provider_listed_count"] for r in records} == {2}

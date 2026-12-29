@@ -3693,3 +3693,29 @@ def test_r7_ssf_alias_conflict_ignores_column_case() -> None:
     with pytest.raises(SourceEvidenceError, match="conflicting Contract"):
         taiwan_official._refuse_conflicting_aliases(
             "DailyMarketReportFut", {"Contract": "AAF", "contract": "ZZF"}, taiwan_official._TAIFEX_SSF_COLUMN_ALIASES)
+
+
+def test_ssf_market_underlying_contradiction_is_refused_before_storage():
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    call = ssf_call(21, 5000)
+    for row in call["fetch"]["request"]["payload"]["DailyMarketReportFut"][50:55]:
+        row["UnderlyingSecurityCode"] = "9999"
+    with pytest.raises(SourceEvidenceError, match="contradicts"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("old,new", [("Date", "TradingDate"), ("Contract", "contract")])
+def test_ssf_accepted_market_column_spellings_are_accepted_on_readback(old, new):
+    from services.source_ingestion.chip_publication_schedule import _ssf_raw_rows_error
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    call = ssf_call(1, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["DailyMarketReportFut"] = [
+        {new if key == old else key: value for key, value in row.items()} for row in payload["DailyMarketReportFut"]
+    ]
+    for record in execute_provider_owned_adapter(**call):
+        assert _ssf_raw_rows_error(record.metadata["normalized_row"], record.metadata, "2026-12-23") is None

@@ -1796,6 +1796,12 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         whole_market_profile = self._is_company_profile(dataset)
         provider_listed_count = 0
         if full_market:
+            # The listed count is the completeness denominator: a row the normalizer drops must not shrink it.
+            if len(normalized_rows) != len(_rows_from_payload(payload)):
+                raise SourceEvidenceError(
+                    f"{self.connector_id} {dataset}: normalized {len(normalized_rows)} of "
+                    f"{len(_rows_from_payload(payload))} provider rows"
+                )
             unique: dict[str, Mapping[str, Any]] = {}
             for row in normalized_rows:
                 if unique.setdefault(str(row["symbol"]), row) != row:
@@ -2402,7 +2408,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         trade_date: str | None,
         available_time: str | None,
     ) -> dict[str, Any] | None:
-        symbol = _text(_first(row, "股票代號", "SecuritiesCompanyCode", "Code", "證券代號")).upper()
+        symbol = _text(_first(row, *_FULL_MARKET_SYMBOL_COLUMNS)).upper()
         raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date")
         raw_date_text = _raw_date_text(raw_date)
         date = _roc_date_to_iso(raw_date_text if raw_date_text is not None else trade_date)
@@ -3186,6 +3192,20 @@ def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequ
             raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(map(str, values))!r}")
 
 
+def ssf_raw_row_identity(row: Mapping[str, Any]) -> dict[str, str]:
+    """Identity of one raw SSF row, read with the same column aliases on write and readback.
+
+    Raises ``SourceEvidenceError`` on conflicting spellings of one field or a broken date; absent fields are ''.
+    """
+    _refuse_conflicting_aliases("SSF raw row", row, _TAIFEX_SSF_COLUMN_ALIASES)
+    return {
+        "contract": _text(_first(row, "Contract", "契約代號")),
+        "month": _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)")),
+        "date": _extract_strict_chip_raw_date(row, connector_id="SSF raw row", dataset=TAIFEX_SSF_DATASET),
+        "underlying": _normalize_ssf_underlying_code(_first(row, "UnderlyingSecurityCode", "標的證券代號")),
+    }
+
+
 def taifex_ssf_normalized_rows(
     payload: Mapping[str, Any],
     *,
@@ -3355,6 +3375,15 @@ def taifex_ssf_normalized_rows(
                 f"(underlying {margins[code]['underlying_code']}) missing from stockLists"
             )
         unit_underlying = _normalize_ssf_underlying_code(unit_row.get("underlying_code"))
+        market_underlying = _text(_first(row, "UnderlyingSecurityCode", "標的證券代號"))
+        if market_underlying and any(
+            expected and _normalize_ssf_underlying_code(market_underlying) != expected
+            for expected in (unit_underlying, margins.get(code, {}).get("underlying_code"))
+        ):
+            raise SourceEvidenceError(
+                f"taifex_ssf_contracts join mismatch for {code}: market row underlying {market_underlying!r} "
+                "contradicts the margin table or stockLists"
+            )
         if code not in margins:
             if not scope or (unit_underlying and unit_underlying in scope):
                 absent_contracts.add(code)
