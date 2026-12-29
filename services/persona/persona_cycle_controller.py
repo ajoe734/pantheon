@@ -1868,13 +1868,18 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
     """Evaluate the latest complete session up to ``session``, then read that session's active records
     and market state. Never raises.
 
-    ``save_receipt(request_id, response)`` gets each successful evaluate whose request carried an id."""
+    ``save_receipt(request_id, response)`` gets each successful evaluate whose request carried an id.
+    Only a transport timeout identifies a registry stage. A failed read discards partial records
+    but leaves the original evaluation receipt intact."""
     if transport is None:
         return _unavailable("registry_unconfigured", session)
     requested = session
     try:
-        status, body = transport("POST", "/api/registry/regime/evaluate",
-                                 {"session": requested, "market": MARKET, "latest_complete_session": True})
+        try:
+            status, body = transport("POST", "/api/registry/regime/evaluate",
+                                     {"session": requested, "market": MARKET, "latest_complete_session": True})
+        except TimeoutError:
+            return _unavailable("registry_unavailable:TimeoutError:evaluate", session)
         if status != 200:
             return _unavailable(_format_regime_refusal_reason(status, body), session)
         request_id = getattr(transport, "last_request_id", None)
@@ -1888,7 +1893,11 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
         records: dict[str, dict[str, Any]] = {}
         missing: list[str] = []
         for sid in dict.fromkeys(strategy_ids):
-            code, record = transport("GET", f"/api/registry/regime/strategies/{quote(sid, safe='')}/active", None)
+            path = f"/api/registry/regime/strategies/{quote(sid, safe='')}/active"
+            try:
+                code, record = transport("GET", path, None)
+            except TimeoutError:
+                return _unavailable("registry_unavailable:TimeoutError:active", session, requested)
             if (code == 200 and isinstance(record, dict) and record.get("regime_id")
                     and record.get("state", "active") == "active"
                     and record.get("model_status", "approved") == "approved"
@@ -1898,7 +1907,10 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
                 missing.append(sid)
         macro = None
         market_state = None
-        code, ms = transport("GET", f"/api/registry/regime/market-state/{MARKET}/{session}", None)
+        try:
+            code, ms = transport("GET", f"/api/registry/regime/market-state/{MARKET}/{session}", None)
+        except TimeoutError:
+            return _unavailable("registry_unavailable:TimeoutError:market-state", session, requested)
         if code == 200 and isinstance(ms, dict):
             for row in ms.get("market_states") or []:
                 if (not isinstance(row, dict) or row.get("model_status", "approved") != "approved"
