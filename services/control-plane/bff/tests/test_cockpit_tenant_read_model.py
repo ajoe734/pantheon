@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import copy
 import json
+import runpy
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -509,10 +512,63 @@ def test_refresh_interval_is_bounded(monkeypatch):
 # --- max serve age (BFF-COCKPIT-READ-MODEL-MAX-AGE-20261212) ------------------
 
 HOSTED_IDLE_SECONDS = 29737.0     # hosted 2026-12-10T16:42Z: age_seconds of the first read after idle
+DEV_IDLE_SECONDS = 183.476
 
 
 def read_model(payload):
     return payload["meta"]["read_model"]
+
+
+@pytest.fixture
+def dev_defaults(monkeypatch):
+    monkeypatch.setenv("PANTHEON_ENV", "dev")
+    for name in (crm.REFRESH_ENV, crm.MAX_SERVE_AGE_ENV, crm.STALE_WAIT_ENV, crm.COLD_WAIT_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def idle_clock(dev_defaults, monkeypatch):
+    """Advance the model's wall and monotonic clocks together, leaving HTTP and auth alone."""
+    start = datetime.now(timezone.utc)
+    elapsed = 0.0
+
+    class ModelTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (start + timedelta(seconds=elapsed)).astimezone(tz)
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        return ModelTime.now(timezone.utc)
+
+    monkeypatch.setattr(crm, "datetime", ModelTime)
+    monkeypatch.setattr(COCKPIT_READ_MODEL, "clock", lambda: elapsed)
+    return advance
+
+
+def test_dev_first_read_after_short_idle_passes_roster_probe(calibrated_control_room_client, idle_clock):
+    client, _ = calibrated_control_room_client
+    probe = Path(__file__).resolve().parents[4] / "acceptance/probes/cockpit-roster-under-concurrent-reads"
+    check = runpy.run_path(str(probe))["check"]
+    first = get(client)
+    now = idle_clock(DEV_IDLE_SECONDS)
+    old = check(first, now=now)
+    assert old["read_model_age_seconds"] == DEV_IDLE_SECONDS
+    assert old["failed"] == ["read_model_age_exceeded"]
+    try:
+        second = get(client)
+        verdict = check(second, now=now)
+        assert verdict["passed"], verdict
+        assert verdict["roster_personas"] == verdict["roster_runtimes"] == 3
+        assert read_model(second)["built_at"] == crm.utc_iso(now) != read_model(first)["built_at"]
+        assert read_model(second)["age_seconds"] == verdict["read_model_age_seconds"] == 0
+        assert "waited_seconds" in read_model(second)
+        assert "rebuild_wait_exhausted" not in read_model(second)
+        assert {surfaces(second)[key]["built_at"] for key in SURFACES.values()} == {crm.utc_iso(now)}
+        assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+    finally:
+        wait_idle()
 
 
 def gate_builds(monkeypatch, *, fail=False):
