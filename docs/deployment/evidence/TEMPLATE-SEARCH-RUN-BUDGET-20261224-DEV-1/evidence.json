@@ -1,0 +1,72 @@
+{
+  "task_id": "TEMPLATE-SEARCH-RUN-BUDGET-20261224-DEV-1",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "recorded_on": "2026-12-29",
+  "baseline": "8af40b8681799c5d31a189bd8329ba826dee5861",
+  "change": "Keep requested family priority and the registry-id slots for each library and family. Within those slots, give each expression and input mapping one untried variant per round. Parameter values do not define the shape. Fewer attempts for the shape go first within a round, then the shape's first registry id. Variants retain registry-id order. No scores, market readings or gate outcomes enter the order.",
+  "replay": {
+    "fixture": "Local setup_search with 120 days of recorded TWSE data, test attestation, registered qlib_alpha158 time_series volume templates, isolated ResearchDemandStore and SharedReplicationGate. Reload stores for each run. Read template ids through run_attempt_ids. Below, ids omit the common qlib_alpha158 prefix.",
+    "before_first": ["CORD10", "CORD20", "CORD30", "CORD5", "CORD60", "CORR10", "CORR20", "CORR30", "CORR5", "CORR60"],
+    "before_after_ten_cord_corr": ["VMA10", "VMA20", "VMA30", "VMA5", "VMA60", "VSTD10", "VSTD20", "VSTD30", "VSTD5", "VSTD60"],
+    "after_first": ["CORD10", "CORR10", "VMA10", "VSTD10", "VSUMD10", "VSUMN10", "VSUMP10", "WVMA10", "CORD20", "CORR20"],
+    "after_second": ["VMA20", "VSTD20", "VSUMD20", "VSUMN20", "VSUMP20", "WVMA20", "CORD30", "CORR30", "VMA30", "VSTD30"],
+    "after_with_ten_cord_corr_already_seen": ["VMA10", "VSTD10", "VSUMD10", "VSUMN10", "VSUMP10", "WVMA10", "VMA20", "VSTD20", "VSUMD20", "VSUMN20"],
+    "coverage": "Forward and reversed input produced identical batches. Starting fresh or with the ten prior ids reached 40 distinct receipts and 40 family trials. A further run added zero. The regression also alternates input order across restarts.",
+    "slot_check": "Checked all 182 registry entries for two priority sets (empty, volume plus momentum) and seen prefixes of length 0, 1, 3, 10, 29, 60, 105 and 160. Shuffled input (seed 20261229) and reversed input agreed. All ids, per-family continuation and the prior family sequence among unseen slots were preserved. A single global suffix across families can differ on restart because seen ids retain their original registry positions.",
+    "scope": "Scheduling and trial accounting only. This short-history fixture makes no claim about signal diversity, gate success, pool refill or hosted behavior. The coordinator owns exact release and steady-service checks."
+  },
+  "runtime_budget": {
+    "cadence": "Existing 10:00 UTC weekday cycle. Four open demands across three personas, up to 40 fresh evaluations per cycle.",
+    "bounds": "At most ten fresh evaluations per demand per run. No new evaluation starts at or after 600 seconds. Family cap 500. Existing memory and time checks apply to each fresh evaluation.",
+    "size_and_retention": "One receipt per attempted template per demand, 171 time-series templates in this catalog. Prior sizing (TEMPLATE-SEARCH-RUN-BUDGET-20261224/evidence.json) estimated 1,166,008 bytes/day for four demands and the same for run receipts. These are estimates from the existing writer. Demands expire after 30 days, closed receipt bodies compact 60 days after expiry. Historical records and run retention are unchanged.",
+    "additional_records_per_day": 0,
+    "additional_bytes_per_day": 0,
+    "manifest_sync_required": false,
+    "cleanup": "No new timer, writer or field. Temporary ordering data scales with catalog size and is released during the search."
+  },
+  "validation": {
+    "environment": "Python 3.12, provision_python_distribution.py in the worker temporary directory. Commands use Bash brace expansion.",
+    "passed": 132,
+    "checks": [
+      {
+        "command": "timeout -k 15 280 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'variant_rotation or volume_variants'",
+        "exit": 0,
+        "passed": 3
+      },
+      {
+        "command": "timeout -k 15 240 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'mid_score_match or one_search_evaluates or no_evaluation_starts or search_killed or time_spent_loading or guard_after_an_attempt or memory_guard_is_read or later_evaluations or registry_binding_mismatch or exhausted_family or cycle_match_is_recorded'",
+        "exit": 0,
+        "passed": 23
+      },
+      {
+        "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1; timeout -k 15 1000 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_persona_cycle_demand_integration.py::test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_admit_trial",
+        "exit": 0,
+        "passed": 1
+      },
+      {
+        "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1; timeout -k 15 660 python -m pytest -q --disable-warnings --tb=short services/research/tests/{test_research_demand,test_template_match_receipts,test_template_search_same_day_reuse,test_template_pass_governance_wiring,test_candidate_registration}.py",
+        "exit": 0,
+        "passed": 67
+      },
+      {
+        "command": "timeout -k 15 550 python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/{test_queue,test_replication_entries_read}.py services/research/tests/test_template_search_process.py scripts/test_probe_template_search_timing.py",
+        "exit": 0,
+        "passed": 38
+      }
+    ],
+    "not_counted": [
+      {
+        "files": "services/research/tests/{test_template_demand_search,test_template_search_same_day_reuse,test_template_match_receipts,test_template_pass_governance_wiring,test_persona_cycle_demand_integration,test_research_demand,test_candidate_registration}.py",
+        "timeout_seconds": 950,
+        "exit": 124
+      },
+      {
+        "files": "services/research/tests/{test_template_search_same_day_reuse,test_template_match_receipts,test_template_pass_governance_wiring,test_persona_cycle_demand_integration,test_research_demand,test_candidate_registration}.py",
+        "timeout_seconds": 395,
+        "exit": 124
+      }
+    ],
+    "limits": "Two broader sequential batches timed out. Only the five independent, completed batches above are counted. No full-suite or hosted claim."
+  }
+}
