@@ -156,6 +156,7 @@ PINNED_PROBE_IDS = (
     "probe:persona-tool-gap-intake-readback",
     "probe:persona-tool-mcp-registration-readback",
     "probe:persona-tool-profile-revision-readback",
+    "probe:source-retention-dry-run",
     "probe:trade-journey-parked-expired",
     "probe:trade-journey-quantity-adjustment",
     "probe:trade-journey-readable",
@@ -169,7 +170,8 @@ PINNED_CONTAINER_PROBES = {
     "probe:paper-parked-operator-pause": "paper-signal-producer",
     "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
     "probe:paper-risk-facts-available": "paper-signal-producer",
-    "probe:daily-bars-volume": "source-ingest-scheduler",
+    "probe:daily-bars-volume": "persona",
+    "probe:source-retention-dry-run": "persona",
     # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
     "probe:persona-tool-capability-request-readback": "persona",
     "probe:persona-tool-profile-revision-readback": "persona",
@@ -245,6 +247,8 @@ def _assert_release_replay(probes, state):
         if item["id"] in added:  # without container inputs a new state probe skips, never passes
             assert item["status"] == "skipped" and item["exit_code"] == 77, item
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
+                     "probe:daily-bars-volume",
+                     "probe:source-retention-dry-run",
                      "probe:paper-corporate-action-quantity",
                      "probe:paper-ledger-carry-across-bindings",
                      "probe:paper-ledger-published-positions",
@@ -1694,7 +1698,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}"
     try:
-        # 1. daily-bars-volume streamed on stdin with source-ingest-scheduler's SOURCE_INGEST_API_URL
+        # 1. daily-bars-volume streamed on stdin with persona's SOURCE_INGEST_API_URL
         dbv_path = repo_root / "acceptance" / "probes" / "daily-bars-volume"
         _, dbv_stdin = stage._probe_exec_plan(dbv_path, dbv_path.read_text(encoding="utf-8"))
         dbv_run = subprocess.run(
