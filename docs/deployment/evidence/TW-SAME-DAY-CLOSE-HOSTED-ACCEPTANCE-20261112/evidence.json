@@ -1,7 +1,7 @@
 {
   "schema_version": "task_evidence.v1",
   "task_id": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
-  "owner": "Human/Ops",
+  "owner": "Codex",
   "reviewer": "Claude",
   "kind": "hosted read-only acceptance evidence consolidation",
   "verdict": "ready_for_review",
