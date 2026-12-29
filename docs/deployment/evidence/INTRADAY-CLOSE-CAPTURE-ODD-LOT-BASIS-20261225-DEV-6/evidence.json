@@ -259,5 +259,7 @@
       "deploy/collector/tests not rerun: no collector file changed in this fix"
     ],
     "hosted": "Not run."
-  }
+  },
+  "review_findings_7a89d7fa0a": [{"finding": "1 a complete bundle without rows counted as cursor progress before a paused or empty-partial price run, so held and passed bundles were never read", "fix": "behind an unresolved price run only deliverable rows count as progress", "proof": ["a_prefix_without_rows_never_holds_back_what_lies_before_it"]}, {"finding": "2 held bundles always took the reread limit and read budget ahead of passed ones", "fix": "held, passed and failed waiting bundles share one order (unfinished proof, longest unread, cursor); limits unchanged; ahead bundles still settle in cursor order", "proof": ["held_and_passed_bundles_share_the_reread_turns", "a_slow_bundle_does_not_keep_the_whole_read_budget", "a_waiting_bundle_takes_turns_with_replays_without_a_price_run_ahead"]}],
+  "verification_7a89d7fa0a_fixes": {"head_tested": "097309c1d1 plus the reread order for the no-price-ahead path", "results": ["test_intraday_volume_bounds.py: 600 passed, 6 skipped", "other test_collector_*, test_intraday_*, test_retention*: 2096 passed, 5 skipped", "deploy/collector/tests: 864 passed, 8 skipped", "acceptance retention dry run and intraday hosted (offline): 652 passed", "timed-out batches were split and rerun; none counted as passed"]}
 }
