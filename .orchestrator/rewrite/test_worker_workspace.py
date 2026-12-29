@@ -2477,6 +2477,115 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 {**config, "worker_worktree_cleanup": cleanup}, task, state
             )
 
+    def _assert_no_launch_untouched(self, config, task, state) -> None:
+        """Real process_queue: nothing launched, lease, index and files intact."""
+        before = self._full_snapshot()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [], record)
+        self.assertEqual(self._full_snapshot(), before)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def _only_index_behind(self):
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        entry = self._git(self.worktree, "ls-tree", "HEAD^", "scoped_service.py").split()
+        self._git(self.worktree, "update-index", "--cacheinfo", f"{entry[0]},{entry[2]},scoped_service.py")
+
+    def test_refused_resume_never_repairs_the_index(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._only_index_behind()
+        self._assert_no_launch_untouched(config, {**task, "artifacts": ["docs/evidence/"]}, state)
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        lease["last_target_agent"] = "Codex"
+        self._assert_no_launch_untouched(config, task, state)
+        lease["last_target_agent"] = "Claude2"
+        with mock.patch.object(worker_workspace, "_archive_dirty_worktree", return_value=None):
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_clean_tree_with_live_writer_or_unfinished_merge_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.worktree)
+        try:
+            self._assert_no_launch_untouched(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+        (self._gitdir() / "MERGE_HEAD").write_text(self.source_head + "\n", encoding="utf-8")
+        self._assert_no_launch_untouched(config, task, state)
+
+    def test_requeued_record_is_not_proof_of_never_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        record = state["queue"]["events"]["evt-1"]
+        record.update(status="started", run_id="run-9", lease_owner="run-9")
+        worker_workspace._supervisor_module()._reset_queue_record_for_redispatch(
+            record, reason="boot reconciliation"
+        )
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_exit_record_of_another_run_proves_nothing(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["queue"]["events"]["evt-0"] = {
+            "status": "queued", "run_id": "run-9",
+            "intent": state["queue"]["events"]["evt-0"]["intent"],
+        }
+        state["workers"]["run-0"] = {
+            "task_id": self.task_id, "queue_event_id": "evt-0", "status": "failed",
+        }
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_backslash_name_cannot_alias_an_artifact_path(self) -> None:
+        config, task, state = self._exited_fixture()
+        (self.worktree / "docs\\evidence\\new.json").write_text("stray\n", encoding="utf-8")
+        self._git(self.worktree, "add", "docs\\evidence\\new.json")
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_inconsistent_archive_manifest_is_rebuilt_from_the_checkout(self) -> None:
+        config, task, state = self._exited_fixture()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+
+        def omit_raw(manifest):
+            for key in ("file_checksums", "file_modes"):
+                del manifest[key]["docs/evidence/raw.bin"]
+            manifest["deleted_files"].append("docs/evidence/raw.bin")
+            return manifest
+
+        for damage in (omit_raw, lambda m: [], lambda m: {**m, "file_checksums": None}):
+            lease = state["worker_worktrees"]["leases"][self.task_id]
+            archive = Path(lease["wip_resume"]["archive"])
+            path = archive / "manifest.json"
+            path.write_text(json.dumps(damage(json.loads(path.read_text()))), encoding="utf-8")
+            (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+            self.assertTrue(ok, error)
+            rebuilt = state["worker_worktrees"]["leases"][self.task_id]["wip_resume"]["archive"]
+            self.assertNotEqual(Path(rebuilt), archive)
+            self.assertTrue((Path(rebuilt) / "files" / "docs" / "evidence" / "raw.bin").is_file())
+
+    def test_old_content_and_patches_count_against_archive_limits(self) -> None:
+        config, task, state = self._exited_fixture()
+        large = self.worktree / "docs" / "evidence" / "large.txt"
+        large.write_text("x\n" * 32768, encoding="utf-8")
+        self._git(self.worktree, "add", "docs/evidence/large.txt")
+        self._git(self.worktree, "commit", "-q", "-m", "large", "--", "docs/evidence/large.txt")
+        large.unlink()
+        both = {"archive_max_file_bytes": 4096, "archive_max_total_bytes": 4096}
+        for limits in (both, {"archive_max_total_bytes": 4096}):
+            cleanup = {**config["worker_worktree_cleanup"], **limits}
+            self._assert_exit_resume_refused(
+                {**config, "worker_worktree_cleanup": cleanup}, task, state
+            )
+
+    def test_archive_failing_verification_is_not_left_behind(self) -> None:
+        config, task, state = self._exited_fixture()
+        with mock.patch.object(worker_workspace, "_owner_archive_matches", return_value=False):
+            self._assert_exit_resume_refused(config, task, state)
+            self._assert_exit_resume_refused(config, task, state)
+
     # -- real planner -> reservation -> process_queue reopen regression ------
 
     def _real_flow_fixture(self, *, owner="Claude2", reviewer="Codex"):

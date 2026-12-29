@@ -1362,7 +1362,9 @@ def _refresh_reused_worker_worktree(
 
 
 def _task_artifact_covers(artifacts: list[str], path: str) -> bool:
-    candidate = path.replace("\\", "/")
+    if "\\" in path:
+        return False
+    candidate = path
     if candidate.startswith("./"):
         candidate = candidate[2:]
     if not candidate or candidate.startswith("/") or ".." in candidate.split("/"):
@@ -1587,6 +1589,14 @@ _EXITED_WORKER_STATUSES = frozenset(
 )
 
 
+# Any of these on a queue record shows that a run may once have held it.
+_LAUNCH_TRACES = (
+    "run_id", "lease_owner", "lease_acquired_at", "lease_expires_at", "lease_released_at",
+    "processed_at", "requeued_at", "requeue_reason", "retry_parent_run_id",
+    "approval_parent_run_id",
+)
+
+
 def _exited_owner_resume_refusal(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -1653,19 +1663,28 @@ def _exited_owner_resume_refusal(
         return "active_worker"
     if _unreleased_delivery(state, task_id):
         return "queue.unreleased_lease"
-    # Exit evidence must belong to the run that held this delivery.
-    run = str(record.get("lease_owner") or "")
+    # Exit evidence must belong to the run that held this delivery. A requeue
+    # erases that identity, so an older retry/approval parent cannot stand in.
+    named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
+    if len(named) > 1:
+        return "queue.run_conflict"
+    run = next(iter(named), "")
+    if not run and not record.get("requeued_at"):
+        run = str(
+            record.get("retry_parent_run_id") or record.get("approval_parent_run_id") or ""
+        )
     released = bool(
         run and record.get("status") in {"completed", "failed"}
         and record.get("lease_released_at")
     )
-    exited = any(
+    exited = bool(run) and any(
         worker.get("queue_event_id") == event_id
-        and (not run or (state.get("workers") or {}).get(run) is worker)
+        and (state.get("workers") or {}).get(run) is worker
         for worker in workers
     )
+    # Empty run fields prove nothing once a delivery was started and cleared.
     never_launched = (
-        not run and not record.get("run_id")
+        not any(record.get(key) for key in _LAUNCH_TRACES)
         and (lease.get("wip_resume") or {}).get("event_id") == event_id
     )
     if not (released or exited or never_launched):
@@ -1677,12 +1696,13 @@ def _unreleased_delivery(state: Mapping[str, Any], task_id: str) -> bool:
     """True if a delivery of this task still leases a run not shown to have exited."""
     workers = state.get("workers") or {}
     for record in ((state.get("queue") or {}).get("events") or {}).values():
+        run = record.get("lease_owner") or record.get("run_id")
         if (
             (record.get("intent") or {}).get("task_id") != task_id
-            or not record.get("lease_owner") or record.get("lease_released_at")
+            or not run or record.get("lease_released_at")
         ):
             continue
-        worker = workers.get(record["lease_owner"])
+        worker = workers.get(run)
         if (
             not worker or str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
             or pid_is_alive(worker.get("pid"))
@@ -1760,18 +1780,17 @@ def _owner_dispatch_safety_refusal(
     """
     try:
         _check_visible_index(worktree_path)
-        if not _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all"):
-            return None
-        lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
-        if lease and lease.get("branch") and lease["branch"] != branch:
-            return "lease.branch"
-        if any(
-            _paths_overlap(worktree_path, active)
-            for active in active_worker_workspace_roots(config, state)
-        ):
-            return "active_worker"
-        if _unreleased_delivery(state, task_id):
-            return "queue.unreleased_lease"
+        if _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all"):
+            lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
+            if lease and lease.get("branch") and lease["branch"] != branch:
+                return "lease.branch"
+            if any(
+                _paths_overlap(worktree_path, active)
+                for active in active_worker_workspace_roots(config, state)
+            ):
+                return "active_worker"
+            if _unreleased_delivery(state, task_id):
+                return "queue.unreleased_lease"
         _check_quiet_checkout(worktree_path)
     except (OSError, RuntimeError, ValueError) as exc:
         return str(exc)
@@ -1820,13 +1839,21 @@ def _owner_wip_snapshot(
         worktree_path, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z",
     )
     digest, total = hashlib.sha256(f"{branch}\0{staged}".encode("utf-8", "surrogateescape")), 0
+
+    def blob_size(oid: str) -> int:
+        if not oid.strip("0"):
+            return 0
+        size = int(_index_git(worktree_path, "cat-file", "-s", oid))
+        if 0 < max_file < size:
+            raise RuntimeError("wip_too_large")
+        return size
+
     for fields in staged.split("\0")[:-1:2]:
-        oid = fields.split()[3]
-        if oid.strip("0"):
-            size = int(_index_git(worktree_path, "cat-file", "-s", oid))
-            if 0 < max_file < size:
-                raise RuntimeError("wip_too_large")
-            total += size
+        blob_size(fields.split()[2])
+        total += blob_size(fields.split()[3])
+    unstaged = _index_git(worktree_path, "diff", "--raw", "--no-abbrev", "--no-renames", "-z")
+    for fields in unstaged.split("\0")[:-1:2]:
+        blob_size(fields.split()[2])
     for entry in sorted(_git_dirty_entries(worktree_path), key=lambda item: item["path"]):
         code, name = entry["status"], entry["path"]
         if "U" in code or set(code) & {"R", "C"} or not _task_artifact_covers(artifacts, name):
@@ -1841,6 +1868,23 @@ def _owner_wip_snapshot(
     return _index_git(worktree_path, "rev-parse", "HEAD").strip(), digest.hexdigest()
 
 
+def _bounded_git_bytes(worktree_path: Path, args: list[str], limit: int | None) -> bytes:
+    """Raw git output, stopping git as soon as it exceeds limit bytes."""
+    output = bytearray()
+    with subprocess.Popen(
+        ["git", "-C", str(worktree_path), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as proc:
+        while chunk := proc.stdout.read(64 * 1024):
+            output += chunk
+            if limit is not None and len(output) > limit:
+                proc.kill()
+                raise RuntimeError("wip_too_large")
+    if proc.returncode:
+        raise RuntimeError("wip_git_failed")
+    return bytes(output)
+
+
 def _owner_archive_matches(
     config: dict[str, Any], archive_dir: Path, worktree_path: Path,
 ) -> bool:
@@ -1853,30 +1897,62 @@ def _owner_archive_matches(
         ):
             return False
         manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("complete") is not True or manifest.get("worktree_path") != str(worktree_path):
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("complete") is not True
+            or manifest.get("worktree_path") != str(worktree_path)
+            or not all(
+                isinstance(manifest.get(key), dict)
+                for key in ("file_checksums", "file_modes", "archive_checksums")
+            )
+            or not all(
+                isinstance(manifest.get(key), list)
+                and all(isinstance(item, str) for item in manifest[key])
+                for key in ("deleted_files", "untracked_paths")
+            )
+        ):
+            return False
+        checksums, modes = manifest["file_checksums"], manifest["file_modes"]
+        max_file, max_total = _owner_wip_limits(config)
+        sizes = [
+            (archive_dir / name).lstat().st_size
+            for name in ("status.txt", "diff.patch", "diff-staged.patch", "untracked-files.txt")
+        ]
+        for name in checksums:
+            size = (archive_dir / "files" / name).lstat().st_size
+            if 0 < max_file < size:
+                return False
+            sizes.append(size)
+        if 0 < max_total < sum(sizes):
             return False
         problem, patches = _verify_archive_payloads(archive_dir, manifest)
         if problem:
             return False
         for name, args in (
-            ("diff.patch", ("diff", "--binary")),
-            ("diff-staged.patch", ("diff", "--cached", "--binary")),
+            ("diff.patch", ["diff", "--binary"]),
+            ("diff-staged.patch", ["diff", "--cached", "--binary"]),
         ):
-            current = subprocess.run(
-                ["git", "-C", str(worktree_path), *args], capture_output=True, check=True,
-            )
-            if current.stdout != patches[name]:
+            if _bounded_git_bytes(worktree_path, args, len(patches[name])) != patches[name]:
                 return False
-        checksums, modes = manifest["file_checksums"], manifest["file_modes"]
+        # What is deleted, present and untracked comes from the checkout, never
+        # from the manifest being checked.
         dirty = {entry["path"] for entry in _git_dirty_entries(worktree_path)}
-        if set(checksums) | set(manifest["deleted_files"]) != dirty:
+        present = {name for name in dirty if os.path.lexists(worktree_path / name)}
+        untracked = _index_git(
+            worktree_path, "ls-files", "--others", "--exclude-standard", "-z",
+        ).split("\0")[:-1]
+        if (
+            set(checksums) != present
+            or sorted(manifest["deleted_files"]) != sorted(dirty - present)
+            or manifest["untracked_paths"] != untracked
+            or patches["untracked-files.txt"] != "\n".join(untracked).encode("utf-8")
+        ):
             return False
-        limit = _owner_wip_limits(config)[0]
         return all(
-            _bounded_file_digest(worktree_path / name, limit)[:2] == (checksum, modes[name])
+            _bounded_file_digest(worktree_path / name, max_file)[:2] == (checksum, modes[name])
             for name, checksum in checksums.items()
         )
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return False
 
 
@@ -1891,9 +1967,13 @@ def _preserve_owner_wip(
         archive = _archive_dirty_worktree(
             worktree_path, _worktree_archive_root(config),
             reason="owner_wip_resume_preserve",
-            max_file_bytes=max_file, max_total_bytes=max_total,
+            max_file_bytes=max_file, max_total_bytes=max_total, bound_patches=True,
         )
-        if archive is None or not _owner_archive_matches(config, archive, worktree_path):
+        if archive is None:
+            return None
+        if not _owner_archive_matches(config, archive, worktree_path):
+            # Never admitted, so keeping it would only pile up one copy per retry.
+            shutil.rmtree(archive, ignore_errors=True)
             return None
     return {"digest": digest, "archive": str(archive)}
 
@@ -1932,6 +2012,17 @@ def _same_owner_reopen_wip_may_resume(
         return None
     if str(request.reason or "") != REASON_OWNED_IN_PROGRESS:
         return None
+    lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
+
+    def mark_applicable() -> None:
+        # From here a "no" is a refusal: the caller must not repair or launch.
+        # Scratch-only dirt is not owner WIP and keeps its ordinary cleanup.
+        porcelain = _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all")
+        if _classify_worktree_dirt(porcelain)[0] == "real":
+            request.metadata["owner_wip_resume_applies"] = True
+
+    if lease is not None:
+        mark_applicable()
     try:
         status = load_status(config)
     except (RuntimeError, OSError, ValueError):
@@ -1949,6 +2040,8 @@ def _same_owner_reopen_wip_may_resume(
     ):
         return None
     record = supervisor.task_review_requeue_record(task)
+    if record is not None:
+        mark_applicable()
     generation = task_generation(task)
     try:
         if int(request.metadata.get("task_generation") or -1) != generation:
@@ -1972,7 +2065,6 @@ def _same_owner_reopen_wip_may_resume(
         return None
     if supervisor.task_current_dispatch_responsibility(config, task) != "owner":
         return None
-    lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
     if lease is not None:
         try:
             if (
@@ -2640,6 +2732,7 @@ def prepare_worker_workspace(
     request.metadata.pop("owner_wip_resume_refusal", None)
     request.metadata.pop("exited_owner_resume_refusal", None)
     request.metadata.pop("owner_wip_preserved", None)
+    request.metadata.pop("owner_wip_resume_applies", None)
     wip_verify: Callable[[], tuple[str, str]] | None = None
     wip_expected: tuple[str, str] | None = None
     if reused or creation_origin != "base_snapshot":
@@ -2676,6 +2769,8 @@ def prepare_worker_workspace(
                 head = _git_resolve_commit(worktree_path, "HEAD")[0]
                 wip_expected = (head if head in {wip_head, base_sha} else wip_head, wip_digest)
                 request.metadata["owner_wip_resume_admitted"] = True
+        elif request.metadata.pop("owner_wip_resume_applies", False):
+            refresh_ok, refresh_status = False, "skipped_dirty_worktree"
         else:
             def authorize_index_lock(head: str) -> str:
                 return _review_index_authority(
@@ -2736,6 +2831,7 @@ def prepare_worker_workspace(
                 f"Cannot lease isolated worker worktree for {workspace_task_id}: "
                 f"worktree {worktree_path} owner_wip_changed_before_lease."
             )
+    request.metadata.pop("owner_wip_resume_applies", None)
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
@@ -2820,13 +2916,13 @@ def _git_dirty_entries(cwd: Path | None = None) -> list[dict[str, str]]:
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
         cwd=cwd or _REPO_ROOT,
         capture_output=True,
-        text=True,
         check=False,
     )
     if proc.returncode != 0:
         return []
     entries: list[dict[str, str]] = []
-    parts = proc.stdout.split("\0")
+    # Bytes, not text mode: newline translation would alias distinct names.
+    parts = os.fsdecode(proc.stdout).split("\0")
     index = 0
     while index < len(parts):
         raw = parts[index]
@@ -2837,7 +2933,7 @@ def _git_dirty_entries(cwd: Path | None = None) -> list[dict[str, str]]:
         path = raw[3:] if len(raw) > 3 else ""
         if not path:
             continue
-        entries.append({"status": status, "path": path.replace("\\", "/")})
+        entries.append({"status": status, "path": path})
         if status[:1] in {"R", "C"} and index < len(parts):
             index += 1
     return entries
@@ -2972,6 +3068,7 @@ def _archive_dirty_worktree(
     allow_links_and_trees: bool = False,
     max_total_bytes: int = 0,
     failure: dict[str, Any] | None = None,
+    bound_patches: bool = False,
 ) -> Path | None:
     """Snapshot source WIP; an incomplete archive never authorizes disposal.
 
@@ -2986,7 +3083,8 @@ def _archive_dirty_worktree(
     ``allow_links_and_trees``: an untracked symlink is archived as the link
     itself (never followed) and a nested repository or other untracked tree
     is copied whole, links preserved.  ``max_total_bytes`` bounds one attempt
-    before anything is copied.
+    before anything is copied.  ``bound_patches`` also counts the patches
+    against it, stopping git as soon as the budget is exceeded.
     """
     report = failure if failure is not None else {}
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -3017,6 +3115,7 @@ def _archive_dirty_worktree(
             report.update(reason="archive_root_symlink")
             return None
         entries = _git_dirty_entries(worktree_path)
+        patch_budget: int | None = None
         if max_total_bytes > 0:
             planned = sum(
                 _dirty_entry_planned_bytes(worktree_path / entry["path"].rstrip("/"))
@@ -3026,6 +3125,8 @@ def _archive_dirty_worktree(
             if planned > max_total_bytes:
                 report.update(reason="total_too_large", planned_bytes=planned)
                 return None
+            if bound_patches:
+                patch_budget = max_total_bytes - planned
         # Durable file replacement fsyncs its immediate parent; newly created
         # ancestor directories must also be published before disposal is safe.
         directories_to_sync: set[Path] = set()
@@ -3038,8 +3139,15 @@ def _archive_dirty_worktree(
         status_proc = run_git(["status", "--porcelain", "--untracked-files=all"])
         # Text-mode pipes normalize CRLF, losing distinct staged bytes even
         # when the working-tree copy is preserved separately.
-        diff_proc = run_git(["diff", "--binary"], raw=True)
-        staged_diff_proc = run_git(["diff", "--cached", "--binary"], raw=True)
+        patch_procs = []
+        for args in (["diff", "--binary"], ["diff", "--cached", "--binary"]):
+            if patch_budget is None:
+                patch_procs.append(run_git(args, raw=True))
+                continue
+            payload = _bounded_git_bytes(worktree_path, args, patch_budget)
+            patch_budget -= len(payload)
+            patch_procs.append(subprocess.CompletedProcess(args, 0, stdout=payload))
+        diff_proc, staged_diff_proc = patch_procs
         untracked_proc = run_git(["ls-files", "--others", "--exclude-standard", "-z"])
         commands = {
             "status": status_proc, "diff": diff_proc,

@@ -27,10 +27,10 @@
     "writer": ".orchestrator/rewrite/worker_workspace.py::_preserve_owner_wip via _archive_dirty_worktree (reason owner_wip_resume_preserve)",
     "cadence": "Event-driven: only when an exited owner's dirty checkout is admitted for resume. No timer. Unchanged bytes on retry reuse the previous archive.",
     "count_at_hosted_scale": "0 hosted product files. Development host only, at most one archive directory per distinct WIP content per task.",
-    "size": "Per file archive_max_file_bytes (default 20 MiB) and per admission archive_max_total_bytes (default 1 GiB), checked before copying.",
+    "size": "Per file archive_max_file_bytes (default 20 MiB), including old blob contents, and per admission archive_max_total_bytes (default 1 GiB) covering file copies and patches; patch generation stops at the remaining budget.",
     "growth_per_day": "0 bytes without an interrupted worker. Unchanged WIP reuses an intact archive; a damaged one is rebuilt. Expected a few archives per day (typically under 10 MB each); estimate, not measured.",
     "cap": "Shared disposal pool: archive_retention_days and archive_max_total_gb, oldest first, entries younger than one hour kept.",
-    "cleanup": "Existing sweep_host_storage -> host_storage.sweep_worktree_archives. A partial failed archive is deleted by _archive_dirty_worktree."
+    "cleanup": "Existing sweep_host_storage -> host_storage.sweep_worktree_archives. A partial archive, or a new one failing verification, is deleted at once."
   },
   "proposed_manifest_entry": {
     "action": "Add this writer to the existing 'Worker worktree disposal archives' entry; no new directory or entry is needed.",
@@ -59,5 +59,22 @@
       "Archive reuse and new archives pass the same integrity check as recovery quarantine and must equal current WIP; otherwise rebuild or refuse. WIP hashing is streamed and bounded by the per-file and total archive limits."
     ],
     "new_regressions": "8 tests in RecoveryCurrentbaseDeliveryTests; all 8 fail on the reviewed implementation"
+  },
+  "review_round_3": {
+    "reviewed_head": "de359fe31065",
+    "fixes": [
+      "An owner in_progress dispatch with real dirt and a lease or review-requeue record is a resume decision: a refusal no longer falls back to index repair or launch. Scratch-only dirt, dirt with neither, and other dispatch reasons keep the ordinary cleanup. A clean tree is also refused for a live process, index lock, unmerged entry or unfinished git operation.",
+      "Never-launched needs a queue record with no launch or requeue trace. Exit proof needs the named run (lease_owner/run_id, else retry or approval parent when not requeued) to own an exited worker record; conflicting names refuse. A run_id-only unreleased record counts as unreleased.",
+      "Git paths are read as raw bytes and never rewritten; a path containing a backslash is outside every artifact.",
+      "Archive reuse checks manifest structure and compares checksum, deleted and untracked sets with the checkout; otherwise rebuild.",
+      "Old blobs count against the per-file limit; owner-WIP patches are streamed into the remaining total budget; a new archive that fails verification is deleted."
+    ],
+    "new_regressions": "8 tests in RecoveryCurrentbaseDeliveryTests; all 8 fail on the reviewed implementation",
+    "validation": {
+      "test_worker_workspace": "134 passed, 42 subtests passed, exit 0",
+      "recovery_group": "test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
   }
 }
