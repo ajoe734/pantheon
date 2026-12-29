@@ -95,5 +95,22 @@
       "test_bff_management_cockpit.py": "37 passed",
       "test_probe_management_cross_page_invariants.py": "100 passed"
     }
+  },
+  "review_round_5": {
+    "reviewed_head": "96c1e05683",
+    "findings": [
+      "A fresh heartbeat still summed a paused book the runtime had refused, or one with an unnumbered fill stamped at the book's own time.",
+      "A stale book with a missing or future event_time and no last_fill was still carried."
+    ],
+    "change": "One rule replaces the rounds 2-4 pair. On a market_input_stale unresumed paper binding every row, fresh or stale, is summed only when its ledger book is proven (published, unrefused, paper, same binding, dated no later than the snapshot, covering every observed fill with last_fill strictly before it, capital and cash agreeing with the valuation); otherwise pnl_comparison=ledger_book_unverified. Carry adds only: stale and flat. total_pnl stays null while such a row lacks a value. This supersedes the rounds 3-4 marker fill_not_in_ledger_book and the round 3 limit. Active rows are not affected.",
+    "controls": "Full projections, stale and fresh heartbeat: refusal, unnumbered fill at book time, undated, future, capital, cash, non-paper and binding contradictions are excluded; proven flat (both ages) and proven fresh open books are summed; a stale open book is not; an active binding is not marked.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "119 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed"
+    }
   }
 }

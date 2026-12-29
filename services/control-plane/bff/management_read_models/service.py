@@ -2672,63 +2672,51 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
-def _pulse_book_misses_a_fill(raw: Dict[str, Any]) -> bool:
-    """True when an observed fill is provably absent from the published book."""
-    book = raw.get("ledger_book")
-    if not isinstance(book, dict):
-        return False
-    facts = book.get("account_facts")
-    covered = facts.get("fill_count") if isinstance(facts, dict) else None
-    if isinstance(covered, int) and not isinstance(covered, bool) and (
-            (_pulse_number(raw.get("ledger_fill_count")) or 0) > covered
-            or any(count > covered for count, _, _ in raw.get("_fills_since_book") or [])):
-        return True
-    filled_at = _parse_time((raw.get("last_fill") or {}).get("at"))
-    booked_at = _parse_time(book.get("event_time"))
-    return _parse_time(None) not in (filled_at, booked_at) and filled_at > booked_at
-
-
-def _pulse_flat_book_at_market_pause(
-    binding: Dict[str, Any], raw: Optional[Dict[str, Any]], row: Dict[str, Any]
+def _pulse_paused_book_is_proven(
+    binding: Dict[str, Any], raw: Dict[str, Any], row: Dict[str, Any]
 ) -> bool:
-    """True when a stale cumulative ledger P&L provably cannot have moved.
+    """The one proof a market-input-paused paper book needs before its P&L is summed.
 
-    Needs all of: the reconciler's unresumed market_input_stale pause, a
-    published all-cash book that covers every observed fill, and a valuation
-    whose cash and initial capital equal that book's. The row stays stale; any
-    missing or contradicting fact (including the record's two binding fields),
-    or a book that names a non-paper account, keeps it out.
+    Heartbeat age proves nothing about the ledger, so fresh and stale rows are
+    held to the same facts: a published, unrefused paper book for this binding,
+    dated no later than the snapshot, covering every observed fill, and a
+    valuation that does not contradict its capital or cash. A fill stamped at the
+    book's own time cannot be ordered against it, so it counts as uncovered.
     """
     ctx = row.get("performance_context") or {}
-    if (_strategy_runtime_status(binding) != ("paused_market_input", "market_input_stale")
-            or _trading_pulse_stage(row) != "paper" or not raw
-            or ctx.get("source_status") != "stale"
-            or ctx.get("pnl_definition") != "fill_cash_ledger_mark_to_market"
-            or "pnl" in (ctx.get("metric_reasons") or {})):
-        return False
     book = raw.get("ledger_book")
-    if (raw.get("positions_source") != "ledger_book" or not isinstance(book, dict)
-            or book.get("refusal") is not None or raw.get("position_count") != 0
-            or raw.get("positions") not in (None, [])):
+    if (ctx.get("pnl_definition") != "fill_cash_ledger_mark_to_market"
+            or "pnl" in (ctx.get("metric_reasons") or {})
+            or raw.get("positions_source") != "ledger_book" or not isinstance(book, dict)
+            or book.get("refusal") is not None):
         return False
     account = book.get("paper_account")
     if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
         return False
-    facts = book.get("account_facts")
-    if (not isinstance(facts, dict) or facts.get("unavailable_reason") is not None
-            or facts.get("positions", book.get("positions")) != []):
-        return False
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
         return False
-    # A fill the book does not count may have reopened a position, whatever its timestamp.
-    covered = facts.get("fill_count")
-    if not isinstance(covered, int) or isinstance(covered, bool) or _pulse_book_misses_a_fill(raw):
+    facts = book.get("account_facts")
+    if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
         return False
-    last_fill = raw.get("last_fill")
-    if last_fill is not None:
-        filled_at, booked_at = (_parse_time(v) for v in (last_fill.get("at"), book.get("event_time")))
-        if _parse_time(None) in (filled_at, booked_at):
+    positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
+    if (not isinstance(positions, list) or not isinstance(open_count, int)
+            or isinstance(open_count, bool) or bool(open_count) != bool(positions)
+            or (not positions and raw.get("positions") not in (None, []))):
+        return False
+    covered = facts.get("fill_count")
+    if (not isinstance(covered, int) or isinstance(covered, bool)
+            or (_pulse_number(raw.get("ledger_fill_count")) or 0) > covered
+            or any(count > covered for count, _, _ in raw.get("_fills_since_book") or [])):
+        return False
+    unknown = _parse_time(None)
+    booked_at = _parse_time(book.get("event_time"))
+    collected_at = _parse_time(raw.get("collected_at") or raw.get("last_event_at"))
+    if booked_at == unknown or booked_at > max(_parse_time(ctx.get("snapshot_at")), collected_at):
+        return False
+    if raw.get("last_fill") is not None:
+        filled_at = _parse_time(raw["last_fill"].get("at"))
+        if filled_at == unknown or filled_at >= booked_at:
             return False
     pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
     book_cash, book_initial, cash, value, initial = (
@@ -2737,8 +2725,9 @@ def _pulse_flat_book_at_market_pause(
     )
     if any(v is None for v in (pnl, book_cash, book_initial, cash, value, initial)):
         return False
-    return max(abs(book_cash - value), abs(cash - value),
-               abs(book_initial - initial), abs(value - initial - pnl)) <= 1e-5
+    if max(abs(book_cash - cash), abs(book_initial - initial), abs(value - initial - pnl)) > 1e-5:
+        return False
+    return bool(positions) or abs(cash - value) <= 1e-5
 
 
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2748,8 +2737,8 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         ctx = row["performance_context"]
         if ctx.get("source_status") != "available" and not ctx.get("pnl_carry_basis"):
             continue
-        # A paused book that misses a fill cannot be summed, however fresh its heartbeat.
-        if ctx["metric_reasons"].get("pnl_comparison") == "fill_not_in_ledger_book":
+        # An unproven paused book cannot be summed, however fresh its heartbeat.
+        if ctx["metric_reasons"].get("pnl_comparison") == "ledger_book_unverified":
             continue
         # Exact valuation interval and definition: no implicit currency or period.
         key = (row.get("deployment_stage"), ctx.get("pnl_currency"), ctx.get("pnl_period_start_at"), ctx.get("pnl_at"), ctx.get("pnl_definition"))
@@ -5153,11 +5142,14 @@ class ManagementService:
                        strategy_name=strategy.get("name") or strategy.get("title"),
                        underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (raw or {}).get("last_fill", {}).get("symbol"))
             _pulse_performance(row, raw, snap)
-            if (raw and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")
-                    and _pulse_book_misses_a_fill(raw)):
-                row["performance_context"]["metric_reasons"]["pnl_comparison"] = "fill_not_in_ledger_book"
-            if _pulse_flat_book_at_market_pause(binding, raw, row):
-                row["performance_context"]["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
+            if (raw and _trading_pulse_stage(row) == "paper"
+                    and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")):
+                ctx = row["performance_context"]
+                if not _pulse_paused_book_is_proven(binding, raw, row):
+                    ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
+                elif ctx.get("source_status") == "stale" and raw.get("position_count") == 0:
+                    # A stale cumulative total on a proven all-cash book cannot have moved.
+                    ctx["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
             row["latest_outcome"] = (enriched.get(("outcome", index), (False, None))[1]
                                      or _pulse_latest_outcome(None, binding, snap))
             if not row.get("underlying_symbol"):
@@ -5471,9 +5463,11 @@ class ManagementService:
             "telemetry_coverage_count": len(telemetry_rows),
             "by_status": by_status,
             "by_stage": by_stage,
-            # A carried stale subtotal is a fleet total only when it covers every runtime.
+            # With a carried or unproven row, a subtotal is a fleet total only when it covers every runtime.
             "total_pnl": pnl_groups[0]["value"] if len(pnl_groups) == 1 and pnl_groups[0]["covered_runtime_count"] == len(pnl_values)
-            and (not pnl_groups[0].get("stale_runtime_count") or len(pnl_values) == len(runtime_rows)) else None,
+            and (len(pnl_values) == len(runtime_rows) or not (pnl_groups[0].get("stale_runtime_count") or any(
+                r["performance_context"]["metric_reasons"].get("pnl_comparison") == "ledger_book_unverified"
+                for r in runtime_rows))) else None,
             "worst_drawdown": max(drawdown_values) if drawdown_values else None,
             "average_fill_rate": _management_avg(fill_rate_values),
             "worst_slippage_bps": max(slippage_values) if slippage_values else None,

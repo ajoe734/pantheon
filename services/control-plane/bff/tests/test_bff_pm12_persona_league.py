@@ -2118,6 +2118,110 @@ def test_close_pause_fresh_heartbeat_cannot_total_an_unbooked_fill(late_fill_at,
     assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
 
 
+_HEARTBEATS = ["2026-12-29T05:30:00Z", "2026-12-29T06:12:58Z"]
+
+
+def _close_projected_events(alive_at, *events, positions=()):
+    """close-a as one whole projection: book, valuation, then ``events`` and a heartbeat."""
+    def apply(store):
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        if positions:
+            _close_open_book(store)
+        pnl = _CLOSE_PNL["close-a"]
+        cash = 1_000_000.0 + pnl
+        base = {"runtime_id": "rt-close-a", "binding_id": "rb-close-a", "capital_pool_id": "pool-close-a",
+                "tenant_id": "pantheon-dev", "deployment_stage": "paper", "environment": "paper"}
+        valued = {**base, "created_at": "2026-12-29T05:29:00Z"}
+        projection = RuntimeSummaryProjectionStore(None)
+        projection.project_event({
+            **valued, "event_id": "book", "event_type": "runtime_state_snapshot", "metrics": {"state_snapshot": 1},
+            "metadata": {"account_facts": store.summaries["rt-close-a"]["ledger_book"]["account_facts"]}})
+        projection.project_event({
+            **valued, "event_id": "valuation", "event_type": "pnl_snapshot", "pnl_as_of": valued["created_at"],
+            "metrics": {"pnl": pnl, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
+                        "initial_cash": 1_000_000.0, "pnl_period_start_at": "2026-11-01T01:00:00Z",
+                        "valuation_mark_count": 0, "fill_count": 2},
+            "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []}})
+        for number, event in enumerate(events):
+            projection.project_event({**base, "event_id": f"extra-{number}", **event})
+        projection.project_event({**base, "event_id": "alive", "event_type": "heartbeat", "created_at": alive_at,
+                                  "metrics": {"heartbeat": 1}, "metadata": {}})
+        store.summaries["rt-close-a"] = projection.get(
+            "rt-close-a", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
+    return apply
+
+
+def _close_refusal(alive_at):
+    from services.telemetry.test_runtime_summary_ledger_book import REFUSED
+
+    return _close_projected_events(alive_at, {
+        "event_type": "runtime_state_snapshot", "created_at": "2026-12-29T05:29:50Z",
+        "metrics": {"state_snapshot": 1}, "metadata": {"account_facts": REFUSED}})
+
+
+def _close_unnumbered_fill_at_book_time(alive_at):
+    return _close_projected_events(alive_at, {
+        "event_type": "paper_fill_simulated", "created_at": "2026-12-29T05:29:00Z",
+        "metadata": {"symbol": "2330.TW"},
+        "metrics": {"fill_quantity": 100.0, "fill_price": 100.0, "action": "buy"}})
+
+
+def _close_then(prepare, alive_at, change):
+    def apply(store):
+        prepare(alive_at)(store)
+        change(store.summaries["rt-close-a"])
+    return apply
+
+
+_UNPROVEN = {
+    "refused": _close_refusal,
+    "unnumbered_fill_at_book_time": _close_unnumbered_fill_at_book_time,
+    **{name: (lambda alive_at, change=change: _close_then(_close_projected_events, alive_at, change))
+       for name, change in {
+           "undated_book": lambda s: s["ledger_book"].update(event_time=None),
+           "future_book": lambda s: s["ledger_book"].update(event_time="2027-03-01T00:00:00Z"),
+           "initial_cash": lambda s: s["ledger_book"]["account_facts"].update(initial_cash=1_010_000.0),
+           "cash": lambda s: s["ledger_book"]["account_facts"].update(cash=1.0),
+           "live_book": lambda s: s["ledger_book"].update(paper_account={"deployment_mode": "live"}),
+           "binding": lambda s: s["ledger_book"].update(binding_id="x") or s.update(binding_id="rb-elsewhere"),
+       }.items()},
+}
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("name", list(_UNPROVEN))
+def test_close_pause_excludes_an_unproven_book_whatever_the_heartbeat_age(name, alive_at):
+    store = _ClosePauseStore()
+    _UNPROVEN[name](alive_at)(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(_CLOSE_PNL["close-b"] + _CLOSE_PNL["close-c"])
+    assert pulse["summary"]["total_pnl"] is None
+
+
+@pytest.mark.parametrize("alive_at, positions, covered", [
+    (_HEARTBEATS[0], (), 3), (_HEARTBEATS[1], (), 3), (_HEARTBEATS[1], ("2330",), 3),
+    (_HEARTBEATS[0], ("2330",), 2),
+], ids=["stale_flat", "fresh_flat", "fresh_open", "stale_open"])
+def test_close_pause_sums_a_proven_book(alive_at, positions, covered):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, positions=positions)(store)
+    assert bool(store.summaries["rt-close-a"]["position_count"]) == bool(positions)
+    pulse = _close_pulse(store)
+    assert sum(g["covered_runtime_count"] for g in pulse["summary"]["pnl_groups"]) == covered
+    assert (pulse["summary"]["total_pnl"] is not None) == (covered == 3)
+
+
+def test_active_binding_does_not_use_the_paused_book_proof():
+    store = _ClosePauseStore()
+    _close_refusal(_HEARTBEATS[1])(store)
+    store.runtime_bindings[0]["status"] = "active"
+    row = next(r for r in _close_pulse(store)["runtime_rows"] if r["persona_id"] == "close-a")
+    assert "pnl_comparison" not in row["performance_context"]["metric_reasons"]
+
+
 def _close_admission(**changes):
     def apply(store):
         store.runtime_bindings[0]["metadata"]["session_admission"].update(changes)
