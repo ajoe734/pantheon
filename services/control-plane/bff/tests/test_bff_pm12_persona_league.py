@@ -2030,14 +2030,14 @@ def _close_pulse(store):
         selected_tenant.reset(token)
 
 
-def _close_ranking(store, tmp_path):
+def _close_ranking(store, tmp_path, headers=HEADERS):
     from services.control_plane.bff.core.owner_reads import selected_tenant
 
     personas_service._pm12_league_rows_cache_clear()
     token = selected_tenant.set("pantheon-dev")
     try:
         with _fresh_client(str(tmp_path), store=store) as client:
-            response = client.get("/bff/management/quarterly-ranking", headers=HEADERS,
+            response = client.get("/bff/management/quarterly-ranking", headers=headers,
                                   params={"quarter": "2026-Q4", "page_size": 200})
     finally:
         selected_tenant.reset(token)
@@ -2305,6 +2305,7 @@ def test_close_pause_keeps_the_owner_heartbeat_expiry(positions, alive_at, expir
     pulse = _close_pulse(store)
     row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
     assert row["performance_context"]["source_status"] == ("stale" if expired else "available")
+    assert row["performance_context"]["valuation_status"] == ("stale" if expired else "current")
     covered = 2 if expired and positions else 3
     group, = pulse["summary"]["pnl_groups"]
     assert group["covered_runtime_count"] == covered
@@ -2312,6 +2313,93 @@ def test_close_pause_keeps_the_owner_heartbeat_expiry(positions, alive_at, expir
     expected = sum(_CLOSE_PNL.values()) - (_CLOSE_PNL["close-a"] if covered == 2 else 0)
     assert group["value"] == pytest.approx(expected)
     assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
+
+
+_CLOSE_VIEWER = {"Authorization": "Bearer viewer-pm12:viewer:pantheon-dev"}
+
+
+def _close_without_heartbeat(monkeypatch, apply, store):
+    """The same projection with its closing heartbeat never delivered."""
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+    project = RuntimeSummaryProjectionStore.project_event
+    with monkeypatch.context() as patch:
+        patch.setattr(RuntimeSummaryProjectionStore, "project_event",
+                      lambda self, event, *a, **k: None if event.get("event_id") == "alive"
+                      else project(self, event, *a, **k))
+        apply(store)
+    served = store.summaries["rt-close-a"]
+    assert not served.get("last_heartbeat_at") and "staleness" not in served
+    assert served["health_summary"]["telemetry"] == "degraded"
+
+
+def _close_activate(store):
+    """Running bindings with fresh monitoring sessions."""
+    for binding in store.runtime_bindings:
+        binding.update(status="active", metadata={})
+    ended = store.list_authoritative_paper_runtime_monitoring_sessions
+
+    def sessions():
+        return [{**x, "status": "active", "ended_at": None, "last_heartbeat_at": "2026-12-29T06:12:59Z"}
+                for x in ended()]
+    store.list_authoritative_paper_runtime_monitoring_sessions = sessions
+    store.list_paper_runtime_monitoring_sessions = sessions
+
+
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+def test_close_pause_without_a_heartbeat_is_never_current(positions, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_without_heartbeat(monkeypatch, _close_projected_events(
+        _HEARTBEATS[1], positions=positions, closed=bool(positions),
+        read=_close_listed(tmp_path, monkeypatch)), store)
+    pulse = _close_pulse(store)
+    ctx = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")["performance_context"]
+    assert (ctx["source_status"], ctx["valuation_status"]) == ("stale", "stale")
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["source_status"] == "stale"
+    assert group["covered_runtime_count"] == (2 if positions else 3)
+    assert group["value"] == pytest.approx(1316.522438 if positions else sum(_CLOSE_PNL.values()))
+    assert pulse["summary"]["total_pnl"] == (None if positions else pytest.approx(sum(_CLOSE_PNL.values())))
+    items = _close_ranking(store, tmp_path, _CLOSE_VIEWER)["items"]
+    item = next(i for i in items if i["persona_id"] == "close-a")
+    assert item["rank"] is None and item["evidence_refs"]
+    assert {"ended_session", "degraded_telemetry"} <= set(item["exclusion_codes"])
+
+
+@pytest.mark.parametrize("alive_at, expired", [
+    ("2026-12-29T06:11:30.000Z", False),
+    ("2026-12-29T06:11:29.500Z", True),
+    ("2026-12-29T06:11:29.000Z", True),
+], ids=["90s", "90.5s", "91s"])
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+@pytest.mark.parametrize("active", [False, True], ids=["ended", "active"])
+def test_close_pause_viewer_ranking_keeps_the_owner_heartbeat_expiry(
+        active, positions, alive_at, expired, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, positions=positions, closed=bool(positions),
+                            read=_close_listed(tmp_path, monkeypatch))(store)
+    if active:
+        _close_activate(store)
+
+    def close_a():
+        items = _close_ranking(store, tmp_path, _CLOSE_VIEWER)["items"]
+        return next(i for i in items if i["persona_id"] == "close-a")
+
+    item = close_a()
+    assert item["telemetry_resolution"] == ("degraded" if expired else "fresh")
+    assert ("degraded_telemetry" in item["exclusion_codes"]) is expired
+    assert ("ended_session" in item["exclusion_codes"]) is not active
+    assert (item["rank"] is None) is (expired or not active)
+    if not expired:
+        return
+    ref, = item["evidence_refs"]
+    assert ref["ref_id"] == "telemetry-summary:rt-close-a" and ref["resolution"] == "degraded"
+    assert ref["observed_at"].startswith(alive_at[:19])
+    for key in ("binding_id", "runtime_binding_id"):
+        store.summaries["rt-close-a"].pop(key, None)
+    item = close_a()
+    assert "degraded_telemetry" in item["exclusion_codes"]
+    assert not [r for r in item["evidence_refs"] if r["source_type"] == "telemetry_summary"]
 
 
 @pytest.mark.parametrize("closed, field, value", [

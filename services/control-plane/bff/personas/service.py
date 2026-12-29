@@ -10715,6 +10715,9 @@ def _pm12_exclusion_telemetry_refs(
         if not isinstance(record, dict) or str(record.get("runtime_id") or "") != runtime_id:
             continue
         resolution = _pm12_telemetry_record_resolution(record, runtime_id)
+        if resolution == "fresh" and _pm12_owner_heartbeat_unproven(
+                record, str(row.get("session_resolution") or "missing")):
+            resolution = "degraded"
         record_binding = str(record.get("runtime_binding_id") or record.get("binding_id") or "")
         observed_at = _pm12_telemetry_record_timestamp(record)
         if (resolution not in {"stale", "degraded"}
@@ -10732,6 +10735,23 @@ def _pm12_exclusion_telemetry_refs(
             "resolution": resolution,
         })
     return refs
+
+
+def _pm12_owner_heartbeat_unproven(record: Any, session_resolution: str) -> bool:
+    """Telemetry's own verdict that a summary's heartbeat cannot vouch for it.
+
+    The staleness block is attached only to an expired heartbeat, with the age
+    cut to whole seconds (90.5s reads as 90). A degraded summary that never had
+    a heartbeat counts only for a session that is not active, which is already
+    excluded, so no active row loses eligibility by it.
+    """
+    if not isinstance(record, dict):
+        return False
+    stale = record.get("staleness")
+    if isinstance(stale, dict) and stale.get("last_known_at") and stale.get("threshold_seconds") is not None:
+        return True
+    return (session_resolution != "active" and not record.get("last_heartbeat_at")
+            and (record.get("health_summary") or {}).get("telemetry") == "degraded")
 
 
 # --- _pm12_persona_league_ranking_item ---
@@ -10774,6 +10794,11 @@ def _pm12_persona_league_ranking_item(
         ledger_perf = _pm12_aggregate_runtime_ledger_perf(
             ledger_binding, ledger_perf, runtime_ids, local_cache, snap_ref, row,
         )
+    session_resolution = str(row.get("session_resolution") or "missing")
+    if any(_pm12_owner_heartbeat_unproven(local_cache.get(r), session_resolution) for r in runtime_ids):
+        ledger_perf = {**ledger_perf, "valuation_status": "stale"}
+        if metrics.get("telemetry_resolution") in (None, "fresh", "missing"):
+            metrics["telemetry_resolution"] = "degraded"
     quarter_series_fallback = False
     if (
         ledger_perf["has_valued_sample"] and metrics.get("pnl_return") is None
@@ -10820,7 +10845,6 @@ def _pm12_persona_league_ranking_item(
     active_stages = {"paper_running", "canary_running", "live_running"}
     lifecycle_operational = _is_persona_lifecycle_operational(state)
     runtime_resolution = str(row.get("runtime_resolution") or "missing")
-    session_resolution = str(row.get("session_resolution") or "missing")
     telemetry_resolution = str(
         metrics.get("telemetry_resolution") or (
             "fresh" if telemetry_count else "missing"

@@ -2405,6 +2405,8 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     ctx["return_on_capital"] = ledger_perf["return_on_capital"]
     ctx["as_of"] = row["as_of"]
     ctx["valuation_status"] = ledger_perf["valuation_status"]
+    if expired and ctx["valuation_status"] == "current":
+        ctx["valuation_status"] = "stale"
     ctx["valuation_failure_reason"] = ledger_perf["valuation_failure_reason"]
 
     if isinstance(valuation_failure, dict) and valuation_failure:
@@ -5307,6 +5309,12 @@ class ManagementService:
             if (_trading_pulse_stage(row) == "paper"
                     and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")):
                 ctx = row["performance_context"]
+                # A degraded summary with no heartbeat cannot vouch for a current book.
+                if (raw and not raw.get("last_heartbeat_at")
+                        and (raw.get("health_summary") or {}).get("telemetry") == "degraded"):
+                    ctx["source_status"] = "stale"
+                    if ctx["valuation_status"] == "current":
+                        ctx["valuation_status"] = "stale"
                 # No usable summary (missing, other tenant or binding) is unproven too.
                 if not raw or not _pulse_paused_book_is_proven(binding, raw, row):
                     ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
