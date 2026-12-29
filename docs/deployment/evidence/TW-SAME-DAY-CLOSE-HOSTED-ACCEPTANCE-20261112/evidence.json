@@ -12,38 +12,35 @@
   },
   "release_identity": {
     "ac1_to_ac4_historical_trade_date": "2026-12-04",
-    "ac5_live_readback_observed_at": "2026-12-26T14:52:52.174845+00:00",
-    "ac5_served_bff_git_sha": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
-    "ac5_served_image_digest": "application-sha256:f53e462d596296c666dbbb78939e84f7e60e90dad721c6b001e56862f06cd4cf",
-    "ac5_served_deployment_id": "container:7b942eba344d",
+    "ac5_live_readback_observed_at": "2026-12-29T08:22:17.776228+00:00",
+    "ac5_served_bff_git_sha": "6fae4246df28532717a32cf271a56497546c9d00",
+    "ac5_served_image_digest": "application-sha256:df89398f6296d04129f4fa2d52cb88fef4ecddba84e3b1ddef8f18d3d591d007",
+    "ac5_served_deployment_id": "container:9bc16cf8b44e",
     "ac5_controller_source_sha256": "b7952409758348ce61251f621fe64cb1aa74c5f25c4e26dc58f8664a57f945fd",
+    "ac5_cover_source_sha256": "e9b8d4387d4e2337d61c08a73c6384953f8672421707899d2b4169c6c55332fb",
     "ac5_live_bff_version_endpoint": {
       "service": "operator-bff",
-      "version": "0.2.0",
-      "source_commit_sha": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
-      "commit": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
-      "source_commit_known": true,
-      "image_digest": "sha256:412d865aaba2eedc1537856e3b0ed93a9aaf3f6e9e9c0cb555d0e27d2d9eb00f",
-      "build_time": "2026-12-26T13:22:50Z",
       "environment": "dev",
-      "config_posture": {
-        "auth_stub": false,
-        "auth_mode": "strict",
-        "dev_login_enabled": true,
-        "mfa_required": false,
-        "assistant_kernel_enabled": true,
-        "trade_journey_reader_backend": "postgres",
-        "trade_journey_projection_schema": "trade_journey_projection"
-      },
-      "registry_release": "widget_registry.v5",
-      "registry_release_sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
-    }
+      "version": "0.2.0",
+      "source_commit_sha": "6fae4246df28532717a32cf271a56497546c9d00",
+      "commit": "6fae4246df28532717a32cf271a56497546c9d00",
+      "source_commit_known": true,
+      "image_digest": "sha256:4191c3290bb7a66a41df8578e4e0277802c3f800f581f6896213300eda0ea25d",
+      "build_time": "2026-12-29T07:51:31Z"
+    },
+    "frontend_manifest_during_observation": {
+      "run": "52465123853",
+      "frontend": "66d9aaea3ca81e7ec381db0b97691c37c411e66e",
+      "bff": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+      "reportedState": "accepted"
+    },
+    "scope": "The controller and BFF matched throughout the read. During the switch the frontend still named the previous BFF. No release acceptance is inferred."
   },
   "acceptance": {
     "ac1_same_day_ledger_capture": {
       "criterion": "On a real trading day the collector host captures that day's TWSE and TPEx all-stock close between 14:40 and 17:00 Taipei and records both in the same-day ledger",
       "status": "passed_historical_2026_12_04",
-      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN (original temp file /tmp/pantheon-delivery-audit-20261201/root61-actual-delivery.dLRQy41P/root66-dec04-original-same-day-four-conditions-0232.json is no longer present on disk).",
+      "provenance": "Paraphrased from the retained ROOT66 summary. The two capture manifests and counts are corroborated by the AC2 readback. The external ledger was not read again.",
       "facts": {
         "trade_date": "2026-12-04",
         "ledger_state": "both TWSE and TPEx captured in collector close_capture ledger",
@@ -56,18 +53,76 @@
     "ac2_hosted_ingest_within_30_min": {
       "criterion": "Hosted dev ingests that newest session from the collector within 30 minutes of the capture and the connector readback names the capture run",
       "status": "passed_historical_2026_12_04",
-      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN.",
+      "provenance": "Read back both completed manifests, each corresponding ingest receipt and normalized batch, and matched the item hash multisets including duplicates. The two source reports retain all run IDs and per-batch hashes.",
       "facts": {
         "trade_date": "2026-12-04",
         "twse_ingest_elapsed": "7m18s",
         "tpex_ingest_elapsed": "23m48s",
-        "rejected_rows": 0
+        "rejected_rows": 0,
+        "sessions": {
+          "2026-12-04": {
+            "TWSE": {
+              "connector_id": "collector-tw-twse-price-history",
+              "capture_run_id": "close-2026-12-04-1440",
+              "bundle_sha256": "0527be0019bdffc122c37cc5e978d8244ea3623a8a8e33e0557ec4e87e51d994",
+              "captured_at": "2026-12-04T06:40:11Z",
+              "complete_at": "2026-12-04T06:47:29Z",
+              "elapsed_seconds": 438,
+              "verified_rows": 1395,
+              "rejected_rows": 0,
+              "receipts": 6,
+              "first_ingest_run_id": "ingest-ae80a1e98350",
+              "last_ingest_run_id": "ingest-a0020f9faec3"
+            },
+            "TPEx": {
+              "connector_id": "collector-tw-tpex-price-history",
+              "capture_run_id": "close-2026-12-04-1510",
+              "bundle_sha256": "2be77805dee7853a13e0ab46de8ede565c2de424a38248a40d1499815a4b93f7",
+              "captured_at": "2026-12-04T07:10:10Z",
+              "complete_at": "2026-12-04T07:33:58Z",
+              "elapsed_seconds": 1428,
+              "verified_rows": 13719,
+              "rejected_rows": 0,
+              "receipts": 54,
+              "first_ingest_run_id": "ingest-e6bcfb26ae68",
+              "last_ingest_run_id": "ingest-aac71732c9ad"
+            }
+          },
+          "2026-12-29": {
+            "TWSE": {
+              "connector_id": "collector-tw-twse-price-history",
+              "capture_run_id": "close-2026-12-29-1440",
+              "bundle_sha256": "57410e0421c316f246de3313503b80492ca5786617a737712f7040b73ffd3d8b",
+              "captured_at": "2026-12-29T06:40:04Z",
+              "complete_at": "2026-12-29T06:51:32Z",
+              "elapsed_seconds": 688,
+              "verified_rows": 1406,
+              "rejected_rows": 0,
+              "receipts": 6,
+              "first_ingest_run_id": "ingest-925a4e9c387f",
+              "last_ingest_run_id": "ingest-5ee543935ccc"
+            },
+            "TPEx": {
+              "connector_id": "collector-tw-tpex-price-history",
+              "capture_run_id": "close-2026-12-29-1500",
+              "bundle_sha256": "4d7e9655672a87751a45251b436be3298cc8fdd4ee2344672ca2247418773264",
+              "captured_at": "2026-12-29T07:00:05Z",
+              "complete_at": "2026-12-29T07:22:19Z",
+              "elapsed_seconds": 1334,
+              "verified_rows": 13837,
+              "rejected_rows": 0,
+              "receipts": 55,
+              "first_ingest_run_id": "ingest-638e15864827",
+              "last_ingest_run_id": "ingest-53ea12bbd65e"
+            }
+          }
+        }
       }
     },
     "ac3_paper_binding_same_afternoon_resume": {
       "criterion": "A paper binding paused after the 13:30 close resumes the same afternoon on hosted dev without waiting for the next-morning OpenAPI rows",
       "status": "passed_historical_2026_12_04",
-      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN.",
+      "provenance": "Paraphrased from the retained ROOT66 summary of runtime session admission and decision journey observations. The original temporary report is unavailable. These times apply to December 4 only.",
       "facts": {
         "trade_date": "2026-12-04",
         "paper_bindings_count": 3,
@@ -81,82 +136,160 @@
     "ac4_next_morning_reconciliation_readback": {
       "criterion": "After the next-morning OpenAPI rows arrive the close reconciliation readback reports the agreement ratio and every mismatch on real symbols with the official rows kept as truth",
       "status": "passed_historical_2026_12_04",
-      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN.",
+      "provenance": "The December 5 morning refresh artifact establishes timing. Ratios below use distinct symbol and session pairs in the checksum-verified source-ingest snapshot journal, including historical TPEx records no longer current.",
       "facts": {
         "artifact_id": "15901517825",
-        "twse_agreement": "3/3 agree (official kept as truth; afternoon snapshot recomputation also 3/3)",
-        "tpex_agreement": "3/3 agree (official kept as truth)"
+        "trade_date": "2026-12-04",
+        "journal_sha256": "5580e225b831c6dbff81a9b12e72a2597cc7d447d20bb0c00a180cb7bfa74a02",
+        "journal_read_at": "2026-12-29T08:30:16.148391+00:00",
+        "refresh": {
+          "run": 47447227128,
+          "artifact": 15901517825,
+          "zip": "sha256:42b950f5ced3921dcfd9f0feb6fa3bb78d24422dd7f8f3390c355b894b246e43",
+          "member": "tw-refresh-outcome.json",
+          "sha256": "4d456c21dda2bf1262b586bd1cc97ca5ecacb09c86db85579a9b7650d1118980",
+          "fields": {
+            "status": "completed",
+            "refreshed_at": "2026-12-04T23:31:04Z",
+            "reason": "refreshed",
+            "connector_id": "tw-twse-tpex-official-market",
+            "dataset": "tw_price_daily"
+          }
+        },
+        "TWSE": {
+          "symbols": [
+            "0050.TWSE",
+            "2317.TWSE",
+            "2330.TWSE"
+          ],
+          "agreed": 3,
+          "compared": 3,
+          "agreement_ratio": 1.0,
+          "mismatches": [],
+          "kept": "official",
+          "bundle_sha256": "cedcf67071e017018bf1b3afba9207a5b1fd0bcf08802d1db4a78fdeecba5b19",
+          "same_as_afternoon_capture": false
+        },
+        "TPEx": {
+          "symbols": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ],
+          "agreed": 3,
+          "compared": 3,
+          "agreement_ratio": 1.0,
+          "mismatches": [],
+          "kept": "official",
+          "bundle_sha256": "2be77805dee7853a13e0ab46de8ede565c2de424a38248a40d1499815a4b93f7",
+          "same_as_afternoon_capture": true
+        },
+        "scope": "All six retained symbols for this session. The TWSE comparison used the later recapture described by ROOT66. Its digest differs from the afternoon run. The TPEx digest matches."
       }
     },
     "ac5_afternoon_freshness_cadence_validator": {
       "criterion": "The afternoon freshness check for a session covered by a collector close does not fail with freshness_outside_cadence",
-      "status": "passed_live_readback_2026_12_26",
-      "provenance": "Live read-only execution of same_day_cadence_readback.py via stdin docker exec inside served pantheon-source-ingest-1 invoking in-service controller _validate_terminal_readback against the real controller GET.",
+      "status": "passed_live_readback_2026_12_29",
+      "provenance": "Original served validator on one live controller GET at the recorded time. The appended field projection used that same response. Only the one-connector schedule and reconcile inputs were isolated fixtures.",
       "historical_preflight_note": "Prior 2026-12-04 afternoon cash refresh runs 47283101514 and 47291065337 returned already_fresh preflight only and are preserved as historical preflight context, not substituted for this direct validator verdict.",
       "readback_verdict": {
-        "observed_at": "2026-12-26T14:52:52.174845+00:00",
-        "captured_at": "2026-12-26T14:52:52Z",
+        "observed_at": "2026-12-29T08:22:17.776228+00:00",
+        "captured_at": "2026-12-29T08:22:17Z",
         "verdict": "accepted",
         "cover_applies": true,
         "cover": {
-          "trade_date": "2026-12-24",
-          "receipt_at": "2026-12-24 12:27:58+00:00",
+          "trade_date": "2026-12-29",
+          "receipt_at": "2026-12-29 06:51:32+00:00",
           "lineage": [
             {
               "collector_source_id": "collector-tw-tpex-price-history",
-              "exchange_endpoint": "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes?date=2026/12/24&id=&response=json",
-              "bundle_sha256": "9a50055965ca3f03376dce5a1ab6de3b536a11ec1832055d485c5c0d1fa5b6c5",
-              "trade_date": "2026-12-24"
+              "exchange_endpoint": "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes?date=2026/12/29&id=&response=json",
+              "bundle_sha256": "4d7e9655672a87751a45251b436be3298cc8fdd4ee2344672ca2247418773264",
+              "trade_date": "2026-12-29"
             },
             {
               "collector_source_id": "collector-tw-twse-price-history",
-              "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261224&type=ALLBUT0999&response=json",
-              "bundle_sha256": "d324e0bdf1bcb135293cc99d9335804aa5d88aa11e6f340e3a664e95bddeccd2",
-              "trade_date": "2026-12-24"
+              "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261229&type=ALLBUT0999&response=json",
+              "bundle_sha256": "57410e0421c316f246de3313503b80492ca5786617a737712f7040b73ffd3d8b",
+              "trade_date": "2026-12-29"
             }
           ]
         },
         "official": {
           "status": "stale",
-          "staleness_seconds": 141281,
+          "staleness_seconds": 31666,
           "interval_seconds": 86400,
-          "latest_source_id": "tw-official:tw_price_daily:TPEx:00411A:fdd2a2e3b9ee18ae"
+          "latest_source_id": "tw-official:tw_price_daily:TPEx:00411A:925da1b21ddec84d",
+          "metadata": {
+            "date": "2026-12-28",
+            "trade_date": null,
+            "collector_capture_time": null
+          },
+          "provenance": {
+            "event_time": "2026-12-28",
+            "source_ingest_run_id": "ingest-51e91ecf0083",
+            "collector_capture_time": null,
+            "available_time": "2026-12-28T14:30:00+08:00"
+          },
+          "latest_source_record_receipt": {
+            "ingest_run_id": "ingest-51e91ecf0083",
+            "connector_id": "tw-twse-tpex-official-market",
+            "status": "completed",
+            "finished_at": "2026-12-28T23:34:31Z"
+          }
         },
         "venue_receipts": {
           "collector-tw-twse-price-history": {
-            "source_id": "collector:collector-tw-twse-price-history:bundle:8dfedc3f8a2dbebceedaf00a95433affd937f0d375b1e2fa419bbe278ea0f8ed",
+            "source_id": "collector:collector-tw-twse-price-history:bundle:e638570fc1d2fc9b8c5f2c71ce49905da1065cbb2c5e9fed5c6b78601fc2ea15",
             "receipt": {
-              "ingest_run_id": "ingest-aaaabbdffb24",
+              "ingest_run_id": "ingest-5ee543935ccc",
               "connector_id": "collector-tw-twse-price-history",
               "status": "completed",
-              "finished_at": "2026-12-24T12:29:31Z"
+              "finished_at": "2026-12-29T06:51:32Z"
             }
           },
           "collector-tw-tpex-price-history": {
-            "source_id": "collector:collector-tw-tpex-price-history:bundle:4a6e7ac2b2a7dabcee5e05016b51180451152461011977bf0eb72ca546ae8909",
+            "source_id": "collector:collector-tw-tpex-price-history:bundle:98a457e8b9a261a80b051ba1dfeaec65eff2079b746651394a5387e29815e0f2",
             "receipt": {
-              "ingest_run_id": "ingest-370d3e90b8ad",
+              "ingest_run_id": "ingest-53ea12bbd65e",
               "connector_id": "collector-tw-tpex-price-history",
               "status": "completed",
-              "finished_at": "2026-12-24T12:27:58Z"
+              "finished_at": "2026-12-29T07:22:19Z"
             }
           }
         },
         "deployment": {
-          "git_sha": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
-          "image_digest": "application-sha256:f53e462d596296c666dbbb78939e84f7e60e90dad721c6b001e56862f06cd4cf",
-          "deployment_id": "container:7b942eba344d"
+          "git_sha": "6fae4246df28532717a32cf271a56497546c9d00",
+          "image_digest": "application-sha256:df89398f6296d04129f4fa2d52cb88fef4ecddba84e3b1ddef8f18d3d591d007",
+          "deployment_id": "container:9bc16cf8b44e"
         },
         "controller_source_sha256": "b7952409758348ce61251f621fe64cb1aa74c5f25c4e26dc58f8664a57f945fd"
-      }
+      },
+      "observed_taipei": "2026-12-29T16:22:17.776228+08:00",
+      "controller_sequence": 148959,
+      "latest_closed_session": "2026-12-29",
+      "expected_covered_session": "2026-12-28",
+      "scope": "Official status was stale while both venues covered the current session. Receipt age was below the configured interval. This proves the afternoon check only. The December 26 weekend run is excluded."
     }
   },
   "raw_reports": {
-    "location": "development host ~/claude-evidence/stuck-acceptance-20261224/",
+    "historical_summary": {
+      "location": "~/claude-evidence/stuck-acceptance-20261224/old_next-20261224.json",
+      "sha256": "f265f0e6b5bb0df50b44f07a5af3e479a94def5ca29afb275fe92ba706087066",
+      "key": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112.next",
+      "section": "ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN",
+      "source_status": "Retained snapshot of an earlier task note. Facts are paraphrased."
+    },
+    "location": "~/pantheon-acceptance-evidence/",
     "sha256": {
-      "ac5-live-readback-20261226.json": "43da719791598365c661dca71704ca391795e59b931717e5001f46c161540dcc",
-      "same_day_cadence_readback.py": "ac0092e165d9bce1070de4da16acdcff9c47edb7289138d66ebfb1bcf499737f"
-    }
+      "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112-ac2-20261226.json": "bf60df4e66d51d51a085e86cec26294910cb785d29f7cdb9eaadd363734aaf70",
+      "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112-ac5-20261229T082217Z.json": "675c021b3e4e675fbc9b99988acf5aa2707f3d1665b4011b35f5ba62f77675b7",
+      "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112-ac2-ac4-20261229T082937Z.json": "dadf00d6979ca8ed91c24833c8c38dada8832c97e0c2d785463ea8d2addbd03e"
+    },
+    "ac5_script": "~/claude-evidence/stuck-acceptance-20261224/same_day_cadence_readback.py",
+    "ac5_script_sha256": "ac0092e165d9bce1070de4da16acdcff9c47edb7289138d66ebfb1bcf499737f",
+    "ac5_stdin_sha256": "baec86ba5717fd19110e15b54e53460e725547f5cf3dacd41c59519e53049c1e",
+    "ac5_stdout_sha256": "3a321fcc693f8b2585ec95cf38dfe0fadd0d926a0bceb8e92c09e051c332b9be"
   },
-  "method": "AC1-AC4 consolidated verbatim from canonical TaskStore ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN (noting the original /tmp audit JSON is no longer on disk); AC5 executed read-only via docker exec stdin in served pantheon-source-ingest-1 with no writes, no upstream calls, and no credentials or host addresses recorded."
+  "method": "Read-only evidence from actual trading sessions. Receipt files retain the checks and their inputs. The December 29 run independently confirms timely ingestion and the afternoon validator result. The paper and overnight reconciliation observations refer to December 4."
 }
