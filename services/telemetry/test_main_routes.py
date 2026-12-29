@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import pytest
 import os
 import sys
 import tempfile
@@ -70,6 +71,12 @@ _KNOWN_BINDING = types.SimpleNamespace(
     effective_at="2026-01-01T00:00:00Z",
     retired_at=None,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_fsync(monkeypatch):
+    """These tests write thousands of summaries and assert no durability; fsync only spends the CI time limit."""
+    monkeypatch.setattr(os, "fsync", lambda _fd: None)
 
 
 class _StubBindingStore:

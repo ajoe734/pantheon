@@ -26,6 +26,12 @@ from services.telemetry.test_runtime_summary_projection import (
 POOL = "pool-paper-001"
 
 
+@pytest.fixture(autouse=True)
+def _no_fsync(monkeypatch):
+    """These tests write thousands of summaries and assert no durability; fsync only spends the CI time limit."""
+    monkeypatch.setattr(os, "fsync", lambda _fd: None)
+
+
 def _weekdays(count, start=date(2026, 10, 27)):
     days, cursor = [], start
     while len(days) < count:
