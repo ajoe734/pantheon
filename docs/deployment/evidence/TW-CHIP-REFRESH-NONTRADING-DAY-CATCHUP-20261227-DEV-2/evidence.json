@@ -9,9 +9,9 @@
  "delivery_state": "in_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
- "tests_verified_on_base_sha": "270f00f978efbcdcc5c94cb186126ca6fed342fd",
- "verified_base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
+ "base_dev_sha": "25a7571191d02cd8e22b711d2074089319c66560",
+ "tests_verified_on_base_sha": "fd8b74bc630f6436d6f63333f96fe5a4520d761b",
+ "verified_base_dev_sha": "25a7571191d02cd8e22b711d2074089319c66560",
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "parent_pr": 9427,
@@ -265,25 +265,49 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 158,
+  "total_def_test_functions": 163,
   "tests_skipped": 0,
-  "local_full_suite": "458 passed in 426.71s (429s wall), single-file command, timeout 600"
+  "local_full_suite": "473 passed in 396.44s (397.5s wall), single-file command, timeout 599; one earlier run on the pre-merge tree hit the 598s timeout under load and is not counted"
  },
  "verification": [
-  {"command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check", "exit_code": 0, "result": "ok"},
-  {"command": "pytest scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "458 passed in 426.71s"},
-  {"command": "pytest 9 source_ingestion suites (chip schedule, controller, broker x2, finmind, official x2, taifex forms, provider adapter)", "exit_code": 0, "result": "783 passed, 1 skipped"},
-  {"command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py", "exit_code": 0, "result": "166 passed"},
-  {"command": "pytest test_deploy_nonprod_vm.py in 4 batches", "exit_code": 1, "result": "362 passed, 2 skipped, 1 failed: test_preflight_and_readback_take_shared_helpers_from_running_script_not_hosted_checkout, which also fails on 7dda4416fe (margin receipt fixture had no storage manifest)"},
-  {"command": "that test alone after adding storage_refs and latest_run to the fixture (assertions unchanged)", "exit_code": 0, "result": "1 passed"}
+  {
+   "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev",
+   "exit_code": 0,
+   "result": "ok"
+  },
+  {
+   "command": "pytest scripts/test_dev_tw_market_refresh.py",
+   "exit_code": 0,
+   "result": "473 passed in 396.44s"
+  },
+  {
+   "command": "pytest 10 source_ingestion suites (chip schedule, controller, broker x2, finmind, official x2, taifex forms, provider adapter, keyed write)",
+   "exit_code": 0,
+   "result": "862 passed, 1 skipped in 510.31s"
+  },
+  {
+   "command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py",
+   "exit_code": 0,
+   "result": "166 passed in 470.21s"
+  },
+  {
+   "command": "pytest test_deploy_nonprod_vm.py in three batches of its 365 tests (one-batch run exceeds the 600s tool bound)",
+   "exit_code": "batch 2: 0; batches 1 and 3: 1, then every failed test rerun with exit 0",
+   "result": "batch 2 123 passed; batch 1 118 passed, 2 skipped, 6 failed (2 broker fixtures without batch evidence, 4 paper-fleet subprocess timeouts under load); batch 3 114 passed, 2 failed (broker fixtures); -k 'finmind or paper_fleet_large_monitoring or shared_helpers' rerun 45 passed"
+  },
+  {
+   "command": "scripts/git/diff_budget.py --base origin/dev",
+   "exit_code": 0,
+   "result": "production net +1384, test net +5576, docs/evidence net +296 (before this evidence update)"
+  }
  ],
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
-  "tests_verified_on_base_sha": "270f00f978efbcdcc5c94cb186126ca6fed342fd",
-  "verified_base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
+  "base_dev_sha": "25a7571191d02cd8e22b711d2074089319c66560",
+  "tests_verified_on_base_sha": "fd8b74bc630f6436d6f63333f96fe5a4520d761b",
+  "verified_base_dev_sha": "25a7571191d02cd8e22b711d2074089319c66560",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -319,7 +343,7 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "tests_verified_on_head": "ad0e30d227 (R8 code plus dev #9483); the two later commits change one test fixture in test_deploy_nonprod_vm.py and merge unrelated BFF files from dev",
+ "tests_verified_on_head": "R9 code on the merge of dev fd8b74bc63; test_deploy_nonprod_vm.py fixtures changed afterwards and only its affected tests were rerun. The later dev merge touches persona files and another task's evidence only.",
  "earlier_review_rounds": "Round 1-5 rejection fix narratives: git history of this file at 6669ad29642a and PR #9453.",
  "writer_runtime_budget": {
   "manifest_sync_required": true,
@@ -372,7 +396,9 @@
  ],
  "behaviour_notes": [
   "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'.",
-  "The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override."
+  "The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override.",
+  "SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more.",
+  "Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it."
  ],
  "codex2_round8_fixes": [
   "1: a non-SSF job that is absent or names only the dataset is a plain scheduled run; all six single-endpoint profiles replay through adapter, writer, terminal and second preflight.",
@@ -382,5 +408,11 @@
   "5: write and readback share ssf_raw_row_identity; a market row contradicting the margin/stockLists underlying is refused before storage; margin rows must state the underlying.",
   "6: rows outside the anchor that state a previous balance count against the overlap minimum, adjacent and gap paths.",
   "7: margin rows read the same symbol aliases as the pre-check, and a normalized count below the provider row count is refused."
+ ],
+ "codex2_round9_fixes": [
+  "1: duplicate headers, duplicate JSON keys and text/JSON date columns colliding are refused before rows are built; code columns compare as text (0050 != 50); TAIFEX and TX rows refuse conflicting dates; readback requires the stored raw row (or response header) date of every dated source to equal the session. A margin row without a date still relies on its session_chain.",
+  "2: the adapter stores snapshot_contract_underlyings on each contract row; skip and success require it, its values must equal scope minus empty, and scope must equal ingest_job.symbols. 380 rows/76 contracts: keyed partition 61640 B of 100000 B.",
+  "3: a single-session dataset may list only the session partition; ingest_job.run_date may not be after the Taipei day of the receipt.",
+  "4: each FinMind batch run that contributes coverage needs its own receipt and write evidence for the session, in preflight and terminal verifier."
  ]
 }

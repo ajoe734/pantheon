@@ -1989,6 +1989,17 @@ def _run_pinned_taiwan_preflight(
 
     evidence, stored_receipts = _ssf_readback_evidence({"connectors": readback_connectors or []})
     readback_connectors = evidence["connectors"]
+    if connector_id == "tw-finmind-broker-daily-report" and source_records:
+        from scripts.test_dev_tw_market_refresh import _finmind_batch_evidence
+
+        source_records = [
+            {**record, "provenance": {"source_ingest_run_id": f"run-fm-{index}"}}
+            for index, record in enumerate(source_records)
+        ]
+        stored_receipts = _finmind_batch_evidence([
+            {"connector_id": connector_id, "ingest_run_id": f"run-fm-{index}", "status": "completed",
+             "typed_failure": None, "finished_at": now_utc} for index in range(len(source_records))
+        ], source_records)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -2684,6 +2695,9 @@ def _run_finmind_verifier(covered_batches: list[tuple[list[str], list[str]]], tm
         rec = _finmind_batch_record(cov, miss)
         rec["provenance"] = {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"}
         records.append(rec)
+    from scripts.test_dev_tw_market_refresh import _finmind_batch_evidence
+
+    receipts = _finmind_batch_evidence(receipts, records)
     (tmp_path / "receipts.json").write_text(json.dumps({"receipts": receipts}))
     (tmp_path / "readback.json").write_text(json.dumps({"connectors": [{
         "connector_id": connector,
@@ -6567,6 +6581,10 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
             "evidence_refs": {"evidence_bundle_id": bundle_id, "source_id_count": 120},
         },
     ]
+    # A real stored batch receipt carries its record count and the write of its session.
+    from scripts.test_dev_tw_market_refresh import _storage_refs as _batch_refs
+
+    receipts_list[1].update(normalized_count=4, storage_refs=_batch_refs("tw_broker_top", run_id, 4, "2026-11-18"))
     requested_paths: list[str] = []
 
     class BoundedHandler(http.server.BaseHTTPRequestHandler):
@@ -6911,6 +6929,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
         "ingest_run_id": fm_run_id,
         "evidence_refs": {"evidence_bundle_id": fm_bundle_id, "source_id_count": 3},
     }
+    fm_receipt.update(normalized_count=3, storage_refs=_storage_refs("tw_broker_top", fm_run_id, 3, "2026-11-18"))
     all_receipts = [twse_margin_receipt, fm_receipt]
 
     class HostedSimHandler(http.server.BaseHTTPRequestHandler):
