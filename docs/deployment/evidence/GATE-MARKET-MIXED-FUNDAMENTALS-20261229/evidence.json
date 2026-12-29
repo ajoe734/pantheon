@@ -1,0 +1,113 @@
+{
+  "schema_version": "gate_market_mixed_fundamentals_evidence.v1",
+  "task_id": "GATE-MARKET-MIXED-FUNDAMENTALS-20261229",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "scope": "RC2 strategy discovery, follow-up to #8902, #8982 and #9398",
+  "code_commit_sha": "9caa684d22bce077104482fd9b0329b0d5cd7c6b",
+  "base_dev_sha": "25a7571191d02cd8e22b711d2074089319c66560",
+  "reproduction": {
+    "commit": "be898eea41",
+    "command": "python -m pytest -q services/research/tests/test_gate_market_fundamentals.py -k mixed",
+    "exit": 1,
+    "expected_failures": 3,
+    "observed": "With EPS 2/2 the original offline probe reported the two datasets as unsupported even with TAIEX present and P/E 1/2. The resolver alone failed to flag either absent series."
+  },
+  "verification_scope": "Local isolated normalized JSONL gzip fixtures, provisioned Python 3.12.3. No hosted reads, deployment, backfill, running service or Registry mutation.",
+  "results": [
+    "Two mixed EPS cards in one probe, EPS 2/2. The TAIEX card was served. P/E was held with needs_data:tw_valuation_bwibbu.pe_ratio:coverage=1/2:uncovered=2317.TW. The original served, held, invalid and exit criteria are intact. A corrupt index partition made the probe exit 1.",
+    "On complete data the resolver retained two versions, selecting 20 and then 21 at the exact microsecond of revision for both ordinary and replayed factor inputs. The history reader measured the original 10 bars across 11 calendar days. Missing data gave 0/2 before evaluation. No production history minimum was changed.",
+    "A non-filer remains in the daily coverage denominator, matching vectorbt._measure_pit_history. EPS uses filers only. Missing ETF P/E gave 2/3 with 0050.TW named. Existing EPS gaps avoid daily scans. Standalone index and valuation, unsupported fields and unverified inline market data remain held.",
+    "Offline connector check with CollectorBundleAdapter._regime_market_row and normalize_valuation_rows. The normalized feed iterator and observations_from_row retained the May 15 event and May 16 10:00Z recorded availability, and returned TWSE 2330.TW 20.1 and TPEx 6488.TWO 15.0 separately."
+  ],
+  "cost": {
+    "scope": "One local Python process on a shared worker. Synthetic size check only. First and repeat card_fundamental_coverage_reason calls include boundary checks. Peak RSS is Linux ru_maxrss in KiB before and after each first call, not a hosted forecast.",
+    "fixture": "60 symbols x 500 weekday sessions ending 2026-11-06, 60 pre-window EPS filings, one gzip partition per dataset. 3640 TAIEX dates then 505 P/E dates per instrument. Same market for all calls.",
+    "index": {
+      "series_lists": 1,
+      "observations": 3640,
+      "first_wall_ms": 2182,
+      "repeat_wall_ms": 991,
+      "first_cpu_ms": 812,
+      "repeat_cpu_ms": 347,
+      "peak_rss_kib": [
+        85884,
+        87164
+      ]
+    },
+    "valuation": {
+      "series_lists": 60,
+      "observations": 30300,
+      "first_wall_ms": 10074,
+      "repeat_wall_ms": 2501,
+      "first_cpu_ms": 4748,
+      "repeat_cpu_ms": 870,
+      "peak_rss_kib": [
+        87164,
+        107388
+      ]
+    },
+    "bounds": "Only requested companion datasets after complete filing coverage. Each normalized partition streams once per market per requested dataset. Retain latest ingest per entity, event and publication, share the index list across symbols. Time scales with input rows and sorting retained releases. Memory scales with distinct retained releases. State dies with this market. No new requests, job, emitter, persistent writer, or storage growth."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "The generic non-filing feed._read_observations path can substitute the catalogue default for collector envelope availability. In the isolated index check it yielded May 15 10:00Z for a May 16 10:00Z release. This gate uses the same partition, normalized row and catalogue readers with explicit stored timestamps. Other consumers remain with the source owner for review.",
+    "Historical P/E coverage and the other filing deficits remain source-owner work. The dispatch's two early valuation entities do not establish coverage of the market. No hosted served count inferred."
+  ],
+  "hosted_verification": "Original coordinator to run scripts/probe_gate_market_fundamentals.py read-only on the exact deployed version, inspecting 280ccf2c5 and b63f177ba, coverage and uncovered symbols. A held card remains held even when the probe accepts a quantified gap.",
+  "tests": [
+    {
+      "command": "timeout 1100 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_{gate_market_fundamentals,card_admission_unserved_inputs}.py --durations=5",
+      "exit": 0,
+      "passed": 63,
+      "seconds": 296.62
+    },
+    {
+      "command": "timeout 480 python -m pytest -q --disable-warnings --tb=short services/registry/test_{candidate_pool,factor_rule}.py services/source_ingestion/tests/test_{candidate_pool_market_feed,feature_catalogue}.py -k 'index or valuation or point_in_time or fundamental or regime or dated_input or qualified or availability or alias' --durations=5",
+      "exit": 0,
+      "passed": 53,
+      "seconds": 128.11
+    },
+    {
+      "command": "timeout 480 python -m pytest -q --disable-warnings --tb=short services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py::test_completed_backfill_satisfies_gate_market_fundamental_coverage_gaps",
+      "exit": 0,
+      "passed": 1,
+      "seconds": 127.66
+    },
+    {
+      "command": "timeout 360 python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_{admission,replication_controller}.py services/research/tests/test_template_demand_search.py -k 'test_admission or card_readiness or attach_market_fundamentals or market_from_dataset' --durations=5",
+      "exit": 0,
+      "passed": 15,
+      "seconds": 15.78
+    }
+  ],
+  "incomplete_batches": [
+    {
+      "selection": "services/registry/test_{candidate_pool,factor_rule}.py services/source_ingestion/tests/test_{candidate_pool_market_feed,feature_catalogue,finmind_fundamentals_gate_coverage}.py",
+      "exit": 124,
+      "timeout_seconds": [
+        180,
+        720
+      ],
+      "follow_up": "Narrowed to registry and reader cases plus the completed-backfill gate test."
+    },
+    {
+      "selection": "services/research/tests/test_{gate_market_fundamentals,card_admission_unserved_inputs,card_admission_production_integration,template_demand_search,governed_market_dataset}.py",
+      "exit": 124,
+      "timeout_seconds": [
+        420
+      ],
+      "follow_up": "Reran both affected test files in full and selected integration tests separately."
+    },
+    {
+      "selection": "services/research/alpha_replication/test_{admission,card_production_wiring,replication_controller,revalidation_worker}.py services/research/tests/test_{template_demand_search,governed_market_dataset,card_admission_production_integration}.py -k 'test_admission or card or market_from_dataset or fundamentals or survivorship' --durations=5",
+      "timeout_seconds": [
+        900
+      ],
+      "exit": 124,
+      "follow_up": "Last working directory was the paper admission integration test. Its batch is excluded from passing counts. Reran affected admission, controller readiness and market attachment tests separately."
+    }
+  ],
+  "passed_total": 132,
+  "commands_note": "Bash brace expansion. python denotes the provisioned checkout interpreter. Only exit 0 batches count."
+}
