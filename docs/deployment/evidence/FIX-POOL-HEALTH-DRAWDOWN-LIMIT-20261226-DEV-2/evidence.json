@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "8af40b8681799c5d31a189bd8329ba826dee5861",
+ "base": "44893e242c8d6c12f4efdc8f917957ab6142597f",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -315,29 +315,29 @@
   },
   "manifest_sync_required": true
  },
- "r41": {
-  "review": "Codex reopen of #9452 @1603cf0e1a, findings 1-4",
+ "earlier_entries_r41_r43": {
+  "note": "Verbatim in this blob (git cat-file -p <blob>): review findings, fixes, limits, costs and verification. No new persisted field, writer, table or schedule; r40.persisted_state and r40.manifest_proposal stand.",
+  "blob": "be27a2d6e90067f7a1dcdb6a3a60aab879570810"
+ },
+ "r44": {
+  "scope": "Closes r43.open (P1 3 and 4): a previous day's write delivered during the next day's post-close heartbeats, with and without that day's pre-close valuation.",
   "fixes": [
-   "Idle writes and closing valuations of a day are replayed together over arrival orders. The extra-revision allowance for any post-close non-pnl event is removed: a flat row needs a published flat ledger book and an account reading, and no write follows a valuation.",
-   "An idle write overwritten by a later valuation now yields the reachable revision, so that legitimate upgrade is accepted.",
-   "Repeated writes merge by count, so 66 alternating valuations are searched in full. Past the bound a row is accepted only when a tried order leaves it; otherwise the pool stays incomplete.",
-   "One cached search per day is shared by every judgement of a startup and is run before the store lock."
+   "Replay: each day is also searched with one write of the previous listed day arriving late. Only a policy-bearing write qualifies, with a book older than another of its day and an account another write also states. The late write derives no row of the later day. In-day search and its completeness are unchanged.",
+   "Reader: keeps up to 2 + pre-close reads plain post-close heartbeats per day (was 1 +). Row, byte, timeout and search-step limits unchanged."
   ],
   "limits": [
-   "Supersedes r40.limits bound: at most 64 distinct writes and 100000 search steps per day. Past it, in-order, reversed and depth-first orders can prove a row; a legitimate row outside them stays incomplete (conservative).",
-   "12 or more same-day writes that are all distinct can exceed the bound.",
-   "Where some arrival order of the listed events produces exactly the stored row, an omitted read is indistinguishable and accepted."
+   "Not proven, so refused: two or more late writes, delivery two or more listed days late, a late write with a newer book or other amounts, more than 8 qualifying writes on the previous day.",
+   "The late write's effect on its own day's row is judged from that day's orders only, without state from the later day.",
+   "Where an order with one such late write gives exactly the stored row, an omitted read is indistinguishable and accepted.",
+   "r40-r42 limits (64 distinct writes, 100000 steps, 32 carried starts) stand. No hosted inventory or run was inspected."
   ],
-  "cost_measurements": {
-   "method": "process_time of warm_legacy_writes, local loaded host, synthetic events; search cache cleared before each",
-   "8 alternating writes on each of 23 days": "0.199s cold, 0.096s cached",
-   "66 alternating writes, 1 day": "0.073s cold",
-   "400 alternating writes, 1 day (past bound)": "1.196s cold",
-   "40 distinct writes, 1 day (past bound)": "1.523s cold",
-   "note": "Cached time is the linear per-event step derivation, repeated by each judgement under the lock. Whole-startup cost is bounded per day, not by one global budget."
+  "cost": {
+   "method": "process_time of warm_legacy_writes, local host, synthetic",
+   "23 days x 8 alternating writes": "0.275s cold, 0.067s cached (r41: 0.199s, 0.096s)",
+   "23 days x 60 alternating writes": "2.224s cold, 0.415s cached",
+   "search_cache_entries": "maxsize 4096 -> 16384, in memory"
   },
-  "persisted_state": "No new or changed persisted field, writer, table or schedule; r40.persisted_state and r40.manifest_proposal stand.",
-  "manifest_sync_required": true,
+  "reproduce": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py -k 'r43 or r44'",
   "verification": [
    {
     "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
@@ -345,74 +345,14 @@
    },
    {
     "command": "pytest -q test_pool_risk_ladder_event_reader.py test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-    "result": "263 passed, 123 subtests, exit 0"
+    "result": "305 passed, 123 subtests, exit 0; then r44 6 passed, exit 0"
    },
    {
-    "command": "the eight r41 finding cases against 1603cf0e1a source",
-    "result": "8 failed before the fix, pass after"
-   },
-   {
-    "command": "scripts/git/diff_budget.py --base origin/dev",
-    "result": "exit 0"
+    "command": "pytest -q services/telemetry, ignoring the four telemetry files above",
+    "result": "726 passed, 3 skipped, 197 subtests, exit 0"
    }
   ],
-  "open": [
-   "The whole services/telemetry suite was not run in one serial process here. CI runtime telemetry took 394s of its 480s bound on fd0f9664ee; r40 and r41 added tests since. Full Branch CI after approval is the check; the granted branch-ci.yml split applies only if it exceeds the bound."
-  ]
- },
- "r42": {
-  "review": "Codex reopen of #9452 @ff3c47b947, findings 1-4",
-  "fixes": [
-   "A row's extra revision is judged against the end states that leave its own amounts and policy, valued rows included.",
-   "The older-writer replay follows bindings: a retired binding never returns, and a proven newer one starts with empty account, policy and book.",
-   "Each day is searched from every state earlier days' arrival orders can carry into it, not only the in-order one.",
-   "The reader keeps plain post-close heartbeats up to one more than the day's pre-close reads, under the same row and byte bounds."
-  ],
-  "limits": "At most 32 distinct carried start states per day; past it that day and later ones only accept rows a tried order leaves. The replay accepts a new binding on a newer stated effective time, rollback parent or lineage; it does not model the older writer's first-event boundary for a binding with no stated effective time. r41 limits on distinct writes and search steps stand.",
-  "persisted_state": "No new or changed persisted field, writer, table or schedule; r40.persisted_state and r40.manifest_proposal stand.",
-  "manifest_sync_required": true,
-  "verification": [
-   {
-    "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
-    "result": "955 passed, 4 skipped, exit 0"
-   },
-   {
-    "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
-    "result": "134 passed, exit 0"
-   },
-   {
-    "command": "pytest -q services/telemetry --ignore the two files above",
-    "result": "826 passed, 3 skipped, 320 subtests, exit 0"
-   },
-   {
-    "command": "pytest -q test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-    "result": "150 passed, 123 subtests, exit 0"
-   },
-   {
-    "command": "test_r42_* against ff3c47b947 production source",
-    "result": "21 failed before the fix, pass after"
-   }
-  ],
-  "ci_runtime_residual": "Local serial telemetry took about 1070s in three batches on this host; CI took 394s of the 480s bound on fd0f9664ee and r40-r42 added tests since. branch-ci.yml is unchanged: the granted split applies only if CI shows the bound exceeded."
- },
- "r43": {
-  "reviewed_head": "086bc15aba2ce8c9b6efc5b48203e0897771bfa9",
-  "status": "not ready for review: cross-day delivery cases remain open",
-  "fixed": [
-   "P1 1: a ledger read without an integer ledger_revision no longer counts as a published book",
-   "P1 2: a book older by (ledger_revision, time) than the one held is rejected, as the older writer did",
-   "coordinator case 128845: a flat row's previous_digest must be explained by the arrival order; the quarantine claim keeps digest and previous_digest"
-  ],
-  "open": [
-   "P1 3 and 4: a read delivered during a later Taipei day is not replayed, and the bounded reader can omit the plain heartbeat that witnesses it. Complete inventories are refused (history incomplete, probes exit 1). Six strict xfail cases."
-  ],
-  "limits": [
-   "previous_digest is checked for flat (rank 1) rows only, and only for days searched completely"
-  ],
-  "verification": {
-   "test_pool_risk_snapshot.py": "955 passed, 4 skipped",
-   "ladder_event_reader, main_routes, runtime_summary_ledger_book, pool_policy, acceptance, ci_runtime_suite_bounds": "299 passed, 6 xfailed, 123 subtests passed"
-  },
-  "runtime_budget_change": "No new writer, schedule or table. A quarantined row's claim gains two fields of at most 64 characters each, under 200 bytes per row, written by the existing projection write and removed with the row."
+  "ci_runtime_residual": "Local telemetry runs serially well over 480s on this host; CI took 394s of the 480s bound on fd0f9664ee and later rounds added tests. branch-ci.yml is unchanged: the granted split applies only if CI shows the bound exceeded.",
+  "manifest_sync_required": true
  }
 }
