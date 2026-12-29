@@ -9,9 +9,9 @@
  "delivery_state": "in_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
- "tests_verified_on_base_sha": "9a78b17e7147b69678ee31b104ef312634ec3782",
- "verified_base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
+ "base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
+ "tests_verified_on_base_sha": "270f00f978efbcdcc5c94cb186126ca6fed342fd",
+ "verified_base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "parent_pr": 9427,
@@ -29,7 +29,9 @@
    "record_date_with_9449": "2026-12-23",
    "record_as_of_date_with_9449": null,
    "ingest_job_run_date": "2026-12-24",
-   "raw_and_normalized_ref_dates": ["2026-12-23"],
+   "raw_and_normalized_ref_dates": [
+    "2026-12-23"
+   ],
    "keyed_partition_1223_exists": true,
    "keyed_partition_1224_exists": false
   },
@@ -37,7 +39,9 @@
    "preflight_session_date": "2026-12-23",
    "prepare_run_date": "2026-12-23",
    "fanout_job_run_date": "2026-12-23",
-   "raw_normalized_keyed_dates": ["2026-12-23"],
+   "raw_normalized_keyed_dates": [
+    "2026-12-23"
+   ],
    "second_preflight": "skipped/holiday (session_date=2026-12-23, 0 external requests)",
    "delayed_in_tolerance_1225_0655": "prepare=2026-12-24, provider=2026-12-23, stored=2026-12-23, ingest_job.run_date=2026-12-24, verifier=not_yet_published",
    "delayed_late_1226_0825": "prepare=2026-12-24, provider=2026-12-23, stored=2026-12-23, verifier=provider_publication_late",
@@ -156,16 +160,48 @@
   "other_audited_tw_sources": [
    {
     "connector_id": "tw-twse-tpex-official-market",
-    "datasets": ["tw_price_daily", "tw_securities_lending", "tw_day_trading"],
+    "datasets": [
+     "tw_price_daily",
+     "tw_securities_lending",
+     "tw_day_trading"
+    ],
     "note": "cash close remains 13:30 Taipei; lending/day_trading guarded by #9449 provider_adapters.py"
    },
-   {"connector_id": "tw-tdcc-shareholding-distribution", "dataset": "tdcc_shareholding_distribution", "note": "weekly schedule; provider-dated guard via #9449"},
-   {"connector_id": "tw-official-twse-industry-classification", "dataset": "tw_industry_classification", "note": "company_profile=True; early non-trading skip preserved"},
-   {"connector_id": "tw-official-tpex-industry-classification", "dataset": "tw_industry_classification", "note": "company_profile=True; early non-trading skip preserved"},
-   {"connector_id": "tw-finmind-monthly-revenue", "dataset": "tw_monthly_revenue", "note": "early non-trading skip preserved"},
-   {"connector_id": "tw-finmind-quarterly-statements", "dataset": "tw_financial_statement", "note": "early non-trading skip preserved"},
-   {"connector_id": "tw-finmind-valuation", "dataset": "tw_valuation_bwibbu", "note": "early non-trading skip preserved"},
-   {"connector_id": "tw-finmind-kbar-1m", "dataset": "tw_price_1m", "note": "early non-trading skip preserved"}
+   {
+    "connector_id": "tw-tdcc-shareholding-distribution",
+    "dataset": "tdcc_shareholding_distribution",
+    "note": "weekly schedule; provider-dated guard via #9449"
+   },
+   {
+    "connector_id": "tw-official-twse-industry-classification",
+    "dataset": "tw_industry_classification",
+    "note": "company_profile=True; early non-trading skip preserved"
+   },
+   {
+    "connector_id": "tw-official-tpex-industry-classification",
+    "dataset": "tw_industry_classification",
+    "note": "company_profile=True; early non-trading skip preserved"
+   },
+   {
+    "connector_id": "tw-finmind-monthly-revenue",
+    "dataset": "tw_monthly_revenue",
+    "note": "early non-trading skip preserved"
+   },
+   {
+    "connector_id": "tw-finmind-quarterly-statements",
+    "dataset": "tw_financial_statement",
+    "note": "early non-trading skip preserved"
+   },
+   {
+    "connector_id": "tw-finmind-valuation",
+    "dataset": "tw_valuation_bwibbu",
+    "note": "early non-trading skip preserved"
+   },
+   {
+    "connector_id": "tw-finmind-kbar-1m",
+    "dataset": "tw_price_1m",
+    "note": "early non-trading skip preserved"
+   }
   ]
  },
  "runtime_budget_and_external_request_caps": {
@@ -229,38 +265,49 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 155,
+  "total_def_test_functions": 158,
   "tests_skipped": 0,
-  "local_full_suite": "435 passed on b5f6295a96: 509.99s (load 9-19); 580.10s and 416.83s in other runs of this round (load 14-24)"
+  "local_full_suite": "458 passed in 426.71s (429s wall), single-file command, timeout 600"
  },
  "verification": [
   {
-   "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev...HEAD && diff_budget.py --base origin/dev --head HEAD",
+   "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check",
    "exit_code": 0,
    "result": "ok"
   },
-  {"command": "pytest scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "435 passed in 509.99s"},
   {
-   "command": "pytest test_deploy_script_size_bounds, acceptance/test_finmind_schedule, 10 source_ingestion chip/connector suites -k 'not live_read_only_smoke'",
+   "command": "pytest scripts/test_dev_tw_market_refresh.py",
    "exit_code": 0,
-   "result": "654 passed, 1 deselected"
+   "result": "458 passed in 426.71s"
   },
-  {"command": "pytest 9 source_ingestion controller/broker/storage/universe suites", "exit_code": 0, "result": "576 passed"},
-  {"command": "pytest test_source_ingest_deploy_diagnostics_contract.py test_dev_tw_market_refresh_workflow.py", "exit_code": 0, "result": "166 passed"},
   {
-   "command": "pytest test_deploy_nonprod_vm.py -k 'taifex or chip_preflight or chip_entrypoint or ssf or finmind or bounded or twse_margin'",
+   "command": "pytest 9 source_ingestion suites (chip schedule, controller, broker x2, finmind, official x2, taifex forms, provider adapter)",
    "exit_code": 0,
-   "result": "112 passed"
+   "result": "783 passed, 1 skipped"
   },
-  {"command": "18 downstream taifex_ssf suites (round 6, not rerun)", "exit_code": 0, "result": "977 passed"}
+  {
+   "command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py",
+   "exit_code": 0,
+   "result": "166 passed"
+  },
+  {
+   "command": "pytest test_deploy_nonprod_vm.py in 4 batches",
+   "exit_code": 1,
+   "result": "362 passed, 2 skipped, 1 failed: test_preflight_and_readback_take_shared_helpers_from_running_script_not_hosted_checkout, which also fails on 7dda4416fe (margin receipt fixture had no storage manifest)"
+  },
+  {
+   "command": "that test alone after adding storage_refs and latest_run to the fixture (assertions unchanged)",
+   "exit_code": 0,
+   "result": "1 passed"
+  }
  ],
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
-  "tests_verified_on_base_sha": "9a78b17e7147b69678ee31b104ef312634ec3782",
-  "verified_base_dev_sha": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
+  "base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
+  "tests_verified_on_base_sha": "270f00f978efbcdcc5c94cb186126ca6fed342fd",
+  "verified_base_dev_sha": "544f6ac577759b6f4340c981adb50e749844af6a",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -296,7 +343,7 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "tests_verified_on_head": "b5f6295a96; after merging dev #9473 (4d8a6c6a95): refresh 435 passed in 397.35s, scheduler/pipeline and chip suites 477 passed 1 skipped + 383 passed",
+ "tests_verified_on_head": "ad0e30d227 (R8 code plus dev #9483); the two later commits change one test fixture in test_deploy_nonprod_vm.py and merge unrelated BFF files from dev",
  "earlier_review_rounds": "Round 1-5 rejection fix narratives: git history of this file at 6669ad29642a and PR #9453.",
  "writer_runtime_budget": {
   "manifest_sync_required": true,
@@ -350,5 +397,14 @@
  "behaviour_notes": [
   "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'.",
   "The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override."
+ ],
+ "codex2_round8_fixes": [
+  "1: a non-SSF job that is absent or names only the dataset is a plain scheduled run; all six single-endpoint profiles replay through adapter, writer, terminal and second preflight.",
+  "2: taifex_options_chip may span sessions: each listed partition is this run's, the target session is listed, record/raw/normalized agree and rows add to the run count. keyed_only skips run-file checks only for KEYED_DATASETS.",
+  "3: ingest_job.run_date is the schedule day and may be one session before the provider's data day; early, delayed and future rules stay with the publication verdict.",
+  "4: keyed proof needs integer stored_row_count >= the run's keys, and no entry of another run.",
+  "5: write and readback share ssf_raw_row_identity; a market row contradicting the margin/stockLists underlying is refused before storage; margin rows must state the underlying.",
+  "6: rows outside the anchor that state a previous balance count against the overlap minimum, adjacent and gap paths.",
+  "7: margin rows read the same symbol aliases as the pre-check, and a normalized count below the provider row count is refused."
  ]
 }
