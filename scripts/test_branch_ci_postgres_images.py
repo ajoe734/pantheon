@@ -39,7 +39,7 @@ def test_postgres_suite_reaches_checkout_despite_registry_denial(docs_only: str)
     job = JOBS[PG_JOB]
     assert job["name"] == "Service suites (postgres)"
     assert "container" not in job and "continue-on-error" not in job
-    passed = {"trailers": "success", "generated-files": "success"}
+    passed = {"prepare-merge": "success", "trailers": "success", "generated-files": "success"}
     assert evaluate(job["if"], passed, docs_only) == (docs_only != "true")
     if docs_only == "true":
         return
@@ -208,7 +208,8 @@ if [[ $cmd == "$FAIL" ]]; then exit 42; fi
     gate = JOBS["service-suites"]
     assert gate["name"] == "Service suites" and PG_JOB in gate["needs"]
     results = ["failure" if leg == PG_JOB and (setup_rc or suite_rc) else "success"
-               for leg in gate["needs"] if leg != "docs-only"]
+               for leg in gate["needs"]
+               if leg not in {"docs-only", "prepare-merge", "persona-owner-contract"}]
     assert run_aggregator(JOBS, " ".join(results), "") == int(bool(failure))
 
 

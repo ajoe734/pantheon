@@ -7,6 +7,7 @@ Faked: only the owner HTTP transport, which dispatches to those real owners, and
 from __future__ import annotations
 
 import importlib
+import json
 from urllib.error import HTTPError
 
 import pytest
@@ -278,6 +279,30 @@ def test_unavailable_sources_fail_closed_with_recorded_reason(tmp_path):
     assert not world.tickets.list_research_tickets()
 
 
+@pytest.mark.parametrize("method", ["discovery_loader", "discover_for_demand", "execute_match_action"])
+def test_discovery_failure_never_copies_owner_text_to_last_run_or_attempts(tmp_path, monkeypatch, method):
+    from services.control_plane.bff.source_management_client import SourceManagementClientError
+
+    def fail(*args):
+        raise SourceManagementClientError(
+            "https://private-url Authorization: Bearer private-auth", status_code=503,
+            error_code="private-reference", payload={"message": "private-response"})
+
+    world = World(tmp_path, [seed("seed-good")])
+    monkeypatch.setattr(world.ports, method, fail)
+    entry, = world.run()["act"]["discovery"]
+    discovery = only_demand(world)["discovery"]
+    if method == "execute_match_action":
+        action, = discovery["actions"]
+        assert action["status"] == "failed"
+        assert action["reason"] == action["attempts"][0]["reason"] == "SourceManagementClientError:http_503"
+    else:
+        assert entry["reason"] == discovery["last_run"]["reason"]
+        assert entry["reason"].endswith(":http_503") and not discovery["actions"]
+    assert "private-" not in world.demands.path.read_text() + json.dumps(entry)
+    assert not world.tickets.list_research_tickets() and not world.memory
+
+
 def test_ports_without_a_discovery_owner_skip_the_step():
     class Bare:
         def reconcile_demands(self, persona, members):
@@ -415,16 +440,17 @@ def test_transient_ticket_read_failure_never_overwrites_an_existing_ticket(tmp_p
     assert world.ports.execute_match_action(PERSONA, demand, match)["status"] == "already_exists"
 
 
-def _boot_lifespan(monkeypatch, tmp_path, surface):
+def _boot_lifespan(monkeypatch, tmp_path, surface, *, source_token=None):
     """Boot the real persona lifespan; the owner read surface is the only double (the BFF read owner)."""
     import asyncio
     import importlib.util
     import sys
     from pathlib import Path
     from services.control_plane.bff import source_management_client as smc
-    monkeypatch.setattr(smc.SourceManagementClient, "list_all", lambda self: [seed("s-qlib")])
+    if source_token is None:
+        monkeypatch.setattr(smc.SourceManagementClient, "list_all", lambda self: [seed("s-qlib")])
     monkeypatch.setenv("PANTHEON_SOURCE_INGEST_API_URL", "http://source-ingest.invalid")
-    monkeypatch.setenv("PERSONA_SOURCE_INGEST_SERVICE_TOKEN", "svc-token")
+    monkeypatch.setenv("PERSONA_SOURCE_INGEST_SERVICE_TOKEN", source_token or "svc-token")
     monkeypatch.setenv("PERSONA_DAILY_CYCLE_ENABLED", "true")
     captured = {}
     import services.persona.pool_autonomy_cycle as pac
@@ -469,7 +495,7 @@ def test_lifespan_daily_loader_resolves_reference_shaped_persona_policy_and_bloc
     assert surface.tenants == [TENANT]
     demand = {"demand_id": "d1", "persona_id": "p-mom", "tenant_id": TENANT, "status": "open", "missing_families": [],
               "missing_datasets": [], "tried_families": [], "reasons": ["too_few_independent_bets"]}
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     result = ports.discover_for_demand(referenced, demand)
     assert not result.get("matches")
 
@@ -480,14 +506,34 @@ def test_lifespan_daily_loader_fails_closed_when_referenced_policy_owner_is_unav
     with pytest.raises(ConnectionError):
         ports.discovery_loader(referenced)
     ports = _boot_lifespan(monkeypatch, tmp_path, _Surface(policy=None))
-    with pytest.raises(RuntimeError, match="route_policy_unavailable:rp-block-qlib"):
+    with pytest.raises(RuntimeError, match="^route_policy_unavailable:rp-block-qlib$") as caught:
         ports.discovery_loader(referenced)
+    assert caught.value.error_code == "route_policy_unavailable"
+
+
+@pytest.mark.parametrize("source", ["route_policy", "capability_snapshot"])
+def test_lifespan_missing_reference_is_internal_only_on_first_read(monkeypatch, tmp_path, source):
+    monkeypatch.setitem(PERSONA, source + "_id", "private-reference")
+    ports = _boot_lifespan(monkeypatch, tmp_path, _Surface())
+    code = source + "_unavailable"
+    with pytest.raises(RuntimeError, match=f"^{code}:private-reference$") as caught:
+        ports.discovery_loader(PERSONA)
+    assert caught.value.error_code == code
+    world = World(tmp_path, [])
+    world.ports.discovery_loader = ports.discovery_loader
+    entry, = world.run()["act"]["discovery"]
+    discovery = only_demand(world)["discovery"]
+    last = discovery["last_run"]
+    assert entry["reason"] == last["reason"] == f"discovery_unavailable:RuntimeError: {code}"
+    assert last["partial"] and not last["candidates_considered"] and not last["match_requests"]
+    assert "private-reference" not in world.demands.path.read_text()
+    assert not discovery["actions"] and not world.tickets.list_research_tickets() and not world.memory
 
 
 def test_lifespan_daily_loader_without_the_policy_would_have_recommended_the_blocked_seed(monkeypatch, tmp_path):
     referenced = {**PERSONA, "route_policy_id": "rp-open"}
     ports = _boot_lifespan(monkeypatch, tmp_path, _Surface(policy={"policy_id": "rp-open", "persona_id": "p-mom"}))
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     demand = {"demand_id": "d1", "persona_id": "p-mom", "tenant_id": TENANT, "status": "open", "missing_families": [],
               "missing_datasets": [], "tried_families": [], "reasons": ["too_few_independent_bets"]}
     assert ports.discover_for_demand(referenced, demand).get("matches")
@@ -513,7 +559,7 @@ def test_lifespan_loader_resolves_shared_policy_by_policy_id_through_real_read_s
     surface = _real_surface([{"policy_id": "rp-block-qlib", "blocked_backends": ["qlib"]}])  # shared: no persona_id
     ports = _boot_lifespan(monkeypatch, tmp_path, surface)
     assert ports.discovery_loader(referenced)["route_policy"]["blocked_backends"] == ["qlib"]
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     assert not ports.discover_for_demand(referenced, _demand()).get("matches")
 
 
@@ -523,14 +569,14 @@ def test_lifespan_loader_ignores_stale_persona_scoped_row_and_uses_the_reference
                              {"policy_id": "rp-block-qlib", "blocked_backends": ["qlib"]}])
     ports = _boot_lifespan(monkeypatch, tmp_path, surface)
     assert ports.discovery_loader(referenced)["route_policy"]["policy_id"] == "rp-block-qlib"
-    ports.read_strategy_specs = lambda persona: []
+    ports.read_strategy_specs = lambda persona, **kw: []
     assert not ports.discover_for_demand(referenced, _demand()).get("matches")
 
 
 def test_lifespan_loader_fails_closed_when_only_a_mismatched_persona_row_exists(monkeypatch, tmp_path):
     referenced = {**PERSONA, "route_policy_id": "rp-block-qlib"}
     ports = _boot_lifespan(monkeypatch, tmp_path, _real_surface([{"policy_id": "rp-old-open", "persona_id": "p-mom"}]))
-    with pytest.raises(RuntimeError, match="route_policy_unavailable:rp-block-qlib"):
+    with pytest.raises(RuntimeError, match="^route_policy_unavailable:rp-block-qlib$"):
         ports.discovery_loader(referenced)
 
 
@@ -893,3 +939,186 @@ def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
     world.registry_specs[-1]["entry"]["metadata"]["strategy_family"] = "carry"
     world.ports._spec_reads.clear()
     assert requests([]) == first
+
+
+def _restart_discovery(monkeypatch, tmp_path, world, registry, seed_page, *, surface=None):
+    """Keep only the owner files and tickets between boots. Stub HTTP at the transport boundary."""
+    from services.control_plane.bff.source_management_client import SourceManagementClient
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    token = encode_jwt_hs256({"tenant_id": TENANT, "sub": "seed-reader"}, secret="test-only")
+    ports = _boot_lifespan(monkeypatch, tmp_path, surface or _Surface(), source_token=token)
+
+    def source(self, method, path, *, params, headers_override, timeout_seconds, **kwargs):
+        assert method == "GET" and path == "/api/source-ingest/management/strategy-seeds"
+        assert headers_override["Authorization"] == "Bearer " + token and headers_override["X-Tenant-Id"] == TENANT
+        assert params["fields"] == "match" and timeout_seconds == 10
+        return seed_page(params["page_token"], params["page_size"])
+
+    monkeypatch.setattr(SourceManagementClient, "_http_request", source)
+    world.demands = ResearchDemandStore(tmp_path / "demands.json")
+    world.demands.open(TENANT, dict(persona_id=PERSONA["persona_id"], short_measure="effective_bets",
+                                    pool_version=1, mandate=PERSONA["mandate"], missing_datasets=["ohlcv"]))
+
+    def transport(method, service, *args):
+        owner = registry if service == "registry" else world
+        return owner.transport(method, service, *args)
+
+    ports.transport = transport
+    entry, = PoolAutonomyCycle(ports)._discover(PERSONA, {"members": world.members})
+    assert entry["recorded"]
+    assert token not in world.demands.path.read_text()
+    return only_demand(world)["discovery"]["last_run"]
+
+
+def test_restart_discovery_covers_both_owner_windows_and_matches_only_at_tail(monkeypatch, tmp_path):
+    from services.persona.test_pool_autonomy_cycle import FakeRegistry, reg_entry
+    from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
+    from services.source_ingestion.routers.management import _match_projection
+
+    world = World(tmp_path, [], live_member=True)
+    path = tmp_path / "seeds.jsonl"
+    with path.open("w") as stream:
+        for i in range(10000):
+            row = {"seed_id": f"seed-{i}", "required_data": ["news"], "metadata": {"strategy_family": "carry"}}
+            if i == 9999:
+                row = seed("seed-9999").to_dict()
+            stream.write(json.dumps(row) + "\n")
+    store = StrategySpecSeedStore(path=path)
+    seen = []
+
+    def page(cursor, size):
+        assert size == 100
+        rows, following = store.read_window(page_token=cursor, max_scan=size)
+        seen.extend(row["seed_id"] for row in rows)
+        return {"items": [_match_projection(row) for row in rows], "next_page_token": following}
+
+    registry = FakeRegistry([reg_entry(i) for i in range(3672)])
+    for entry in registry.entries[:-1]:
+        entry["metadata"]["strategy_spec"]["data_dependencies"] = [{"ref": "news"}]
+    registry.entries[-1].update(_registry_view("spec-3671", "reg-03671", "momentum")["entry"])
+
+    def run():
+        return _restart_discovery(monkeypatch, tmp_path, world, registry, page)
+
+    first = run()
+    assert first["matched"] == 0 and first["candidates_considered"] == 7000
+    assert first["seed_read"] == dict(seeds_seen=5000, pages=50, partial=True, resumed=False, stop_reason="page_cap")
+    assert first["spec_read"]["stop_reason"] == "page_cap" and first["spec_read"]["pages"] == 40
+    assert first["read_resume"]["spec"] == "reg-01999" and first["read_resume"]["seed"].startswith("5000.")
+    assert not world.tickets.list_research_tickets()
+    tail = run()
+    assert tail["matched"] == 2 and tail["candidates_considered"] == 6672
+    assert tail["partial"] and "read_resume" not in tail
+    assert tail["seed_read"] == dict(seeds_seen=5000, pages=50, partial=True, resumed=True, stop_reason="resumed_tail")
+    assert tail["spec_read"]["resumed"] and tail["spec_read"]["stop_reason"] == "resumed_tail"
+    assert tail["spec_read"]["specs_seen"] == 1672 and tail["spec_read"]["pages"] == 34
+    assert seen == [f"seed-{i}" for i in range(10000)]
+    assert len(registry.requests) == 74 and registry.requests[40][1]["page_token"] == "reg-01999"
+    assert {a["matched_object_id"] for a in only_demand(world)["discovery"]["actions"]} == {"seed-9999", "spec-3671"}
+    head = run()
+    assert head["read_resume"] == first["read_resume"] and not head["spec_read"]["resumed"]
+    assert seen[10000:] == seen[:5000] and "page_token" not in registry.requests[74][1]
+    assert len(world.tickets.list_research_tickets()) == 2
+
+
+def test_restart_empty_partial_seed_windows_never_backfill_until_full_head(monkeypatch, tmp_path):
+    from services.persona.test_pool_autonomy_cycle import FakeRegistry
+    world = World(tmp_path, [], live_member=True)
+    monkeypatch.setenv("PERSONA_DISCOVERY_SEED_MAX_PAGES", "1")
+    requests = []
+
+    def page(cursor, size):
+        requests.append(cursor)
+        return {"items": [], "next_page_token": "opaque+/=" if len(requests) == 1 else None}
+
+    for resumed, stop in [(False, "page_cap"), (True, "resumed_tail")]:
+        last = _restart_discovery(monkeypatch, tmp_path, world, FakeRegistry([]), page)
+        assert last["partial"] and last["partial_reason"] == stop and last["seed_read"]["resumed"] is resumed
+        assert last["reason"] == "partial_seed_read:0_seeds_seen_no_match_yet"
+        assert last["seed_pages"] == 1 and last["seeds_seen"] == 0
+        assert not only_demand(world)["discovery"]["actions"]
+    full = _restart_discovery(monkeypatch, tmp_path, world, FakeRegistry([]), page)
+    assert requests == [None, "opaque+/=", None]
+    assert not full.get("partial") and full["reason"] == "no_candidates_available"
+    action, = only_demand(world)["discovery"]["actions"]
+    assert action["action"] == "request_data_backfill"
+
+
+@pytest.mark.parametrize("source,status", [
+    ("seed", 422), ("spec", 400), ("seed", 503), ("spec", 403),
+    ("route_policy", 422), ("capability_snapshot", 400),
+    ("route_policy", None), ("capability_snapshot", None),
+])
+def test_restart_owner_failure_retries_unscored_positions_and_resets_rejected_cursor(
+        monkeypatch, tmp_path, source, status):
+    from services.control_plane.bff.source_management_client import SourceManagementClientError
+    from services.persona.test_pool_autonomy_cycle import FakeRegistry, reg_entry
+    world = World(tmp_path, [], live_member=True)
+    constraint = source in ("route_policy", "capability_snapshot")
+    if constraint:
+        monkeypatch.setitem(PERSONA, source + "_id", "private-reference")
+    for owner in ("SEED", "SPEC"):
+        if constraint:
+            monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_MAX_PAGES", "1")
+        else:
+            monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_BUDGET_SECONDS", "0.000000001")
+        monkeypatch.setenv(f"PERSONA_DISCOVERY_{owner}_PAGE_SIZE", "1")
+    registry = FakeRegistry([reg_entry(i) for i in range(2)])
+    registry.entries[0]["metadata"]["strategy_spec"]["data_dependencies"] = [{"ref": "news"}]
+    request = []
+    fail = False
+    transport = registry.transport
+
+    def registry_page(method, service, path, tenant, body=None):
+        if fail and source == "spec":
+            raise HTTPError(path, status, "secret-owner-message", {}, None)
+        return transport(method, service, path, tenant, body)
+
+    registry.transport = registry_page
+
+    def page(cursor, size):
+        assert size == 1
+        request.append(cursor)
+        if fail and source == "seed":
+            raise SourceManagementClientError("secret-owner-message", status_code=status, error_code="FAILED")
+        return {"items": [], "next_page_token": "s1" if not cursor else None}
+
+    def reject(*args):
+        raise HTTPError("https://private-url", status, "secret-owner-message", {"Authorization": "Bearer private-auth"}, None)
+
+    def run():
+        surface = _Surface(policy={"policy_id": "private-reference"}, snapshot={"id": "private-reference"})
+        if fail and constraint:
+            surface = _Surface()
+            if status:
+                method = "list_route_policies" if source == "route_policy" else "get_capability_snapshot_for_persona"
+                monkeypatch.setattr(surface, method, reject)
+        return _restart_discovery(monkeypatch, tmp_path, world, registry, page, surface=surface)
+
+    first = run()
+    assert first["partial_reason"] == first["spec_partial_reason"] == ("page_cap" if constraint else "time_budget")
+    assert first["read_resume"]["seed"] == "s1" and first["read_resume"]["spec"] == "reg-00000"
+    fail = True
+    failed = run()
+    assert failed["reason"].startswith("discovery_unavailable:")
+    if status:
+        assert f"http_{status}" in failed["reason"]
+    else:
+        assert failed["reason"] == f"discovery_unavailable:RuntimeError: {source}_unavailable"
+    assert failed["partial"] and not failed["matched"] and failed["candidates_considered"] == 0
+    persisted = world.demands.path.read_text()
+    assert all(value not in persisted for value in ("secret-owner-message", "private-reference", "private-url", "private-auth"))
+    assert not only_demand(world)["discovery"]["actions"]
+    assert not failed["match_requests"] and not world.tickets.list_research_tickets() and not world.memory
+    if constraint:
+        assert failed["read_resume"] == first["read_resume"]
+        assert len(registry.requests) == 1
+    fail = False
+    recovered = run()
+    reset_seed = source == "seed" and status in (400, 422)
+    reset_spec = source == "spec" and status in (400, 422)
+    assert request == [None, "s1", None if reset_seed else "s1"]
+    assert registry.requests[-1][1].get("page_token") == (None if reset_spec else "reg-00000")
+    assert recovered["partial"] and recovered["seed_read"]["resumed"] == (not reset_seed)
+    assert recovered["spec_read"]["resumed"] == (not reset_spec)
