@@ -737,6 +737,29 @@ def _squash_key(value: str) -> str:
     return re.sub(r"[\s_-]+", "", value).lower()
 
 
+def _refuse_duplicate_columns(names: Sequence[Any], source: str) -> None:
+    """A repeated header would keep only its last value once zipped into a row."""
+    seen: set[str] = set()
+    for name in names:
+        key = _squash_key(str(name).lstrip("\ufeff"))
+        if key and key in seen:
+            raise SourceEvidenceError(f"{source} has duplicate column {str(name)!r}; refusing to keep one value")
+        seen.add(key)
+
+
+def _unique_json_object(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        names = [name for name, _ in pairs]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        raise SourceEvidenceError(f"official JSON object has duplicate keys {repeated!r}; refusing to keep one value")
+    return result
+
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_unique_json_object)
+
+
 def _first(row: Mapping[str, Any], *keys: str) -> Any:
     for key in keys:
         if key in row and row[key] not in (None, ""):
@@ -1020,7 +1043,7 @@ def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] 
         if not payload.strip():
             return tuple()
         try:
-            parsed = json.loads(payload)
+            parsed = _strict_json_loads(payload)
             return _rows_from_payload(parsed)
         except json.JSONDecodeError:
             return _taifex_csv_rows(csv.DictReader(io.StringIO(payload)))
@@ -1029,6 +1052,7 @@ def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] 
         data = payload.get("data")
         if isinstance(fields, Sequence) and not isinstance(fields, (str, bytes)) and isinstance(data, list):
             field_names = [str(field) for field in fields]
+            _refuse_duplicate_columns(field_names, "official payload fields")
             rows = []
             for item in data:
                 if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
@@ -1305,7 +1329,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 caller="source_ingest.taiwan_official",
                 timeout_seconds=timeout_seconds,
                 max_bytes=10485760,
-                parse=lambda raw_bytes: json.loads(raw_bytes.decode("utf-8")),
+                parse=lambda raw_bytes: _strict_json_loads(raw_bytes.decode("utf-8")),
             )
 
         if dataset == "tw_financial_statement":
@@ -1417,7 +1441,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             caller="source_ingest.taiwan_official",
             timeout_seconds=timeout_seconds,
             max_bytes=10485760,
-            parse=lambda raw_bytes: json.loads(raw_bytes.decode("utf-8")),
+            parse=lambda raw_bytes: _strict_json_loads(raw_bytes.decode("utf-8")),
         )
         if not isinstance(payload, Mapping):
             raise SourceEvidenceError("Taiwan official price history payload must be an object")
@@ -1674,6 +1698,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
 
             if not isinstance(fields, list) or not isinstance(data, list):
                 raise SourceEvidenceError("Taiwan official price history fields/data are invalid")
+            _refuse_duplicate_columns(fields, "Taiwan official price history fields")
             raw_rows = tuple(
                 dict(zip((str(field) for field in fields), item))
                 for item in data
@@ -2619,6 +2644,7 @@ class TdccShareholdingDistributionAdapter(SourceConnectorProvider):
             parse=lambda raw_bytes: raw_bytes.decode("utf-8-sig"),
         )
         reader = csv.DictReader(io.StringIO(text))
+        _refuse_duplicate_columns(reader.fieldnames or (), "TDCC text response")
         resolved_symbols = symbols if symbols is not None else self.symbols
         target_symbols = {str(s).strip().upper() for s in (resolved_symbols or ())} if resolved_symbols else None
         limit = max_records or self.max_records
@@ -2896,7 +2922,7 @@ def _taifex_text_rows(value: Any) -> tuple[dict[str, Any], ...]:
         if not text.strip():
             return tuple()
         try:
-            return _taifex_text_rows(json.loads(text))
+            return _taifex_text_rows(_strict_json_loads(text))
         except json.JSONDecodeError:
             try:
                 return _taifex_csv_rows(csv.DictReader(io.StringIO(text)))
@@ -2914,6 +2940,7 @@ def _taifex_text_rows(value: Any) -> tuple[dict[str, Any], ...]:
 
 def _taifex_csv_rows(reader: csv.DictReader) -> tuple[dict[str, Any], ...]:
     """CSV rows; a short row or a row with extra values is malformed, never a partial record."""
+    _refuse_duplicate_columns(reader.fieldnames or (), "TAIFEX text response")
     rows: list[dict[str, Any]] = []
     for row in reader:
         extra = row.pop(None, None)
@@ -3027,7 +3054,7 @@ def _parse_taifex_ssf_table(
             f"{dataset_name}: empty response body; first bytes {_taifex_body_head(raw_bytes)}"
         )
     try:
-        parsed = json.loads(stripped)
+        parsed = _strict_json_loads(stripped)
     except json.JSONDecodeError:
         if stripped.startswith("<"):
             raise OfficialBodyNotParseable(
@@ -3179,6 +3206,10 @@ _TAIFEX_SSF_COLUMN_ALIASES = (
 )
 
 
+# Codes are text: 0050 and 50 are different securities, not two spellings of one number.
+_IDENTITY_ALIAS_HEADS = frozenset({"股票代號", "Contract", "UnderlyingSecurityCode", "ContractMonth(Week)"})
+
+
 def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequence[Sequence[str]]) -> None:
     """Refuse two different values for one field, matching column names the way ``_first`` does."""
     for aliases in groups:
@@ -3186,10 +3217,15 @@ def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequ
         values = set()
         for key, value in row.items():
             if _squash_key(str(key)) in names and _text(value):
-                number = _float(value)
+                number = None if aliases[0] in _IDENTITY_ALIAS_HEADS else _float(value)
                 values.add(_text(value).upper() if number is None else number)
         if len(values) > 1:
             raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(map(str, values))!r}")
+
+
+def chip_raw_row_session(raw: Mapping[str, Any]) -> str:
+    """The one date a raw row or response header states ('' when none); conflicts raise, on write and readback."""
+    return _extract_strict_chip_raw_date(raw, connector_id="chip raw row", dataset="chip")
 
 
 def ssf_raw_row_identity(row: Mapping[str, Any]) -> dict[str, str]:
@@ -3501,6 +3537,7 @@ def taifex_ssf_normalized_rows(
     ):
         raise SourceEvidenceError("SingleStockFuturesETFMargining missing from payload")
     snapshot_record_count = len(results)
+    snapshot_contract_underlyings = {r["contract"]: r["underlying_code"] for r in results}
     if results:
         for item in results:
             item["snapshot_scope_mode"] = scope_mode
@@ -3511,6 +3548,7 @@ def taifex_ssf_normalized_rows(
             item["snapshot_market_date"] = ssf_market_date
             item["snapshot_contracts"] = snapshot_contracts
             item["snapshot_contract_ids"] = snapshot_contract_ids
+            item["snapshot_contract_underlyings"] = snapshot_contract_underlyings
             item["snapshot_absent_contracts"] = snapshot_absent
     elif scope or absent_contracts or units:
         if not ssf_market_date:
@@ -3611,7 +3649,13 @@ def _tx_daily_canonical_row(row: Mapping[str, Any]) -> dict[str, Any]:
         raise SourceEvidenceError(
             f"DailyMarketReportFut format changed: missing text columns {missing}"
         )
-    return {_TX_DAILY_TEXT_COLUMNS.get(k, k): v for k, v in row.items()}
+    out: dict[str, Any] = {}
+    for key, value in row.items():
+        name = _TX_DAILY_TEXT_COLUMNS.get(key, key)
+        if name in out:
+            raise SourceEvidenceError(f"DailyMarketReportFut row states {name} twice: {out[name]!r} and {value!r}")
+        out[name] = value
+    return out
 
 
 def _tx_daily_source_rows(payload: Any) -> tuple[dict[str, Any], ...]:
@@ -3698,6 +3742,7 @@ def taifex_tx_daily_normalized_rows(
         missing = [c for c in _TX_DAILY_REQUIRED_COLUMNS if c not in row]
         if missing:
             raise SourceEvidenceError(f"DailyMarketReportFut format changed: missing columns {missing}")
+        _extract_strict_chip_raw_date(row, connector_id="DailyMarketReportFut", dataset=TAIFEX_TX_DAILY_DATASET)
         price_date = _roc_date_to_iso(row.get("Date"))
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", price_date or ""):
             raise SourceEvidenceError(f"DailyMarketReportFut row has no valid Date: {row.get('Date')!r}")
@@ -4238,6 +4283,7 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         for raw in rows:
             if limit is not None and len(results) >= limit:
                 break
+            _extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
             date = _roc_date_to_iso(_first(raw, "Date", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
             if not date:
                 continue
@@ -4731,7 +4777,7 @@ def fetch_fundamental_rows(
             caller="source_ingest.taiwan_official",
             timeout_seconds=timeout_seconds,
             max_bytes=20971520,
-            parse=lambda raw_bytes: json.loads(raw_bytes.decode("utf-8-sig")),
+            parse=lambda raw_bytes: _strict_json_loads(raw_bytes.decode("utf-8-sig")),
         )
 
     common = {

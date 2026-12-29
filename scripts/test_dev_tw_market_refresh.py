@@ -1386,6 +1386,17 @@ def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
                                 **(nr.get("raw_market_row") or {})}
         nr.setdefault("raw_margin_row", {"Contract": nr["contract"], "UnderlyingSecurityCode": str(
             nr.get("underlying_code") or meta.get("underlying_code") or "")})
+    # The adapter stores which underlying each contract of the snapshot is written on.
+    def stated(key):
+        return nr[key] if key in nr else meta.get(key)
+
+    if stated("snapshot_contract_underlyings") is None and stated("snapshot_contracts"):
+        own = str(nr.get("underlying_code") or meta.get("underlying_code") or "")
+        others = sorted(set(stated("snapshot_scope") or []) - set(stated("snapshot_empty_underlyings") or []) - {own})
+        own_family = cid.split(":")[1] if cid.count(":") == 2 else ""
+        nr["snapshot_contract_underlyings"] = {
+            family: own if family == own_family or not others else others.pop(0)
+            for family in sorted(stated("snapshot_contracts"), key=lambda f: f != own_family)}
     meta["normalized_row"] = nr
 
     refs = _storage_refs("taifex_ssf_contracts", run_id, count, day)
@@ -1425,7 +1436,14 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
                     item["connector_id"], datetime.fromisoformat(fetched.replace("Z", "+00:00"))).isoformat()
             receipt.update(status="completed", typed_failure=None,
                            storage_refs=_storage_refs(meta.get("dataset"), run_id, count, day))
+            # A dated source keeps the provider's own date in its raw row.
+            if (item.get("connector_id") != "tw-official-twse-margin-balances"
+                    and not any(k in holder for holder in (meta, nrow) for k in ("raw_row", "payload_raw_dates"))):
+                meta["normalized_row"] = {**nrow, "raw_row": {"Date": day.replace("-", "")}}
             freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
+        stamp = latest.get("finished_at") or freshness.get("last_success_at") or latest.get("source_timestamp")
+        if stamp:
+            receipt.setdefault("finished_at", stamp)
         receipts.append(receipt)
     return readback, receipts
 
@@ -1437,6 +1455,22 @@ def _with_run_evidence(readback: dict, receipts: dict) -> tuple[dict, dict]:
     return readback, {"receipts": [
         {**r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})}
         for r in receipts["receipts"]]}
+
+
+def _finmind_batch_evidence(receipts: list[dict], records: list) -> list[dict]:
+    """What each stored broker batch receipt carries: its record count and the write of its session."""
+    days: dict[str, list[str]] = {}
+    for record in records:
+        meta, provenance = record.get("metadata") or {}, record.get("provenance") or {}
+        run_id = str(provenance.get("source_ingest_run_id") or meta.get("source_ingest_run_id") or "")
+        days.setdefault(run_id, []).append(
+            str(meta.get("trade_date") or str(record.get("source_id") or "::").split(":")[2])[:10])
+    return [
+        {**r, "normalized_count": len(mine),
+         "storage_refs": _storage_refs("tw_broker_top", r["ingest_run_id"], len(mine), max(mine))}
+        if (mine := days.get(r.get("ingest_run_id"))) else r
+        for r in receipts
+    ]
 
 
 def _run_preflight_script(
@@ -1469,6 +1503,18 @@ def _run_preflight_script(
     stored_receipts = receipts
     if receipts is None and readback is not None:
         readback, stored_receipts = _ssf_readback_evidence(readback)
+    if receipts is None and connector == "tw-finmind-broker-daily-report" and source_records:
+        # A stored broker record always names its batch run; fixtures silent about it get one.
+        source_records = json.loads(json.dumps(source_records))
+        for record in source_records:
+            holders = (record.get("provenance") or {}, record.get("metadata") or {})
+            if not any(h.get("source_ingest_run_id") for h in holders):
+                record["provenance"] = {**holders[0], "source_ingest_run_id": "run-pf-fm"}
+        run_ids = {str(h.get("source_ingest_run_id")) for r in source_records
+                   for h in (r.get("provenance") or {}, r.get("metadata") or {}) if h.get("source_ingest_run_id")}
+        stored_receipts = _finmind_batch_evidence([
+            {"connector_id": connector, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
+             "finished_at": now_dt.isoformat()} for run_id in sorted(run_ids)], source_records)
 
     def urlopen(request, *, timeout):
         parsed = urllib.parse.urlparse(request.full_url)
@@ -4095,6 +4141,9 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
                 'latest_receipt': {'ingest_run_id': 'chip-run'}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
                 'latest_source_record': latest}]}
             day = str(latest['metadata'].get('date') or default_date)
+            if cid not in ('tw-official-twse-margin-balances', 'tw-taifex-futures-options-chip'):
+                latest['metadata'] = {**latest['metadata'],
+                                      'normalized_row': {'raw_row': {'Date': day.replace('-', '')}}}
             readback['connectors'][0]['freshness']['latest_run'] = {
                 'ingest_run_id': 'chip-run', 'normalized_count': 1000, 'status': 'completed'}
             receipts['receipts'][0]['storage_refs'] = _storage_refs(dataset, 'chip-run', 1000, day)
@@ -4480,6 +4529,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             for sym in ("2330", "2317", "0050")
         ]
     }
+    fm_receipts = {"receipts": _finmind_batch_evidence(fm_receipts["receipts"], fm_records["source_records"])}
     (tmp_path / "fm_receipts.json").write_text(json.dumps(fm_receipts), encoding="utf-8")
     (tmp_path / "fm_readback.json").write_text(json.dumps(fm_readback), encoding="utf-8")
     (tmp_path / "fm_records.json").write_text(json.dumps(fm_records), encoding="utf-8")
@@ -8620,7 +8670,8 @@ def test_ssf_full_job_1225_0649_delayed_and_catchup_replay(tmp_path: Path, monke
             rb["connectors"][0]["freshness"]["latest_run"] = {
                 "ingest_run_id": "run-ssf-1", "normalized_count": len(recs), "status": "completed"}
             stored_receipts = [{"connector_id": cid, "ingest_run_id": "run-ssf-1", "status": "completed",
-                                "typed_failure": None, "normalized_count": len(recs), "storage_refs": manifest.to_dict()}]
+                                "typed_failure": None, "normalized_count": len(recs), "storage_refs": manifest.to_dict(),
+                                "finished_at": finished_iso}]
             pf2 = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb, receipts=stored_receipts,
                                         active_symbols="2330.TW")
             assert (pf2["status"], pf2["reason"], pf2["session_date"]) == (*second_pf, expected_req), (label, pf2)
@@ -9146,7 +9197,10 @@ def test_r1_finmind_broker_per_record_symbol_and_date_validation(tmp_path: Path)
     (tmp_path / "receipts.json").write_text(json.dumps({"receipts": [{
         "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
         "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm",
-    }]}))
+    }]} | {"receipts": _finmind_batch_evidence([{
+        "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
+        "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm",
+    }], records)}))
     (tmp_path / "readback.json").write_text(json.dumps(rb))
     (tmp_path / "projection.json").write_text("{}")
     (tmp_path / "records.json").write_text(json.dumps({"source_records": records}))
@@ -9824,7 +9878,7 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
         pf = _run_preflight_script(False, now_tpe, snap, profile=(fm_cid, fm_ds), readback=fm_rb, source_records=recs, active_symbols="2330.TW,2317.TW")
         assert (pf["status"], pf["missing_symbols"]) == ("proceed", ["2317"]), (label, pf)
         fdir = tmp_path / f"fm_{label}"; fdir.mkdir()
-        (fdir / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}]}))
+        (fdir / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}]} | {"receipts": _finmind_batch_evidence([{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}], recs)}))
         (fdir / "readback.json").write_text(json.dumps(fm_rb))
         (fdir / "projection.json").write_text("{}")
         (fdir / "records.json").write_text(json.dumps({"source_records": recs}))
@@ -9858,6 +9912,7 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
         json.dumps({"tick": 1, "ran_frontier_runs": [{"connector_id": fm_cid, "frontier_id": "fr-b1", "run_date": "2026-12-24", "ingest_run_id": "ran-b1"}], "ran_ingest_run_ids": ["ran-b1"]}) + "\n",
         encoding="utf-8",
     )
+    mb_rcpts = {"receipts": _finmind_batch_evidence(mb_rcpts["receipts"], mb_recs)}
     (mb_dir / "receipts.json").write_text(json.dumps(mb_rcpts))
     (mb_dir / "readback.json").write_text(json.dumps(mb_rb))
     (mb_dir / "projection.json").write_text("{}")
@@ -9871,6 +9926,7 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
     mb_recs_stale = [mb_recs[0], {**mb_recs[1], "metadata": {**mb_recs[1]["metadata"], "source_ingest_run_id": "run-stale"}}]
     mb_rcpts_stale = {"receipts": [*mb_rcpts["receipts"], {"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-stale"}]}
     (mb_dir / "records_stale.json").write_text(json.dumps({"source_records": mb_recs_stale}))
+    mb_rcpts_stale = {"receipts": _finmind_batch_evidence(mb_rcpts_stale["receipts"], mb_recs_stale)}
     (mb_dir / "receipts_stale.json").write_text(json.dumps(mb_rcpts_stale))
     p_mb_stale = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records_stale.json"), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label="r3-mb-stale")
     assert p_mb_stale.returncode != 0 and "2317" in p_mb_stale.stderr, p_mb_stale.stderr
@@ -9927,7 +9983,7 @@ def test_r7_preserved_keyed_partition_is_not_proof_of_this_run(tmp_path: Path, m
             result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)),
             connector=adapter.connector()).to_dict()
         receipt = {"connector_id": cid, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
-                   "normalized_count": symbols, "storage_refs": manifest}
+                   "finished_at": "2026-12-25T00:27:00Z", "normalized_count": symbols, "storage_refs": manifest}
         meta = {"ingest_job": {"run_date": "2026-12-24"}}
         latest_run = {"ingest_run_id": run_id, "normalized_count": symbols, "status": "completed"}
         return chip_receipt_storage_error(cid, ds, [receipt], run_id, date(2026, 12, 24), symbols, meta, latest_run)
@@ -10190,3 +10246,163 @@ def test_r8_ssf_early_publication_and_stored_evidence(tmp_path: Path, monkeypatc
     else:
         assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
         assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("body,needle", [
+    ("日期,契約代號,到期月份(週別),開盤價,最高價,最低價,最後成交價,合計成交量,結算價,未沖銷契約數,交易時段,Date\n"
+     "20261223,TX,202701,1,1,1,1,1,1,1,一般,20261224\n", "states Date twice"),
+    ('[{"Date":"20261223","Date":"20261224","Contract":"TX"}]', "duplicate keys"),
+    ("Date,Date,Contract\n20261223,20261224,TX\n", "duplicate column"),
+])
+def test_r9_conflicting_tx_dates_are_refused_at_the_formal_fetch(monkeypatch, body: str, needle: str) -> None:
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.side_effect = io.BytesIO(body.encode("utf-8")).read
+    response.headers, response.status = {}, 200
+    monkeypatch.setattr(taiwan_official, "open_external_url", lambda *a, **kw: response)
+    call = _r8_plain_call("tw-taifex-tx-daily", [])
+    del call["fetch"]["request"]["payload"]
+    with pytest.raises(SourceEvidenceError, match=needle):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("payload,needle", [
+    ({"fields": ["Code", "Date", "Date"], "data": [["6488", "20261223", "20261224"]]}, "duplicate column"),
+    ([{"Code": "0050", "symbol": "50", "Date": "20261224"}], "conflicting"),
+])
+def test_r9_duplicate_fields_and_leading_zero_codes_are_refused(payload, needle: str) -> None:
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    with pytest.raises(SourceEvidenceError, match=needle):
+        execute_provider_owned_adapter(**_r8_plain_call("tw-official-tpex-institutional-flow", payload))
+
+
+@pytest.mark.parametrize("tamper", ["no_raw_date", "conflicting_raw_date", "extra_partition", "future_run_date"])
+def test_r9_tx_readback_needs_raw_date_and_single_session(tmp_path: Path, monkeypatch, tamper: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = _r8_plain_call("tw-taifex-tx-daily", [dict(_R8_TX_ROW)])
+    call["job_parameters"] = {"dataset": "taifex_tx_daily", "run_date": "2026-12-24"}
+
+    def change(meta: dict, stored: dict) -> None:
+        raw = meta["normalized_row"]["raw_row"]
+        if tamper == "no_raw_date":
+            del raw["Date"]
+        elif tamper == "conflicting_raw_date":
+            raw["日期"] = "20261223"
+        elif tamper == "extra_partition":
+            stored["keyed_receipts"].append({**stored["keyed_receipts"][0], "partition": "2026-12-30"})
+        else:
+            meta["ingest_job"]["run_date"] = "2027-01-10"
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2330.TW", tamper=change)
+    # A second date is already refused by the record-date check that precedes the storage check.
+    needle = "conflicts with session" if tamper == "conflicting_raw_date" else "storage evidence"
+    assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def change(meta: dict, stored: dict) -> None:
+        meta["normalized_row"]["snapshot_scope"] = meta["normalized_row"]["snapshot_underlyings"] = ["2000", "2330"]
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2000.TW,2330.TW", tamper=change)
+    assert proc.returncode != 0 and "outside active scope" in proc.stderr, (proc.stderr, proc.stdout)
+    assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("mode,failing_batch", [
+    ("dual", None), ("keyed_only", None), ("run_files", None), ("dual", "run-b1"), ("dual", "run-b2"),
+])
+def test_r9_finmind_broker_every_batch_needs_its_write(tmp_path: Path, monkeypatch, mode: str, failing_batch) -> None:
+    """Formal adapter -> isolated writer -> compact receipts -> terminal verifier -> second preflight."""
+    from types import SimpleNamespace
+
+    from services.source_ingestion.connectors import finmind_taiwan
+    from services.source_ingestion.daily_bars_store import DailyBudgetError, KeyedDatasetStore
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.scheduler import compact_receipt_storage_refs
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    cid, ds, day = "tw-finmind-broker-daily-report", "tw_broker_top", "2026-12-24"
+    finished = "2026-12-26T00:27:00Z"
+    adapter = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter(connector_id=cid)
+    write_records = KeyedDatasetStore.write_records
+    receipts, records, ran = [], [], []
+    for run_id, symbol in (("run-b1", "2330"), ("run-b2", "2317")):
+        rows = [{"date": day, "stock_id": symbol, "securities_trader": name, "securities_trader_id": bid,
+                 "price": 100, "buy": buy, "sell": sell}
+                for name, bid, buy, sell in (("A", "1001", 500, 0), ("B", "1002", 0, 300))]
+        batch = execute_provider_owned_adapter(
+            connector=adapter.connector(), trace_id=run_id,
+            fetch={**adapter.fetch_config(), "request": {"dataset": ds, "symbols": [symbol], "payload": rows}},
+            job_parameters={"dataset": ds, "symbols": [symbol], "run_date": day})
+
+        def refuse(self, *args, **kwargs):
+            raise DailyBudgetError(ds, day, 2, 1)
+
+        monkeypatch.setattr(KeyedDatasetStore, "write_records", refuse if run_id == failing_batch else write_records)
+        manifest = MarketDataStorageWriter(tmp_path / "store").write_run(
+            result=SimpleNamespace(records=batch, run=SimpleNamespace(ingest_run_id=run_id)),
+            connector=adapter.connector()).to_dict()
+        receipts.append({"connector_id": cid, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
+                         "normalized_count": len(batch), "source_timestamp": finished,
+                         "source_timestamp_status": "valid",
+                         "finished_at": finished if run_id == "run-b2" else "2026-12-26T00:26:00Z",
+                         "storage_refs": json.loads(json.dumps(compact_receipt_storage_refs(manifest)[0]))})
+        for record in batch:
+            stored = json.loads(json.dumps(record.to_dict()))
+            stored["metadata"]["source_ingest_run_id"] = run_id
+            records.append(stored)
+        ran.append({"connector_id": cid, "frontier_id": f"fr-{run_id}", "run_date": day, "ingest_run_id": run_id})
+    last = records[-1]
+    readback = {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_receipt": {"ingest_run_id": "run-b2", "finished_at": finished,
+                                         "normalized_count": receipts[-1]["normalized_count"]}},
+        "latest_source_record": {"source_id": last["source_id"], "status": "normalized",
+                                 "metadata": last["metadata"],
+                                 "provenance": {"source_ingest_run_id": "run-b2", "dataset": ds, "trade_date": day}}}]}
+    for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {}),
+                          ("records", {"source_records": records})):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    (tmp_path / "scheduler.log").write_text(json.dumps({"ran_frontier_runs": ran}) + "\n", encoding="utf-8")
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    proc = _exec_embedded_python(
+        body, [cid, "2026-12-26T00:25:00Z", str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+               str(tmp_path / "projection.json"), "2330.TW,2317.TW", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
+             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
+             "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log")},
+        label="verify-r9-broker", fixed_now=finished)
+    pf = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-26T08:28:00+08:00"),
+        _preflight_snapshot(day, calendar_day="2026-12-26"), profile=(cid, ds), readback=readback,
+        receipts=receipts, source_records=records, active_symbols="2330.TW,2317.TW")
+    if failing_batch is None:
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+        missing = {"run-b1": "2330", "run-b2": "2317"}[failing_batch]
+        assert (pf["status"], pf["reason"], pf["missing_symbols"]) == ("proceed", "coverage_incomplete", [missing]), pf

@@ -2288,13 +2288,22 @@ if connector_id == "tw-finmind-broker-daily-report":
  os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
  or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
  )
+ _batch_errors = []
+ def _fm_accept(rec):
+  if rec.get("connector_id") != connector_id or finmind_record_run_id(rec) not in run_ids:
+   return False
+  # Called for every run record; only those stating the expected session contribute coverage.
+  if not finmind_coverage([rec], expected_symbols, accept=lambda _: True, expected_date=_fm_expected_session)[2]:
+   return False
+  error = finmind_batch_storage_error(rec, receipts, _fm_expected_session)
+  if error:
+   _batch_errors.append(error)
+  return not error
  seen, missing_syms, covered_syms, _ = finmind_coverage(
- all_records,
- expected_symbols,
- accept=lambda rec: rec.get("connector_id") == connector_id
- and finmind_record_run_id(rec) in run_ids,
- expected_date=_fm_expected_session,
+ all_records, expected_symbols, accept=_fm_accept, expected_date=_fm_expected_session,
  )
+ if _batch_errors:
+  raise SystemExit(_batch_errors[0])
  if not seen or missing_syms:
   raise SystemExit(
   "FinMind bounded refresh status=partial: "
@@ -2636,6 +2645,15 @@ def finmind_record_run_id(record):
  row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
  ids = {str(x.get("source_ingest_run_id") or "").strip() for x in (prov, meta, row)} - {""}
  return ids.pop() if len(ids) == 1 else ""
+def finmind_batch_storage_error(record, receipts, session):
+ # A source record is not a stored row: its batch receipt must prove the write of this session.
+ rid = finmind_record_run_id(record)
+ counts = [r.get("normalized_count") for r in receipts if isinstance(r, dict) and r.get("ingest_run_id") == rid]
+ count = counts[-1] if rid and counts else None
+ return chip_receipt_storage_error(
+ "tw-finmind-broker-daily-report", "tw_broker_top", receipts, rid, session, count, record.get("metadata"),
+ {"ingest_run_id": rid, "normalized_count": count, "status": "completed"},
+ )
 def finmind_coverage(records, expected, *, accept, expected_date=None):
  import re as _fre
  covd,pm,seen=set(),set(),False
@@ -3447,9 +3465,15 @@ if connector_id in CHIP_CONNECTORS:
     all_records = json.load(rec_file).get("source_records") or []
   except Exception:
    emit("proceed", reason="coverage_readback_unavailable", **cd, session_date=str(session_date))
+  try:
+   with _urlopen_waiting_for_source_ingest(urllib.request.Request(f"{api_url}/api/source-ingest/receipts?connector_id={urllib.parse.quote(connector_id)}", headers={"Accept": "application/json"})) as r:
+    batch_receipts = json.loads(r.read().decode("utf-8"))["receipts"]
+  except Exception:
+   emit("proceed", reason="coverage_readback_unavailable", **cd, session_date=str(session_date))
   _seen, missing_syms, covered_syms, _pm = finmind_coverage(
   all_records, symbols,
-  accept=lambda rec: rec.get("connector_id") == connector_id,
+  accept=lambda rec: rec.get("connector_id") == connector_id
+  and not finmind_batch_storage_error(rec, batch_receipts, str(session_date)),
   expected_date=str(session_date),
   )
   if not _seen or missing_syms:

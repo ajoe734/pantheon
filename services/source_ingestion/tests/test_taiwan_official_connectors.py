@@ -1920,8 +1920,9 @@ def test_taifex_ssf_completeness_fields_and_tombstone_requires_market_date() -> 
     mixed = adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=["2330", "9999"])
     assert mixed
     assert all(r["snapshot_scope"] == ["2330", "9999"] for r in mixed)
-    # Observed underlyings and contract mapping are derived (scope - empty), not repeated on every record.
-    assert not any("snapshot_observed_underlyings" in r or "snapshot_contract_underlyings" in r for r in mixed)
+    # Observed underlyings are derived (scope - empty); the contract mapping is stored as the proof of coverage.
+    assert not any("snapshot_observed_underlyings" in r for r in mixed)
+    assert all(r["snapshot_contract_underlyings"] == {x["contract"]: "2330" for x in mixed} for r in mixed)
     assert {r["underlying_code"] for r in mixed} == {"2330"}
     assert all(r["snapshot_empty_underlyings"] == ["9999"] for r in mixed)
     assert all(r["snapshot_record_count"] == len(mixed) for r in mixed)

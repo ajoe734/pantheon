@@ -1090,6 +1090,8 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     if md!="scoped":return e(f"underlying {c!r} mode={md!r}")
     sc,er=gl("snapshot_scope",bs)
     if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
+    job=d(m.get("ingest_job"))
+    if "symbols" in job and bs(job["symbols"])!=sc:return e(f"snapshot_scope={sorted(sc)} != job symbols {job['symbols']!r}")
     emp,er=gl("snapshot_empty_underlyings",bs)
     if er:return er
     obs,er=gl("snapshot_observed_underlyings",bs) if any("snapshot_observed_underlyings" in s for s in(m,row)) else(sc-emp,None)
@@ -1131,9 +1133,9 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     tc=next(iter(id_evs)).split(":")[1]
     sct,er=gl("snapshot_contracts",sl)
     if er or sct!=c_cts or tc not in sct:return er or e("snapshot_contracts mismatch")
-    if any("snapshot_contract_underlyings" in s for s in(m,row)):
-        scu,er=gl("snapshot_contract_underlyings",lambda v:{str(k).strip():b(x) for k,x in v.items()} if isinstance(v,dict) and v and all(isinstance(k,str) and k.strip() and b(x) for k,x in v.items()) else None)
-        if er or set(scu)!=c_cts or set(scu.values())!=obs or scu.get(tc)!=c:return er or e("snapshot_contract_underlyings mismatch")
+    # Coverage is what the run's contracts are written on, not what the scope claims.
+    scu,er=gl("snapshot_contract_underlyings",lambda v:{str(k).strip():b(x) for k,x in v.items()} if isinstance(v,dict) and v and all(isinstance(k,str) and k.strip() and b(x) for k,x in v.items()) else None)
+    if er or set(scu)!=c_cts or set(scu.values())!=obs or scu.get(tc)!=c:return er or e("snapshot_contract_underlyings mismatch")
     return None
 
 
@@ -1163,6 +1165,22 @@ def _ssf_raw_rows_error(row, meta, day):
                     or got["underlying"] not in (("", underlying) if market else (underlying,))):
                 return f"raw row {got!r} != {contract} {month} {day} {underlying}"
     return None
+
+
+def _raw_session_error(row, meta, day):
+    """The stored provider dates (raw row, or the response header for dateless rows) must all be the session."""
+    from .connectors.taiwan_official import chip_raw_row_session
+
+    stated = set()
+    for holder in (meta, row):
+        for key in ("raw_row", "payload_raw_dates"):
+            if isinstance(holder.get(key), dict):
+                try:
+                    stated.add(chip_raw_row_session(holder[key]))
+                except ValueError as exc:
+                    return f"raw date refused: {exc}"
+    stated.discard("")
+    return None if stated == {day} else f"raw provider dates {sorted(stated)!r} do not prove session {day}"
 
 
 def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
@@ -1198,6 +1216,7 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
         here = [r for r in said if r.get("partition") == day]
         if (not here or type(count) is not int
+                or (dataset not in MULTI_SESSION_CHIP_DATASETS and len(here) != len(said))
                 or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id for r in said)
                 or any(r.get("run_key_count") != count or type(r.get("stored_row_count")) is not int
                        or r["stored_row_count"] < count for r in here)):
@@ -1212,10 +1231,21 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             scheduled_day = date.fromisoformat(str(job.get("run_date") or ""))
             if scheduled_day < previous_chip_session(date.fromisoformat(day), is_session_day=governed_chip_session_day):
                 raise ValueError("older")
+            # A run cannot have been scheduled for a day after the one it finished on.
+            finished = str(found[-1].get("finished_at") or found[-1].get("created_at") or "").replace("Z", "+00:00")
+            if scheduled_day > datetime.fromisoformat(finished).astimezone(TAIPEI_TZ).date():
+                raise ValueError("future")
         except ValueError:
-            return e(f"ingest_job.run_date {job.get('run_date')!r} is missing or too old for session {day}")
+            return e(f"ingest_job.run_date {job.get('run_date')!r} does not fit session {day} and its receipt time")
     if ssf and not (row.get("tombstone") or meta.get("tombstone")):
         problem = _ssf_raw_rows_error(row, meta, day)
+        if problem:
+            return e(problem)
+    schedule = CHIP_PUBLICATION_SCHEDULES.get(connector_id)
+    # Sources whose body carries a date. A margin row without one is proven by its recorded balance chain.
+    if (not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None
+            and schedule.body_date_field is not None and not (row.get("session_chain") or meta.get("session_chain"))):
+        problem = _raw_session_error(row, meta, day)
         if problem:
             return e(problem)
     if mode == "keyed_only" and dataset in KEYED_DATASETS:
