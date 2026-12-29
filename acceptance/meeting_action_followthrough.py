@@ -1093,7 +1093,8 @@ def check_ticket(action, t, meeting, scope, fetch, unavailable):
     aid, mid = action.get("action_id"), meeting.get("meeting_id")
     fails = []
     origin = t.get("meeting_action") or {}
-    if not aid or t.get("ticket_id") != aid or t.get("action_id") != aid or action.get("ticket_id") != aid:
+    if (not isinstance(origin, Mapping) or not aid or t.get("ticket_id") != aid
+            or t.get("action_id") != aid or action.get("ticket_id") != aid):
         return {}, ["ticket_not_canonical"]
     if t.get("tenant_id") != scope[0]:
         fails.append(f"ticket_wrong_tenant:{aid}")
@@ -2280,7 +2281,7 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     # Round-two work was issued before synthesis. Check the same Research
     # contract and subsequent opportunity without treating it as an adoption.
     in_round = m1.get("in_round_actions", [])
-    if not isinstance(in_round, list) or len(in_round) > 1 or in_round != _rows(in_round):
+    if not isinstance(in_round, list) or len(in_round) > 1 or (in_round and not isinstance(in_round[0], dict)):
         fails.append("m1_invalid_in_round_actions")
         return finish()
     if in_round:
@@ -2289,10 +2290,11 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
         pointer = row.get("downstream")
         if (m1.get("status") != "closed" or not isinstance(tid, str) or not tid.strip()
                 or row.get("action_id") != tid or row.get("dispatch_error")
+                or not isinstance(row.get("state"), str) or row["state"] not in OPEN_STATES | EVIDENCE_STATES
                 or row.get("tenant_id", expected_scope[0]) != expected_scope[0]
                 or row.get("meeting_id", m1_id) != m1_id
                 or not isinstance(pointer, Mapping) or pointer.get("id") != tid
-                or pointer.get("target") != "research_tickets"):
+                or pointer.get("target") != "research_tickets" or pointer.get("href") != TICKET_PATH.format(tid)):
             fails.append("m1_invalid_in_round_receipt")
             return finish()
         live = row.get("live_owner_status")
@@ -2301,7 +2303,7 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
             unavailable.append(f"Research:live_owner_status:{tid}:" + ("denied" if denied else "unavailable"))
         else:
             ticket = live.get("ticket")
-            if (not isinstance(ticket, Mapping) or ticket.get("ticket_id") != tid
+            if (not isinstance(ticket, Mapping) or ticket.get("ticket_id") != tid or ticket.get("action_id") != tid
                     or ticket.get("meeting_id") != m1_id or ticket.get("tenant_id", expected_scope[0]) != expected_scope[0]):
                 fails.append("m1_in_round_live_ticket_mismatch")
         actions.extend(in_round)

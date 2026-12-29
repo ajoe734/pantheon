@@ -44,6 +44,7 @@ from services.persona import consult_triggers
 
 from .meeting_outputs import (
     ACTION_STATES,
+    _action_ticket_downstream,
     action_assignment_budget_error,
     action_source_identity_error,
     action_source_refs_error,
@@ -6888,12 +6889,12 @@ def list_meetings_view(
 
 
 def _closed_round_receipt(
-    detail: Mapping[str, Any], tenant_id: str, meeting_id: str,
+    detail: Mapping[str, Any], tenant_id: str, meeting_id: str, existing: Sequence[Any],
 ) -> Optional[Dict[str, Any]]:
     """Only the round-two dispatch receipt proves issuance. A wait can name older work."""
     wait = detail.get("wait_state")
     rows = detail.get("in_round_actions")
-    if (detail.get("status") != "closed" or detail.get("meeting_id") != meeting_id
+    if (not detail.get("closed_at") or detail.get("meeting_id") != meeting_id
             or detail.get("tenant_id") != tenant_id or not meeting_id or not tenant_id
             or not isinstance(wait, Mapping) or _is_private_wait_state(wait)
             or wait.get("status") not in ("timed_out", "resumed") or wait.get("resumed_once") is not True
@@ -6912,8 +6913,9 @@ def _closed_round_receipt(
             or _is_private_wait_state(row) or row.get("dispatch_error")
             or not isinstance(row.get("state"), str) or row["state"] not in ACTION_STATES
             or row.get("assignee_kind") not in ("persona", "human")
+            or not _parse_wait_deadline_iso(row.get("due_at"))
             or any(not isinstance(row.get(k), str) or not row[k].strip()
-                   for k in ("assignee", "deliverable", "acceptance_criterion", "due_at"))
+                   for k in ("assignee", "deliverable", "acceptance_criterion"))
             or any(row[k] != wait.get(k) for k in ("assignee", "assignee_kind", "acceptance_criterion"))
             or not isinstance(refs, list) or not 1 <= len(refs) <= 8
             or any(not isinstance(ref, str) or not ref.strip() for ref in refs)):
@@ -6921,10 +6923,9 @@ def _closed_round_receipt(
     # Research keys the original ticket by authenticated tenant, meeting and chair source.
     identity = json.dumps([tenant_id, meeting_id, source], separators=(",", ":"))
     tid = "rt-action-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
-    pointer = row.get("downstream")
     if (row.get("ticket_id") != tid or row.get("action_id") != tid or wait.get("ticket_id") != tid
-            or not isinstance(pointer, Mapping) or pointer.get("target") != "research_tickets"
-            or pointer.get("id") != tid or pointer.get("href") != f"/api/v1/research/tickets/{tid}"):
+            or row.get("downstream") != _action_ticket_downstream(tid)
+            or any(isinstance(a, Mapping) and tid in (a.get("ticket_id"), a.get("action_id")) for a in existing)):
         return None
     return row
 
@@ -6993,28 +6994,27 @@ def get_meeting_detail_view(
     current_actions = list(synth.get("actions") or [])
     prior_actions = list(detail.get("prior_actions") or [])
     actions_to_read = current_actions + prior_actions
-    receipt = None
-    if detail.get("status") == "closed" and "in_round_actions" in detail:
-        receipt = _closed_round_receipt(detail, tenant_id, meeting_id)
-        detail["in_round_actions"] = []
-        if receipt and not any(isinstance(a, Mapping) and receipt["ticket_id"] in
-                               (a.get("ticket_id"), a.get("action_id")) for a in actions_to_read):
-            receipt.pop("last_failed_chair_review", None)
-            detail["in_round_actions"] = [receipt]
-            actions_to_read.append(receipt)
+    from .meeting_outputs import read_action_status
     for action in actions_to_read:
         if isinstance(action, dict) and action.get("ticket_id"):
-            from .meeting_outputs import read_action_status
-            live = read_action_status(tenant_id, str(action["ticket_id"]))
-            if action is receipt and live.get("status") == "ok":
+            action["live_owner_status"] = read_action_status(tenant_id, str(action["ticket_id"]))
+    # Active waits must keep the original executor input, without a live read.
+    if detail.get("status") == "closed" and "in_round_actions" in detail:
+        receipt = _closed_round_receipt(detail, tenant_id, meeting_id, actions_to_read)
+        detail["in_round_actions"] = [receipt] if receipt else []
+        if receipt:
+            receipt.pop("last_failed_chair_review", None)
+            live = read_action_status(tenant_id, receipt["ticket_id"])
+            if live.get("status") == "ok":
                 ticket = live.get("ticket")
+                fields = ("ticket_id", "action_id", "assignee", "assignee_kind", "acceptance_criterion", "due_at")
                 if (not isinstance(ticket, Mapping) or ticket.get("meeting_id") != meeting_id
                         or ticket.get("tenant_id", tenant_id) != tenant_id
-                        or any(ticket.get(k) != action[k] for k in ("ticket_id", "action_id", "assignee",
-                                                                    "assignee_kind", "acceptance_criterion"))
-                        or (not ticket.get("deliverable_omitted") and ticket.get("deliverable") != action["deliverable"])):
+                        or ticket.get("owner") != receipt["assignee"]
+                        or any(ticket.get(k) != receipt[k] for k in fields)
+                        or (not ticket.get("deliverable_omitted") and ticket.get("deliverable") != receipt["deliverable"])):
                     live = {"status": "unavailable", "reason": "research_owner_assignment_mismatch"}
-            action["live_owner_status"] = live
+            receipt["live_owner_status"] = live
     # Frozen snapshots remain intact; live owner progress is explicitly separate.
     detail["actions"] = current_actions
     detail["prior_actions"] = prior_actions
