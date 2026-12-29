@@ -304,31 +304,8 @@
   "manifest_sync_required": true
  },
  "r40": {
-  "note": "r40 fixes, limits and verification are verbatim under r40 in this blob (git cat-file -p <blob>).",
-  "blob": "4eadf1fa4e5fb2b75b344194db23fb7a1f0e65ae",
-  "persisted_state": {
-   "field": "_pool_risk_snapshot_rows[]._pre_quarantine_policy",
-   "writer": "existing runtime summary projection (no new writer, table or schedule)",
-   "trigger": "a startup without a complete inventory quarantines a pre-upgrade row, with or without a limit",
-   "bytes_per_row_max": 511,
-   "rows_cap_per_pool": 400,
-   "max_bytes_per_pool": 204400,
-   "max_bytes_three_pools": 613200,
-   "hosted_shaped_rows": 73,
-   "hosted_shaped_bytes": 27448,
-   "daily_increment_bytes": 0,
-   "cleanup": "removed when the row is reconciled or leaves 400-day retention",
-   "measurement": "json indent=2 sort_keys, nested as in the store file; hosted-shaped, hosted itself not inspected"
-  },
-  "manifest_proposal": {
-   "state": "runtime summary projection: _pre_quarantine_policy",
-   "owner": "services/telemetry runtime summary projection",
-   "kind": "field in existing state file",
-   "max_bytes_per_pool": 204400,
-   "daily_increment_bytes": 0,
-   "retention": "with its snapshot row, 400 trading days",
-   "bound_proof": "test_r38_an_oversized_stored_policy_is_not_saved_again; 511 B/row x 400 rows"
-  },
+  "note": "r40 is verbatim under r40 in this blob (git cat-file -p <blob>).",
+  "blob": "5d99919b3163f683b5728552a96cbb880af6b3e3",
   "manifest_sync_required": true
  },
  "earlier_entries_r41_r43": {
@@ -336,39 +313,8 @@
   "blob": "be27a2d6e90067f7a1dcdb6a3a60aab879570810"
  },
  "r44": {
-  "scope": "Closes r43.open (P1 3 and 4): a previous day's write delivered during the next day's post-close heartbeats, with and without that day's pre-close valuation.",
-  "fixes": [
-   "Replay: each day is also searched with one write of the previous listed day arriving late. Only a policy-bearing write qualifies, with a book older than another of its day and an account another write also states. The late write derives no row of the later day. In-day search and its completeness are unchanged.",
-   "Reader: keeps up to 2 + pre-close reads plain post-close heartbeats per day (was 1 +). Row, byte, timeout and search-step limits unchanged."
-  ],
-  "limits": [
-   "Not proven, so refused: two or more late writes, delivery two or more listed days late, a late write with a newer book or other amounts, more than 8 qualifying writes on the previous day.",
-   "The late write's effect on its own day's row is judged from that day's orders only, without state from the later day.",
-   "Where an order with one such late write gives exactly the stored row, an omitted read is indistinguishable and accepted.",
-   "r40-r42 limits (64 distinct writes, 100000 steps, 32 carried starts) stand. No hosted inventory or run was inspected."
-  ],
-  "cost": {
-   "method": "process_time of warm_legacy_writes, local host, synthetic",
-   "23 days x 8 alternating writes": "0.275s cold, 0.067s cached (r41: 0.199s, 0.096s)",
-   "23 days x 60 alternating writes": "2.224s cold, 0.415s cached",
-   "search_cache_entries": "maxsize 4096 -> 16384, in memory"
-  },
-  "reproduce": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py -k 'r43 or r44'",
-  "verification": [
-   {
-    "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
-    "result": "955 passed, 4 skipped, exit 0"
-   },
-   {
-    "command": "pytest -q test_pool_risk_ladder_event_reader.py test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-    "result": "305 passed, 123 subtests, exit 0; then r44 6 passed, exit 0"
-   },
-   {
-    "command": "pytest -q services/telemetry, ignoring the four telemetry files above",
-    "result": "726 passed, 3 skipped, 197 subtests, exit 0"
-   }
-  ],
-  "ci_runtime_residual": "Local telemetry runs serially well over 480s on this host; CI took 394s of the 480s bound on fd0f9664ee and later rounds added tests. branch-ci.yml is unchanged: the granted split applies only if CI shows the bound exceeded.",
+  "note": "r44 is verbatim under r44 in this blob (git cat-file -p <blob>).",
+  "blob": "5d99919b3163f683b5728552a96cbb880af6b3e3",
   "manifest_sync_required": true
  },
  "r45": {
