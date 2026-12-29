@@ -1,0 +1,105 @@
+{
+  "task_id": "DEV-FIX-852A3F4DA5439869",
+  "work_package": "RC4 WP4.3 / #8871 / reviewer-imported-git-author",
+  "source_task": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "tested_dev": "4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8",
+  "scope": "Parent verification only. #9465 changed shared quota fixtures and #9466 changed the author checks, supervisor and dev closeout with their tests. Both included their own evidence.",
+  "reproduction": {
+    "audit_base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "draft": "90060b4cacbd7c418ec10d4819f9f4185c2e899e",
+    "imported_in_9459": "e7c40b89750cd645e77d23a5e7a3e9ffb9597399",
+    "stable_patch_id": "83f77c3de23fdf011e273dde0616a9c45f0321bc",
+    "attribution": "The four changed files match. In an isolated no-checkout clone, _task_commit_agents read each head using its own Task-ID. The draft identified Antigravity. The import retained Antigravity as Git author and named Codex2 in LLM-Agent. Only Codex2 appeared with trailers_only=True on the import.",
+    "before": "4e8468b5e2707737fd532c29caf056a61b21ea26",
+    "baseline_check": "git diff --exit-code between audit_base and before was empty for scripts/ai_status.py, .orchestrator/supervisor.py and .orchestrator/rewrite/dev_closeout.py.",
+    "command": "git archive 4e8468b5e2 .orchestrator scripts pyproject.toml | tar -x -C \"$red\"",
+    "replay": ".orchestrator/test_supervisor.py -k imported_source",
+    "before_result": "In the extracted tree, exit 1 with 2 failures. test_imported_source_authors missed Antigravity and test_imported_source_reassignment_and_restart selected Antigravity instead of Copilot.",
+    "after_result": "On tested_dev, exit 0 with 4 passes. This focused rerun is included in the supervisor coverage below."
+  },
+  "verification": {
+    "environment": "Python 3.12.3 and pytest 9.2.0. Provisioned with scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. Each batch used a separate temporary directory.",
+    "runner": "timeout 360 bwrap --bind / / --dev /dev --proc /proc --bind \"$(mktemp -d)\" /var/tmp --setenv TMPDIR /var/tmp \"$PANTHEON_PY\" -m pytest -p no:cacheprovider --tb=short -q <arguments>",
+    "batches": [
+      {
+        "arguments": ".orchestrator/test_supervisor.py -k 'imported_source or reviewer_authored_head or unfinished_resolution or unfinished_foreign or unlabelled_resolution or review_binding or task_branch_incumbent_pair or process_missing_keeps_incumbent'",
+        "passed": 20,
+        "subtests_passed": 15,
+        "exit_code": 0
+      },
+      {
+        "arguments": ".orchestrator/test_shared_quota_config.py",
+        "passed": 31,
+        "subtests_passed": 55,
+        "exit_code": 0
+      },
+      {
+        "arguments": "scripts/test_ai_status.py -k 'imported_worker or reviewer_authored_head or same_family_author or owner_audit or unlabelled_resolution or trailer or prior_owner or reassignment or binding or approved_head or exact_head or frozen_base or base_merge'",
+        "passed": 123,
+        "subtests_passed": 86,
+        "exit_code": 0
+      },
+      {
+        "arguments": ".orchestrator/rewrite/test_dev_closeout_owner_family.py",
+        "passed": 21,
+        "exit_code": 0
+      },
+      {
+        "arguments": ".orchestrator/test_supervisor.py -k sanitized_tool_gap_receipt",
+        "passed": 1,
+        "exit_code": 0
+      }
+    ]
+  },
+  "findings": {
+    "dispatch": "The import excludes Antigravity, Antigravity2, Codex and Codex2. The isolated fallback picks Copilot once. Repeating reconciliation and reservation, serializing the queue and processing it twice yields one mocked worker launch. Lost-lease recovery picks the same pair. A later capacity switch to Claude2 preserves the frozen delivery.",
+    "ownership": "A matching registered name and worker address add reviewer exclusions only. A name alone, an unrecognized identity or the committer does not. reject_owner_trailer_mismatch_at_handoff retains the last task and owner trailers, skips range merges and checks the head when unbound. Prior ownership still requires audited handover. Tests cover broken and forged chains.",
+    "binding": "Assignment, handoff, approval, done, merged reconciliation and _verify_git reject conflicting families with attributable history. A late head substitution and unverified approval fail. Closeout after a workspace fast-forward uses the approved head.",
+    "history": "Base commits, later refs, explicitly foreign tasks and proven automatic base merges add no conflict. Manual resolutions count even when the result matches the first parent. Strict takeover refuses incomplete history. Git-only evidence cannot supply the required ownership trailer at dev closeout."
+  },
+  "child_review": {
+    "verification": "Governed show returned archived generation 1 for both children. Codex2 authored the changes and Claude approved each review_binding. GitHub stores the bridge reviews as COMMENTED. The canonical decision is approve. Each PR head matches the bridge, landed receipt and merge second parent. Both merges are ancestors of tested_dev. The PR files match each first-parent diff and all delivered blobs match tested_dev.",
+    "required_checks_success": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Smoke acceptance",
+      "Service suites",
+      "Pantheon canonical review gate"
+    ],
+    "deliveries": [
+      {
+        "pr": 9465,
+        "task_id": "DEV-FIX-852A3F4DA5439869-DEV",
+        "reviewed_head": "0ef21f272b7a50d0ad0ec0f25f92fb01f650a0ba",
+        "merge_commit": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+        "evidence_blob": "340f9736d979018f3cbaf910055baf292775c0d8",
+        "github_review_id": 6534909457,
+        "archive_snapshot_sha256": "574d104e4b2f4112482ece694de5c31ef76d95cfc39cec1a43910ad65cc2951b",
+        "ci_run": 52357956147,
+        "canonical_review_run": 52361612837,
+        "successful_checks": 17,
+        "changed_files": 2
+      },
+      {
+        "pr": 9466,
+        "task_id": "DEV-FIX-852A3F4DA5439869-DEV-2",
+        "reviewed_head": "def76ea139152dcb06851ab4dca71feb0acf4fd9",
+        "merge_commit": "4f58d647195ea3a9600c9cb9aeebfd0cf9870fe8",
+        "evidence_blob": "08c7705d125a850842267943860bb0b02b88d708",
+        "github_review_id": 6537095201,
+        "archive_snapshot_sha256": "a1895fa0b0e27d42d8ca9324f9bdf4fa28563c3561bc1ecf3a1054adca1b1e28",
+        "ci_run": 52386296317,
+        "canonical_review_run": 52395185125,
+        "successful_checks": 17,
+        "changed_files": 7
+      }
+    ]
+  },
+  "residual_findings": [
+    "As recorded on #9466, ordinary review dispatch still permits a missing Git log. An in_progress manual assignment can be checked later at handoff. These differ from strict takeover and closeout.",
+    "The #9466 reviewer reported a local sanitized_tool_gap_receipt import issue on both revisions. The isolated rerun above passed. Smoke acceptance passed on the same child head after a retry."
+  ],
+  "runtime_changes": "No new or changed persistent writer, emitter or recurring job. This parent adds only this evidence file.",
+  "manifest_sync_required": false,
+  "rejoin": "This candidate requires its own independent review and CI. The coordinator retains verification of the loaded runtime and the original case's reviewer eligibility. No live activation or MCP AC5 acceptance is claimed. The MCP branch, authorship, prior approvals and services were left untouched."
+}

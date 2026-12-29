@@ -882,6 +882,9 @@ def test_capabilities_use_broker_citations_owner_decisions_and_child_checksum():
         assert capability["offered"] and capability["used"] and capability["effective"]
         assert capability["verdict"] == "passed"
 
+    use["child_spawn"] = 0
+    assert day(packets=[pkt])["capabilities"]["research_child"]["verdict"] == "failed"
+    use["child_spawn"] = 1
     del use["granted_tool_calls_ok"][tools[-1]]
     partial = day(packets=[pkt])
     assert partial["capabilities"]["p2_tools"]["by_tool"][tools[-1]]["verdict"] == "not_exercised"

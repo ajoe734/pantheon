@@ -1,0 +1,188 @@
+{
+  "task_id": "PERSONA-DAY-CITATION-INVALID-POST-9423-20261229",
+  "class": "RC2/R1 citation class (docs/operations/problem-register.md L1536, follow-up to PR #9423 PERSONA-TOOL-R1-PROPOSAL-CITATION-GUIDANCE-20261226)",
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "target": "dev",
+  "tested_base": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+  "diagnosis_base": "9a78b17e7147b69678ee31b104ef312634ec3782",
+  "upstream_fast_forward": {
+    "from": "9a78b17e7147b69678ee31b104ef312634ec3782",
+    "to": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+    "overlap_with_task_artifacts": false
+  },
+  "diagnosis": {
+    "run_id": 52390880598,
+    "run_head_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+    "cycle_day": "2026-12-28",
+    "persona_day_artifact_sha256": "d71e3e68b01c16b7b27a036bb5f837673f63690763f31ecfbe9988b721e94613",
+    "hosted_read_only_audit": "2/2 case_file_citation_invalid packets in the hosted OODA packet store failed solely on Observe.tool_experiences[0].canonical_ref (neither_cf_nor_te: []). Zero hosted writes performed.",
+    "root_cause": "integrations/openclaw/persona_ooda_runtime.py (Tool experience: block) instructed personas to cite canonical_ref when Observe.tool_experiences is present, and services/persona/tool_experience.py:evaluate_tool_experience_decisions checks proposal.case_file_item_ids for exp['canonical_ref']. However, services/persona/persona_cycle_controller.py:consume_run only passed broker returned IDs to check_case_file_citations, the unseen proposal-case check, and final check_proposal_citations, omitting the owner-verified persona_memory:<id> canonical_ref values of Observe.tool_experiences that the controller itself loaded and rendered in the prompt.",
+    "packets": [
+      {
+        "persona_id": "persona-2448c7053e33ea48da47",
+        "packet_id": "ooda-persona-c249182f92eae555659d0d916670a680ae68744b5ce7c60e53207375b6e62269",
+        "turn_input_bytes": 65530,
+        "advisory_cuts": null,
+        "tool_experiences_canonical_refs": [
+          "persona_memory:pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+          "persona_memory:pmem-423d90d2-558f-55b3-8b22-ce8f0a31be25"
+        ],
+        "cited_ref_missing_from_allowlist": "persona_memory:pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+        "failed_preconditions": [
+          "terminal_packet_today (case_file_citation_invalid)",
+          "cycle_health_completed (not_completed)"
+        ]
+      },
+      {
+        "persona_id": "persona-ee7112a829d38b9135ac",
+        "packet_id": "ooda-persona-ec3308f2fc05de5d593a4c134bfb2f9b4613005d5cb2fdc02f2eab687ec1a9a6",
+        "turn_input_bytes": 62941,
+        "advisory_cuts": null,
+        "tool_experiences_canonical_refs": [
+          "persona_memory:pmem-e58ff311-e268-51c4-a4db-9d8925589c38",
+          "persona_memory:pmem-126fc453-af38-5f15-9754-a5ca8813ab20"
+        ],
+        "cited_ref_missing_from_allowlist": "persona_memory:pmem-e58ff311-e268-51c4-a4db-9d8925589c38",
+        "failed_preconditions": [
+          "terminal_packet_today (case_file_citation_invalid)",
+          "cycle_health_completed (not_completed)"
+        ]
+      },
+      {
+        "persona_id": "persona-6507750312870d03a241",
+        "packet_id": "ooda-persona-82f2660406ec97992ee2c545dc55421b3bfda76a1e50d644234ea5519ddea5ee",
+        "turn_input_bytes": 65536,
+        "advisory_cuts": {
+          "tool_experiences": {
+            "before": 5536,
+            "after": 0,
+            "removed": 2
+          }
+        },
+        "failed_preconditions": [],
+        "note": "Passed all 7 daily preconditions only because budget cutting removed Observe.tool_experiences and the Tool experience: prompt block."
+      }
+    ]
+  },
+  "changes": [
+    "services/persona/persona_cycle_controller.py: imported PACKET_LIST_BOUND; added _shown_tool_experience_refs(observe, removed=0) admitting only owner-verified, non-empty, exact, NUL-free persona_memory:<id> canonical_ref values from the shown raw[:len-removed] prefix (returning empty set when missing, non-list, or > PACKET_LIST_BOUND where bound_observe elides the list); wired citable_refs = sorted(set(returned) | shown_tool_exp_refs) into consume_run initial check_case_file_citations, unseen proposal-case check, post-revision union, and final check_proposal_citations without adding them to sources or _record_tool_citations (so Observe.tool_experiences never credits cited_tools or cited_native_targets).",
+    "services/persona/persona_cycle_controller.py: added conditional tool_exp_citation sentence in _render_case_file_prompt and _revision_prompt_suffix(has_tool_experiences=False) and wired both internal callers (_fit_prompt_within_budget and _build_budgeted_case_prompt); +0 B when tool_experiences is absent or fully cut by advisory_cuts.",
+    "integrations/openclaw/persona_ooda_runtime.py: updated conditional Tool experience: block in build_brokered_cycle_prompt to say 'citing only shown Observe.tool_experiences canonical_ref (never source_refs or raw memory_id; private, omit from consult_request).'; +0 B when tool_experiences is absent.",
+    "integrations/openclaw/test_persona_ooda_runtime.py: extended test_brokered_prompt_includes_tool_experience_guidance_only_when_present_and_preserves_budget across all 6 prompt variants (brokered/case/rev x raw/proj) for absent, present, and full budget-cut omission.",
+    "services/persona/test_persona_cycle_controller.py: added 5 deterministic regression tests covering _shown_tool_experience_canonical_ref_helper, exact 2026-12-28 Run 52390880598 reproduction (0-hit recall + cited Observe.tool_experiences[0].canonical_ref without crediting tools), demand no-spurious-revision and revision budget-cut survival, advisory_cuts prefix boundary positive/negative, parametrized negative refs (source_refs including nested persona_memory:, raw memory_id, source_event_id, fabricated, non-persona_memory:, empty, padded, NUL), >PACKET_LIST_BOUND elision, mutual exclusion, and meeting_action ticket/tool-credit boundaries."
+  ],
+  "prompt_bytes": {
+    "brokered_empty": {
+      "before": 5935,
+      "after": 5935,
+      "delta": 0
+    },
+    "brokered_no_te": {
+      "before": 5960,
+      "after": 5960,
+      "delta": 0
+    },
+    "brokered_with_te": {
+      "before": 6516,
+      "after": 6625,
+      "delta": 109
+    },
+    "case_raw_no_te": 6425,
+    "case_raw_with_te": 7197,
+    "case_proj_no_te": 7043,
+    "case_proj_with_te": 7806,
+    "rev_suffix_no_te": 891,
+    "rev_suffix_with_te": 998,
+    "four_return_fixture": {
+      "fixture": "4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK reason",
+      "observe_bytes": 126881,
+      "case_bytes": 65946,
+      "prompt_bytes": 65395,
+      "budget_bytes": 65536,
+      "headroom_bytes": 141,
+      "consultation_reads": 8
+    }
+  },
+  "validation": {
+    "environment": "Checkout-scoped .venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON.",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py",
+        "passed": 51,
+        "failed": 0,
+        "skipped": 0,
+        "duration_s": 11.79,
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_persona_day.py",
+        "passed": 85,
+        "failed": 0,
+        "skipped": 0,
+        "duration_s": 19.25,
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py",
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0,
+        "duration_s": 83.58,
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py",
+        "passed": 246,
+        "failed": 0,
+        "errors": 1,
+        "skipped": 0,
+        "duration_s": 467.91,
+        "exit_code": 1,
+        "notes": "Single setup error at test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker (_prepare_plugin_build): npm ci failed with ENOENT mkdir ~/.gemini-agy2/.npm because bwrap mounts $HOME read-only."
+      },
+      {
+        "command": "(cd integrations/openclaw/plugins/pantheon-persona-tools && rm -rf node_modules dist && npm_config_cache=\"$TMPDIR/npm-cache\" npm ci --no-audit --no-fund && npm_config_cache=\"$TMPDIR/npm-cache\" npm run build) && npm_config_cache=\"$TMPDIR/npm-cache\" .venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker",
+        "passed": 1,
+        "failed": 0,
+        "deselected": 246,
+        "skipped": 0,
+        "duration_s": 25.87,
+        "exit_code": 0,
+        "notes": "Re-ran cleanly using writable $TMPDIR/npm-cache; node_modules/ and dist/ are gitignored."
+      },
+      {
+        "command": "RETURN_SOURCE_BUDGET_REPORT=\"$TMPDIR/budget_report.json\" .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py",
+        "passed": 143,
+        "failed": 0,
+        "skipped": 2,
+        "duration_s": 330.99,
+        "exit_code": 0,
+        "notes": "2 PostgreSQL-backed tests skipped because RESEARCH_MEETING_TEST_DSN was unset. 4-return fixture prompt_bytes=65395/65536 (141 B headroom), consultation_reads=8."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check origin/dev",
+        "result": "test wall-clock check: ok; test inventory ok; diff --check clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "not_run": [
+    "2 PostgreSQL-backed tests in services/persona/test_meeting_action_execution.py skipped because RESEARCH_MEETING_TEST_DSN was unset.",
+    "Hosted dev deployment, live model turns, and real persona daily cycle execution."
+  ],
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_schedules": 0,
+    "new_services": 0,
+    "new_queues": 0,
+    "manifest_sync_required": false
+  },
+  "hosted": "Controlled unit, controller, and plugin-broker tests only; zero hosted writes performed. Not merged, deployed, or accepted.",
+  "residual_findings": [
+    "Passive observation of the next scheduled Persona Day Acceptance run after deploy is non-blocking operational monitoring (No Natural-Event Waiting Gates rule).",
+    "On Run 52390880598, passing persona-6507750312870d03a241 recorded capabilities.v3_tool_search.verdict = 'failed' (separate from the 7 daily preconditions) because persona_memory_recall via tool_call returned 0 hits and produced no citable native target ID; outside this task's case_file_citation_invalid scope.",
+    "On Run 52390880598 (pool-risk-snapshot-day.json), all 3 trading personas failed pool_health_unknown (drawdown_or_drawdown_limit_missing); separate from case_file_citation_invalid."
+  ]
+}
