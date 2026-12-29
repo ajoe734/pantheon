@@ -2039,3 +2039,71 @@ def test_non_aligned_sustained_load_ticks_compact_without_starvation(
     assert over2["queue_maintenance_deferred"] is False
     assert over2["processed"] == 6
     assert str(queue_b.path) not in controller._MAINTENANCE_DEFERRED
+
+
+def _market_snapshot(size=6000):
+    return SourceRecord(
+        source_id="market-one", connector_id="prices", source_type="market",
+        title="行情", content_ref="prices://tw", trace_id="first",
+        metadata={"tenant_id": "t", "bundle": "x" * size},
+    )
+
+
+def test_terminal_market_skip_lossless_across_reopen_replay_reset_and_expiry(tmp_path):
+    clock = [1_000_000.]
+    queue = storage.DistillationJobQueue(tmp_path / "queue", now=lambda: clock[0])
+    source = _market_snapshot()
+    job = queue.enqueue_source_record(source)
+
+    def stored():
+        with queue._connect() as conn:
+            return conn.execute("SELECT payload_json FROM distillation_source_versions").fetchone()[0]
+
+    original = stored()
+    lease = queue.claim_due(worker_id="w", limit=1)[0]
+    with pytest.raises(storage.DistillationLeaseError):
+        queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON, claim_token="stale")
+    assert stored() == original
+    queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON, claim_token=lease.lease_token)
+    queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
+    packed = stored()
+    assert len(packed) < len(original) // 2
+    assert json.loads(packed)["metadata"]["tenant_id"] == "t"
+    assert queue.source_for_job(job).to_dict() == source.to_dict()
+    replay = storage.dataclasses.replace(source, trace_id="next")
+    assert queue.enqueue_source_record(replay).status == "skipped"
+    assert queue.count() == 1 and stored() == packed
+    assert queue.source_for_job(job).trace_id == "first"
+    assert queue.reset_to_pending(job.source_id).idempotency_key == job.idempotency_key
+    assert stored() == original
+    queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON)
+    clock[0] += 7 * 86400
+    assert queue.prune()["payloads"] == 0 and stored() == packed
+    clock[0] += 1
+    assert queue.prune()["bytes"] == len(packed)
+    assert stored() == storage.PRUNED_PAYLOAD_JSON
+    assert queue.enqueue_source_record(source).job_id == job.job_id
+    assert queue.count() == 1
+
+
+def test_market_compaction_bounds_and_corrupt_reset_rollback(tmp_path):
+    queue = storage.DistillationJobQueue(tmp_path / "queue")
+    for size, reason in ((100, storage.MARKET_SOURCE_SKIP_REASON),
+                         (storage._MAX_PACKED_INPUT, storage.MARKET_SOURCE_SKIP_REASON),
+                         (6000, "another reason")):
+        source = _market_snapshot(size)
+        job = queue.enqueue_source_record(source)
+        queue.mark_skipped(job.job_id, reason=reason)
+        with queue._connect() as conn:
+            assert conn.execute(
+                "SELECT payload_json FROM distillation_source_versions WHERE source_digest=?",
+                (job.source_digest,),
+            ).fetchone()[0] == storage._canonical_json(source.to_dict())
+
+    queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON)
+    with queue._connect() as conn:
+        conn.execute("UPDATE distillation_source_versions SET payload_json=? WHERE source_digest=?",
+                     ('{"_market_zlib_v1":"invalid!"}', job.source_digest))
+    with pytest.raises(storage.DistillationError, match="packed market"):
+        queue.reset_to_pending(job.source_id)
+    assert queue.get(job.source_id).status == "skipped"
