@@ -9,7 +9,7 @@
  "delivery_state": "in_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+ "base_dev_sha": "7470a8f7775f9d8cac50f2c3f905bcc3b40c87b8",
  "tests_verified_on_base_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
  "verified_base_dev_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
  "parent_card_isolation": {
@@ -304,7 +304,7 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+  "base_dev_sha": "7470a8f7775f9d8cac50f2c3f905bcc3b40c87b8",
   "tests_verified_on_base_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
   "verified_base_dev_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
