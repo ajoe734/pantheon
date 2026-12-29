@@ -4253,10 +4253,12 @@ class CollectorBundleAdapter:
         replay = bool(replays) and not pending
         # Replays that share a pull with waiting components never move the cursor.
         behind = frozenset() if replay else frozenset(replay_keys)
+        rotating: set[str] = set()  # waiting bundles read again in their turn among the replays
         if replays:
             # A waiting bundle whose last read failed takes turns with the replays: neither group may
-            # use up the other's time on every pull.
+            # use up the other's time on every pull. It is read where the order puts it, as a reread.
             failed = [t for t in pending if self._turn(transport, t[2])[1]]
+            rotating = {k for _, k, _ in failed}
             pending = [*(t for t in pending if t not in failed), *in_turn(replays + failed)]
         # A component bundle's view holds only rows not stored yet, so it always resumes at its start.
         if partial_skip and any(key == base_cursor and _is_component_run_id_candidate(_raw_run_id(e))
@@ -4356,8 +4358,10 @@ class CollectorBundleAdapter:
                 continue
             skip = partial_skip if key == base_cursor else 0
             claimed, admitted, reserved_bytes = set(hold.claimed), set(hold.admitted), hold.reserved_bytes  # returned if this bundle cannot be read
-            retrying = key in held_keys and position > len(pending)
+            retrying = key in rotating or (key in held_keys and position > len(pending))
             if retrying and hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
+                unreadable.add(key)
+                isolated_component_keys.add(key)
                 continue  # the failure order gives the others their turn in a later pull
             replayed_component = is_replay and is_component_entry
             has_later_bundle = (not is_replay) and any(k > key for _, k, _ in pending)
@@ -4665,7 +4669,7 @@ class CollectorBundleAdapter:
                 if key in price_keys and (deferred_failed or (self._owns_components() and price_stalled())):
                     del queue[position:]  # nothing past it is read; the ones before it get a turn
                     continue
-                if key in held_keys or (stalled_replays and key in replay_keys):
+                if retrying or (stalled_replays and key in replay_keys):
                     continue  # one of those: the others still get theirs
                 break
             if bundle.status != "paused":

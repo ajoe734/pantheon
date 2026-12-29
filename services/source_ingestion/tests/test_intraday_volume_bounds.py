@@ -4640,3 +4640,49 @@ def test_a_waiting_bundle_takes_turns_with_replays_without_a_price_run_ahead(
     seen = [tick() for _ in range(12)]
     assert _stored(root) == _expected("2330"), seen
     assert len(_lines(root, "normalized")) == 4, seen
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize(("passed", "slow"), [(1, False), (7, False), (8, False), (9, False), (1, True)])
+def test_every_failed_waiting_bundle_gets_its_turn_among_the_replays(
+        tmp_path, monkeypatch, passed, slow, restart):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=500)
+    items = [item for item in _items() if item.extra_fields["symbol"] == "2330"]
+    _publish_price(host)
+    tick()
+    tick()
+    broken = [f"volume-components-20261222T1001{index:02d}Z" for index in range(passed)]
+    for run_id in broken:
+        _publish_components(host, items, run_id=run_id)
+        _break_bundle(host, run_id, "manifest.json")
+    _publish_price_again(host)
+    for _ in range(4):
+        tick()
+    waiting = _publish_components_at(host, items, "00")
+    repair = _break_bundle(host, waiting, "manifest.json")
+    _break_bundle(host, _publish_components_at(host, items, "01"), "manifest.json")
+    clock = [0.0]
+    repaired_reads: list[str] = []
+    read = LocalDirectoryBundleTransport.read
+
+    def timed_read(self, path, *, max_bytes):
+        if path.endswith("manifest.json"):
+            if f"/{waiting}/" in path:
+                repaired_reads.append(path)
+            if slow and any(f"/{run_id}/" in path for run_id in broken):
+                clock[0] += 31.0
+                raise TimeoutError("slow manifest")
+        return read(self, path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(LocalDirectoryBundleTransport, "read", timed_read)
+    seen = [tick() for _ in range(4)]
+    assert not _stored(root), seen
+    repair()
+    if restart:
+        _restart()
+    repaired_reads.clear()
+    seen = [tick() for _ in range(12)]
+    assert repaired_reads, seen
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen
