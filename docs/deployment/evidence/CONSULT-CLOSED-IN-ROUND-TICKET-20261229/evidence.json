@@ -29,40 +29,58 @@
   ],
   "validation": {
     "base": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
-    "code_and_tests": "0ac5a46e4bf8c626f3f76c760c3f3e54aa2e84d5",
+    "code_and_tests": "414ae89acd547c7124f2aaaaa05013502f24ed04",
     "regression": {
       "before": "PR #9499 at 47c7f81e6a plus dev base refresh. Isolated PG16 test_round_in_time.py failed with exit 1. The executor stored the submitted snapshot for round three in prior_actions. Deduplication hid the issuing receipt and check_chain reported m1_has_no_adopted_actions.",
-      "after": "The same replay sees one in_round_actions receipt and no duplicate in actions or prior_actions. The original open assignment has a submitted revision 1 owner read. The probe marks M1 valid and the submission pending independent acceptance. Executor HTTP reload and sync preserve the prior snapshot, receipt and synthesis. The next agenda reads the same submitted ticket."
+      "after": "The same replay sees one in_round_actions receipt and no duplicate in actions or prior_actions. The original open assignment has a submitted revision 1 owner read. The probe marks M1 valid and the submission pending independent acceptance. Executor HTTP reload and sync preserve the prior snapshot, receipt and synthesis. The next agenda reads the same submitted ticket.",
+      "collection_before": "Coordinator replay at e867eab08df4 had 19 failures, 1 setup error and 1 pass. Ticket-free C2 detail imported an absent Research reader. Early stack import also prevented pytest from preserving the second module's adapter imports.",
+      "collection_after": "Detail imports read_action_status only after checking for a ticket. The round test delegates setup and teardown to the existing stack fixture at runtime. The brief's ordered selection, both full files in the same order and a standalone cold run passed without shared conftest changes."
     },
-    "isolation": "Interpreter provisioned by scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. PG batches used scripts.disposable_container.postgres_container with postgres:16-alpine, RESEARCH_MEETING_TEST_DSN on loopback and per-test schemas. EV denotes the coordinator's read-only check-20261226-PyhrFe70 directory. No hosted data used.",
+    "isolation": "Interpreter provisioned by scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. All batches used scripts.disposable_container.postgres_container with postgres:16-alpine, RESEARCH_MEETING_TEST_DSN on loopback and per-test schemas. EV denotes the coordinator's read-only check-20261226-PyhrFe70 directory. No hosted data used.",
     "command_prefix": "python3 -B -m pytest -p no:cacheprovider -q --tb=short --disable-warnings -rs",
     "batches": [
       {
-        "args": "services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/test_workflow_executor.py services/consultation/tests/test_persona_meetings.py::test_chair_in_round_wait_releases_lease_and_resumes_once_on_return_and_timeout services/consultation/tests/test_persona_meetings.py::test_resumed_round_ignores_display_only_live_owner_status acceptance/test_meeting_action_followthrough.py",
-        "timeout_seconds": 780,
-        "first_attempt": "360 s timeout, exit 124. Excluded from totals. The full batch was rerun.",
-        "passed": 576,
+        "args": "services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_persona_meetings.py -k \"test_new_round_ticket_returned_before_close or test_paged_research_ticket_source_is_unresolved or test_both_consultation_classes_gate_panel or test_mt2_meeting_held_with_slow_gateway\"",
+        "timeout_seconds": 240,
+        "passed": 9,
         "exit": 0
       },
       {
-        "args": "services/consultation/tests/test_persona_meeting_action_loop.py \"$EV/test_round_join.py\" \"$EV/test_round_inbox.py\" \"$EV/test_round_in_time.py\"",
-        "pg16": true,
-        "timeout_seconds": 640,
-        "passed": 137,
+        "args": "services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_persona_meetings.py",
+        "timeout_seconds": 1200,
+        "passed": 384,
+        "exit": 0
+      },
+      {
+        "args": "services/consultation/tests/test_persona_meeting_action_loop.py::test_new_round_ticket_returned_before_close_preserves_executor_snapshot",
+        "timeout_seconds": 180,
+        "passed": 1,
+        "exit": 0
+      },
+      {
+        "args": "\"$EV/test_round_join.py\" \"$EV/test_round_inbox.py\" \"$EV/test_round_in_time.py\" \"$EV/test_round_review_at_close.py\"",
+        "timeout_seconds": 300,
+        "passed": 7,
         "exit": 0
       },
       {
         "args": "services/control-plane/bff/meetings services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_management_display_names.py acceptance/test_meeting_review_disposition.py",
-        "pg16": true,
-        "timeout_seconds": 560,
+        "timeout_seconds": 900,
         "passed": 423,
+        "exit": 0
+      },
+      {
+        "args": "services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/test_workflow_executor.py acceptance/test_meeting_action_followthrough.py",
+        "timeout_seconds": 1050,
+        "passed": 573,
         "exit": 0
       }
     ],
-    "passed": 1136,
+    "passed": 1397,
     "checks": [
       "git diff --check origin/dev...HEAD",
       "python3 scripts/git/diff_budget.py --base origin/dev"
-    ]
+    ],
+    "counting": "Includes 9 focused and 1 standalone repeat. The other four batches passed 1387 tests with no skips, including the submitted v1, accepted v2 and returned v2 replays."
   }
 }
