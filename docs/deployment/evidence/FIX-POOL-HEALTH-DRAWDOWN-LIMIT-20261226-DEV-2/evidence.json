@@ -337,5 +337,47 @@
    "new_writer": false
   },
   "manifest_sync_required": true
- }
+ },
+  "r38": {
+    "fixes": [
+      "A stored ladder limit must be the one in force on its day (the closing valuation's, else a read of the latest day up to it that states a policy); an equal limit read earlier is no proof. Never-filled rewrites and silent late days need a later read.",
+      "A legacy flat-cash row written more often than the day has listed events had an unlisted read.",
+      "A valuation row must match the closing valuation's equity, initial cash, cash and gross/net/top-name notional.",
+      "_pre_quarantine_policy keeps only capped policy id/version/digest, limits and revision; an oversize claim is kept as {\"oversize\": true} and refuses replay adoption.",
+      "The account journal is indexed once per verdict instead of re-parsing times per row."
+    ],
+    "persisted_state": {
+      "field": "_pool_risk_snapshot_rows[]._pre_quarantine_policy",
+      "writer": "existing runtime summary projection (no new writer)",
+      "bytes_per_row_hosted_shaped": 318,
+      "bytes_per_row_max": 451,
+      "rows_cap_per_pool": 400,
+      "max_bytes_per_pool": 180400,
+      "hosted_estimate_bytes": 23214,
+      "daily_increment_bytes": 0,
+      "cleanup": "removed when the row is reconciled or leaves 400-day retention",
+      "measurement": "json indent=2 of the single key; hosted-shaped, hosted itself not inspected"
+    },
+    "manifest_sync_required": true,
+    "manifest_proposal": {
+      "state": "runtime summary projection: _pre_quarantine_policy",
+      "max_bytes_per_pool": 180400,
+      "daily_increment_bytes": 0,
+      "retention": "with its snapshot row, 400 trading days"
+    },
+    "verification": [
+      {
+        "command": "pytest -q -n 8 services/telemetry",
+        "result": "1865 passed, 7 skipped, 320 subtests passed"
+      },
+      {
+        "command": "pytest -q services/control-plane/persona/test_pool_policy.py services/capital/test_risk_policy.py acceptance/test_pool_risk_snapshot_day.py",
+        "result": "123 passed"
+      }
+    ],
+    "open": [
+      "CI 'Service suites (runtime)': telemetry exceeds the unchanged 480s bound (dev runs take 217-341s; this branch's added tests roughly double the suite). Not resolvable inside the current artifacts without cutting assertions; artifact request for .github/workflows/branch-ci.yml to run the pool-risk files as their own bounded suite.",
+      "Test sweep (shard 1) at a3dcbb606d failed only on scripts/test_dev_tw_market_refresh.py (600s timeout), a file this branch does not change."
+    ]
+  }
 }
