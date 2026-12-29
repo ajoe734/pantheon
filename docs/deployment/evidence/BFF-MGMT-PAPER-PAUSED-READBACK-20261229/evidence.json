@@ -285,5 +285,26 @@
       "test_bff_management_cockpit.py": "37 passed"
     },
     "hosted": "not checked"
+  },
+  "review_round_16": {
+    "reviewed_head": "9a04b06df9de0267acaf6c74a3f5f47e4953a644",
+    "findings": [
+      "A heartbeat 90.5s old was served degraded with a staleness block whose age was cut to 90, equal to the threshold, so the Pulse read it as available: a stale open book joined a 3/3 total and a stale flat book was not marked stale."
+    ],
+    "change": "The Pulse treats the Telemetry staleness block (last_known_at with threshold_seconds) as the owner's expiry verdict, whatever the truncated age. Telemetry and the probe are unchanged.",
+    "controls": "Production list read then Pulse, flat and held books, heartbeats exactly 90s (not expired), 90.5s and 91s. With service.py at the reviewed head the two 90.5s cases fail; with the fix all six pass.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "253 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed",
+      "test_probe_management_cross_page_invariants.py": "100 passed",
+      "test_bff_management_cockpit.py": "37 passed",
+      "test_cockpit_pnl_today_reasons.py": "41 passed",
+      "test_trading_pulse_monitoring_session_scope.py": "12 passed",
+      "test_trading_pulse_snapshot_freshness.py": "10 passed"
+    }
   }
 }

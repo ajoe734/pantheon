@@ -2290,6 +2290,30 @@ def test_close_pause_listed_open_book_is_summed_only_on_a_current_mark(closed, c
     assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
 
 
+@pytest.mark.parametrize("alive_at, expired", [
+    ("2026-12-29T06:11:30.000Z", False),
+    ("2026-12-29T06:11:29.500Z", True),
+    ("2026-12-29T06:11:29.000Z", True),
+], ids=["90s", "90.5s", "91s"])
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+def test_close_pause_keeps_the_owner_heartbeat_expiry(positions, alive_at, expired, tmp_path, monkeypatch):
+    """Through the listed summary: a truncated age must not turn an expired heartbeat current."""
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, positions=positions, read=_close_listed(tmp_path, monkeypatch))(store)
+    served = store.summaries["rt-close-a"]
+    assert (served["state"] == "degraded", "staleness" in served) == (expired, expired)
+    pulse = _close_pulse(store)
+    row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
+    assert row["performance_context"]["source_status"] == ("stale" if expired else "available")
+    covered = 2 if expired and positions else 3
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == covered
+    assert group["stale_runtime_count"] == (3 if expired and not positions else 2)
+    expected = sum(_CLOSE_PNL.values()) - (_CLOSE_PNL["close-a"] if covered == 2 else 0)
+    assert group["value"] == pytest.approx(expected)
+    assert pulse["summary"]["total_pnl"] == (None if covered == 2 else pytest.approx(expected))
+
+
 @pytest.mark.parametrize("closed, field, value", [
     (False, "symbol", None), (False, "symbol", "  "), (False, "symbol", 2330), (False, "symbol", "2317.TW"),
     (False, "symbol", "2330"), (True, "mark_source_ref", "  "), (True, "mark_source_ref", 2330),
