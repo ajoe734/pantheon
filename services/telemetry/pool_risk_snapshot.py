@@ -434,6 +434,7 @@ def attach_risk_budget_factor(rows: list[dict[str, Any]], *, budget_full: Option
 _POLICY_ROW_FIELDS = ("policy_ref", "gross_limit", "drawdown_limit", "drawdown_warn_limit")
 _POLICY_NULL_KEYS = ("gross_limit", "drawdown_limit")
 _QUARANTINE_UNAVAILABLE_REASON = "pre_upgrade_row_policy_unverified"
+_PRE_QUARANTINE_KEY = "_pre_quarantine_policy"
 
 
 def _policy_resolved(row: Mapping[str, Any]) -> bool:
@@ -3353,10 +3354,10 @@ def within_coverage(event: Mapping[str, Any], covered_through: Any) -> bool:
 
 
 def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
-    """True when the summary holds an account amount that none of the events ever read."""
+    """True when the summary holds an amount that the events' reads cannot have left there."""
     reads: list[tuple[Any, str, Any, tuple[float, float]]] = []
-    bound_reads: list[tuple[str, str, list[Any], tuple[float, float]]] = []
-    valuations: set[tuple[str, float]] = set()
+    bound_reads: list[tuple[str, str, list[Any], tuple[float, float], Any, bool]] = []
+    closes: dict[str, tuple[tuple[datetime, datetime], float]] = {}  # day -> the valuation that closes it
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
         facts = meta.get("account_facts")
@@ -3365,25 +3366,39 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
             reads.append((ev.get("created_at"), day.isoformat(), facts.get("ledger_revision"), pair))
             bound_reads.append((str(ev.get("binding_id") or ""), day.isoformat(),
                                 [_ledger_count(facts.get("fill_count")),
-                                 _ledger_count(facts.get("ledger_revision"))], pair))
-        if ev.get("event_type") == "pnl_snapshot" and day is not None:
+                                 _ledger_count(facts.get("ledger_revision"))], pair,
+                                ev.get("created_at"), ev.get("event_type") != "heartbeat"))
+        if ev.get("event_type") == "pnl_snapshot":
             observed = _pnl_snapshot_observation(ev, meta)
-            if observed is not None:
-                valuations.add((day.isoformat(), observed["equity"]))
+            closing, _ = build_base(valuation=observed, metadata=meta, pool_id="pool", binding=None,
+                                    event_created_at=ev.get("created_at")) if observed else (None, None)
+            if closing is not None:
+                key = (_parse(observed.get("as_of")), _parse(ev.get("created_at")))
+                if closing["as_of"] not in closes or key >= closes[closing["as_of"]][0]:
+                    closes[closing["as_of"]] = (key, observed["equity"])
 
     def still_held(amounts: tuple[float, float], through: str, binding: str) -> bool:
-        """Whether a read of ``amounts`` can still stand at ``through``: a writer keeps it
-        over a later day's different amount only when that read's ledger order is older."""
-        seen = [(day, order, pair) for bid, day, order, pair in bound_reads
-                if day <= through and (not binding or bid == binding)]
+        """Whether a read of ``amounts`` can still stand at ``through``: a writer keeps it over a
+        different amount only when that one is older by ledger order, or by time within the day.
+        Only a row-forming read is certain to have replaced what was stored; a heartbeat may not."""
+        seen = [read[1:] for read in bound_reads
+                if read[1] <= through and (not binding or read[0] == binding)]
+
+        def keeps(day: str, order: list[Any], at: Any, other: tuple[Any, ...]) -> bool:
+            later_day, later_order, later_pair, later_at, forming = other
+            if later_pair == amounts or later_day < day or _ledger_order_older(later_order, order):
+                return True
+            if later_day == day:
+                return not forming or not (
+                    _ledger_order_older(order, later_order)
+                    # Without any revision, the same fills are ordered by time.
+                    or (order[1] is None and later_order == order and _ts_compare(later_at, at) == 1))
+            # Without a revision an equal fill count orders nothing: arrival decided.
+            return later_order[1] is None and later_order[0] == order[0]
+
         return any(
-            pair == amounts and all(
-                later_pair == amounts or _ledger_order_older(later_order, order)
-                # Without a revision an equal fill count orders nothing: arrival decided.
-                or (later_order[1] is None and later_order[0] == order[0])
-                for later_day, later_order, later_pair in seen if later_day > day
-            )
-            for day, order, pair in seen
+            pair == amounts and all(keeps(day, order, at, other) for other in seen)
+            for day, order, pair, at, _ in seen
         )
 
     book = stored.get("ledger_book")
@@ -3413,47 +3428,56 @@ def stored_reads_contradicted(stored: Mapping[str, Any], events: Sequence[Mappin
         ):
             return True
         equity = _finite(row.get("equity"))
-        if rank == 2 and equity is not None and (day_iso, equity) not in valuations:
+        if rank == 2 and equity is not None and closes.get(day_iso, (None, None))[1] != equity:
             return True
     return False
 
 
 def stored_policy_contradicted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
-    """True when a stored ladder limit was never stated by any event up to its own day.
+    """True when a stored ladder limit is not explained by the events.
 
-    Such an inventory lost the read, however complete it claims to be.
+    Such an inventory lost the read, however complete it claims to be. A limit must be stated by
+    an event up to the row's day. The older writer put a later policy on a row in two cases, and
+    its write count must agree: it rewrote a never-filled account's past rows, at most once per
+    policy change the events hold; and it created a late-delivered day that states no policy.
     """
     def fact(ref: Any, limit: Any, warn: Any) -> tuple[Any, ...]:
         ref = ref if isinstance(ref, Mapping) else {}
         return (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"),
                 _finite(limit), _finite(warn))
 
-    stated: dict[tuple[Any, ...], str] = {}
-    silent: set[str] = set()  # days with events, none of which states a policy
-    spoken: set[str] = set()
+    reads: list[tuple[datetime, str, tuple[Any, ...]]] = []
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-        day = _taipei_date(ev.get("created_at"))
-        if day is None:
+        at, day = _parse(ev.get("created_at")), _taipei_date(ev.get("created_at"))
+        if at is None or day is None or not isinstance(meta.get("risk_policy_facts"), Mapping):
             continue
-        if not isinstance(meta.get("risk_policy_facts"), Mapping):
-            silent.add(day.isoformat())
-            continue
-        spoken.add(day.isoformat())
         ref, _, limit, warn, _, _ = _extract_policy_fields(meta["risk_policy_facts"])
-        key = fact(ref, limit, warn)
-        stated[key] = min(stated.get(key, day.isoformat()), day.isoformat())
+        reads.append((at, day.isoformat(), fact(ref, limit, warn)))
+    reads.sort(key=lambda read: read[0])
+    silent: set[str] = {day.isoformat() for day in (
+        _taipei_date(ev.get("created_at")) for ev in events) if day is not None}
+    silent -= {day for _, day, _ in reads}
     pool_str = str(stored.get("capital_pool_id") or "").strip()
     for row in stored.get(ROWS_KEY) or []:
-        if str(row.get("pool_id") or "").strip() != pool_str or _finite(row.get("drawdown_limit")) is None:
+        if str(row.get("pool_id") or "").strip() != pool_str:
             continue
-        first = stated.get(fact(row.get("policy_ref"), row.get("drawdown_limit"), row.get("drawdown_warn_limit")))
-        # The older writer put its latest policy on a never-filled account's past rows, and on a
-        # late-delivered day that states none; only there may a limit first be stated later.
+        kept = row.get(_PRE_QUARANTINE_KEY)
+        claim = kept if isinstance(kept, Mapping) else row
+        if _finite(claim.get("drawdown_limit")) is None:
+            continue
+        held = fact(claim.get("policy_ref"), claim.get("drawdown_limit"), claim.get("drawdown_warn_limit"))
         day_iso = str(row.get("as_of") or "")
-        carried_back = (
-            row.get("equity_basis") == "flat_never_filled_initial_cash" or day_iso in silent - spoken)
-        if first is None or (not carried_back and first > day_iso):
+        days = [day for _, day, key in reads if key == held]
+        if any(day <= day_iso for day in days):
+            continue
+        since = [key for _, day, key in reads if day >= day_iso]
+        changes = sum(before != after for before, after in zip(since, since[1:]))
+        if row.get("equity_basis") == "flat_never_filled_initial_cash":
+            allowed = 1 + changes
+        else:
+            allowed = 1 if day_iso in silent else 0
+        if not days or (_ledger_count(claim.get("revision")) or 1) > allowed:
             return True
     return False
 
@@ -3989,6 +4013,10 @@ def _reconcile_rows_from_events(
                 if str(row.get("pool_id") or "").strip() != pool_str:
                     continue
                 if _is_unverified_pre_upgrade_row(row, is_pre_upgrade=is_pre_upgrade):
+                    # Keep what the older writer stored, so a later inventory can still be checked against it.
+                    if _finite(row.get("drawdown_limit")) is not None:
+                        row[_PRE_QUARANTINE_KEY] = {
+                            k: row.get(k) for k in ("policy_ref", "drawdown_limit", "drawdown_warn_limit", "revision")}
                     if _apply_policy_to_row(row, {"unavailable_reason": "pre_upgrade_row_policy_unverified"}):
                         rows_changed = True
             if rows_changed:

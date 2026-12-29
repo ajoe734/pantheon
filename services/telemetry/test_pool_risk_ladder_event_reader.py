@@ -636,3 +636,79 @@ def test_r36_a_heartbeat_that_moves_the_valuation_is_read(postgres, tmp_path, mo
         assert served.get("ledger_fill_count") == fresh.get("ledger_fill_count")
     if beat == "rollover" or idle:
         _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+def _r36_retired_case(tmp_path, idle, *, fill_count=1, early_facts=True):
+    """R36: the 12/03 06Z read that alone states v3 is stored but not listed."""
+    events = snap._hosted_shaped_history(0, idle, fill_count=fill_count)
+    late = next(e for e in events if e["created_at"].startswith("2026-12-03"))
+    early = copy.deepcopy(late)
+    early.update(event_id="pre-close", created_at="2026-12-03T05:31:00Z")
+    if idle:
+        early["metadata"]["account_facts"]["ledger_revision"] -= 1
+    if not early_facts:
+        del early["metadata"]["risk_policy_facts"]
+    late["metadata"]["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+    events.insert(events.index(late), early)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    return events, path, [e for e in events if e is not late]
+
+
+@pytest.mark.parametrize("change", [dict(fill_count=0), dict(early_facts=False)])
+def test_r37_a_never_filled_or_silent_day_is_no_proof_of_a_carry(postgres, tmp_path, monkeypatch, change):
+    events, path, listed = _r36_retired_case(tmp_path, True, **change)
+    _assert_refused_then_recovered(
+        postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+@pytest.mark.parametrize("idle", [True, False])
+@pytest.mark.parametrize("source_kind", ["retained", "none"])
+def test_r37_a_start_without_inventory_keeps_the_stored_policy(
+    postgres, tmp_path, monkeypatch, idle, source_kind,
+):
+    events, path, listed = _r36_retired_case(tmp_path, idle)
+    source = postgres(listed) if source_kind == "retained" else MagicMock(
+        pool_risk_ladder_events=MagicMock(return_value=None))
+    _upgrade(path, events, source, None, None)
+    _assert_refused_then_recovered(
+        postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+@pytest.mark.parametrize("early", ["04:00", "05:31"])
+@pytest.mark.parametrize("idle", [True, False])
+def test_r37_an_earlier_equal_amount_cannot_form_the_close(postgres, tmp_path, monkeypatch, idle, early):
+    events = snap._hosted_shaped_history(0, idle, fill_count=1)
+    for event in events:
+        event["metadata"]["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+    close = next(e for e in events if e["created_at"].startswith("2026-12-23"))
+    added = []
+    for at, step in ((early, -1), ("07:00", 1)):
+        event = copy.deepcopy(close)
+        event.update(event_id=f"loss-{step}", created_at=f"2026-12-23T{at}:00Z")
+        if idle:
+            event["metadata"]["account_facts"]["ledger_revision"] += step
+            event["metadata"]["account_facts"].update(cash=93500.0, realized_pnl=-6500.0)
+        else:
+            event["metrics"].update(portfolio_value=93500.0, cash=92500.0, pnl=-6500.0)
+        added.append(event)
+    events = sorted(events + added, key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    listed = [e for e in events if e is not added[-1]]
+    _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed)
+
+
+def test_r37_a_late_stamped_valuation_counts_for_its_own_day(postgres, tmp_path, monkeypatch):
+    events = snap._hosted_shaped_history(0, False, fill_count=1)
+    for event in events:
+        event["metadata"]["risk_policy_facts"] = dict(events[-1]["metadata"]["risk_policy_facts"])
+    next(e for e in events if e["created_at"].startswith("2026-12-23"))["created_at"] = "2026-12-24T01:00:00Z"
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, events)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events)
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)
