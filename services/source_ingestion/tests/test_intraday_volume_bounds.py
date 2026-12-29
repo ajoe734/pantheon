@@ -4150,3 +4150,112 @@ def test_a_bundle_that_breaks_between_its_pages_is_passed_then_finished(tmp_path
     seen = [tick() for _ in range(12)]
     assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
     assert seen[-1][0] == "completed", seen
+
+
+_FRONT_RUN = "volume-components-20261222T100100Z"
+_TAIL_RUN = "volume-components-20261222T103500Z"
+
+
+def _publish_tail(host: Path) -> None:
+    """A components run after the later price run; status.json keeps naming the price run."""
+    bundle, config, reports = _collector_modules()
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+    bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id=_TAIL_RUN, items=_items(),
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:35:00Z")
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+
+def _publish_same_price_again(host: Path) -> None:
+    """The later run repeats the rows already delivered, so it brings no new price record."""
+    bundle, config, reports = _collector_modules()
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+    spider, transport, _ = reports.make_spider({})
+    fields = ["證券代號", "證券名稱", "成交股數", "開盤價", "最高價", "最低價", "收盤價"]
+    table = {"fields": fields, "data": [["2330", "台積電", "23,081,444", "2,145", "2,180", "2,135", "2,145"]]}
+    transport.register(spider.build_date_url(reports.DAY),
+                       json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
+    bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id=PRICE_RUN + "-later", items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
+        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z")
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+
+@pytest.mark.parametrize("publish", [_publish_price_again, _publish_same_price_again])
+@pytest.mark.parametrize("fault", ["manifest.json", "items.jsonl", "raw", "paused", "timeout"])
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("cadence", [0, 600, 1800])
+def test_the_price_cursor_reaches_a_proven_price_run_before_an_unproven_tail(
+        tmp_path, monkeypatch, cadence, max_records, fault, publish):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    publish(host)
+    _publish_tail(host)
+    if fault == "paused":
+        monkeypatch.setenv(ENV, "")
+    elif fault == "timeout":
+        class _TailTimesOut(LocalDirectoryBundleTransport):
+            def read(self, path, **kwargs):
+                if _TAIL_RUN in path:
+                    raise TimeoutError("tail read timed out")
+                return super().read(path, **kwargs)
+
+        monkeypatch.setattr(collector_bundle.CollectorBundleAdapter, "_transport",
+                            lambda _self: _TailTimesOut(host))
+    else:
+        _break_bundle(host, _TAIL_RUN, fault)
+
+    seen = [tick() for _ in range(5)]
+    reached = [s for s in seen if s[2] == PRICE_RUN + "-later"]
+    assert reached and reached[0][0] == "completed", seen
+    assert reached[0][3], seen  # degraded, whether or not the output cap let this pull reach the tail
+    assert not any(_TAIL_RUN in mark for _, _, mark, _ in seen), seen
+    assert not _stored(root), seen
+    assert seen[-1][0] == "failed", seen  # nothing moves any more and the tail is still unproven
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("fault", ["manifest.json", "items.jsonl", "raw"])
+@pytest.mark.parametrize("max_records", [1, 500])
+def test_a_repaired_bundle_is_recovered_once_while_the_tail_stays_unreadable(
+        tmp_path, monkeypatch, max_records, fault, restart):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=max_records)
+    _publish_price(host)
+    tick()
+    tick()
+    _publish_components(host, _items(), run_id=_FRONT_RUN)
+    repair = _break_bundle(host, _FRONT_RUN, fault)
+    _publish_price_again(host)
+    _publish_tail(host)
+    repair_tail = _break_bundle(host, _TAIL_RUN, fault)
+    seen = [tick() for _ in range(3)]
+    assert any(mark == PRICE_RUN + "-later" for _, _, mark, _ in seen), seen
+    assert not _stored(root), seen
+
+    repair()
+    if restart:
+        _restart()
+    seen = []
+    for _ in range(8):
+        seen.append(tick())
+        if restart:
+            _restart()  # also between the pages of the recovery
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen
+    if fault == "raw":
+        # Only a raw file of the tail is gone and every row it lists is now stored from the repaired
+        # copy, so it has nothing left to prove: the cursor may pass it, without a receipt for it.
+        assert all(mark in {PRICE_RUN + "-later", _TAIL_RUN} for _, _, mark, _ in seen), seen
+        assert not any(_TAIL_RUN in str(path) for d in _cache_dirs(root) for path in d.rglob("*boundary*")), seen
+    else:
+        assert all(mark == PRICE_RUN + "-later" for _, _, mark, _ in seen), seen
+        assert all(any("volume_components_unreadable" in r for r in reasons)
+                   for status, raw, _, reasons in seen if status == "completed" and not raw), seen
+
+    repair_tail()
+    seen = [tick() for _ in range(8)]
+    assert seen[-1][0] == "completed" and seen[-1][2] == _TAIL_RUN, seen
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen

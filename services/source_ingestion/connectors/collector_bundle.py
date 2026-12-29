@@ -4222,13 +4222,15 @@ class CollectorBundleAdapter:
         malformed_component_entries: Sequence[Mapping[str, Any]] = (),
         store_busy: int = 0,
     ) -> CollectorPullResult:
-        replay = False
-        if not pending and source_entries and self._owns_components():
-            # Only when nothing new waits: bundles refused for capacity, and components bundles at or
+        replays: list[tuple[datetime, str, Mapping[str, Any]]] = []
+        if (source_entries and self._owns_components()
+                and all(_is_component_run_id_candidate(_raw_run_id(e)) for _, _, e in pending)):
+            # Only when no price run waits: bundles refused for capacity, and components bundles at or
             # behind the cursor that were never stored and sealed. Those were consumed without rows,
             # interrupted before their acknowledgement, or registered late with their original time.
             deferred = self._deferred_components()
             wanted = deferred | self._unstored_components(source_entries, base_cursor)
+            wanted -= {k for _, k, _ in pending}
             waiting_entries = [
                 (k, e) for k, e in source_entries
                 if k in wanted
@@ -4239,9 +4241,16 @@ class CollectorBundleAdapter:
             with _COMPONENT_LOCK:
                 blocked = {k: (keys[k] not in _COMPONENT_PROVING, _COMPONENT_BLOCKED.get(keys[k], (0,))[0])
                            for k, _ in waiting_entries}
-            pending = sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
+            replays = sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
                               for k, e in waiting_entries), key=lambda t: (blocked[t[1]], t[1]))
-            replay = bool(pending)
+        replay_keys = {k for _, k, _ in replays}
+        replay = bool(replays) and not pending
+        # Replays that share a pull with waiting components never move the cursor.
+        behind = frozenset() if replay else frozenset(replay_keys)
+        if replays:
+            # A waiting bundle whose last read failed goes last: it must not use up the replays' time.
+            failed = [t for t in pending if self._turn(transport, t[2])[1]]
+            pending = [*(t for t in pending if t not in failed), *replays, *failed]
         # A component bundle's view holds only rows not stored yet, so it always resumes at its start.
         if partial_skip and any(key == base_cursor and _is_component_run_id_candidate(_raw_run_id(e))
                                 for key, e in source_entries):
@@ -4276,8 +4285,12 @@ class CollectorBundleAdapter:
         if deadline is None and self.read_budget_seconds is not None:
             deadline = time.monotonic() + max(self.read_budget_seconds, 0.0)
         for _, key, entry in pending:
-            if replay and hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
-                break  # the rest is read by later pulls
+            is_replay = key in replay_keys
+            if is_replay:
+                if hold.rereads >= VOLUME_COMPONENTS_MAX_REREADS:
+                    continue  # the rest is read by later pulls
+                if any(b.items and b.cursor not in replay_keys for b in verified):
+                    continue  # new rows go first
             if (verified or hold.rereads) and deadline is not None and time.monotonic() >= deadline:
                 # Budget spent between bundles: the rest stays pending behind the cursor.
                 unverified_pending = True
@@ -4295,10 +4308,11 @@ class CollectorBundleAdapter:
                 continue
             skip = partial_skip if key == base_cursor else 0
             claimed, admitted, reserved_bytes = set(hold.claimed), set(hold.admitted), hold.reserved_bytes  # returned if this bundle cannot be read
-            replayed_component = replay and is_component_entry
-            has_later_bundle = (not replay) and any(k > key for _, k, _ in pending)
-            isolate_component_errors = is_component_entry and (replay or has_later_bundle or bool(verified))
-            if not replay and is_component_entry and has_later_bundle and self._turn(transport, entry)[1]:
+            replayed_component = is_replay and is_component_entry
+            has_later_bundle = (not is_replay) and any(k > key for _, k, _ in pending)
+            # A bad bundle must not end a pull that still has something else to recover.
+            isolate_component_errors = is_component_entry and bool(replays or has_later_bundle or verified)
+            if not is_replay and is_component_entry and has_later_bundle and self._turn(transport, entry)[1]:
                 logger.error(
                     "volume components %s previously failed; isolating to advance later bundles",
                     raw_entry_run_id,
@@ -4427,7 +4441,7 @@ class CollectorBundleAdapter:
                     metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
                     component_key = self._component_key(transport, entry)
                     self._remember_component_rows(component_key, metadata_bundle)
-                    has_later_non_component = (not replay) and any(
+                    has_later_non_component = (not is_replay) and any(
                         k > key and not _is_component_run_id_candidate(_raw_run_id(e))
                         for _, k, e in pending
                     )
@@ -4435,11 +4449,11 @@ class CollectorBundleAdapter:
                         metadata_bundle,
                         hold,
                         transport=transport,
-                        replay=replay,
+                        replay=is_replay,
                         first_page_cap=remaining,
                         page_cap=total_cap,
                         deadline=deadline,
-                        defer_unavailable=(replay or has_later_non_component),
+                        defer_unavailable=(is_replay or has_later_non_component),
                         report_bundle=lambda entry=entry: self._verified_metadata(transport, entry),
                     )
                     if key in hold.refused:
@@ -4451,7 +4465,7 @@ class CollectorBundleAdapter:
                                 _COMPONENT_PROVING.popitem(last=False)
                         else:
                             _COMPONENT_PROVING.pop(component_key, None)
-                    if replay and key not in hold.unproven and (
+                    if is_replay and key not in hold.unproven and (
                             metadata_bundle is not None and not metadata_bundle.items):
                         self._send_back(component_key)
                     if metadata_bundle is None:
@@ -4465,7 +4479,7 @@ class CollectorBundleAdapter:
                         break
                     if metadata_bundle.status == "complete" and not metadata_bundle.items:
                         # Nothing left to store: consumed without rows, a verified no-new-data bundle.
-                        if not replay:
+                        if not is_replay:
                             verified.append(metadata_bundle)
                             acknowledged_only_keys.add(key)
                             window_stops[key] = 0
@@ -4538,10 +4552,10 @@ class CollectorBundleAdapter:
                     unreadable.add(key)
                     isolated_component_keys.add(key)
                     if deadline is not None and time.monotonic() >= deadline:
-                        if not replay:
+                        if not is_replay:
                             unverified_pending = True
                         break
-                    if not has_later_bundle and not replay:
+                    if not has_later_bundle and not is_replay:
                         unverified_pending = True
                     continue
                 # A later bundle cut by the shared deadline before any of its rows verified
@@ -4562,7 +4576,7 @@ class CollectorBundleAdapter:
                 hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes  # another copy of these rows may be readable
                 unreadable.add(key)
                 isolated_component_keys.add(key)
-                if not has_later_bundle and not replay:
+                if not has_later_bundle and not is_replay:
                     unverified_pending = True
                 continue
             if replayed_component and bundle.raw_bytes:
@@ -4617,10 +4631,10 @@ class CollectorBundleAdapter:
         while True:
             records, next_cursor, raw_plan = self._select_raw(
                 verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {},
-                stops=window_stops,
+                stops=window_stops, behind=behind,
             )
             cut = verified[-1] if verified and verified[-1].verified_through is not None else None
-            if cut is not None and len(records) == len(all_records):
+            if cut is not None and cut.cursor not in behind and len(records) == len(all_records):
                 # Everything verified is returned; resume exactly where the budget stopped.
                 next_cursor = f"{cut.cursor}{_PARTIAL_CURSOR_MARK}{cut.verified_through}"
             blocked_weeks = self._blocked_theme_weeks(
@@ -4681,7 +4695,17 @@ class CollectorBundleAdapter:
             sum(1 for r in plan.rows if not plan.is_acked(r))
             + sum(1 for r in plan.theme_rows if not plan.is_theme_acked(r))
         )
-        complete = not unverified_pending and (not verified or next_cursor == verified[-1].cursor) and max(total_cap - len(records), 0) >= pending_rows
+        ahead = [b for b in verified if b.cursor not in behind]
+        complete = not unverified_pending and (not ahead or next_cursor == ahead[-1].cursor) and max(total_cap - len(records), 0) >= pending_rows
+        # A replay the output cap cut short is not stored yet, although the cursor lies past it.
+        cut_replays: set[str] = set()
+        listed = 0
+        for b in verified:
+            listed += sum(1 for row in b.items[:window_stops.get(b.cursor, len(b.items))]
+                          if str(row["id"]).strip() not in b.rejected_ids)
+            if b.cursor in behind and (listed > len(records) or window_stops.get(b.cursor, 0) < len(b.items)):
+                cut_replays.add(b.cursor)
+        complete = complete and not cut_replays
         # Component bundles whose every admitted row is in this delivery or already stored.
         reached, reached_skip = _split_cursor(next_cursor)
         stored_bundles = [
@@ -4689,7 +4713,7 @@ class CollectorBundleAdapter:
             if b.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX) and b.status == "complete"
             and b.cursor not in (
                 hold.refused | hold.damaged | hold.damaged_run_caches
-                | isolated_component_keys | hold.symbol_list_blocked
+                | isolated_component_keys | hold.symbol_list_blocked | cut_replays
             )
             and reached is not None and b.cursor <= reached
             and not (b.cursor == reached and reached_skip)
@@ -4704,7 +4728,7 @@ class CollectorBundleAdapter:
         if replay:
             next_cursor = cursor  # a replay never moves the cursor backwards
         latest_key, latest_entry = max(source_entries, key=lambda pair: pair[0]) if source_entries else (None, None)
-        boundary = (verified[-1] if verified and verified[-1].cursor == latest_key
+        boundary = (ahead[-1] if ahead and ahead[-1].cursor == latest_key
                     and latest_key not in rejected_keys else None)
         # With the components left out, the cursor may already stand on one, past the newest price run.
         at_latest = cursor == latest_key or bool(store_busy and latest_key and str(base_cursor or "") >= latest_key)
@@ -4905,18 +4929,23 @@ class CollectorBundleAdapter:
                       else "collector_rejection_deadline_continuation" if unverified_pending
                       else "collector_rejection_output_cap_continuation")
             observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
-        elif (unverified_pending and not records and not derived_records and not feature_rejected and not paused
-                and any(_is_component_run_id_candidate(b.run_id) for b in verified)
-                and all(b.cursor in acknowledged_only_keys for b in verified)
-                and next_cursor == verified[-1].cursor != cursor
-                and (price_behind or not (symbol_list_degraded or hold.damaged_run_caches))):
-            # The read deadline cut the pull behind a verified prefix that stores nothing (refused for
-            # capacity, or already stored). Failing it would read the same prefix on every retry and
-            # never reach the bundles behind it. The cursor stops before the first unverified bundle.
-            # A damaged queue stays degraded; a passed bundle has no receipt, so it is still found.
-            no_new_data = True
-            observed = {**observed, "continuation_pending": True, "reasons": (
-                *observed["reasons"], "collector_volume_components_deadline_continuation")}
+        elif not records and not derived_records and not feature_rejected:
+            # A verified prefix that stores nothing (already stored, or refused for capacity) is
+            # committed up to the first bundle that is not proven, unreadable or paused. Failing it
+            # would read the same prefix on every retry, hold back the price cursor and never reach
+            # the replays behind it. Nothing unproven is passed or signed off, and a passed bundle
+            # without a receipt is still found. With no step forward the pull stays refused.
+            prefix = [b for b in ahead if b.status != "paused" or b.resolution]
+            if (prefix and (unverified_pending or not complete)
+                    and all(b.cursor in acknowledged_only_keys | rejected_keys for b in prefix)
+                    and all(_is_component_run_id_candidate(b.run_id) for b in ahead if b not in prefix)
+                    and next_cursor == prefix[-1].cursor != cursor
+                    and (price_behind or not (symbol_list_degraded or hold.damaged_run_caches))):
+                no_new_data = True
+                reason = ("collector_volume_components_deadline_continuation"
+                          if any(_is_component_run_id_candidate(b.run_id) for b in prefix)
+                          else "collector_verified_prefix_continuation")
+                observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
         if not records and not derived_records and not verified and source_entries and cursor and (
                 not partial_cursor or store_busy):
             # Revalidate the exact consumed boundary over the guarded transport. No raw
@@ -5009,7 +5038,7 @@ class CollectorBundleAdapter:
                     if not feature_rejected and latest_price is not None and reached is not None:
                         for bundle in verified:
                             if (bundle.cursor == latest_price and bundle.status == "complete"
-                                    and bundle.cursor != next_cursor and bundle.cursor not in identical_skipped_keys
+                                    and (bundle.cursor != next_cursor or not complete) and bundle.cursor not in identical_skipped_keys
                                     and (reached > bundle.cursor or not reached_skip)
                                     and self._raw_bundle_path(bundle).is_dir()):
                                 self._acknowledge_boundary(bundle)
@@ -5892,6 +5921,7 @@ class CollectorBundleAdapter:
         budget: int,
         skips: Mapping[str, int] | None = None,
         stops: Mapping[str, int] | None = None,
+        behind: frozenset[str] = frozenset(),
     ) -> tuple[list[SourceRecord], str | None, list[tuple[VerifiedBundle, Mapping[str, Any]]]]:
         skips = skips or {}
         stops = stops or {}
@@ -5911,6 +5941,8 @@ class CollectorBundleAdapter:
         for bundle in verified:
             if bundle.status == "paused" and not bundle.resolution:
                 break
+            if bundle.cursor in behind:
+                continue
             next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{len(bundle.items)}"
                            if bundle.unresolved_partial else bundle.cursor)
         records = list(all_records[:budget])
@@ -5944,8 +5976,9 @@ class CollectorBundleAdapter:
                     if offset > skip_b:
                         consumed_bundles.append(bundle)
                         running += take
-                        next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{offset}"
-                                       if offset < len(bundle.items) or bundle.unresolved_partial else bundle.cursor)
+                        if bundle.cursor not in behind:
+                            next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{offset}"
+                                           if offset < len(bundle.items) or bundle.unresolved_partial else bundle.cursor)
                     if offset < len(bundle.items):
                         break
                     continue
@@ -5953,13 +5986,15 @@ class CollectorBundleAdapter:
                 if running + n > kept:
                     take = kept - running
                     if take > 0:
-                        next_cursor = f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{skips.get(bundle.cursor, 0) + take}"
+                        if bundle.cursor not in behind:
+                            next_cursor = f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{skips.get(bundle.cursor, 0) + take}"
                         consumed_bundles.append(bundle)
                         running += take
                     break
                 running += n
-                next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{len(bundle.items)}"
-                               if bundle.unresolved_partial else bundle.cursor)
+                if bundle.cursor not in behind:
+                    next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{len(bundle.items)}"
+                                   if bundle.unresolved_partial else bundle.cursor)
                 consumed_bundles.append(bundle)
             keep_ids = {id(b) for b in consumed_bundles}
             raw_plan = [(b, x) for b, x in raw_plan if id(b) in keep_ids]
