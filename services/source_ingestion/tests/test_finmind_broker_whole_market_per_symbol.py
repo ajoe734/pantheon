@@ -697,3 +697,36 @@ def test_r11_broker_outer_and_inner_identity_must_agree(tmp_path, monkeypatch, k
     else:
         assert result["status"] != "complete" and result.get("partition_row_count", 0) == 0, result
         assert not probe["passed"], probe
+
+
+def _enveloped(rows, shape):
+    return {"data.results": {"data": {"results": rows}}, "results": {"results": rows},
+            "items": {"items": rows}}[shape]
+
+
+@pytest.mark.parametrize("shape", ["data.results", "results", "items"])
+def test_every_adapter_envelope_form_stores_the_symbol(tmp_path, shape):
+    class Enveloped(Fetcher):
+        def fetch_broker_report(self, symbol, day):
+            payload, meta = super().fetch_broker_report(symbol, day)
+            return ({"status": 200, **_enveloped(payload["data"], shape)} if symbol == "1101" else payload), meta
+
+    assert run(tmp_path, Enveloped(), {"1101", "2330"})["status"] == "complete"
+    store = dbs.keyed_dataset_store(tmp_path, "tw_broker_top")
+    assert "1101" in json.dumps(store.records(DAY))
+
+
+@pytest.mark.parametrize("payload,done", [
+    ({"data": {"results": []}}, True),
+    ({"items": []}, True),
+    ({"data": [], "results": [{"stock_id": "1101", "date": DAY}]}, False),
+    ({"data": [], "rows": [{"stock_id": "1101"}]}, False),
+])
+def test_only_a_truly_empty_envelope_is_an_attempted_symbol(tmp_path, payload, done):
+    class Empty(Fetcher):
+        def fetch_broker_report(self, symbol, day):
+            found, meta = super().fetch_broker_report(symbol, day)
+            return ({"status": 200, **payload} if symbol == "1101" else found), meta
+
+    result = run(tmp_path, Empty(), {"1101", "1102", "2330"})
+    assert result["symbols_pending"] == (0 if done else 1)

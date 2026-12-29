@@ -1124,7 +1124,8 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     sp=str(source_id or "").strip().split(":")
     hc=len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and bool(sp[2].strip() or sp[3].strip())
     if tb is True or kd=="stock_future_tombstone":
-        if hc or any(str(s.get(k) or "").strip() for s in(m,row) for k in("contract","contract_family","contract_month","contract_id")):return e("tombstone has contract evidence")
+        raw=any(_ssf_raw_rows(m,row,f"raw_{side}_row",side) for side in("market","margin")) or any(set(s["raw_row"])-{"market","margin"} for s in(m,row) if isinstance(s.get("raw_row"),dict))
+        if hc or raw or any(str(s.get(k) or "").strip() for s in(m,row) for k in("contract","contract_family","contract_month","contract_id")):return e("tombstone has contract evidence")
         for s in(m,row):
             if("snapshot_contracts" in s and not(isinstance(s["snapshot_contracts"],(list,tuple)) and not s["snapshot_contracts"])) or("snapshot_contract_underlyings" in s and not(isinstance(s["snapshot_contract_underlyings"],dict) and not s["snapshot_contract_underlyings"])):return e("tombstone non-empty contracts")
         return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
@@ -1149,6 +1150,12 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
 MULTI_SESSION_CHIP_DATASETS = frozenset({"taifex_options_chip"})
 
 
+def _ssf_raw_rows(meta, row, key, side):
+    """Every non-empty raw ``side`` row of a record: its own field and the ``raw_row`` wrapper, at both levels."""
+    wrapped = [x["raw_row"] for x in (meta, row) if isinstance(x.get("raw_row"), dict)]
+    return [x for x in (meta.get(key), row.get(key), *(w.get(side) for w in wrapped)) if isinstance(x, dict) and x]
+
+
 def _ssf_raw_rows_error(row, meta, day):
     """The raw rows of one contract record, read with the adapter's own column aliases."""
     from .connectors.taiwan_official import ssf_raw_row_identity
@@ -1158,7 +1165,7 @@ def _ssf_raw_rows_error(row, meta, day):
 
     contract, month, underlying = stated("contract"), stated("contract_month"), stated("underlying_code")
     for key, market in (("raw_market_row", True), ("raw_margin_row", False)):
-        raws = [x for x in (meta.get(key), row.get(key)) if isinstance(x, dict)]
+        raws = _ssf_raw_rows(meta, row, key, "market" if market else "margin")
         if not raws or not contract or not underlying:
             return f"record has no {key} for its contract and underlying"
         for raw in raws:
@@ -1209,7 +1216,7 @@ def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str |
     return None if ok else bad
 
 
-def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
+def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None, freshness=None):
     # What the run really stored: its own successful receipt, the keyed writer's proof and run/partition/date/count refs.
     from .daily_bars_store import KEYED_DATASETS
     from .market_data_storage import keyed_datasets_write_mode
@@ -1220,13 +1227,29 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     refs = found[-1].get("storage_refs") if found else None
     if not isinstance(refs, dict) or not refs:
         return e("receipt has no storage manifest")
-    refused = [r for r in refs.get("keyed_rejections") or () if not isinstance(r, dict) or r.get("dataset") == dataset]
-    if refused:
-        return e(f"keyed partition refused {refused!r}")
-    if found[-1].get("status") != "completed" or found[-1].get("typed_failure") is not None:
-        return e(f"receipt status={found[-1].get('status')!r} is not a successful run")
-    if refs.get("ingest_run_id") != run_id or found[-1].get("normalized_count") != count:
-        return e(f"manifest run={refs.get('ingest_run_id')!r} receipt count={found[-1].get('normalized_count')!r} != {count!r}")
+    # Every receipt of the run must agree: a later success does not erase a failure or a different count.
+    for receipt in found:
+        manifest = receipt.get("storage_refs") if isinstance(receipt.get("storage_refs"), dict) else {}
+        refused = [r for r in manifest.get("keyed_rejections") or ()
+                   if not isinstance(r, dict) or r.get("dataset") == dataset]
+        if refused:
+            return e(f"keyed partition refused {refused!r}")
+        if receipt.get("status") != "completed" or receipt.get("typed_failure") is not None:
+            return e(f"receipt status={receipt.get('status')!r} is not a successful run")
+        if not receipt.get("source_timestamp") or receipt.get("source_timestamp_status") != "valid":
+            return e(f"receipt source_timestamp={receipt.get('source_timestamp')!r} "
+                     f"status={receipt.get('source_timestamp_status')!r} is not valid provider time")
+        if manifest.get("ingest_run_id") != run_id or receipt.get("normalized_count") != count:
+            return e(f"manifest run={manifest.get('ingest_run_id')!r} receipt count="
+                     f"{receipt.get('normalized_count')!r} != {count!r}")
+    if freshness is not None:
+        state = freshness if isinstance(freshness, dict) else {}
+        latest = state.get("latest_receipt") if isinstance(state.get("latest_receipt"), dict) else {}
+        if state.get("source_timestamp_status") != "valid":
+            return e(f"freshness source_timestamp_status={state.get('source_timestamp_status')!r} != 'valid'")
+        if (latest.get("ingest_run_id") != run_id or latest.get("status") not in (None, "", "completed")
+                or latest.get("typed_failure") is not None):
+            return e(f"latest_receipt {latest.get('ingest_run_id')!r}/{latest.get('status')!r} is not this successful run")
     run = latest_run if isinstance(latest_run, dict) else {}
     if run.get("ingest_run_id") != run_id or run.get("normalized_count") != count or run.get("status") != "completed":
         return e(f"latest_run {run.get('ingest_run_id')!r}/{run.get('normalized_count')!r}/{run.get('status')!r} disagrees")
@@ -1241,10 +1264,19 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         # must be able to hold them (a shared partition may hold more).
         said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
         here = [r for r in said if r.get("partition") == day]
+        # Entries dropped by the receipt size bound carry only a status count: a dropped failure still counts, and a
+        # single-session dataset has no second partition to drop.
+        omitted = refs.get("keyed_receipts_omitted")
+        if omitted is not None and (
+                not isinstance(omitted, dict) or set(omitted) - {"written", "unchanged"}
+                or (omitted and dataset not in MULTI_SESSION_CHIP_DATASETS)):
+            return e(f"keyed receipts omitted {omitted!r} leave the write unproven")
         # One writer answer per partition: a repeated one contradicts the other, whatever it claims.
         if (not here or type(count) is not int or len({r.get("partition") for r in said}) != len(said)
                 or (dataset not in MULTI_SESSION_CHIP_DATASETS and len(here) != len(said))
-                or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id for r in said)
+                or any(r.get("status") not in ("written", "unchanged") or r.get("ingest_run_id") != run_id
+                       or type(r.get("generation")) is not int or r["generation"] < 1
+                       or not str(r.get("content_digest") or "").strip() for r in said)
                 or any(r.get("run_key_count") != count or type(r.get("stored_row_count")) is not int
                        or r["stored_row_count"] < count for r in here)):
             return e(f"keyed store does not prove {count} rows in partition {day}: {said!r}")
@@ -1497,6 +1529,7 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
                 "refusing to accept it as a first load"
             )
         out: dict[str, dict[str, Any]] = {}
+        unproven: set[str] = set()
         saw_connector = False
         for row in rows:
             if row.get("connector_id") != connector_id:
@@ -1507,9 +1540,22 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
             if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                 continue
             symbol = _anchor_symbol(connector_id, meta, nrow, session)
+            # A chain the readback refuses cannot date the next batch; the provider's own raw date still can.
+            day = session.isoformat()
+            if any(
+                margin_session_chain_error(x["session_chain"], connector_id, day)
+                for x in (meta, nrow) if x.get("session_chain") is not None
+            ) and _raw_session_error(nrow, meta, day):
+                unproven.add(symbol)
+                continue
             out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
             out[symbol].update(
                 {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
+            )
+        if unproven - set(out):
+            raise ChipSessionUndecidable(
+                f"{connector_id}: previous session {session.isoformat()} holds {len(unproven - set(out))} row(s) "
+                "with invalid session_chain evidence and no provider date"
             )
         if out:
             return out

@@ -291,6 +291,18 @@ def test_json_empty_data_body_is_a_no_data_day(tmp_path) -> None:
     assert result.empty_dates == ["2026-06-08"]
 
 
+@pytest.mark.parametrize("payload", [
+    {"date": "2026-06-05", "data": []},
+    {"data": [], "results": [{"stock_id": "1101"}]},
+    {"items": [{"stock_id": "1101"}]},
+])
+def test_json_body_with_another_date_or_rows_is_not_an_empty_day(tmp_path, payload) -> None:
+    body = json.dumps({"status": 200, **payload}).encode()
+    result = run_backfill(output_dir=tmp_path, start=date(2026, 6, 8), end=date(2026, 6, 8),
+                          fetcher=FakeFetcher(body=body), sleep=lambda s: None)
+    assert not result.empty_dates and not result.completed and "2026-06-08" in result.failed
+
+
 def test_json_manifest_body_is_rejected_not_loaded(tmp_path) -> None:
     body = json.dumps({"status": 200, "data": [{"url": "https://signed.example/x"}]}).encode()
     result = run_backfill(output_dir=tmp_path, start=date(2026, 6, 8), end=date(2026, 6, 8),

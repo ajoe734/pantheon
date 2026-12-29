@@ -3443,6 +3443,12 @@ def taifex_ssf_normalized_rows(
             )
         if scope and margin["underlying_code"] not in scope:
             continue
+        margin_month = ssf_raw_row_identity(margin["raw_margin_row"])["month"]
+        if margin_month and margin_month != month:
+            raise SourceEvidenceError(
+                f"taifex_ssf_contracts join mismatch for {code}: margin row states ContractMonth "
+                f"{margin_month!r}, market row {month!r}"
+            )
         normalized = {
             "dataset": TAIFEX_SSF_DATASET,
             "date": price_date,

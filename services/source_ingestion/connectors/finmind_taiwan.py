@@ -285,6 +285,37 @@ def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_
     return False
 
 
+def broker_payload_rows(payload: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
+    """Rows of one broker envelope in any supported form: ``()`` only when it holds none at all, ``None`` when
+    it cannot be read without dropping something (two filled containers, an unknown filled field, a non-row)."""
+    names = ("data", "results", "items")
+    found: list[Any] = []
+
+    def walk(envelope: Mapping[str, Any], top: bool) -> None:
+        for key, value in envelope.items():
+            if value is None or (isinstance(value, (list, Mapping)) and not value):
+                continue
+            if key not in names:
+                if isinstance(value, (list, Mapping)):
+                    found.append(None)
+            elif isinstance(value, list):
+                found.append(value)
+            elif not (top and key == "data" and isinstance(value, Mapping)):
+                found.append(None)
+            elif set(value) & set(names):
+                walk(value, False)
+            else:
+                found.append([value])
+
+    walk(payload, True)
+    if not found:
+        return ()
+    rows = found[0]
+    if len(found) > 1 or rows is None or any(not isinstance(row, Mapping) for row in rows):
+        return None
+    return tuple(rows)
+
+
 def validate_broker_row_identity(
     row: Mapping[str, Any],
     *,

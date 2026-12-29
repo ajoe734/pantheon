@@ -3,7 +3,7 @@
 import io
 import json
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +11,11 @@ import pytest
 
 from services.source_ingestion.active_universe import build_active_universe_job_fanout
 from services.source_ingestion.api_models import ActiveUniverseScheduleRequest
+from services.source_ingestion.chip_publication_schedule import (
+    ChipSessionUndecidable,
+    chip_ssf_scope_error,
+    stored_margin_session_lookup,
+)
 from services.source_ingestion.connectors import SourceEvidenceError, taiwan_official
 from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
 from services.source_ingestion.daily_bars_store import keyed_dataset_store
@@ -378,3 +383,60 @@ def test_taifex_publication_boundary_and_source_partition(tmp_path, monkeypatch,
     assert expected.isoformat() == session
     call = scheduled(provider, provider.dataset, [{"Date": session}])
     write_and_check(tmp_path, call, session, 1)
+
+
+@pytest.mark.parametrize("month", ["202603", "202701"])
+def test_ssf_margin_row_stating_one_month_refuses_the_other_months(month):
+    call = ssf_call(2, 5000)
+    call["fetch"]["request"]["payload"]["SingleStockFuturesMargining"][1]["ContractMonth"] = month
+    with pytest.raises(SourceEvidenceError, match="ContractMonth"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("raw_margin_row", {"Contract": "AAF", "UnderlyingSecurityCode": "2000"}),
+    ("raw_market_row", {"Contract": "AAF"}),
+    ("raw_row", {"margin": {"Contract": "AAF"}, "market": {}}),
+    ("raw_row", {"Contract": "AAF"}),
+])
+def test_ssf_empty_set_refuses_raw_contract_evidence(key, value):
+    call = ssf_call(1, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["SingleStockFuturesMargining"] = []
+    payload["DailyMarketReportFut"] += [{**payload["DailyMarketReportFut"][0], "Contract": "ABF"}]
+    payload["stockLists"]["AB"] = {"unit": 2000, "underlying_code": "9999"}
+    payload["SingleStockFuturesMargining"] = [{"Contract": "ABF", "UnderlyingSecurityCode": "9999", "Date": DELAYED}]
+    payload["DailyMarketReportFut"] = [r for r in payload["DailyMarketReportFut"] if r["Contract"] == "ABF"]
+    record, = execute_provider_owned_adapter(**call)
+    meta = json.loads(json.dumps(dict(record.metadata)))
+    receipt = {"ingest_run_id": "r", "status": "completed", "normalized_count": 1}
+
+    def error():
+        return chip_ssf_scope_error(meta, ["2000"], receipt, {"source_ingest_run_id": "r"}, meta["date"], record.source_id)
+
+    assert error() is None
+    for holder in (meta, meta["normalized_row"]):
+        saved = holder.get(key)
+        holder[key] = value
+        assert "tombstone has contract evidence" in error()
+        holder.pop(key) if saved is None else holder.update({key: saved})
+
+
+@pytest.mark.parametrize("raw,refused", [
+    ({}, True),
+    ({"payload_raw_dates": {"Date": "1151223"}}, False),
+])
+def test_invalid_stored_chain_cannot_anchor_the_next_margin_session(tmp_path, raw, refused):
+    cid = "tw-official-twse-margin-balances"
+    chain = {"connector_id": cid, "session": "2026-12-23", "status": "gap_bridged",
+             "matched_count": 1, "mismatched_count": 0}
+    row = {"symbol": "2330", "date": "2026-12-23", "margin_balance": 1, "session_chain": chain, **raw}
+    part = tmp_path / "normalized/tw_margin_short_balance/date=2026-12-23"
+    part.mkdir(parents=True)
+    (part / "run.jsonl").write_text(json.dumps({"connector_id": cid, "metadata": {"normalized_row": row}}) + "\n")
+    lookup = stored_margin_session_lookup(tmp_path)
+    if refused:
+        with pytest.raises(ChipSessionUndecidable, match="invalid session_chain"):
+            lookup(cid, date(2026, 12, 23))
+    else:
+        assert lookup(cid, date(2026, 12, 23))["2330"]["margin_balance"] == 1

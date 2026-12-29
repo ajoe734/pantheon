@@ -57,6 +57,7 @@ from .connectors.finmind_taiwan import (
     _bare_tw_symbol,
     parse_strict_finmind_broker_date,
     broker_envelope_conflicts,
+    broker_payload_rows,
     validate_broker_row_identity,
     _quota_pause_until,
     FinMindTaiwanBrokerDailyReportAdapter,
@@ -479,7 +480,7 @@ def run_backfill(
                 # Non-parquet body: JSON application error/quota/credential raises;
                 # an empty-data response is a no-data day; anything else is unexpected.
                 payload, _ = fetcher.parse_json_payload(raw, dict(meta))
-                if payload.get("data"):
+                if broker_payload_rows(payload) != () or broker_envelope_conflicts(payload, trade_date=day_s):
                     raise FinMindFetchError("unexpected non-parquet storage_objects body")
                 agg = []
         except FinMindCredentialError as exc:
@@ -915,7 +916,7 @@ def _run_whole_market_storage_objects(
         receipt["download_bytes"] = len(raw)
         if raw[:4] != PARQUET_MAGIC:
             payload, _ = fetcher.parse_json_payload(raw, dict(meta))
-            if payload.get("data"):
+            if broker_payload_rows(payload) != () or broker_envelope_conflicts(payload, trade_date=trade_date):
                 raise FinMindFetchError("unexpected non-parquet storage_objects body")
             return finish("no_data", "provider returned no whole-day file for the session")
         agg = aggregate_branch_rows(raw, expected_trade_date=trade_date)
@@ -1201,29 +1202,19 @@ def run_whole_market_session(
             stamp = now()
             next_request = monotonic() + receipt["min_interval_seconds"]
             pause_until = _quota_pause_until(meta, stamp.timestamp())
-            data_rows = payload.get("data") or []
+            data_rows = broker_payload_rows(payload)  # None: unreadable, so the symbol stays pending
             # Judged before the envelope is dropped; a conflicting one leaves the symbol pending.
             conflicting = broker_envelope_conflicts(payload, symbol=symbol, trade_date=trade_date)
-            if data_rows:
-                valid_batch = not conflicting and all(
-                    isinstance(r, Mapping)
-                    and validate_broker_row_identity(r, expected_symbol=symbol, expected_trade_date=trade_date) is not None
-                    for r in data_rows
+            rows = ()
+            if data_rows and not conflicting and all(
+                validate_broker_row_identity(r, expected_symbol=symbol, expected_trade_date=trade_date) is not None
+                for r in data_rows
+            ):
+                rows = report.top_rows_from_payload(
+                    data_rows, symbol=symbol, trade_date=trade_date, available_time=stamp.isoformat()
                 )
-                rows = (
-                    report.top_rows_from_payload(
-                        data_rows,
-                        symbol=symbol,
-                        trade_date=trade_date,
-                        available_time=stamp.isoformat(),
-                    )
-                    if valid_batch
-                    else ()
-                )
-            else:
-                rows = ()
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
-            if (not data_rows and not conflicting) or rows:
+            if (data_rows == () and not conflicting) or rows:
                 attempted.add(symbol)
             if not is_retry:
                 cursor["after_symbol"] = symbol

@@ -887,7 +887,7 @@ def _stub_state_with_ssf_evidence(state: dict) -> dict:
         refs = {r["ingest_run_id"]: r["storage_refs"] for r in derived if "storage_refs" in r}
         given = state.get(receipts_key) or derived
         counts = {r["ingest_run_id"]: r["normalized_count"] for r in derived}
-        state[receipts_key] = [{"status": "completed", "normalized_count": counts.get(r.get("ingest_run_id")), **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})} for r in given]
+        state[receipts_key] = [{**_RECEIPT_TIME, "status": "completed", "normalized_count": counts.get(r.get("ingest_run_id")), **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})} for r in given]
     return state
 
 
@@ -1379,7 +1379,12 @@ def _storage_refs(dataset: str, run_id: str, count, day: str) -> dict:
 
     return {"ingest_run_id": run_id, "raw_refs": [_ref("raw")], "normalized_refs": [_ref("normalized")],
             "keyed_receipts": [{"dataset": dataset, "ingest_run_id": run_id, "status": "written",
-                                "partition": day, "run_key_count": count, "stored_row_count": count}]}
+                                "partition": day, "run_key_count": count, "stored_row_count": count,
+                                "generation": 1, "content_digest": "sha256:fixture"}]}
+
+
+# Every persisted receipt states its provider time.
+_RECEIPT_TIME = {"source_timestamp": "2026-11-01T00:00:00Z", "source_timestamp_status": "valid"}
 
 
 def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
@@ -1434,7 +1439,8 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
         freshness = item.get("freshness") or {}
         latest = freshness.get("latest_receipt") or {}
         run_id, count = latest.get("ingest_run_id"), latest.get("normalized_count")
-        receipt = {"connector_id": item.get("connector_id"), "ingest_run_id": run_id, "normalized_count": count}
+        receipt = {**_RECEIPT_TIME, "connector_id": item.get("connector_id"), "ingest_run_id": run_id,
+                   "normalized_count": count}
         record = item.get("latest_source_record") or {}
         if item.get("connector_id") == "tw-taifex-futures-options-chip" and record.get("metadata"):
             record["metadata"], receipt["storage_refs"] = _ssf_evidence(record["metadata"], run_id, count)
@@ -1478,7 +1484,7 @@ def _with_run_evidence(readback: dict, receipts: dict) -> tuple[dict, dict]:
     readback, derived = _ssf_readback_evidence(readback)
     refs = {r["ingest_run_id"]: r["storage_refs"] for r in derived if "storage_refs" in r}
     return readback, {"receipts": [
-        {**r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})}
+        {**_RECEIPT_TIME, **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})}
         for r in receipts["receipts"]]}
 
 
@@ -1491,7 +1497,7 @@ def _finmind_batch_evidence(receipts: list[dict], records: list) -> list[dict]:
         days.setdefault(run_id, []).append(
             str(meta.get("trade_date") or str(record.get("source_id") or "::").split(":")[2])[:10])
     return [
-        {**r, "normalized_count": len(mine),
+        {**_RECEIPT_TIME, **r, "normalized_count": len(mine),
          "storage_refs": _storage_refs("tw_broker_top", r["ingest_run_id"], len(mine), max(mine))}
         if (mine := days.get(r.get("ingest_run_id"))) else r
         for r in receipts
@@ -1639,12 +1645,14 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
         "latest_source_record": {
             "source_id": f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0] else "finmind:test",
             "status": "normalized",
-            "provenance": {"source_ingest_run_id": "run-pf-1", "dataset": dataset, "trade_date": session},
+            "provenance": {"source_ingest_run_id": "run-pf-1", "dataset": dataset, "trade_date": session,
+                           **({"schema_hash": "tw_taifex_ssf_contracts.v1"} if profile == CHIP_PROFILES[0] else {})},
             "metadata": {"date": session, **ssf_meta},
         },
         "freshness": {
             "last_success_at": observed_at or f"{session}T11:00:00Z",
             "latest_receipt": {"ingest_run_id": "run-pf-1", "normalized_count": 2},
+            "source_timestamp_status": "valid",
         },
     }]}
 
@@ -8703,7 +8711,7 @@ def test_ssf_full_job_1225_0649_delayed_and_catchup_replay(tmp_path: Path, monke
                 "ingest_run_id": "run-ssf-1", "normalized_count": len(recs), "status": "completed"}
             stored_receipts = [{"connector_id": cid, "ingest_run_id": "run-ssf-1", "status": "completed",
                                 "typed_failure": None, "normalized_count": len(recs), "storage_refs": manifest.to_dict(),
-                                "finished_at": finished_iso}]
+                                **_RECEIPT_TIME, "finished_at": finished_iso}]
             pf2 = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb, receipts=stored_receipts,
                                         active_symbols="2330.TW")
             assert (pf2["status"], pf2["reason"], pf2["session_date"]) == (*second_pf, expected_req), (label, pf2)
@@ -10017,8 +10025,8 @@ def test_r7_preserved_keyed_partition_is_not_proof_of_this_run(tmp_path: Path, m
         manifest = MarketDataStorageWriter(tmp_path).write_run(
             result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)),
             connector=adapter.connector()).to_dict()
-        receipt = {"connector_id": cid, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
-                   "finished_at": "2026-12-25T00:27:00Z", "normalized_count": symbols, "storage_refs": manifest}
+        receipt = {**_RECEIPT_TIME, "connector_id": cid, "ingest_run_id": run_id, "status": "completed",
+                   "typed_failure": None, "finished_at": "2026-12-25T00:27:00Z", "normalized_count": symbols, "storage_refs": manifest}
         meta = {"ingest_job": {"run_date": "2026-12-24"}, "raw_row": {"Date": "1151224"}}
         latest_run = {"ingest_run_id": run_id, "normalized_count": symbols, "status": "completed"}
         return chip_receipt_storage_error(cid, ds, [receipt], run_id, date(2026, 12, 24), symbols, meta, latest_run)
@@ -10115,7 +10123,7 @@ def test_r6_ssf_success_and_skip_need_matching_storage_evidence(tmp_path: Path, 
         assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
 
 
-def _r8_store_and_replay(tmp_path: Path, call: dict, *, record_date: str, now: str, symbols: str, tamper=None):
+def _r8_store_and_replay(tmp_path: Path, call: dict, *, record_date: str, now: str, symbols: str, tamper=None, tamper_state=None):
     """Official adapter -> isolated writer -> real manifest -> terminal verifier -> second preflight."""
     from types import SimpleNamespace
 
@@ -10149,7 +10157,10 @@ def _r8_store_and_replay(tmp_path: Path, call: dict, *, record_date: str, now: s
                       "latest_receipt": {"ingest_run_id": run_id, "finished_at": finished, "normalized_count": count}},
         "latest_source_record": {"source_id": record.source_id, "status": "normalized", "metadata": meta,
                                  "provenance": provenance}}]}
-    for name, payload in (("receipts", {"receipts": [receipt]}), ("readback", readback), ("projection", {})):
+    receipts = [receipt]
+    if tamper_state is not None:
+        tamper_state(readback["connectors"][0], receipts)
+    for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {})):
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
     script = _deploy_script_text()
     body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
@@ -10160,7 +10171,7 @@ def _r8_store_and_replay(tmp_path: Path, call: dict, *, record_date: str, now: s
         fixed_now=finished)
     later = datetime.fromisoformat(now) if record_date == "2026-11-17" else datetime.fromisoformat("2026-12-26T08:25:00+08:00")
     snap = _preflight_snapshot(record_date, calendar_day=later.date().isoformat())
-    preflight = _run_preflight_script(False, later, snap, profile=(cid, ds), readback=readback, receipts=[receipt],
+    preflight = _run_preflight_script(False, later, snap, profile=(cid, ds), readback=readback, receipts=receipts,
                                       active_symbols=symbols)
     return proc, preflight, meta
 
@@ -10609,3 +10620,40 @@ def test_r11_outer_and_inner_taifex_dates_must_agree(target: str) -> None:
     nest("20261223")
     with pytest.raises(SourceEvidenceError):
         run()
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "schema_hash", "freshness_time", "receipt_time", "latest_failed", "earlier_failed", "no_generation",
+    "no_digest", "omitted_failure",
+])
+def test_r13_terminal_and_preflight_judge_stored_evidence_alike(tmp_path: Path, monkeypatch, fault: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    cid = "tw-taifex-tx-daily"
+
+    def tamper(connector: dict, receipts: list) -> None:
+        freshness, stored = connector["freshness"], receipts[0]["storage_refs"]
+        if fault == "schema_hash":
+            connector["latest_source_record"]["provenance"].pop("schema_hash")
+            connector["latest_source_record"]["metadata"].pop("schema_hash", None)
+        elif fault == "freshness_time":
+            freshness["source_timestamp_status"] = "invalid"
+        elif fault == "receipt_time":
+            receipts[0]["source_timestamp_status"] = "invalid"
+        elif fault == "latest_failed":
+            freshness["latest_receipt"]["status"] = "failed"
+        elif fault == "earlier_failed":
+            receipts.insert(0, {**receipts[0], "status": "failed"})
+        elif fault == "no_generation":
+            stored["keyed_receipts"][0].pop("generation")
+        elif fault == "no_digest":
+            stored["keyed_receipts"][0].pop("content_digest")
+        elif fault == "omitted_failure":
+            stored["keyed_receipts_omitted"] = {"preserved": 1}
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper_state=tamper)
+    accepted = fault == "none"
+    assert (proc.returncode == 0) is accepted, proc.stderr
+    assert (preflight["status"] == "skipped") is accepted, preflight
