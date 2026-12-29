@@ -3685,3 +3685,11 @@ def test_taifex_ssf_snapshot_is_stored_in_the_keyed_partition(tmp_path, monkeypa
     assert "keyed_rejections" not in manifest.to_dict() and writer.keyed_counters["rejected_no_key"] == 0
     stored = keyed_dataset_store(tmp_path, "taifex_ssf_contracts").read_manifest("2026-12-24")
     assert stored["row_count"] == rows and stored["bytes"] < 100_000, stored
+
+
+def test_r7_ssf_alias_conflict_ignores_column_case() -> None:
+    from services.source_ingestion.connectors import taiwan_official
+
+    with pytest.raises(SourceEvidenceError, match="conflicting Contract"):
+        taiwan_official._refuse_conflicting_aliases(
+            "DailyMarketReportFut", {"Contract": "AAF", "contract": "ZZF"}, taiwan_official._TAIFEX_SSF_COLUMN_ALIASES)

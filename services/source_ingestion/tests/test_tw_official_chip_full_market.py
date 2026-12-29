@@ -893,6 +893,39 @@ def test_thin_overlap_cannot_hide_rows_without_balances(tmp_path) -> None:
         fetch(following)
 
 
+@pytest.mark.parametrize("change", [
+    {"payload_raw_dates": {"Date": "1151222"}}, {"event_time": "2026-12-23T19:00:00Z"},
+    {"event_time": "2026-12-23invalid"}, {"symbol": ""},
+])
+def test_r7_broken_or_undated_looking_anchor_is_never_a_first_load(tmp_path, change) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    blank = {"date": ""} if "payload_raw_dates" in change else {}
+    write("2026-12-23", [{**r.metadata, **blank, **change, "normalized_row": {
+        **r.metadata["normalized_row"], **blank, **change}} for r in records])
+    with pytest.raises(SourceEvidenceError, match="conflict|without a symbol"):
+        fetch(payload)
+
+
+def test_r7_new_symbols_without_previous_balance_stay_in_the_denominator(tmp_path) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [records[0].metadata])
+    following = [{**payload[0], "融資前日餘額": payload[0]["融資今日餘額"], "融資今日餘額": "500"}]
+    following += [{"股票代號": f"{2000 + i}", "股票名稱": f"N{i}", "融資今日餘額": "7", "融券今日餘額": "1"}
+                  for i in range(9)]
+    with pytest.raises(SourceEvidenceError, match="uncomparable 9"):
+        fetch(following)
+
+
+@pytest.mark.parametrize("extra", [{"Code": "9999"}, {"MarginPurchaseBalancePreviousDay": "999999"},
+                                   {"code": "9999"}])
+def test_r7_conflicting_column_aliases_are_refused(tmp_path, extra) -> None:
+    _, _, fetch = _stored_1223(tmp_path, _balances(10, unchanged=0))
+    with pytest.raises(SourceEvidenceError, match="conflicting"):
+        fetch([{**row, **extra} for row in _balances(10, unchanged=0)])
+
+
 @pytest.mark.parametrize("mode", ["dual", "keyed_only"])
 def test_scheduled_replay_of_a_dateless_batch_is_refused_in_both_store_modes(tmp_path, monkeypatch, mode) -> None:
     monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)

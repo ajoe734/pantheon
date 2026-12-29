@@ -776,6 +776,15 @@ def _float(value: Any) -> float | None:
 _STRICT_TW_DATE_RE = re.compile(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))")
 _FULL_MARKET_SYMBOL_COLUMNS = ("股票代號", "SecuritiesCompanyCode", "Code", "證券代號", "symbol")
 
+# The identity and balance columns the full-market normalizers read, one group per field.
+_FULL_MARKET_COLUMN_ALIASES = (
+    _FULL_MARKET_SYMBOL_COLUMNS,
+    ("融資前日餘額", "MarginPurchaseBalancePreviousDay"),
+    ("融資今日餘額", "MarginPurchaseBalance"),
+    ("融券前日餘額", "ShortSaleBalancePreviousDay"),
+    ("融券今日餘額", "ShortSaleBalance"),
+)
+
 _CHIP_RAW_DATE_SQUASHED_KEYS = frozenset(
     {"date", "日期", "資料日期", "tradedate", "tradingdate", "publicationdate"}
 )
@@ -1770,6 +1779,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         if full_market:
             # A row naming no security cannot be counted or excluded by rule: refuse, never drop it silently.
             for raw in _rows_from_payload(payload):
+                _refuse_conflicting_aliases(f"{self.connector_id} {dataset}", raw, _FULL_MARKET_COLUMN_ALIASES)
                 if not _text(_first(raw, *_FULL_MARKET_SYMBOL_COLUMNS)):
                     raise SourceEvidenceError(
                         f"{self.connector_id} {dataset}: row has no security code: {sorted(map(str, raw))[:8]}"
@@ -3163,11 +3173,17 @@ _TAIFEX_SSF_COLUMN_ALIASES = (
 )
 
 
-def _refuse_conflicting_ssf_aliases(table: str, row: Mapping[str, Any]) -> None:
-    for aliases in _TAIFEX_SSF_COLUMN_ALIASES:
-        values = {_text(row[key]) for key in aliases if _text(row.get(key))}
+def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequence[Sequence[str]]) -> None:
+    """Refuse two different values for one field, matching column names the way ``_first`` does."""
+    for aliases in groups:
+        names = {_squash_key(alias) for alias in aliases}
+        values = set()
+        for key, value in row.items():
+            if _squash_key(str(key)) in names and _text(value):
+                number = _float(value)
+                values.add(_text(value).upper() if number is None else number)
         if len(values) > 1:
-            raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(values)!r}")
+            raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(map(str, values))!r}")
 
 
 def taifex_ssf_normalized_rows(
@@ -3212,7 +3228,7 @@ def taifex_ssf_normalized_rows(
         if table not in payload:
             continue
         for row in _ssf_payload_rows(table, payload.get(table), _TAIFEX_SSF_MARGIN_REQUIRED):
-            _refuse_conflicting_ssf_aliases(table, row)
+            _refuse_conflicting_aliases(table, row, _TAIFEX_SSF_COLUMN_ALIASES)
             margin_date = _extract_strict_chip_raw_date(row, connector_id=table, dataset=TAIFEX_SSF_DATASET)
             latest_margin_date = max(latest_margin_date, margin_date)
             code = _text(_first(row, "Contract", "契約代號"))
@@ -3267,7 +3283,7 @@ def taifex_ssf_normalized_rows(
         else _ssf_payload_rows("FinalSettlementPriceSSF", payload.get("FinalSettlementPriceSSF"), _TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED)
     )
     for row in final_settlement_rows:
-        _refuse_conflicting_ssf_aliases("FinalSettlementPriceSSF", row)
+        _refuse_conflicting_aliases("FinalSettlementPriceSSF", row, _TAIFEX_SSF_COLUMN_ALIASES)
         code = _text(_first(row, "Contract", "契約代號"))
         day = _roc_date_to_iso(_first(row, "TheFinalSettlementDay", "最後結算日"))
         if code and day and (code not in last_final or day > last_final[code]["day"]):
@@ -3289,7 +3305,7 @@ def taifex_ssf_normalized_rows(
     parsed_ssf_regular_rows = 0
     seen_ssf_keys: set[tuple[str, str]] = set()
     for row in market_rows:
-        _refuse_conflicting_ssf_aliases("DailyMarketReportFut", row)
+        _refuse_conflicting_aliases("DailyMarketReportFut", row, _TAIFEX_SSF_COLUMN_ALIASES)
         code = _text(_first(row, "Contract", "契約代號"))
         month = _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)"))
         session = _text(_first(row, "TradingSession", "交易時段"))

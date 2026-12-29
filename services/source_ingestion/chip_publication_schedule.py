@@ -1094,6 +1094,9 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     if er:return er
     obs,er=gl("snapshot_observed_underlyings",bs) if any("snapshot_observed_underlyings" in s for s in(m,row)) else(sc-emp,None)
     if er or obs!=sc-emp:return er or e(f"observed={sorted(obs)} != scope-empty")
+    if any("snapshot_underlyings" in s for s in(m,row)):
+        und,er=gl("snapshot_underlyings",bs)
+        if er or und!=sc:return er or e(f"snapshot_underlyings={sorted(und)} != scope={sorted(sc)}")
     cids,er=gl("snapshot_contract_ids",sl)
     if er:return er
     rcnt,er=gl("snapshot_record_count",lambda v:v if type(v) is int and v>=1 else None)
@@ -1135,21 +1138,22 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
 
 
 def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
-    # What the run really stored: its own receipt manifest (keyed refusals) and, for SSF, run/partition/date/count refs.
-    import os
+    # What the run really stored: its own successful receipt, the keyed writer's proof and run/partition/date/count refs.
+    from .daily_bars_store import KEYED_DATASETS
+    from .market_data_storage import keyed_datasets_write_mode
 
     ssf = connector_id == "tw-taifex-futures-options-chip"
     e = lambda msg: f"{connector_id} storage evidence for run {run_id!r}: {msg}"
     found = [r for r in receipts or () if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == connector_id]
     refs = found[-1].get("storage_refs") if found else None
     if not isinstance(refs, dict) or not refs:
-        return e("receipt has no storage manifest") if ssf else None
+        return e("receipt has no storage manifest")
     refused = [r for r in refs.get("keyed_rejections") or () if not isinstance(r, dict) or r.get("dataset") == dataset]
     if refused:
         return e(f"keyed partition refused {refused!r}")
-    if not ssf:
-        return None
-    if refs.get("ingest_run_id") != run_id or found[-1].get("normalized_count", count) != count:
+    if found[-1].get("status") != "completed" or found[-1].get("typed_failure") is not None:
+        return e(f"receipt status={found[-1].get('status')!r} is not a successful run")
+    if refs.get("ingest_run_id") != run_id or found[-1].get("normalized_count") != count:
         return e(f"manifest run={refs.get('ingest_run_id')!r} receipt count={found[-1].get('normalized_count')!r} != {count!r}")
     run = latest_run if isinstance(latest_run, dict) else {}
     if run.get("ingest_run_id") != run_id or run.get("normalized_count") != count or run.get("status") != "completed":
@@ -1159,28 +1163,43 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     if any(x.get("source_ingest_run_id") not in (None, run_id) for x in (meta, row)):
         return e("record names another source_ingest_run_id")
     day = str(session)[:10]
+    mode = keyed_datasets_write_mode()
+    if mode != "run_files" and dataset in KEYED_DATASETS:
+        # No refusal is not proof: the writer must say this run's rows are in this partition.
+        said = [r for r in refs.get("keyed_receipts") or () if isinstance(r, dict) and r.get("dataset") == dataset]
+        if not any(r.get("partition") == day and r.get("ingest_run_id") == run_id and r.get("status") in ("written", "unchanged")
+                   and r.get("run_key_count") == count for r in said) or any(r.get("status") not in ("written", "unchanged") for r in said):
+            return e(f"keyed store does not prove {count} rows in partition {day}: {said!r}")
     job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
     try:
+        if not ssf and "ingest_job" not in meta: job = {"run_date": day}  # only SSF rows always come from a fanout job
         if date.fromisoformat(str(job.get("run_date") or "")).isoformat() < day: raise ValueError("older")
     except ValueError:
         return e(f"ingest_job.run_date {job.get('run_date')!r} is missing or before session {day}")
-    if not (row.get("tombstone") or meta.get("tombstone")):
+    if ssf and not (row.get("tombstone") or meta.get("tombstone")):
         contract, month = str(row.get("contract") or meta.get("contract") or ""), str(row.get("contract_month") or meta.get("contract_month") or "")
         raws = [x for x in (meta.get("raw_market_row"), row.get("raw_market_row")) if isinstance(x, dict)]
         if not raws or not contract:
             return e("record has no raw market row for its contract")
-        for raw in raws + [x for x in (meta.get("raw_margin_row"), row.get("raw_margin_row")) if isinstance(x, dict)]:
+        underlying = str(row.get("underlying_code") or meta.get("underlying_code") or "").strip()
+        margins = [x for x in (meta.get("raw_margin_row"), row.get("raw_margin_row")) if isinstance(x, dict)]
+        for raw, market in [(x, True) for x in raws] + [(x, False) for x in margins]:
             names = {str(raw[k]).strip() for k in ("Contract", "契約代號") if raw.get(k)}
             months = {str(raw[k]).strip() for k in ("ContractMonth(Week)", "ContractMonth", "到期月份(週別)") if raw.get(k)}
             days = {"".join(c for c in str(raw[k]) if c.isdigit()) for k in ("Date", "日期") if raw.get(k)}
-            if names != {contract} or months - {month} or days - {day.replace("-", ""), f"{int(day[:4]) - 1911}{day[5:7]}{day[8:]}"}:
-                return e(f"raw row {sorted(names)} {sorted(months)} {sorted(days)} != {contract} {month} {day}")
-    if (os.environ.get("PANTHEON_KEYED_DATASETS_WRITE") or "dual").strip().lower() == "keyed_only":
-        return None  # the keyed store is the only store: a failed write fails the run, a refusal is checked above
+            codes = {str(raw[k]).strip() for k in ("UnderlyingSecurityCode", "標的證券代號") if raw.get(k)}
+            if (names != {contract} or (months != {month} if market else months - {month}) or (market and not days)
+                    or days - {day.replace("-", ""), f"{int(day[:4]) - 1911}{day[5:7]}{day[8:]}"} or (codes and codes != {underlying})):
+                return e(f"raw row {sorted(names)} {sorted(months)} {sorted(days)} {sorted(codes)} != {contract} {month} {day} {underlying}")
+    if mode == "keyed_only":
+        return None  # the keyed store is the only store and was proven above
     compact = "compact_schema" in refs
     if refs.get("unlisted_ref_count"):
         return e("manifest has unlisted refs")
-    for label, entries in (("raw", None), ("normalized", None), ("record raw", meta.get("raw_storage_refs"))):
+    checked = [("raw", None), ("normalized", None)]
+    if ssf or "raw_storage_refs" in meta:
+        checked.append(("record raw", meta.get("raw_storage_refs")))
+    for label, entries in checked:
         if label != "record raw":
             if compact:
                 entries = list((refs.get("stores") or {}).get(label) or ()) + list((refs.get("inline_refs") or {}).get(label) or ())
@@ -1190,7 +1209,8 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         for x in mine:
             uri = str(x.get("uri") or x.get("uri_pattern") or "").replace("{date}", day)
             dates = {x.get("first_date"), x.get("last_date")} if "uri_pattern" in x else {x.get("date")}
-            if dates != {day} or f"date={day}/" not in uri or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int:
+            tree = "normalized" if label == "normalized" else "raw"
+            if dates != {day} or f"/{dataset}/date={day}/" not in uri or f"/{tree}/" not in uri or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int:
                 return e(f"{label} ref is not this run's {day} partition: {x!r}")
             rows += x["row_count"]
         if not mine or rows != count:
@@ -1238,11 +1258,9 @@ def _margin_store_root() -> Path:
 
 
 def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> bool:
-    """True for a row dated ``session``, False for an undated legacy row; a contradicting date fails closed."""
+    """True for a row dated ``session``, False for an undated legacy row; a contradicting or broken date fails closed."""
     from .connectors.taiwan_official import _CHIP_RAW_DATE_SQUASHED_KEYS, _parse_strict_tw_date, _squash_key
 
-    if not any(str(v or "").strip() for v in (meta.get("date"), nrow.get("date"))):
-        return False
     keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate"}
     chain = nrow.get("session_chain")
     values = [chain.get("session")] if isinstance(chain, Mapping) else []
@@ -1250,13 +1268,37 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
                    meta.get("payload_raw_dates"), nrow.get("payload_raw_dates")):
         if isinstance(source, Mapping):
             values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
-    values += [str(source.get("event_time") or "")[:10] for source in (meta, nrow)]
+    values += [_taipei_day(source.get("event_time")) for source in (meta, nrow)]
     bad = sorted({str(v) for v in values if str(v or "").strip() and _parse_strict_tw_date(v) != session})
     if bad:
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"
         )
-    return True
+    # Rows stored before PR 7655 carry date ''; any other date they hold was checked above.
+    return any(str(v or "").strip() for v in (meta.get("date"), nrow.get("date")))
+
+
+def _taipei_day(value: Any) -> str:
+    """Taipei calendar day of a stored ``event_time``; text that is not a date or a timestamp is returned as is."""
+    text = str(value or "").strip()
+    if len(text) <= 10:
+        return text
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None or (parsed.hour, parsed.minute, parsed.second) == (0, 0, 0):
+        return parsed.date().isoformat()  # midnight stamps name the session itself (``<date>T00:00:00Z``)
+    return parsed.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+
+
+def _anchor_symbol(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> str:
+    symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+    if not symbol:
+        raise ChipSessionUndecidable(
+            f"{connector_id}: stored margin partition {session.isoformat()} holds a dated row without a symbol"
+        )
+    return symbol
 
 
 def _stored_margin_rows(root: str | Path | None, session: date) -> list[Mapping[str, Any]]:
@@ -1310,12 +1352,11 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
             nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
             if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                 continue
-            symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
-            if symbol:
-                out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
-                out[symbol].update(
-                    {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
-                )
+            symbol = _anchor_symbol(connector_id, meta, nrow, session)
+            out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
+            out[symbol].update(
+                {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
+            )
         if out:
             return out
         if saw_connector:
@@ -1350,10 +1391,8 @@ def stored_margin_earlier_session_lookup(
                 nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
                 if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                     continue
-                symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
-                if symbol:
-                    out[symbol] = {"margin_balance": nrow.get("margin_balance"),
-                                   "short_balance": nrow.get("short_balance")}
+                out[_anchor_symbol(connector_id, meta, nrow, session)] = {
+                    "margin_balance": nrow.get("margin_balance"), "short_balance": nrow.get("short_balance")}
             if out:
                 return session, out
         return None
@@ -1380,16 +1419,15 @@ def stored_margin_earlier_sessions_lookup(
                 nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
                 if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                     continue
-                symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
-                if symbol:
-                    entry: dict[str, Any] = {
-                        "margin_balance": nrow.get("margin_balance"),
-                        "short_balance": nrow.get("short_balance"),
-                    }
-                    if "margin_previous_balance" in nrow or "short_previous_balance" in nrow:
-                        entry["margin_previous_balance"] = nrow.get("margin_previous_balance")
-                        entry["short_previous_balance"] = nrow.get("short_previous_balance")
-                    out[symbol] = entry
+                symbol = _anchor_symbol(connector_id, meta, nrow, session)
+                entry: dict[str, Any] = {
+                    "margin_balance": nrow.get("margin_balance"),
+                    "short_balance": nrow.get("short_balance"),
+                }
+                if "margin_previous_balance" in nrow or "short_previous_balance" in nrow:
+                    entry["margin_previous_balance"] = nrow.get("margin_previous_balance")
+                    entry["short_previous_balance"] = nrow.get("short_previous_balance")
+                out[symbol] = entry
             if out:
                 found.append((session, out))
         return tuple(found)
@@ -1443,14 +1481,14 @@ MARGIN_CHAIN_MIN_OVERLAP_RATIO = 0.50
 
 
 def _refuse_thin_overlap(label: str, rows: Sequence[Mapping[str, Any]], stored: Mapping[str, Any]) -> int:
-    """Refuse a batch sharing too few symbols with ``stored``; return the outside rows carrying no balance at all."""
+    """Refuse a batch sharing too few symbols with ``stored``; return the outside rows carrying no previous balance."""
     symbols = [str(row.get("symbol") or "").strip().upper() for row in rows]
     shared = sum(1 for symbol in symbols if symbol in stored)
     if 0 < shared < MARGIN_CHAIN_MIN_OVERLAP_RATIO * min(len(rows), len(stored)):
         raise ChipSessionUndecidable(
             f"{label} shares only {shared} of {len(rows)} payload / {len(stored)} stored symbols; refusing to store"
         )
-    keys = ("margin_balance", "short_balance", "margin_previous_balance", "short_previous_balance")
+    keys = ("margin_previous_balance", "short_previous_balance")
     return sum(1 for symbol, row in zip(symbols, rows)
                if symbol not in stored and all(_numeric_balance(row.get(key)) is None for key in keys))
 
