@@ -1078,6 +1078,7 @@ def test_background_seed_read_resumes_across_rebuilt_clients(monkeypatch):
     import urllib.parse
     import urllib.request
     from services.control_plane.bff.source_management_client import SourceManagementClient
+    from services.control_plane.persona.persona_strategy_discovery import discover_for_demand
 
     # Only the requested cursor selects the page. A fresh client must not repeat the prefix.
     tokens = [None] + [f"opaque+/{i}=" for i in range(1, 100)]
@@ -1092,7 +1093,9 @@ def test_background_seed_read_resumes_across_rebuilt_clients(monkeypatch):
         assert query == {"fields": ["match"], "page_size": ["100"]} and timeout == 10.0
         assert req.get_header("X-tenant-id") == "tenant-dev"
         assert req.get_header("Authorization") == "Bearer " + credential
-        rows = [{"seed_id": str(i), "match": i == 9876} for i in range(page * 100, (page + 1) * 100)]
+        rows = [{"seed_id": str(i), "required_data": ["ohlcv"] if i == 9876 else ["news"],
+                 "market_scope": ["TWSE"], "asset_class": ["equity"], "metadata": {"strategy_family": "momentum"}}
+                for i in range(page * 100, (page + 1) * 100)]
         return io.BytesIO(json.dumps({
             "items": rows, "next_page_token": tokens[page + 1] if page < 99 else None,
         }).encode())
@@ -1116,4 +1119,142 @@ def test_background_seed_read_resumes_across_rebuilt_clients(monkeypatch):
     assert second.next_page_token is None and second.continuation == {}
     assert calls == list(range(100))
     assert [r["seed_id"] for r in first + second] == [str(i) for i in range(10000)]
-    assert [r["seed_id"] for r in first + second if r["match"]] == ["9876"]
+    persona = {"persona_id": "p1", "tenant_id": "tenant-dev", "strategy_family": "momentum",
+               "metadata": {"market_scope": ["TWSE"], "asset_classes": ["equity"], "data_availability_scope": ["ohlcv"]}}
+    demand = {"missing_datasets": ["ohlcv"]}
+    assert not discover_for_demand(persona, demand, strategy_seeds=first)["matches"]
+    matches = discover_for_demand(persona, demand, strategy_seeds=second)["matches"]
+    assert [m["matched_object_id"] for m in matches] == ["9876"]
+
+
+def test_background_seed_read_sparse_pages_tiny_limits_and_restart():
+    client, calls = _page_client([[], [{"seed_id": "late"}], []])
+    ticks = iter([0.0, 0.001])
+    sparse = client.read_match_pages(page_size=1, budget_seconds=0.0001, clock=lambda: next(ticks))
+    assert sparse == [] and sparse.partial and not sparse.exhausted
+    assert (sparse.pages, sparse.stop_reason, sparse.next_page_token) == (1, "time_budget", "t1")
+
+    for limit, reason in [({"max_pages": 0}, "page_cap"), ({"budget_seconds": 0}, "time_budget")]:
+        paused = client.read_match_pages(**sparse.continuation, **limit)
+        assert paused.pages == 0 and paused.partial and paused.resumed and not paused.exhausted
+        assert paused.stop_reason == reason and paused.continuation == sparse.continuation
+    assert calls == [(None, 10.0)]
+
+    middle = client.read_match_pages(**sparse.continuation, page_size=1, max_pages=1)
+    assert middle == [{"seed_id": "late"}] and middle.resumed and middle.partial and not middle.exhausted
+    assert (middle.pages, middle.stop_reason, middle.next_page_token) == (1, "page_cap", "t2")
+    tail = client.read_match_pages(**middle.continuation, page_size=1, max_pages=1)
+    assert tail == [] and tail.resumed and tail.partial and tail.exhausted
+    assert (tail.pages, tail.stop_reason, tail.continuation) == (1, "resumed_tail", {})
+    full = client.read_match_pages(**tail.continuation, page_size=1, max_pages=3)
+    assert full == middle and not full.resumed and not full.partial and full.exhausted
+    assert (full.pages, full.stop_reason, full.next_page_token) == (3, None, None)
+    assert [token for token, _ in calls] == [None, "t1", "t2", None, "t1", "t2"]
+
+
+def test_background_seed_read_binds_cursor_to_original_tenant(monkeypatch):
+    import io
+    import urllib.request
+    import pytest
+    from services.control_plane.bff.source_management_client import SourceManagementClient, SourceManagementClientError
+
+    calls = []
+
+    def owner(req, timeout):
+        calls.append(req.get_header("X-tenant-id"))
+        assert "page_token" not in req.full_url
+        return io.BytesIO(b'{"items":[],"next_page_token":"opaque"}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", owner)
+    client = SourceManagementClient(base_url="http://seed-owner.invalid", background_seed_read={"max_pages": 1})
+    with _seed_caller("tenant-a") as credential:
+        read = client.list_all()
+        assert credential not in repr(vars(read))
+        for cursor in (credential, "Bearer " + credential, " ", {"Authorization": credential}):
+            with pytest.raises(SourceManagementClientError) as denied:
+                client.read_match_pages(page_token=cursor, page_token_tenant_id="tenant-a")
+            assert denied.value.status_code == 422 and credential not in str(denied.value)
+
+    with _seed_caller("tenant-b"):
+        for kwargs in (read.continuation, {"page_token": read.next_page_token}):
+            with pytest.raises(SourceManagementClientError) as denied:
+                client.read_match_pages(**kwargs)
+            assert denied.value.error_code == "TENANT_MISMATCH"
+        fresh = client.list_all()
+        assert fresh.tenant_id == "tenant-b" and not fresh.resumed
+    assert calls == ["tenant-a", "tenant-b"]
+
+
+def test_background_seed_read_denied_expired_and_failed_pages_never_restart(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+    import pytest
+    from services.control_plane.bff.source_management_client import SourceManagementClient, SourceManagementClientError
+
+    def owner(req, timeout):
+        calls.append(req.full_url)
+        if "page_token" not in req.full_url:
+            return io.BytesIO(b'{"items":[{"seed_id":"a"}],"next_page_token":"next"}')
+        assert "page_token=next" in req.full_url
+        detail = req.get_header("Authorization") if status == 401 else "invalid_page_token"
+        body = io.BytesIO(json.dumps({"detail": detail}).encode())
+        raise urllib.error.HTTPError(req.full_url, status, "rejected", {}, body)
+
+    monkeypatch.setattr(urllib.request, "urlopen", owner)
+    with _seed_caller() as credential:
+        for status in (401, 403, 422, 503):
+            for resume in ({}, {"page_token": "next", "page_token_tenant_id": "tenant-dev"}):
+                calls = []
+                client = SourceManagementClient(base_url="http://seed-owner.invalid", background_seed_read=resume)
+                with pytest.raises(SourceManagementClientError) as failed:
+                    client.list_all()
+                assert failed.value.status_code == status and len(calls) == (1 if resume else 2)
+                assert credential not in repr(calls) and credential not in repr(failed.value.to_surface())
+                assert credential not in repr(failed.value.payload)
+                if status == 422:
+                    assert failed.value.error_code == "HTTP_422"
+
+
+def test_background_seed_read_rejects_broken_pages_and_stalled_cursors():
+    import pytest
+    from services.control_plane.bff.source_management_client import SourceManagementClientError
+
+    client, _ = _page_client([])
+    for page in (
+        {}, {"items": []}, {"items": None, "next_page_token": None},
+        {"items": [None], "next_page_token": None},
+        *({"items": [], "next_page_token": cursor} for cursor in ("", 123, "test-reader", "Bearer abc", "same")),
+    ):
+        client._seed_request = lambda *args, **kwargs: page
+        with pytest.raises(SourceManagementClientError) as failed:
+            client.read_match_pages(page_token="same", page_token_tenant_id="tenant-dev", max_pages=1)
+        assert failed.value.error_code == "INVALID_SEED_PAGE"
+
+
+def test_background_seed_read_keeps_interactive_request_and_auth_boundary(monkeypatch):
+    import io
+    import urllib.request
+    import pytest
+    from services.control_plane.bff.core.owner_reads import authorization
+    from services.control_plane.bff.source_management_client import SourceManagementClient, SourceManagementClientError
+
+    calls = []
+
+    def owner(req, timeout):
+        calls.append((req.full_url, timeout))
+        assert req.get_header("Authorization") == "Bearer " + credential
+        return io.BytesIO(b'{"items":[]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", owner)
+    client = SourceManagementClient(base_url="http://seed-owner.invalid", timeout_seconds=2.0, service_token="unused")
+    with _seed_caller() as credential:
+        assert type(client.list_all()) is list
+        mark = authorization.set(None)
+        try:
+            with pytest.raises(SourceManagementClientError) as denied:
+                client.read_match_pages()
+            assert denied.value.error_code == "AUTH_REQUIRED"
+        finally:
+            authorization.reset(mark)
+    assert calls == [("http://seed-owner.invalid/api/source-ingest/management/strategy-seeds", 2.0)]

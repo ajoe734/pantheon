@@ -424,10 +424,14 @@ class SourceManagementClient:
                 "Seed cursor requires its original tenant", status_code=403, error_code="TENANT_MISMATCH",
             )
 
+        caller_token = headers["Authorization"].removeprefix("Bearer ")
+
         def valid_cursor(value: Any) -> bool:
-            return (isinstance(value, str) and bool(value.strip())
-                    and not value.lower().startswith("bearer ")
-                    and value not in (headers["Authorization"].removeprefix("Bearer "), self._service_token))
+            return (
+                isinstance(value, str) and bool(value.strip())
+                and not value.lstrip().lower().startswith("bearer ")
+                and value.strip() not in (caller_token, self._service_token)
+            )
 
         if page_token is not None and not valid_cursor(page_token):
             raise SourceManagementClientError(
@@ -444,16 +448,26 @@ class SourceManagementClient:
                 read.stop_reason = "time_budget"
                 break
             seen.add(token)
-            resp = self._seed_request(
-                "GET", "/api/source-ingest/management/strategy-seeds",
-                params={"page_size": page_size, "page_token": token, "fields": "match"},
-                timeout_seconds=page_timeout_seconds,
-            )
+            try:
+                resp = self._seed_request(
+                    "GET", "/api/source-ingest/management/strategy-seeds",
+                    params={"page_size": page_size, "page_token": token, "fields": "match"},
+                    timeout_seconds=page_timeout_seconds,
+                )
+            except SourceManagementClientError as exc:
+                # The cycle records failures. Do not propagate a rejected request's echoed headers.
+                if caller_token in str(exc) or caller_token in str(exc.payload) or caller_token in exc.error_code:
+                    raise SourceManagementClientError(
+                        "Seed match page rejected", status_code=exc.status_code, error_code="SEED_PAGE_REJECTED",
+                    ) from None
+                raise
             items = resp.get("items")
             token = resp.get("next_page_token")
-            if (not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items)
-                    or "next_page_token" not in resp
-                    or (token is not None and (not valid_cursor(token) or token in seen))):
+            if (
+                not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items)
+                or "next_page_token" not in resp
+                or (token is not None and (not valid_cursor(token) or token in seen))
+            ):
                 raise SourceManagementClientError(
                     "Invalid seed match page", status_code=503, error_code="INVALID_SEED_PAGE",
                 )
