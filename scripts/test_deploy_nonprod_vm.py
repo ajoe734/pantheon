@@ -6830,6 +6830,13 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
         "normalized_count": 1310,
     }
 
+    # A real stored run always carries its storage manifest and latest_run.
+    from scripts.test_dev_tw_market_refresh import _storage_refs
+
+    twse_margin_receipt["storage_refs"] = _storage_refs("tw_margin_short_balance", twse_margin_run_id, 1310, "2026-11-18")
+    twse_margin_entry["freshness"]["latest_run"] = {
+        "ingest_run_id": twse_margin_run_id, "normalized_count": 1310, "status": "completed"}
+
     fm_run_id = "ingest-78b81ff0f04d"
     fm_bundle_id = "evbundle-ingest-78b81ff0f04d-12ab07c7cc5f"
     fm_records_by_id = {
