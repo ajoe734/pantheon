@@ -77,7 +77,10 @@ from .market_data_storage import (
     _slug,
 )
 from .requirement_state import LatestMarketSnapshotStore
-from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark
+from .scheduler import (
+    IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark,
+    release_collector_delivery,
+)
 from .source_health import (
     SourceHealth,
     SourceHealthStatus,
@@ -1403,12 +1406,20 @@ class IngestPipelineService:
         if connector_tenant:
             def tenant_stamped_fetch_batch(watermark: str | None) -> Any:
                 fetched = fetch_batch(watermark)
-                batch_records = fetched.records if isinstance(fetched, IngestBatch) else tuple(fetched)
-                stamped_records = tuple(stamp_source_record_tenant(r, connector_tenant) for r in batch_records)
-                if isinstance(fetched, IngestBatch):
-                    return replace(fetched, records=stamped_records, derived_records=tuple(
-                        stamp_source_record_tenant(r, connector_tenant) for r in fetched.derived_records))
-                return stamped_records
+                if not isinstance(fetched, IngestBatch):
+                    return tuple(stamp_source_record_tenant(r, connector_tenant) for r in fetched)
+                try:
+                    return replace(
+                        fetched,
+                        records=tuple(stamp_source_record_tenant(r, connector_tenant) for r in fetched.records),
+                        derived_records=tuple(
+                            stamp_source_record_tenant(r, connector_tenant) for r in fetched.derived_records
+                        ),
+                    )
+                except BaseException:
+                    # A failed fetch never reaches the scheduler's ownership boundary.
+                    release_collector_delivery(fetched.collector_delivery)
+                    raise
             effective_fetch_batch = tenant_stamped_fetch_batch
 
         result = self.scheduler.run_once(
@@ -1419,25 +1430,27 @@ class IngestPipelineService:
             frontier_id=frontier_id,
             defer_commit=True,
         )
-        result = self._empty_industry_list_failure(connector, result)
-        evidence_refs: dict[str, Any] = {
-            "source_ids": [],
-            "evidence_item_ids": [],
-            "evidence_bundle_id": None,
-            "knowledge_object_ids": [],
-            "storage_refs": {},
-        }
-        initial_receipt_status = "processing" if result.run.status.value == "completed" else result.run.status.value
-        persist_ingest_receipt(
-            self.store,
-            result,
-            evidence_refs,
-            status=initial_receipt_status,
-            future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
-        )
-        post_processing_stage = "audit"
+        pending_delivery = result.collector_delivery
+        post_processing_stage = "initial_receipt"
         watermark_updated = False
         try:
+            result = self._empty_industry_list_failure(connector, result)
+            evidence_refs: dict[str, Any] = {
+                "source_ids": [],
+                "evidence_item_ids": [],
+                "evidence_bundle_id": None,
+                "knowledge_object_ids": [],
+                "storage_refs": {},
+            }
+            initial_receipt_status = "processing" if result.run.status.value == "completed" else result.run.status.value
+            persist_ingest_receipt(
+                self.store,
+                result,
+                evidence_refs,
+                status=initial_receipt_status,
+                future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
+            )
+            post_processing_stage = "audit"
             self.runtime._append_audit_actions(result.audit_actions)
             post_processing_stage = "market_storage"
             storage_refs = self._persist_collector_market_storage(result)
@@ -1477,8 +1490,9 @@ class IngestPipelineService:
             )
             if result.run.status.value == "completed":
                 post_processing_stage = "delivery_acknowledgement"
-                if result.collector_delivery is not None:
-                    result.collector_delivery.acknowledge()
+                if pending_delivery is not None:
+                    pending_delivery.acknowledge()
+                    pending_delivery = None
                 post_processing_stage = "watermark"
                 if result.watermark is not None:
                     self.store.update_watermark(result.watermark)
@@ -1506,6 +1520,9 @@ class IngestPipelineService:
                         "status": "published",
                     }
         except Exception as exc:
+            if post_processing_stage == "initial_receipt":
+                # There is no processing receipt to mark failed yet.
+                raise
             if result.run.ingest_run_id in self._corporate_action_index_committed_runs:
                 # SQLite already committed this run's verified corporate actions.
                 # Preserve the committed Source receipt (corporate_action_index.status="pending"),
@@ -1540,6 +1557,7 @@ class IngestPipelineService:
             raise
         finally:
             self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
+            release_collector_delivery(pending_delivery)
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":
             self.store.clear_failure_repeat(connector.connector_id)
