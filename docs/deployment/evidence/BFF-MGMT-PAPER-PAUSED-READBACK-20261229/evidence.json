@@ -210,5 +210,19 @@
       "portfolio book contract, cross-page probe, management cockpit, ledger book": "247 passed, 4 subtests passed"
     },
     "limit": "Currency labels are bounded to 200 instrument rows per paper account in the runtime summary; a label already evicted cannot show a mix."
+  },
+  "dev_sync": {
+    "reason": "CI 52571786318 on caeee80780cd failed Service suites on the shared Taiwan refresh sweep timeout; fixed by #9506.",
+    "merge_commit": "a80844cecbb9f2868fb460c3230f662640900424",
+    "merged_dev": "296205e31f1133dfe8048d261037cd99e5ede5fa",
+    "conflicts": "none",
+    "source_change": "none; the diff against merged dev is this task's five files",
+    "split_loaded": "scripts/ci_test_inventory.py SWEEP_SPLITS splits scripts/test_dev_tw_market_refresh.py into 3 parts; the refresh sweep itself was not re-run locally",
+    "tests_at_merge": {
+      "persona league, trading pulse, ranking evidence composition": "319 passed",
+      "quarterly read latency, portfolio book contract, cross-page probe, ledger book, management cockpit": "283 passed, 4 subtests passed",
+      "test_ci_test_inventory.py + test_meetings_views.py": "110 passed",
+      "ci_test_inventory.py check, check_test_wall_clock.py check": "exit 0"
+    }
   }
 }
