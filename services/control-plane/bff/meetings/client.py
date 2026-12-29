@@ -2903,16 +2903,32 @@ def _inbox_owner_budget():
     # Both owners inherit this one absolute deadline. Parallel reads can use
     # the former two 40% phases together, leaving 20% for inbox projection.
     from services.control_plane.bff.governance.service import human_inbox_surface_timeout_seconds
-    allowance = human_inbox_surface_timeout_seconds() * 0.8
-    deadline = time.monotonic() + allowance
+    cap = human_inbox_surface_timeout_seconds()
+    started = time.monotonic()
+    deadline = started + cap * 0.8
+    # Split the remaining allowance between projection and snapshot/assembly.
+    projection_deadline = started + cap * 0.9
     parent_deadline = management_read_deadline.get()
     if parent_deadline is not None:
         deadline = min(deadline, parent_deadline)
+        projection_deadline = min(projection_deadline, parent_deadline)
     token = management_read_deadline.set(deadline)
     try:
-        yield
+        yield projection_deadline
     finally:
         management_read_deadline.reset(token)
+
+
+def _submit_inbox_work(executor, slots, work):
+    if not slots.acquire(blocking=False):
+        return None
+    try:
+        future = submit_owner_read(executor, work)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _: slots.release())
+    return future
 
 
 def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -2936,15 +2952,12 @@ def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, 
         if remaining_management_read_budget() <= 0:
             reads[name] = {"status": "unavailable", "reason": f"read_timeout:{name}"}
             continue
-        if not _INBOX_CONSULTATION_SLOTS.acquire(blocking=False):
+        future = _submit_inbox_work(
+            _INBOX_CONSULTATION_EXECUTOR, _INBOX_CONSULTATION_SLOTS, lambda name=name: read(name),
+        )
+        if future is None:
             reads[name] = {"status": "unavailable", "reason": f"owner_read_capacity_exhausted:{name}"}
             continue
-        try:
-            future = submit_owner_read(_INBOX_CONSULTATION_EXECUTOR, lambda name=name: read(name))
-        except BaseException:
-            _INBOX_CONSULTATION_SLOTS.release()
-            raise
-        future.add_done_callback(lambda _future, slots=_INBOX_CONSULTATION_SLOTS: slots.release())
         futures[name] = future
     if futures:
         done, _ = wait(futures.values(), timeout=remaining_management_read_budget())
@@ -2995,6 +3008,26 @@ def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, 
     }
 
 
+def _submit_inbox_consultation_projection(results, snapshot_at, deadline):
+    """Bound projection (including persona resolution) independently of Research."""
+    def project():
+        rows = project_human_inbox_meeting_items(
+            snapshot_at=snapshot_at,
+            meetings=(results.get("list_meetings") or {}).get("items") or [],
+            proposals=(results.get("list_proposals") or {}).get("items") or [],
+            catalogue=results.get("get_catalogue") or {},
+        )
+        if remaining_management_read_budget() <= 0:
+            raise TimeoutError("Consultation projection deadline exceeded")
+        return rows
+
+    token = management_read_deadline.set(deadline)
+    try:
+        return _submit_inbox_work(_INBOX_CONSULTATION_EXECUTOR, _INBOX_CONSULTATION_SLOTS, project)
+    finally:
+        management_read_deadline.reset(token)
+
+
 def read_human_inbox_meeting_items(
     snapshot_at: str,
     *,
@@ -3022,64 +3055,88 @@ def read_human_inbox_meeting_items(
     research_configured = bool(resolve_orchestrator_base_url())
     surfaces: Dict[str, Any] = {}
     items: List[Dict[str, Any]] = []
-    # A partial owner failure must not hide work from a different owner.
-    with _inbox_owner_budget():
-        def read_research() -> Dict[str, Any]:
+    projected = {}
+    research_read = threading.Event()
+    with _inbox_owner_budget() as projection_deadline:
+        def read_research():
             page = ResearchServiceClient().list_research_ticket_page(human_actionable=True, page_size=100)
             if remaining_management_read_budget() <= 0:
                 raise TimeoutError("Research owner read deadline exceeded")
-            return page
+            # Keep the admitted slot through projection. A ready page must not
+            # have to compete for capacity again after the other owner returns.
+            research_read.set()
+            rows = _human_input_ticket_items(
+                page, tenant_id=eff_tenant, snapshot_at=snapshot_at, identity=identity,
+            )
+            if time.monotonic() >= projection_deadline:
+                raise TimeoutError("Research projection deadline exceeded")
+            return rows, page["page_info"]
 
         research_future = None
         if not research_configured:
             surfaces["research"] = {"status": "unavailable", "reason": "research_owner_unconfigured"}
         elif remaining_management_read_budget() <= 0:
             surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
-        elif not _INBOX_RESEARCH_SLOTS.acquire(blocking=False):
-            surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
         else:
-            try:
-                research_future = submit_owner_read(_INBOX_RESEARCH_EXECUTOR, read_research)
-            except BaseException:
-                _INBOX_RESEARCH_SLOTS.release()
-                raise
-            research_future.add_done_callback(lambda _future, slots=_INBOX_RESEARCH_SLOTS: slots.release())
+            research_future = _submit_inbox_work(_INBOX_RESEARCH_EXECUTOR, _INBOX_RESEARCH_SLOTS, read_research)
+            if research_future is None:
+                surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
 
         results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
-        consultation_items = project_human_inbox_meeting_items(
-            snapshot_at=snapshot_at,
-            meetings=(results.get("list_meetings") or {}).get("items") or [],
-            proposals=(results.get("list_proposals") or {}).get("items") or [],
-            catalogue=results.get("get_catalogue") or {},
-        )
-        consultation_items, surfaces["consultation"] = _inbox_owner_last_good(
-            "consultation", eff_tenant, identity, consultation_items, surfaces["consultation"],
-        )
-        items.extend(consultation_items)
-        research_items = []
+        consultation_future = None
+        if results:
+            consultation_future = _submit_inbox_consultation_projection(results, snapshot_at, projection_deadline)
+            if consultation_future is None:
+                surfaces["consultation"].update(
+                    status="unavailable", reason="owner_read_capacity_exhausted:project_human_inbox_meeting_items",
+                )
+
         if research_future is not None:
             try:
                 done, _ = wait((research_future,), timeout=remaining_management_read_budget())
-                if research_future not in done:
-                    research_future.cancel()
+                if not done and not research_read.is_set():
                     raise TimeoutError("Research owner read deadline exceeded")
-                page = research_future.result()
-                research_items = _human_input_ticket_items(
-                    page, tenant_id=eff_tenant, snapshot_at=snapshot_at, identity=identity)
+                projected["research"], page_info = research_future.result(
+                    timeout=max(0.0, projection_deadline - time.monotonic()),
+                )
                 surfaces["research"] = {
-                    "status": "degraded" if page["page_info"].get("next_page_token") else "ok",
-                    "reason": "owner_page_has_more" if page["page_info"].get("next_page_token") else None,
-                    "page_info": page["page_info"],
+                    "status": "degraded" if page_info.get("next_page_token") else "ok",
+                    "reason": "owner_page_has_more" if page_info.get("next_page_token") else None,
+                    "page_info": page_info,
                     "href": "/api/v1/research/tickets?meeting_linked=true&human_actionable=true&page_size=100"}
             except ResearchCommandError as exc:
                 surfaces["research"] = {"status": "denied" if exc.status_code in (401, 403) else "unavailable",
                                         "reason": str(exc), "status_code": exc.status_code}
             except TimeoutError:
-                surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
-        research_items, surfaces["research"] = _inbox_owner_last_good(
-            "research", eff_tenant, identity, research_items, surfaces["research"],
+                research_future.cancel()
+                phase = "human_input_ticket_items" if research_read.is_set() else "list_research_ticket_page"
+                surfaces["research"] = {"status": "unavailable", "reason": f"read_timeout:{phase}"}
+            except Exception:
+                phase = "projection_error:human_input_ticket_items" if research_read.is_set() else "read_error:list_research_ticket_page"
+                surfaces["research"] = {"status": "unavailable", "reason": phase}
+
+        if consultation_future is not None:
+            try:
+                projected["consultation"] = consultation_future.result(
+                    timeout=max(0.0, projection_deadline - time.monotonic()),
+                )
+            except TimeoutError:
+                consultation_future.cancel()
+                surfaces["consultation"].update(
+                    status="unavailable", reason="read_timeout:project_human_inbox_meeting_items",
+                )
+            except Exception:
+                surfaces["consultation"].update(
+                    status="unavailable", reason="projection_error:project_human_inbox_meeting_items",
+                )
+
+    # Workers never publish snapshots. A late projection cannot overwrite a
+    # newer success, repopulate a denied scope or mutate the returned rows.
+    for owner in ("consultation", "research"):
+        rows, surfaces[owner] = _inbox_owner_last_good(
+            owner, eff_tenant, identity, projected.get(owner, []), surfaces[owner],
         )
-        items.extend(research_items)
+        items.extend(rows)
     return items, _inbox_meetings_surface(snapshot_at, surfaces)
 
 
