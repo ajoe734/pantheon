@@ -4431,3 +4431,212 @@ def test_an_unresolved_price_run_never_starves_the_components_before_it(
     seen = [tick() for _ in range(6)]
     assert any(status == "completed" and mark == later for status, _, mark, _ in seen), seen
     assert _stored(root) == _expected("2330") and len(_lines(root, "normalized")) == 4, seen
+
+
+# ---- only progress the schedule can save holds back a replay, and every held bundle gets a turn ----
+
+_PAUSED_AT = "2026-12-22T10:40:00Z"
+_PAUSED_RUN = "run-20261222T104000Z"
+
+
+def _publish_components_at(host: Path, items, second: str) -> str:
+    """A components bundle that finished at 10:35:``second``, between the price runs."""
+    bundle, config, reports = _collector_modules()
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+    run_id = f"volume-components-20261222T1035{second}Z"
+    at = f"2026-12-22T10:35:{second}Z"
+    bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id=run_id, items=items, started_at="2026-12-22T10:00:00Z", finished_at=at)
+    return run_id
+
+
+def _publish_unresolved_price(host: Path, blocker: str) -> None:
+    bundle, config, reports = _collector_modules()
+    if blocker == "nonempty":
+        _publish_price_again(host, status="partial", run_id=_PAUSED_RUN, at=_PAUSED_AT)
+        return
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+    status = "paused" if blocker == "paused" else "partial"
+    bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id=_PAUSED_RUN, items=[], status=status, started_at=_PAUSED_AT, finished_at=_PAUSED_AT,
+        **({"paused_reason": "robots"} if status == "paused" else {"reason": blocker}))
+    _host_status(host, status=status, last_run_id=_PAUSED_RUN, last_run_at=_PAUSED_AT)
+
+
+@pytest.mark.parametrize("blocker", ["paused", "no_data_for_date", "fetch_failed"])
+@pytest.mark.parametrize("prefix", ["unlisted", "stored"])
+@pytest.mark.parametrize("fault", ["broken", "broken_restart", "list_changed", "capacity"])
+@pytest.mark.parametrize("front_at,max_records", [("ahead_of_cursor", 1), ("behind_cursor", 500)])
+def test_a_prefix_without_rows_never_holds_back_what_lies_before_it(
+        tmp_path, monkeypatch, front_at, max_records, fault, prefix, blocker):
+    """The schedule cannot save a cursor on a rowless bundle before an unresolved price run."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=max_records)
+    others = [item for item in _items() if item.extra_fields["symbol"] == "0050"]
+    _publish_price(host)
+    tick()
+    tick()
+    if prefix == "stored":  # the later bundle republishes rows this store already holds
+        monkeypatch.setenv(ENV, "0050.TWSE")
+        _publish_components(host, others, run_id="volume-components-20261222T100000Z")
+        for _ in range(6):
+            tick()
+        assert _stored(root) == _expected("0050")
+        monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    before = _stored(root)
+    _publish_components(host, [item for item in _items() if item.extra_fields["symbol"] == "2330"], run_id=_FRONT_RUN)
+    repair = lambda: None  # noqa: E731
+    if fault.startswith("broken"):
+        repair = _break_bundle(host, _FRONT_RUN, "manifest.json")
+    elif fault == "list_changed":
+        monkeypatch.setenv(ENV, "9999.TWSE")
+    else:
+        limit = collector_bundle.VOLUME_COMPONENTS_MAX_BYTES
+        monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 0)
+        repair = lambda: monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", limit)  # noqa: E731
+    if front_at == "behind_cursor":
+        _publish_price_again(host)
+        for _ in range(4):
+            tick()
+    elif fault == "list_changed":
+        pytest.skip("an unlisted bundle is only behind the list change once the cursor passed it")
+    _publish_components_at(host, others, "00")
+    _publish_unresolved_price(host, blocker)
+    seen = [tick() for _ in range(3)]
+    assert _stored(root) == before, seen
+
+    repair()
+    if fault == "list_changed":
+        monkeypatch.setenv(ENV, "2330.TWSE")
+    if fault in {"broken_restart", "list_changed"}:
+        _restart()
+    seen = [tick() for _ in range(9)]
+    assert _stored(root) == sorted([*before, *_expected("2330")]), seen
+    written = len(_lines(root, "normalized"))
+    assert written == len(_stored(root)), seen
+    assert seen[-1][0] != "completed", seen
+    _publish_price_again(host, run_id=_PAUSED_RUN, at=_PAUSED_AT)
+    seen = [tick() for _ in range(6)]
+    assert any(status == "completed" and mark == _PAUSED_RUN for status, _, mark, _ in seen), seen
+    assert len(_lines(root, "normalized")) == written, seen
+
+
+def _held_world(tmp_path, monkeypatch, *, count: int, max_records: int, blocker: str):
+    """A broken bundle behind the cursor, ``count`` broken ones ahead of it and an unresolved price run."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=max_records)
+    items = [item for item in _items() if item.extra_fields["symbol"] == "2330"]
+    _publish_price(host)
+    tick()
+    tick()
+    _publish_components(host, items, run_id=_FRONT_RUN)
+    repair = _break_bundle(host, _FRONT_RUN, "manifest.json")
+    _publish_price_again(host)
+    for _ in range(4):
+        tick()
+    ahead = [_publish_components_at(host, items, f"{index:02d}") for index in range(count)]
+    for run_id in ahead:
+        _break_bundle(host, run_id, "manifest.json")
+    _publish_unresolved_price(host, blocker)
+    return host, root, tick, repair, ahead
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("max_records", [1, 500])
+@pytest.mark.parametrize("blocker", ["paused", "no_data_for_date", "nonempty"])
+@pytest.mark.parametrize("count", [1, 7, 8, 9, 17])
+def test_held_and_passed_bundles_share_the_reread_turns(
+        tmp_path, monkeypatch, count, blocker, max_records, restart):
+    _, root, tick, repair, _ = _held_world(
+        tmp_path, monkeypatch, count=count, max_records=max_records, blocker=blocker)
+    seen = [tick() for _ in range(2)]
+    assert not _stored(root), seen
+    repair()
+    if restart:
+        _restart()
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("slow_count", [1, 2])
+@pytest.mark.parametrize("behind_cursor", [True, False])
+def test_a_slow_bundle_does_not_keep_the_whole_read_budget(
+        tmp_path, monkeypatch, behind_cursor, slow_count, restart):
+    """Each slow manifest costs more than the budget; the repaired bundle still gets a pull."""
+    if behind_cursor:
+        _, root, tick, repair, slow = _held_world(
+            tmp_path, monkeypatch, count=slow_count, max_records=500, blocker="paused")
+    else:  # the other way round: the slow ones are behind the cursor, the repaired one waits ahead
+        host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=500)
+        items = [item for item in _items() if item.extra_fields["symbol"] == "2330"]
+        _publish_price(host)
+        tick()
+        tick()
+        slow = [f"volume-components-20261222T10010{index}Z" for index in range(slow_count)]
+        for run_id in slow:
+            _publish_components(host, items, run_id=run_id)
+            _break_bundle(host, run_id, "manifest.json")
+        _publish_price_again(host)
+        for _ in range(4):
+            tick()
+        waiting = _publish_components_at(host, items, "00")
+        repair = _break_bundle(host, waiting, "manifest.json")
+        _publish_unresolved_price(host, "paused")
+    clock = [0.0]
+    read = LocalDirectoryBundleTransport.read
+
+    def timed_read(self, path, *, max_bytes):
+        if path.endswith("manifest.json") and any(f"/{run_id}/" in path for run_id in slow):
+            clock[0] += 31.0
+            raise TimeoutError("slow manifest")
+        return read(self, path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(LocalDirectoryBundleTransport, "read", timed_read)
+    seen = [tick() for _ in range(3)]
+    assert not _stored(root), seen
+    repair()
+    if restart:
+        _restart()
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("slow_count", [1, 2, 9])
+def test_a_waiting_bundle_takes_turns_with_replays_without_a_price_run_ahead(
+        tmp_path, monkeypatch, slow_count, restart):
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=1800, max_records=500)
+    items = [item for item in _items() if item.extra_fields["symbol"] == "2330"]
+    _publish_price(host)
+    tick()
+    tick()
+    slow = [f"volume-components-20261222T10010{index}Z" for index in range(slow_count)]
+    for run_id in slow:
+        _publish_components(host, items, run_id=run_id)
+        _break_bundle(host, run_id, "manifest.json")
+    _publish_price_again(host)
+    for _ in range(4):
+        tick()
+    waiting = _publish_components_at(host, items, "00")
+    repair = _break_bundle(host, waiting, "manifest.json")
+    clock = [0.0]
+    read = LocalDirectoryBundleTransport.read
+
+    def timed_read(self, path, *, max_bytes):
+        if path.endswith("manifest.json") and any(f"/{run_id}/" in path for run_id in slow):
+            clock[0] += 31.0
+            raise TimeoutError("slow manifest")
+        return read(self, path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(LocalDirectoryBundleTransport, "read", timed_read)
+    seen = [tick() for _ in range(3)]
+    assert not _stored(root), seen
+    repair()
+    if restart:
+        _restart()
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == _expected("2330"), seen
+    assert len(_lines(root, "normalized")) == 4, seen
