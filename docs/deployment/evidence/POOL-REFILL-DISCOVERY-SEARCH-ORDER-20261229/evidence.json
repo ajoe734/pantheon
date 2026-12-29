@@ -1,0 +1,28 @@
+{
+  "task_id": "POOL-REFILL-DISCOVERY-SEARCH-ORDER-20261229",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "recorded_on": "2026-12-29",
+  "cause": "Both demand reconciles in PoolAutonomyCycle started the Research template search before record_discovery, so a fast worker picked a template without this cycle's match requests.",
+  "change": "The cycle's reconciles send search=false; after discovery is recorded it issues one ordinary reconcile that starts the search (also on a failed cycle). A reconcile without the flag behaves as before.",
+  "not_changed": "Template selection, gate, scoring, policy, deadlines, run and time budgets, approvals, cancellation, acceptance probes, schemas.",
+  "scope_of_claim": "Fixes the lost first-match priority. It does not claim the ordering explains the failed evaluations of 2026-12-28. No hosted writes and no hosted proof; hosted acceptance stays with the coordinator.",
+  "rollout": "Either service order is safe: an old Research ignores the flag (previous timing), an old persona never sends it.",
+  "writers": {
+    "manifest_sync_required": false,
+    "new_persistent_writes": false,
+    "note": "Existing research_demands.json and Research run/task/event records only, with unchanged record shape, caps and cleanup. Cadence is the existing daily persona cycle (cron 0 10 * * 1-5). At most one search trigger per eligible demand per cycle; previously two, so run records per cycle do not grow. No hosted sizes were measured."
+  },
+  "tests": {
+    "environment": "Python 3.12 venv of a sibling task worktree with PYTHONPATH set to this worktree; no pytest-xdist, run in sequential batches",
+    "code_head": "38e023518a (before merging dev)",
+    "pre_fix": "With the two product files at a1deff5972 the new immediate-worker cases select alpha101:#12 instead of qlib_alpha158:CORD10.",
+    "results": [
+      {"files": "services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/research/tests/{test_query_plan,test_persona_demand_routes_auth,test_regime_research_route}.py", "passed": 242},
+      {"files": "services/research/tests/test_template_demand_search.py (four batches)", "passed": 139},
+      {"files": "services/research/tests/{test_research_demand,test_template_match_receipts,test_persona_cycle_demand_integration}.py", "passed": 30},
+      {"files": "services/research/tests/test_candidate_registration.py", "passed": 4},
+      {"files": "services/research/tests/test_pool_evolution_integration.py", "passed": 9}
+    ]
+  }
+}
