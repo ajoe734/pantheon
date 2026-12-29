@@ -3,7 +3,7 @@
   "owner": "Claude",
   "reviewer": "Codex2",
   "problem_class": "same-task-wip-blocks-native-worktree-lease",
-  "baseline": "c4417f9d009af8ee1a2d5209b012df040d92524e",
+  "baseline": "75bd04a87d (origin/dev merged)",
   "scope": "Development tooling and tests only. Temporary Git repositories and state; no live workspace, service, queue or source task was touched.",
   "original_task": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 keeps its delivery and external acceptance. This repair does not replace either.",
   "resume_location": "prepare_worker_workspace -> _same_owner_reopen_wip_may_resume -> _exited_owner_resume_refusal, on the original card's next owned_in_progress_dispatch after this code is in the promoted Supervisor runtime.",
@@ -15,20 +15,20 @@
     "The lease binding check is shared with the scope-amendment proof instead of duplicated."
   ],
   "validation": {
-    "focused": "pytest -q -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::{LostLeaseWorkspaceRecoveryTests,LostLeaseWorktreeRecoveryEligibilityTests,CrossRepositoryWorkerWorkspaceTests}: 185 passed, 181 subtests passed, exit 0 (index lock and lost-lease recovery regressions included)",
-    "supervisor": ".orchestrator/test_supervisor.py: 517 passed, 1 failed, exit 1",
-    "shared_quota": ".orchestrator/test_shared_quota_config.py: 31 passed (before the digest change)",
-    "dev_plan": ".orchestrator/rewrite/test_dev_plan.py: 765 passed, 38 skipped (before the digest change)",
+    "focused": "pytest -q -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::{LostLeaseWorkspaceRecoveryTests,LostLeaseWorktreeRecoveryEligibilityTests,CrossRepositoryWorkerWorkspaceTests}: 193 passed, 181 subtests passed, exit 0 (index lock and lost-lease recovery regressions included)",
+    "supervisor": ".orchestrator/test_supervisor.py: 517 passed, 1 failed (known_failure), exit 1",
+    "shared_quota": "31 passed (first round, not rerun)",
+    "dev_plan": "765 passed, 38 skipped (first round, not rerun)",
     "known_failure": "RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart also fails on an untouched origin/dev copy inside this worker sandbox (OSError: read-only file system writing fake_worker_evidence.json). Same-head CI is the authority.",
-    "diff_budget": "exit 0: production +235/-30, test +140"
+    "diff_budget": "see handoff; computed on the final head"
   },
   "manifest_sync_required": true,
   "runtime_budget": {
     "writer": ".orchestrator/rewrite/worker_workspace.py::_preserve_owner_wip via _archive_dirty_worktree (reason owner_wip_resume_preserve)",
     "cadence": "Event-driven: only when an exited owner's dirty checkout is admitted for resume. No timer. Unchanged bytes on retry reuse the previous archive.",
     "count_at_hosted_scale": "0 hosted product files. Development host only, at most one archive directory per distinct WIP content per task.",
-    "size": "Same per-file limit as disposal archives (archive_max_file_bytes, default 20 MiB). This path has no total-size admission limit beyond the file limit times the number of dirty files.",
-    "growth_per_day": "0 bytes without an interrupted worker. Expected a few archives per day, each about the size of the WIP (typically under 10 MB); estimate, not measured.",
+    "size": "Per file archive_max_file_bytes (default 20 MiB) and per admission archive_max_total_bytes (default 1 GiB), checked before copying.",
+    "growth_per_day": "0 bytes without an interrupted worker. Unchanged WIP reuses an intact archive; a damaged one is rebuilt. Expected a few archives per day (typically under 10 MB each); estimate, not measured.",
     "cap": "Shared disposal pool: archive_retention_days and archive_max_total_gb, oldest first, entries younger than one hour kept.",
     "cleanup": "Existing sweep_host_storage -> host_storage.sweep_worktree_archives. A partial failed archive is deleted by _archive_dirty_worktree."
   },
@@ -46,6 +46,18 @@
   "limits": [
     "Source-level proof only. The running Supervisor is unchanged until the governed runtime promotion.",
     "The process check covers cwd, argv and open files of processes visible to the Supervisor user.",
-    "Test runs before the fixture pinned its archive root left a few small test archives in /tmp/pantheon-worker-worktree-archive; they fall under the existing sweep."
-  ]
+    "Test runs before the fixture pinned its archive root left a few small test archives in /tmp/pantheon-worker-worktree-archive; they fall under the existing sweep.",
+    "The snapshot is re-verified just before the lease is written; a writer starting after that instant is not detectable here.",
+    "core.fsmonitor results are trusted as git reports them."
+  ],
+  "review_round_2": {
+    "reviewed_head": "0fb60e14d610",
+    "fixes": [
+      "Lease branch must equal the checked-out branch. Any unreleased delivery lease of this task without an exited record for that run refuses; exit evidence is bound to the leasing run; wip_resume only proves never-launched when the event never had a run.",
+      "The live-process check also covers the linked worktree's private git directory. A safety refusal on an owner dispatch is terminal: no index repair, scratch cleanup or launch. 'Resume does not apply' still reaches the ordinary refresh.",
+      "Git redirect environment variables and assume-unchanged/skip-worktree entries refuse. Scope, branch, index, content, processes and git state form one snapshot, re-verified immediately before the lease is written.",
+      "Archive reuse and new archives pass the same integrity check as recovery quarantine and must equal current WIP; otherwise rebuild or refuse. WIP hashing is streamed and bounded by the per-file and total archive limits."
+    ],
+    "new_regressions": "8 tests in RecoveryCurrentbaseDeliveryTests; all 8 fail on the reviewed implementation"
+  }
 }
