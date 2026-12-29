@@ -1990,7 +1990,10 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
                         }
                     )
                 return {"total_count": len(workflows), "workflows": workflows}
-            if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined:
+            if (
+                f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined
+                or f"repos/{REPOSITORY}/actions/runs?" in joined
+            ):
                 if self.branch_ci_runs_query_error:
                     raise bridge.GitHubReviewBridgeError(self.branch_ci_runs_query_error)
                 return {"workflow_runs": list(self.branch_ci_runs)}
@@ -3218,6 +3221,153 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
         )
         self.assertEqual(truncated.status, "unknown")
         self.assertIsNone(truncated.fetched_runs)
+
+
+class PreDispatchConfirmationTests(unittest.TestCase):
+    """A POST needs the repository runs view to agree there is nothing to reuse.
+
+    Run ids, heads and branches are the historical #9497 / #9505 duplicates of
+    2026-12-29. The omitted or untitled first answers are offline
+    reproductions: what GitHub returned at the second dispatch was not kept.
+    """
+
+    WORKFLOW_ID = 278205246
+    SAMPLES = (
+        (
+            9497,
+            "d1751e2c0a7972204c9a3737a410a383937b9d13",
+            "task/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
+            52571193334,
+            "in_progress",
+        ),
+        (
+            9505,
+            "acd401edfe1f7a377b02edfce47d690cde0bb1c6",
+            "task/TEMPLATE-SEARCH-RUN-BUDGET-20261224-DEV-1",
+            52576555760,
+            "queued",
+        ),
+    )
+
+    def _run(self, sample=None, **overrides: Any) -> dict[str, Any]:
+        pr, head, branch, run_id, status = sample or self.SAMPLES[0]
+        return {
+            "id": run_id,
+            "workflow_id": self.WORKFLOW_ID,
+            "run_attempt": 1,
+            "event": "workflow_dispatch",
+            "head_sha": head,
+            "head_branch": branch,
+            "display_title": f"Branch CI Gate PR#{pr} {head}",
+            "status": status,
+            "conclusion": None,
+            "created_at": "2026-12-29T17:07:49Z",
+            "updated_at": "2026-12-29T17:20:00Z",
+            **overrides,
+        }
+
+    def _dispatch(
+        self,
+        *,
+        workflow_view: list[dict[str, Any]],
+        repository_view: Any,
+        sample=None,
+        recover: bool = True,
+    ) -> tuple[Any, int]:
+        pr, head, branch, _, _ = sample or self.SAMPLES[0]
+        workflow_id = self.WORKFLOW_ID
+        posts: list[Any] = []
+
+        class Runner:
+            def run_json(self, args, *, payload=None):
+                endpoint = " ".join(args)
+                if endpoint.endswith("/actions/workflows?per_page=100"):
+                    return {
+                        "workflows": [
+                            {"id": workflow_id, "name": "Branch CI Gate", "state": "active"}
+                        ]
+                    }
+                if endpoint.endswith("/dispatches --input -"):
+                    posts.append(payload)
+                    return None
+                if f"/actions/workflows/{workflow_id}/runs?" in endpoint:
+                    return {"workflow_runs": workflow_view}
+                assert f"/actions/runs?event=workflow_dispatch&head_sha={head}" in endpoint
+                if isinstance(repository_view, Exception):
+                    raise repository_view
+                if isinstance(repository_view, list):
+                    return {"workflow_runs": repository_view}
+                return repository_view
+
+        outcome = bridge.dispatch_branch_ci_if_needed(
+            Runner(),
+            repository=REPOSITORY,
+            binding={"pr": pr, "head_sha": head, "head_branch": branch, "base": "dev"},
+            recover=recover,
+        )
+        return outcome, len(posts)
+
+    def test_historical_duplicates_are_not_redispatched(self) -> None:
+        for sample in self.SAMPLES:
+            for state in ({}, {"status": "completed", "conclusion": "success"}):
+                live = self._run(sample, **state)
+                untitled = {**live, "display_title": "Branch CI Gate"}
+                for label, first in (("omitted", []), ("untitled", [untitled])):
+                    with self.subTest(pr=sample[0], first=label, state=state):
+                        outcome, posts = self._dispatch(
+                            sample=sample, workflow_view=first, repository_view=[live]
+                        )
+                        self.assertEqual(posts, 0)
+                        self.assertEqual(outcome.status, "dispatched")
+                        self.assertEqual(outcome.run_id, sample[3])
+
+    def test_unconfirmable_second_view_never_dispatches(self) -> None:
+        failed = self._run(status="completed", conclusion="failure")
+        rerun = {**failed, "run_attempt": 2, "status": "waiting_for_something_new"}
+        untitled = self._run(display_title="Branch CI Gate")
+        cases = {
+            "query_failed": ([], bridge.GitHubReviewBridgeError("HTTP 503")),
+            "malformed": ([], {}),
+            "truncated": ([], {"total_count": 2, "workflow_runs": [failed]}),
+            "untitled_in_both": ([untitled], [untitled]),
+            "failure_only_in_second_view": ([], [failed]),
+            "failure_missing_from_second_view": ([failed], []),
+            "newer_attempt_in_second_view": ([failed], [rerun]),
+        }
+        for label, (first, second) in cases.items():
+            with self.subTest(label):
+                outcome, posts = self._dispatch(workflow_view=first, repository_view=second)
+                self.assertEqual(posts, 0)
+                self.assertEqual(outcome.status, "unknown", outcome.detail)
+
+    def test_rerun_in_progress_in_second_view_is_not_redispatched(self) -> None:
+        failed = self._run(status="completed", conclusion="failure")
+        outcome, posts = self._dispatch(
+            workflow_view=[failed],
+            repository_view=[{**failed, "run_attempt": 2, "status": "in_progress", "conclusion": None}],
+        )
+        self.assertEqual((outcome.status, posts), ("dispatched", 0))
+
+    def test_first_dispatch_and_bounded_recovery_still_post_exactly_once(self) -> None:
+        pr, head, _, _, _ = self.SAMPLES[0]
+        failed = self._run(status="completed", conclusion="failure")
+        older_green = self._run(
+            id=1, status="completed", conclusion="success", updated_at="2026-12-29T17:10:00Z"
+        )
+        cases = {
+            "no_run": ([], []),
+            "other_pr": ([], [self._run(display_title=f"Branch CI Gate PR#1 {head}")]),
+            "other_head": ([], [self._run(head_sha="f" * 40, display_title=f"Branch CI Gate PR#{pr} {'f' * 40}")]),
+            "other_branch": ([], [self._run(head_branch="task/OTHER")]),
+            "other_workflow": ([], [self._run(workflow_id=1)]),
+            "manual_without_pr_number": ([], [self._run(display_title=f"Branch CI Gate {head}")]),
+            "known_failure": ([failed], [failed]),
+            "known_older_green_and_newer_failure": ([older_green, failed], [older_green, failed]),
+        }
+        for label, (first, second) in cases.items():
+            with self.subTest(label):
+                outcome, posts = self._dispatch(workflow_view=first, repository_view=second)
+                self.assertEqual((outcome.status, posts), ("dispatched_now", 1), outcome.detail)
 
 
 if __name__ == "__main__":

@@ -1895,47 +1895,11 @@ def _branch_ci_workflow_id(
     return str(candidates[0]["id"])
 
 
-def inspect_branch_ci_dispatch_state(
-    runner: JsonRunner,
-    *,
-    repository: str,
-    binding: Mapping[str, Any] | ReviewBinding,
-    now: float | None = None,
-    recent_min_interval_seconds: int = FULL_CI_DISPATCH_RECENT_MIN_INTERVAL_SECONDS,
-) -> FullCiDispatchState:
-    """Inspect whether full Branch CI Gate is already dispatched for ``(pr, head_sha)``.
+def _list_branch_ci_runs(
+    runner: JsonRunner, base_endpoint: str
+) -> tuple[list[Mapping[str, Any]], str]:
+    """Read every page of a runs listing: ``(runs, "")`` or ``([], problem)``."""
 
-    Distinguishes four states so callers never treat lookup failures or
-    unconfirmed run states as "no run":
-    - ``unsupported``: base != ``dev`` or repository has no active Branch CI Gate
-    - ``dispatched``: active run (regardless of age), succeeded run, or
-      confirmed terminal non-success run still inside the cooldown window
-    - ``unknown``: workflow inventory/runs query failed, returned malformed or
-      truncated JSON, or matched a run whose terminal state cannot be confirmed
-    - ``not_dispatched``: query succeeded completely and confirmed no matching
-      active, succeeded, recent-cooldown, or unconfirmed run
-    """
-
-    normalized = (
-        binding if isinstance(binding, ReviewBinding) else ReviewBinding.from_mapping(binding)
-    )
-    if normalized.base != "dev":
-        return FullCiDispatchState(
-            status=FULL_CI_STATUS_UNSUPPORTED,
-            detail=f"base {normalized.base!r} does not use dispatched full CI",
-        )
-    try:
-        workflow_id = _branch_ci_workflow_id(runner, repository=repository)
-    except Exception as exc:
-        return FullCiDispatchState(
-            status=FULL_CI_STATUS_UNKNOWN,
-            detail=f"Branch CI workflow lookup failed: {exc}",
-        )
-    if workflow_id is None:
-        return FullCiDispatchState(
-            status=FULL_CI_STATUS_UNSUPPORTED,
-            detail="repository has no active Branch CI Gate workflow",
-        )
     runs: list[Mapping[str, Any]] = []
     seen_run_ids: set[int] = set()
     reported_total_count: int | None = None
@@ -1943,36 +1907,20 @@ def inspect_branch_ci_dispatch_state(
     no_progress_truncated = False
     hit_page_cap_without_total = False
     for page in range(1, FULL_CI_RUNS_MAX_PAGES + 1):
-        endpoint = (
-            f"repos/{repository}/actions/workflows/{workflow_id}/runs"
-            f"?event=workflow_dispatch&head_sha={normalized.head_sha}"
-            f"&per_page={FULL_CI_RUNS_PER_PAGE}"
-        )
+        endpoint = base_endpoint
         if page >= 2:
-            endpoint += f"&page={page}"
+            endpoint = f"{base_endpoint}&page={page}"
         try:
             payload = runner.run_json(["gh", "api", endpoint])
         except Exception as exc:
-            return FullCiDispatchState(
-                status=FULL_CI_STATUS_UNKNOWN,
-                detail=f"Branch CI runs query failed (page {page}): {exc}",
-                workflow_id=workflow_id,
-            )
+            return [], f"Branch CI runs query failed (page {page}): {exc}"
         page_runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
         if not isinstance(page_runs, list):
-            return FullCiDispatchState(
-                status=FULL_CI_STATUS_UNKNOWN,
-                detail=f"Branch CI runs query returned malformed payload (page {page})",
-                workflow_id=workflow_id,
-            )
+            return [], f"Branch CI runs query returned malformed payload (page {page})"
         raw_total = payload.get("total_count")
         if raw_total is not None:
             if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
-                return FullCiDispatchState(
-                    status=FULL_CI_STATUS_UNKNOWN,
-                    detail=f"Branch CI runs query returned invalid total_count (page {page})",
-                    workflow_id=workflow_id,
-                )
+                return [], f"Branch CI runs query returned invalid total_count (page {page})"
             reported_total_count = (
                 max(reported_total_count, raw_total)
                 if reported_total_count is not None
@@ -2020,12 +1968,64 @@ def inspect_branch_ci_dispatch_state(
             if reported_total_count is not None
             else f"{len(runs)}+, page cap {FULL_CI_RUNS_MAX_PAGES}"
         )
+        return [], (
+            f"Branch CI runs query was truncated ({total_note} runs); "
+            "refusing to assume full CI state"
+        )
+    return runs, ""
+
+
+def inspect_branch_ci_dispatch_state(
+    runner: JsonRunner,
+    *,
+    repository: str,
+    binding: Mapping[str, Any] | ReviewBinding,
+    now: float | None = None,
+    recent_min_interval_seconds: int = FULL_CI_DISPATCH_RECENT_MIN_INTERVAL_SECONDS,
+) -> FullCiDispatchState:
+    """Inspect whether full Branch CI Gate is already dispatched for ``(pr, head_sha)``.
+
+    Distinguishes four states so callers never treat lookup failures or
+    unconfirmed run states as "no run":
+    - ``unsupported``: base != ``dev`` or repository has no active Branch CI Gate
+    - ``dispatched``: active run (regardless of age), succeeded run, or
+      confirmed terminal non-success run still inside the cooldown window
+    - ``unknown``: workflow inventory/runs query failed, returned malformed or
+      truncated JSON, or matched a run whose terminal state cannot be confirmed
+    - ``not_dispatched``: query succeeded completely and confirmed no matching
+      active, succeeded, recent-cooldown, or unconfirmed run
+    """
+
+    normalized = (
+        binding if isinstance(binding, ReviewBinding) else ReviewBinding.from_mapping(binding)
+    )
+    if normalized.base != "dev":
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNSUPPORTED,
+            detail=f"base {normalized.base!r} does not use dispatched full CI",
+        )
+    try:
+        workflow_id = _branch_ci_workflow_id(runner, repository=repository)
+    except Exception as exc:
         return FullCiDispatchState(
             status=FULL_CI_STATUS_UNKNOWN,
-            detail=(
-                f"Branch CI runs query was truncated ({total_note} runs); "
-                "refusing to assume full CI state"
-            ),
+            detail=f"Branch CI workflow lookup failed: {exc}",
+        )
+    if workflow_id is None:
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNSUPPORTED,
+            detail="repository has no active Branch CI Gate workflow",
+        )
+    runs, problem = _list_branch_ci_runs(
+        runner,
+        f"repos/{repository}/actions/workflows/{workflow_id}/runs"
+        f"?event=workflow_dispatch&head_sha={normalized.head_sha}"
+        f"&per_page={FULL_CI_RUNS_PER_PAGE}",
+    )
+    if problem:
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_UNKNOWN,
+            detail=problem,
             workflow_id=workflow_id,
         )
     runs_snapshot = tuple(runs)
@@ -2229,6 +2229,96 @@ def inspect_branch_ci_dispatch_state(
     )
 
 
+def _confirm_branch_ci_dispatch_absent(
+    runner: JsonRunner,
+    *,
+    repository: str,
+    binding: ReviewBinding,
+    state: FullCiDispatchState,
+) -> FullCiDispatchOutcome | None:
+    """Re-read this head from the repository runs view just before a POST.
+
+    One workflow-runs answer can omit a run, or list it before its PR title is
+    set. Returns None only when this second read-only view holds nothing that
+    ``state`` did not already account for, so the POST may proceed.
+    """
+
+    def unconfirmed(reason: str) -> FullCiDispatchOutcome:
+        return FullCiDispatchOutcome(
+            status="unknown",
+            dispatched=False,
+            detail=(
+                f"pre-dispatch confirmation for PR #{binding.pr} "
+                f"({binding.head_sha[:12]}): {reason}"
+            ),
+        )
+
+    listed, problem = _list_branch_ci_runs(
+        runner,
+        f"repos/{repository}/actions/runs"
+        f"?event=workflow_dispatch&head_sha={binding.head_sha}"
+        f"&per_page={FULL_CI_RUNS_PER_PAGE}",
+    )
+    if problem:
+        return unconfirmed(problem)
+
+    def matches(run: Mapping[str, Any]) -> bool:
+        return _workflow_run_matches_pr_head(
+            run,
+            pr_number=binding.pr,
+            head_sha=binding.head_sha,
+            head_branch=binding.head_branch,
+        )
+
+    def signature(run: Mapping[str, Any]) -> tuple[str, ...]:
+        return tuple(
+            str(run.get(key) or "")
+            for key in ("id", "run_attempt", "status", "conclusion")
+        )
+
+    accounted = {signature(run) for run in state.fetched_runs or () if matches(run)}
+    seen_ids: set[str] = set()
+    for run in listed:
+        if str(run.get("workflow_id") or state.workflow_id) != state.workflow_id:
+            continue
+        seen_ids.add(signature(run)[0])
+        status = str(run.get("status") or "").strip().lower()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        live_or_green = status in FULL_CI_DISPATCH_ACTIVE_STATUSES or (
+            status == "completed" and conclusion == "success"
+        )
+        if matches(run):
+            if signature(run) in accounted:
+                continue
+            raw_id = signature(run)[0]
+            if live_or_green:
+                return FullCiDispatchOutcome(
+                    status="dispatched",
+                    dispatched=True,
+                    detail=(
+                        f"full CI run {raw_id} for PR #{binding.pr} "
+                        f"({binding.head_sha[:12]}) is {conclusion or status} in the "
+                        "repository runs view; not dispatching again"
+                    ),
+                    run_id=int(raw_id) if raw_id.isdigit() else None,
+                )
+            return unconfirmed(f"run {raw_id} differs from the workflow runs view")
+        # A dispatched run is titled with its PR and/or head SHA. Neither yet
+        # means its identity is unknown, not that it belongs to someone else.
+        title = str(run.get("display_title") or run.get("name") or "")
+        if (
+            live_or_green
+            and str(run.get("event") or "workflow_dispatch") == "workflow_dispatch"
+            and str(run.get("head_sha") or binding.head_sha).lower() == binding.head_sha
+            and str(run.get("head_branch") or binding.head_branch) == binding.head_branch
+            and not re.search(r"\bPR#\d+\b|\b[0-9a-fA-F]{40}\b", title)
+        ):
+            return unconfirmed(f"run {signature(run)[0]} has no PR identity yet")
+    if any(signature_[0] not in seen_ids for signature_ in accounted):
+        return unconfirmed("a run of this head is missing from the repository runs view")
+    return None
+
+
 def dispatch_branch_ci_if_needed(
     runner: JsonRunner,
     *,
@@ -2280,6 +2370,11 @@ def dispatch_branch_ci_if_needed(
             dispatched=False,
             detail="missing Branch CI workflow id after dispatch-state check",
         )
+    held = _confirm_branch_ci_dispatch_absent(
+        runner, repository=repository, binding=normalized, state=state
+    )
+    if held is not None:
+        return held
     try:
         runner.run_json(
             [
