@@ -1000,3 +1000,122 @@ def test_r41_past_the_search_bound_an_unprovable_row_stays_incomplete(postgres, 
             postgres, tmp_path, monkeypatch, events, path, [e for e in events if e is not omitted])
     finally:
         prs._day_end_states.cache_clear()
+
+
+def _r42_beat(close, at, event_id, **metadata):
+    """A plain heartbeat of the close's binding and day."""
+    beat = _r38_again(close, at, event_id)
+    beat.update(event_type="heartbeat", metrics={},
+                metadata={"runtime_binding_id": close["binding_id"], **metadata})
+    beat.pop("pnl_as_of", None)
+    return beat
+
+
+def _r42_omitted_cases():
+    """Codex's #9452 @ff3c47b947 findings 1 and 2: ``(arrivals, omitted)``."""
+    def rank_two():
+        events, close = _r38_history(False)
+        again, four, late = (_r38_again(close, at, at) for at in ("06:15", "06:30", "07:00"))
+        _v4(four)
+        _no_limit(late)
+        at = events.index(close) + 1
+        return events[:at] + [again, late, four] + events[at:], late
+
+    def new_binding():
+        idle, _ = _r38_history(True)
+        events, _ = _r38_history(False)
+        switch = next(e for e in events if e["created_at"].startswith("2026-12-14"))
+        late = copy.deepcopy(switch)
+        late.update(event_id="no-limit", created_at="2026-12-14T07:00:00Z")
+        _no_limit(late)
+        beat = _r42_beat(switch, "05:31", "switch-beat",
+                         runtime_binding_effective_at="2026-12-14T01:00:00Z")
+        beat["created_at"] = "2026-12-14T05:31:00Z"
+        return ([e for e in idle if e["created_at"] < "2026-12-14"] + [beat, late, switch]
+                + [e for e in events if e["created_at"] >= "2026-12-15"], late)
+
+    return {"rank_two": rank_two, "new_binding": new_binding}
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", sorted(_r42_omitted_cases()))
+def test_r42_one_reachable_state_of_the_bound_account_explains_a_row(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    arrivals, omitted = _r42_omitted_cases()[case]()
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    listed = [e for e in events if e is not omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(listed), None, None)
+    _assert_refused_then_recovered(postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+def _r42_complete_cases():
+    """Findings 3 and 4: ``arrivals`` of a complete inventory."""
+    def carried_over(shape):
+        events, close = _r38_history(True)
+        prior = next(e for e in events if e["created_at"].startswith("2026-12-17"))
+        early = copy.deepcopy(prior)
+        early.update(event_id="early", created_at="2026-12-17T05:31:00Z")
+        early["metadata"]["account_facts"]["ledger_revision"] -= 1
+        if shape == "amount":
+            early["metadata"]["account_facts"].update(cash=93500.0, realized_pnl=-6500.0)
+        else:
+            _v4(early)
+        later = []
+        if shape == "policy_then_valued":
+            valued = next(e for e in _r38_history(False)[0] if e["created_at"].startswith("2026-12-18"))
+            later = [_r38_again(valued, "07:00", "valued")]
+        at = events.index(prior) + 1
+        events[at:at] = [early]
+        at = events.index(close)
+        events[at:at + 1] = [_r42_beat(close, "05:31", "beat"), close, *later]
+        return events
+
+    def witnesses(valued):
+        events, close = _r38_history(True)
+        state = _r38_again(close, "04:00", "pre-close")
+        _v4(state)
+        state["metadata"]["account_facts"]["ledger_revision"] -= 1
+        if valued:
+            close_at = next(e for e in _r38_history(False)[0] if e["created_at"].startswith("2026-12-18"))
+            last = _r38_again(close_at, "06:00", "valued")
+        else:
+            last = close
+        at = events.index(close)
+        events[at:at + 1] = [_r42_beat(close, "05:31", "beat-1"), state,
+                             _r42_beat(close, "05:45", "beat-2"), last]
+        return events
+
+    return {
+        "carried_policy": lambda: carried_over("policy"),
+        "carried_amount": lambda: carried_over("amount"),
+        "carried_policy_then_valued": lambda: carried_over("policy_then_valued"),
+        "two_witnesses_idle": lambda: witnesses(False),
+        "two_witnesses_valued": lambda: witnesses(True),
+    }
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", sorted(_r42_complete_cases()))
+def test_r42_a_complete_inventory_explains_what_earlier_arrivals_left(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    arrivals = _r42_complete_cases()[case]()
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(events), None, None)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[::-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)

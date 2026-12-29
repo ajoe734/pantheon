@@ -2199,7 +2199,8 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 _LEGACY_SEARCH_STEPS = 100000  # per day; past it only the in-order and reversed arrivals prove a row
 _LEGACY_SEARCH_KINDS = 64  # distinct writes of one day; more are not reordered
-_LEGACY_START = (None, -1, None, None, None, None, None, False)  # see _legacy_apply
+_LEGACY_STARTS = 32  # distinct states a day can start from; past it that day and later ones cannot refute
+_LEGACY_START = (None, -1, None, None, None, None, None, False, None)  # see _legacy_apply
 
 
 def _legacy_row_revisions(
@@ -2221,23 +2222,42 @@ def _legacy_row_revisions(
     before: dict[str, tuple[Any, ...]] = {}
     in_order: dict[str, int] = {}
     for day in sorted(by_day):
-        before[day] = (*state[:6], None, state[7])  # a new day starts a new row
+        before[day] = _next_day(state)
         state, revision = _legacy_run(before[day], by_day[day])
         if revision and _legacy_flat_row(state):
             in_order[day] = revision
 
-    def end_states(day: str) -> tuple[set[Any], bool]:
-        steps = by_day.get(day)
-        if not steps:
-            return set(), True
+    # An earlier day's arrival order decides what the writer carried into the next one, so each day is
+    # searched from every state the days before it can have left, not only the in-order one.
+    searched: dict[str, tuple[set[Any], bool]] = {}
+    pending = sorted(by_day)
+    carried: list[Any] = [(frozenset({_LEGACY_START}), True)]
+
+    def search(day: str) -> None:
+        starts, known = carried[0]
+        steps = by_day[day]
         kinds: dict[tuple[Any, ...], int] = {}
         for step in steps:
             kinds[step] = kinds.get(step, 0) + 1
-        ends, complete = _day_end_states(before[day], tuple(sorted(kinds.items(), key=repr)))
-        if complete:
-            return set(ends), True
-        # Partly searched: any order tried can prove a row, and nothing can refute one.
-        return {*ends, *(_legacy_run(before[day], order) for order in (steps, steps[::-1]))}, False
+        ends, complete = _day_end_states(starts, tuple(sorted(kinds.items(), key=repr)))
+        ends = set(ends)
+        if not complete:
+            # Partly searched: any order tried can prove a row, and nothing can refute one.
+            ends |= {_legacy_run(first, order) for first in (before[day], *starts)
+                     for order in (steps, steps[::-1])}
+        searched[day] = (ends, known and complete)
+        following = sorted({_next_day(reached) for reached, _ in ends}, key=repr)
+        bounded = len(following) <= _LEGACY_STARTS
+        if not bounded:
+            following = following[:_LEGACY_STARTS]
+        carried[0] = (frozenset(following), known and complete and bounded)
+
+    def end_states(day: str) -> tuple[set[Any], bool]:
+        if day not in by_day:
+            return set(), True
+        while day not in searched:
+            search(pending.pop(0))
+        return searched[day]
 
     def any_order(day: str, pair: tuple[float, float], needed: int) -> int:
         if day not in by_day:
@@ -2254,6 +2274,11 @@ def _legacy_flat_row(state: tuple[Any, ...]) -> bool:
     return state[6] is not None and state[6][0] != "valued"
 
 
+def _next_day(state: tuple[Any, ...]) -> tuple[Any, ...]:
+    """A new day starts a new row; everything else the writer held carries over."""
+    return (*state[:6], None, *state[7:])
+
+
 def _legacy_run(state: tuple[Any, ...], steps: Sequence[Any]) -> tuple[tuple[Any, ...], int]:
     revision = 0
     for step in steps:
@@ -2264,9 +2289,10 @@ def _legacy_run(state: tuple[Any, ...], steps: Sequence[Any]) -> tuple[tuple[Any
 
 @functools.lru_cache(maxsize=4096)  # covers 400 retained days of the 8 tracked pools
 def _day_end_states(
-    first: tuple[Any, ...], kinds: tuple[tuple[tuple[Any, ...], int], ...]
+    firsts: frozenset, kinds: tuple[tuple[tuple[Any, ...], int], ...]
 ) -> tuple[frozenset, bool]:
-    """``(ends, complete)``: every ``(state, revision)`` some arrival order of the day's writes can leave.
+    """``(ends, complete)``: every ``(state, revision)`` some arrival order of the day's writes can leave,
+    from any state in ``firsts``.
 
     Orders that consumed the same writes and reached the same state merge, keeping their revisions as bits, so
     repeated writes cost their count and not their permutations. Cached: every judgement of one startup shares
@@ -2276,10 +2302,11 @@ def _day_end_states(
     if len(kinds) > _LEGACY_SEARCH_KINDS:
         return frozenset(), False
     steps = [step for step, _ in kinds]
-    layer: dict[tuple[tuple[int, ...], tuple[Any, ...]], int] = {(tuple(n for _, n in kinds), first): 1}
+    left_all = tuple(n for _, n in kinds)
+    layer: dict[tuple[tuple[int, ...], tuple[Any, ...]], int] = {(left_all, first): 1 for first in firsts}
     applied: dict[tuple[tuple[Any, ...], int], tuple[tuple[Any, ...], bool]] = {}
     budget = _LEGACY_SEARCH_STEPS
-    for _ in range(sum(n for _, n in kinds)):
+    for _ in range(sum(left_all)):
         following: dict[tuple[tuple[int, ...], tuple[Any, ...]], int] = {}
         for (left, state), revisions in layer.items():
             for i, step in enumerate(steps):
@@ -2287,7 +2314,7 @@ def _day_end_states(
                     continue
                 budget -= 1
                 if budget < 0:
-                    return _some_end_states(first, kinds), False
+                    return _some_end_states(firsts, kinds), False
                 if (state, i) not in applied:
                     applied[(state, i)] = _legacy_apply(state, step)
                 reached, wrote = applied[(state, i)]
@@ -2300,8 +2327,8 @@ def _day_end_states(
     ), True
 
 
-def _some_end_states(first: tuple[Any, ...], kinds: tuple[tuple[tuple[Any, ...], int], ...]) -> frozenset:
-    stack = [(tuple(n for _, n in kinds), first, 0)]
+def _some_end_states(firsts: frozenset, kinds: tuple[tuple[tuple[Any, ...], int], ...]) -> frozenset:
+    stack = [(tuple(n for _, n in kinds), first, 0) for first in sorted(firsts, key=repr)]
     seen, ends, budget = set(stack), set(), _LEGACY_SEARCH_STEPS
     apply = functools.lru_cache(maxsize=None)(_legacy_apply)
     while stack and budget > 0:
@@ -2329,7 +2356,7 @@ def warm_legacy_writes(events: Sequence[Mapping[str, Any]]) -> None:
 
 def _legacy_steps(ev: Mapping[str, Any]) -> list[tuple[Any, ...]]:
     """What one event does to the b9495a9d writer: ``(day, closes, resolved policy, failure, account,
-    flat book, valuation)``; a valuation of another day than the event's own is a second step."""
+    flat book, valuation, binding claim)``; a valuation of another day than the event's own is a second step."""
     meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
     ev_type = str(ev.get("event_type") or "")
     day = _taipei_date(ev.get("created_at"))
@@ -2370,21 +2397,46 @@ def _legacy_steps(ev: Mapping[str, Any]) -> list[tuple[Any, ...]]:
             )
     closes = _taipei_day_after_close(ev.get("created_at")) == day
     own = valuation if valued_day == day else None
-    steps = [(day, closes, policy, failed, account, flat, own)]
+    bound = None
+    bid = str(ev.get("binding_id") or ev.get("runtime_binding_id") or "").strip()
+    if bid:
+        lineage = acc.get("binding_lineage") if ev_type in ("runtime_state_snapshot", "heartbeat") and \
+            isinstance(acc, Mapping) else None
+        bound = (
+            bid, _event_binding_effective_at(ev, meta), str(ev.get("rollback_parent") or "").strip(),
+            tuple(str(b) for b in lineage) if isinstance(lineage, (list, tuple)) else (),
+        )
+    steps = [(day, closes, policy, failed, account, flat, own, bound)]
     if valuation is not None and own is None:
-        steps.append((valued_day, False, None, None, None, None, valuation))
+        steps.append((valued_day, False, None, None, None, None, valuation, bound))
     return steps
 
 
 def _legacy_apply(state: tuple[Any, ...], step: tuple[Any, ...]) -> tuple[tuple[Any, ...], bool]:
     """One b9495a9d write. State: account, fill count, stored policy, its day, failure reason and day, row,
-    flat book. Returns the state and whether the day's row revision moved.
+    flat book, ``(binding, effective at, retired bindings)``. Returns the state and whether the day's row revision moved.
 
     As that writer did, a failed read never replaces resolved policy, neither in the store nor on the row, the
     revision moves only when the row changes, and a valued row is never rewritten by a flat one.
     """
-    account, fill_count, policy, resolved_day, unresolved, unavail_day, row, flat = state
-    day, closes, new_policy, failed, new_account, new_flat, valuation = step
+    account, fill_count, policy, resolved_day, unresolved, unavail_day, row, flat, held = state
+    day, closes, new_policy, failed, new_account, new_flat, valuation, claim = step
+    if claim is not None:
+        bid, effective_at, parent, lineage = claim
+        current, current_at, retired = held or (bid, effective_at, frozenset())
+        if bid != current:
+            # As that writer did: a retired binding never returns, and another one takes over only with
+            # evidence of a newer generation. Its account, policy and book start empty; rows stay.
+            if bid in retired or not (
+                parent == current
+                or (effective_at is not None and (current_at is None or effective_at > current_at))
+                or (lineage[-1:] == (bid,) and current in lineage[:-1])
+            ):
+                return state, False
+            held = (bid, effective_at, retired | {current})
+            account, fill_count, policy, unresolved, unavail_day, flat = None, -1, None, None, None, False
+        else:
+            held = (current, current_at or effective_at, retired)
     if failed is not None:
         unresolved, unavail_day = failed, day
     if new_policy is not None:
@@ -2407,7 +2459,7 @@ def _legacy_apply(state: tuple[Any, ...], step: tuple[Any, ...]) -> tuple[tuple[
             fields = row[1]
         if row != (account, fields):
             row, wrote = (account, fields), True
-    return (account, fill_count, policy, resolved_day, unresolved, unavail_day, row, flat), wrote
+    return (account, fill_count, policy, resolved_day, unresolved, unavail_day, row, flat, held), wrote
 
 
 def _legacy_value(row: Optional[tuple[Any, ...]], day: date, base: str, observed_at: Any) -> tuple[Any, bool]:
@@ -3554,8 +3606,11 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
             return True, False
         if not complete:
             return False, True
-        # Only same-day events write a valued row, so no facts or policy excuse an extra write on one.
-        counts = [n for f, p, n in states if rank == 2 or (f == facts and p == _policy_claim(claim))]
+        # One end state must explain the amounts, the policy and the revision together. Only same-day events
+        # write a valued row, so one that no order leaves cannot have more writes than any order either.
+        counts = [n for f, p, n in states if f == facts and p == _policy_claim(claim)]
+        if not counts and rank == 2:
+            counts = [n for _, _, n in states]
         return False, bool(counts) and revision > max(counts)
 
     return verdict

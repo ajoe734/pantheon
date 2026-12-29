@@ -1211,9 +1211,9 @@ def build_postgres_event_reader(
     ) -> dict[str, Any]:
         # Include legacy snapshots without facts and both valuation legs. A heartbeat
         # counts when it carries policy or account facts; a plain one witnesses nothing.
-        # Of the plain ones, the first after each Taipei day's close is kept: it
-        # witnesses that close, which the live projection valued from it; so is the
-        # first carrying each rollover boundary or fill count.
+        # Of the plain ones, those after each Taipei day's close are kept up to one more
+        # than that day's pre-close reads: each can witness a close the live projection
+        # valued; so is the first carrying each rollover boundary or fill count.
         # Probe the binding expression index and payload GIN for aliases.
         # An alias conflict must reach validation even if only one id matches.
         owned = """(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
@@ -1234,19 +1234,32 @@ def build_postgres_event_reader(
                            OR (event_type = 'heartbeat' AND payload->'metadata' ? 'account_facts'))
                     LIMIT 5001
                 ) probe
+                LIMIT 5001
+            ), closers AS (
+                SELECT * FROM read
                 UNION ALL
-                SELECT witness.* FROM unnest($1::text[]) AS ids(bid)
+                -- A plain heartbeat after the close writes what is held by then. Each read before
+                -- the close can change that once more, so keep one more heartbeat than those reads.
+                SELECT witness.event_id, witness.event_type, witness.created_at,
+                       witness.ingested_seq, witness.payload
+                FROM unnest($1::text[]) AS ids(bid)
                 CROSS JOIN LATERAL (
-                    SELECT DISTINCT ON ((created_at AT TIME ZONE 'Asia/Taipei')::date)
-                           event_id, event_type, created_at, ingested_seq, payload
-                    FROM {table}
-                    WHERE {owned}
-                      AND event_type = 'heartbeat'
-                      AND (created_at AT TIME ZONE 'Asia/Taipei')::time >= TIME '13:30'
-                      AND NOT COALESCE(payload->'metadata' ?| array['risk_policy_facts', 'account_facts'], false)
-                    ORDER BY (created_at AT TIME ZONE 'Asia/Taipei')::date, created_at, ingested_seq, event_id
-                    LIMIT 5001
+                    SELECT beats.*, row_number() OVER (
+                               PARTITION BY day ORDER BY created_at, ingested_seq, event_id) AS nth
+                    FROM (
+                        SELECT event_id, event_type, created_at, ingested_seq, payload,
+                               (created_at AT TIME ZONE 'Asia/Taipei')::date AS day
+                        FROM {table}
+                        WHERE {owned}
+                          AND event_type = 'heartbeat'
+                          AND (created_at AT TIME ZONE 'Asia/Taipei')::time >= TIME '13:30'
+                          AND NOT COALESCE(payload->'metadata' ?| array['risk_policy_facts', 'account_facts'], false)
+                    ) beats
                 ) witness
+                WHERE witness.nth <= 1 + (
+                    SELECT count(*) FROM read r
+                    WHERE (r.created_at AT TIME ZONE 'Asia/Taipei')::date = witness.day
+                      AND (r.created_at AT TIME ZONE 'Asia/Taipei')::time < TIME '13:30')
                 LIMIT 5001
             ), movers AS (
                 -- A plain heartbeat can still move the valuation (rollover boundary,
@@ -1273,10 +1286,10 @@ def build_postgres_event_reader(
                     LIMIT 5001
                 ) mover
             ), history AS (
-                SELECT * FROM read
+                SELECT * FROM closers
                 UNION ALL
                 SELECT * FROM movers m
-                WHERE NOT EXISTS (SELECT 1 FROM read r WHERE r.event_id = m.event_id)
+                WHERE NOT EXISTS (SELECT 1 FROM closers r WHERE r.event_id = m.event_id)
             )
             SELECT event_id, event_type, created_at, ingested_seq,
                    count(*) OVER () AS total, row_number() OVER ordered AS ordinal,

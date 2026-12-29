@@ -373,5 +373,44 @@
   "open": [
    "The whole services/telemetry suite was not run in one serial process here. CI runtime telemetry took 394s of its 480s bound on fd0f9664ee; r40 and r41 added tests since. Full Branch CI after approval is the check; the granted branch-ci.yml split applies only if it exceeds the bound."
   ]
+ },
+ "r42": {
+  "review": "Codex reopen of #9452 @ff3c47b947, findings 1-4",
+  "fixes": [
+   "A row's extra revision is judged against the end states that leave its own amounts and policy, valued rows included.",
+   "The older-writer replay follows bindings: a retired binding never returns, and a proven newer one starts with empty account, policy and book.",
+   "Each day is searched from every state earlier days' arrival orders can carry into it, not only the in-order one.",
+   "The reader keeps plain post-close heartbeats up to one more than the day's pre-close reads, under the same row and byte bounds."
+  ],
+  "limits": [
+   "At most 32 distinct carried start states per day; past it that day and later ones only accept rows a tried order leaves.",
+   "The replay accepts a new binding on a newer stated effective time, rollback parent or lineage; it does not model the older writer's first-event boundary for a binding with no stated effective time.",
+   "r41 limits on distinct writes and search steps stand."
+  ],
+  "persisted_state": "No new or changed persisted field, writer, table or schedule; r40.persisted_state and r40.manifest_proposal stand.",
+  "manifest_sync_required": true,
+  "verification": [
+   {
+    "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
+    "result": "955 passed, 4 skipped, exit 0"
+   },
+   {
+    "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
+    "result": "134 passed, exit 0"
+   },
+   {
+    "command": "pytest -q services/telemetry --ignore the two files above",
+    "result": "826 passed, 3 skipped, 320 subtests, exit 0"
+   },
+   {
+    "command": "pytest -q test_main_routes.py test_runtime_summary_ledger_book.py persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+    "result": "150 passed, 123 subtests, exit 0"
+   },
+   {
+    "command": "test_r42_* against ff3c47b947 production source",
+    "result": "21 failed before the fix, pass after"
+   }
+  ],
+  "ci_runtime_residual": "Local serial telemetry took about 1070s in three batches on this host; CI took 394s of the 480s bound on fd0f9664ee and r40-r42 added tests since. branch-ci.yml is unchanged: the granted split applies only if CI shows the bound exceeded."
  }
 }
