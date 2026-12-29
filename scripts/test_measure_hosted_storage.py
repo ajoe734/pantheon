@@ -44,6 +44,108 @@ def audit_raw(extra_files=()):
     return "\n".join(out)
 
 
+class StorageAttribution(unittest.TestCase):
+    def probe(self, script, root):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-", str(root)], cwd=mhs.REPO_ROOT,
+            input=script, capture_output=True, text=True, timeout=30, check=True,
+        )
+        self.assertNotIn("private-text", proc.stdout)
+        return json.loads(proc.stdout)
+
+    def test_queue_floor_includes_protected_expired_and_packed_bytes_without_sidecars(self):
+        from services.source_ingestion.distillation_worker import DistillationJobQueue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            path = root / "distill_job_queue.jsonl"
+            queue = DistillationJobQueue(path)
+            with queue._connect() as conn:
+                for i, (status, processed_at, pruned_at) in enumerate([
+                    ("skipped", 4e9, None), ("done", 4e9, None), ("failed", 1, None),
+                    ("leased", None, None), ("done", 1, 2), ("retry_wait", None, None),
+                ]):
+                    conn.execute("INSERT INTO distillation_source_versions VALUES (?, 'd','v',?,1)",
+                                 (str(i), '{"_pruned":true}' if pruned_at else '{"x":"private-text"}'))
+                    conn.execute(
+                        """INSERT INTO distillation_outbox
+                           (job_id,event_id,source_id,source_digest,event_version,idempotency_key,
+                            status,enqueued_at,processed_at,available_at,max_attempts,updated_at,
+                            pruned_at,source_type,skip_reason)
+                           VALUES (?,?,?,'d','v',?,?,1,?,1,3,1,?,'market','source_type=market')""",
+                        (i, i, i, i, status, processed_at, pruned_at),
+                    )
+                for i, resolved in enumerate((None, 1, 4e9)):
+                    conn.execute(
+                        """INSERT INTO distillation_dead_letters
+                           (job_id,event_id,source_id,source_digest,payload_json,attempts,reason,created_at,resolved_at)
+                           VALUES (?,'e','s','d','{}',1,'r',1,?)""", (i, resolved),
+                    )
+            before = path.read_bytes()
+            result = self.probe(mhs.QUEUE_PROBE, path)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(root.iterdir()), [path])
+            self.assertEqual(result["file_bytes"], len(before))
+            self.assertEqual(result["pruned_rows"], 1)
+            self.assertEqual(result["source_payload_bytes"], {
+                "protected": 40, "pruned": 16, "unknown": 0, "expired_unpruned": 20,
+                "unexpired_market_skip": 20, "unexpired_other": 20,
+            })
+            for kind in ("unresolved", "resolved_expired", "resolved_unexpired"):
+                self.assertEqual(result["dead_letters"][kind], {"count": 1, "bytes": 2})
+            if result["allocation"] is not None:
+                self.assertGreater(result["allocation"]["indexes"]["bytes"], 0)
+            with queue._connect() as conn:
+                conn.execute("UPDATE distillation_compaction SET batches=2")
+                self.assertEqual(self.probe(mhs.QUEUE_PROBE, path), {"status": "journal_present"})
+
+    def test_stale_paper_metadata_only_no_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            pending = '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":["private-text"]}'
+            cases = [
+                (pending, pending.replace("private", "another"), "protected_differing_pending"),
+                (pending, None, "protected_pending_absent_target"),
+                (pending, pending, "candidate_identical"),
+                (pending.replace('"private-text"', ''), pending, "candidate_empty_pending"),
+                (pending.replace("v1", "v9"), None, "protected_unverifiable_outbox"),
+                (pending.replace('["private-text"]', '{}'), None, "protected_unverifiable_outbox"),
+                (pending.replace('{', '{"pending": [],'), None, "protected_unverifiable_outbox"),
+                ("{", None, "candidate_corrupt"),
+            ]
+            for i, (body, real, _) in enumerate(cases):
+                name = f"rb-{i}-0123456789ab.json.lifecycle-outbox.json"
+                if real:
+                    (root / name).write_text(real)
+                temp = root / (name + ".abcdef123456.tmp")
+                temp.write_text(body)
+                os.utime(temp, (1, 1))
+            (root / "recent.tmp").write_text(pending)
+            (root / "symlink.tmp").symlink_to(temp)
+            def snapshot():
+                return {p.name: (p.lstat().st_mtime_ns, p.read_bytes()) for p in root.iterdir()}
+            before = snapshot()
+            result = self.probe(mhs.PAPER_PROBE, root)
+            self.assertEqual(before, snapshot())
+            self.assertFalse(result["binding_state_checked"])
+            self.assertCountEqual([f["classification"] for f in result["files"]], [c[2] for c in cases])
+
+    def test_attribution_never_suppresses_red_or_implies_zero_on_failure(self):
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text())
+        raw = audit_raw([("worker", 529 * MB, OLD, "/data/source-ingest/distill_job_queue.jsonl")])
+        original = mhs.build_report(raw, manifest)
+        self.assertEqual(original["storage_attribution"]["distill_queue"]["status"], "not_collected")
+        report = mhs.build_report(raw + '\n@@distill_queue\n{"status":"changed_during_read"}'
+                                  '\n@@paper_temps\n{"status":"ok","files":[{"classification":'
+                                  '"protected_differing_pending"}]}\n@@end', manifest)
+        self.assertEqual(report["findings"], original["findings"])
+        self.assertEqual(report["red_count"], original["red_count"])
+        self.assertEqual(report["storage_attribution"]["paper_temps"]["files"][0]["classification"],
+                         "protected_differing_pending")
+        self.assertEqual(report["storage_attribution"]["distill_queue"]["status"], "changed_during_read")
+        self.assertEqual(mhs._probe_result(["{"]), {"status": "invalid_result"})
+
+
 class AuditReplay(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
