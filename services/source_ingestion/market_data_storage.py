@@ -20,8 +20,9 @@ from .connectors.base import SourceConnector, SourceRecord
 
 logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
-# Entries of ``keyed_receipts`` kept per run (the run receipt persists them); the rest are counted by status only.
-KEYED_RECEIPTS_MAX = 32
+# Entries of ``keyed_receipts`` kept per run (the run receipt line persists them, at most 16 KiB a line); the rest are
+# counted by status only.
+KEYED_RECEIPTS_MAX = 16
 _KEYED_PROVEN = ("written", "unchanged")
 
 
@@ -956,7 +957,7 @@ class MarketDataStorageWriter:
                     entry = {**identity, "status": status, "partition": partition}
                     if status in _KEYED_PROVEN:
                         ref = out["partition_refs"][partition]
-                        entry.update(uri=ref["uri"], generation=ref["generation"], content_digest=ref["content_digest"],
+                        entry.update(generation=ref["generation"], content_digest=ref["content_digest"],
                                      stored_row_count=ref["row_count"], run_key_count=len(keys.get(partition, ())))
                     receipts.append(entry)
             if out["rejected_no_key"]:

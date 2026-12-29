@@ -704,6 +704,21 @@ def test_receipt_list_is_bounded_and_counts_what_it_leaves_out():
     assert out["keyed_receipts_omitted"] == {"written": len(written) + 1 - KEYED_RECEIPTS_MAX}
 
 
+def test_receipts_of_a_many_date_run_stay_small_in_the_run_receipt(tmp_path):
+    from services.source_ingestion.scheduler import compact_receipt_storage_refs
+
+    records = []
+    for i in range(60):
+        rec = _rec("tw_institutional_flow", i)
+        day = f"2026-{9 + i // 28:02d}-{i % 28 + 1:02d}"
+        rec.metadata["normalized_row"].update(date=day, event_time=f"{day}T00:00:00Z")
+        records.append(rec)
+    manifest = MarketDataStorageWriter(tmp_path).write_run(result=_result(records), connector=_connector()).to_dict()
+    compact, _ = compact_receipt_storage_refs(manifest)
+    assert compact["keyed_receipts_omitted"] == {"written": 60 - len(compact["keyed_receipts"])}
+    assert len(json.dumps(compact)) < 8_192  # half of the 16 KiB receipt line bound
+
+
 @pytest.mark.parametrize("mode", ["dual", "keyed_only"])
 def test_380_full_field_ssf_rows_fit_the_budget_and_read_back_the_same(tmp_path, monkeypatch, mode):
     from services.execution.lean_runtime import instrument_candidates as ic
