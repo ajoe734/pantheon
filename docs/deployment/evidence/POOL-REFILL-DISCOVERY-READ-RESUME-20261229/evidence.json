@@ -5,7 +5,7 @@
     "RC3 WP3.4"
   ],
   "scope": "Local deterministic verification only. No hosted read, write, deployment or acceptance. Independent review and hosted verification remain with the reviewer and coordinator.",
-  "base": "fd8b74bc630f6436d6f63333f96fe5a4520d761b",
+  "base": "25a7571191d02cd8e22b711d2074089319c66560",
   "prerequisites": {
     "seed_client": "#9481 merged at abd43b475f2c31b57e75e9a210b80376912ce359. No diff from 953a6885ee7ae5cd8dbd9d0cf66a1a1bf999740c for the client, its tests or the child evidence.",
     "search_order": "#9486 merged at fd8b74bc630f6436d6f63333f96fe5a4520d761b. The demand search hold, release and action gates are unchanged."
@@ -55,6 +55,15 @@
       "Invalid, credential-shaped, repeated or missing page tokens fail closed. The seed client checks its original tenant. A registry failure after successful pages reports partial counts and a typed failure without caching a failed window."
     ]
   },
+  "review_follow_up": {
+    "previous_head": "19c39ad29160d936e6e6f06c915a02fc6133f408",
+    "implementation": "7d59ec02f53695c1ae97a204cc4fc3e06936cddf",
+    "test": "test_restart_owner_failure_retries_unscored_positions_and_resets_rejected_cursor",
+    "reproduction": "With the previous implementation and the new cases, pytest -k restart_owner_failure reported 4 failed and 4 passed. Route policy HTTP 422 and capability snapshot HTTP 400 both erased s1. Both missing references produced only discovery_inputs_unavailable:RuntimeError.",
+    "restart": "With one page of size one per source, the first boot saves s1 and reg-00000. The next boot reads s1 and fails at a constraint before registry or scoring. The saved positions and scope are unchanged. After recovery seed requests are [null, s1, s1] and registry resumes at reg-00000. There is no in-cycle retry. Only the resumed seed call can signal a rejected seed position. The registry read handles its own position.",
+    "failure_truth": "The four constraint cases record partial discovery with zero candidates scored, no actions, match requests, tickets or memory writes. HTTP status survives. Missing references retain route_policy_unavailable or capability_snapshot_unavailable. The demand file excludes the test ID, URL, authorization and owner message. Separate local World.run checks using the lifespan loader and a fresh demand also saved each missing-reference code with no cursor or ticket.",
+    "focused_rerun": "python -m pytest -q --disable-warnings --tb=short services/persona/test_persona_demand_discovery.py -k 'restart_owner_failure or lifespan' passed 15 tests, 42 deselected, exit 0."
+  },
   "manifest_sync_required": true,
   "runtime_budget": {
     "trigger": "Existing daily 10:00 UTC persona cycle. One discovery per open demand, assumed four demands on three personas per brief. No new job, store, cache, schema, file, owner request type or persistent write operation.",
@@ -93,14 +102,14 @@
       "git diff --check origin/dev"
     ],
     "code_blobs": {
-      "services/control-plane/persona/main.py": "9e4d2969b6adf389e4b72e4f5b10cbec09ec0530",
-      "services/persona/pool_autonomy_cycle.py": "6ffb6ed54d8407a25a54872abb3ea97fc6b8fc7d",
-      "services/persona/test_persona_demand_discovery.py": "567d1ff86da86287199860f3f4cd1d88060ccf5d",
+      "services/control-plane/persona/main.py": "af312d92e711bf997771eec5bac220eaf31148ed",
+      "services/persona/pool_autonomy_cycle.py": "1aa1945353b40f930477259d7f1f21f56b4f8804",
+      "services/persona/test_persona_demand_discovery.py": "34c4a706644efeb708cba3a4bf9a7c22e7bcb312",
       "services/persona/test_pool_autonomy_cycle.py": "5b78cf56515b093afbb115ae26f1ad619a32428b"
     },
     "results": [
-      "197 passed, 155 warnings in 341.99 s, exit 0",
-      "19 passed, 126 deselected, 245 warnings in 50.70 s, exit 0",
+      "201 passed, 155 warnings in 227.74 s, exit 0",
+      "19 passed, 126 deselected, 245 warnings in 48.20 s, exit 0",
       "clean, exit 0"
     ],
     "regression_notes": "Initial runs exposed a test double missing owner scope and a legacy specs-only loader. The double now supplies real demand scope and the loader still allows omitted seeds while retaining empty SeedMatchRead instances. Results above are the full rerun after both corrections."
