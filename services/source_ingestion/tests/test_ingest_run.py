@@ -291,9 +291,32 @@ def test_crawl_frontier_persists_retry_backoff_replay_and_done_state(tmp_path) -
     assert final_item.status == "done"
 
 
+def test_tenant_fetch_exhausts_plain_iterator_before_stamping(monkeypatch):
+    from types import SimpleNamespace
+
+    from services.source_ingestion import pipeline
+
+    connector = SourceConnector("macro-feed", "macro", "test", "internal", metadata={"tenant_id": "tenant"})
+
+    def fetch(cursor):
+        yield SourceRecord("row", "macro-feed", "macro", "title", "ref")
+        raise OSError("incomplete fetch")
+
+    runtime = SimpleNamespace(
+        _assert_connector_lifecycle_allows_run=lambda connector: None,
+        store=SimpleNamespace(get_watermark=lambda connector_id: None),
+        scheduler=SimpleNamespace(run_once=lambda **kwargs: kwargs["fetch_batch"](None)),
+    )
+    monkeypatch.setattr(pipeline, "stamp_source_record_tenant", lambda *args: pytest.fail("partial fetch"))
+    with pytest.raises(OSError, match="incomplete fetch"):
+        pipeline.IngestPipelineService(runtime).run_job(
+            connector=connector, trace_id="plain", trigger_type="scheduled", fetch_batch=fetch,
+        )
+
+
 @pytest.mark.parametrize("failure", [
-    "stamp", "derived_stamp", "classify", "processing", "audit", "storage", "snapshot",
-    "evidence", "health", "completed", "ack", "watermark", "success",
+    "stamp", "derived_stamp", "replace", "classify", "processing", "audit", "storage", "snapshot",
+    "evidence", "health", "index_state", "completed", "ack", "watermark", "observed", "success",
 ])
 def test_pipeline_owns_deferred_delivery_until_ack(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
@@ -322,7 +345,7 @@ def test_pipeline_owns_deferred_delivery_until_ack(tmp_path, monkeypatch, failur
         SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS=300, SEARCH_INGEST_NOTIFY_URL="",
         _assert_connector_lifecycle_allows_run=lambda connector: None,
         _append_audit_actions=lambda actions: check("audit"),
-        record_run_observed_state=lambda *args, **kwargs: None,
+        record_run_observed_state=lambda *args, **kw: check("observed") if kw["run_status"] == "completed" else None,
         latest_market_snapshot_store=None, evidence_repository=None, evidence_builder=None, distillation_job_queue=None,
     )
     service = pipeline.IngestPipelineService(runtime)
@@ -332,6 +355,10 @@ def test_pipeline_owns_deferred_delivery_until_ack(tmp_path, monkeypatch, failur
     monkeypatch.setattr(service, "update_source_health_and_usage", lambda **kw: check("health"))
     if failure == "classify":
         monkeypatch.setattr(service, "_empty_industry_list_failure", lambda *a: check("classify"))
+    if failure == "index_state":
+        monkeypatch.setattr(service, "_pending_corporate_action_index_state", lambda **kw: check("index_state"))
+    if failure == "replace":
+        monkeypatch.setattr(pipeline, "replace", lambda *a, **kw: check("replace"))
 
     stamp = pipeline.stamp_source_record_tenant
     upsert = store.upsert_receipt
@@ -371,7 +398,7 @@ def test_pipeline_owns_deferred_delivery_until_ack(tmp_path, monkeypatch, failur
         return service.run_job(connector=connector, trace_id="ownership", trigger_type="scheduled",
                                fetch_batch=lambda cursor: batch)[0]
 
-    if failure in {"stamp", "derived_stamp"}:
+    if failure in {"stamp", "derived_stamp", "replace"}:
         result = run()
         assert result.run.status == IngestRunStatus.FAILED
         assert result.dlq_entries[0].reason == failure
@@ -380,7 +407,7 @@ def test_pipeline_owns_deferred_delivery_until_ack(tmp_path, monkeypatch, failur
     else:
         with pytest.raises(OSError, match=failure):
             run()
-    if failure in {"success", "watermark"}:
+    if failure in {"success", "watermark", "observed"}:
         assert events == ["ack"]
     else:
         assert events == (["ack", "release"] if failure == "ack" else ["release"])

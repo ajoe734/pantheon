@@ -1407,7 +1407,9 @@ class IngestPipelineService:
             def tenant_stamped_fetch_batch(watermark: str | None) -> Any:
                 fetched = fetch_batch(watermark)
                 if not isinstance(fetched, IngestBatch):
-                    return tuple(stamp_source_record_tenant(r, connector_tenant) for r in fetched)
+                    # Finish the fetch before stamping any part of a plain iterator.
+                    records = tuple(fetched)
+                    return tuple(stamp_source_record_tenant(r, connector_tenant) for r in records)
                 try:
                     return replace(
                         fetched,
