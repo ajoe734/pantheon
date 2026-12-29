@@ -1038,7 +1038,38 @@ def _prioritize_normalized_rows(
     )
 
 
+def _merge_nested_raw_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Flatten ``raw_row`` into its row; neither level may silently override the other."""
+    nested = row.get("raw_row")
+    if not isinstance(nested, Mapping):
+        return dict(row)
+    merged: dict[str, Any] = {}
+    seen: dict[str, str] = {}
+    dates: set[str] = set()
+    for holder in (row, _merge_nested_raw_row(nested)):
+        for key, value in holder.items():
+            text = _text(value)
+            if key == "raw_row" or not text:
+                continue
+            name = _squash_key(str(key))
+            if name in _CHIP_RAW_DATE_SQUASHED_KEYS:
+                parsed = _parse_strict_tw_date(value)
+                text = parsed.isoformat() if parsed else text
+                dates.add(text)
+            if seen.setdefault(name, text) != text:
+                raise SourceEvidenceError(f"official row and its raw_row conflict on {str(key)!r}")
+            merged.setdefault(str(key), value)
+    if len(dates) > 1:
+        raise SourceEvidenceError(f"official row and its raw_row state different dates: {sorted(dates)!r}")
+    _refuse_conflicting_aliases("official row and its raw_row", merged, _FULL_MARKET_COLUMN_ALIASES)
+    return merged
+
+
 def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str) -> tuple[dict[str, Any], ...]:
+    return tuple(_merge_nested_raw_row(row) for row in _source_rows(payload))
+
+
+def _source_rows(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str) -> tuple[dict[str, Any], ...]:
     if isinstance(payload, str):
         if not payload.strip():
             return tuple()
@@ -2391,7 +2422,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             "source_dataset": source_dataset,
             "api_endpoint": api_endpoint,
             "available_time": available_time or _first(row, "available_time") or date,
-            "raw_row": dict(row.get("raw_row") if isinstance(row.get("raw_row"), Mapping) else row),
+            "raw_row": dict(row),
         }
 
     def _normalize_holiday_calendar_row(
@@ -3637,6 +3668,11 @@ _TX_DAILY_TEXT_COLUMNS: Mapping[str, str] = {
 _TX_DAILY_ENGLISH_TO_TEXT = {v: k for k, v in _TX_DAILY_TEXT_COLUMNS.items()}
 
 
+def _refuse_mixed_sessions(dataset: str, days: set[str]) -> None:
+    if len(days) > 1:
+        raise SourceEvidenceError(f"{dataset} response mixes session dates {sorted(days)!r}; refusing to store any")
+
+
 def _tx_daily_canonical_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Give a text-form row the JSON keys; JSON-form rows pass through unchanged."""
     if not any(k in row for k in _TX_DAILY_TEXT_COLUMNS):
@@ -3735,6 +3771,10 @@ def taifex_tx_daily_normalized_rows(
     selected = taifex_tx_daily_select_rows(all_rows, contracts)
     if not selected:
         raise SourceEvidenceError("DailyMarketReportFut parse failure: no TX or MTX row in response")
+    _refuse_mixed_sessions(TAIFEX_TX_DAILY_DATASET, {
+        _extract_strict_chip_raw_date(row, connector_id="DailyMarketReportFut", dataset=TAIFEX_TX_DAILY_DATASET)
+        for row in selected
+    } - {""})
     limit = max_records or TAIFEX_TX_DAILY_MAX_RECORDS
     ingest_time = _utc_now()
     results: list[dict[str, Any]] = []
@@ -4370,6 +4410,9 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
                     "api_endpoint": resolved_endpoint,
                     "raw_row": dict(raw),
                 })
+        if resolved_ds == "taifex_futures_chip":
+            stated = {_extract_strict_chip_raw_date(r, connector_id=self.connector_id, dataset=resolved_ds) for r in rows}
+            _refuse_mixed_sessions(resolved_ds, (stated - {""}) | {row["date"] for row in results})
         return tuple(results)
 
     def source_health_from_result(self, result: Any) -> SourceHealth:

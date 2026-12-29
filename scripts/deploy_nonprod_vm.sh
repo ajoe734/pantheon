@@ -2499,6 +2499,7 @@ from services.source_ingestion.chip_publication_schedule import (
 CHIP_PUBLICATION_SCHEDULES as _SCHEDS,
 chip_receipt_storage_error,
 chip_ssf_scope_error,
+margin_session_chain_error,
 latest_published_chip_session as _slpcs,
 )
 CHIP_RECORD_DATE_FIELDS = ("metadata.date", "metadata.normalized_row.date", "provenance.trade_date")
@@ -2596,12 +2597,8 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
     except ValueError: pub = None
     if pub != rsd: return None, ep + f"date {rsd.isoformat()!r} mismatches acquisition time {at_raw!r}"
   for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
-   ok = isinstance(ch, dict) and ch.get("connector_id") == connector_id and s(ch.get("session"))[:10] == rsd.isoformat()
-   if ok and ch.get("status") == "chain_verified":
-    h, ms = ch.get("matched_count"), ch.get("mismatched_count")
-    ok = type(h) is int and type(ms) is int and h > 0 and ms >= 0 and h >= 0.9 * (h + ms)
-   elif ok: ok = ch.get("status") in {"first_load_accepted", "gap_bridged"}
-   if not ok: return None, ep + f"has invalid session_chain evidence: {ch!r}"
+   chain_error = margin_session_chain_error(ch, connector_id, rsd.isoformat())
+   if chain_error: return None, ep + f"has {chain_error}"
  return rsd, None
 FULL_MARKET_CHIP_CONNECTOR_IDS = frozenset({
 "tw-official-twse-margin-balances",

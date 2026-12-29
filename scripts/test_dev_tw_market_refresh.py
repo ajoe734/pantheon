@@ -10406,3 +10406,86 @@ def test_r9_finmind_broker_every_batch_needs_its_write(tmp_path: Path, monkeypat
         assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
         missing = {"run-b1": "2330", "run-b2": "2317"}[failing_batch]
         assert (pf["status"], pf["reason"], pf["missing_symbols"]) == ("proceed", "coverage_incomplete", [missing]), pf
+
+
+def _r10_chain(connector: str, session: str = "2026-12-24", status: str = "chain_verified", matched: int = 1) -> dict:
+    return {"connector_id": connector, "session": session, "status": status, "matched_count": matched,
+            "mismatched_count": 0, "first_load_accepted": status == "first_load_accepted"}
+
+
+@pytest.mark.parametrize("cid,dated,chain,complete", [
+    ("tw-official-tpex-margin-balances", False, {}, True),
+    ("tw-official-twse-margin-balances", False, {}, True),
+    ("tw-official-twse-margin-balances", False, {"status": "first_load_accepted", "matched": 0}, True),
+    ("tw-official-tpex-margin-balances", False, {"session": "2026-12-23", "matched": 0}, False),
+    ("tw-official-tpex-margin-balances", False, {"matched": 0}, False),
+    ("tw-official-tpex-margin-balances", False, {"status": "invalid"}, False),
+    ("tw-official-twse-margin-balances", False, None, False),
+    ("tw-taifex-tx-daily", False, {"status": "invalid"}, False),
+    ("tw-taifex-tx-daily", True, {}, False),
+])
+def test_r10_only_a_valid_margin_chain_replaces_the_raw_date(
+    tmp_path: Path, monkeypatch, cid: str, dated: bool, chain: dict | None, complete: bool
+) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            holder.pop("session_chain", None)
+            if "ingest_time" in holder:  # the adapter stamped the real clock; the replay is on 12/25 08:00 Taipei
+                holder["ingest_time"] = "2026-12-25T00:00:00Z"
+            if not dated:
+                for key in ("Date", "payload_raw_dates"):
+                    (holder.get("raw_row") or {}).pop(key, None)
+                    holder.pop("payload_raw_dates", None)
+        if chain is not None:
+            meta["normalized_row"]["session_chain"] = _r10_chain(cid, **chain)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    if complete:
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "session_chain" in proc.stderr or "storage evidence" in proc.stderr, proc.stderr
+        assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("mode,tamper", [
+    ("dual", "none"), ("dual", "no_job_symbols"), ("dual", "closed_run_date"), ("dual", "after_hours_row"),
+    ("dual", "zero_ref_count"), ("keyed_only", "no_job_symbols"), ("keyed_only", "closed_run_date"),
+    ("keyed_only", "after_hours_row"),
+])
+def test_r10_ssf_scope_session_and_partition_evidence_is_mandatory(
+    tmp_path: Path, monkeypatch, mode: str, tamper: str
+) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def change(meta: dict, stored: dict) -> None:
+        if tamper == "no_job_symbols":
+            del meta["ingest_job"]["symbols"]
+        elif tamper == "closed_run_date":
+            meta["ingest_job"]["run_date"] = "2026-12-25"
+        elif tamper == "after_hours_row":
+            meta["normalized_row"]["raw_market_row"]["TradingSession"] = "盤後"
+        elif tamper == "zero_ref_count":
+            stored["stores"]["normalized"][0]["count"] = 0
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2000.TW,2001.TW", tamper=change)
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0, proc.stdout
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf

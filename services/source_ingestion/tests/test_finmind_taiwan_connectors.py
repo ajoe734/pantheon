@@ -667,3 +667,16 @@ def test_non_object_row_refuses_the_whole_finmind_batch(wrap) -> None:
     assert _rows_from_payload(wrap([row])) == (row,)
     with pytest.raises(SourceEvidenceError, match="non-object"):
         _rows_from_payload(wrap([row, None]))
+
+
+@pytest.mark.parametrize("body", [
+    b'{"status": 200, "data": [{"stock_id": "9999", "stock_id": "2330", "date": "2026-12-24"}]}',
+    b'{"status": 200, "data": [{"stock_id": "2330", "date": "2026-12-23", "date": "2026-12-24"}]}',
+    b'{"status": 500, "status": 200, "data": []}',
+])
+def test_r10_ordinary_broker_fetch_refuses_duplicate_json_keys(body) -> None:
+    fetcher = FinMindLiveFetcher()
+    fetcher.resolve_token = lambda: "token-0123456789"
+    fetcher._get_raw = lambda url, **kwargs: (body, {"http_status": 200})
+    with pytest.raises(FinMindFetchError, match="duplicate keys"):
+        fetcher.fetch_broker_report("2330", "2026-12-24")

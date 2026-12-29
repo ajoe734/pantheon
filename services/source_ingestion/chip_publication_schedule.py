@@ -1091,7 +1091,7 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     sc,er=gl("snapshot_scope",bs)
     if er or not sc or not w<=sc:return er or e(f"snapshot_scope={sorted(sc)}")
     job=d(m.get("ingest_job"))
-    if "symbols" in job and bs(job["symbols"])!=sc:return e(f"snapshot_scope={sorted(sc)} != job symbols {job['symbols']!r}")
+    if bs(job.get("symbols"))!=sc:return e(f"snapshot_scope={sorted(sc)} != job symbols {job.get('symbols')!r}")
     emp,er=gl("snapshot_empty_underlyings",bs)
     if er:return er
     obs,er=gl("snapshot_observed_underlyings",bs) if any("snapshot_observed_underlyings" in s for s in(m,row)) else(sc-emp,None)
@@ -1160,6 +1160,8 @@ def _ssf_raw_rows_error(row, meta, day):
                 got = ssf_raw_row_identity(raw)
             except ValueError as exc:
                 return f"raw row refused: {exc}"
+            if market and str(raw.get("TradingSession") or raw.get("交易時段") or "").strip() != "一般":
+                return "raw market row is not a regular-session row"
             if (got["contract"] != contract or got["month"] not in ((month,) if market else ("", month))
                     or got["date"] not in ((day,) if market else ("", day))
                     or got["underlying"] not in (("", underlying) if market else (underlying,))):
@@ -1181,6 +1183,27 @@ def _raw_session_error(row, meta, day):
                     return f"raw date refused: {exc}"
     stated.discard("")
     return None if stated == {day} else f"raw provider dates {sorted(stated)!r} do not prove session {day}"
+
+
+def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str | None:
+    """Why a stored ``session_chain`` does not prove that a margin row belongs to session ``day``."""
+    bad = f"invalid session_chain evidence: {chain!r}"
+    if not (isinstance(chain, Mapping) and chain.get("connector_id") == connector_id
+            and str(chain.get("session") or "") == day):
+        return bad
+    status, matched, mismatched = chain.get("status"), chain.get("matched_count"), chain.get("mismatched_count")
+    if type(matched) is not int or type(mismatched) is not int:
+        return bad
+    if status == "chain_verified":
+        ok = matched > 0 and mismatched >= 0 and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * (matched + mismatched)
+    elif status == "first_load_accepted":
+        ok = chain.get("first_load_accepted") is True and matched == mismatched == 0
+    elif status == "gap_bridged":
+        compared = str(chain.get("compared_session") or "")
+        ok = matched == mismatched == 0 and bool(compared) and compared < day
+    else:
+        ok = False
+    return None if ok else bad
 
 
 def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session, count, metadata=None, latest_run=None):
@@ -1231,6 +1254,8 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             scheduled_day = date.fromisoformat(str(job.get("run_date") or ""))
             if scheduled_day < previous_chip_session(date.fromisoformat(day), is_session_day=governed_chip_session_day):
                 raise ValueError("older")
+            if not _is_chip_session_day(scheduled_day, governed_chip_session_day):
+                raise ValueError("closed")
             # A run cannot have been scheduled for a day after the one it finished on.
             finished = str(found[-1].get("finished_at") or found[-1].get("created_at") or "").replace("Z", "+00:00")
             if scheduled_day > datetime.fromisoformat(finished).astimezone(TAIPEI_TZ).date():
@@ -1242,11 +1267,18 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         if problem:
             return e(problem)
     schedule = CHIP_PUBLICATION_SCHEDULES.get(connector_id)
-    # Sources whose body carries a date. A margin row without one is proven by its recorded balance chain.
-    if (not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None
-            and schedule.body_date_field is not None and not (row.get("session_chain") or meta.get("session_chain"))):
-        problem = _raw_session_error(row, meta, day)
+    # Every row is proven by the provider's raw date; only a margin row without one may use its balance chain.
+    chains = [x["session_chain"] for x in (meta, row) if x.get("session_chain") is not None]
+    margin = connector_id in margin_chain_connector_ids()
+    for chain in chains:
+        problem = margin_session_chain_error(chain, connector_id, day) if margin else "session_chain on a non-margin source"
         if problem:
+            return e(problem)
+    if not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
+        dated = any(isinstance(x.get(k), dict) and x[k] for x in (meta, row) for k in ("raw_row", "payload_raw_dates"))
+        problem = _raw_session_error(row, meta, day) if dated or not chains else None
+        # A dateless raw row states no date at all; a valid chain covers exactly that case.
+        if problem and not (chains and problem.startswith("raw provider dates []")):
             return e(problem)
     if mode == "keyed_only" and dataset in KEYED_DATASETS:
         return None  # the keyed store is the only store of this dataset and was proven above
@@ -1288,7 +1320,7 @@ def _chip_run_file_error(e, dataset, refs, run_id, day, count, meta, *, require_
             # A multi-session run lists one partition per session; only a grouped range must span the target day.
             in_range = is_day(first) and is_day(last) and (
                 first == last == day if not multi else first <= day <= last if grouped else True)
-            if (not in_range or f"/{dataset}/date={first}/" not in uri or f"/{tree}/" not in uri
+            if (not in_range or (grouped and not multi and x.get("count") != 1) or f"/{dataset}/date={first}/" not in uri or f"/{tree}/" not in uri
                     or uri.rsplit("/", 1)[-1].split(".")[0] != run_id or type(x.get("row_count")) is not int):
                 return e(f"{label} ref is not this run's {day} partition: {x!r}")
             rows += x["row_count"]
@@ -1613,6 +1645,15 @@ def verify_margin_session_chain(
     """
     if not stored_previous:
         if accept_first_load:
+            numbered = sum(
+                1 for row in rows
+                if any(_numeric_balance(row.get(key)) is not None for key in ("margin_balance", "short_balance"))
+            )
+            if not numbered or numbered < MARGIN_CHAIN_MIN_MATCH_RATIO * len(rows):
+                raise ChipSessionUndecidable(
+                    f"{connector_id}: first load of {inferred_session.isoformat()} has balances on only {numbered} "
+                    f"of {len(rows)} rows; refusing to store an undated batch"
+                )
             return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "first_load_accepted",
                     "matched_count": 0, "mismatched_count": 0, "first_load_accepted": True}
         raise ChipSessionUndecidable(

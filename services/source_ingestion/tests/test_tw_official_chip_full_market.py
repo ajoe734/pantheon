@@ -1000,3 +1000,17 @@ def test_r8_margin_symbol_alias_is_stored_and_counted(connector_id, venue) -> No
                                            fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ))
     assert {r.metadata["normalized_row"]["symbol"] for r in records} == {"2330", "2317"}
     assert {r.metadata["provider_listed_count"] for r in records} == {2}
+
+
+@pytest.mark.parametrize("with_balance,stored", [(0, False), (5, False), (9, True), (10, True)])
+def test_r10_first_load_of_an_undated_margin_batch_needs_balances(with_balance, stored) -> None:
+    from services.source_ingestion.chip_publication_schedule import ChipSessionUndecidable, verify_margin_session_chain
+
+    rows = [{"symbol": str(2000 + i), **({"margin_balance": 10, "short_balance": 1} if i < with_balance else {})}
+            for i in range(10)]
+    args = ("tw-official-twse-margin-balances", date(2026, 12, 24), rows, None)
+    if stored:
+        assert verify_margin_session_chain(*args, accept_first_load=True)["status"] == "first_load_accepted"
+    else:
+        with pytest.raises(ChipSessionUndecidable, match="refusing to store"):
+            verify_margin_session_chain(*args, accept_first_load=True)

@@ -1259,6 +1259,16 @@ _FINMIND_MAX_BULK_RESPONSE_BYTES: int = 512_000_000
 _FINMIND_READ_CHUNK_BYTES: int = 1 << 20
 
 
+def _unique_finmind_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A repeated key would silently keep only its last value (another security or session)."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        names = [name for name, _ in pairs]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        raise FinMindFetchError(f"FinMind response object has duplicate keys {repeated!r}")
+    return result
+
+
 @dataclass
 class FinMindLiveFetcher:
     """Live HTTP fetcher for the FinMind Taiwan market-data API.
@@ -1507,7 +1517,7 @@ class FinMindLiveFetcher:
         quota_meta: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
-            payload = json.loads(raw.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_finmind_object)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise FinMindFetchError("FinMind response is not valid UTF-8 JSON") from exc
 

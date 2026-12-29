@@ -601,3 +601,56 @@ def test_broker_row_without_a_stock_code_is_not_completion_evidence() -> None:
     row = {"date": "2026-12-24", "buy": 1000, "sell": 1000}
     assert validate_broker_row_identity(row, expected_symbol="2330", expected_trade_date="2026-12-24") is None
     assert validate_broker_row_identity({**row, "stock_id": "2330"}, expected_symbol="2330") == ("2026-12-24", "2330")
+
+
+class _RawBody(fm.FinMindLiveFetcher):
+    """Real request building and JSON parsing; only the wire bytes are injected."""
+
+    def __init__(self, duplicated):
+        super().__init__()
+        self.duplicated, self.calls = duplicated, 0
+
+    def resolve_token(self):
+        return TOKEN
+
+    def _get_raw(self, url, *, token, max_bytes=None):
+        self.calls += 1
+        symbol = url.split("data_id=")[1].split("&")[0]
+        fields = {"stock_id": ('"9999"', f'"{symbol}"'), "date": ('"2026-12-23"', '"2026-12-24"')}
+        rows = []
+        for buy, sell, trader in ((1000, 0, "a"), (0, 1000, "b")):
+            parts = [f'"securities_trader": "{trader}"', f'"buy": {buy}', f'"sell": {sell}']
+            for key, (other, wanted) in fields.items():
+                stated = {None: (wanted,), "target_last": (other, wanted), "target_first": (wanted, other)}
+                values = stated[self.duplicated[1] if self.duplicated and self.duplicated[0] == key else None]
+                parts += [f'"{key}": {value}' for value in values]
+            rows.append("{" + ", ".join(parts) + "}")
+        return ('{"status": 200, "data": [' + ", ".join(rows) + "]}").encode(), {"http_status": 200}
+
+
+@pytest.mark.parametrize("duplicated", [
+    None, ("stock_id", "target_last"), ("stock_id", "target_first"), ("date", "target_last"), ("date", "target_first"),
+])
+def test_r10_duplicate_json_keys_are_never_stored_as_a_complete_market(tmp_path, monkeypatch, duplicated):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
+    now, symbols = datetime(2026, 12, 26, 12, 25, tzinfo=timezone.utc), {str(2000 + i) for i in range(1000)}
+    clock = Clock()
+
+    def collect(fetcher):
+        return fbb.run_whole_market_session(
+            market_data_root=tmp_path, trade_date="2026-12-24", fetcher=fetcher, expected_symbols=symbols,
+            now=lambda: now, monotonic=clock.monotonic, sleep=clock.sleep, max_wall_seconds=2400)
+
+    first = _RawBody(duplicated)
+    result = collect(first)
+    again = _RawBody(duplicated)
+    second = collect(again)
+    probe = fbb.verify_whole_market_session(tmp_path, "2026-12-24", expected_symbols=symbols)
+    if duplicated is None:
+        assert (result["status"], result["rows"], first.calls) == ("complete", 2000, 1000), result
+        assert (second["status"], again.calls) == ("already_complete", 0), second
+        assert probe["passed"], probe
+    else:
+        assert result["status"] != "complete" and result.get("partition_row_count", 0) == 0, result
+        assert second["status"] != "already_complete" and not probe["passed"], (second, probe)
+        assert 0 < first.calls <= 1000, first.calls

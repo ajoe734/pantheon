@@ -3720,3 +3720,60 @@ def test_ssf_accepted_market_column_spellings_are_accepted_on_readback(old, new)
     ]
     for record in execute_provider_owned_adapter(**call):
         assert _ssf_raw_rows_error(record.metadata["normalized_row"], record.metadata, "2026-12-23") is None
+
+
+def _r10_fetch(connector_id: str, payload: list):
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    provider = chip_profile_provider(connector_id)
+    fetch = SourceProvisioningReconciler._fetch_for_requirement(
+        None, dict(provider.fetch_config()), connector_id=connector_id, requirement=None)
+    fetch["request"] = {**fetch["request"], "payload": payload}
+    return execute_provider_owned_adapter(
+        connector=provider.connector(), fetch=fetch, trace_id="r10", job_parameters={})
+
+
+_R10_OUTER = {"Code": "6488", "Date": "1151224"}
+
+
+@pytest.mark.parametrize("outer,inner", [
+    ({"Date": "1151223"}, {}), ({}, {"Date": "1151223"}), ({}, {"Code": "6489"}), ({}, {"symbol": "6489"}),
+    ({"Date": "1151223"}, {"Code": "6489"}), ({}, {"\u65e5\u671f": "1151223"}),
+])
+def test_r10_institutional_row_and_nested_raw_row_must_agree(outer, inner) -> None:
+    row = {**_R10_OUTER, **outer, "raw_row": {**_R10_OUTER, **inner}}
+    with pytest.raises(SourceEvidenceError, match="conflict|different dates"):
+        _r10_fetch("tw-official-tpex-institutional-flow", [row])
+
+
+@pytest.mark.parametrize("row", [
+    dict(_R10_OUTER), {**_R10_OUTER, "raw_row": {"Code": "6488", "Date": "20261224"}},
+    {"Code": "6488", "raw_row": dict(_R10_OUTER)},
+])
+def test_r10_institutional_agreeing_rows_are_stored_under_one_date(row) -> None:
+    records = _r10_fetch("tw-official-tpex-institutional-flow", [row])
+    assert [r.metadata["date"] for r in records] == ["2026-12-24"]
+
+
+_R10_TX = {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "\u4e00\u822c",
+           "Open": "1", "High": "1", "Low": "1", "Last": "1", "Volume": "1", "SettlementPrice": "1",
+           "OpenInterest": "1"}
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("connector_id", ["tw-taifex-tx-daily", "tw-taifex-institutional-positions"])
+def test_r10_single_session_taifex_response_cannot_mix_days(connector_id, mixed) -> None:
+    other = "20261223" if mixed else "20261224"
+    if connector_id == "tw-taifex-tx-daily":
+        rows = [_R10_TX, {**_R10_TX, "Date": other, "ContractMonth(Week)": "202702"}]
+    else:
+        fixture = Path(__file__).parent / "fixtures/taifex_openapi_forms/institutional_json_derived.json"
+        row = json.loads(fixture.read_text(encoding="utf-8-sig"))[0]
+        key = "\u65e5\u671f" if "\u65e5\u671f" in row else "Date"
+        rows = [{**row, key: "20261224"}, {**row, key: other}]
+    if mixed:
+        with pytest.raises(SourceEvidenceError, match="mixes session dates"):
+            _r10_fetch(connector_id, rows)
+    else:
+        assert {r.metadata["date"] for r in _r10_fetch(connector_id, rows)} == {"2026-12-24"}
