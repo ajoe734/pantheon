@@ -1,0 +1,138 @@
+{
+  "task_id": "DEV-FIX-0E4BBCD73B1E1FB0",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "origin_task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "problem": "scheduler-collector-delivery-release",
+  "baseline": "7470a8f7775f9d8cac50f2c3f905bcc3b40c87b8",
+  "scheduler_blob": "6bddda6ea15720d2d0abc6614c9ed96847b44d86",
+  "regression": {
+    "command": "python -m pytest -q services/source_ingestion/tests/test_scheduler.py -k collector_delivery_retry --tb=short",
+    "setup": "Run IngestionScheduler.run_once with cyclic GC off. Each CollectorDelivery owns an exclusive nonblocking flock on a temporary file. The first validate compares one record against an empty proof.",
+    "before": {
+      "exit": 1,
+      "failed": 6,
+      "validate_and_processing": "store_busy on retry, only one acquisition",
+      "acknowledgement": "Cannot transition ingest run from completed to failed"
+    },
+    "after": {
+      "exit": 0,
+      "passed": 6,
+      "recovery": "Second acquisition succeeds at the original watermark. Only the second delivery is acknowledged.",
+      "exhaustion": "Three acquisitions, original error text and classification, one retry_exhausted entry, unchanged watermark, lock available on return."
+    }
+  },
+  "exit_paths": [
+    "On fetch, connector/type checks, proof validation, composition, record processing or acknowledgement exceptions, keep the error text and typed payload only. Clear fetched, batch and delivery in finally before the next fetch or final DLQ.",
+    "All rejected records return the rejection and record DLQ without a delivery, acknowledgement or watermark change.",
+    "Direct acknowledgement runs before terminal completion. A failed acknowledgement can still retry or transition to failed. Terminal persistence errors propagate without repeating a successful acknowledgement.",
+    "On deferred or mixed-source success the result owns the delivery until the pipeline acknowledges it. The scheduler does not publish the watermark in these paths."
+  ],
+  "collector_replay": {
+    "pr": 9380,
+    "head": "4699ff20502948046103a42c78664377819ee7f8",
+    "finding": "review_findings_cff0a67ee4 residual",
+    "scope": "Offline composition only. The candidate and baseline have the same scheduler blob 1b6066de47c1b20fdb3df3596947424c900de786. The current dev delivery contract has no release callback. No candidate API is imported by the fix.",
+    "recipe": [
+      "Extract git archive of the candidate head for services, deploy/collector, config, scripts and integrations into a fresh mktemp -d directory.",
+      "Join probe_lines with newlines as test_retry.py there. Run python -m pytest -q -s test_retry.py --tb=short from that directory.",
+      "Copy only the scheduler.py under review into the extracted services/source_ingestion directory and repeat. Both real ordered and newest-close pulls use local directory transport."
+    ],
+    "probe_lines": [
+      "import gc",
+      "import pytest",
+      "from datetime import datetime, timezone",
+      "from services.source_ingestion.tests import test_intraday_volume_bounds as b",
+      "from services.source_ingestion.connectors import collector_bundle as cb",
+      "",
+      "@pytest.mark.parametrize('cadence', [0, 1800])",
+      "def test_retry(tmp_path, monkeypatch, cadence):",
+      "    monkeypatch.setenv(b.ENV, \"2330.TWSE\")",
+      "    host = tmp_path / \"host\"",
+      "    w = b._PriceWorld(tmp_path, monkeypatch, b._collector_modules()[2].SOURCE,",
+      "                      cadence_seconds=cadence, max_attempts=2)",
+      "    w.transport = cb.LocalDirectoryBundleTransport(host)",
+      "    object.__setattr__(w.transport, 'reads', [])",
+      "    w.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)",
+      "    b._publish_price(host)",
+      "    assert w.run_tick().run.raw_count == 1",
+      "    b._publish_components_after_price(host)",
+      "    original = cb.CollectorDelivery.validate",
+      "    held = []",
+      "    def validate(self, records):",
+      "        lock = cb.lock_volume_components(w.raw_root)",
+      "        held.append((len(records), lock is None))",
+      "        if lock is not None:",
+      "            lock.close()",
+      "        if len(held) == 1:",
+      "            raise cb.SourceEvidenceError('validate failed')",
+      "        return original(self, records)",
+      "    monkeypatch.setattr(cb.CollectorDelivery, 'validate', validate)",
+      "    gc.disable()",
+      "    try:",
+      "        result = w.run_tick()",
+      "        reasons = w.fetch_state()['collector_outcome']['observed']['reasons']",
+      "        lock = cb.lock_volume_components(w.raw_root)",
+      "        print(cadence, held, reasons, result.run.status.value, result.run.raw_count, \"free\", lock is not None)",
+      "        assert lock is not None",
+      "        lock.close()",
+      "        assert held == [(4, True), (4, True)]",
+      "        assert not any('store_busy' in reason for reason in reasons)",
+      "        assert result.run.raw_count == 4 and result.run.status.value == 'completed'",
+      "    finally:",
+      "        gc.enable()"
+    ],
+    "before": {
+      "exit": 1,
+      "failed": 2,
+      "stdout": [
+        "0 [(4, True), (0, True)] ['collector_volume_components_rows_unstored:1', 'collector_volume_components_store_busy:1'] completed 0 free False",
+        "1800 [(4, True), (0, True)] ['collector_volume_components_rows_unstored:1', 'collector_volume_components_store_busy:1'] completed 0 free False"
+      ]
+    },
+    "after": {
+      "exit": 0,
+      "passed": 2,
+      "stdout": [
+        "0 [(4, True), (4, True)] [] completed 4 free True",
+        "1800 [(4, True), (4, True)] [] completed 4 free True"
+      ]
+    }
+  },
+  "return_path": "After merge, report to INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225 at the DEV-6 scheduler retry finding. Recheck both cadences when synchronizing #9380. Original delivery and external acceptance remain with the minute chain.",
+  "runtime_budget": "No new or changed recurring job, emitter, or persistent writer. No added hosted files, rows, bytes per day, or retention changes. Existing retry limit, source cadence and cleanup remain unchanged.",
+  "manifest_sync_required": false,
+  "hosted_actions": [],
+  "residual_findings": [],
+  "verification": [
+    {
+      "command": "python -m pytest -q --tb=short services/source_ingestion/tests/test_scheduler.py -k collector_delivery",
+      "exit": 0,
+      "passed": 11,
+      "deselected": 24
+    },
+    {
+      "command": "python -m pytest -q --tb=short services/source_ingestion/tests/{test_scheduler,test_ingest_run,test_bounded_ingestion,test_collector_outcome_truth,test_collector_market_provenance_bound,test_collector_priority_latest_boundary_verify}.py",
+      "exit": 0,
+      "passed": 175,
+      "skipped": 3
+    },
+    {
+      "command": "python -m pytest -q --tb=short services/source_ingestion/tests/{test_scheduled_connector*,test_collector_bundle_connector,test_collector_partial_bundle_resolution,test_collector_paused_recovery}.py -k \"acknowledg or delivery or retry or watermark or failure or replay or dlq or rejected\"",
+      "exit": 0,
+      "passed": 91,
+      "skipped": 1,
+      "deselected": 298
+    },
+    {
+      "command": "timeout 240 python -m pytest -q --tb=short services/source_ingestion/tests/{test_scheduler,test_scheduled_connector*,test_ingest_run,test_bounded_ingestion}.py",
+      "exit": 124,
+      "result": "timeout, incomplete"
+    },
+    {
+      "command": "timeout 240 python -m pytest -q --tb=short services/source_ingestion/tests/test_collector_*.py",
+      "exit": 124,
+      "result": "timeout, incomplete"
+    }
+  ]
+}
