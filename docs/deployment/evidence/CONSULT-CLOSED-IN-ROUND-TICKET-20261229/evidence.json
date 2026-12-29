@@ -1,0 +1,99 @@
+{
+  "task_id": "CONSULT-CLOSED-IN-ROUND-TICKET-20261229",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "root_cause_class": "RC2 WP2.3 / RC6 WP6.1 WP6.4",
+  "functional_evidence_only": true,
+  "baseline": {
+    "dev": "c879518a9dc439a1dff43adf5ba879b1a0e5fdb9",
+    "dependency": "BFF-INBOX-PRESERVE-READY-MEETING-WORK-20261229 (#9494)",
+    "reproduction": "Isolated PostgreSQL 16, coordinator test_round_join.py. Exit 1, both persona and human cases failed at the empty issuing meeting array after a single dispatch and successful next-meeting read.",
+    "cause": "Consultation kept the round-two receipt but only enriched adoption and prior work. BFF omitted that receipt and the probe checked only closing adoptions."
+  },
+  "contract": [
+    "Verify the closed round-two wait and successful dispatch receipt against the tenant, meeting, source, deterministic Research ticket and downstream pointer. Never infer issuance from a wait, narrative or prior work.",
+    "Keep the original assignment and the current owner read separate. Exclude a matching same-meeting submission snapshot from display only after verifying the resumed dispatch. Retain older work and apply viewer, evidence and failed review rules. Preserve executor snapshots across HTTP retries.",
+    "Check the same Research ticket, evidence, viewer denial and next-meeting opportunity through acceptance/probes/meeting-action-followthrough. An open revision zero ticket remains pending submission and independent acceptance."
+  ],
+  "runtime_budget": {
+    "trigger": "Existing detail GET only. No extra list reads. At most one additional Research GET per eligible detail. A resumed snapshot and its issuing receipt share a single ticket read. Executor replay keeps the original round inputs.",
+    "storage": "Request-local projection. No new or changed persistent writer, schedule, queue, cache or service. Zero persistent objects and zero bytes of daily growth. Request memory is released on return."
+  },
+  "manifest_sync_required": false,
+  "hosted": "Coordinator owns read-only verification of the deployed exact version. No hosted probes, deployment, data edits or ticket issuance by the worker.",
+  "residual_findings": [
+    {
+      "owner": "RC6 WP6.3 ACCEPTANCE-COCKPIT-READ-MODEL-20261209",
+      "finding": "Coordinator reported probe:cockpit-roster-under-concurrent-reads as the sole failure on Root 52513352578. The official same-version read-only rerun at 13:34Z passed 5+2. Original verdict retained. No cockpit changes."
+    }
+  ],
+  "review_resubmission": {
+    "previous_head": "666945b73debb8d54f0fc1df602b1db6f7b042ba",
+    "previous_ci": "https://github.com/ajoe734/pantheon/actions/runs/52558439688/attempts/2",
+    "previous_result": "Job 162619806434 failed on a single 600s timeout. The existing retry 162641879165 passed all 335 files, including 297 tests in scripts/test_dev_tw_market_refresh.py in 451.2s. Service suites 162648408702 and status publication 162648583225 succeeded. These results apply only to the previous head.",
+    "residual": "The market refresh file has the same blob e4c03dd64b6f54b6c3c4d38327c0036cea651881 on both branches. PR #9453 tracks the timeout. No manual rerun or test changes during resubmission.",
+    "dev": "8af40b8681799c5d31a189bd8329ba826dee5861",
+    "tested_merge": "72ea57179583b70ee40bff782c056abba8cc8404",
+    "verification": "The base refresh brought in #9500 and #9501. All ten task files matched the previous head before this evidence update. Repeated the validation batches below using the same interpreter provisioning and disposable PG16 setup.",
+    "validation_batch_numbers_one_based": [1, 4, 5, 6],
+    "passed_per_batch": [9, 7, 423, 573],
+    "exit_codes": [0, 0, 0, 0],
+    "passed": 1012
+  },
+  "validation": {
+    "base": "8a2fa30177dcc69647fdec0a136598ac9e4d766c",
+    "code_and_tests": "414ae89acd547c7124f2aaaaa05013502f24ed04",
+    "regression": {
+      "before": "PR #9499 at 47c7f81e6a plus dev base refresh. Isolated PG16 test_round_in_time.py failed with exit 1. The executor stored the submitted snapshot for round three in prior_actions. Deduplication hid the issuing receipt and check_chain reported m1_has_no_adopted_actions.",
+      "after": "The same replay sees one in_round_actions receipt and no duplicate in actions or prior_actions. The original open assignment has a submitted revision 1 owner read. The probe marks M1 valid and the submission pending independent acceptance. Executor HTTP reload and sync preserve the prior snapshot, receipt and synthesis. The next agenda reads the same submitted ticket.",
+      "collection_before": "Coordinator replay at e867eab08df4 had 19 failures, 1 setup error and 1 pass. Ticket-free C2 detail imported an absent Research reader. Early stack import also prevented pytest from preserving the second module's adapter imports.",
+      "collection_after": "Detail imports read_action_status only after checking for a ticket. The round test delegates setup and teardown to the existing stack fixture at runtime. The brief's ordered selection, both full files in the same order and a standalone cold run passed without shared conftest changes."
+    },
+    "isolation": "Interpreter provisioned by scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. All batches used scripts.disposable_container.postgres_container with postgres:16-alpine, RESEARCH_MEETING_TEST_DSN on loopback and per-test schemas. EV denotes the coordinator's read-only check-20261226-PyhrFe70 directory. No hosted data used.",
+    "command_prefix": "python3 -B -m pytest -p no:cacheprovider -q --tb=short --disable-warnings -rs",
+    "batches": [
+      {
+        "args": "services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_persona_meetings.py -k \"test_new_round_ticket_returned_before_close or test_paged_research_ticket_source_is_unresolved or test_both_consultation_classes_gate_panel or test_mt2_meeting_held_with_slow_gateway\"",
+        "timeout_seconds": 240,
+        "passed": 9,
+        "exit": 0
+      },
+      {
+        "args": "services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_persona_meetings.py",
+        "timeout_seconds": 1200,
+        "passed": 384,
+        "exit": 0
+      },
+      {
+        "args": "services/consultation/tests/test_persona_meeting_action_loop.py::test_new_round_ticket_returned_before_close_preserves_executor_snapshot",
+        "timeout_seconds": 180,
+        "passed": 1,
+        "exit": 0
+      },
+      {
+        "args": "\"$EV/test_round_join.py\" \"$EV/test_round_inbox.py\" \"$EV/test_round_in_time.py\" \"$EV/test_round_review_at_close.py\"",
+        "timeout_seconds": 300,
+        "passed": 7,
+        "exit": 0
+      },
+      {
+        "args": "services/control-plane/bff/meetings services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_management_display_names.py acceptance/test_meeting_review_disposition.py",
+        "timeout_seconds": 900,
+        "passed": 423,
+        "exit": 0
+      },
+      {
+        "args": "services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/test_workflow_executor.py acceptance/test_meeting_action_followthrough.py",
+        "timeout_seconds": 1050,
+        "passed": 573,
+        "exit": 0
+      }
+    ],
+    "passed": 1397,
+    "checks": [
+      "git diff --check origin/dev...HEAD",
+      "python3 scripts/git/diff_budget.py --base origin/dev"
+    ],
+    "counting": "Includes 9 focused and 1 standalone repeat. The other four batches passed 1387 tests with no skips, including the submitted v1, accepted v2 and returned v2 replays."
+  }
+}
