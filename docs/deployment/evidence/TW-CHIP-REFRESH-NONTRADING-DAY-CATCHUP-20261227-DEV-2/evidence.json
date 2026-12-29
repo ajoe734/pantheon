@@ -9,9 +9,9 @@
  "delivery_state": "in_review_not_merged_deployed_or_accepted",
  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
  "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
- "base_dev_sha": "7470a8f7775f9d8cac50f2c3f905bcc3b40c87b8",
- "tests_verified_on_base_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
- "verified_base_dev_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+ "base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
+ "tests_verified_on_base_sha": "9a78b17e7147b69678ee31b104ef312634ec3782",
+ "verified_base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "parent_pr": 9427,
@@ -29,9 +29,7 @@
    "record_date_with_9449": "2026-12-23",
    "record_as_of_date_with_9449": null,
    "ingest_job_run_date": "2026-12-24",
-   "raw_and_normalized_ref_dates": [
-    "2026-12-23"
-   ],
+   "raw_and_normalized_ref_dates": ["2026-12-23"],
    "keyed_partition_1223_exists": true,
    "keyed_partition_1224_exists": false
   },
@@ -39,9 +37,7 @@
    "preflight_session_date": "2026-12-23",
    "prepare_run_date": "2026-12-23",
    "fanout_job_run_date": "2026-12-23",
-   "raw_normalized_keyed_dates": [
-    "2026-12-23"
-   ],
+   "raw_normalized_keyed_dates": ["2026-12-23"],
    "second_preflight": "skipped/holiday (session_date=2026-12-23, 0 external requests)",
    "delayed_in_tolerance_1225_0655": "prepare=2026-12-24, provider=2026-12-23, stored=2026-12-23, ingest_job.run_date=2026-12-24, verifier=not_yet_published",
    "delayed_late_1226_0825": "prepare=2026-12-24, provider=2026-12-23, stored=2026-12-23, verifier=provider_publication_late",
@@ -78,7 +74,8 @@
    "docs/operations/storage-manifest.json",
    "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227/evidence.json",
    ".github/workflows/dev-tw-market-refresh.yml",
-   ".github/workflows/branch-ci.yml"
+   ".github/workflows/branch-ci.yml",
+   "services/source_ingestion/market_data_storage.py (keyed_receipts came from DEV-FIX-2C1BC973DC0BDB31, PR #9472)"
   ]
  },
  "connector_inventory": {
@@ -159,48 +156,16 @@
   "other_audited_tw_sources": [
    {
     "connector_id": "tw-twse-tpex-official-market",
-    "datasets": [
-     "tw_price_daily",
-     "tw_securities_lending",
-     "tw_day_trading"
-    ],
+    "datasets": ["tw_price_daily", "tw_securities_lending", "tw_day_trading"],
     "note": "cash close remains 13:30 Taipei; lending/day_trading guarded by #9449 provider_adapters.py"
    },
-   {
-    "connector_id": "tw-tdcc-shareholding-distribution",
-    "dataset": "tdcc_shareholding_distribution",
-    "note": "weekly schedule; provider-dated guard via #9449"
-   },
-   {
-    "connector_id": "tw-official-twse-industry-classification",
-    "dataset": "tw_industry_classification",
-    "note": "company_profile=True; early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-official-tpex-industry-classification",
-    "dataset": "tw_industry_classification",
-    "note": "company_profile=True; early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-monthly-revenue",
-    "dataset": "tw_monthly_revenue",
-    "note": "early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-quarterly-statements",
-    "dataset": "tw_financial_statement",
-    "note": "early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-valuation",
-    "dataset": "tw_valuation_bwibbu",
-    "note": "early non-trading skip preserved"
-   },
-   {
-    "connector_id": "tw-finmind-kbar-1m",
-    "dataset": "tw_price_1m",
-    "note": "early non-trading skip preserved"
-   }
+   {"connector_id": "tw-tdcc-shareholding-distribution", "dataset": "tdcc_shareholding_distribution", "note": "weekly schedule; provider-dated guard via #9449"},
+   {"connector_id": "tw-official-twse-industry-classification", "dataset": "tw_industry_classification", "note": "company_profile=True; early non-trading skip preserved"},
+   {"connector_id": "tw-official-tpex-industry-classification", "dataset": "tw_industry_classification", "note": "company_profile=True; early non-trading skip preserved"},
+   {"connector_id": "tw-finmind-monthly-revenue", "dataset": "tw_monthly_revenue", "note": "early non-trading skip preserved"},
+   {"connector_id": "tw-finmind-quarterly-statements", "dataset": "tw_financial_statement", "note": "early non-trading skip preserved"},
+   {"connector_id": "tw-finmind-valuation", "dataset": "tw_valuation_bwibbu", "note": "early non-trading skip preserved"},
+   {"connector_id": "tw-finmind-kbar-1m", "dataset": "tw_price_1m", "note": "early non-trading skip preserved"}
   ]
  },
  "runtime_budget_and_external_request_caps": {
@@ -264,49 +229,38 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 154,
+  "total_def_test_functions": 155,
   "tests_skipped": 0,
-  "local_full_suite": "426 passed in 363.05s on 55e3d6c327 (390.58s before the r6 size move), under the 600s CI cap"
+  "local_full_suite": "435 passed on b5f6295a96: 509.99s (load 9-19); 580.10s and 416.83s in other runs of this round (load 14-24)"
  },
  "verification": [
   {
-   "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+   "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev...HEAD && diff_budget.py --base origin/dev --head HEAD",
    "exit_code": 0,
-   "result": "ok; see PR head for the diff budget table"
+   "result": "ok"
   },
+  {"command": "pytest scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "435 passed in 509.99s"},
   {
-   "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+   "command": "pytest test_deploy_script_size_bounds, acceptance/test_finmind_schedule, 10 source_ingestion chip/connector suites -k 'not live_read_only_smoke'",
    "exit_code": 0,
-   "result": "426 passed in 363.05s"
+   "result": "654 passed, 1 deselected"
   },
+  {"command": "pytest 9 source_ingestion controller/broker/storage/universe suites", "exit_code": 0, "result": "576 passed"},
+  {"command": "pytest test_source_ingest_deploy_diagnostics_contract.py test_dev_tw_market_refresh_workflow.py", "exit_code": 0, "result": "166 passed"},
   {
-   "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider scripts/test_deploy_script_size_bounds.py acceptance/test_finmind_schedule.py services/source_ingestion/tests/test_{refresh_connector_reregistration,provider_management_coverage,tw_margin_session_chain_wired,chip_readback_published_session_freshness,provider_adapter_chip_session_and_bounds,tw_official_chip_full_market,chip_publication_schedule,taiwan_official_connectors,finmind_taiwan_connectors,finmind_broker_whole_market_per_symbol,controller_worker,finmind_broker_backfill,taifex_openapi_response_forms,datasets_keyed_write,market_data_foundation,active_universe,persona_source_reconciler}.py -k 'not live_read_only_smoke'",
+   "command": "pytest test_deploy_nonprod_vm.py -k 'taifex or chip_preflight or chip_entrypoint or ssf or finmind or bounded or twse_margin'",
    "exit_code": 0,
-   "result": "1184 passed, 1 deselected"
+   "result": "112 passed"
   },
-  {
-   "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_dev_tw_market_refresh_workflow.py",
-   "exit_code": 0,
-   "result": "166 passed"
-  },
-  {
-   "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k (taifex|chip_preflight|chip_entrypoint|ssf, then finmind|bounded|twse_margin) in two bounded batches",
-   "exit_code": 0,
-   "result": "19 + 93 = 112 passed (the 19 were run before a one-line relaxation, then the failing case was rerun: 2 passed)"
-  },
-  {
-   "command": ".venv-pantheon/bin/python -m pytest -q -p no:cacheprovider <18 downstream test files naming taifex_ssf or its adapter: data-plane, regime, lean_runtime, telemetry, catalogue>",
-   "exit_code": 0,
-   "result": "977 passed, 94 subtests passed"
-  }
+  {"command": "18 downstream taifex_ssf suites (round 6, not rerun)", "exit_code": 0, "result": "977 passed"}
  ],
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "base_dev_sha": "7470a8f7775f9d8cac50f2c3f905bcc3b40c87b8",
-  "tests_verified_on_base_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
-  "verified_base_dev_sha": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+  "base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
+  "tests_verified_on_base_sha": "9a78b17e7147b69678ee31b104ef312634ec3782",
+  "verified_base_dev_sha": "68b5da28fac586c3bd7997aca5851120c8db843c",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -342,7 +296,7 @@
    "disposition": "deferred_out_of_scope_record_for_coordinator"
   }
  ],
- "tests_verified_on_head": "55e3d6c327 (last code commit; later commits change this evidence file only)",
+ "tests_verified_on_head": "b5f6295a96; later commits merge dev (no file of this task changed) and this evidence/register text",
  "earlier_review_rounds": "Round 1-5 rejection fix narratives: git history of this file at 6669ad29642a and PR #9453.",
  "writer_runtime_budget": {
   "manifest_sync_required": true,
@@ -385,11 +339,16 @@
    "bound_proof": "keyed: 100000 B/day budget; run files and scheduler log: none, record cap 5000 per run only"
   }
  },
- "codex2_round6_rejection_fixes": [
-  "1: SSF records no longer repeat snapshot_contract_underlyings / snapshot_observed_underlyings (readers derive observed = scope - empty). The empty-set tombstone gets a symbol key, so it persists in the keyed store. 380 records: 100748 B (refused) before, 89273 B after (offline measurement, limit 100000).",
-  "2: success and skip need the run's own storage evidence (chip_receipt_storage_error): no keyed refusal; for SSF also latest_run, ingest_job, raw market row and, outside keyed_only, raw/normalized receipt refs and record raw refs of the same run, date and row count. keyed_only has no refs to compare: manifest identity and refusals only. Conflicting SSF column aliases are refused.",
-  "3: margin anchors read run files and keyed partitions; an undated-only previous partition is compared with stored dated history.",
-  "4: stored anchors check payload_raw_dates and event_time; a batch sharing under half of the symbols is refused and unnumbered rows outside the overlap stay in the denominator; full-market rows without a security code or with conflicting duplicates are refused, identical duplicates counted once.",
-  "Kept as before: an undated-only previous partition with no dated history in the 10-session window is still the governed pre-7655 first load."
+ "codex2_round7_fixes": [
+  "1: success/skip need keyed_receipts written|unchanged for this run, session partition and row count; preserved, error, no_key or no entry is not proof. The full fanout replay passes the writer's own manifest.",
+  "2: 380 full-field SSF rows fit the unchanged 100000 B budget (57840 B, measured by PR #9472).",
+  "3: all chip connectors need a successful receipt, matching manifest run/count, latest_run and run-file refs under this dataset's tree; SSF raw rows must carry contract, month, date and matching underlying; snapshot_underlyings must equal the scope.",
+  "4: anchors check every date field (event_time on the Taipei day, broken text refused), refuse dated rows without a symbol; new symbols without a previous balance stay in the denominator.",
+  "5: full-market and SSF alias conflicts match column names the way the readers do.",
+  "6: register names Claude; test_preflight_calendar_pin_and_equity_admission_stay_enforced keeps calendar_evidence_refresh_needed for the official market and expects dataset_missing for the chip profile, where the pinned governed calendar now decides."
+ ],
+ "behaviour_notes": [
+  "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'.",
+  "The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override."
  ]
 }
