@@ -4,25 +4,46 @@
   "reviewer": "Codex2",
   "recorded_on": "2026-12-29",
   "cause": "Both demand reconciles in PoolAutonomyCycle started the Research template search before record_discovery, so a fast worker picked a template without this cycle's match requests.",
-  "change": "The cycle's reconciles send search=false; after discovery is recorded it issues one ordinary reconcile that starts the search (also on a failed cycle). A reconcile without the flag behaves as before.",
+  "change": "The cycle's reconciles send search=false; Research confirms the hold in its answer (body search=deferred, or header X-Template-Search on an error raised after the demands were saved). After discovery is recorded, or when the cycle fails, the cycle issues one ordinary reconcile only if a hold was confirmed. A reconcile without the flag behaves as before.",
   "not_changed": "Template selection, gate, scoring, policy, deadlines, run and time budgets, approvals, cancellation, acceptance probes, schemas.",
   "scope_of_claim": "Fixes the lost first-match priority. It does not claim the ordering explains the failed evaluations of 2026-12-28. No hosted writes and no hosted proof; hosted acceptance stays with the coordinator.",
-  "rollout": "Either service order is safe: an old Research ignores the flag (previous timing), an old persona never sends it.",
+  "rollout": "Old Research with new persona: no confirmation, so no added trigger; the number of searches is as before, and the ordering fix is not in effect. New Research with old persona: the flag is never sent. The fix needs both upgraded.",
   "writers": {
     "manifest_sync_required": false,
     "new_persistent_writes": false,
     "note": "Existing research_demands.json and Research run/task/event records only, with unchanged record shape, caps and cleanup. Cadence is the existing daily persona cycle (cron 0 10 * * 1-5). At most one search trigger per eligible demand per cycle; previously two, so run records per cycle do not grow. No hosted sizes were measured."
   },
   "tests": {
-    "environment": "Python 3.12 venv of a sibling task worktree with PYTHONPATH set to this worktree; no pytest-xdist, run in sequential batches",
-    "code_head": "38e023518a (before merging dev)",
+    "environment": "Python 3.12 venv of a sibling task worktree with PYTHONPATH set to this worktree; no pytest-xdist, sequential batches; timed-out batches were rerun smaller and are not counted",
+    "code_head": "915c3d7333 (includes dev merge)",
     "pre_fix": "With the two product files at a1deff5972 the new immediate-worker cases select alpha101:#12 instead of qlib_alpha158:CORD10.",
     "results": [
-      {"files": "services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py services/research/tests/{test_query_plan,test_persona_demand_routes_auth,test_regime_research_route}.py", "passed": 242},
-      {"files": "services/research/tests/test_template_demand_search.py (four batches)", "passed": 139},
-      {"files": "services/research/tests/{test_research_demand,test_template_match_receipts,test_persona_cycle_demand_integration}.py", "passed": 30},
-      {"files": "services/research/tests/test_candidate_registration.py", "passed": 4},
-      {"files": "services/research/tests/test_pool_evolution_integration.py", "passed": 9}
+      {
+        "files": "services/persona/test_persona_demand_discovery.py services/research/tests/{test_query_plan,test_persona_demand_routes_auth,test_regime_research_route}.py",
+        "passed": 126
+      },
+      {
+        "files": "services/persona/test_pool_autonomy_cycle.py",
+        "passed": 116
+      },
+      {
+        "files": "services/research/tests/test_template_demand_search.py (three batches)",
+        "passed": 143
+      },
+      {
+        "files": "services/research/tests/{test_research_demand,test_template_match_receipts,test_persona_cycle_demand_integration}.py",
+        "passed": 30
+      },
+      {
+        "files": "services/research/tests/test_candidate_registration.py",
+        "passed": 4
+      },
+      {
+        "files": "services/research/tests/test_pool_evolution_integration.py",
+        "passed": 9
+      }
     ]
-  }
+  },
+  "limitation": "If the first reconcile gets no answer at all after Research saved (transport timeout), no hold is confirmed and no search starts that cycle; the next cycle's reconcile starts it. Before this change that request would have searched.",
+  "review_round_2": "Codex2 reopened 7eb702862a: a failed first read lost the trigger (0 launches, base 1) and an old Research got 3 runs instead of 2. Both new regressions reproduce these numbers with the 7eb702862a product files."
 }
