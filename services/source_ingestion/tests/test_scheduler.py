@@ -368,6 +368,52 @@ def test_collector_delivery_ownership(tmp_path, delivery_lock, monkeypatch, mode
     assert releases == ([None] if explicit and mode == "rejected" else [])
 
 
+@pytest.mark.parametrize("failure", ["connector", "derived", "persist", "result"])
+def test_deferred_delivery_released_before_result_transfer(tmp_path, monkeypatch, failure):
+    from services.source_ingestion import scheduler as module
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    scheduler = _failing_scheduler(tmp_path)
+    events = []
+    connector_id = "other" if failure == "connector" else "repeat-poller"
+    records = (SourceRecord("row", connector_id, "macro", "title", "ref"),)
+    derived = ()
+    if failure == "derived":
+        derived = (SourceRecord("derived", connector_id, "market", "series", "ref",
+                                metadata={"dataset": "wrong"}),)
+    delivery = ReleasableDelivery(derived + records, lambda: events.append("ack"), lambda: events.append("release"))
+    batch = module.IngestBatch(records=records, derived_records=derived, collector_delivery=delivery,
+                               next_watermark="next")
+
+    def run():
+        return scheduler.run_once(connector_id="repeat-poller", trace_id="deferred",
+                                  fetch_batch=lambda cursor: batch, defer_commit=True)
+
+    if failure in {"connector", "derived"}:
+        result = run()
+        assert result.run.status.value == "failed" and result.collector_delivery is None
+        assert result.dlq_entries and result.watermark is None
+    else:
+        upsert = scheduler.store.upsert_run
+
+        def persist(run):
+            if run.status.value == "completed":
+                raise OSError("persist")
+            return upsert(run)
+
+        def fail_result(**kwargs):
+            raise OSError("result")
+
+        if failure == "persist":
+            monkeypatch.setattr(scheduler.store, "upsert_run", persist)
+        else:
+            monkeypatch.setattr(module, "ScheduledIngestResult", fail_result)
+        with pytest.raises(OSError, match=failure):
+            run()
+    assert events == ["release"]
+    assert scheduler.store.get_watermark("repeat-poller") is None
+
+
 def _fail_repeat(scheduler, error='parse blocked', frontier='frontier-one'):
     def fail(_):
         raise ValueError(error)

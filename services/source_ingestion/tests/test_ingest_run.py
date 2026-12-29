@@ -289,3 +289,102 @@ def test_crawl_frontier_persists_retry_backoff_replay_and_done_state(tmp_path) -
     final_item = final_store.get_frontier(queued.frontier_id)
     assert final_item is not None
     assert final_item.status == "done"
+
+
+@pytest.mark.parametrize("failure", [
+    "stamp", "derived_stamp", "classify", "processing", "audit", "storage", "snapshot",
+    "evidence", "health", "completed", "ack", "watermark", "success",
+])
+def test_pipeline_owns_deferred_delivery_until_ack(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from services.source_ingestion import pipeline
+    from services.source_ingestion.scheduler import SourceWatermark
+
+    manager = IngestManager()
+    connector = SourceConnector("macro-feed", "macro", "test", "internal", metadata={"tenant_id": "tenant"})
+    manager.register_connector(connector)
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl")
+    initial = SourceWatermark("macro-feed", "macro", "start", "2026-12-22T00:00:00Z")
+    store.update_watermark(initial)
+    scheduler = IngestionScheduler(
+        manager=manager, store=store, dead_letter_queue=DeadLetterQueue(tmp_path / "dlq.jsonl"), max_attempts=1,
+    )
+    events = []
+
+    def check(stage):
+        if failure == stage:
+            raise OSError(stage)
+        return {}
+
+    runtime = SimpleNamespace(
+        manager=manager, store=store, scheduler=scheduler,
+        SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS=300, SEARCH_INGEST_NOTIFY_URL="",
+        _assert_connector_lifecycle_allows_run=lambda connector: None,
+        _append_audit_actions=lambda actions: check("audit"),
+        record_run_observed_state=lambda *args, **kwargs: None,
+        latest_market_snapshot_store=None, evidence_repository=None, evidence_builder=None, distillation_job_queue=None,
+    )
+    service = pipeline.IngestPipelineService(runtime)
+    monkeypatch.setattr(service, "_persist_collector_market_storage", lambda result: check("storage"))
+    monkeypatch.setattr(pipeline, "persist_latest_market_snapshots", lambda *a, **kw: check("snapshot"))
+    monkeypatch.setattr(pipeline, "persist_source_evidence_refs", lambda *a, **kw: check("evidence"))
+    monkeypatch.setattr(service, "update_source_health_and_usage", lambda **kw: check("health"))
+    if failure == "classify":
+        monkeypatch.setattr(service, "_empty_industry_list_failure", lambda *a: check("classify"))
+
+    stamp = pipeline.stamp_source_record_tenant
+    upsert = store.upsert_receipt
+    update = store.update_watermark
+
+    def stamp_record(record, tenant):
+        check(record.source_id)
+        return stamp(record, tenant)
+
+    def save_receipt(receipt):
+        if receipt.status in {"processing", "completed"}:
+            assert not events
+            check(receipt.status)
+        return upsert(receipt)
+
+    def save_watermark(watermark):
+        assert events == ["ack"]
+        check("watermark")
+        return update(watermark)
+
+    monkeypatch.setattr(pipeline, "stamp_source_record_tenant", stamp_record)
+    monkeypatch.setattr(store, "upsert_receipt", save_receipt)
+    monkeypatch.setattr(store, "update_watermark", save_watermark)
+
+    def acknowledge():
+        events.append("ack")
+        check("ack")
+
+    record = SourceRecord("stamp", "macro-feed", "macro", "title", "ref")
+    derived = SourceRecord("derived_stamp", "macro-feed", "market", "series", "ref",
+                           metadata={"dataset": "tw_macro_series"})
+    delivery = ReleasableDelivery((derived, record), acknowledge, lambda: events.append("release"))
+    batch = IngestBatch(records=(record,), derived_records=(derived,), collector_delivery=delivery,
+                        next_watermark="next")
+
+    def run():
+        return service.run_job(connector=connector, trace_id="ownership", trigger_type="scheduled",
+                               fetch_batch=lambda cursor: batch)[0]
+
+    if failure in {"stamp", "derived_stamp"}:
+        result = run()
+        assert result.run.status == IngestRunStatus.FAILED
+        assert result.dlq_entries[0].reason == failure
+    elif failure == "success":
+        assert run().run.status == IngestRunStatus.COMPLETED
+    else:
+        with pytest.raises(OSError, match=failure):
+            run()
+    if failure in {"success", "watermark"}:
+        assert events == ["ack"]
+    else:
+        assert events == (["ack", "release"] if failure == "ack" else ["release"])
+    if failure == "success":
+        assert store.get_watermark("macro-feed").value == "next"
+    else:
+        assert store.get_watermark("macro-feed") == initial
