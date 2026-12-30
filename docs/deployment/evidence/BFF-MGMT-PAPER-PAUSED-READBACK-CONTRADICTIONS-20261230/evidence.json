@@ -3,8 +3,8 @@
   "owner": "Claude2",
   "reviewer": "Codex2",
   "recorded_at": "2026-12-30",
-  "tested_tree": "working tree on the merge of origin/dev f07190f9f7 into 64b727774f; product and test blobs are those committed with this record",
-  "merged_base": "f07190f9f7 (merged before these runs; it changes no BFF file)",
+  "tested_tree": "working tree on c1c80a4e9a (contains origin/dev f07190f9f7); product and test blobs are those committed with this record",
+  "merged_base": "f07190f9f7 (still the dev head at these runs)",
   "change": {
     "judgement_point": "management_read_models/service.py::_pulse_paused_book_is_proven (the #9491 proof)",
     "refuses": [
@@ -16,9 +16,10 @@
       "ledger_cash_as_of unreadable, or later than the book time or the summary's collected_at",
       "last_fill.at later than the valuation time",
       "_counted_fill_total above the book's fill_count, or a supplied executed_trade_count or ledger_fill_count other than that fill_count",
-      "without ledger_fill_count, a supplied total_trades (summary or metrics) other than that fill_count",
+      "without ledger_fill_count, a supplied total_trades (summary or metrics) that is not a non-negative int (so 2.0 and True refuse) equal to that fill_count",
       "a supplied realized_pnl or total_costs on the book that is not a number",
-      "last_fill.at earlier than the valuation period start"
+      "last_fill.at earlier than the valuation period start",
+      "on a flat book supplying both, realized_pnl minus total_costs differing from the row P&L by more than 1e-5"
     ],
     "unchanged": "Absent optional fields keep the existing contract; a single correct currency is accepted. The currency resolver, the probe, the FE and deployment are untouched. Event counters may still be lower than the book's fill_count."
   },
@@ -26,19 +27,25 @@
     "before_fix": "These tests against the 97ca114852 service.py: 86 of 220 selected (stage claim and self-contradicting book) failed; 25 of them are the upstream deployment_stage cases below, which the final tests no longer assert that way.",
     "after_fix": "Each contradiction, expired and fresh heartbeat: 2 books, subtotal 16072.837509, total_pnl null, close-b not ranked. Supplied paper claims, aliases read by the proof, and omitted fields still sum 3 (17978.114634).",
     "witness_matrix": "Re-run with #9530 8dc4df35e1 acceptance/ and this service.py, -k 'mutated_source or contradictory_paused_book or two_member_subtotal': 64 passed, 4 failed (same four as below).",
-    "test_bff_pm12_persona_league.py": "570 passed (204 s)",
-    "related_suites": "Bounded batches, all exit 0: trading pulse, pnl-today reasons, account lineage, ledger book, monitoring session, snapshot freshness, strategy metrics: 244 passed; telemetry ledger book, acceptance/test_trading_pulse_operator.py, paused paper readback: 214 passed; cockpit trading overview and tenant read model, management read-model router: 126 passed; real read models: 4 passed. An earlier combined run hit its 590 s limit and is not counted.",
-    "guards": "diff_budget exit 0 against origin/dev (production net +42, test +190, docs/evidence +49); git diff --check exit 0; no tracked execute-plans mirror",
+    "test_bff_pm12_persona_league.py": "588 passed (236 s)",
+    "related_suites": "Bounded batches, exit 0: trading pulse, pnl-today reasons, account lineage, ledger book, monitoring session, snapshot freshness, strategy metrics: 244 passed; telemetry ledger book, acceptance/test_trading_pulse_operator.py, paused paper readback: 214 passed; cockpit trading overview and tenant read model, management read-model router: 126 passed (524 s); real read models: 4 passed. Two earlier runs of the cockpit batch hit their 190 s and 280 s limits and are not counted.",
+    "guards": "git diff --check exit 0; no tracked execute-plans mirror; diff_budget recorded after this commit",
     "served_count_round": {
       "before_fix": "64b727774f service.py with the new cases: 10 failed (ledger_fill_count 1 and 0; stand-in total_trades 3, 1 and metrics 3; expired and fresh), 66 passed.",
       "after_fix": "All 10 report 2 books, subtotal 16072.837509, total_pnl null, close-b not ranked. Matching stand-in total_trades, no served count, and fewer counted events still sum 3."
     },
-    "witness_tests": "The 4 are CONTRADICTORY_QINGHE_BOOK without summary scalars (start_after_last_fill, counted_total_above_book, executed_below_book, invalid_total_costs): the witness reports inline_pnl_mismatch, metric_mismatch:pnl and pulse_stale_against_unchanged_source instead of pnl_group_value_mismatch."
+    "witness_tests": "The 4 are CONTRADICTORY_QINGHE_BOOK without summary scalars (start_after_last_fill, counted_total_above_book, executed_below_book, invalid_total_costs): the witness reports inline_pnl_mismatch, metric_mismatch:pnl and pulse_stale_against_unchanged_source instead of pnl_group_value_mismatch.",
+    "stand_in_type_and_flat_cost_round": {
+      "before_fix": "c1c80a4e9a service.py with the new cases: 12 failed (float and bool stand-in total_trades, raw and metrics; flat total_costs and realized_pnl contradictions; expired and fresh), 76 passed.",
+      "after_fix": "Each refuses that book (subtotal 16072.837509, total_pnl null, close-b not ranked for the three-row cases). Integer stand-ins, costs netted inside realized_pnl, a 4e-6 difference and either field absent still sum.",
+      "witness": "#9530 8dc4df35e1 probe unchanged, Qinghe source changed before the product builds its response, with and without summary scalars: total_trades 8.0 and total_costs 1 give covered_runtime_count 2 (16072.833438); total_trades 8 gives 3."
+    }
   },
   "limits_and_residuals": [
     "deployment_stage is also read literally ahead of the paused proof, by scope admission (binding) and record matching (summary); identical on origin/dev and not changed here. Binding deployment_stage paper_running, blank or unknown: the binding is not admitted and total_pnl is the other two books (16072.837509). ' Paper ': a separate stage group, total_pnl null. live: not in the paper subtotal; total_pnl is null on an expired heartbeat and 16072.837509 on a fresh one. Summary deployment_stage other than the binding's exact value, including paper_running and ' Paper ': summary not matched, book excluded. Changing this would alter unpaused reads and global stage handling, outside this task.",
     "A fill event's created_at is stamped at publication (paper_runtime.py OrderEvent default), while the valuation time is the ledger's filled_at. A real book whose publication crosses a second boundary, or is delayed, would be refused as a later fill. It fails closed (that book leaves the total); the review required refusing later fills, and no tolerance was added.",
     "test_close_pause_carries_a_book_that_covers_the_last_fill gave all three books one last_fill time, after close-c's valuation. Each now uses its own valuation time; its assertion is unchanged.",
+    "#9530 witness still reports ledger_fill_count_mismatch for integer total_trades 8 without ledger_fill_count (it equals the book fill_count, so the product keeps that book), and row-level codes when summary scalars are absent; both stay with #9530.",
     "#9530 witness reports row-level codes (see witness_tests; also row_pnl_currency_mismatch for currency conflicts) for unproven books although the subtotal matches; they stay with #9530. Probe and currency resolver unchanged.",
     "Because #9491 applies the same proof to the other participants of a sum holding a carried book, these refusals apply there too.",
     "Hosted was not read by this worker; acceptance after merge belongs to the release checks."

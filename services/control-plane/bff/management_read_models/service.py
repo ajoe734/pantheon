@@ -2841,7 +2841,7 @@ def _pulse_paused_book_is_proven(
     served = [raw.get(k) for k in ("executed_trade_count", "ledger_fill_count")]
     if served[1] is None:
         served += [raw.get("total_trades"), metrics.get("total_trades")]
-    if any(count not in (None, covered) for count in served):
+    if any(count is not None and (not _count(count) or count != covered) for count in served):
         return False
     # Telemetry publishes cash and its count together, copied from this book.
     ledger_cash, cash_fills = raw.get("ledger_cash"), raw.get("ledger_cash_fill_count")
@@ -2879,6 +2879,10 @@ def _pulse_paused_book_is_proven(
     if any(number is None or abs(number - book_cash) > 1e-5 for number in map(_pulse_number, given)):
         return False
     if not positions:
+        # Flat, the ledger's cash is capital plus realized P&L less costs.
+        realized, costs = (_pulse_number(facts.get(k)) for k in ("realized_pnl", "total_costs"))
+        if None not in (realized, costs) and abs(realized - costs - pnl) > 1e-5:
+            return False
         # A quote in the valuation means it still priced a holding.
         return all(refs == [] for refs in valued_marks) and abs(cash - value) <= 1e-5
     # One booked row, one holding and one valued quote per instrument.

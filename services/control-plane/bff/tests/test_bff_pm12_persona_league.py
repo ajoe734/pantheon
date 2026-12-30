@@ -2763,6 +2763,10 @@ def _close_b_stand_in_trades(total, *, nested=False):
     return apply
 
 
+def _close_b_book_facts(store):
+    return store.summaries["rt-close-b"]["ledger_book"]["account_facts"]
+
+
 def _close_b_start_after_last_fill(store):
     summary = store.summaries["rt-close-b"]
     summary["last_fill"]["at"] = "2026-12-29T02:00:00Z"
@@ -2805,6 +2809,10 @@ def _close_b_start_after_last_fill(store):
     _close_b_stand_in_trades(3),
     _close_b_stand_in_trades(1),
     _close_b_stand_in_trades(3, nested=True),
+    _close_b_stand_in_trades(2.0),
+    _close_b_stand_in_trades(2.0, nested=True),
+    lambda store: _close_b_book_facts(store).update(total_costs=1),
+    lambda store: _close_b_book_facts(store).update(realized_pnl=0),
 ], ids=["cash_fill_count", "deployment_mode", "currency", "cash_without_count", "count_without_cash",
         "float_cash_count", "raw_mode", "fill_after_valuation", "ledger_cash", "raw_cash",
         "raw_facts_cash", "raw_metrics_cash", "sample_cash", "sample_ledger_cash", "sample_value",
@@ -2813,7 +2821,8 @@ def _close_b_start_after_last_fill(store):
         "executed_below_book", "invalid_total_costs", "invalid_realized_pnl",
         "binding_camel_stage", "raw_camel_stage", "binding_mode_false", "raw_mode_false",
         "served_count_below_book", "served_count_zero", "stand_in_trades_above_book",
-        "stand_in_trades_below_book", "stand_in_metric_trades_above_book"])
+        "stand_in_trades_below_book", "stand_in_metric_trades_above_book", "stand_in_trades_float",
+        "stand_in_metric_trades_float", "flat_costs_not_in_pnl", "flat_realized_not_in_pnl"])
 @pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
 def test_close_pause_excludes_a_self_contradicting_book(contradict, alive_at, tmp_path):
     store = _ClosePauseStore()
@@ -2919,6 +2928,35 @@ def test_close_pause_sums_a_book_whose_served_counts_do_not_contradict_it(alive_
     store = _ClosePauseStore()
     store.summaries = {f"rt-{n}": _close_summary(n, pnl, alive_at=alive_at) for n, pnl in _CLOSE_PNL.items()}
     change(store.summaries["rt-close-b"])
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["raw", "metrics"])
+@pytest.mark.parametrize("total,covered", [(1, 1), (True, 0), (1.0, 0)], ids=["int", "bool", "float"])
+def test_close_pause_stand_in_trade_count_must_be_an_integer(total, covered, nested):
+    """A one-fill book, where True == 1 would pass an equality check alone."""
+    store = _ClosePauseStore()
+    summary = store.summaries["rt-close-b"]
+    summary["ledger_book"]["account_facts"]["fill_count"] = summary["ledger_cash_fill_count"] = 1
+    for sample in summary["quarter_equity_observations"]:
+        sample["fill_count"] = 1
+    for key in ("ledger_fill_count", "executed_trade_count", "total_trades",
+                "_counted_fill_through", "_counted_fill_total", "_counted_fill_ahead", "_fills_since_book"):
+        summary.pop(key, None)
+    (summary.setdefault("metrics", {}) if nested else summary)["total_trades"] = total
+    group, = _close_pulse(store)["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2 + covered
+
+
+@pytest.mark.parametrize("change", [
+    lambda facts: facts.update(total_costs=1, realized_pnl=facts["realized_pnl"] + 1),
+    lambda facts: facts.update(total_costs=0, realized_pnl=facts["realized_pnl"] + 4e-6),
+    lambda facts: facts.pop("total_costs"),
+    lambda facts: facts.pop("realized_pnl"),
+], ids=["costs_netted", "within_precision", "no_total_costs", "no_realized_pnl"])
+def test_close_pause_sums_a_flat_book_whose_realized_and_costs_do_not_contradict_it(change):
+    store = _ClosePauseStore()
+    change(_close_b_book_facts(store))
     assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
 
 
