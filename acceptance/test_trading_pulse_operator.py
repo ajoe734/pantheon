@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from acceptance.trading_pulse_facts import (
+    ambiguous_registry_identity,
     _proven_flat_paper_book, capital_return, ledger_pnl_facts, pnl_groups, pnl_scope)
 
 PATH = Path(__file__).parent / "probes/trading-pulse-operator"
@@ -2944,12 +2945,25 @@ def ambiguate_registry(kind, people, bindings):
         bindings.append({**copy.deepcopy(bindings[1]), "runtime_id": "rt-other"})
     elif kind == "conflicting_binding_claims":
         bindings[1]["binding_id"] = "rb-other"
+    elif kind == "unrelated_capital_binding_claim":
+        bindings[1].update(runtime_binding_id=bindings[1]["binding_id"],
+                           persona_capital_binding_id="pcb-own", binding_id="pcb-other")
     else:
         people.append(copy.deepcopy(people[1]))
 
 
 AMBIGUOUS_REGISTRY = ["repeated_binding", "repeated_runtime", "repeated_binding_id",
-                      "conflicting_binding_claims", "repeated_persona"]
+                      "conflicting_binding_claims", "repeated_persona",
+                      "unrelated_capital_binding_claim"]
+
+
+def test_capital_authority_reference_is_not_a_second_runtime_binding():
+    claim = {"runtime_id": "rt-1", "runtime_binding_id": "rb-1", "binding_id": "pcb-1",
+             "persona_capital_binding_id": "pcb-1"}
+    assert not ambiguous_registry_identity([], [claim])
+    # One capital authority may back two runtimes; each runtime binding is still named once.
+    assert not ambiguous_registry_identity([], [claim, {**claim, "runtime_id": "rt-2",
+                                                        "runtime_binding_id": "rb-2"}])
 
 
 @pytest.mark.parametrize("kind", AMBIGUOUS_REGISTRY)

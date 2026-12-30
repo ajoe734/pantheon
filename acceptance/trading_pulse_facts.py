@@ -164,7 +164,12 @@ def _binding_claims_match(binding, binding_id):
         return False
     if _binding_id(binding) != binding_id:
         return False
-    return all(binding.get(k) in (None, "", binding_id) for k in ("runtime_binding_id", "binding_id"))
+    # Beside an explicit runtime_binding_id, a binding_id equal to the record's own
+    # persona_capital_binding_id names the capital authority, not this runtime binding.
+    capital = binding.get("persona_capital_binding_id")
+    generic = ((None, "", binding_id, capital) if binding.get("runtime_binding_id") == binding_id
+               else (None, "", binding_id))
+    return binding.get("runtime_binding_id") in (None, "", binding_id) and binding.get("binding_id") in generic
 
 
 def pnl_definition(raw):

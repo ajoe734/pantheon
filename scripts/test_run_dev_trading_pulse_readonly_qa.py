@@ -1572,7 +1572,8 @@ def test_browser_witness_excludes_unproven_cash_time_and_degraded_book(tmp_path,
 
 
 @pytest.mark.parametrize("kind", ["repeated_binding", "repeated_runtime", "repeated_binding_id",
-                                  "conflicting_binding_claims", "repeated_persona"])
+                                  "conflicting_binding_claims", "repeated_persona",
+                                  "unrelated_capital_binding_claim"])
 def test_browser_witness_refuses_ambiguous_registry_identity_before_telemetry(tmp_path, kind):
     from acceptance.test_trading_pulse_operator import ambiguate_registry, paused_three_row_world
 
