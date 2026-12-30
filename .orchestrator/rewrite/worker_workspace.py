@@ -435,12 +435,13 @@ def _checkout_gone(path: Path) -> bool:
 
 def _task_registrations(
     repo_root: Path, branch: str, paths: tuple[Path, ...]
-) -> list[tuple[Path, Path | None]]:
-    """(private gitdir, checkout) of every registration that may be this task's.
+) -> list[tuple[Path, Path | None, str]]:
+    """(private gitdir, checkout, HEAD) of each registration that may be this task's.
 
-    A registration matches by recorded path, by task branch, or by the name Git
-    gave its private gitdir, which survives both ``worktree move`` and detach.
-    The checkout is None when Git no longer records where it was.
+    A registration is a candidate by recorded path, by task branch, or by the name
+    Git gave its private gitdir, which survives both ``worktree move`` and detach.
+    Being a candidate never permits its removal. The checkout is None when Git no
+    longer records where it was.
     """
     common = Path(_index_git(repo_root, "rev-parse", "--git-common-dir").strip())
     admins = (repo_root / common).resolve() / "worktrees"
@@ -449,7 +450,7 @@ def _task_registrations(
     names = "|".join(
         re.escape(re.sub(r"[\x00-\x20\x7f~^:?*\[\\]", "-", path.name)) for path in targets
     )
-    found: list[tuple[Path, Path | None]] = []
+    found: list[tuple[Path, Path | None, str]] = []
     for admin in sorted(admins.iterdir()) if admins.is_dir() else []:
         target = None
         with suppress(FileNotFoundError):
@@ -463,7 +464,7 @@ def _task_registrations(
             or task_branch_matches(head.removeprefix("ref: refs/heads/"), branch)
             or re.fullmatch(rf"(?:{names})[0-9]*", admin.name)
         ):
-            found.append((admin, target))
+            found.append((admin, target, head))
     return found
 
 
@@ -490,16 +491,24 @@ def _check_orphaned_gitdir(repo_root: Path, admin: Path) -> None:
 
 
 def _drop_missing_worktree_registrations(
-    repo_root: Path, branch: str, paths: tuple[Path, ...]
+    repo_root: Path, task_branch: str, branch: str, paths: tuple[Path, ...], *, leased: bool,
 ) -> None:
     """Remove this task's registrations whose checkout vanished, one by one.
 
-    Never a repository-wide prune: other vanished checkouts may hold the only
-    copy of staged work. Branch refs and commits are untouched.
+    Removal needs the exact path and a HEAD on the branch to be rebuilt. Without
+    a lease to name the path, that branch alone identifies the task. Never a
+    repository-wide prune: other vanished checkouts may hold the only copy of
+    staged work or commits. Branch refs and commits are untouched.
     """
-    for admin, target in _task_registrations(repo_root, branch, paths):
+    exact = {path.resolve() for path in paths}
+    for admin, target, head in _task_registrations(repo_root, task_branch, paths):
         if target is None or not _checkout_gone(target):
             continue
+        on_branch = head == f"ref: refs/heads/{branch}"
+        if target not in exact and (leased or not on_branch):
+            continue
+        if not on_branch:
+            raise RuntimeError("orphaned_gitdir_wrong_branch")
         _check_orphaned_gitdir(repo_root, admin)
         if os.path.lexists(target):
             target.rmdir()
@@ -2282,14 +2291,18 @@ def _checkout_writer_refusal(
 def _lease_branch_still_holds(leased: Path, recorded: str, branch: str) -> bool:
     """True if the checkout is on its recorded branch, or continued it on -vN.
 
-    A numbered branch the lease does not name yet counts only when it carries
-    commits on top of the recorded one. Renaming the checkout proves nothing.
+    A branch the lease does not name yet counts only when it has a higher number
+    and carries commits on top of the recorded one. Renaming proves nothing.
     """
     current = _index_git(leased, "branch", "--show-current").strip()
     if not (task_branch_matches(recorded, branch) and task_branch_matches(current, branch)):
         return False
     if current == recorded:
         return True
+    # The unnumbered branch is version 1.
+    older, newer = (int(name[len(branch) + 2:] or 1) for name in (recorded, current))
+    if newer <= older:
+        return False
     ref = f"refs/heads/{recorded}"
     if not _git_ref_exists(leased, ref):
         return False
@@ -2346,14 +2359,25 @@ def _original_checkout_refusal(
         _check_quiet_checkout(leased)
         return None
     # Gone is different from moved: Git still knows where a moved checkout is.
-    for admin, target in _task_registrations(source_root, branch, (leased,)):
+    registrations = _task_registrations(source_root, branch, (leased,))
+    registered = any(target == leased for _, target, _ in registrations)
+    for admin, target, head in registrations:
         if target is None:
             return "leased_checkout_unverifiable"
         if not _checkout_gone(target):
             if target != leased:
                 return "leased_checkout_moved"
-        else:
+        elif target == leased:
+            # A detached or switched HEAD may be the only name of its commits.
+            if head != f"ref: refs/heads/{leased_branch}":
+                return "leased_checkout_branch"
             _check_orphaned_gitdir(source_root, admin)
+        elif not registered:
+            # Possibly this checkout, moved and then removed, unless it is
+            # plainly on another task's branch.
+            name = head.removeprefix("ref: refs/heads/")
+            if name == head or task_branch_matches(name, branch):
+                return "leased_checkout_unverifiable"
     _scan_process_users((str(leased),), prefix="leased_checkout")
     return None
 
@@ -3367,8 +3391,9 @@ def prepare_worker_workspace(
     recorded_path = str(_layer(leases.get(workspace_task_id)).get("path") or "")
     try:
         _drop_missing_worktree_registrations(
-            repo_root, worker_task_branch(config, workspace_task_id),
+            repo_root, worker_task_branch(config, workspace_task_id), branch,
             (worktree_path, *([Path(recorded_path)] if recorded_path else [])),
+            leased=bool(recorded_path),
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return refuse(
@@ -3393,6 +3418,11 @@ def prepare_worker_workspace(
         break
     if existing is None:
         existing = _existing_worktree_for_branch(repo_root, branch, exclude_root=True)
+    if existing and _checkout_gone(existing):
+        return refuse(
+            "leased_workspace_rejected",
+            f"Cannot reuse vanished workspace {existing} of {workspace_task_id}.",
+        )
     if existing:
         worktree_path = existing
         reused = True

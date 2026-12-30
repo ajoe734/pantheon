@@ -3498,6 +3498,63 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
                     self.assertEqual(launches, [])
 
+    def test_vanished_checkout_off_its_leased_branch_is_kept(self) -> None:
+        kept = {}
+
+        def vanished(*switch):
+            def corrupt(state):
+                gitdir = self._gitdir()
+                self._git(self.worktree, "stash", "push", "-qu")
+                self._git(self.worktree, "switch", "-q", *switch)
+                (self.worktree / "scoped_service.py").write_text("only here\n", encoding="utf-8")
+                self._git(self.worktree, "commit", "-qam", "private")
+                kept.update(gitdir=gitdir, head=(gitdir / "HEAD").read_bytes())
+                shutil.rmtree(self.worktree)
+            return corrupt
+
+        for requeue in (False, True):
+            for name, corrupt in (
+                ("detached", vanished("--detach")),
+                ("other task", vanished("-c", "task/OTHER")),
+                ("unsynced version", vanished("-c", self.source_branch + "-v2")),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual((kept["gitdir"] / "HEAD").read_bytes(), kept["head"])
+
+    def test_similarly_named_registration_of_another_task_is_kept(self) -> None:
+        kept = {}
+
+        def neighbour(state):
+            other = self.worktree.with_name(self.worktree.name + "2")
+            self._git(self.repo, "worktree", "add", "-qb", "task/OTHER", str(other))
+            kept["gitdir"] = Path(self._git(other, "rev-parse", "--absolute-git-dir"))
+            shutil.rmtree(other)
+
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(neighbour, requeue=requeue)
+                self.assertEqual(launches, [1])
+                self.assertTrue((kept["gitdir"] / "HEAD").is_file())
+
+    def test_lease_never_moves_back_to_an_earlier_version(self) -> None:
+        def behind(recorded):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-qu")
+                self._git(self.repo, "branch", self.source_branch + recorded, "HEAD")
+                self._git(self.worktree, "commit", "-q", "--allow-empty", "-m", "newer")
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = (
+                    self.source_branch + recorded
+                )
+            return corrupt
+
+        for requeue in (False, True):
+            for recorded in ("-v2", "-v1"):
+                with self.subTest(recorded, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(behind(recorded), requeue=requeue)
+                    self.assertEqual(launches, [])
+
     def test_unnamed_delivery_of_the_checkout_must_be_released(self) -> None:
         def unnamed(status, *, clean=False, **extra):
             def corrupt(state):
