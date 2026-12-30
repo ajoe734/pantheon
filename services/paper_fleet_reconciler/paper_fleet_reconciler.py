@@ -4609,11 +4609,36 @@ _ACTIVE_MONITORING_SESSION_STATUSES = frozenset(
         "live",
         "starting",
         "paused",
+        "pending_pause",
         "draining",
         "stopping",
     }
 )
 _ENDED_MONITORING_SESSION_STATUSES = frozenset({"ended", "stale", "failed"})
+_BINDING_STATUS_KEYS = (
+    "binding_status",
+    "binding_state",
+    "runtime_binding_status",
+    "runtime_binding_state",
+    "lifecycle_status",
+    "lifecycle_state",
+)
+_CONTRADICTORY_BINDING_STATUSES = frozenset(
+    {
+        "active",
+        "live",
+        "running",
+        "open",
+        "starting",
+        "paused",
+        "pending_pause",
+        "pausing",
+        "draining",
+        "stopping",
+    }
+)
+_ALLOWED_STOPPED_WORKER_BINDING_STATUSES = frozenset({"retired", "stopped"})
+_ALLOWED_ENDED_SESSION_BINDING_STATUSES = frozenset({"retired", "stopped", "ended"})
 _ENDED_SESSION_CONTRADICTORY_BOOL_KEYS = (
     "active",
     "is_active",
@@ -4635,10 +4660,6 @@ _ENDED_SESSION_ROOT_STATUS_KEYS = (
     "state",
     "session_status",
     "session_state",
-    "binding_status",
-    "binding_state",
-    "lifecycle_status",
-    "lifecycle_state",
 )
 _ENDED_SESSION_NESTED_STATUS_KEYS = ("status",) + _ENDED_SESSION_ROOT_STATUS_KEYS
 _PROTECTION_NEGATIVE_BOOL_KEYS = (
@@ -4673,6 +4694,56 @@ _PROTECTION_POSITIVE_BOOL_KEYS = (
     "healthy",
     "authoritative",
 )
+
+
+def _validate_binding_status_fields(
+    container: Mapping[str, Any],
+    *,
+    label: str,
+    require_retired: bool = False,
+    allow_none: bool = False,
+    allowed_non_retired: frozenset[str] = frozenset(),
+    context_label: str = "binding",
+) -> Optional[str]:
+    """Shared fail-closed binding/lifecycle status validator across retirement,
+    stopped workers, and ended monitoring sessions (root and nested scope containers)."""
+    for key in _BINDING_STATUS_KEYS:
+        if key not in container:
+            continue
+        raw_val = container[key]
+        if raw_val is None:
+            if allow_none and not require_retired:
+                continue
+            return f"{label} has contradictory {key!r} for {context_label}: {raw_val!r}"
+        if not isinstance(raw_val, str):
+            return f"{label} has contradictory {key!r} for {context_label}: {raw_val!r}"
+        if require_retired:
+            if raw_val != "retired":
+                return f"{label} has contradictory {key!r} for retired binding: {raw_val!r}"
+        else:
+            stripped = raw_val.strip()
+            norm = stripped.lower()
+            if (
+                not stripped
+                or raw_val != stripped
+                or norm in _CONTRADICTORY_BINDING_STATUSES
+                or norm not in allowed_non_retired
+            ):
+                return f"{label} has contradictory {key!r} for {context_label}: {raw_val!r}"
+    if "exclusion_reason" in container:
+        raw_excl = container["exclusion_reason"]
+        if require_retired:
+            if raw_excl != "terminal_status":
+                return (
+                    f"{label} has contradictory exclusion_reason for retired binding: "
+                    f"{raw_excl!r}"
+                )
+        elif raw_excl not in (None, "terminal_status"):
+            return (
+                f"{label} has contradictory exclusion_reason for {context_label}: "
+                f"{raw_excl!r}"
+            )
+    return None
 
 
 def _validate_protection_evidence_health(
@@ -4739,14 +4810,7 @@ def _validate_protection_evidence_health(
             ):
                 if active_key in cur and cur[active_key] is not False:
                     return f"{cur_label} has contradictory {active_key!r}: {cur[active_key]!r}"
-            for state_key in (
-                "status",
-                "state",
-                "binding_state",
-                "binding_status",
-                "lifecycle_state",
-                "lifecycle_status",
-            ):
+            for state_key in ("status", "state"):
                 if state_key in cur:
                     if is_root and state_key == "status" and allowed_root_retired_statuses is not None:
                         if (
@@ -4762,15 +4826,19 @@ def _validate_protection_evidence_health(
                             f"{cur_label} has contradictory {state_key!r} for retired binding: "
                             f"{cur[state_key]!r}"
                         )
+            bs_err = _validate_binding_status_fields(
+                cur,
+                label=cur_label,
+                require_retired=True,
+                allow_none=False,
+                context_label="retired binding",
+            )
+            if bs_err is not None:
+                return bs_err
             if "health" in cur:
                 raw_health = cur["health"]
                 if not isinstance(raw_health, str) or raw_health not in _PROTECTION_POSITIVE_STATUSES:
                     return f"{cur_label} has non-positive 'health': {raw_health!r}"
-            if "exclusion_reason" in cur and cur["exclusion_reason"] != "terminal_status":
-                return (
-                    f"{cur_label} has contradictory exclusion_reason for retired binding: "
-                    f"{cur['exclusion_reason']!r}"
-                )
     return None
 
 
@@ -4812,6 +4880,7 @@ def _validate_stopped_worker_evidence(
             "is_live",
             "draining",
             "is_draining",
+            "pending_pause",
             "paused",
             "is_paused",
             "starting",
@@ -4827,6 +4896,16 @@ def _validate_stopped_worker_evidence(
         for state_key in state_keys:
             if state_key in src_obj and src_obj[state_key] != "stopped":
                 return f"{src_label} has contradictory {state_key!r} for stopped worker: {src_obj[state_key]!r}"
+        bs_err = _validate_binding_status_fields(
+            src_obj,
+            label=src_label,
+            require_retired=False,
+            allow_none=True,
+            allowed_non_retired=_ALLOWED_STOPPED_WORKER_BINDING_STATUSES,
+            context_label="stopped worker",
+        )
+        if bs_err is not None:
+            return bs_err
         if "health" in src_obj:
             raw_health = src_obj["health"]
             if not isinstance(raw_health, str) or raw_health not in (_PROTECTION_POSITIVE_STATUSES | {"stopped"}):
@@ -5324,6 +5403,17 @@ def classify_outbox_binding_protection(
                                                 )
                                                 break
                                     if matched_session_contra_err is not None:
+                                        break
+                                    bs_err = _validate_binding_status_fields(
+                                        s_obj,
+                                        label=s_obj_label,
+                                        require_retired=False,
+                                        allow_none=True,
+                                        allowed_non_retired=_ALLOWED_ENDED_SESSION_BINDING_STATUSES,
+                                        context_label="ended monitoring session",
+                                    )
+                                    if bs_err is not None:
+                                        matched_session_contra_err = (s_bid, bs_err)
                                         break
                     if matched_session_scope_err is None:
                         s_scope_err = _validate_paper_scope_fields(

@@ -14127,6 +14127,522 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(len(json.loads(ms_ctrl_target.read_text(encoding="utf-8"))["pending"]), 2)
             self.assertEqual(pfr._binding_state_filename(bid), pfr._binding_state_filename(bid))
 
+    def test_pr9532_r24_shared_binding_status_checks_17mb(self) -> None:
+        from copy import deepcopy
+
+        import scripts.reconcile_paper_outbox_temp as cli
+
+        bid = "rb-9517-merge"
+
+        def _atomic_write_json(path: Path, data: Any) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp")
+            tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+
+        ok_desired = {
+            "bindings": [],
+            "excluded": [{"binding_id": bid, "status": "retired", "deployment_mode": "paper"}],
+        }
+        ok_fleet = {"workers": []}
+
+        # 1. Stopped workers with contradictory binding/lifecycle statuses.
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            des_file = self._write_json(meta / "desired.json", ok_desired)
+
+            bad_workers = [
+                ("binding_status_paused", [{"binding_id": bid, "status": "stopped", "binding_status": "paused"}]),
+                ("meta_binding_state_paused", [{"binding_id": bid, "status": "stopped", "metadata": {"binding_state": "paused"}}]),
+                ("lifecycle_status_active", [{"binding_id": bid, "status": "stopped", "lifecycle_status": "active"}]),
+                ("binding_status_pending_pause", [{"binding_id": bid, "status": "stopped", "binding_status": "pending_pause"}]),
+                ("lifecycle_state_live", [{"binding_id": bid, "status": "stopped", "lifecycle_state": "live"}]),
+                ("runtime_binding_status_paused", [{"binding_id": bid, "status": "stopped", "runtime_binding_status": "paused"}]),
+                ("policy_runtime_binding_state_draining", [{"binding_id": bid, "status": "stopped", "policy_envelope": {"runtime_binding_state": "draining"}}]),
+                ("env_binding_status_pending_pause", [{"binding_id": bid, "status": "stopped", "correlation_envelope": {"binding_status": "pending_pause"}}]),
+                ("policy_exclusion_reason_draining", [{"binding_id": bid, "status": "stopped", "policy_envelope": {"exclusion_reason": "draining"}}]),
+            ]
+            for label, workers in bad_workers:
+                with self.subTest(section="worker_initial", case=label):
+                    fleet_file = self._write_json(meta / f"w_{label}.json", {"workers": workers})
+                    rcpt = meta / "archive" / f"w_{label}.receipt.json"
+                    common = [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                    dry_rc, dry_out = _run_cli(common)
+                    self.assertEqual(dry_rc, 0, label)
+                    self.assertEqual(dry_out["status"], "dry_run_blocked", label)
+                    app_rc, app_out = _run_cli(
+                        common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(rcpt)]
+                    )
+                    self.assertEqual(app_rc, 1, label)
+                    self.assertEqual(app_out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+                with self.subTest(section="worker_refresh", case=label):
+                    calls = {"n": 0}
+                    bad_flt = {"workers": workers}
+
+                    def _refresh_w(_bf: Dict[str, Any] = bad_flt, _c: Dict[str, int] = calls) -> Dict[str, Any]:
+                        _c["n"] += 1
+                        return {
+                            "desired_state": ok_desired,
+                            "fleet_state": _bf if _c["n"] >= 2 else ok_fleet,
+                        }
+
+                    rcpt = meta / "archive" / f"w_ref_{label}.receipt.json"
+                    res = cli.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rcpt,
+                        operator_authorization=OP_AUTH,
+                        now_ns=FIXED_NOW_NS,
+                        desired_state=ok_desired,
+                        fleet_state=ok_fleet,
+                        protection_state_provider=_refresh_w,
+                    )
+                    self.assertEqual(res["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+            # Interrupt valid merge at _before_unlink_hook, then verify resume blocks on every bad worker.
+            w_rcpt = meta / "archive" / "w_resume.receipt.json"
+            with self.assertRaisesRegex(RuntimeError, "pause-r24-worker"):
+                cli.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=w_rcpt,
+                    operator_authorization=OP_AUTH,
+                    now_ns=FIXED_NOW_NS,
+                    desired_state=ok_desired,
+                    fleet_state=ok_fleet,
+                    _before_unlink_hook=lambda: (_ for _ in ()).throw(RuntimeError("pause-r24-worker")),
+                )
+            merged_target = target.read_bytes()
+            saved_w_rcpt = w_rcpt.read_bytes()
+            for label, workers in bad_workers:
+                with self.subTest(section="worker_resume", case=label):
+                    fleet_file = self._write_json(meta / f"w_res_{label}.json", {"workers": workers})
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(w_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), merged_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(w_rcpt.read_bytes(), saved_w_rcpt, label)
+
+            # Positive stopped-worker control completes resume and fresh apply.
+            good_w_fleet = self._write_json(
+                meta / "w_good.json",
+                {
+                    "workers": [
+                        {
+                            "binding_id": bid,
+                            "status": "stopped",
+                            "binding_status": "retired",
+                            "runtime_binding_status": "retired",
+                            "lifecycle_status": "stopped",
+                            "metadata": {"binding_state": "retired"},
+                            "last_error": None,
+                        }
+                    ]
+                },
+            )
+            ok_rc, ok_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--desired-state-file", str(des_file),
+                "--fleet-state-file", str(good_w_fleet),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(w_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(ok_rc, 0)
+            self.assertEqual(ok_out["status"], "reconciled")
+            self.assertEqual(ok_out["results"][0]["unlink_status"], "unlinked")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), merged_target)
+
+            w_ctrl_root = Path(state_d) / "w_fresh_ctrl"
+            w_ctrl_root.mkdir()
+            w_ctrl_temp, w_ctrl_target, _wt, _wtmp = self._build_binding_files(
+                w_ctrl_root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            w_ctrl_rcpt = meta / "archive" / "w_fresh_ctrl.receipt.json"
+            w_ctrl_common = [
+                "--state-root", str(w_ctrl_root),
+                "--temp-path", str(w_ctrl_temp),
+                "--desired-state-file", str(des_file),
+                "--fleet-state-file", str(good_w_fleet),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ]
+            wd_rc, wd_out = _run_cli(w_ctrl_common)
+            self.assertEqual(wd_rc, 0)
+            self.assertEqual(wd_out["status"], "dry_run_eligible")
+            wa_rc, wa_out = _run_cli(
+                w_ctrl_common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(w_ctrl_rcpt)]
+            )
+            self.assertEqual(wa_rc, 0)
+            self.assertEqual(wa_out["results"][0]["action"], "merge_and_unlink")
+            self.assertFalse(w_ctrl_temp.exists())
+            self.assertEqual(len(json.loads(w_ctrl_target.read_text(encoding="utf-8"))["pending"]), 2)
+
+        # 2. Ended monitoring sessions with pending_pause and runtime_binding_status/state contradictions.
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            des_file = self._write_json(meta / "desired.json", ok_desired)
+
+            bad_sessions = [
+                ("binding_status_pending_pause", [{"binding_id": bid, "status": "ended", "active": False, "binding_status": "pending_pause"}]),
+                ("runtime_binding_status_paused", [{"binding_id": bid, "status": "ended", "active": False, "runtime_binding_status": "paused"}]),
+                ("meta_binding_status_pending_pause", [{"binding_id": bid, "status": "ended", "active": False, "metadata": {"binding_status": "pending_pause"}}]),
+                ("policy_lifecycle_status_draining", [{"binding_id": bid, "status": "ended", "active": False, "policy_envelope": {"lifecycle_status": "draining"}}]),
+                ("env_runtime_binding_state_active", [{"binding_id": bid, "status": "ended", "active": False, "correlation_envelope": {"runtime_binding_state": "active"}}]),
+                ("meta_status_pending_pause", [{"binding_id": bid, "status": "ended", "active": False, "metadata": {"status": "pending_pause"}}]),
+                ("root_status_pending_pause", [{"binding_id": bid, "status": "pending_pause", "active": False, "ended_at": "2026-12-30T00:00:00Z"}]),
+            ]
+            for label, sessions in bad_sessions:
+                with self.subTest(section="session_initial", case=label):
+                    fleet_file = self._write_json(meta / f"s_{label}.json", {"workers": [], "monitoring_sessions": sessions})
+                    rcpt = meta / "archive" / f"s_{label}.receipt.json"
+                    common = [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                    dry_rc, dry_out = _run_cli(common)
+                    self.assertEqual(dry_rc, 0, label)
+                    self.assertEqual(dry_out["status"], "dry_run_blocked", label)
+                    app_rc, app_out = _run_cli(
+                        common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(rcpt)]
+                    )
+                    self.assertEqual(app_rc, 1, label)
+                    self.assertEqual(app_out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+                with self.subTest(section="session_refresh", case=label):
+                    calls = {"n": 0}
+                    bad_flt = {"workers": [], "monitoring_sessions": sessions}
+
+                    def _refresh_s(_bf: Dict[str, Any] = bad_flt, _c: Dict[str, int] = calls) -> Dict[str, Any]:
+                        _c["n"] += 1
+                        return {
+                            "desired_state": ok_desired,
+                            "fleet_state": _bf if _c["n"] >= 2 else ok_fleet,
+                        }
+
+                    rcpt = meta / "archive" / f"s_ref_{label}.receipt.json"
+                    res = cli.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rcpt,
+                        operator_authorization=OP_AUTH,
+                        now_ns=FIXED_NOW_NS,
+                        desired_state=ok_desired,
+                        fleet_state=ok_fleet,
+                        protection_state_provider=_refresh_s,
+                    )
+                    self.assertEqual(res["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+            s_rcpt = meta / "archive" / "s_resume.receipt.json"
+            with self.assertRaisesRegex(RuntimeError, "pause-r24-session"):
+                cli.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=s_rcpt,
+                    operator_authorization=OP_AUTH,
+                    now_ns=FIXED_NOW_NS,
+                    desired_state=ok_desired,
+                    fleet_state=ok_fleet,
+                    _before_unlink_hook=lambda: (_ for _ in ()).throw(RuntimeError("pause-r24-session")),
+                )
+            merged_target = target.read_bytes()
+            saved_s_rcpt = s_rcpt.read_bytes()
+            for label, sessions in bad_sessions:
+                with self.subTest(section="session_resume", case=label):
+                    fleet_file = self._write_json(meta / f"s_res_{label}.json", {"workers": [], "monitoring_sessions": sessions})
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(s_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), merged_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(s_rcpt.read_bytes(), saved_s_rcpt, label)
+
+            good_s_fleet = self._write_json(
+                meta / "s_good.json",
+                {
+                    "workers": [],
+                    "monitoring_sessions": [
+                        {
+                            "binding_id": bid,
+                            "status": "ended",
+                            "active": False,
+                            "ended_at": "2026-12-30T00:00:00Z",
+                            "binding_status": "retired",
+                            "runtime_binding_status": "retired",
+                            "lifecycle_status": "ended",
+                            "metadata": {"binding_state": "ended", "paused": False},
+                            "last_error": "heartbeat_timeout",
+                        }
+                    ],
+                },
+            )
+            ok_rc, ok_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--desired-state-file", str(des_file),
+                "--fleet-state-file", str(good_s_fleet),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(s_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(ok_rc, 0)
+            self.assertEqual(ok_out["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), merged_target)
+
+            s_ctrl_root = Path(state_d) / "s_fresh_ctrl"
+            s_ctrl_root.mkdir()
+            s_ctrl_temp, s_ctrl_target, _st, _stmp = self._build_binding_files(
+                s_ctrl_root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            s_ctrl_rcpt = meta / "archive" / "s_fresh_ctrl.receipt.json"
+            s_ctrl_common = [
+                "--state-root", str(s_ctrl_root),
+                "--temp-path", str(s_ctrl_temp),
+                "--desired-state-file", str(des_file),
+                "--fleet-state-file", str(good_s_fleet),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ]
+            sd_rc, sd_out = _run_cli(s_ctrl_common)
+            self.assertEqual(sd_rc, 0)
+            self.assertEqual(sd_out["status"], "dry_run_eligible")
+            sa_rc, sa_out = _run_cli(
+                s_ctrl_common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(s_ctrl_rcpt)]
+            )
+            self.assertEqual(sa_rc, 0)
+            self.assertEqual(sa_out["results"][0]["action"], "merge_and_unlink")
+            self.assertFalse(s_ctrl_temp.exists())
+            self.assertEqual(len(json.loads(s_ctrl_target.read_text(encoding="utf-8"))["pending"]), 2)
+
+        # 3. Excluded records and pending_unlink receipts with runtime_binding_status / runtime_binding_state.
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            fleet_file = self._write_json(meta / "ok_fleet.json", ok_fleet)
+
+            bad_excluded = [
+                ("root_runtime_binding_status_paused", {"binding_id": bid, "status": "retired", "deployment_mode": "paper", "runtime_binding_status": "paused"}),
+                ("meta_runtime_binding_state_pending_pause", {"binding_id": bid, "status": "retired", "deployment_mode": "paper", "metadata": {"runtime_binding_state": "pending_pause"}}),
+                ("env_runtime_binding_status_draining", {"binding_id": bid, "status": "retired", "deployment_mode": "paper", "correlation_envelope": {"runtime_binding_status": "draining"}}),
+            ]
+            for label, entry in bad_excluded:
+                with self.subTest(section="excluded_initial", case=label):
+                    des_file = self._write_json(meta / f"e_{label}.json", {"bindings": [], "excluded": [entry]})
+                    rcpt = meta / "archive" / f"e_{label}.receipt.json"
+                    common = [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                    dry_rc, dry_out = _run_cli(common)
+                    self.assertEqual(dry_rc, 0, label)
+                    self.assertEqual(dry_out["status"], "dry_run_blocked", label)
+                    app_rc, app_out = _run_cli(
+                        common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(rcpt)]
+                    )
+                    self.assertEqual(app_rc, 1, label)
+                    self.assertEqual(app_out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+                with self.subTest(section="excluded_refresh", case=label):
+                    calls = {"n": 0}
+                    bad_des = {"bindings": [], "excluded": [entry]}
+
+                    def _refresh_e(_bd: Dict[str, Any] = bad_des, _c: Dict[str, int] = calls) -> Dict[str, Any]:
+                        _c["n"] += 1
+                        return {
+                            "desired_state": _bd if _c["n"] >= 2 else ok_desired,
+                            "fleet_state": ok_fleet,
+                        }
+
+                    rcpt = meta / "archive" / f"e_ref_{label}.receipt.json"
+                    res = cli.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rcpt,
+                        operator_authorization=OP_AUTH,
+                        now_ns=FIXED_NOW_NS,
+                        desired_state=ok_desired,
+                        fleet_state=ok_fleet,
+                        protection_state_provider=_refresh_e,
+                    )
+                    self.assertEqual(res["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+            e_rcpt = meta / "archive" / "e_resume.receipt.json"
+            with self.assertRaisesRegex(RuntimeError, "pause-r24-excl"):
+                cli.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=e_rcpt,
+                    operator_authorization=OP_AUTH,
+                    now_ns=FIXED_NOW_NS,
+                    desired_state=ok_desired,
+                    fleet_state=ok_fleet,
+                    _before_unlink_hook=lambda: (_ for _ in ()).throw(RuntimeError("pause-r24-excl")),
+                )
+            merged_target = target.read_bytes()
+            saved_e_rcpt = e_rcpt.read_bytes()
+            saved_e_obj = json.loads(saved_e_rcpt.decode("utf-8"))
+
+            for label, entry in bad_excluded:
+                with self.subTest(section="excluded_resume", case=label):
+                    des_file = self._write_json(meta / f"e_res_{label}.json", {"bindings": [], "excluded": [entry]})
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(e_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), merged_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(e_rcpt.read_bytes(), saved_e_rcpt, label)
+
+            ok_des_file = self._write_json(
+                meta / "e_good.json",
+                {
+                    "bindings": [],
+                    "excluded": [
+                        {
+                            "binding_id": bid,
+                            "status": "retired",
+                            "deployment_mode": "paper",
+                            "runtime_binding_status": "retired",
+                            "runtime_binding_state": "retired",
+                        }
+                    ],
+                },
+            )
+            for label, mut in (
+                ("rcpt_runtime_binding_status_paused", lambda r: r.__setitem__("runtime_binding_status", "paused")),
+                ("bp_runtime_binding_status_paused", lambda r: r["binding_protection"].__setitem__("runtime_binding_status", "paused")),
+            ):
+                with self.subTest(section="receipt_tamper", case=label):
+                    tampered = deepcopy(saved_e_obj)
+                    mut(tampered)
+                    _atomic_write_json(e_rcpt, tampered)
+                    tampered_bytes = e_rcpt.read_bytes()
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(ok_des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(e_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertIn("receipt_path_conflict", out["results"][0]["blocking_reasons"], label)
+                    self.assertEqual(target.read_bytes(), merged_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(e_rcpt.read_bytes(), tampered_bytes, label)
+
+            _atomic_write_json(e_rcpt, saved_e_obj)
+            ok_rc, ok_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--desired-state-file", str(ok_des_file),
+                "--fleet-state-file", str(fleet_file),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(e_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(ok_rc, 0)
+            self.assertEqual(ok_out["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), merged_target)
+
 
 def _unit_leader_store():
     from services.paper_fleet_reconciler.paper_fleet_reconciler import InMemoryFencedLeaderStore
@@ -21265,6 +21781,314 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
                     )[0],
                     repr(mut_env),
                 )
+
+    def test_pr9532_r24_direct_service_shared_binding_status_checks(self) -> None:
+        import inspect
+        import scripts.reconcile_paper_outbox_temp as cli_mod
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        for mod in (pfr, cli_mod):
+            for name, obj in inspect.getmembers(mod, inspect.isfunction):
+                if obj.__module__ == mod.__name__:
+                    with self.subTest(type_hints=f"{mod.__name__}.{name}"):
+                        typing.get_type_hints(obj)
+
+        bid = "rb-9517-r24"
+        sf = pfr._binding_state_filename(bid)
+        target_name = f"{sf}.lifecycle-outbox.json"
+        clean_desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+        clean_fleet = {"workers": []}
+
+        # Shared helper rejects all contradictory statuses across all 6 keys and preserves allowed controls.
+        self.assertIn("pending_pause", pfr._ACTIVE_MONITORING_SESSION_STATUSES)
+        for key in pfr._BINDING_STATUS_KEYS:
+            for bad_val in ("active", "live", "paused", "pending_pause", "draining", " retired "):
+                with self.subTest(helper_reject=(key, bad_val)):
+                    self.assertIsNotNone(
+                        pfr._validate_binding_status_fields(
+                            {key: bad_val},
+                            label="x",
+                            require_retired=True,
+                            allow_none=False,
+                        )
+                    )
+                    self.assertIsNotNone(
+                        pfr._validate_binding_status_fields(
+                            {key: bad_val},
+                            label="x",
+                            require_retired=False,
+                            allow_none=True,
+                            allowed_non_retired=pfr._ALLOWED_STOPPED_WORKER_BINDING_STATUSES,
+                        )
+                    )
+                    self.assertIsNotNone(
+                        pfr._validate_binding_status_fields(
+                            {key: bad_val},
+                            label="x",
+                            require_retired=False,
+                            allow_none=True,
+                            allowed_non_retired=pfr._ALLOWED_ENDED_SESSION_BINDING_STATUSES,
+                        )
+                    )
+            with self.subTest(helper_controls=key):
+                self.assertIsNone(
+                    pfr._validate_binding_status_fields(
+                        {key: "retired"},
+                        label="x",
+                        require_retired=True,
+                        allow_none=False,
+                    )
+                )
+                self.assertIsNone(
+                    pfr._validate_binding_status_fields(
+                        {key: None},
+                        label="x",
+                        require_retired=False,
+                        allow_none=True,
+                        allowed_non_retired=pfr._ALLOWED_STOPPED_WORKER_BINDING_STATUSES,
+                    )
+                )
+                self.assertIsNone(
+                    pfr._validate_binding_status_fields(
+                        {key: "stopped"},
+                        label="x",
+                        require_retired=False,
+                        allow_none=True,
+                        allowed_non_retired=pfr._ALLOWED_STOPPED_WORKER_BINDING_STATUSES,
+                    )
+                )
+                self.assertIsNone(
+                    pfr._validate_binding_status_fields(
+                        {key: "ended"},
+                        label="x",
+                        require_retired=False,
+                        allow_none=True,
+                        allowed_non_retired=pfr._ALLOWED_ENDED_SESSION_BINDING_STATUSES,
+                    )
+                )
+
+        # Direct classification checks across root, metadata, policy_envelope, and correlation_envelope.
+        for container_name in ("root", "metadata", "policy_envelope", "correlation_envelope"):
+            def _wrap(payload: Dict[str, Any], _c: str = container_name) -> Dict[str, Any]:
+                return dict(payload) if _c == "root" else {_c: dict(payload)}
+
+            for key in pfr._BINDING_STATUS_KEYS:
+                for bad_val in ("active", "live", "paused", "pending_pause", "draining"):
+                    with self.subTest(classify_excl=(container_name, key, bad_val)):
+                        res = pfr.classify_outbox_binding_protection(
+                            target_name,
+                            desired_state={
+                                "bindings": [],
+                                "excluded": [_make_binding(bid, status="retired", **_wrap({key: bad_val}))],
+                            },
+                            fleet_state=clean_fleet,
+                        )
+                        self.assertFalse(res["eligible"])
+                        self.assertEqual(res["status"], "malformed_desired_state")
+                    with self.subTest(classify_proof=(container_name, key, bad_val)):
+                        res = pfr.classify_outbox_binding_protection(
+                            target_name,
+                            desired_state={"bindings": [], "excluded": []},
+                            fleet_state=clean_fleet,
+                            retirement_proof={
+                                "binding_id": bid,
+                                "status": "retired",
+                                "deployment_mode": "paper",
+                                "source": "ops",
+                                "verified_at": "2026-12-30T00:00:00Z",
+                                **_wrap({key: bad_val}),
+                            },
+                        )
+                        self.assertFalse(res["eligible"])
+                        self.assertEqual(res["status"], "unverified_binding_status")
+                    with self.subTest(classify_worker=(container_name, key, bad_val)):
+                        res = pfr.classify_outbox_binding_protection(
+                            target_name,
+                            desired_state=clean_desired,
+                            fleet_state={"workers": [{"binding_id": bid, "status": "stopped", **_wrap({key: bad_val})}]},
+                        )
+                        self.assertFalse(res["eligible"])
+                        self.assertEqual(res["status"], "malformed_fleet_state")
+                    with self.subTest(classify_session=(container_name, key, bad_val)):
+                        res = pfr.classify_outbox_binding_protection(
+                            target_name,
+                            desired_state=clean_desired,
+                            fleet_state={
+                                "workers": [],
+                                "monitoring_sessions": [
+                                    {"binding_id": bid, "status": "ended", "active": False, **_wrap({key: bad_val})}
+                                ],
+                            },
+                        )
+                        self.assertFalse(res["eligible"])
+                        self.assertEqual(res["status"], "malformed_fleet_state")
+
+        # Direct health / stopped-worker / ended-session legitimate controls.
+        self.assertIsNone(
+            pfr._validate_protection_evidence_health(
+                {"status": "retired", "runtime_binding_status": "retired", "runtime_binding_state": "retired"},
+                label="excl",
+                require_retired_flags=True,
+            )
+        )
+        self.assertIsNone(
+            pfr._validate_stopped_worker_evidence(
+                {
+                    "binding_id": bid,
+                    "status": "stopped",
+                    "binding_status": "retired",
+                    "runtime_binding_status": "retired",
+                    "lifecycle_status": "stopped",
+                    "metadata": {"binding_state": "retired"},
+                    "last_error": None,
+                },
+                label="worker",
+            )
+        )
+        self.assertTrue(
+            pfr.classify_outbox_binding_protection(
+                target_name,
+                desired_state=clean_desired,
+                fleet_state={
+                    "workers": [
+                        {
+                            "binding_id": bid,
+                            "status": "stopped",
+                            "binding_status": "stopped",
+                            "metadata": {"binding_state": "retired"},
+                        }
+                    ],
+                    "monitoring_sessions": [
+                        {
+                            "binding_id": bid,
+                            "status": "ended",
+                            "active": False,
+                            "ended_at": "2026-12-30T00:00:00Z",
+                            "binding_status": "ended",
+                            "runtime_binding_status": "retired",
+                            "last_error": "heartbeat_timeout",
+                        }
+                    ],
+                },
+            )["eligible"]
+        )
+
+        # Direct apply: fresh, read #2 refresh, and resume all block with zero mutation; receipt rejects runtime_binding_status.
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            target = root / target_name
+            temp = root / f"{target_name}.r2400001.tmp"
+            ev1 = self._make_event_record(note="base")
+            t_state = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note="extra", prior=t_state["pending"][0])
+            self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+
+            bad_worker_fleet = {
+                "workers": [{"binding_id": bid, "status": "stopped", "binding_status": "paused"}]
+            }
+            bad_session_fleet = {
+                "workers": [],
+                "monitoring_sessions": [
+                    {"binding_id": bid, "status": "ended", "active": False, "binding_status": "pending_pause"}
+                ],
+            }
+            for label, bad_flt in (("worker", bad_worker_fleet), ("session", bad_session_fleet)):
+                rcpt = Path(rd) / f"r24_{label}_fresh.receipt.json"
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_path=temp,
+                    target_path=target,
+                    receipt_path=rcpt,
+                    operator_authorization="op-auth-r24",
+                    now_ns=now_ns,
+                    desired_state=clean_desired,
+                    fleet_state=bad_flt,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rcpt.exists(), label)
+
+                calls = {"n": 0}
+
+                def _provider(_bf: Dict[str, Any] = bad_flt, _c: Dict[str, int] = calls) -> Dict[str, Any]:
+                    _c["n"] += 1
+                    return {
+                        "desired_state": clean_desired,
+                        "fleet_state": _bf if _c["n"] >= 2 else clean_fleet,
+                    }
+
+                rcpt_ref = Path(rd) / f"r24_{label}_ref.receipt.json"
+                res_ref = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_path=temp,
+                    target_path=target,
+                    receipt_path=rcpt_ref,
+                    operator_authorization="op-auth-r24",
+                    now_ns=now_ns,
+                    desired_state=clean_desired,
+                    fleet_state=clean_fleet,
+                    protection_state_provider=_provider,
+                )
+                self.assertEqual(res_ref["status"], "blocked", label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rcpt_ref.exists(), label)
+
+            res_rcpt = Path(rd) / "r24_resume.receipt.json"
+            with self.assertRaisesRegex(RuntimeError, "pause-r24-direct"):
+                pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_path=temp,
+                    target_path=target,
+                    receipt_path=res_rcpt,
+                    operator_authorization="op-auth-r24",
+                    now_ns=now_ns,
+                    desired_state=clean_desired,
+                    fleet_state=clean_fleet,
+                    _before_unlink_hook=lambda **_kw: (_ for _ in ()).throw(RuntimeError("pause-r24-direct")),
+                )
+            merged_target = target.read_bytes()
+            good_rec_bytes = res_rcpt.read_bytes()
+            good_rec = json.loads(good_rec_bytes.decode("utf-8"))
+
+            for label, bad_flt in (("worker", bad_worker_fleet), ("session", bad_session_fleet)):
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_path=temp,
+                    target_path=target,
+                    receipt_path=res_rcpt,
+                    operator_authorization="op-auth-r24",
+                    now_ns=now_ns,
+                    desired_state=clean_desired,
+                    fleet_state=bad_flt,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertEqual(target.read_bytes(), merged_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertEqual(res_rcpt.read_bytes(), good_rec_bytes, label)
+
+            bad_rec = deepcopy(good_rec)
+            bad_rec["runtime_binding_status"] = "paused"
+            self.assertFalse(
+                pfr._validate_reconciliation_receipt(
+                    bad_rec,
+                    temp_path=temp,
+                    target_path=target,
+                    allowed_unlink_statuses={"pending_unlink"},
+                )[0]
+            )
+            bad_rec_bp = deepcopy(good_rec)
+            bad_rec_bp["binding_protection"]["runtime_binding_state"] = "pending_pause"
+            self.assertFalse(
+                pfr._validate_reconciliation_receipt(
+                    bad_rec_bp,
+                    temp_path=temp,
+                    target_path=target,
+                    allowed_unlink_statuses={"pending_unlink"},
+                )[0]
+            )
 
 
 if __name__ == "__main__":
