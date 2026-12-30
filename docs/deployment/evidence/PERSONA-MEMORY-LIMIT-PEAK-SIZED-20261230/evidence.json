@@ -483,7 +483,46 @@
     "rise_mib_second_read": 5.4,
     "note": "lower bound: the read stopped at corporate_action_reader_unavailable because the generated store has no corporate actions; the stubbed cycle never reached admission"
    }
-  }
+  },
+  "env_file": [
+   "PERSONA_DAILY_CYCLE_ENABLED=true",
+   "PANTHEON_PERSONA_CYCLE_POLL_SECONDS=3",
+   "PERSONA_DEFAULT_TENANT_ID=tenant-dev",
+   "PANTHEON_TENANT_ID=tenant-dev",
+   "PANTHEON_ENV=dev",
+   "PERSONA_STORE_BACKEND=postgres",
+   "PERSONA_STORE_TABLE=persona.personas",
+   "PANTHEON_BFF_OODA_PACKET_STORE=/data/bff/ooda_packets.json",
+   "PERSONA_POOL_DATASET_AUTHORITY_OUTPUT_ROOT=/data/bff/persona-pool-dataset-authority",
+   "GOVERNED_MARKET_STORE_ROOT=/data/market_data_store",
+   "PERSONA_AUTH_MODE=strict",
+   "PERSONA_API_URL=http://127.0.0.1:8002",
+   "PANTHEON_PERSONA_API_URL=http://127.0.0.1:8002",
+   "PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL=http://127.0.0.1:9900",
+   "OPENCLAW_GATEWAY_URL=http://127.0.0.1:9900",
+   "PERSONA_REGISTRY_BASE_URL=http://127.0.0.1:9900",
+   "PANTHEON_REGISTRY_API_URL=http://127.0.0.1:9900",
+   "REGISTRY_URL=http://127.0.0.1:9900",
+   "PANTHEON_REGISTRY_URL=http://127.0.0.1:9900",
+   "PANTHEON_TELEMETRY_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_INCIDENTS_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_MEMORY_API_URL=http://127.0.0.1:9900",
+   "MEMORY_API_URL=http://127.0.0.1:9900",
+   "RESEARCH_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_RESEARCH_API_URL=http://127.0.0.1:9900",
+   "EVOLUTION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_EVOLUTION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_CONSULTATION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_CONSULTATION_SERVICE_URL=http://127.0.0.1:9900",
+   "PANTHEON_SEARCH_API_URL=http://127.0.0.1:9900",
+   "SOURCE_INGEST_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_SOURCE_INGEST_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_GOVERNANCE_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_GOVERNANCE_SERVICE_URL=http://127.0.0.1:9900",
+   "PANTHEON_ATTRIBUTION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_BFF_URL=http://127.0.0.1:9900",
+   "PERSONA_STORE_DSN and DATABASE_URL -> the throwaway postgres; every *_TOKEN the callers read is a fixture string"
+  ]
  },
  "findings": {
   "largest_phase": "pool refill and discovery (PoolAutonomyCycle.run), up to 30.5-50.4 MiB rise in one call",
@@ -524,5 +563,30 @@
   "new_writer_job_emitter_or_persistent_bytes": false,
   "manifest_sync_required": false
  },
- "validation": {}
+ "validation": {
+  "code_head_sha": "e092f5b0f7 (measured runs: the same controller and harness before this commit, on base 818c162635; the unit test was added after the runs)",
+  "commands_and_counts": [
+   {
+    "command": "pytest services/persona/test_persona_cycle_memory.py scripts/test_compose_memory_limits.py services/persona/test_tool_experience.py (after merging origin/dev)",
+    "result": "383 passed, 2 skipped"
+   },
+   {
+    "command": "pytest test_persona_cycle_controller.py test_meeting_triggers.py test_case_file_outcomes.py test_tool_capability_requests.py test_persona_demand_discovery.py",
+    "result": "445 passed, 6 skipped, 1 setup error (npm ci, corrupted shared cache); that test alone with a fresh npm cache: 1 passed"
+   },
+   {
+    "command": "pytest test_harness_cycle.py test_lesson_cycle.py test_pool_autonomy_cycle.py test_learning_feedback_bridge_postmortem_auth.py test_meeting_action_execution.py services/control-plane/persona/test_main.py",
+    "result": "360 passed, 2 skipped"
+   },
+   {
+    "command": "negative check: release line replaced by pass",
+    "result": "cycle-memory test fails"
+   },
+   {
+    "command": "negative check: compose default back to 512m",
+    "result": "3 compose tests fail"
+   }
+  ],
+  "test_containers": "created through scripts/disposable_container.py, removed with their network and image"
+ }
 }
