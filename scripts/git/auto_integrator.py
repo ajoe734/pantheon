@@ -2117,7 +2117,7 @@ query($id: ID!) {
       conclusion
       commit { oid }
       workflowRun { databaseId runAttempt }
-      checkRuns(first: 50, filterBy: {checkType: LATEST}) {
+      checkRuns(first: 50, filterBy: {checkType: ALL}) {
         totalCount
         pageInfo { hasNextPage }
         nodes {
@@ -2494,16 +2494,25 @@ def _fetch_check_suite_jobs_graphql(
     *,
     repository: str,
     run: Mapping[str, Any],
+    pr_number: int,
     head_sha: str,
+    head_branch: str,
+    base: str,
+    expected_conclusions: frozenset[str],
     attempt: int,
 ) -> tuple[list[dict[str, Any]] | None, str]:
-    """Fetch latest CheckRun jobs and steps for a verified CheckSuite via GraphQL."""
+    """Fetch all CheckRun jobs and steps for a verified attempt-1 CheckSuite via GraphQL."""
     from urllib.parse import urlparse
 
     norm_head = str(head_sha or "").strip().lower()
     run_id = run.get("id")
     if not _is_positive_int(run_id) or not _is_positive_int(attempt):
         return None, "invalid run or attempt for GraphQL jobs lookup"
+    if attempt != 1:
+        return (
+            None,
+            f"GraphQL checkRuns cannot prove per-job run_attempt for rerun attempt {attempt}; waiting for REST attempt jobs",
+        )
     check_suite_id = str(run.get("_graphql_check_suite_id") or "").strip()
     if not check_suite_id:
         _wf_id, gql_runs, problem = _fetch_branch_ci_runs_graphql(
@@ -2511,16 +2520,35 @@ def _fetch_check_suite_jobs_graphql(
         )
         if problem:
             return None, f"GraphQL suite lookup failed: {problem}"
-        matches = [
-            item
-            for item in gql_runs
-            if item.get("id") == run_id
-            and item.get("run_attempt") == attempt
-            and str(item.get("head_sha") or "").strip().lower() == norm_head
-        ]
-        if len(matches) != 1:
-            return None, "could not uniquely resolve GraphQL check suite for run attempt"
-        check_suite_id = str(matches[0].get("_graphql_check_suite_id") or "").strip()
+        gql_latest, gql_select_reason = _select_latest_bound_full_ci_run(
+            gql_runs,
+            repository=repository,
+            pr_number=pr_number,
+            head_sha=norm_head,
+            head_branch=head_branch,
+            base=base,
+            expected_conclusions=expected_conclusions,
+        )
+        if gql_latest is None:
+            return None, f"GraphQL checkSuites snapshot rejected: {gql_select_reason}"
+        if sum(1 for item in gql_runs if item.get("id") == run_id) != 1:
+            return None, "could not uniquely resolve GraphQL check suite for run"
+        run_wf_id = run.get("workflow_id")
+        if (
+            gql_latest.get("id") != run_id
+            or gql_latest.get("run_attempt") != attempt
+            or str(gql_latest.get("head_sha") or "").strip().lower() != norm_head
+            or _normalize_graphql_state(gql_latest.get("status"))
+            != _normalize_graphql_state(run.get("status"))
+            or _normalize_graphql_state(gql_latest.get("conclusion"))
+            != _normalize_graphql_state(run.get("conclusion"))
+            or (_is_positive_int(run_wf_id) and gql_latest.get("workflow_id") != run_wf_id)
+        ):
+            return (
+                None,
+                "GraphQL checkSuites snapshot disagrees with selected REST run",
+            )
+        check_suite_id = str(gql_latest.get("_graphql_check_suite_id") or "").strip()
         if not check_suite_id:
             return None, "GraphQL check suite ID missing"
     try:
@@ -2556,6 +2584,7 @@ def _fetch_check_suite_jobs_graphql(
     if (
         not isinstance(wfr, Mapping)
         or wfr.get("databaseId") != run_id
+        or wfr.get("runAttempt") != 1
         or wfr.get("runAttempt") != attempt
     ):
         return None, "GraphQL checkSuite run or attempt mismatch"
@@ -2859,19 +2888,17 @@ class _SnapshotJsonRunner:
         return value
 
 
-def _select_latest_bound_full_ci_run_and_jobs(
-    json_runner: GitHubJsonCommandRunner,
-    *,
+def _select_latest_bound_full_ci_run(
     runs: Sequence[Mapping[str, Any]],
+    *,
     repository: str,
     pr_number: int,
     head_sha: str,
     head_branch: str,
     base: str,
     expected_conclusions: frozenset[str],
-    require_pin: bool = True,
-) -> tuple[Mapping[str, Any] | None, tuple[Mapping[str, Any], ...], dict[str, Mapping[str, Any]], str]:
-    """Select the single latest PR-bound Branch CI run and verify its jobs."""
+) -> tuple[Mapping[str, Any] | None, str]:
+    """Select the single latest PR-bound Branch CI run without fetching jobs."""
 
     runs = [
         run
@@ -2881,12 +2908,12 @@ def _select_latest_bound_full_ci_run_and_jobs(
         )
     ]
     if not runs:
-        return None, (), {}, "no run for this head"
+        return None, "no run for this head"
     if any(run["status"] != "completed" for run in runs):
-        return None, (), {}, "a run for this head is not completed"
+        return None, "a run for this head is not completed"
     started = [_parse_github_timestamp(run["run_started_at"]) for run in runs]
     if None in started or started.count(max(started)) != 1:
-        return None, (), {}, "the latest run cannot be determined"
+        return None, "the latest run cannot be determined"
     run = runs[started.index(max(started))]
     slug = repository.casefold()
     bound_prs = run["pull_requests"]
@@ -2906,18 +2933,51 @@ def _select_latest_bound_full_ci_run_and_jobs(
         and bound_prs[0]["head"]["ref"] == head_branch
         and bound_prs[0]["base"]["ref"] == base
     ):
-        return None, (), {}, "the latest run is not uniquely bound to this PR head"
+        return None, "the latest run is not uniquely bound to this PR head"
     if run["conclusion"] not in expected_conclusions:
-        return None, (), {}, f"the latest run concluded {run['conclusion']}"
+        return None, f"the latest run concluded {run['conclusion']}"
     attempt = run["run_attempt"]
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
-        return None, (), {}, "invalid run attempt"
+        return None, "invalid run attempt"
+    return run, ""
+
+
+def _select_latest_bound_full_ci_run_and_jobs(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    runs: Sequence[Mapping[str, Any]],
+    repository: str,
+    pr_number: int,
+    head_sha: str,
+    head_branch: str,
+    base: str,
+    expected_conclusions: frozenset[str],
+    require_pin: bool = True,
+) -> tuple[Mapping[str, Any] | None, tuple[Mapping[str, Any], ...], dict[str, Mapping[str, Any]], str]:
+    """Select the single latest PR-bound Branch CI run and verify its jobs."""
+
+    run, select_reason = _select_latest_bound_full_ci_run(
+        runs,
+        repository=repository,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        head_branch=head_branch,
+        base=base,
+        expected_conclusions=expected_conclusions,
+    )
+    if run is None:
+        return None, (), {}, select_reason
+    attempt = run["run_attempt"]
     if run.get("_graphql_source"):
         jobs, jobs_problem = _fetch_check_suite_jobs_graphql(
             json_runner,
             repository=repository,
             run=run,
+            pr_number=pr_number,
             head_sha=head_sha,
+            head_branch=head_branch,
+            base=base,
+            expected_conclusions=expected_conclusions,
             attempt=attempt,
         )
         if jobs is None:
@@ -2941,7 +3001,11 @@ def _select_latest_bound_full_ci_run_and_jobs(
                 json_runner,
                 repository=repository,
                 run=run,
+                pr_number=pr_number,
                 head_sha=head_sha,
+                head_branch=head_branch,
+                base=base,
+                expected_conclusions=expected_conclusions,
                 attempt=attempt,
             )
             if jobs is None:
@@ -6568,6 +6632,7 @@ def _integrate_candidate_body(
                 if not success_proof:
                     if observation_cache is not None and (
                         success_reason.startswith("state is unknown")
+                        or success_reason.startswith("GraphQL ")
                         or success_reason in {
                             "runs snapshot unavailable",
                             "job list is truncated",

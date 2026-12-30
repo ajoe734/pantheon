@@ -333,7 +333,17 @@ guard:
   workflow ID, `workflow_dispatch` event, exact PR binding (`number`,
   `headRefOid`, `headRefName`, `baseRefName`, non-fork `headRepository`),
   latest `runAttempt`, `detailsUrl`, and non-truncated `pageInfo`/`totalCount`
-  for suites, PRs, check runs, and steps all match. Downstream job verification
+  for suites, PRs, check runs, and steps all match. When REST runs succeeded but
+  REST jobs hit HTTP 403, the GraphQL `checkSuites` fallback re-evaluates the
+  complete snapshot via `_select_latest_bound_full_ci_run` and requires strict
+  agreement with the selected REST run (`id`, `run_attempt`, `head_sha`,
+  `status`, `conclusion`, and `workflow_id` when present), failing closed if a
+  newer queued, failed, or disagreeing run appears before final revalidation.
+  GraphQL job verification queries `checkRuns(filterBy: {checkType: ALL})` (so
+  no duplicate or superseded check run is hidden) and requires `runAttempt == 1`
+  because GitHub's GraphQL `CheckRun` exposes no per-job `runAttempt` field;
+  rerun attempts (`attempt > 1`) wait fail-closed until REST attempt-specific
+  jobs are readable. Downstream job verification
   (`Pin dispatch merge base`, `Prepare merged PR tree`, `Service suites` leg
   and docs-only proof) runs unchanged. GraphQL fallback never returns
   `not_dispatched`, so REST 403 never triggers duplicate CI dispatches; pending,

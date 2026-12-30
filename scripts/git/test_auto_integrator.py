@@ -12689,14 +12689,17 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
         workflows_payload: Mapping[str, Any] | None = None,
         runs_error: str = "",
         runs_by_wf: Mapping[str, list[dict[str, Any]]] | None = None,
+        branch_ci_runs: list[dict[str, Any]] | None = None,
         jobs_error: str = "",
         jobs_list: list[dict[str, Any]] | None = None,
         gql_suites_payload: Any = None,
+        gql_suites_payloads: Sequence[Any] | None = None,
         gql_jobs_payload: Any = None,
         gql_error: str = "",
         dispatch_error: str = "",
     ) -> FakeRunner:
         outer = self
+        suites_call_index = [0]
 
         class QuotaRunner(FakeRunner):
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
@@ -12764,7 +12767,12 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
                         self.commands.append(cmd)
                         if gql_error:
                             raise auto_integrator.CommandFailure(cmd, 1, gql_error)
-                        body = gql_suites_payload if gql_suites_payload is not None else outer._gql_suites_payload([outer._gql_suite()])
+                        if gql_suites_payloads is not None:
+                            idx = min(suites_call_index[0], len(gql_suites_payloads) - 1)
+                            suites_call_index[0] += 1
+                            body = gql_suites_payloads[idx]
+                        else:
+                            body = gql_suites_payload if gql_suites_payload is not None else outer._gql_suites_payload([outer._gql_suite()])
                         return completed(cmd, stdout=json.dumps(body))
                     if "node(id:" in query_arg and "checkRuns(" in query_arg:
                         self.commands.append(cmd)
@@ -12776,7 +12784,11 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
 
         return QuotaRunner(
             pr=pr,
-            branch_ci_runs=[self._rest_branch_ci_run()],
+            branch_ci_runs=(
+                branch_ci_runs
+                if branch_ci_runs is not None
+                else [self._rest_branch_ci_run()]
+            ),
             branch_ci_jobs=self._rest_green_jobs(),
         )
 
@@ -13347,6 +13359,113 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
             state.status, auto_integrator.github_review_bridge.FULL_CI_STATUS_UNKNOWN
         )
         self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_rest_jobs_403_final_revalidation_newer_run_fails_closed(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        green_suite = self._gql_suite()
+        first_suites = self._gql_suites_payload([green_suite])
+        for label, extra_suite in (
+            (
+                "newer_queued_run_on_final_revalidation",
+                self._gql_suite(
+                    suite_id="CS_NEWER_QUEUED",
+                    run_id=52683358929,
+                    status="QUEUED",
+                    conclusion=None,
+                    created_at="2026-12-30T06:05:00Z",
+                    updated_at="2026-12-30T06:05:05Z",
+                ),
+            ),
+            (
+                "newer_failed_run_on_final_revalidation",
+                self._gql_suite(
+                    suite_id="CS_NEWER_FAILED",
+                    run_id=52683358929,
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    created_at="2026-12-30T06:05:00Z",
+                    updated_at="2026-12-30T06:20:00Z",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                final_suites = self._gql_suites_payload([green_suite, extra_suite])
+                runner = self._make_runner(
+                    pr,
+                    jobs_error="gh: API rate limit exceeded (HTTP 403)",
+                    gql_suites_payloads=[first_suites, final_suites],
+                )
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-GQL"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=auto_integrator.PrObservationCache(),
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                suite_queries = [
+                    cmd
+                    for cmd in runner.commands
+                    if cmd[:3] == ["gh", "api", "graphql"]
+                    and any("checkSuites(" in part for part in cmd)
+                ]
+                self.assertGreaterEqual(len(suite_queries), 2)
+
+    def test_graphql_rerun_attempt_without_per_job_attempt_proof_waits(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        attempt2_suites = self._gql_suites_payload([self._gql_suite(attempt=2)])
+        attempt2_jobs = self._gql_jobs_payload(self._gql_green_jobs(), attempt=2)
+        for label, kwargs in (
+            (
+                "cold_cache_all_rest_403_attempt_2_waits",
+                {
+                    "workflows_error": err_403,
+                    "runs_error": err_403,
+                    "jobs_error": err_403,
+                },
+            ),
+            (
+                "rest_runs_ok_jobs_403_attempt_2_waits",
+                {
+                    "branch_ci_runs": [self._rest_branch_ci_run(attempt=2)],
+                    "jobs_error": err_403,
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                runner = self._make_runner(
+                    pr,
+                    gql_suites_payload=attempt2_suites,
+                    gql_jobs_payload=attempt2_jobs,
+                    **kwargs,
+                )
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-GQL"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=auto_integrator.PrObservationCache(),
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
 
 
 if __name__ == "__main__":
