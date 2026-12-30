@@ -358,7 +358,11 @@
     "deploy_nonprod_vm": "first batch 180 passed, 2 skipped, 1 failed by subprocess timeout under load (passed alone in 44s); second batch 182 passed",
     "workflow_diagnostics": "not rerun after the merge"
    },
-   "after_merge_772958aba0": "68 further dev commits, none in the tested files (problem-register.md auto-merged); tests not rerun"
+   "after_merge_772958aba0": "68 further dev commits, none in the tested files (problem-register.md auto-merged); tests not rerun",
+   "final_single_command": {
+    "tested_head": "e5b9de72ce411ca7ddf2907b352a4030577286c2 (later commits change this file only)",
+    "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py: exit 0, 581 passed in 576.01s (wall 580s, limit 600s), host load average 7-15; the margin is 24s and earlier attempts at load 12-34 timed out"
+   }
   }
  }
 }
