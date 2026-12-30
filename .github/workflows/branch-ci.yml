@@ -1222,7 +1222,7 @@ jobs:
   service-suites-runtime:
     name: Service suites (runtime)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     needs:
       - prepare-merge
       - trailers
@@ -1268,13 +1268,13 @@ jobs:
 
       - name: Run runtime service tests (parallel per service)
         if: ${{ !cancelled() }}
-        timeout-minutes: 15
+        timeout-minutes: 18
         env:
           # CI-RUNTIME-SUITE-HANG-DIAGNOSIS-20261202: passing suites have taken
-          # up to about 7.5 minutes. Each suite gets its own bound below
+          # up to about 11.5 minutes. Each suite gets its own bound below
           # the step limit, so a hang ends that suite instead of the step, and
           # the step still prints every log and names the suite that hung.
-          SUITE_LIMIT_SECONDS: "720"
+          SUITE_LIMIT_SECONDS: "960"
           # pytest dumps every thread's stack when one test runs this long.
           TEST_STACK_DUMP_SECONDS: "180"
         run: |

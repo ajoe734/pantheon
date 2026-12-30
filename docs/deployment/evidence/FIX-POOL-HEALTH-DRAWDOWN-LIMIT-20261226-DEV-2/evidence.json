@@ -1,17 +1,17 @@
 {
-  "r66": {
-    "scope": "Codex2 review of #9452 @c2b80964f0: (1) unnamed reads the older writer would have kept (retirement, counted fill, grading row sorting into a full list) showed a binding time; (2) a same-instant account-only read stood in for the source of the latest valuation attempt; (3) the quarter replay ignored the older binding's latest time.",
-    "fixes": "(1) An unnamed read is refused if it would have left a retirement, counted fill, grading row, higher fill count, later attempt or first trace id that the older file lacks. (2) The stored attempt instant needs its own readable source. (3) The quarter floor and lineage filter use the older binding's saved latest time and lineage.",
-    "residual": "With the first-day-first shape, a same-instant account-only read ingested first yields the same older file as the real read and cannot be told apart. Position labels, quote marks, member books, the ledger book and corporate-action memory are not replayed as proof against an unnamed read.",
-    "verification": "test_r66: 21 cases; the 14 reader cases cover the review's counterexamples. Local, serial batches, all exit 0: ladder reader 745 passed 4 skipped; pool risk snapshot 979 passed 4 skipped; other telemetry 826 passed 3 skipped; pool_policy and CI suite bounds 34 passed. Hosted was not operated.",
-    "runtime_budget": {"writers": "No new writer, table or schedule.", "trigger": "Unchanged startup backfill and live projection.", "hosted_count_and_bytes": "One more element in each older paper summary's saved binding times: attempt time, fill count, trace flag and at most 64 lineage binding ids, each under the existing per-string caps.", "growth_per_day": "0 B.", "cap": "Written once per summary; 64 binding ids.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
+  "r67": {
+    "scope": "Codex2 review of #9452 @381e6717d0: (1) any mark_refs list counted as the source of the latest valuation attempt; (2) unnamed reads with an envelope or different trace id, a committed corporate action or quotes the older file lacks still showed a binding time; (3) the plain read stating the attempt time was not fetched.",
+    "fixes": "(1)(2) Each read is projected on its own (no path, nothing persisted) and judged by what the projection keeps: attempt, fill count, trace id, quotes, corporate actions and keys that last for a binding. A stored attempt time, and a trace id with no lifecycle identity, need such a source. (3) The reader looks up the earliest reads stating that attempt time or trace id, inside the same read-only snapshot and row budget.",
+    "residual": "A substitute that leaves the same older file as the real read cannot be told apart (with the first-day-first shape, a same-instant account-only read ingested first). Values that later reads replace are compared only where listed in fixes.",
+    "verification": "test_r67: 18 cases, all fail on 381e6717 source and pass now. Local, all exit 0: ladder reader 763 passed 4 skipped; pool risk snapshot 979 passed 4 skipped; other telemetry 826 passed 3 skipped; pool_policy, acceptance and CI suite bounds 53 passed. Hosted was not operated.",
+    "ci_bound": "The ladder reader file took 678 s run serially, against a 720 s suite bound: the bound is now 960 s, the step 18 and the job 25 minutes.",
+    "runtime_budget": {"writers": "No new writer, table or schedule.", "trigger": "Unchanged startup backfill; up to two more SELECTs per summary that claims completeness, each under the existing 5 s statement and 30 s snapshot bounds.", "hosted_count_and_bytes": "Saved older marks add the trace id, at most 15 key names, at most 256 quote times and at most 256 corporate action ids per older paper summary.", "growth_per_day": "0 B.", "cap": "Written once per summary; 4 attempt and 4 trace source ids per binding, within the 5000 event budget.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
     "manifest_sync_required": true
   },
-  "r65": {
-    "note": "Verbatim under r65 in this blob (git cat-file -p <blob>); its runtime_budget still applies.",
-    "blob": "467d74b175147ff89b5e892683b1f555e14ad330",
-    "manifest_sync_required": true
-  },
+  "r66": {"note": "Verbatim under r66 in this blob (git cat-file -p <blob>); its runtime_budget still applies.", "blob": "7ba6efe75ba76750f648ea507f06121947dd5ee0", "manifest_sync_required": true},
+
+  "r65": {"note": "Verbatim under r65 in this blob (git cat-file -p <blob>); its runtime_budget still applies.", "blob": "467d74b175147ff89b5e892683b1f555e14ad330", "manifest_sync_required": true},
+
   "rounds_62_64": {
     "note": "r64 is verbatim under r64 in this blob (git cat-file -p <blob>), with r62 and r63 referenced there; r63 and r64 runtime_budget stand.",
     "blob": "f5e73ccbaf8c375b1657fe1af65041fa223e343e",

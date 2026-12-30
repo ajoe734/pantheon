@@ -41,8 +41,8 @@ def test_each_suite_is_bounded_below_the_step_limit():
     # Room after the kill for the step to print four logs.
     assert limit + KILL_AFTER_SECONDS + 60 <= int(step["timeout-minutes"]) * 60
     assert 0 < dump < limit
-    # Passing suites have taken up to about 7.5 minutes.
-    assert limit >= 450 * 3 / 2
+    # The pool-risk ladder file alone takes about 11.5 minutes run serially.
+    assert limit >= 690 * 4 / 3
     script = step["run"]
     assert f"-k {KILL_AFTER_SECONDS} \"$SUITE_LIMIT_SECONDS\"" in script
     # Every suite starts through the bounded wrapper, and nothing else runs tests.
