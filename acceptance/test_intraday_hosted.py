@@ -2359,6 +2359,12 @@ def _as_mixed_close_basis(vb):
     vb.update(basis="closing_report_provisional", components=[], comparable_volume=str(ODD_CLOSE))
 
 
+def _without_close_fields(vb):
+    """The component basis kept as is, only the whole close-capture field group removed."""
+    for key in [k for k in vb if k.startswith("closing_report_")]:
+        vb.pop(key)
+
+
 def _without_close_evidence(vb):
     for key in [k for k in vb if k.startswith("closing_report_")]:
         vb.pop(key)
@@ -2375,7 +2381,8 @@ def _without_close_evidence(vb):
     (lambda vb: vb.update(closing_report_volume="28760000"), "volume_basis_invalid"),
     (lambda vb: vb.update(closing_report_market="TPEX"), "component_market_unbound_or_mismatch"),
     (_as_mixed_close_basis, "closing_report_volume_not_board_lots"),
-    (_without_close_evidence, "official_minute_contradiction:volume_outside_tolerance"),
+    (_without_close_evidence, "closing_report_evidence_missing"),
+    (_without_close_fields, "closing_report_evidence_missing"),
 ])
 def test_odd_lot_component_basis_needs_its_provenance(tmp_path, mutate, want):
     store = _odd_store(tmp_path / "s", ODD_NOW)

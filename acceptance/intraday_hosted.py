@@ -2003,6 +2003,9 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False, quar
         need(comps and basis.get("basis") == BASIS_OFFICIAL_MINUS_COMPONENTS, "volume_basis_invalid")
         cr_vol, cr_claim = _check_closing_evidence(basis, label, reconciled, parser=parser, code=code, day=day)
         need(cr_vol % SHARES_PER_LOT != 0, "volume_basis_invalid")
+    elif not quarantine_detail and day is not None:
+        # From the effective date a pass states which close capture it was judged against.
+        need(not load_config().uses_closing_report_basis(day), "closing_report_evidence_missing")
     if not comps:  # legal shape: no component evidence -> the official total itself
         need(basis.get("basis") == "official_total" and basis.get("component_available_at") in (None, ""),
              "volume_basis_invalid")

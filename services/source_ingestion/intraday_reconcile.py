@@ -3700,7 +3700,14 @@ class OfficialDaily:
     @staticmethod
     def _load_components(root: Path, selection: _OfficialSelection | None = None) -> list[VolumeComponent]:
         """Optional ``normalized/tw_price_daily_volume_components`` jsonl: one line per official
-        category {symbol,date,market,category,volume,unit(shares|lots),available_time}."""
+        category {symbol,date,market,category,volume,unit(shares|lots),available_time}.
+
+        A line carrying collector evidence (normalized row, raw URI or content hashes) counts only
+        while its body, normalized row and cached raw item agree; otherwise its amount is unusable."""
+        from .connectors.collector_bundle import _validated_component_meta
+
+        manifest_memo: dict = {}
+        raw_file_memo: dict = {}
         base = root / "normalized" / "tw_price_daily_volume_components"
         out: list[VolumeComponent] = []
         if not base.is_dir():
@@ -3717,8 +3724,14 @@ class OfficialDaily:
                     body = json.loads(body) if isinstance(body, str) else dict(body)
                     ref["source_id"] = rec.get("source_id")
                     component = _component_from_body(body, ref, meta.get("available_time"))
-                    if selection is None or selection.includes(component.symbol, component.date):
-                        out.append(component)
+                    if selection is not None and not selection.includes(component.symbol, component.date):
+                        continue  # evidence files are only read for the selected symbol-days
+                    collected = ("normalized_row" in meta or "raw_uri" in meta
+                                 or "item_content_sha256" in body or "response_sha256" in body)
+                    if collected and _validated_component_meta(
+                            meta, root=root, manifest_memo=manifest_memo, raw_file_memo=raw_file_memo) is None:
+                        component = replace(component, shares=None, unit="source_evidence_mismatch")
+                    out.append(component)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     # Unparseable line: keep an unusable marker so the basis is unavailable, never zero.
                     out.append(VolumeComponent("", "", None, "", None, "", None, ref))

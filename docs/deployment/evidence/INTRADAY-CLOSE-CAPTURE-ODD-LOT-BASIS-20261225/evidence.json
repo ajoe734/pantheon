@@ -252,5 +252,20 @@
   "2317 12-23: 15,000 stock-basket shares are not subtracted (inferred, not verified per symbol)",
   "DEV-6 residual_findings remain (Pantheon growth stopped by the write cap, not expiry)",
   "hosted read-back of 2026-12-22 to 2026-12-24 for 2330, 0050, 2317"
- ]
+ ],
+ "review_fixes_2026_12_30": {
+  "reviewed_head": "98d0259872d425ad06c09fcf0d40fc9e9d162229",
+  "component_source_evidence": "OfficialDaily._load_components: a selected line with collector evidence (normalized_row, raw_uri, item_content_sha256 or response_sha256) must pass the connector's body / normalized row / cached raw item check; otherwise its amount is unusable and the day stays pending_official (component_unit_or_amount_unsupported)",
+  "component_source_evidence_limit": "A line with none of those fields is still read as the flat documented format; a rewrite that removes every evidence field is not detected",
+  "hosted_acceptance": "from volume_basis_effective_from, a pass that is not on closing_report_provisional and states no closing_report_* field is refused (closing_report_evidence_missing); quarantine details and earlier dates keep the old shape. A pass for a date from 2026-12-15 reconciled on the old official_total rule would now be refused; hosted records were not read to count any",
+  "gap_test": "the moved lots are now taken from all retained bars; every bar stays non-negative and the full day still sums to the minute total",
+  "verification": {
+   "new_tests_on_reviewed_sources": "reviewed head with the new tests, -k 'contradicting or needs_its_provenance or five_percent': 6 failed, 15 passed",
+   "batch_1": "pytest -n 8 services/source_ingestion/tests/test_intraday_*.py (without official_market_identity) deploy/collector/tests/test_intraday_volume_components*.py: 1585 passed, 6 skipped",
+   "batch_2": "pytest -n 8 test_intraday_official_market_identity.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py: 1216 passed",
+   "native_records": "pytest -n 10 acceptance/test_intraday_hosted_native_records.py: 102 passed",
+   "not_counted": "one combined run of batches 1 and 2 hit the 590 s timeout (exit 124)",
+   "hosted": "not run"
+  }
+ }
 }

@@ -1319,7 +1319,12 @@ def test_odd_lot_close_volume_missing_bars_holding_five_percent_still_fail(tmp_p
     dropped = (60, 120, 180)
     moved = gap_lots - sum(bars[i]["volume"] for i in dropped)
     bars[dropped[0]]["volume"] += moved
-    bars[1]["volume"] -= moved
+    donors = [i for i in range(len(bars)) if i not in dropped]
+    share, rest = divmod(moved, len(donors))
+    for position, i in enumerate(donors):
+        bars[i]["volume"] -= share + (1 if position < rest else 0)
+    assert min(bar["volume"] for bar in bars) >= 0
+    assert sum(bar["volume"] for bar in bars) * 1000 == case["minute"]
     assert sum(bars[i]["volume"] for i in dropped) == gap_lots
     store = _store(tmp_path, DEC22_NOW)
     store.put_symbol_day(symbol, DEC22, [bar for i, bar in enumerate(bars) if i not in dropped])
@@ -1494,3 +1499,37 @@ def test_republished_components_that_were_never_stored_are_delivered(tmp_path):
     first = adapter.pull()  # read and raw-cached, but the normalized write never happened
     _publish_components(host, _collector_modules()[2].collect(), run_id="volume-components-20261222T110000Z")
     assert len(adapter.pull(cursor=first.next_cursor).records) == 8
+
+
+@pytest.mark.parametrize("tamper", ["body", "body_and_normalized_row", "raw_item", "metadata_removed"])
+def test_collected_component_contradicting_its_source_evidence_never_passes(tmp_path, tamper):
+    """A missing-bar gap cannot be closed by raising a stored component amount."""
+    root, host = tmp_path / "root", tmp_path / "host"
+    # 1,096,000 shares of minute volume are missing; 2,208,251 odd-lot shares would hide them.
+    store = _odd_lot_case(root, "2330", minute=20_825_000)
+    _publish_components(host, _collector_modules()[2].collect())
+    _ingest(_adapter(host, root), root)
+    assert _judge(root, store, "2330", now=DEC22_NOW - timedelta(hours=8)).outcome == "pending_official"
+
+    path = next(iter((root / "normalized" / "tw_price_daily_volume_components").rglob("*.jsonl")))
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    record = next(r for r in records if r["metadata"]["normalized_row"]["symbol"] == "2330"
+                  and r["metadata"]["normalized_row"]["category"] == "intraday_odd")
+    meta = record["metadata"]
+    body = {**json.loads(meta["body"]), "volume": 2_208_251}
+    if tamper == "metadata_removed":
+        record.pop("metadata")
+        record.update(body)
+    else:
+        meta["body"] = json.dumps(body)
+    if tamper in ("body_and_normalized_row", "raw_item"):
+        meta["normalized_row"]["volume"] = body["volume"]
+    if tamper == "raw_item":
+        raw = root / meta["raw_uri"]
+        raw.write_text(json.dumps({**json.loads(raw.read_bytes()), "volume": body["volume"]}), encoding="utf-8")
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    res = _judge(root, store, "2330")
+
+    assert (res.outcome, res.reason) == ("pending_official", "component_unit_or_amount_unsupported")
+    assert read_reconciled_rows(store, "2330", DEC22) == []
