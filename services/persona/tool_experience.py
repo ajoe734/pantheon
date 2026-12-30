@@ -36,7 +36,7 @@ import json
 import logging
 import math
 import os
-import re
+import unicodedata
 import statistics
 import threading
 import time
@@ -3497,8 +3497,78 @@ def project_relevant_tool_experiences(
 
 
 _CANONICAL_TOOL_EXPERIENCE_PREFIX = "persona_memory:"
-_REF_LEFT_BOUNDARY_FORBIDDEN = r"[A-Za-z0-9_:\-/.]"
-_REF_RIGHT_BOUNDARY_FORBIDDEN = r"(?:[A-Za-z0-9_\-/#]|[:.][A-Za-z0-9_/\-:.])"
+_REF_LEFT_OPENING_CHARS = frozenset({'"', "'", "`", "<"})
+_REF_RIGHT_CLOSING_CHARS = frozenset({'"', "'", "`", ">"})
+_REF_UNAMBIGUOUS_PROSE_PUNCT = frozenset({
+    ",", ";",
+    "。", "，", "、", "；", "：", "！", "？", "—", "–", "…",
+})
+_REF_RIGHT_SENTENCE_PUNCT = frozenset({".", ":", "?", "!", "．"})
+
+
+def _is_cjk_prose_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF       # Hiragana & Katakana
+        or 0x3100 <= code <= 0x312F    # Bopomofo
+        or 0x31F0 <= code <= 0x31FF    # Katakana Phonetic Extensions
+        or 0x3400 <= code <= 0x4DBF    # CJK Unified Ideographs Extension A
+        or 0x4E00 <= code <= 0x9FFF    # CJK Unified Ideographs
+        or 0xAC00 <= code <= 0xD7AF    # Hangul Syllables
+        or 0xF900 <= code <= 0xFAFF    # CJK Compatibility Ideographs
+        or 0x20000 <= code <= 0x2FA1F  # CJK Unified Ideographs Ext B-F & Compat Supplement
+    )
+
+
+def _is_valid_left_boundary(text: str, start: int) -> bool:
+    if start == 0:
+        return True
+    ch = text[start - 1]
+    if ch.isspace() or ch in _REF_LEFT_OPENING_CHARS or ch in _REF_UNAMBIGUOUS_PROSE_PUNCT:
+        return True
+    if _is_cjk_prose_char(ch):
+        return True
+    return unicodedata.category(ch) in {"Ps", "Pi"}
+
+
+def _is_valid_right_boundary(text: str, end: int) -> bool:
+    if end == len(text):
+        return True
+    ch = text[end]
+    if ch.isspace() or ch in _REF_RIGHT_CLOSING_CHARS or ch in _REF_UNAMBIGUOUS_PROSE_PUNCT:
+        return True
+    if _is_cjk_prose_char(ch):
+        return True
+    if unicodedata.category(ch) in {"Pe", "Pf"}:
+        return True
+    if ch in _REF_RIGHT_SENTENCE_PUNCT:
+        if end + 1 == len(text):
+            return True
+        nxt = text[end + 1]
+        return (
+            nxt.isspace()
+            or nxt in _REF_RIGHT_CLOSING_CHARS
+            or nxt in _REF_UNAMBIGUOUS_PROSE_PUNCT
+            or unicodedata.category(nxt) in {"Pe", "Pf"}
+        )
+    return False
+
+
+def _find_exact_ref_spans(text: str, ref: str) -> list[tuple[int, int]]:
+    if not text or not ref:
+        return []
+    spans: list[tuple[int, int]] = []
+    ref_len = len(ref)
+    pos = 0
+    while True:
+        start = text.find(ref, pos)
+        if start < 0:
+            break
+        end = start + ref_len
+        if _is_valid_left_boundary(text, start) and _is_valid_right_boundary(text, end):
+            spans.append((start, end))
+        pos = start + 1
+    return spans
 
 
 def _valid_shown_canonical_ref(raw_ref: Any) -> str:
@@ -3516,12 +3586,27 @@ def _valid_shown_canonical_ref(raw_ref: Any) -> str:
     return raw_ref
 
 
-def _contains_exact_ref_token(text: str, ref: str) -> bool:
+def _contains_exact_ref_token(
+    text: str,
+    ref: str,
+    longer_shown_refs: Sequence[str] = (),
+) -> bool:
     """Match ``ref`` in natural text only as a complete token without identifier prefix/suffix extensions."""
-    if not text or not ref:
+    spans = _find_exact_ref_spans(text, ref)
+    if not spans:
         return False
-    pattern = rf"(?<!{_REF_LEFT_BOUNDARY_FORBIDDEN}){re.escape(ref)}(?!{_REF_RIGHT_BOUNDARY_FORBIDDEN})"
-    return re.search(pattern, text) is not None
+    if not longer_shown_refs:
+        return True
+    covering_spans: list[tuple[int, int]] = []
+    for other in longer_shown_refs:
+        if len(other) > len(ref) and ref in other:
+            covering_spans.extend(_find_exact_ref_spans(text, other))
+    if not covering_spans:
+        return True
+    return any(
+        not any(c_start <= start and end <= c_end for c_start, c_end in covering_spans)
+        for start, end in spans
+    )
 
 
 def evaluate_tool_experience_decisions(
@@ -3540,6 +3625,14 @@ def evaluate_tool_experience_decisions(
     tu = tool_use if isinstance(tool_use, Mapping) else {}
     reread_snapshot_performed = bool(tu.get("capability_snapshot_ids"))
     proposals = getattr(output, "proposals", None) or []
+
+    shown_valid_refs = tuple(dict.fromkeys(
+        valid
+        for item in observed_experiences
+        if isinstance(item, Mapping)
+        for valid in (_valid_shown_canonical_ref(item.get("canonical_ref")),)
+        if valid
+    ))
 
     records: list[dict[str, Any]] = []
     for exp in observed_experiences:
@@ -3560,6 +3653,9 @@ def evaluate_tool_experience_decisions(
         explicit_reason = ""
         fallback_reason = ""
         if match_cref:
+            longer_shown_refs = tuple(
+                other for other in shown_valid_refs if len(other) > len(match_cref) and match_cref in other
+            )
             for prop in proposals:
                 raw_ev = getattr(prop, "evidence_refs", None)
                 ev_refs = (
@@ -3592,7 +3688,7 @@ def evaluate_tool_experience_decisions(
                     param_matches
                     or match_cref in ev_refs
                     or match_cref in cf_refs
-                    or _contains_exact_ref_token(prop_reason, match_cref)
+                    or _contains_exact_ref_token(prop_reason, match_cref, longer_shown_refs=longer_shown_refs)
                 )
                 if cited:
                     matched_proposals.append(prop)
