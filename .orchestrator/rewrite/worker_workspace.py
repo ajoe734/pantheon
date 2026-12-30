@@ -3688,7 +3688,7 @@ def _resume_owner_wip_worktree(worktree_path: Path, base_sha: str) -> tuple[bool
     )
     after, stashes_after = snapshot()
     unmerged = git("diff", "--name-only", "--diff-filter=U").stdout.strip()
-    if unmerged or stashes_after != stashes or any("U" in code for code, _ in after):
+    if unmerged or stashes_after != stashes or any("U" in code for code, _, _ in after):
         return False, "owner_wip_resume_invalid_workspace"
     if after != before:
         return False, "owner_wip_resume_dirty_set_changed"
