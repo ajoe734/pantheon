@@ -3178,3 +3178,443 @@ def test_persona_fleet_and_health_exclude_retired_predecessor_telemetry_on_same_
         assert row["performance_summary"]["pnl"] == 125.0
         assert row["performance_summary"]["telemetry_runtime_count"] == 1
         assert health[pid]["has_trading_telemetry"] is True
+
+
+def test_persona_fleet_and_health_filter_telemetry_by_capital_binding_and_persona_on_same_runtime() -> None:
+    """BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229: AC2 regression for
+    summaries lacking binding_id/runtime_binding_id on same-runtime_id rollovers
+    and shared-pool persona handovers."""
+
+    def _seed_single_persona_rollover(store: Any) -> None:
+        persona_id = "persona-cb-rollover"
+        pool_id = "pool-cb-rollover"
+        runtime_id = "rt-same"
+        store.create_persona(
+            persona_id=persona_id,
+            tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+            name="CB Rollover Persona",
+            actor_id="pantheon-dev-browser",
+            created_at="2026-12-01T00:00:00Z",
+            lifecycle_state="paper_running",
+            status="active",
+            metadata={
+                "persona_class": "trading",
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "capital_pool_id": pool_id,
+            },
+        )
+        cb_map = dict(store.data.get("bindings") or {})
+        cb_old = {
+            "id": "cb-old",
+            "binding_id": "cb-old",
+            "persona_capital_binding_id": "cb-old",
+            "persona_id": persona_id,
+            "capital_pool_id": pool_id,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "status": "revoked",
+            "validity": "revoked",
+            "revoked_at": "2026-12-10T00:00:00Z",
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+        cb_new = {
+            "id": "cb-new",
+            "binding_id": "cb-new",
+            "persona_capital_binding_id": "cb-new",
+            "persona_id": persona_id,
+            "capital_pool_id": pool_id,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "status": "active",
+            "validity": "active",
+            "created_at": "2026-12-29T00:00:00Z",
+        }
+        store.data["bindings"] = {"cb-old": cb_old, "cb-new": cb_new, **cb_map}
+
+        rb_old = {
+            "id": "rb-old",
+            "binding_id": "rb-old",
+            "runtime_binding_id": "rb-old",
+            "runtime_id": runtime_id,
+            "persona_id": persona_id,
+            "persona_capital_binding_id": "cb-old",
+            "capital_pool_id": pool_id,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "deployment_mode": "paper",
+            "status": "retired",
+            "state": "retired",
+            "effective_at": "2026-12-01T00:00:00Z",
+            "retired_at": "2026-12-10T00:00:00Z",
+            "updated_at": "2026-12-10T00:00:00Z",
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+        rb_new = {
+            "id": "rb-new",
+            "binding_id": "rb-new",
+            "runtime_binding_id": "rb-new",
+            "runtime_id": runtime_id,
+            "persona_id": persona_id,
+            "persona_capital_binding_id": "cb-new",
+            "capital_pool_id": pool_id,
+            "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+            "deployment_stage": "paper",
+            "deployment_mode": "paper",
+            "status": "active",
+            "state": "active",
+            "effective_at": "2026-12-29T00:00:00Z",
+            "updated_at": "2026-12-29T00:00:00Z",
+            "created_at": "2026-12-29T00:00:00Z",
+        }
+        rb_map = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {"rb-old": rb_old, "rb-new": rb_new, **rb_map}
+
+    def _seed_shared_pool_two_personas(store: Any) -> None:
+        pool_id = "pool-shared-rt"
+        runtime_id = "rt-shared"
+        for pid, name, created in (
+            ("persona-old", "Old Shared Persona", "2026-12-01T00:00:00Z"),
+            ("persona-new", "New Shared Persona", "2026-12-29T00:00:00Z"),
+        ):
+            store.create_persona(
+                persona_id=pid,
+                tenant_id=B3_ADMITTED_FIXTURE_TENANT_ID,
+                name=name,
+                actor_id="pantheon-dev-browser",
+                created_at=created,
+                lifecycle_state="paper_running",
+                status="active",
+                metadata={
+                    "persona_class": "trading",
+                    "deployment_stage": "paper",
+                    "capital_mode": "paper",
+                    "capital_pool_id": pool_id,
+                },
+            )
+        cb_map = dict(store.data.get("bindings") or {})
+        store.data["bindings"] = {
+            "cb-old": {
+                "id": "cb-old",
+                "binding_id": "cb-old",
+                "persona_capital_binding_id": "cb-old",
+                "persona_id": "persona-old",
+                "capital_pool_id": pool_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "status": "revoked",
+                "validity": "revoked",
+                "revoked_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "cb-new": {
+                "id": "cb-new",
+                "binding_id": "cb-new",
+                "persona_capital_binding_id": "cb-new",
+                "persona_id": "persona-new",
+                "capital_pool_id": pool_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "status": "active",
+                "validity": "active",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            **cb_map,
+        }
+        rb_map = dict(store.data.get("runtime_bindings") or {})
+        store.data["runtime_bindings"] = {
+            "rb-old": {
+                "id": "rb-old",
+                "binding_id": "rb-old",
+                "runtime_binding_id": "rb-old",
+                "runtime_id": runtime_id,
+                "persona_id": "persona-old",
+                "persona_capital_binding_id": "cb-old",
+                "capital_pool_id": pool_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "retired",
+                "state": "retired",
+                "effective_at": "2026-12-01T00:00:00Z",
+                "retired_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "rb-new": {
+                "id": "rb-new",
+                "binding_id": "rb-new",
+                "runtime_binding_id": "rb-new",
+                "runtime_id": runtime_id,
+                "persona_id": "persona-new",
+                "persona_capital_binding_id": "cb-new",
+                "capital_pool_id": pool_id,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "deployment_mode": "paper",
+                "status": "active",
+                "state": "active",
+                "effective_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T00:00:00Z",
+                "created_at": "2026-12-29T00:00:00Z",
+            },
+            **rb_map,
+        }
+
+    def _run_scenario(
+        seed_fn: Any,
+        summaries: list[dict[str, Any]],
+        *,
+        fail_list: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with tempfile.TemporaryDirectory() as td:
+            client = _fresh_client(td)
+            store = client.app.state.store
+            personas_service._persona_fleet_shared_cache_clear()
+            seed_fn(store)
+            telemetry_port = DomainTelemetryPort(telemetry_summaries=summaries)
+            if fail_list:
+                def _boom() -> list[dict[str, Any]]:
+                    raise RuntimeError("list unavailable")
+                telemetry_port.list_telemetry_summaries = _boom  # type: ignore[method-assign]
+            store.ports.lifecycle_telemetry_governance.telemetry = telemetry_port
+
+            resp = client.get(
+                "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=20",
+                headers=OPERATOR_HEADERS,
+            )
+            assert resp.status_code == 200, resp.text
+            rows = {item["persona_id"]: item for item in resp.json()["data"]["items"]}
+            if fail_list:
+                return rows, {}
+
+            token = personas_service._current_persona_service.set(client.app.state.service)
+            try:
+                health_items = {
+                    item["persona_id"]: item
+                    for item in personas_service._build_persona_health_items_impl("2026-12-29T12:00:00Z")
+                }
+            finally:
+                personas_service._current_persona_service.reset(token)
+            return rows, health_items
+
+    # --- Scenario A: Single trading persona, same pool & runtime_id=rt-same ---
+    pid = "persona-cb-rollover"
+
+    # A1. Old Dec 9 summary tagged only by persona_capital_binding_id=cb-old (top-level, nested, fallback)
+    for nested in (False, True):
+        for fail_list in (False, True):
+            old_cb_summary: dict[str, Any] = {
+                "runtime_id": "rt-same",
+                "persona_id": pid,
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-09T12:00:00Z",
+                "pnl": -500.0,
+                "drawdown": 0.25,
+            }
+            if nested:
+                old_cb_summary["summary"] = {"persona_capital_binding_id": "cb-old"}
+            else:
+                old_cb_summary["persona_capital_binding_id"] = "cb-old"
+            rows, health = _run_scenario(
+                _seed_single_persona_rollover,
+                [old_cb_summary],
+                fail_list=fail_list,
+            )
+            row = rows[pid]
+            assert row["runtime_binding_id"] == "rb-new"
+            assert row["runtime_binding"]["id"] == "rb-new"
+            assert row["runtime_binding"]["state"] == "active"
+            assert row["runtime_binding"]["health"] == "healthy"
+            assert row["status"] == "healthy"
+            assert row["health"] == "healthy"
+            assert "drawdown_threshold" not in row["runtime_health"]["reasons"]
+            assert "negative_pnl" not in row["runtime_health"]["reasons"]
+            assert row["has_trading_telemetry"] is False
+            assert row["performance_summary"]["pnl"] is None
+            assert row["performance_summary"]["telemetry_runtime_count"] == 0
+            if not fail_list:
+                assert health[pid]["has_trading_telemetry"] is False
+
+    # A2. Active cb-new summary (no binding_id/runtime_binding_id) preserves critical status
+    rows, health = _run_scenario(
+        _seed_single_persona_rollover,
+        [
+            {
+                "runtime_id": "rt-same",
+                "persona_id": pid,
+                "persona_capital_binding_id": "cb-new",
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-29T12:00:00Z",
+                "pnl": -500.0,
+                "drawdown": 0.25,
+            }
+        ],
+    )
+    row = rows[pid]
+    assert row["runtime_binding"]["id"] == "rb-new"
+    assert row["status"] == "critical"
+    assert row["health"] == "critical"
+    assert row["runtime_binding"]["health"] == "critical"
+    assert row["performance_summary"]["pnl"] == -500.0
+    assert row["has_trading_telemetry"] is True
+    assert health[pid]["has_trading_telemetry"] is True
+
+    # A3. Paired cb-old critical + cb-new healthy in both orders selects cb-new
+    cb_old_crit = {
+        "runtime_id": "rt-same",
+        "persona_id": pid,
+        "persona_capital_binding_id": "cb-old",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-09T12:00:00Z",
+        "pnl": -500.0,
+        "drawdown": 0.25,
+    }
+    cb_new_ok = {
+        "runtime_id": "rt-same",
+        "persona_id": pid,
+        "persona_capital_binding_id": "cb-new",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-29T12:00:00Z",
+        "pnl": 500.0,
+        "drawdown": 0.0,
+    }
+    for pair in ([cb_old_crit, cb_new_ok], [cb_new_ok, cb_old_crit]):
+        rows, health = _run_scenario(_seed_single_persona_rollover, pair)
+        row = rows[pid]
+        assert row["status"] == "healthy"
+        assert row["health"] == "healthy"
+        assert row["performance_summary"]["pnl"] == 500.0
+        assert row["has_trading_telemetry"] is True
+        assert health[pid]["has_trading_telemetry"] is True
+
+    # A4. Genuinely untagged legacy summary matching runtime_id is preserved
+    rows, health = _run_scenario(
+        _seed_single_persona_rollover,
+        [
+            {
+                "runtime_id": "rt-same",
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-29T12:00:00Z",
+                "pnl": 125.0,
+                "drawdown": 0.01,
+            }
+        ],
+    )
+    row = rows[pid]
+    assert row["status"] == "healthy"
+    assert row["performance_summary"]["pnl"] == 125.0
+    assert row["has_trading_telemetry"] is True
+    assert health[pid]["has_trading_telemetry"] is True
+
+    # --- Scenario B: Shared-pool two personas reusing runtime_id=rt-shared ---
+
+    # B1. Old summary tagged only by persona_id=persona-old (top-level, nested, fallback)
+    for nested in (False, True):
+        for fail_list in (False, True):
+            old_persona_summary: dict[str, Any] = {
+                "runtime_id": "rt-shared",
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-09T12:00:00Z",
+                "pnl": -500.0,
+                "drawdown": 0.25,
+            }
+            if nested:
+                old_persona_summary["summary"] = {"persona_id": "persona-old"}
+            else:
+                old_persona_summary["persona_id"] = "persona-old"
+            rows, health = _run_scenario(
+                _seed_shared_pool_two_personas,
+                [old_persona_summary],
+                fail_list=fail_list,
+            )
+            new_row = rows["persona-new"]
+            assert new_row["runtime_binding"]["id"] == "rb-new"
+            assert new_row["runtime_binding"]["state"] == "active"
+            assert new_row["status"] == "healthy"
+            assert new_row["health"] == "healthy"
+            assert new_row["runtime_binding"]["health"] == "healthy"
+            assert new_row["performance_summary"]["pnl"] is None
+            assert new_row["has_trading_telemetry"] is False
+            if not fail_list:
+                assert health["persona-new"]["has_trading_telemetry"] is False
+
+    # B2. Old summary tagged only by persona_capital_binding_id=cb-old (no persona_id/binding_id)
+    for fail_list in (False, True):
+        rows, health = _run_scenario(
+            _seed_shared_pool_two_personas,
+            [
+                {
+                    "runtime_id": "rt-shared",
+                    "persona_capital_binding_id": "cb-old",
+                    "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                    "deployment_stage": "paper",
+                    "collected_at": "2026-12-09T12:00:00Z",
+                    "pnl": -500.0,
+                    "drawdown": 0.25,
+                }
+            ],
+            fail_list=fail_list,
+        )
+        new_row = rows["persona-new"]
+        assert new_row["status"] == "healthy"
+        assert new_row["health"] == "healthy"
+        assert new_row["performance_summary"]["pnl"] is None
+        assert new_row["has_trading_telemetry"] is False
+        if not fail_list:
+            assert health["persona-new"]["has_trading_telemetry"] is False
+
+    # B3. Active summary for persona-new (by persona_id or cb-new) stays critical for persona-new
+    #     and does not leak onto persona-old
+    for extra in ({"persona_id": "persona-new"}, {"persona_capital_binding_id": "cb-new"}):
+        rows, health = _run_scenario(
+            _seed_shared_pool_two_personas,
+            [
+                {
+                    "runtime_id": "rt-shared",
+                    "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                    "deployment_stage": "paper",
+                    "collected_at": "2026-12-29T12:00:00Z",
+                    "pnl": -500.0,
+                    "drawdown": 0.25,
+                    **extra,
+                }
+            ],
+        )
+        assert rows["persona-new"]["status"] == "critical"
+        assert rows["persona-new"]["performance_summary"]["pnl"] == -500.0
+        assert rows["persona-new"]["has_trading_telemetry"] is True
+        assert health["persona-new"]["has_trading_telemetry"] is True
+        assert rows["persona-old"]["status"] != "critical"
+        assert rows["persona-old"]["has_trading_telemetry"] is False
+        assert health["persona-old"]["has_trading_telemetry"] is False
+
+    # B4. Paired persona-old critical + persona-new healthy in both orders selects persona-new
+    old_p_crit = {
+        "runtime_id": "rt-shared",
+        "persona_id": "persona-old",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-09T12:00:00Z",
+        "pnl": -500.0,
+        "drawdown": 0.25,
+    }
+    new_p_ok = {
+        "runtime_id": "rt-shared",
+        "persona_id": "persona-new",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-29T12:00:00Z",
+        "pnl": 500.0,
+        "drawdown": 0.0,
+    }
+    for pair in ([old_p_crit, new_p_ok], [new_p_ok, old_p_crit]):
+        rows, health = _run_scenario(_seed_shared_pool_two_personas, pair)
+        new_row = rows["persona-new"]
+        assert new_row["status"] == "healthy"
+        assert new_row["health"] == "healthy"
+        assert new_row["performance_summary"]["pnl"] == 500.0
+        assert new_row["has_trading_telemetry"] is True
+        assert health["persona-new"]["has_trading_telemetry"] is True
