@@ -1945,7 +1945,8 @@ def _close_emitted_valuation(name, pnl):
     return event
 
 
-def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, alive_at="2026-12-29T05:30:00Z"):
+def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, alive_at="2026-12-29T05:30:00Z",
+                   prior_at=None):
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
     from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
 
@@ -1966,12 +1967,14 @@ def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, al
     projection = RuntimeSummaryProjectionStore(None)
     for fill in _close_fills(name):
         projection.project_event({**beat, "event_id": f"fill-{name}-{fill['metadata']['ledger_fill_count']}", **fill})
+    if prior_at:  # the book's own carrier then arrives after an older one, out of order with the last beat
+        projection.project_event({**beat, "event_id": f"prior-{name}", "created_at": prior_at})
     projection.project_event(beat)
     projection.project_event(valuation)
     projection.project_event({**beat, "event_id": f"alive-{name}", "event_type": "heartbeat",
                               "created_at": alive_at, "metrics": {"heartbeat": 1}, "metadata": {}})
     served = projection.get(f"rt-{name}", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
-    assert (served["state"] == "degraded") is (alive_at == "2026-12-29T05:30:00Z")
+    assert (served["state"] == "degraded") is (alive_at <= "2026-12-29T05:30:00Z")
     return served
 
 
@@ -3541,3 +3544,67 @@ def test_close_pause_carried_sum_excludes_a_degraded_open_book(degrade, reason, 
     total = sum(_CLOSE_PNL.values())
     assert group["value"] == pytest.approx(1316.522438 if degrade else total)
     assert pulse["summary"]["total_pnl"] == (None if degrade else pytest.approx(total))
+
+
+_LATE_BEAT = "2026-12-29T05:29:59Z"  # sent before the book's carrier, delivered after it
+
+
+def _close_reordered_pulse(change=lambda summary: None, alive_at=_LATE_BEAT):
+    store = _ClosePauseStore()
+    store.summaries["rt-close-b"] = summary = _close_summary(
+        "close-b", _CLOSE_PNL["close-b"], alive_at=alive_at, prior_at="2026-12-29T05:29:58Z")
+    change(summary)
+    return _close_pulse(store)["summary"]
+
+
+def _close_assert_uncovered(summary):
+    group, = summary["pnl_groups"]
+    assert summary["total_pnl"] is None and group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(_CLOSE_PNL["close-a"] + _CLOSE_PNL["close-c"])
+
+
+def test_close_pause_sums_a_book_behind_a_heartbeat_delivered_late():
+    def check(summary):
+        assert summary["collected_at"] == summary["last_event_at"] == _LATE_BEAT
+        assert summary["_binding_latest_event_at"] == summary["ledger_book"]["event_time"] == _HEARTBEATS[0]
+
+    assert _close_reordered_pulse(check)["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def _close_book_dated(at):
+    return lambda summary: summary["ledger_book"].update(event_time=at)
+
+
+def _close_valuation_dated(at):
+    def apply(summary):
+        summary["pnl_at"] = at
+        for sample in summary["quarter_equity_observations"]:
+            sample["as_of"] = at
+    return apply
+
+
+@pytest.mark.parametrize("alive_at", [_LATE_BEAT, _HEARTBEATS[0]], ids=["reordered", "in_order"])
+@pytest.mark.parametrize("dated", [_close_book_dated, _close_valuation_dated], ids=["book", "valuation"])
+@pytest.mark.parametrize("at", ["2026-12-29T05:30:01Z", "2026-12-29T05:35:00Z", _CLOSE_SNAP])
+def test_close_pause_read_clock_cannot_vouch_past_the_source_events(at, dated, alive_at):
+    _close_assert_uncovered(_close_reordered_pulse(dated(at), alive_at))
+
+
+@pytest.mark.parametrize("latest", [None, "not-a-time", "2027-03-01T00:00:00Z"])
+def test_close_pause_late_heartbeat_needs_a_usable_latest_event_time(latest):
+    def apply(summary):
+        summary["_binding_latest_event_at"] = latest
+
+    _close_assert_uncovered(_close_reordered_pulse(apply))
+
+
+def test_close_pause_a_forged_latest_event_cannot_date_a_book_past_the_read_clock():
+    def apply(summary):
+        summary["_binding_latest_event_at"] = summary["ledger_book"]["event_time"] = "2027-03-01T00:00:00Z"
+
+    _close_assert_uncovered(_close_reordered_pulse(apply))
+
+
+def test_close_pause_another_bindings_latest_event_proves_nothing():
+    _close_assert_uncovered(_close_reordered_pulse(
+        lambda summary: summary.update(_OTHER_BINDING)))

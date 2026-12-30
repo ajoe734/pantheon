@@ -2757,9 +2757,9 @@ def _pulse_paused_book_is_proven(
 
     Heartbeat age proves nothing about the ledger, so fresh and stale rows are
     held to the same facts: a published, unrefused paper book for this binding,
-    dated no later than the snapshot, covering every observed fill, and a
-    valuation, taken from one retained sample, that does not contradict its
-    capital or cash. A fill stamped at the
+    dated, with its valuation, no later than a source event of this binding,
+    covering every observed fill, and a valuation, taken from one retained
+    sample, that does not contradict its capital or cash. A fill stamped at the
     book's own time cannot be ordered against it, so it counts as uncovered.
     Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
     then the last valued sample stays visible but is not current proof. A flat
@@ -2852,7 +2852,14 @@ def _pulse_paused_book_is_proven(
     unknown = _parse_time(None)
     booked_at = _parse_time(book.get("event_time"))
     collected_at = _parse_time(raw.get("collected_at") or raw.get("last_event_at"))
-    if booked_at == unknown or booked_at > max(_parse_time(ctx.get("snapshot_at")), collected_at):
+    # The read clock only limits these times; it proves neither. The book and its valuation
+    # must be no later than an event of this binding: a heartbeat delivered late rewinds
+    # collected_at, while the latest event time Telemetry keeps for the binding does not.
+    # A latest event time past the read clock is not usable.
+    clock = max(_parse_time(ctx.get("snapshot_at")), collected_at)
+    latest_at = _parse_time(raw.get("_binding_latest_event_at"))
+    source_until = max(collected_at, latest_at) if latest_at <= clock else collected_at
+    if booked_at == unknown or booked_at > clock or max(booked_at, _parse_time(ctx.get("pnl_at"))) > source_until:
         return False
     # Cash keeps the time it was first seen, so it may be older than the book, never newer.
     if raw.get("ledger_cash_as_of") is not None:
