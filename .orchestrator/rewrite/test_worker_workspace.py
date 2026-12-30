@@ -347,6 +347,44 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                 self.assertFalse(ok, status)
                 self.assertEqual(self._snapshot(), after[0])
 
+    def test_draft_replaced_as_it_is_removed_is_never_lost(self) -> None:
+        for competing in (False, True):
+            with self.subTest(competing=competing):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                draft = self.worktree / "draft notes.txt"
+                real, moved = os.rename, []
+
+                def rename(source, target, *args, **kwargs):
+                    if Path(source) != draft or moved:
+                        return real(source, target, *args, **kwargs)
+                    moved.append(1)
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(b"new draft\n")
+                    replacement.replace(draft)
+                    real(source, target, *args, **kwargs)
+                    if competing:
+                        draft.write_bytes(b"competing draft\n")
+
+                with mock.patch.object(worker_workspace.os, "rename", rename):
+                    ok, status, binding = self._quarantine(lambda facts: True)
+                self.assertTrue(moved)
+                self.assertFalse(ok, status)
+                held = [p.read_bytes() for p in self.root.glob(".recovery-hold-*/*")]
+                if competing:
+                    self.assertEqual(draft.read_bytes(), b"competing draft\n")
+                    self.assertEqual(held, [b"new draft\n"])
+                    # The unarchived draft is never reclaimed by a later attempt.
+                    again = self._quarantine(lambda facts: True, existing_archive=binding)
+                    self.assertEqual(again[1], "recovery_hold_pending")
+                    self.assertEqual(
+                        [p.read_bytes() for p in self.root.glob(".recovery-hold-*/*")], held,
+                    )
+                else:
+                    self.assertEqual(draft.read_bytes(), b"new draft\n")
+                    self.assertEqual(held, [])
+
     def _quarantine(
         self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None
     ):
@@ -719,14 +757,14 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
     def test_retry_after_restore_before_untracked_cleanup_reuses_the_same_archive(self) -> None:
         self._dirty_worktree()
         publish = mock.Mock(return_value=True)
-        real_unlink = Path.unlink
+        real_rename = os.rename
 
-        def unlink_until_interruption(path, *args, **kwargs):
-            if path == self.worktree / "draft notes.txt":
+        def rename_until_interruption(source, target, *args, **kwargs):
+            if Path(source) == self.worktree / "draft notes.txt":
                 raise PermissionError("interrupted before untracked cleanup")
-            return real_unlink(path, *args, **kwargs)
+            return real_rename(source, target, *args, **kwargs)
 
-        with mock.patch.object(Path, "unlink", new=unlink_until_interruption):
+        with mock.patch.object(worker_workspace.os, "rename", rename_until_interruption):
             ok, status, binding = self._quarantine(publish)
         self.assertFalse(ok, status)
         publish.assert_called_once_with(binding)
@@ -1968,6 +2006,168 @@ class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
         self.assertEqual(self.fixture._git(self.workspace, "rev-parse", "HEAD"), new_base)
         self.assertEqual((self.workspace / source_path).read_bytes(), new_source)
         self._assert_same_history()
+
+
+class CleanupFinalJudgmentTests(unittest.TestCase):
+    """Cleanup removes only what the state at removal still allows."""
+
+    def _cleanup_fixture(self, *, status: str = "done"):
+        import test_supervisor as integration
+
+        self.integration = integration
+        fixture = integration.LostLeaseWorkspaceRecoveryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="cleanup judgment ")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        _, task, state, workspace = fixture._started_workspace(root)
+        fixture.config["worker_worktree_cleanup"] = {
+            "enabled": True,
+            "cleanup_inactive_leases": True,
+            "archive_dirty_worktrees": True,
+            "force_remove_archived_dirty": True,
+            "archive_root": str(root / "archive"),
+            "max_removals_per_tick": 25,
+            "orphan_unmerged_max_age_days": 14,
+        }
+        task["status"] = status
+        fixture._seed_status(fixture.config, task)
+        return fixture, task, state, workspace
+
+    @staticmethod
+    def _after(hook, call, action):
+        real, seen = getattr(worker_workspace, hook), []
+
+        def wrapped(*args, **kwargs):
+            result = real(*args, **kwargs)
+            seen.append(1)
+            if len(seen) == call:
+                action()
+            return result
+
+        return mock.patch.object(worker_workspace, hook, wrapped), seen
+
+    def _queued_event(self, task_id):
+        return {"status": "queued", "intent": {"task_id": task_id}}
+
+    def test_cleanup_judges_the_state_as_it_is_at_removal(self) -> None:
+        for dirty, hook, calls in (
+            (True, "_disposal_archive_matches", (1,)),
+            (False, "_check_checkout_clean_state", (2, 3)),
+        ):
+            for change in ("queued", "replaced"):
+                for call in calls:
+                    with self.subTest(dirty=dirty, change=change, call=call):
+                        fixture, task, state, workspace = self._cleanup_fixture()
+                        if dirty:
+                            (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+
+                        def apply(change=change):
+                            leases = state["worker_worktrees"]["leases"]
+                            if change == "queued":
+                                state["queue"]["events"]["evt-new"] = self._queued_event(task["id"])
+                            else:
+                                state["worker_worktrees"]["leases"] = {
+                                    task["id"]: dict(leases[task["id"]], branch="task/OTHER"),
+                                }
+
+                        patcher, seen = self._after(hook, call, apply)
+                        with patcher:
+                            worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                        self.assertGreaterEqual(len(seen), call)
+                        self.assertTrue(workspace.exists())
+                        self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_dirty_tree_is_kept_when_the_final_card_is_live_or_unreadable(self) -> None:
+        for change in ("live", "unreadable"):
+            with self.subTest(change):
+                fixture, task, state, workspace = self._cleanup_fixture()
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                offline = mock.patch.object(
+                    worker_workspace, "load_status", side_effect=RuntimeError("offline"),
+                )
+
+                def apply(change=change):
+                    if change == "live":
+                        fixture._seed_status(fixture.config, dict(task, status="in_progress"))
+                    else:
+                        offline.start()
+                        self.addCleanup(offline.stop)
+
+                patcher, seen = self._after("_disposal_archive_matches", 1, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                self.assertTrue(seen)
+                self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                self.assertTrue((workspace / "draft.txt").exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_cleanup_refuses_null_delivery_without_raising(self) -> None:
+        fixture, _, state, workspace = self._cleanup_fixture()
+        state["queue"]["events"]["evt-lost-1"] = None
+        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+        self.assertTrue(workspace.exists())
+
+    def _unleased(self, *, status: str, dirty: bool = True):
+        """An old, unmerged checkout of the card's branch with no lease."""
+        fixture, task, state, workspace = self._cleanup_fixture(status=status)
+        old = dict(os.environ, GIT_COMMITTER_DATE="2026-01-01T00:00:00")
+        (workspace / "old.txt").write_text("old\n", encoding="utf-8")
+        fixture._git(workspace, "add", "old.txt")
+        subprocess.run(["git", "commit", "-qm", "old work"], cwd=workspace, env=old, check=True)
+        if dirty:
+            (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+        state["worker_worktrees"]["leases"].clear()
+        return fixture, task, state, workspace
+
+    def _prune(self, fixture, state):
+        worker_workspace.prune_orphan_worktrees(fixture.config, state)
+        return state["worker_worktree_cleanup"]["last_run"]
+
+    def test_unleased_wip_of_a_live_card_is_kept(self) -> None:
+        fixture, task, state, workspace = self._unleased(status="in_progress")
+        worker = fixture._worker()
+        worker.pop("pid")
+        state["workers"]["run-lost-1"] = worker
+        state["queue"]["events"]["evt-new"] = self._queued_event(task["id"])
+        summary = self._prune(fixture, state)
+        self.assertTrue((workspace / "draft.txt").exists())
+        self.assertEqual((summary["archived"], summary["removed"]), (0, 0))
+
+    def test_unleased_checkout_is_judged_again_before_removal(self) -> None:
+        for change in ("unreadable", "card_appears", "leased"):
+            with self.subTest(change):
+                fixture, task, state, workspace = self._unleased(status="done")
+                if change == "card_appears":
+                    fixture._seed_status(fixture.config, dict(task, id="OTHER-1", status="done"))
+
+                def apply(change=change):
+                    if change == "card_appears":
+                        fixture._seed_status(fixture.config, dict(task, status="in_progress"))
+                    else:
+                        state["worker_worktrees"]["leases"][task["id"]] = {
+                            "path": str(workspace), "branch": f"task/{task['id']}",
+                            "wip_resume": {"digest": "d"},
+                        }
+
+                if change == "unreadable":
+                    with mock.patch.object(
+                        worker_workspace, "load_status", side_effect=RuntimeError("offline"),
+                    ):
+                        summary = self._prune(fixture, state)
+                else:
+                    patcher, seen = self._after("_disposal_archive_matches", 1, apply)
+                    with patcher:
+                        summary = self._prune(fixture, state)
+                    self.assertTrue(seen)
+                self.assertEqual(summary["removed"], 0, summary)
+                self.assertTrue((workspace / "draft.txt").exists())
+
+    def test_unleased_checkout_of_a_finished_card_is_still_removed(self) -> None:
+        fixture, _, state, workspace = self._unleased(status="done")
+        self.assertEqual(self._prune(fixture, state)["removed"], 1)
+        self.assertFalse(workspace.exists())
 
 
 class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
@@ -3686,6 +3886,70 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 ):
                     launches, _, _ = self._planned_exit_resume(capture, requeue=requeue)
                     self.assertEqual(launches, [])
+
+    def test_changed_or_unreadable_authority_moves_and_writes_nothing(self) -> None:
+        def advance_base(state):
+            seen["state"] = state
+            other = self.root / "advance"
+            self._git(self.repo, "worktree", "add", "-q", "--detach", str(other), self.source_head)
+            (other / "unrelated.py").write_text("# advanced\n", encoding="utf-8")
+            self._git(other, "commit", "-qam", "unrelated advance")
+            self._git(self.repo, "update-ref", "refs/remotes/origin/dev",
+                      self._git(other, "rev-parse", "HEAD"))
+
+        def writer():
+            seen["state"]["workers"]["run-9"] = self._worker(
+                "run-9", logical_agent_id="Codex", status="running",
+            )
+
+        def owner():
+            status = json.loads((self.root / "ai-status.json").read_text())
+            card = next(t for t in status["tasks"] if t["id"] == self.task_id)
+            card.update(owner="Codex")
+            self._write_status(seen["config"], card)
+
+        real_preserve = worker_workspace._preserve_owner_wip
+        real_fixture = self._real_flow_fixture
+
+        def fixture():
+            result = real_fixture()
+            seen["config"] = result[2]
+            return result
+
+        for change in (writer, owner):
+            seen: dict = {}
+
+            def preserve(*args, change=change):
+                result = real_preserve(*args)
+                change()
+                return result
+
+            with self.subTest(change.__name__), \
+                    mock.patch.object(self, "_real_flow_fixture", fixture), \
+                    mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve):
+                launches, before, _ = self._planned_exit_resume(advance_base)
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertFalse((self.worktree / ".orchestrator").exists())
+
+        real_authority, real_load = worker_workspace._card_authority, worker_workspace.load_status
+        calls: list = []
+
+        def authority(config, task_id):
+            calls.append(1)
+            if len(calls) != 1 and len(calls) != last:
+                return real_authority(config, task_id)
+            with mock.patch.object(worker_workspace, "load_status", side_effect=RuntimeError("offline")):
+                return real_authority(config, task_id)
+
+        for last in (1, 2):
+            calls.clear()
+            with self.subTest("unreadable", last=last), \
+                    mock.patch.object(worker_workspace, "_card_authority", authority):
+                launches, before, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+        self.assertIs(worker_workspace.load_status, real_load)
 
     def test_null_prior_delivery_is_refused_without_raising(self) -> None:
         launches, before, _ = self._planned_exit_resume(

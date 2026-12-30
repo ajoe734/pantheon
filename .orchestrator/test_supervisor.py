@@ -11101,9 +11101,6 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertEqual(supervisor.load_status(self.config), resolved)
 
 
-import rewrite.worker_workspace as rewrite_worker_workspace  # noqa: E402
-
-
 class LostLeaseWorkspaceRecoveryTests(unittest.TestCase):
     """One canonical recovery path preserves source and quarantines WIP."""
 
@@ -11425,87 +11422,6 @@ class LostLeaseWorkspaceRecoveryTests(unittest.TestCase):
         )
         self.assertTrue(ok, error)
         return source_root, task, state, Path(request.metadata["workspace_path"])
-
-    def _cleanup_fixture(self, root: Path, *, status: str = "done"):
-        source_root, task, state, workspace = self._started_workspace(root)
-        self.config["worker_worktree_cleanup"] = {
-            "enabled": True,
-            "cleanup_inactive_leases": True,
-            "archive_dirty_worktrees": True,
-            "force_remove_archived_dirty": True,
-            "archive_root": str(root / "archive"),
-            "max_removals_per_tick": 25,
-            "orphan_unmerged_max_age_days": 14,
-        }
-        task["status"] = status
-        self._seed_status(self.config, task)
-        return source_root, task, state, workspace
-
-    def _queued_event(self):
-        return {"status": "queued", "intent": {"task_id": self.TASK_ID}}
-
-    def test_cleanup_judges_the_state_as_it_is_at_removal(self) -> None:
-        def queued(state):
-            state["queue"]["events"]["evt-new"] = self._queued_event()
-
-        def replaced(state):
-            row = dict(state["worker_worktrees"]["leases"][self.TASK_ID], branch="task/OTHER")
-            state["worker_worktrees"]["leases"] = {self.TASK_ID: row}
-
-        for dirty, hook, calls in (
-            (True, "_disposal_archive_matches", (1,)),
-            (False, "_check_checkout_clean_state", (2, 3)),
-        ):
-            for change in (queued, replaced):
-                for call in calls:
-                    with self.subTest(dirty=dirty, change=change.__name__, call=call), \
-                            tempfile.TemporaryDirectory() as directory:
-                        _, _, state, workspace = self._cleanup_fixture(Path(directory))
-                        if dirty:
-                            (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
-                        real, seen = getattr(rewrite_worker_workspace, hook), []
-
-                        def wrapped(*args, **kwargs):
-                            result = real(*args, **kwargs)
-                            seen.append(1)
-                            if len(seen) == call:
-                                change(state)
-                            return result
-
-                        with mock.patch.object(rewrite_worker_workspace, hook, wrapped):
-                            supervisor.cleanup_inactive_worker_worktrees(self.config, state)
-                        self.assertGreaterEqual(len(seen), call)
-                        self.assertTrue(workspace.exists())
-                        self.assertIn(self.TASK_ID, state["worker_worktrees"]["leases"])
-
-    def test_cleanup_refuses_null_delivery_without_raising(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            _, _, state, workspace = self._cleanup_fixture(Path(directory))
-            state["queue"]["events"]["evt-lost-1"] = None
-            supervisor.cleanup_inactive_worker_worktrees(self.config, state)
-            self.assertTrue(workspace.exists())
-
-    def test_unleased_wip_of_a_live_card_is_kept(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            _, _, state, workspace = self._cleanup_fixture(Path(directory), status="in_progress")
-            old = dict(os.environ, GIT_COMMITTER_DATE="2026-01-01T00:00:00")
-            (workspace / "old.txt").write_text("old\n", encoding="utf-8")
-            self._git(workspace, "add", "old.txt")
-            subprocess.run(
-                ["git", "commit", "-qm", "old work"], cwd=workspace, env=old, check=True,
-            )
-            (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
-            state["worker_worktrees"]["leases"].clear()
-            worker = self._worker()
-            worker.pop("pid")
-            state["workers"]["run-lost-1"] = worker
-            state["queue"]["events"]["evt-new"] = self._queued_event()
-
-            supervisor.prune_orphan_worktrees(self.config, state)
-
-            self.assertTrue((workspace / "draft.txt").exists())
-            summary = state["worker_worktree_cleanup"]["last_run"]
-            self.assertEqual((summary["archived"], summary["removed"]), (0, 0))
 
     def _replacement_request(self, task, receipt_id, event_id):
         return supervisor.build_request(self.config, {

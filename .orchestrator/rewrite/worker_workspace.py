@@ -45,6 +45,7 @@ from common import (
     durable_write_bytes,
     first_symlink_component,
     load_status,
+    task_state_store_runtime_env,
     normalize_github_repo_slug,
     read_regular_file_bytes,
     read_regular_file_snapshot,
@@ -4261,9 +4262,10 @@ def _reclaim_recovery_holds(worktree_path: Path, archive_dir: Path | None) -> bo
                 }
     clear = True
     for holding in worktree_path.parent.glob(f"{_recovery_hold_prefix(worktree_path)}*"):
-        held = holding / "source"
         with suppress(OSError, RuntimeError):
-            if os.path.lexists(held):
+            for held in (holding / "moved", holding / "source"):
+                if not os.path.lexists(held):
+                    continue
                 with ExitStack() as guards:
                     fd = _take_write_lease(held, guards, prefix="recovery_source")
                     if os.fstat(fd).st_nlink > 1 or _file_identity(fd) in archived:
@@ -4276,10 +4278,11 @@ def _reclaim_recovery_holds(worktree_path: Path, archive_dir: Path | None) -> bo
 def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: int) -> bool:
     """Delete source only if it is still the archived file and nobody has it.
 
-    A second name keeps the content until the delete is confirmed, and the
-    write lease excludes every other opener meanwhile.
+    The write lease excludes other openers. The path is emptied by moving
+    whatever it names into the hold, and only the moved file is judged, so a
+    replacement is put back instead of being deleted.
     """
-    held = holding / "source"
+    held, moved = holding / "source", holding / "moved"
     os.link(source, held, follow_symlinks=False)
     removed = False
     try:
@@ -4294,17 +4297,23 @@ def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: in
 
             if not archived():
                 return False
-            if not (os.path.lexists(source) and os.path.samestat(os.fstat(fd), source.lstat())):
-                held.unlink()  # replaced: the archive has this, and nobody has it open
-                return False
-            source.unlink()
+            os.rename(source, moved)
             # An open already under way now waits on the lease.
-            if fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK and archived():
-                removed = True
-            else:
-                os.link(held, source, follow_symlinks=False)  # never over a new file
+            removed = (
+                os.path.samestat(os.fstat(fd), moved.lstat())
+                and fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+                and archived()
+            )
+            if not removed and not os.path.samestat(os.fstat(fd), moved.lstat()) and archived():
+                held.unlink()  # replaced: the archive has this, and nobody has it open
     finally:
-        # Otherwise the held name stays: it may be the only copy of a change.
+        # Anything not removed goes back, never over a new file. If it cannot,
+        # the held name stays: it may be the only copy.
+        if os.path.lexists(moved):
+            with suppress(OSError):
+                if not removed:
+                    os.link(moved, source, follow_symlinks=False)
+                moved.unlink()
         if os.path.lexists(held) and (
             removed
             or (os.path.lexists(source) and os.path.samestat(source.lstat(), held.lstat()))
@@ -4673,13 +4682,22 @@ def _context_write_alias(worktree_path: Path, task_id: str | None) -> str | None
     return None
 
 
+def _has_task_store(config: dict[str, Any]) -> bool:
+    """Whether there are cards to read at all, readable right now or not."""
+    try:
+        task_state_store_runtime_env(config)
+    except (RuntimeError, OSError, ValueError):
+        return False
+    return True
+
+
 def _card_authority(config: dict[str, Any], task_id: str) -> Any:
     """The canonical fields that decide who may continue a card, read afresh."""
     supervisor = _supervisor_module()
     try:
         task = supervisor.task_index_from_status(config, load_status(config)).get(task_id)
     except (RuntimeError, OSError, ValueError):
-        return "unreadable"
+        return "unreadable" if _has_task_store(config) else "no_task_store"
     if task is None:
         return None
     return (
@@ -4905,6 +4923,13 @@ def prepare_worker_workspace(
         ))
 
     approved_binding = lease_binding()
+
+    def handover_refusal() -> str | None:
+        """Unless the approved, readable facts still hold, nothing is handed over."""
+        binding = lease_binding()
+        if "unreadable" in (approved_binding[-1], binding[-1]):
+            return "card_unreadable"
+        return None if binding == approved_binding else "lease_changed_before_handover"
 
     if request.reason == REASON_REVIEW_READY:
         cur_event = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
@@ -5224,9 +5249,8 @@ def prepare_worker_workspace(
                 base_ref=base_ref,
                 queue_event_id=queue_event_id,
             )
-        if safety_refusal:
-            refresh_ok, refresh_status = False, f"skipped_dirty_worktree: {safety_refusal}"
-        elif admission:
+        unchanged = False
+        if admission:
             wip_verify, (wip_head, wip_digest) = admission
             # Archiving took time: nothing is fast-forwarded or written unless
             # branch, HEAD, processes, git state and WIP still hold.
@@ -5234,6 +5258,14 @@ def prepare_worker_workspace(
                 unchanged = wip_verify() == (wip_head, wip_digest)
             except (OSError, RuntimeError, ValueError):
                 unchanged = False
+        if drift := handover_refusal():
+            # Only this call's copy, while the checkout still holds it all.
+            if unchanged and (made := request.metadata.pop("owner_wip_new_archive", None)):
+                shutil.rmtree(made, ignore_errors=True)
+            refresh_ok, refresh_status = False, drift
+        elif safety_refusal:
+            refresh_ok, refresh_status = False, f"skipped_dirty_worktree: {safety_refusal}"
+        elif admission:
             refresh_ok, refresh_status = (
                 _resume_owner_wip_worktree(worktree_path, base_sha) if unchanged
                 else (False, "skipped_dirty_worktree: owner_wip_changed_before_refresh")
@@ -5391,6 +5423,8 @@ def prepare_worker_workspace(
                 request.metadata.pop(k, None)
         request.context_files = list(had_context_files)
 
+    if drift := handover_refusal():
+        return refuse(drift, f"Cannot write worker context in {worktree_path}: {drift}.")
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
@@ -5433,8 +5467,8 @@ def prepare_worker_workspace(
             pass
         # Ownership and occupancy are judged after the slow comparisons.
         writer_refusal = (
-            "lease_changed_before_handover" if lease_binding() != approved_binding
-            else _checkout_writer_refusal(
+            handover_refusal()
+            or _checkout_writer_refusal(
                 config, state, task_id=workspace_task_id, worktree_path=worktree_path,
             )
         )
@@ -5459,8 +5493,7 @@ def prepare_worker_workspace(
             else set()
         )
         guard_refusal = pre_write_guard(allowed_untracked=allowed_after)
-        if lease_binding() != approved_binding:
-            guard_refusal = "lease_changed_before_handover"
+        guard_refusal = handover_refusal() or guard_refusal
         if guard_refusal:
             restore_workspace_meta()
             return refuse(
@@ -6201,6 +6234,8 @@ def _cleanup_worktree_protection(
         config, state, task_id=effective_task_id, worktree_path=wt_path,
     ):
         return "active", refusal
+    if exists and canonical_tasks is None and _has_task_store(config):
+        return "skipped", "task_status_unreadable"
 
     events = _layer(_layer(state.get("queue")).get("events"))
     touching_events = _activity_touching(state, effective_task_id, wt_path)[0]
@@ -6509,15 +6544,15 @@ def _cleanup_registered_worker_worktrees(
                 (None, {}, wt_path, _worktree_record_branch(record), repository_root)
             )
 
-    def card_of(branch: str | None) -> str | None:
+    def card_of(branch: str | None, tasks: Mapping[str, Any] | None) -> str | None:
         """The card whose task branch a checkout without a lease is registered on."""
         matches = [
-            str(task_id) for task_id in (canonical_tasks or {})
+            str(task_id) for task_id in (tasks or {})
             if branch and task_branch_matches(branch, worker_task_branch(config, str(task_id)))
         ]
         # A live card wins over a finished one that shares the branch name.
         return min(matches, default=None, key=lambda task_id: str(
-            _layer(canonical_tasks[task_id]).get("status") or ""
+            _layer(tasks[task_id]).get("status") or ""
         ) in _TERMINAL_TASK_STATUSES)
 
 
@@ -6545,7 +6580,9 @@ def _cleanup_registered_worker_worktrees(
         if summary["removed"] >= max_removals and wt_path.exists():
             break
         summary["checked"] += 1
-        task_ref = workspace_id if workspace_id is not None else card_of(branch)
+        task_ref = (
+            workspace_id if workspace_id is not None else card_of(branch, canonical_tasks)
+        )
         # What is removed must still be bound as it was when judged removable.
         leased = copy.deepcopy(leases.get(workspace_id)) if workspace_id is not None else None
         try:
@@ -6738,6 +6775,12 @@ def _cleanup_registered_worker_worktrees(
         if refusal is None and (
             current is None
             or (workspace_id is not None and current.get(workspace_id) != leased)
+            # A checkout judged without a lease must still have none.
+            or (workspace_id is None and any(
+                _layer(row).get("path")
+                and _paths_overlap(wt_path, Path(str(row["path"])).expanduser())
+                for row in current.values()
+            ))
         ):
             refusal = "worktree_changed_before_remove"
         if refusal is None:
@@ -6747,6 +6790,8 @@ def _cleanup_registered_worker_worktrees(
                 )
             except (RuntimeError, OSError, ValueError):
                 current_tasks = None
+            if workspace_id is None and card_of(branch, current_tasks) != task_ref:
+                refusal = "worktree_changed_before_remove"
             protection = _cleanup_worktree_protection(
                 config,
                 state,
@@ -6761,8 +6806,7 @@ def _cleanup_registered_worker_worktrees(
                 exists=True,
                 checkout_checked=True,
             )
-            # A dirty tree is removed only once its archive has been verified.
-            if protection is not None and not (force_remove and protection[1] == "resumable_wip"):
+            if protection is not None:
                 refusal = protection[1]
         if refusal:
             summary["failed"] += 1
