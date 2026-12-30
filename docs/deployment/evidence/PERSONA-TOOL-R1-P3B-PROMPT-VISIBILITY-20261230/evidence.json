@@ -1,0 +1,113 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P3B-PROMPT-VISIBILITY-20261230",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "register_class": "RC2 WP2.3 Persona tool R1 P3-B, problem-register.md lines 1542 and 1818. Follows #9482, #9549 and #9553.",
+  "source_base": "255f923f857279dded1f0db22b3755f85dd3bfab",
+  "source_commit": "279a17651bf6a43116217e3effc96465aa419149",
+  "source_blobs": {
+    "services/persona/persona_cycle_controller.py": "2f4225f878e69e4e82e51a58949191e2f5aa8773",
+    "services/persona/test_persona_cycle_controller.py": "c168b9d06a9e7e3efc8a35421a05de7d7f6ff62b"
+  },
+  "scope": "Isolated daily prompt projection only. No hosted access, model calls, real packets, authorization, validation, business logic, Memory changes or new templates. Visibility does not establish adoption or tool use. Deployment and later observation belong to the coordinator.",
+  "before": {
+    "brief_evidence_sha256": "f0cbab5c94331b180563c4744a867a5604343337ce77610c3bb67f9ef9a1a7ae",
+    "reported": "Dec 28–30 UTC, two private experiences loaded and both removed each day. These counts came from the task brief. No replay of hosted data.",
+    "baseline": "Reproduced before the controller edit at #9553 merge 71c9118ce2a1cd8abdb4c54e10648cc22eeab10d. All 24 neutral cases removed both rows. #9554 left both renderer files unchanged.",
+    "pressure": "Fixed mandate widths 1896/1871/1877 calibrated on 8eb0120e91 at 62120/62095/62101 bytes without previews or advice. Ten meeting excerpts total 2821 UTF-8 bytes. Both initial and revision use the same inputs before and after. Per-day experience sizes are 3219+2314, 3511+2324 and 3689+2324, including source arrays of 1193+211, 1463+203 and 1643+203. The distinct Dec 30 variant varies source IDs, lesson identities, excerpts, bundle IDs and observation values with an equal pre-fix floor."
+  },
+  "change": "Only if the first row would disappear after supplementary previews are removed, factor equal fields per CaseFile group and kind, unique Observe ticket paths, and repeated observation keys and constants. A source ID embedded verbatim in its item ID can be read by stripping the verified prefix. Keep every item ID, decision input, runnable excerpt, review reason and full experience row. Require a measured fit before using the alternate representation. Reuse the same advisory cuts and preview refill. Preserve the original path on failure.",
+  "reproduction": [
+    "Use the repository-provisioned Python interpreter from the worktree root. Run the focused pytest command below. Inputs live entirely in test_persona_cycle_controller.py.",
+    "For a side-by-side comparison load the base controller from git show 255f923f85:services/persona/persona_cycle_controller.py as a temporary Python module. Use the same worktree OpenClaw renderer for both. For each _P3B_PRESSURE tuple and revision False/True, call _experience_pressure_turn, adjust the mandate length by the listed delta, and invoke each _build_budgeted_case_prompt with advisory_cuts={}. For the distinct pair call _vary_experience_pressure_inputs instead of applying a delta.",
+    "Measure len(prompt.encode()), read the shown prefix via _prompt_parts, and count runnable excerpts and their UTF-8 bytes. Assert the same case IDs and unchanged inputs, exact shown prefix and removed count, no smaller meeting count or width and byte-identical fallback where nothing fits."
+  ],
+  "comparison": {
+    "columns": [
+      "day",
+      "turn",
+      "extra_bytes_or_variant",
+      "base",
+      "candidate"
+    ],
+    "metrics": [
+      "UTF-8 prompt bytes",
+      "visible experiences",
+      "runnable excerpt count",
+      "runnable excerpt bytes"
+    ],
+    "rows": [
+      [28, "initial", 0, [65533, 0, 10, 2821], [65535, 2, 10, 2821]],
+      [28, "initial", -512, [65533, 0, 10, 2821], [65531, 2, 10, 2821]],
+      [28, "initial", 256, [65536, 0, 10, 2821], [65534, 1, 10, 2821]],
+      [28, "initial", 1024, [65523, 0, 10, 1816], [65532, 1, 10, 2821]],
+      [28, "revision", 0, [65534, 0, 10, 1816], [65534, 1, 10, 2821]],
+      [28, "revision", -512, [65530, 0, 10, 2821], [65536, 1, 10, 2821]],
+      [28, "revision", 256, [65520, 0, 10, 1546], [65530, 1, 10, 2821]],
+      [28, "revision", 1024, [65400, 0, 6, 1272], [65405, 1, 10, 2821]],
+      [29, "initial", 0, [65532, 0, 10, 2821], [65535, 1, 10, 2821]],
+      [29, "initial", -512, [65536, 0, 10, 2821], [65535, 2, 10, 2821]],
+      [29, "initial", 256, [65532, 0, 10, 2821], [65536, 1, 10, 2821]],
+      [29, "initial", 1024, [65534, 0, 10, 1852], [65534, 1, 10, 2821]],
+      [29, "revision", 0, [65527, 0, 10, 1834], [65536, 1, 10, 2821]],
+      [29, "revision", -512, [65536, 0, 10, 2821], [65533, 1, 10, 2821]],
+      [29, "revision", 256, [65531, 0, 10, 1582], [65531, 1, 10, 2821]],
+      [29, "revision", 1024, [65375, 0, 6, 1272], [65375, 0, 6, 1272]],
+      [30, "initial", 0, [65532, 0, 10, 2821], [65534, 1, 10, 2821]],
+      [30, "initial", -512, [65535, 0, 10, 2821], [65492, 2, 10, 2821]],
+      [30, "initial", 256, [65531, 0, 10, 2821], [65535, 1, 10, 2821]],
+      [30, "initial", 1024, [65522, 0, 10, 1834], [65533, 1, 10, 2821]],
+      [30, "initial", "distinct", [65532, 0, 10, 2821], [65533, 1, 10, 2821]],
+      [30, "revision", 0, [65533, 0, 10, 1834], [65534, 1, 10, 2821]],
+      [30, "revision", -512, [65535, 0, 10, 2821], [65532, 1, 10, 2821]],
+      [30, "revision", 256, [65519, 0, 10, 1564], [65530, 1, 10, 2821]],
+      [30, "revision", 1024, [65381, 0, 6, 1272], [65381, 0, 6, 1272]],
+      [30, "revision", "distinct", [65533, 0, 10, 1834], [65534, 1, 10, 2821]]
+    ],
+    "result": "All six calibrated turns and both distinct turns show at least one complete experience and all ten full excerpts. Of 26 comparisons, 24 show complete experience rows. Dec 29 and 30 revisions at +1024 bytes still drop both rows and match the old output byte for byte. All 26 stay within 65536 UTF-8 bytes.",
+    "additional_controls": "Ten base/candidate byte comparisons passed with identical cut and failure details. Initial and revision controls covered small unprojected, no experience, lower pressure fitting at least one, oversized first source list, and irreducible mandate. Only the deliberately irreducible inputs returned oversized prompts for refusal."
+  },
+  "boundaries": "The visible prefix controls the existing case citation allowlist and disposition input. The longer shown prefix across the two turns remains valid. Tests reject a removed row, foreign, expired, raw, source and fabricated IDs in case_file_item_ids. They retain confounders, drift and version/grant re-read guidance, stale-unverified refusal and the existing snapshot and meeting guards. No automatic citation or invocation.",
+  "validation": [
+    {
+      "command": "timeout 90 $PY -m pytest -q -p no:cacheprovider services/persona/test_persona_cycle_controller.py -k 'advisory_tier or runnable_meeting_excerpts or p3b_pressure or shared_fields' --tb=short",
+      "passed": 20,
+      "deselected": 255,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 $PY -m pytest -q -p no:cacheprovider --disable-warnings -rs --tb=short services/openclaw-gateway-adapter/test_persona_tool_broker.py acceptance/test_persona_day.py -k 'daily_snapshot or capabilities_use_broker or unused_capabilities or grant_and_search_citations'",
+      "passed": 6,
+      "deselected": 230,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 320 $PY -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings services/persona/test_meeting_action_execution.py -k 'budget or returned or citation or long_research_note or return_source'",
+      "passed": 17,
+      "deselected": 128,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 840 $PY -m pytest -q -p no:cacheprovider --disable-warnings -rs --tb=short services/persona/test_persona_cycle_controller.py integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_tool_experience.py",
+      "passed": 353,
+      "warnings": 5,
+      "exit_code": 0
+    }
+  ],
+  "iteration_notes": "Five initial assertions expected the old cuts or unexpanded fields. Updated to compare reconstructed inputs, full excerpts and exact new cuts, and increased pressure in the all-cut floor test. An earlier combined suite timed out after 240 seconds (exit 124) and is excluded from pass counts.",
+  "runtime_budget": {
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "additional_calls_per_day": 0,
+    "additional_stores_or_rows_per_day": 0,
+    "bound": "Same 65536-byte prompt per turn, existing bounded advisory counters and decision records. Temporary projections are released with the turn. Existing packet limits and retention unchanged."
+  },
+  "manifest_sync_required": false,
+  "rollback": "Revert the scoped change to return to the previous fitter. Existing PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false disables both injection and new experience writes while preserving readback. No flag was changed. Check normal daily prompt fit after rollback.",
+  "residual_findings": [
+    {
+      "owner": "RC2 WP2.3 P3-B coordinator",
+      "finding": "Existing services/persona/tool_experience.py evaluate_tool_experience_decisions accepts a raw memory_id or source_event_id in parameters.tool_experience_ref for a displayed row. This is distinct from the strict case_file_item_ids validation. The task excludes changes to measurement and that module.",
+      "reproduction": "On the first Dec 30 row create a no_action proposal with none_applicable_reason and disposition ignored. Set parameters.tool_experience_ref to memory_id, source_event_id or canonical_ref. All three returned cited_in_proposals=true from the existing evaluator. Only canonical_ref passed check_proposal_citations when each value was used alone in case_file_item_ids."
+    }
+  ]
+}
