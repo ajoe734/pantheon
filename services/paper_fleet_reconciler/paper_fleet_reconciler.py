@@ -54,6 +54,7 @@ import hashlib
 import importlib
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -3463,6 +3464,51 @@ def _canonical_json_sha256(value: Any) -> str:
     ).hexdigest()
 
 
+def _json_exact_equal(left: Any, right: Any) -> bool:
+    """Type-exact JSON value equality (rejects bool/int and int/float coercion)."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if len(left) != len(right):
+            return False
+        return all(k in right and _json_exact_equal(v, right[k]) for k, v in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return False
+        return all(_json_exact_equal(lv, rv) for lv, rv in zip(left, right))
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float):
+        return (
+            not math.isnan(left)
+            and not math.isnan(right)
+            and left == right
+            and math.copysign(1.0, left) == math.copysign(1.0, right)
+        )
+    return left == right
+
+
+def _verify_target_before_unlink(
+    target_path: Path,
+    expected_sig: tuple[int, int, int, int, int, int],
+    expected_sha256: str,
+) -> tuple[bool, Optional[str]]:
+    """Verify actual target file identity and SHA-256 right before unlinking temp."""
+    if PaperFleetReconciler._lstat_file_state(target_path) != ("regular", expected_sig):
+        return (False, "target file identity changed before unlink")
+    parsed = parse_strict_paper_outbox_file(target_path)
+    if (
+        parsed["status"] != "ok"
+        or parsed["stat_sig"] != expected_sig
+        or parsed["sha256"] != expected_sha256
+    ):
+        return (
+            False,
+            f"target failed pre-unlink identity/sha256 check (status={parsed['status']})",
+        )
+    if PaperFleetReconciler._lstat_file_state(target_path) != ("regular", expected_sig):
+        return (False, "target file identity drifted during pre-unlink verification")
+    return (True, None)
+
+
 def _fsync_dir(directory: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     dfd = os.open(directory, flags)
@@ -3704,20 +3750,89 @@ def classify_outbox_binding_protection(
     return base_result
 
 
+_POSITIVE_APPLIED_PROOF_STATUSES = frozenset({"applied", "accepted"})
+_POSITIVE_APPLIED_BOOL_KEYS = (
+    "applied",
+    "found",
+    "exists",
+    "persisted",
+    "committed",
+    "verified",
+)
+
+
+def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[str]]:
+    """Strictly validate that an applied-event proof entry asserts positive persistence."""
+    if not isinstance(entry, Mapping):
+        return (False, "proof entry must be a JSON object")
+    if "error" in entry:
+        return (False, "proof entry contains 'error' field")
+    if "not_found" in entry:
+        return (False, "proof entry contains 'not_found' field")
+    for flag in _POSITIVE_APPLIED_BOOL_KEYS:
+        if flag in entry and entry[flag] is not True:
+            return (
+                False,
+                f"non-positive or non-boolean {flag!r} flag: {entry[flag]!r}",
+            )
+    if "status" in entry:
+        raw_status = entry["status"]
+        if not isinstance(raw_status, str) or raw_status not in _POSITIVE_APPLIED_PROOF_STATUSES:
+            return (False, f"unsupported or non-positive status: {raw_status!r}")
+    has_explicit_positive = (
+        entry.get("applied") is True
+        or (
+            isinstance(entry.get("status"), str)
+            and entry["status"] in _POSITIVE_APPLIED_PROOF_STATUSES
+        )
+    )
+    jid = entry.get("aggregate_id") if entry.get("aggregate_id") is not None else entry.get("journey_id")
+    has_full_event_identity = (
+        isinstance(jid, str)
+        and bool(jid.strip())
+        and type(entry.get("sequence_no")) is int
+        and isinstance(entry.get("correlation_envelope"), Mapping)
+    )
+    if not (has_explicit_positive or has_full_event_identity):
+        return (
+            False,
+            "proof entry lacks explicit positive status/applied flag and full telemetry event identity",
+        )
+    return (True, None)
+
+
 def _verify_applied_event_result(
     temp_record: Mapping[str, Any],
     result: Any,
 ) -> tuple[str, str, Optional[str]]:
     if not isinstance(result, Mapping):
         return ("error", "applied_event_checker returned non-mapping result", None)
-    status = str(result.get("status") or "").strip()
+    status = result.get("status")
+    if not isinstance(status, str):
+        return ("error", "applied_event_checker returned non-string status", None)
+    status = status.strip()
     if status == "not_found":
+        if "error" in result or any(result.get(flag) is True for flag in _POSITIVE_APPLIED_BOOL_KEYS):
+            return ("error", "contradictory not_found applied_event_checker result", None)
         return ("not_found", "", None)
-    if status != "applied":
+    if status not in _POSITIVE_APPLIED_PROOF_STATUSES:
         reason = str(result.get("reason") or result.get("error") or "telemetry_verification_error")
         return ("error", reason, None)
+    if "error" in result or "not_found" in result:
+        return ("error", "contradictory applied_event_checker result contains error/not_found", None)
+    for flag in _POSITIVE_APPLIED_BOOL_KEYS:
+        if flag in result and result[flag] is not True:
+            return (
+                "error",
+                f"contradictory applied_event_checker {flag!r} flag: {result[flag]!r}",
+                None,
+            )
 
     event_obj = result.get("event") if isinstance(result.get("event"), Mapping) else result
+    ok_proof, proof_err = validate_positive_applied_event_proof(event_obj)
+    if not ok_proof:
+        return ("error", proof_err or "invalid applied event proof", None)
+
     expected_eid = temp_record["event_id"]
     proof_eid = event_obj.get("event_id")
     if proof_eid != expected_eid:
@@ -3738,7 +3853,7 @@ def _verify_applied_event_result(
 
     if "sequence_no" in event_obj and event_obj["sequence_no"] is not None:
         proof_seq = event_obj["sequence_no"]
-        if isinstance(proof_seq, bool) or proof_seq != temp_record["sequence_no"]:
+        if type(proof_seq) is not int or proof_seq != temp_record["sequence_no"]:
             return (
                 "mismatch",
                 f"proof sequence_no {proof_seq!r} does not match expected {temp_record['sequence_no']!r}",
@@ -3746,7 +3861,10 @@ def _verify_applied_event_result(
             )
 
     if "correlation_envelope" in event_obj and event_obj["correlation_envelope"] is not None:
-        if event_obj["correlation_envelope"] != temp_record["payload"]["correlation_envelope"]:
+        if not _json_exact_equal(
+            event_obj["correlation_envelope"],
+            temp_record["payload"]["correlation_envelope"],
+        ):
             return (
                 "mismatch",
                 "proof correlation_envelope does not match pending record",
@@ -3941,8 +4059,10 @@ def _plan_paper_outbox_temp_reconciliation_internal(
             target_rec = target_pending_by_id[eid]
             if (
                 target_rec["journey_id"] == jid
+                and type(target_rec["sequence_no"]) is int
+                and type(trec["sequence_no"]) is int
                 and target_rec["sequence_no"] == trec["sequence_no"]
-                and target_rec["payload"] == trec["payload"]
+                and _json_exact_equal(target_rec["payload"], trec["payload"])
             ):
                 event_summary["already_in_target_count"] += 1
                 event_summary["already_in_target_event_ids"].append(eid)
@@ -4056,7 +4176,10 @@ def _plan_paper_outbox_temp_reconciliation_internal(
                     if (
                         last_p["sequence_no"] != t_chain["sequence_no"]
                         or last_p["event_id"] != t_chain["event_id"]
-                        or last_p["payload"]["correlation_envelope"] != t_chain["correlation_envelope"]
+                        or not _json_exact_equal(
+                            last_p["payload"]["correlation_envelope"],
+                            t_chain["correlation_envelope"],
+                        )
                     ):
                         blocking_reasons.append("unmergeable_historical_event")
                         details.setdefault("merge_errors", []).append(
@@ -4439,86 +4562,121 @@ def apply_paper_outbox_temp_reconciliation(
             else None
         )
         if (
-            target_parsed_resume["status"] == "ok"
-            and expected_after_sha
-            and target_parsed_resume["sha256"] == expected_after_sha
+            target_parsed_resume["status"] != "ok"
+            or not expected_after_sha
+            or target_parsed_resume["sha256"] != expected_after_sha
         ):
-            # Re-verify binding protection, age gate, and zero remaining unmerged
-            # events before completing unlink so a stale/tampered pending_unlink
-            # receipt can never bypass event-loss verification.
-            resume_plan, _resume_merged = _plan_paper_outbox_temp_reconciliation_internal(
-                temp_path,
-                target_path,
-                min_age_seconds=min_age_seconds,
-                now_ns=now_ns,
-                desired_state=desired_state,
-                fleet_state=fleet_state,
-                retirement_proof=retirement_proof,
-                applied_event_checker=applied_event_checker,
+            return _blocked(
+                "resume_target_mismatch",
+                "existing pending_unlink receipt target_after sha256 does not match current target file",
+                receipt_path=str(receipt_path),
+                unlink_status="pending_unlink",
             )
-            if not resume_plan["eligible_for_apply"]:
-                return {
-                    **resume_plan,
-                    "status": "blocked",
-                    "receipt_path": str(receipt_path),
-                }
-            if resume_plan["event_summary"]["merged_count"] != 0:
-                return _blocked(
-                    "resume_event_verification_failed",
-                    "temp still contains unmerged pending events not present in target_after",
-                )
-            pre_temp_sig = tuple(resume_plan["temp_before"]["stat_sig"])
-            pre_target_sig = tuple(resume_plan["target_before"]["stat_sig"])
-            if _before_lock_hook is not None:
-                _before_lock_hook()
-            with atomic_write_guard(target_path, blocking=False) as acquired:
-                if not acquired:
-                    return _blocked("directory_lock_contended", "unable to acquire atomic_write_guard")
-                ok_locks, held_locks, lock_err = _acquire_existing_target_locks(target_path)
-                if not ok_locks:
-                    return _blocked(lock_err or "target_lock_contended")
-                try:
-                    if (
-                        PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig)
-                        or PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig)
-                    ):
-                        return _blocked("stat_changed_before_apply", "temp or target changed before resume unlink")
-                    if _before_unlink_hook is not None:
-                        _before_unlink_hook()
-                    if any(
-                        PaperFleetReconciler._lstat_file_state(lp) != ("regular", lsig)
-                        for lp, _fd, lsig in held_locks
-                    ):
-                        return _blocked("target_lock_changed", "target lock file changed before resume unlink")
-                    if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig):
-                        return _blocked("temp_changed_before_unlink", "temp changed before unlink")
-                    os.unlink(temp_path)
-                    _fsync_dir(target_path.parent)
-                except OSError as exc:
-                    return _blocked("unlink_failed", str(exc))
-                finally:
-                    _release_target_locks(held_locks)
-            updated = deepcopy(existing_receipt)
-            updated["unlink_status"] = "unlinked"
-            updated["unlinked_at"] = _iso_now()
-            updated["resumed_from_pending_unlink"] = True
-            ok_w, w_err = _write_receipt_durable(receipt_path, updated)
-            if not ok_w:
-                return _blocked("receipt_write_failed", w_err or "failed to finalize resumed receipt")
+        # Re-verify binding protection, age gate, and zero remaining unmerged
+        # events before completing unlink so a stale/tampered pending_unlink
+        # receipt can never bypass event-loss verification.
+        resume_plan, _resume_merged = _plan_paper_outbox_temp_reconciliation_internal(
+            temp_path,
+            target_path,
+            min_age_seconds=min_age_seconds,
+            now_ns=now_ns,
+            desired_state=desired_state,
+            fleet_state=fleet_state,
+            retirement_proof=retirement_proof,
+            applied_event_checker=applied_event_checker,
+        )
+        if not resume_plan["eligible_for_apply"]:
             return {
-                "status": "reconciled",
-                "action": updated.get("action"),
-                "temp_path": str(temp_path),
-                "target_path": str(target_path),
+                **resume_plan,
+                "status": "blocked",
                 "receipt_path": str(receipt_path),
-                "unlink_status": "unlinked",
-                "resumed_from_pending_unlink": True,
-                "event_summary": updated.get("event_summary"),
-                "temp_before": updated.get("temp_before"),
-                "target_before": updated.get("target_before"),
-                "target_after": updated.get("target_after"),
-                "binding_protection": updated.get("binding_protection"),
             }
+        if resume_plan["target_before"]["sha256"] != expected_after_sha:
+            return _blocked(
+                "resume_target_mismatch",
+                "target sha256 drifted from pending_unlink receipt target_after during resume verification",
+                receipt_path=str(receipt_path),
+                unlink_status="pending_unlink",
+            )
+        if resume_plan["event_summary"]["merged_count"] != 0:
+            return _blocked(
+                "resume_event_verification_failed",
+                "temp still contains unmerged pending events not present in target_after",
+            )
+        pre_temp_sig = tuple(resume_plan["temp_before"]["stat_sig"])
+        pre_target_sig = tuple(resume_plan["target_before"]["stat_sig"])
+        if _before_lock_hook is not None:
+            _before_lock_hook()
+        with atomic_write_guard(target_path, blocking=False) as acquired:
+            if not acquired:
+                return _blocked("directory_lock_contended", "unable to acquire atomic_write_guard")
+            ok_locks, held_locks, lock_err = _acquire_existing_target_locks(target_path)
+            if not ok_locks:
+                return _blocked(lock_err or "target_lock_contended")
+            try:
+                if (
+                    PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig)
+                    or PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig)
+                ):
+                    return _blocked("stat_changed_before_apply", "temp or target changed before resume unlink")
+                if _before_unlink_hook is not None:
+                    _before_unlink_hook()
+                if any(
+                    PaperFleetReconciler._lstat_file_state(lp) != ("regular", lsig)
+                    for lp, _fd, lsig in held_locks
+                ):
+                    return _blocked(
+                        "target_lock_changed",
+                        "target lock file changed before resume unlink",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
+                if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig):
+                    return _blocked(
+                        "temp_changed_before_unlink",
+                        "temp changed before unlink",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
+                ok_tgt, tgt_err = _verify_target_before_unlink(
+                    target_path,
+                    pre_target_sig,
+                    expected_after_sha,
+                )
+                if not ok_tgt:
+                    return _blocked(
+                        "target_changed_before_unlink",
+                        tgt_err or "target changed before resume unlink; receipt left as pending_unlink",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
+                os.unlink(temp_path)
+                _fsync_dir(target_path.parent)
+            except OSError as exc:
+                return _blocked("unlink_failed", str(exc))
+            finally:
+                _release_target_locks(held_locks)
+        updated = deepcopy(existing_receipt)
+        updated["unlink_status"] = "unlinked"
+        updated["unlinked_at"] = _iso_now()
+        updated["resumed_from_pending_unlink"] = True
+        ok_w, w_err = _write_receipt_durable(receipt_path, updated)
+        if not ok_w:
+            return _blocked("receipt_write_failed", w_err or "failed to finalize resumed receipt")
+        return {
+            "status": "reconciled",
+            "action": updated.get("action"),
+            "temp_path": str(temp_path),
+            "target_path": str(target_path),
+            "receipt_path": str(receipt_path),
+            "unlink_status": "unlinked",
+            "resumed_from_pending_unlink": True,
+            "event_summary": updated.get("event_summary"),
+            "temp_before": updated.get("temp_before"),
+            "target_before": updated.get("target_before"),
+            "target_after": updated.get("target_after"),
+            "binding_protection": updated.get("binding_protection"),
+        }
 
     plan, merged_text = _plan_paper_outbox_temp_reconciliation_internal(
         temp_path,
@@ -4576,12 +4734,15 @@ def apply_paper_outbox_temp_reconciliation(
                     "details": {"stat_changed_before_apply": "temp or target changed before apply lock acquired"},
                 }
 
+            expected_target_sig = pre_target_sig
             if plan["action"] == "merge_and_unlink":
                 if merged_text is None:
                     return _blocked("internal_missing_merged_text", "merge_and_unlink missing merged payload")
                 # Never call atomic_write_text() here because atomic_write_guard already holds
                 # the parent directory flock and a second blocking flock would deadlock.
-                staging_path = target_path.parent / f".{target_path.name}.reconcile-{uuid.uuid4().hex}.tmp"
+                # Naming matches extract_stale_temp_target / _is_stale_temp_candidate so a
+                # hard-kill orphan is discoverable by the existing stale-temp sweep.
+                staging_path = target_path.parent / f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
                 staging_fd = -1
                 try:
                     staging_flags = (
@@ -4622,6 +4783,7 @@ def apply_paper_outbox_temp_reconciliation(
                         "post_merge_verification_failed",
                         "merged target failed strict post-write verification",
                     )
+                expected_target_sig = post_target["stat_sig"]
 
             receipt: Dict[str, Any] = {
                 "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
@@ -4661,6 +4823,19 @@ def apply_paper_outbox_temp_reconciliation(
                 return _blocked(
                     "temp_changed_before_unlink",
                     "temp changed after receipt write and before unlink; receipt left as pending_unlink",
+                    receipt_path=str(receipt_path),
+                    unlink_status="pending_unlink",
+                )
+
+            ok_tgt, tgt_err = _verify_target_before_unlink(
+                target_path,
+                expected_target_sig,
+                plan["target_after"]["sha256"],
+            )
+            if not ok_tgt:
+                return _blocked(
+                    "target_changed_before_unlink",
+                    tgt_err or "target changed after receipt write and before unlink; receipt left as pending_unlink",
                     receipt_path=str(receipt_path),
                     unlink_status="pending_unlink",
                 )

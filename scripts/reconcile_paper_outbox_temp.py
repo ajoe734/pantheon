@@ -29,8 +29,10 @@ from services.foundation.reliable_delivery import (  # noqa: E402
 )
 from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E402
     _RETIRED_BINDING_STORE_RE,
+    _strict_json_loads,
     apply_paper_outbox_temp_reconciliation,
     plan_paper_outbox_temp_reconciliation,
+    validate_positive_applied_event_proof,
 )
 
 DEFAULT_STATE_ROOT = "/data/runtime/paper-performance"
@@ -62,8 +64,12 @@ def _http_get_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = int(resp.status)
-            body = resp.read().decode("utf-8")
-            return (status, json.loads(body), None)
+            raw = resp.read()
+            try:
+                parsed = _strict_json_loads(raw)
+            except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                return (status, None, f"invalid strict JSON: {exc}")
+            return (status, parsed, None)
     except urllib.error.HTTPError as exc:
         return (int(exc.code), None, f"HTTP {exc.code}: {exc.reason}")
     except Exception as exc:  # noqa: BLE001
@@ -71,7 +77,7 @@ def _http_get_json(
 
 
 def _load_json_file(path: str) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return _strict_json_loads(Path(path).read_bytes())
 
 
 def _load_desired_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
@@ -139,6 +145,20 @@ def _build_file_applied_checker(
 
     complete = False
     events_map: Dict[str, Mapping[str, Any]] = {}
+
+    def _validate_and_register(eid: str, entry: Mapping[str, Any]) -> Optional[str]:
+        if eid in events_map:
+            return f"--applied-events-file contains duplicate event_id {eid!r}"
+        ok_proof, proof_err = validate_positive_applied_event_proof(entry)
+        if not ok_proof:
+            return f"--applied-events-file entry for {eid!r} is not a valid positive applied proof: {proof_err}"
+        if "payload_sha256" in entry:
+            psha = entry["payload_sha256"]
+            if not isinstance(psha, str) or not psha.strip():
+                return f"--applied-events-file entry for {eid!r} has invalid payload_sha256"
+        events_map[eid] = entry
+        return None
+
     if isinstance(raw, list):
         for entry in raw:
             if not isinstance(entry, Mapping):
@@ -146,11 +166,14 @@ def _build_file_applied_checker(
             eid = str(entry.get("event_id") or "").strip()
             if not eid:
                 return (None, "--applied-events-file entry missing event_id")
-            if eid in events_map:
-                return (None, f"--applied-events-file contains duplicate event_id {eid!r}")
-            events_map[eid] = entry
+            err = _validate_and_register(eid, entry)
+            if err:
+                return (None, err)
     elif isinstance(raw, Mapping):
-        complete = raw.get("complete") is True
+        if "complete" in raw:
+            if not isinstance(raw["complete"], bool):
+                return (None, "--applied-events-file 'complete' must be a boolean")
+            complete = raw["complete"]
         events_field = raw.get("events")
         if isinstance(events_field, Mapping):
             for eid_key, entry in events_field.items():
@@ -162,7 +185,9 @@ def _build_file_applied_checker(
                         None,
                         f"--applied-events-file key {eid_key!r} mismatches event_id {eid!r}",
                     )
-                events_map[eid] = entry
+                err = _validate_and_register(eid, entry)
+                if err:
+                    return (None, err)
         elif isinstance(events_field, list):
             for entry in events_field:
                 if not isinstance(entry, Mapping):
@@ -170,9 +195,9 @@ def _build_file_applied_checker(
                 eid = str(entry.get("event_id") or "").strip()
                 if not eid:
                     return (None, "--applied-events-file events entry missing event_id")
-                if eid in events_map:
-                    return (None, f"--applied-events-file contains duplicate event_id {eid!r}")
-                events_map[eid] = entry
+                err = _validate_and_register(eid, entry)
+                if err:
+                    return (None, err)
         else:
             return (None, "--applied-events-file must contain 'events' object or list")
     else:
@@ -182,6 +207,12 @@ def _build_file_applied_checker(
         eid = str(record["event_id"])
         entry = events_map.get(eid)
         if entry is not None:
+            ok_proof, proof_err = validate_positive_applied_event_proof(entry)
+            if not ok_proof:
+                return {
+                    "status": "error",
+                    "reason": f"invalid positive applied proof for {eid!r}: {proof_err}",
+                }
             return {
                 "status": "applied",
                 "source": "applied_events_file",
@@ -224,6 +255,12 @@ def _build_http_applied_checker(
             return {
                 "status": "error",
                 "reason": err or f"unexpected telemetry HTTP status {status}",
+            }
+        ok_proof, proof_err = validate_positive_applied_event_proof(data)
+        if not ok_proof:
+            return {
+                "status": "error",
+                "reason": f"telemetry response failed positive proof validation: {proof_err}",
             }
         return {
             "status": "applied",

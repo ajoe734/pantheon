@@ -6759,6 +6759,215 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertTrue(temp.exists())
             self.assertEqual(json.loads(unlink_receipt.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
 
+    def test_before_unlink_target_revert_fails_closed_on_apply_and_resume(self) -> None:
+        import hashlib
+
+        from paper_fleet_reconciler import (
+            _binding_state_filename,
+            apply_paper_outbox_temp_reconciliation,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 90_000 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            bid = "retired-target-revert"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.1234abcd.tmp"
+            ev1 = self._make_event_record(note="base")
+            target_state = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note="second-event", prior=target_state["pending"][0])
+            temp_state = self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            orig_target = target.read_bytes()
+            orig_temp = temp.read_bytes()
+            desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet = {"workers": []}
+            receipt_path = Path(rd) / "revert.receipt.json"
+
+            # 1. Initial apply: hook rewrites target back to pre-merge valid content.
+            def _revert_target() -> None:
+                target.write_bytes(orig_target)
+
+            res_apply = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=receipt_path,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+                _before_unlink_hook=_revert_target,
+            )
+            self.assertEqual(res_apply["status"], "blocked")
+            self.assertIn("target_changed_before_unlink", res_apply["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+            self.assertEqual(len(LifecycleTelemetryOutbox(temp).pending()), 2)
+
+            # 2. Subsequent resume while target is still reverted fails closed with resume_target_mismatch.
+            res_mismatch = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=receipt_path,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_mismatch["status"], "blocked")
+            self.assertIn("resume_target_mismatch", res_mismatch["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 3. Resume pending_unlink with target matching target_after, then hook reverts target before unlink.
+            merged_bytes = json.dumps(temp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            receipt_obj = json.loads(receipt_path.read_text(encoding="utf-8"))
+            receipt_obj["target_after"] = {
+                "bytes": len(merged_bytes),
+                "sha256": hashlib.sha256(merged_bytes).hexdigest(),
+                "pending_count": 2,
+            }
+            receipt_path.write_text(json.dumps(receipt_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            target.write_bytes(merged_bytes)
+
+            res_resume = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=receipt_path,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+                _before_unlink_hook=_revert_target,
+            )
+            self.assertEqual(res_resume["status"], "blocked")
+            self.assertIn("target_changed_before_unlink", res_resume["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+    def test_json_type_exact_payload_and_envelope_comparison(self) -> None:
+        from copy import deepcopy
+
+        from paper_fleet_reconciler import (
+            _binding_state_filename,
+            apply_paper_outbox_temp_reconciliation,
+            plan_paper_outbox_temp_reconciliation,
+        )
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 90_000 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            bid = "retired-type-exact"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.dead0001.tmp"
+            ev1 = self._make_event_record(note="base")
+            target_state = self._seed_outbox(target, [ev1])
+            temp_state = self._seed_outbox(temp, [ev1])
+            os.utime(temp, ns=(old_ns, old_ns))
+            desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet = {"workers": []}
+
+            for label, t_val, tmp_val in (
+                ("bool_vs_int", True, 1),
+                ("false_vs_zero", False, 0),
+                ("int_vs_float", 1, 1.0),
+                ("nested_bool_vs_int", {"a": [True]}, {"a": [1]}),
+            ):
+                t_mod = deepcopy(target_state)
+                p_mod = deepcopy(temp_state)
+                t_mod["pending"][0]["payload"]["flag"] = t_val
+                p_mod["pending"][0]["payload"]["flag"] = tmp_val
+                target.write_text(json.dumps(t_mod, sort_keys=True), encoding="utf-8")
+                temp.write_text(json.dumps(p_mod, sort_keys=True), encoding="utf-8")
+                os.utime(temp, ns=(old_ns, old_ns))
+
+                res = apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=Path(rd) / f"{label}.receipt.json",
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn("event_payload_conflict", res["blocking_reasons"], label)
+                self.assertTrue(temp.exists(), label)
+
+            # correlation_envelope True vs 1 mismatch in applied-event proof (_verify_applied_event_result).
+            from paper_fleet_reconciler import _json_exact_equal, _verify_applied_event_result
+
+            self.assertFalse(_json_exact_equal({"flag": True}, {"flag": 1}))
+            self.assertFalse(_json_exact_equal({"flag": False}, {"flag": 0}))
+            self.assertFalse(_json_exact_equal({"flag": 1}, {"flag": 1.0}))
+            self.assertTrue(_json_exact_equal({"flag": True, "n": [1, 2.0]}, {"flag": True, "n": [1, 2.0]}))
+
+            temp_rec = deepcopy(temp_state["pending"][0])
+            temp_rec["payload"]["correlation_envelope"]["ext_flag"] = True
+            proof_event = deepcopy(temp_rec["payload"])
+            proof_event["correlation_envelope"]["ext_flag"] = 1
+            outcome, info, _source = _verify_applied_event_result(
+                temp_rec,
+                {
+                    "status": "applied",
+                    "source": "telemetry_http",
+                    "event": proof_event,
+                },
+            )
+            self.assertEqual(outcome, "mismatch")
+            self.assertIn("correlation_envelope", info)
+
+            # Also verify plan_paper_outbox_temp_reconciliation surfaces mismatch for valid outbox.
+            target_acked = deepcopy(target_state)
+            target_acked["pending"] = []
+            target.write_text(json.dumps(target_acked, sort_keys=True), encoding="utf-8")
+            temp.write_text(json.dumps(temp_state, sort_keys=True), encoding="utf-8")
+            os.utime(temp, ns=(old_ns, old_ns))
+            mismatched_event = deepcopy(temp_state["pending"][0]["payload"])
+            mismatched_event["correlation_envelope"]["ext_flag"] = 1
+            plan = plan_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+                applied_event_checker=lambda _rec: {
+                    "status": "applied",
+                    "source": "telemetry_http",
+                    "event": mismatched_event,
+                },
+            )
+            self.assertEqual(plan["action"], "blocked")
+            self.assertIn("telemetry_event_identity_mismatch", plan["blocking_reasons"])
+
+    def test_staging_temp_filename_matches_existing_stale_temp_sweep(self) -> None:
+        from paper_fleet_reconciler import (
+            _RETIRED_BINDING_STORE_RE,
+            _binding_state_filename,
+        )
+        from services.foundation.reliable_delivery import (
+            _is_stale_temp_candidate,
+            extract_stale_temp_target,
+        )
+
+        target_name = f"{_binding_state_filename('retired-sweep-name')}.lifecycle-outbox.json"
+        staging_name = f".{target_name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        self.assertEqual(
+            extract_stale_temp_target(staging_name, _RETIRED_BINDING_STORE_RE),
+            target_name,
+        )
+        self.assertTrue(_is_stale_temp_candidate(target_name, staging_name))
+
+        # Verify legacy .reconcile-<uuid>.tmp would NOT have matched existing sweep naming.
+        legacy_bad = f".{target_name}.reconcile-{uuid.uuid4().hex}.tmp"
+        self.assertIsNone(extract_stale_temp_target(legacy_bad, _RETIRED_BINDING_STORE_RE))
+
 
 if __name__ == "__main__":
     import sys
