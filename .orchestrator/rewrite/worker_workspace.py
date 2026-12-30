@@ -524,6 +524,10 @@ def _check_orphaned_gitdir(repo_root: Path, admin: Path) -> None:
         repo_root, f"--git-dir={admin}", "ls-files", "-v", "--stage", "-z"
     ) != "".join(expected):
         raise RuntimeError("orphaned_gitdir_staged_changes")
+    _scan_process_users((str(admin),), prefix="orphaned_gitdir")
+    _check_index_operation(admin)
+    if os.path.lexists(admin / "index.lock"):
+        raise RuntimeError("orphaned_gitdir_index_lock")
 
 
 def _drop_missing_worktree_registrations(
@@ -1465,7 +1469,11 @@ def _restore_reused_index_split(
                 or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
             ):
                 raise RuntimeError("index_lock_candidate_changed")
-            leases = _check_index_users(worktree_path, index, guards) if guards is not None else []
+            leases = []
+            if guards is not None:
+                leases = _check_index_users(worktree_path, index, guards)
+                # Our own lock is held here, so only processes are asked again.
+                _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
             _check_index_operation(index.parent)
             if (
                 _index_identity(index) != index_id or _index_identity(lock) != lock_id
@@ -1734,6 +1742,7 @@ def _refresh_reused_worker_worktree(
             if classification == "real":
                 return False, "skipped_dirty_worktree"
         if scratch_paths:
+            _check_no_git_activity(worktree_path)
             _restore_reusable_scratch(worktree_path, scratch_paths)
             if status()[0] != "clean":
                 return False, "skipped_dirty_worktree"
@@ -3363,32 +3372,42 @@ def _check_submodules(worktree_path: Path) -> None:
             raise RuntimeError(f"submodule_changes: {name}")
 
 
-def _check_checkout_clean_state(worktree_path: Path, *, include_leases: bool = True) -> None:
-    """Verify visible index, submodules, no unfinished git op, unmerged entries, or live users."""
-    _check_visible_index(worktree_path)
-    root = worktree_path.resolve()
-    gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
+def _check_git_state(worktree_path: Path, gitdir: Path) -> None:
+    """No unfinished git operation, index lock or unmerged entry."""
     _check_index_operation(gitdir)
     if os.path.lexists(gitdir / "index.lock"):
         raise RuntimeError("index_lock")
     if _index_git(worktree_path, "ls-files", "-u"):
         raise RuntimeError("unmerged_index")
-    if include_leases:
-        if _worktree_has_live_process(worktree_path):
-            raise RuntimeError("live_process")
-    else:
-        _scan_process_users((str(root), str(gitdir)), prefix="checkout")
+
+
+def _check_no_git_activity(worktree_path: Path) -> None:
+    """The cheap last look before a write or removal: processes, then git state.
+
+    Per-file checks and identity stamps take long enough for a process or a git
+    operation to start unseen, and neither changes any file they compare.
+    """
+    root = worktree_path.resolve()
+    gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
+    _scan_process_users((str(root), str(gitdir)), prefix="checkout")
+    _check_git_state(worktree_path, gitdir)
 
 
 def _check_quiet_checkout(worktree_path: Path) -> None:
     gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
-    _check_index_operation(gitdir)
-    if os.path.lexists(gitdir / "index.lock"):
-        raise RuntimeError("index_lock")
-    if _index_git(worktree_path, "ls-files", "-u"):
-        raise RuntimeError("unmerged_index")
+    _check_git_state(worktree_path, gitdir)
     if _worktree_has_live_process(worktree_path):
         raise RuntimeError("live_process")
+    _check_no_git_activity(worktree_path)
+
+
+def _check_checkout_clean_state(worktree_path: Path, *, include_leases: bool = True) -> None:
+    """Verify visible index, submodules, no unfinished git op, unmerged entries, or live users."""
+    _check_visible_index(worktree_path)
+    if include_leases:
+        _check_quiet_checkout(worktree_path)
+    else:
+        _check_no_git_activity(worktree_path)
 
 
 def _path_stamp(path: Path) -> tuple[Any, ...]:
@@ -4600,6 +4619,10 @@ def _quarantine_recovery_worktree(
             # comparisons nor the seal above cover.
             if _restore_would_overwrite_untracked(worktree_path):
                 return False, "recovery_tracked_untracked_overlap", binding
+            try:
+                _check_no_git_activity(worktree_path)
+            except (OSError, RuntimeError):
+                return False, "recovery_checkout_in_use", binding
             restored = subprocess.run(
                 ["git", "-C", str(worktree_path), "--literal-pathspecs", "restore",
                  f"--source={source_head}", "--staged", "--worktree",
@@ -5076,7 +5099,13 @@ def prepare_worker_workspace(
         # Nothing slow is left: the linked records, lease and writers as of now.
         if memory_binding() != approved_binding[:-1]:
             return "lease_changed_before_handover"
-        return competing_writer()
+        if refusal := competing_writer():
+            return refusal
+        try:
+            _check_no_git_activity(worktree_path)
+        except (OSError, RuntimeError) as exc:
+            return str(exc)
+        return None
 
     def checkout_moved(before: tuple[Any, ...]) -> str | None:
         """Processes, git state and the approved checkout and archive, as of now."""
@@ -5496,6 +5525,7 @@ def prepare_worker_workspace(
                 _check_index_operation(gitdir)
                 if _worktree_has_live_process(worktree_path):
                     raise RuntimeError("index_lock_in_use")
+                _check_no_git_activity(worktree_path)
 
             refresh_ok, refresh_status = _refresh_reused_worker_worktree(
                 worktree_path, base_sha, task_id=workspace_task_id, branch=branch,
@@ -7064,7 +7094,13 @@ def _cleanup_registered_worker_worktrees(
             )
             if activity is not None:
                 return activity[1]
-            return "worktree_changed_before_remove" if lease_changed() else None
+            if lease_changed():
+                return "worktree_changed_before_remove"
+            try:
+                _check_no_git_activity(wt_path)
+            except (OSError, RuntimeError) as exc:
+                return str(exc)
+            return None
 
         # Reading the cards takes time, and so does looking at the checkout: do
         # both, then both again, and end on the checkout without a card read.

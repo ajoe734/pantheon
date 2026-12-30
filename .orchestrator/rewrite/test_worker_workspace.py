@@ -31,6 +31,42 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker_workspace
 
 
+_UNSEEN_BY_STAMPS = ("MERGE_HEAD", "index.lock", "process")
+
+
+def _start_unseen_writer(test, worktree, change):
+    """Start what changes no checkout file: a git marker, a lock or a process."""
+    if change == "process":
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import sys; print(flush=True); sys.stdin.read()"],
+            cwd=worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        test.addCleanup(holder.communicate)
+        holder.stdout.readline()
+        return
+    gitdir, head = (subprocess.run(
+        ["git", "-C", str(worktree), "rev-parse", *args],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip() for args in (["--absolute-git-dir"], ["HEAD"]))
+    (Path(gitdir) / change).write_text("" if change == "index.lock" else head + "\n")
+
+
+@contextmanager
+def _during_scan(hook, worktree, at=None, action=None):
+    """Count ``hook`` calls on the checkout; run ``action`` inside call ``at``."""
+    real, calls = getattr(worker_workspace, hook), []
+
+    def wrapped(*args, **kwargs):
+        if Path(args[0]).resolve() == worktree().resolve():
+            calls.append(1)
+            if len(calls) == at:
+                action()
+        return real(*args, **kwargs)
+
+    with mock.patch.object(worker_workspace, hook, wrapped):
+        yield calls
+
+
 class WorkerWorkspaceModuleTests(unittest.TestCase):
     def probe_disposable_index_users(self):
         """Explicit unittest target for the Supervisor's unfiltered host PID view."""
@@ -203,6 +239,41 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                 self.assertFalse(ok, status)
                 self.assertEqual(removed, ["draft notes.txt"])
                 self.assertEqual((self.worktree / "z-draft").read_text(), "second\n")
+
+    def test_writer_appearing_inside_the_last_scan_removes_nothing(self) -> None:
+        for change in (*_UNSEEN_BY_STAMPS, None):
+            with self.subTest(change):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                real_check = worker_workspace._check_checkout_clean_state
+                real_scan = worker_workspace._scan_process_users
+                removing, planted = [], []
+
+                def check(path, *, include_leases=True, change=change):
+                    removing[:] = [not include_leases]
+                    try:
+                        return real_check(path, include_leases=include_leases)
+                    finally:
+                        removing.clear()
+
+                def scan(*args, change=change, **kwargs):
+                    if change and removing == [True] and not planted:
+                        planted.append(1)
+                        _start_unseen_writer(self, self.worktree, change)
+                    return real_scan(*args, **kwargs)
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check), \
+                        mock.patch.object(worker_workspace, "_scan_process_users", scan):
+                    ok, status, _ = self._quarantine(lambda facts: True)
+                draft = self.worktree / "draft notes.txt"
+                if change:
+                    self.assertTrue(planted)
+                    self.assertFalse(ok, status)
+                    self.assertTrue(draft.exists())
+                else:
+                    self.assertTrue(ok, status)
+                    self.assertFalse(draft.exists())
 
     def test_archive_damaged_during_publication_keeps_the_checkout(self) -> None:
         for name in ("files/draft notes.txt", "diff-staged.patch"):
@@ -2342,6 +2413,34 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                 self.assertTrue((workspace / "draft.txt").exists())
                 self.assertEqual(state["worker_worktrees"]["leases"], leases)
 
+    def test_writer_appearing_inside_the_last_scan_keeps_the_checkout(self) -> None:
+        for leased, hook in itertools.product((True, False), ("_lease_every_file", "_checkout_stamp")):
+            last = None
+            # The first round is the control: it removes, and counts the scans.
+            for change in (None, *_UNSEEN_BY_STAMPS):
+                with self.subTest(change, leased=leased, hook=hook):
+                    if leased:
+                        fixture, _, state, workspace = self._cleanup_fixture()
+                        (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                    else:
+                        fixture, _, state, workspace = self._unleased(status="done")
+                    leases = copy.deepcopy(state["worker_worktrees"]["leases"])
+                    with _during_scan(
+                        hook, lambda: workspace, at=change and last,
+                        action=lambda: _start_unseen_writer(self, workspace, change),
+                    ) as calls:
+                        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state) \
+                            if leased else self._prune(fixture, state)
+                    removed = state["worker_worktree_cleanup"]["last_run"]["removed"]
+                    if change is None:
+                        last = len(calls)
+                        self.assertEqual(removed, 1)
+                        continue
+                    self.assertGreaterEqual(len(calls), last)
+                    self.assertEqual(removed, 0)
+                    self.assertTrue((workspace / "draft.txt").exists())
+                    self.assertEqual(state["worker_worktrees"]["leases"], leases)
+
     def test_cleanup_refuses_null_delivery_without_raising(self) -> None:
         fixture, _, state, workspace = self._cleanup_fixture()
         state["queue"]["events"]["evt-lost-1"] = None
@@ -4128,6 +4227,50 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             return real(*args)
 
         return mock.patch.object(worker_workspace, "_owner_archive_matches", compare)
+
+    def test_writer_appearing_inside_the_last_scan_is_not_leased(self) -> None:
+        real = worker_workspace.materialize_worker_context_files
+        for requeue, hook in itertools.product(
+            (False, True), ("_lease_every_file", "_checkout_stamp"),
+        ):
+            last = None
+            # The first round is the control: it launches, and counts the scans.
+            for change in (None, *_UNSEEN_BY_STAMPS):
+                written, leased, calls = [], {}, []
+
+                def materialize(config, request, path):
+                    result = real(config, request, path)
+                    written.append(1)
+                    return result
+
+                def capture(state):
+                    leased.update(state=state, lease=copy.deepcopy(
+                        state["worker_worktrees"]["leases"][self.task_id]
+                    ))
+
+                def counted(*args, _real=getattr(worker_workspace, hook), change=change, **kwargs):
+                    if written and Path(args[0]).resolve() == self.worktree.resolve():
+                        calls.append(1)
+                        if change and len(calls) == last:
+                            _start_unseen_writer(self, self.worktree, change)
+                    return _real(*args, **kwargs)
+
+                with self.subTest(change, requeue=requeue, hook=hook), mock.patch.object(
+                    worker_workspace, "materialize_worker_context_files", materialize
+                ), mock.patch.object(worker_workspace, hook, counted):
+                    launches, _, _ = self._planned_exit_resume(
+                        capture, requeue=requeue, lease_kept=False,
+                    )
+                    if change is None:
+                        last = len(calls)
+                        self.assertEqual(launches, [1])
+                        continue
+                    self.assertGreaterEqual(len(calls), last)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(
+                        leased["state"]["worker_worktrees"]["leases"][self.task_id],
+                        leased["lease"],
+                    )
 
     def test_authority_or_writer_changed_after_context_is_not_leased(self) -> None:
         real = worker_workspace.materialize_worker_context_files
