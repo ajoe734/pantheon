@@ -1223,3 +1223,171 @@ def test_browser_witness_member_runtime_ids_includes_eligible_missing_pnl_member
     assert by_value[11.0]["member_runtime_ids"] == ["rt-1", "rt-2", "rt-4"]
     assert by_value[4.0]["member_runtime_ids"] == ["rt-3"]
     assert "member_runtime_ids" not in by_value[16.0]
+
+
+# --- TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230 -------------------------
+def _run_paused_browser_witness(tmp_path, people, bindings, raws):
+    class PausedDevNet(Net):
+        def __call__(self, url, method, headers, body, timeout):
+            path = url.split("mvl-cap.tw", 1)[1]
+            if path == "/bff/me":
+                self.calls.append((method, url))
+                return 200, {"data": {"tenant_id": "tenant-dev"}}
+            if path == "/api/v1/personas":
+                self.calls.append((method, url))
+                return 200, {"data": people}
+            if path == "/api/v1/runtime-bindings":
+                self.calls.append((method, url))
+                return 200, {"data": bindings}
+            if path.startswith("/api/v1/knowledge/strategy-specs/"):
+                self.calls.append((method, url))
+                return 200, {**SPEC, "owner_tenant": "tenant-dev"}
+            if path.startswith("/api/v1/telemetry/"):
+                self.calls.append((method, url))
+                assert method == "GET" and headers["Authorization"] == f"Bearer {TOKEN}"
+                return 200, {"data": raws[path.split("/")[-2]]}
+            if path.startswith("/bff/management/trade-journeys/j1") and "/timeline" not in path:
+                self.calls.append((method, url))
+                return 200, {"data": {**JOURNEY, "persona_id": people[0]["id"]}}
+            return super().__call__(url, method, headers, body, timeout)
+
+    net, cli = PausedDevNet(), Cli()
+    ev = qa.Caller(make(tmp_path, tenant_id="tenant-dev"), ENV, http=net, cli_runner=cli).run()
+    assert ev["outcome"] == "pass", ev
+    assert not any("trading-pulse" in url for _, url in net.calls)
+    return ev, net, json.loads(cli.calls[-1][1])["sources"]
+
+
+def test_browser_witness_reproduces_two_row_mismatch_when_bindings_not_paused(tmp_path):
+    from acceptance.test_trading_pulse_operator import paused_three_row_world, _PAUSED_ROOT_ROWS
+
+    people, bindings, raws = paused_three_row_world(status="active")
+    for b in bindings:
+        b["strategy_id"] = "s1"
+        b["metadata"].pop("session_admission")
+    _, net, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    assert sum("/api/v1/telemetry/" in url for _, url in net.calls) == 3
+    by_rid = {r["runtime_id"]: r for r in src["rows"]}
+    for idx in (1, 2):
+        row = by_rid[_PAUSED_ROOT_ROWS[idx][2]]
+        assert row["pnl"] is None and row["pnl_period_end_at"] is None
+        assert row["source_status"] == "stale" and row["fill_rate_state"] == "stale"
+    assert src["pnl_groups"] == []
+
+
+def test_browser_witness_root_52685981233_reconciles_paused_paper_pnl_and_carried_stale_group(tmp_path):
+    from acceptance.test_trading_pulse_operator import (
+        paused_three_row_world, _PAUSED_ROOT_ROWS, _build_bff_pulse_world,
+    )
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    originals = copy.deepcopy(raws)
+    _, net, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    assert sum("/api/v1/telemetry/" in url for _, url in net.calls) == 3
+    ledger_digest = next(p["sha256"] for p in src["provenance"] if p["source"].startswith("ledger:"))
+    assert ledger_digest == qa._digest(originals)
+    assert raws == originals
+
+    by_rid = {r["runtime_id"]: r for r in src["rows"]}
+    for _, name, rid, bid, _, _, pnl, _, _, start, end, _, _, fills, _ in _PAUSED_ROOT_ROWS:
+        row = by_rid[rid]
+        assert row["persona_name"] == name and row["binding_id"] == bid
+        assert row["pnl"] == round(pnl, 6)
+        assert row["ledger_fill_count"] == fills
+        assert row["pnl_currency"] == "TWD"
+        assert row["pnl_period"] == row["pnl_period_start_at"] == start
+        assert row["pnl_period_end_at"] == end
+        assert row["pnl_definition"] == "fill_cash_ledger_mark_to_market"
+        assert row["source_status"] == "stale"
+        assert row["fill_rate_state"] == "stale"
+        assert row["return_on_capital"] is None
+
+    group, = src["pnl_groups"]
+    assert group["source_status"] == "stale"
+    assert group["stale_runtime_count"] == 3
+    assert group["covered_persona_count"] == group["eligible_persona_count"] == 3
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+    assert group["value"] == pytest.approx(sum(r[6] for r in _PAUSED_ROOT_ROWS), abs=1e-6)
+
+    bff_world = _build_bff_pulse_world(people, bindings, originals)
+    bff_group, = bff_world["pulse"]["summary"]["pnl_groups"]
+    assert "member_runtime_ids" not in bff_group
+    for key in ("stage", "currency", "period_start_at", "period_end_at", "as_of",
+                "pnl_definition", "covered_persona_count", "eligible_persona_count",
+                "source_status", "stale_runtime_count"):
+        assert group[key] == bff_group[key]
+    assert group["value"] == pytest.approx(bff_group["value"], abs=1e-6)
+
+
+def test_browser_witness_degraded_peer_beside_carried_books_stays_stale_and_unsummed(tmp_path):
+    from acceptance.test_trading_pulse_operator import paused_three_row_world, _PAUSED_ROOT_ROWS
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    rid0 = _PAUSED_ROOT_ROWS[0][2]
+    bindings[0]["status"] = "active"
+    bindings[0]["metadata"].pop("session_admission")
+    raws[rid0].pop("staleness")
+    raws[rid0]["health_summary"] = {"telemetry": "degraded"}
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    by_rid = {r["runtime_id"]: r for r in src["rows"]}
+    assert by_rid[rid0]["source_status"] == "stale"
+    assert by_rid[rid0]["return_on_capital"] is None
+    assert by_rid[rid0]["fill_rate_state"] == "stale"
+    group, = src["pnl_groups"]
+    assert (group["source_status"], group["stale_runtime_count"],
+            group["covered_persona_count"], group["eligible_persona_count"]) == ("stale", 2, 2, 3)
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-ad81501b"]
+
+
+@pytest.mark.parametrize("bad_case", [
+    "live", "operator_paused", "resumed", "open_book", "unproven_book", "valuation_failure",
+])
+def test_browser_witness_paused_paper_negative_cases_stay_unreconciled_and_ungrouped(tmp_path, bad_case):
+    from acceptance.test_trading_pulse_operator import (
+        paused_flat_paper_binding, paused_flat_paper_raw, _PAUSED_ROOT_ROWS, _PAUSED_SNAP,
+    )
+
+    pid, name, rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
+    people = [{"id": pid, "name": name, "tenant_id": "tenant-dev"}]
+    binding = paused_flat_paper_binding(pid, rid, bid)
+    binding["strategy_id"] = "s1"
+    raw = paused_flat_paper_raw(rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills)
+    if bad_case == "live":
+        binding["deployment_stage"] = binding["deployment_mode"] = "live"
+    elif bad_case == "operator_paused":
+        binding["metadata"]["session_admission"]["reason_code"] = "operator_paused"
+    elif bad_case == "resumed":
+        binding["metadata"]["session_admission"]["resumed_at"] = _PAUSED_SNAP
+    elif bad_case == "open_book":
+        raw["position_count"] = 1
+        raw["ledger_book"]["account_facts"]["positions"] = [{"symbol": sym, "quantity": 10}]
+    elif bad_case == "unproven_book":
+        raw["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    elif bad_case == "valuation_failure":
+        raw["_valuation_failure"] = {"code": "marks_unavailable", "at": "2026-12-08T00:00:00Z"}
+    _, _, src = _run_paused_browser_witness(tmp_path, people, [binding], {rid: raw})
+    row = src["rows"][0]
+    assert row["pnl"] is None and row["source_status"] == "stale" and row["return_on_capital"] is None
+    assert src["pnl_groups"] == []
+
+
+def test_browser_witness_paused_flat_paper_known_zero(tmp_path):
+    from acceptance.test_trading_pulse_operator import (
+        paused_flat_paper_binding, paused_flat_paper_raw, _PAUSED_ROOT_ROWS,
+    )
+
+    pid, name, rid, bid, pred, sym, _, _, _, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
+    people = [{"id": pid, "name": name, "tenant_id": "tenant-dev"}]
+    binding = paused_flat_paper_binding(pid, rid, bid)
+    binding["strategy_id"] = "s1"
+    raw = paused_flat_paper_raw(rid, bid, pred, sym, 0.0, 0.0, 0.0, start, end, fill_at, book_at, fills)
+    _, _, src = _run_paused_browser_witness(tmp_path, people, [binding], {rid: raw})
+    row = src["rows"][0]
+    assert row["pnl"] == 0.0 and isinstance(row["pnl"], float)
+    assert row["source_status"] == "stale" and row["return_on_capital"] is None
+    group, = src["pnl_groups"]
+    assert (group["value"], group["source_status"], group["stale_runtime_count"]) == (0.0, "stale", 1)

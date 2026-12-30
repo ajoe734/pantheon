@@ -1470,3 +1470,524 @@ def test_pnl_groups_member_runtime_ids_respects_open_day_scope_and_omits_non_led
     assert by_value[32.0]["member_runtime_ids"] == ["r-p6"]
     assert "member_runtime_ids" not in by_value[64.0]
     assert "member_runtime_ids" not in by_value[128.0]
+
+
+# --- TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230 -------------------------
+# Faithful Root 52685981233 paused flat-paper shape: unresumed market_input_stale
+# pause, expired heartbeat (last_known_at + threshold_seconds), no _valuation_failure.
+_PAUSED_SNAP = "2026-12-30T06:07:13Z"
+_PAUSED_STALE_BLOCK = {
+    "last_known_at": "2026-12-30T05:57:13Z",
+    "age_seconds": 600,
+    "threshold_seconds": 90,
+}
+_PAUSED_ROOT_ROWS = (
+    ("persona-ee7112a829d38b9135ac", "衡岳", "rt-3b65a843", "rb-2b0df30559154a93902c209b0318d95c",
+     "pred-hengyue", "0050.TWSE", 16661.588125, 16820.0, 158.411875,
+     "2026-11-10T07:01:46Z", "2026-12-17T23:35:23Z", "2026-12-17T23:30:00Z", "2026-12-17T23:35:59Z", 10, True),
+    ("persona-2448c7053e33ea48da47", "青禾", "rt-ad81501b", "rb-eb74118dd3ca4b169496b1c239087512",
+     "pred-qinghe", "2330.TWSE", 1905.277125, 2005.277125, 100.0,
+     "2026-11-10T07:01:48Z", "2026-12-07T23:35:59Z", "2026-12-07T23:30:00Z", "2026-12-07T23:36:30Z", 8, False),
+    ("persona-6507750312870d03a241", "澄川", "rt-3252fa75", "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
+     "pred-chengchuan", "2317.TWSE", -588.754687, -500.0, 88.754687,
+     "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z", "2026-12-07T23:30:00Z", "2026-12-07T23:36:30Z", 6, False),
+)
+
+
+def paused_flat_paper_binding(pid, rid, bid, *, tenant="tenant-dev", status="paused",
+                              stage="paper", reason="market_input_stale", resumed_at=None,
+                              pool_id="pool-1"):
+    return {
+        "persona_id": pid,
+        "runtime_id": rid,
+        "runtime_binding_id": bid,
+        "binding_id": bid,
+        "tenant_id": tenant,
+        "capital_pool_id": pool_id,
+        "deployment_stage": stage,
+        "deployment_mode": stage,
+        "status": status,
+        "metadata": {
+            "tenant_id": tenant,
+            "session_admission": {"reason_code": reason, "resumed_at": resumed_at},
+        },
+    }
+
+
+def paused_flat_paper_raw(rid, bid, pred, symbol, pnl, realized, costs, start, end,
+                          fill_at, book_at, fills, *, tenant="tenant-dev",
+                          include_scalar=False, stale=True, pool_id="pool-1"):
+    lineage = [pred, bid]
+    equity = 100000.0 + pnl
+    obs = {
+        "schema_version": "quarter_equity.v1",
+        "status": "known",
+        "reason": None,
+        "runtime_id": rid,
+        "binding_id": pred,
+        "as_of": end,
+        "period_start_at": start,
+        "currency": None,
+        "valuation_method": "fill_cash_ledger_mark_to_market",
+        "initial_cash": 100000.0,
+        "equity": equity,
+        "pnl": pnl,
+        "fill_count": fills,
+        "mark_refs": [],
+    }
+    raw = {
+        "runtime_id": rid,
+        "binding_id": bid,
+        "tenant_id": tenant,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "paper_account_lineage_binding_ids": lineage,
+        "collected_at": _PAUSED_SNAP,
+        "last_event_at": _PAUSED_SNAP,
+        "window": "latest",
+        "positions_source": "ledger_book",
+        "position_count": 0,
+        "positions": [],
+        "ledger_cash": equity,
+        "ledger_cash_fill_count": fills,
+        "ledger_fill_count": fills,
+        "executed_trade_count": fills,
+        "_counted_fill_through": fills,
+        "_currency_by_symbol": {symbol: "TWD"},
+        "last_fill": {"symbol": symbol, "currency": "TWD", "at": fill_at},
+        "quarter_equity_observations": [obs],
+        "ledger_book": {
+            "revision": 5,
+            "event_time": book_at,
+            "binding_id": bid,
+            "paper_account": {
+                "tenant_id": tenant,
+                "runtime_id": rid,
+                "capital_pool_id": pool_id,
+                "deployment_mode": "paper",
+            },
+            "account_facts": {
+                "ledger_revision": 5,
+                "binding_lineage": list(lineage),
+                "initial_cash": 100000.0,
+                "cash": equity,
+                "fill_count": fills,
+                "positions": [],
+                "realized_pnl": realized,
+                "total_costs": costs,
+            },
+        },
+        "fill_rate_details": {
+            "status": "known",
+            "numerator": 100,
+            "denominator": 100,
+            "unit": "shares",
+            "window": {"start_at": start, "end_exclusive_at": end},
+        },
+    }
+    if include_scalar:
+        raw.update(
+            pnl=pnl,
+            initial_cash=100000.0,
+            portfolio_value=equity,
+            cash=equity,
+            pnl_at=end,
+            pnl_period_start_at=start,
+            pnl_definition="fill_cash_ledger_mark_to_market",
+        )
+    if stale:
+        raw["staleness"] = copy.deepcopy(_PAUSED_STALE_BLOCK)
+        raw["health_summary"] = {"telemetry": "degraded"}
+    return raw
+
+
+def paused_three_row_world(*, status="paused", reason="market_input_stale", resumed_at=None):
+    people = [{"id": pid, "name": name, "tenant_id": "tenant-dev"}
+              for pid, name, *_ in _PAUSED_ROOT_ROWS]
+    bindings = [
+        paused_flat_paper_binding(pid, rid, bid, status=status, reason=reason, resumed_at=resumed_at,
+                                  pool_id=f"pool-{idx}")
+        for idx, (pid, _, rid, bid, *_) in enumerate(_PAUSED_ROOT_ROWS)
+    ]
+    raws = {
+        rid: paused_flat_paper_raw(
+            rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills,
+            include_scalar=include_scalar, pool_id=f"pool-{idx}",
+        )
+        for idx, (_, _, rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills, include_scalar)
+        in enumerate(_PAUSED_ROOT_ROWS)
+    }
+    return people, bindings, raws
+
+
+def _build_bff_pulse_world(people, bindings, raws):
+    from services.control_plane.bff.management_read_models import service as bff
+
+    by_pid = {p["id"]: p for p in people}
+    books = []
+    bff_rows = []
+    for binding in bindings:
+        rid, bid, pid = binding["runtime_id"], binding["binding_id"], binding["persona_id"]
+        raw = raws[rid]
+        row = {
+            "runtime_id": rid, "runtime_binding_id": bid,
+            "persona_id": pid, "persona_name": by_pid[pid]["name"],
+            "tenant_id": binding["tenant_id"],
+            "deployment_stage": binding["deployment_stage"],
+            "status": binding["status"],
+            "telemetry_summary": {"metrics": {
+                "pnl": raw.get("pnl"), "drawdown": raw.get("drawdown"),
+                "sharpe_ratio": raw.get("sharpe_ratio"), "avg_slippage_bps": raw.get("avg_slippage_bps"),
+                "total_trades": raw.get("ledger_fill_count"), "fill_rate": None,
+            }},
+            "latest_outcome": {}, "links": {"persona": "/management/personas/" + pid},
+        }
+        bff._pulse_performance(row, raw, _PAUSED_SNAP)
+        ctx = row["performance_context"]
+        pause_status, pause_reason = bff._strategy_runtime_status(binding)
+        if bff._market_input_pause_withholds_rank(binding):
+            ctx["market_input_paused"] = True
+        if (bff._trading_pulse_stage(row) == "paper"
+                and pause_reason == "market_input_stale"
+                and ctx.get("market_input_paused")):
+            if bff._pulse_telemetry_degraded(raw):
+                bff._pulse_mark_not_current(ctx)
+            if not raw or not bff._pulse_paused_book_is_proven(binding, raw, row):
+                ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
+                if ctx["valuation_status"] == "current":
+                    ctx["valuation_status"] = "stale"
+            elif (ctx.get("source_status") == "stale" and raw.get("position_count") == 0
+                    and str(binding.get("status") or "").strip().lower() == "paused"):
+                ctx["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
+        bff_rows.append(row)
+        books.append((binding, raw, row))
+    bff._pulse_withhold_unproven_from_carry(books)
+    pnl_groups_out = bff._pulse_pnl_groups(bff_rows)
+    ranking_inputs = [
+        {**r, **{k: r["telemetry_summary"]["metrics"].get(k) for k in ("pnl", "drawdown", "fill_rate", "sharpe_ratio")}}
+        for r in bff_rows
+    ]
+    ranking_blocks_out = bff._build_management_trading_pulse_ranking_blocks(ranking_inputs, limit=200)
+    persona_count = len({b["persona_id"] for b in bindings})
+    stages = {}
+    for b in bindings:
+        g = stages.setdefault(b["deployment_stage"], {"persona_ids": set(), "runtime_count": 0})
+        g["persona_ids"].add(b["persona_id"])
+        g["runtime_count"] += 1
+    scope = {
+        "status": "verified", "tenant_id": "tenant-dev",
+        "persona_count": persona_count, "runtime_count": len(bindings),
+        "by_stage": {s: {"runtime_count": g["runtime_count"], "persona_count": len(g["persona_ids"])}
+                     for s, g in stages.items()},
+    }
+    return {
+        "people": people, "bindings": bindings, "raw": raws,
+        "pulse": {"summary": {"operator_scope": scope, "runtime_count": len(bindings),
+                              "pnl_groups": pnl_groups_out},
+                  "runtime_rows": bff_rows},
+        "rankings": {"summary": {"operator_scope": copy.deepcopy(scope)}, "items": ranking_blocks_out},
+    }
+
+
+def test_paused_flat_paper_reproduces_two_row_mismatch_without_pause_binding_and_reconciles_with_it():
+    from acceptance.trading_pulse_facts import fill_rate_facts, source_stale
+
+    _, bindings, raws = paused_three_row_world()
+    for idx in (1, 2):
+        rid = _PAUSED_ROOT_ROWS[idx][2]
+        bid = _PAUSED_ROOT_ROWS[idx][3]
+        expected_pnl = _PAUSED_ROOT_ROWS[idx][6]
+        expected_end = _PAUSED_ROOT_ROWS[idx][10]
+        raw = raws[rid]
+        binding = bindings[idx]
+        original = copy.deepcopy(raw)
+
+        # Without paused binding, stale short-circuit reproduces the two absent rows.
+        assert ledger_pnl_facts(raw, bid) is raw
+        assert ledger_pnl_facts(raw, bid).get("pnl") is None
+        # With an active binding, it also stays unreconciled.
+        active = copy.deepcopy(binding)
+        active["status"] = "active"
+        assert ledger_pnl_facts(raw, bid, binding=active) is raw
+
+        # With the unresumed market_input_stale paused flat paper binding, reconcile historical facts
+        # while retaining stale provenance everywhere.
+        facts = ledger_pnl_facts(raw, bid, binding=binding)
+        assert facts["pnl"] == round(expected_pnl, 6)
+        assert facts["pnl_currency"] == "TWD"
+        assert facts["pnl_at"] == expected_end
+        assert facts["pnl_definition"] == "fill_cash_ledger_mark_to_market"
+        assert source_stale(facts, binding_id=bid, binding=binding) is True
+        assert pnl_scope(facts, "paper", bid, binding=binding) is None
+        assert capital_return(facts, "paper", bid, binding=binding) is None
+        assert fill_rate_facts(facts, _PAUSED_ROOT_ROWS[idx][5], binding=binding)["fill_rate_state"] == "stale"
+        assert raw == original and "pnl" not in raw
+
+
+def test_heartbeat_staleness_truncation_last_known_at_is_stale():
+    from acceptance.trading_pulse_facts import source_stale
+
+    _, bindings, raws = paused_three_row_world()
+    raw = raws[_PAUSED_ROOT_ROWS[0][2]]
+    bid = _PAUSED_ROOT_ROWS[0][3]
+    # Runtime truncates 90.5s to int 90 == threshold 90, but attaches last_known_at.
+    raw["staleness"] = {"last_known_at": "2026-12-30T06:05:42Z", "age_seconds": 90, "threshold_seconds": 90}
+    raw.pop("health_summary")
+    assert source_stale(raw, binding_id=bid, binding=bindings[0]) is True
+
+
+def test_paused_flat_paper_three_rows_match_actual_bff_carried_stale_cohort():
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["source_status"] == "stale"
+    assert group["stale_runtime_count"] == 3
+    assert group["covered_persona_count"] == group["eligible_persona_count"] == 3
+    assert group["value"] == pytest.approx(sum(r[6] for r in _PAUSED_ROOT_ROWS), abs=1e-6)
+    # No stale row may enter rankings.
+    for block in world["rankings"]["items"]:
+        assert block["items"] == []
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report == {"passed": True, "failed": [], "runtime_count": 3, "persona_count": 3}, report
+
+
+def test_carried_stale_cohort_mixed_fleet_matches_bff_with_fresh_degraded_and_unproven_peers():
+    # (a) 2 paused flat stale books + 1 active fresh proven flat book => 3/3, stale_runtime_count=2
+    people, bindings, raws = paused_three_row_world()
+    rid0 = _PAUSED_ROOT_ROWS[0][2]
+    bindings[0]["status"] = "active"
+    bindings[0]["metadata"].pop("session_admission")
+    raws[rid0].pop("staleness")
+    raws[rid0].pop("health_summary")
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert (group["source_status"], group["stale_runtime_count"], group["covered_persona_count"]) == ("stale", 2, 3)
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+    # (b) Active peer with degraded telemetry beside carried books => 2/3, stale_runtime_count=2, unranked
+    people_d, bindings_d, raws_d = paused_three_row_world()
+    bindings_d[0]["status"] = "active"
+    bindings_d[0]["metadata"].pop("session_admission")
+    raws_d[rid0].pop("staleness")
+    raws_d[rid0]["health_summary"] = {"telemetry": "degraded"}
+    world_d = _build_bff_pulse_world(people_d, bindings_d, raws_d)
+    group_d, = world_d["pulse"]["summary"]["pnl_groups"]
+    assert (group_d["source_status"], group_d["stale_runtime_count"],
+            group_d["covered_persona_count"], group_d["eligible_persona_count"]) == ("stale", 2, 2, 3)
+    assert group_d["value"] == pytest.approx(_PAUSED_ROOT_ROWS[1][6] + _PAUSED_ROOT_ROWS[2][6], abs=1e-6)
+    for block in world_d["rankings"]["items"]:
+        assert block["items"] == []
+    assert probe.check(after_close_fetcher(world_d), "tenant-dev")["passed"]
+
+    # (c) Unproven paused book beside carried books => 2/3, stale_runtime_count=2
+    people_u, bindings_u, raws_u = paused_three_row_world()
+    raws_u[rid0]["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    world_u = _build_bff_pulse_world(people_u, bindings_u, raws_u)
+    group_u, = world_u["pulse"]["summary"]["pnl_groups"]
+    assert (group_u["source_status"], group_u["stale_runtime_count"],
+            group_u["covered_persona_count"], group_u["eligible_persona_count"]) == ("stale", 2, 2, 3)
+    assert probe.check(after_close_fetcher(world_u), "tenant-dev")["passed"]
+
+
+def test_paused_flat_paper_known_zero_preserved_top_level_and_reconciled():
+    from acceptance.trading_pulse_facts import source_stale
+
+    pid, _, rid, bid, pred, sym, _, _, _, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
+    binding = paused_flat_paper_binding(pid, rid, bid)
+    raw = paused_flat_paper_raw(rid, bid, pred, sym, 0.0, 0.0, 0.0, start, end, fill_at, book_at, fills,
+                                include_scalar=False)
+    facts = ledger_pnl_facts(raw, bid, binding=binding)
+    assert facts["pnl"] == 0.0 and isinstance(facts["pnl"], float)
+    assert source_stale(facts, binding_id=bid, binding=binding) is True
+    assert capital_return(facts, "paper", bid, binding=binding) is None
+    group, = pnl_groups([{"persona_id": pid, "runtime_id": rid, "stage": "paper",
+                          "binding_id": bid, "binding": binding, "raw": facts}])
+    assert (group["value"], group["source_status"], group["stale_runtime_count"]) == (0.0, "stale", 1)
+
+    # Top-level zero stays untouched by ledger_pnl_facts.
+    raw_zero = paused_flat_paper_raw(rid, bid, pred, sym, 0.0, 0.0, 0.0, start, end, fill_at, book_at, fills,
+                                     include_scalar=True)
+    assert ledger_pnl_facts(raw_zero, bid, binding=binding) is raw_zero
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing_binding", "active", "pending_pause", "retired", "live", "canary",
+    "operator_paused", "market_input_session_closed", "resumed_at", "missing_session_admission",
+    "wrong_binding_tenant", "conflicting_binding_tenant", "wrong_binding_runtime", "wrong_binding_id",
+    "no_lineage", "book_lineage_only", "book_binding_foreign", "book_tenant_foreign",
+    "book_runtime_foreign", "book_pool_mismatch", "book_non_paper", "book_refusal",
+    "book_unavailable", "book_revision_mismatch", "positions_source_not_book",
+    "open_position_count", "open_book_positions", "open_raw_positions", "nonempty_mark_refs",
+    "missing_book", "fill_count_mismatch", "counted_fill_ahead", "fills_since_book",
+    "last_fill_at_book_time", "last_fill_after_book_time", "book_after_collected",
+    "bad_book_event_time", "obs_after_collected", "undated_obs", "later_unknown_obs",
+    "valuation_failure", "book_cash_mismatch", "book_initial_mismatch", "book_costs_mismatch",
+    "stale_ledger_cash_fill_count",
+    "mixed_currency", "unknown_currency", "ambiguous_simultaneous",
+])
+def test_paused_flat_paper_fail_closed_mutations(mutation):
+    pid, _, rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
+    binding = paused_flat_paper_binding(pid, rid, bid)
+    raw = paused_flat_paper_raw(rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills)
+    obs = raw["quarter_equity_observations"][0]
+    book = raw["ledger_book"]
+    facts_dict = book["account_facts"]
+
+    if mutation == "missing_binding":
+        binding = None
+    elif mutation == "active":
+        binding["status"] = "active"
+    elif mutation == "pending_pause":
+        binding["status"] = "pending_pause"
+    elif mutation == "retired":
+        binding["retired_at"] = _PAUSED_SNAP
+    elif mutation == "live":
+        binding["deployment_stage"] = binding["deployment_mode"] = "live"
+    elif mutation == "canary":
+        binding["deployment_stage"] = binding["deployment_mode"] = "canary"
+    elif mutation == "operator_paused":
+        binding["metadata"]["session_admission"]["reason_code"] = "operator_paused"
+    elif mutation == "market_input_session_closed":
+        binding["metadata"]["session_admission"]["reason_code"] = "market_input_session_closed"
+    elif mutation == "resumed_at":
+        binding["metadata"]["session_admission"]["resumed_at"] = _PAUSED_SNAP
+    elif mutation == "missing_session_admission":
+        binding["metadata"].pop("session_admission")
+    elif mutation == "wrong_binding_tenant":
+        binding["tenant_id"] = binding["metadata"]["tenant_id"] = "foreign"
+    elif mutation == "conflicting_binding_tenant":
+        binding["metadata"]["tenant_id"] = "foreign"
+    elif mutation == "wrong_binding_runtime":
+        binding["runtime_id"] = "rt-other"
+    elif mutation == "wrong_binding_id":
+        binding["runtime_binding_id"] = binding["binding_id"] = "rb-other"
+    elif mutation == "no_lineage":
+        raw.pop("paper_account_lineage_binding_ids")
+        facts_dict.pop("binding_lineage")
+    elif mutation == "book_lineage_only":
+        raw.pop("paper_account_lineage_binding_ids")
+    elif mutation == "book_binding_foreign":
+        book["binding_id"] = "foreign"
+    elif mutation == "book_tenant_foreign":
+        book["paper_account"]["tenant_id"] = "foreign"
+    elif mutation == "book_runtime_foreign":
+        book["paper_account"]["runtime_id"] = "foreign"
+    elif mutation == "book_pool_mismatch":
+        book["paper_account"]["capital_pool_id"] = "pool-other"
+    elif mutation == "book_non_paper":
+        book["paper_account"]["deployment_mode"] = "live"
+    elif mutation == "book_refusal":
+        book["refusal"] = {"code": "book_unsaved"}
+    elif mutation == "book_unavailable":
+        facts_dict["unavailable_reason"] = "invalid_ledger"
+    elif mutation == "book_revision_mismatch":
+        facts_dict["ledger_revision"] = 4
+    elif mutation == "positions_source_not_book":
+        raw["positions_source"] = "events"
+    elif mutation == "open_position_count":
+        raw["position_count"] = 1
+    elif mutation == "open_book_positions":
+        facts_dict["positions"] = [{"symbol": sym, "quantity": 10}]
+    elif mutation == "open_raw_positions":
+        raw["positions"] = [{"symbol": sym, "quantity": 10}]
+    elif mutation == "nonempty_mark_refs":
+        obs["mark_refs"] = [{"symbol": sym, "price": 100.0}]
+    elif mutation == "missing_book":
+        raw.pop("ledger_book")
+    elif mutation == "fill_count_mismatch":
+        raw["ledger_fill_count"] = fills + 1
+    elif mutation == "counted_fill_ahead":
+        raw["_counted_fill_ahead"] = "1"
+    elif mutation == "fills_since_book":
+        raw["_fills_since_book"] = [[fills + 1, sym, 10]]
+    elif mutation == "last_fill_at_book_time":
+        raw["last_fill"]["at"] = book_at
+    elif mutation == "last_fill_after_book_time":
+        raw["last_fill"]["at"] = _PAUSED_SNAP
+    elif mutation == "book_after_collected":
+        book["event_time"] = "2026-12-30T07:00:00Z"
+    elif mutation == "bad_book_event_time":
+        book["event_time"] = "not-a-date"
+    elif mutation == "obs_after_collected":
+        obs["as_of"] = "2026-12-30T07:00:00Z"
+    elif mutation == "undated_obs":
+        raw["quarter_equity_observations"].append({**obs, "as_of": "unknown"})
+    elif mutation == "later_unknown_obs":
+        raw["quarter_equity_observations"].append({
+            **obs, "as_of": "2026-12-08T00:00:00Z", "status": "unknown", "reason": "marks_unavailable"})
+    elif mutation == "valuation_failure":
+        raw["_valuation_failure"] = {"code": "marks_unavailable", "at": "2026-12-08T00:00:00Z"}
+    elif mutation == "book_cash_mismatch":
+        facts_dict["cash"] = 1.0
+    elif mutation == "book_initial_mismatch":
+        facts_dict["initial_cash"] = 200000.0
+    elif mutation == "book_costs_mismatch":
+        facts_dict["total_costs"] = 0.0
+    elif mutation == "stale_ledger_cash_fill_count":
+        raw["ledger_cash_fill_count"] = fills - 1
+    elif mutation == "mixed_currency":
+        raw["_currency_by_symbol"]["AAPL"] = "USD"
+    elif mutation == "unknown_currency":
+        raw.pop("_currency_by_symbol")
+        raw["last_fill"].pop("currency")
+    elif mutation == "ambiguous_simultaneous":
+        raw["quarter_equity_observations"].append({**obs, "pnl": 0.0, "equity": 100000.0})
+
+    out = ledger_pnl_facts(raw, bid, binding=binding)
+    assert out.get("pnl") is None
+    assert capital_return(out, "paper", bid, binding=binding) is None
+    assert pnl_groups([{"persona_id": pid, "runtime_id": rid, "stage": "paper",
+                        "binding_id": bid, "binding": binding, "raw": out}]) == []
+
+
+@pytest.mark.parametrize("attack", [
+    "missing_stale_status",
+    "wrong_stale_runtime_count",
+    "missing_stale_runtime_count",
+    "unexpected_carried_group_on_unproven_book",
+    "stale_row_admitted_to_ranking",
+    "fresh_group_marked_stale",
+])
+def test_probe_rejects_smuggled_or_mislabeled_carried_stale_groups(attack):
+    if attack == "fresh_group_marked_stale":
+        world = fixture()
+        group = world["pulse"]["summary"]["pnl_groups"][0]
+        group["source_status"] = "stale"
+        group["stale_runtime_count"] = 1
+        report = probe.check(fetcher(world), "tenant-a")
+        assert not report["passed"] and "pnl_group_scope_mismatch" in report["failed"]
+        return
+
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group = world["pulse"]["summary"]["pnl_groups"][0]
+    if attack == "missing_stale_status":
+        group.pop("source_status")
+        expected = "pnl_group_scope_mismatch"
+    elif attack == "wrong_stale_runtime_count":
+        group["stale_runtime_count"] = 2
+        expected = "pnl_group_denominator_mismatch"
+    elif attack == "missing_stale_runtime_count":
+        group.pop("stale_runtime_count")
+        expected = "pnl_group_denominator_mismatch"
+    elif attack == "unexpected_carried_group_on_unproven_book":
+        for raw in world["raw"].values():
+            raw["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+        expected = "pnl_group_scope_mismatch"
+    elif attack == "stale_row_admitted_to_ranking":
+        pnl_block = next(b for b in world["rankings"]["items"] if b["metric"] == "pnl")
+        row0 = world["pulse"]["runtime_rows"][0]
+        pnl_block["items"].append({
+            "runtime_id": row0["runtime_id"], "runtime_binding_id": row0["runtime_binding_id"],
+            "persona_name": row0["persona_name"], "links": row0["links"],
+            "ranking_metric_value": row0["return_on_capital"], "ranking_unit": "fraction",
+            "comparison_scope": {"stage": "paper", "unit": "fraction", "currency": "TWD",
+                                 "definition": "fill_cash_ledger_mark_to_market",
+                                 "period": {"basis": "return_on_capital"}, "basis": "return_on_capital"},
+            "performance_context": copy.deepcopy(row0["performance_context"]),
+        })
+        pnl_block["eligible_item_count"] = 1
+        pnl_block["missing_metric_count"] = 2
+        expected = "ranked_comparison_scope_mismatch"
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and expected in report["failed"], report

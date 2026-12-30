@@ -29,6 +29,17 @@ def iso(value):
     return code if code.isalpha() and 3 <= len(code) <= 5 and code not in _NOT_A_CURRENCY else None
 
 
+def _authorized_lineage(raw, binding_id):
+    allowed = {binding_id} if binding_id else set()
+    if not binding_id or not isinstance(raw, dict):
+        return allowed
+    lineage = raw.get("paper_account_lineage_binding_ids")
+    if (isinstance(lineage, list) and binding_id in lineage
+            and all(isinstance(bid, str) and bid.strip() for bid in lineage)):
+        allowed.update(lineage)
+    return allowed
+
+
 def ledger_currency(raw, binding_id):
     """PnL currency from the runtime's own ledger/position facts (#7872 rule).
 
@@ -39,9 +50,10 @@ def ledger_currency(raw, binding_id):
     """
     def first(*values):
         return next((v for v in values if v), None)
+    allowed = _authorized_lineage(raw, binding_id)
     def own(record):
         bid = str(record.get("binding_id") or "").strip()
-        return not (binding_id and bid and bid != str(binding_id))
+        return not (binding_id and bid and bid not in allowed)
     metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
     account = raw.get("account_facts") if isinstance(raw.get("account_facts"), dict) else {}
     claim = iso(first(raw.get("pnl_currency"), metrics.get("pnl_currency")))
@@ -104,9 +116,11 @@ def ledger_currency(raw, binding_id):
 def pnl_definition(raw):
     if raw.get("pnl_definition"):
         return raw["pnl_definition"]
+    bid = raw.get("binding_id") or raw.get("runtime_binding_id")
+    allowed = _authorized_lineage(raw, bid)
     for observation in raw.get("quarter_equity_observations") or []:
         if (isinstance(observation, dict) and observation.get("status") == "known"
-                and observation.get("binding_id") == (raw.get("binding_id") or raw.get("runtime_binding_id"))
+                and observation.get("binding_id") in allowed
                 and observation.get("as_of") == raw.get("pnl_at")):
             return observation.get("valuation_method")
     return None
@@ -121,6 +135,10 @@ def _time(value):
 
 
 def _heartbeat_stale(raw):
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("stale") is True or raw.get("is_stale") is True:
+        return True
     stale = raw.get("staleness")
     if not isinstance(stale, dict):
         return False
@@ -128,8 +146,67 @@ def _heartbeat_stale(raw):
     return bool(
         stale.get("is_stale")
         or str(stale.get("status") or "").strip().lower() == "stale"
+        or (stale.get("last_known_at") and threshold is not None)
         or (age is not None and threshold is not None and age > threshold)
     )
+
+
+def _telemetry_degraded(raw):
+    return isinstance(raw, dict) and (raw.get("health_summary") or {}).get("telemetry") == "degraded"
+
+
+def _binding_stage(binding):
+    for key in ("deployment_stage", "deployment_mode", "deploymentStage"):
+        val = str(binding.get(key) or "").strip().lower()
+        if val and val not in {"none", "unknown"}:
+            return {"paper_running": "paper", "canary_running": "canary", "live_running": "live"}.get(val, val)
+    return ""
+
+
+def _binding_id(binding):
+    for key in ("runtime_binding_id", "binding_id", "id"):
+        val = str(binding.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _binding_tenant_claims(binding):
+    metadata = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+    return {
+        str(value).strip()
+        for value in (binding.get("tenant_id"), metadata.get("tenant_id"))
+        if value not in (None, "") and str(value).strip()
+    }
+
+
+def _is_market_input_stale_paper_pause(binding, *, raw=None, binding_id=None, allow_pending=False):
+    if not isinstance(binding, dict):
+        return False
+    if _binding_stage(binding) != "paper":
+        return False
+    status = str(binding.get("status") or "").strip().lower()
+    allowed_statuses = {"paused", "pending_pause"} if allow_pending else {"paused"}
+    if status not in allowed_statuses or binding.get("retired_at") not in (None, ""):
+        return False
+    meta = binding.get("metadata")
+    admission = meta.get("session_admission") if isinstance(meta, dict) else None
+    if not isinstance(admission, dict):
+        return False
+    if str(admission.get("reason_code") or "").strip() != "market_input_stale":
+        return False
+    if admission.get("resumed_at") not in (None, ""):
+        return False
+    if binding_id is not None and _binding_id(binding) != str(binding_id):
+        return False
+    if isinstance(raw, dict):
+        tenant = raw.get("tenant_id")
+        if not tenant or _binding_tenant_claims(binding) != {str(tenant).strip()}:
+            return False
+        rid = raw.get("runtime_id")
+        if not rid or (binding.get("runtime_id") is not None and str(binding["runtime_id"]) != str(rid)):
+            return False
+    return True
 
 
 def _known_valued_sample_at_pnl_at(raw, binding_id=None):
@@ -181,16 +258,205 @@ def last_valued_sample_after_failure(raw, binding_id=None):
     return _known_valued_sample_at_pnl_at(raw, binding_id=binding_id)
 
 
-def source_stale(raw, binding_id=None):
+def source_stale(raw, binding_id=None, *, binding=None, degraded_is_stale=False):
     if _heartbeat_stale(raw):
+        return True
+    effective_bid = binding_id or (_binding_id(binding) if isinstance(binding, dict) else None)
+    if ((degraded_is_stale or _is_market_input_stale_paper_pause(
+            binding, raw=raw, binding_id=effective_bid, allow_pending=True))
+            and _telemetry_degraded(raw)):
         return True
     failure = raw.get("_valuation_failure")
     if not failure:
         return False
-    return not last_valued_sample_after_failure(raw, binding_id=binding_id)
+    return not last_valued_sample_after_failure(raw, binding_id=effective_bid)
 
 
-def ledger_pnl_facts(raw, binding_id):
+def _proven_flat_paper_book(raw, binding_id, *, binding=None):
+    """Independently prove a flat paper cash book from raw ledger evidence.
+
+    Returns (obs, capital, equity, pnl, currency) only when every book,
+    identity, lineage, fill-coverage, timestamp, currency, and cash/equity
+    invariant holds; otherwise returns None.
+    """
+    if not isinstance(raw, dict) or raw.get("_valuation_failure"):
+        return None
+    runtime, tenant = raw.get("runtime_id"), raw.get("tenant_id")
+    if not (isinstance(runtime, str) and runtime.strip()
+            and isinstance(tenant, str) and tenant.strip()
+            and isinstance(binding_id, str) and binding_id.strip()):
+        return None
+    if ((raw.get("binding_id") or raw.get("runtime_binding_id")) != binding_id
+            or raw.get("pnl_binding_id") not in (None, "", binding_id)):
+        return None
+    if binding is not None:
+        if (not isinstance(binding, dict) or _binding_stage(binding) != "paper"
+                or _binding_id(binding) != binding_id
+                or _binding_tenant_claims(binding) != {tenant.strip()}
+                or (binding.get("runtime_id") is not None and str(binding["runtime_id"]) != runtime)):
+            return None
+    if raw.get("positions_source") != "ledger_book":
+        return None
+    book = raw.get("ledger_book")
+    if not isinstance(book, dict) or book.get("refusal") is not None:
+        return None
+    account = book.get("paper_account")
+    if account is not None:
+        if (not isinstance(account, dict) or account.get("deployment_mode") != "paper"
+                or account.get("runtime_id") not in (None, runtime)
+                or account.get("tenant_id") not in (None, tenant)):
+            return None
+        if (isinstance(binding, dict) and binding.get("capital_pool_id")
+                and account.get("capital_pool_id")
+                and str(account["capital_pool_id"]) != str(binding["capital_pool_id"])):
+            return None
+    facts = book.get("account_facts")
+    if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
+        return None
+    if "revision" in book or "ledger_revision" in facts:
+        rev, lrev = book.get("revision"), facts.get("ledger_revision")
+        if type(rev) is not int or type(lrev) is not int or rev != lrev:
+            return None
+    allowed = _authorized_lineage(raw, binding_id)
+    booked_by = book.get("binding_id")
+    if not isinstance(booked_by, str) or not booked_by.strip() or booked_by not in allowed:
+        return None
+    book_lineage = facts.get("binding_lineage")
+    if book_lineage is None:
+        if booked_by != binding_id:
+            return None
+        obs_allowed = {booked_by}
+    else:
+        if (not isinstance(book_lineage, list)
+                or not all(isinstance(x, str) and x.strip() for x in book_lineage)
+                or binding_id not in book_lineage or booked_by not in book_lineage):
+            return None
+        obs_allowed = allowed & set(book_lineage)
+    book_positions = facts.get("positions", book.get("positions"))
+    if (not isinstance(book_positions, list) or len(book_positions) != 0
+            or raw.get("positions") not in (None, [])
+            or type(raw.get("position_count")) is not int or raw.get("position_count") != 0):
+        return None
+
+    def _nonneg_int(v):
+        return type(v) is int and v >= 0
+
+    covered = facts.get("fill_count")
+    ahead = raw.get("_counted_fill_ahead")
+    since = raw.get("_fills_since_book")
+    counts = [raw[k] for k in ("_counted_fill_through", "executed_trade_count", "ledger_fill_count")
+              if raw.get(k) is not None]
+    if raw.get("ledger_fill_count") is None and raw.get("total_trades") is not None:
+        if not _nonneg_int(raw["total_trades"]):
+            return None
+        counts.append(raw["total_trades"])
+    if ahead is not None and (not isinstance(ahead, str) or not re.fullmatch(r"[0-9a-f]+", ahead)):
+        return None
+    if since is not None and (not isinstance(since, list) or not all(
+            isinstance(fill, list) and len(fill) == 3 and _nonneg_int(fill[0]) for fill in since)):
+        return None
+    if not _nonneg_int(covered) or not all(_nonneg_int(c) for c in counts):
+        return None
+    sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
+    if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
+        return None
+
+    booked_at = _time(book.get("event_time"))
+    if booked_at is None:
+        return None
+    collected = _time(raw.get("collected_at"))
+    last_event = _time(raw.get("last_event_at"))
+    if raw.get("collected_at") is not None and collected is None:
+        return None
+    if raw.get("last_event_at") is not None and last_event is None:
+        return None
+    ref_times = [t for t in (collected, last_event) if t is not None]
+    if ref_times and booked_at > max(ref_times):
+        return None
+    if raw.get("last_fill") is not None:
+        if not isinstance(raw["last_fill"], dict):
+            return None
+        filled_at = _time(raw["last_fill"].get("at"))
+        if filled_at is None or filled_at >= booked_at:
+            return None
+
+    observations = [o for o in raw.get("quarter_equity_observations") or []
+                    if isinstance(o, dict) and o.get("runtime_id") == runtime
+                    and o.get("binding_id") in allowed]
+    if not observations or any(_time(o.get("as_of")) is None for o in observations):
+        return None
+    end = max(_time(o["as_of"]) for o in observations)
+    if collected is not None and end > collected:
+        return None
+    latest = [o for o in observations if _time(o["as_of"]) == end]
+    currency, conflict = ledger_currency(raw, binding_id)
+    if currency is None or conflict:
+        return None
+
+    values = []
+    for obs in latest:
+        capital = number(obs.get("initial_cash"))
+        equity = number(obs.get("equity") if obs.get("equity") is not None else obs.get("portfolio_value"))
+        pnl = number(obs.get("pnl"))
+        start = _time(obs.get("period_start_at"))
+        method = obs.get("valuation_method")
+        if (obs.get("status") != "known" or obs.get("reason")
+                or obs.get("binding_id") not in obs_allowed
+                or obs.get("tenant_id") not in (None, tenant)
+                or method != _LEDGER_DEFINITION or start is None or start > end
+                or obs.get("mark_refs") != []
+                or type(obs.get("fill_count")) is not int or obs.get("fill_count") != covered
+                or capital is None or capital <= 0 or equity is None or pnl is None
+                or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
+            return None
+        claim = obs.get("currency") or obs.get("pnl_currency")
+        if claim is not None and iso(claim) != currency:
+            return None
+        if any(raw.get(k) is not None and _time(raw[k]) != t
+               for k, t in (("pnl_at", end), ("pnl_period_start_at", start))):
+            return None
+        if raw.get("pnl_definition") not in (None, method):
+            return None
+        scalar_checks = (
+            ("pnl", pnl, 1e-5),
+            ("initial_cash", capital, 1e-6),
+            ("portfolio_value", equity, 1e-5),
+            ("equity", equity, 1e-5),
+        )
+        for key, expected_val, tol in scalar_checks:
+            if raw.get(key) is not None:
+                actual_val = number(raw[key])
+                if actual_val is None or not math.isclose(actual_val, expected_val, rel_tol=1e-9, abs_tol=tol):
+                    return None
+        fills = raw.get("ledger_fill_count", raw.get("total_trades"))
+        if fills is not None and (number(fills) is None or number(fills) != covered):
+            return None
+        values.append((start, capital, equity, pnl, method))
+    if any(value != values[0] for value in values[1:]):
+        return None
+
+    _, capital, equity, pnl, _ = values[0]
+    book_cash, book_initial = number(facts.get("cash")), number(facts.get("initial_cash"))
+    if (book_cash is None or book_initial is None
+            or not math.isclose(book_initial, capital, rel_tol=1e-9, abs_tol=1e-5)
+            or not math.isclose(book_cash, equity, rel_tol=1e-9, abs_tol=1e-5)):
+        return None
+    realized, costs = number(facts.get("realized_pnl")), number(facts.get("total_costs"))
+    if realized is not None and costs is not None and not math.isclose(
+            realized - costs, pnl, rel_tol=1e-9, abs_tol=1e-5):
+        return None
+    for key in ("cash", "ledger_cash"):
+        if raw.get(key) is not None:
+            actual = number(raw[key])
+            if actual is None or not math.isclose(actual, book_cash, rel_tol=1e-9, abs_tol=1e-5):
+                return None
+    if raw.get("ledger_cash") is not None and raw.get("ledger_cash_fill_count") is not None:
+        if type(raw["ledger_cash_fill_count"]) is not int or raw["ledger_cash_fill_count"] < covered:
+            return None
+    return latest[0], capital, equity, pnl, currency
+
+
+def ledger_pnl_facts(raw, binding_id, *, binding=None):
     """Recover an absent scalar from independently authorized ledger evidence.
 
     A carried paper account can retain valuations under a predecessor binding.
@@ -200,19 +466,28 @@ def ledger_pnl_facts(raw, binding_id):
     This narrow fallback requires an unambiguous latest reconciled valuation,
     with no later unknown/invalid observation or explicit valuation failure.
     Collection time is never the economic end, nor an age limit on that end.
+    When the heartbeat is stale, only an unresumed market_input_stale paused
+    flat paper binding whose published ledger_book independently reconciles may
+    recover the historical scalar; staleness metadata stays intact.
     """
-    if raw.get("pnl") is not None or _heartbeat_stale(raw) or raw.get("_valuation_failure"):
+    if raw.get("pnl") is not None or raw.get("_valuation_failure"):
         return raw
+    if _heartbeat_stale(raw):
+        if not _is_market_input_stale_paper_pause(binding, raw=raw, binding_id=binding_id, allow_pending=False):
+            return raw
+        proven = _proven_flat_paper_book(raw, binding_id, binding=binding)
+        if proven is None:
+            return raw
+        obs, capital, _, pnl, currency = proven
+        return {**raw, "pnl": round(pnl, 6) + 0.0, "initial_cash": capital,
+                "pnl_currency": currency, "pnl_definition": _LEDGER_DEFINITION,
+                "pnl_period_start_at": obs["period_start_at"], "pnl_at": obs["as_of"]}
     runtime = raw.get("runtime_id")
     if (not runtime or not raw.get("tenant_id") or not binding_id
             or (raw.get("binding_id") or raw.get("runtime_binding_id")) != binding_id
             or raw.get("pnl_binding_id") not in (None, "", binding_id)):
         return raw
-    allowed = {binding_id}
-    lineage = raw.get("paper_account_lineage_binding_ids")
-    if (isinstance(lineage, list) and binding_id in lineage
-            and all(isinstance(bid, str) and bid for bid in lineage)):
-        allowed.update(lineage)
+    allowed = _authorized_lineage(raw, binding_id)
     observations = [o for o in raw.get("quarter_equity_observations") or []
                     if isinstance(o, dict) and o.get("runtime_id") == runtime
                     and o.get("binding_id") in allowed]
@@ -280,30 +555,31 @@ def ledger_pnl_facts(raw, binding_id):
     # The existing ledger-performance wire represents recovered cash PnL to
     # six decimals. Apply that representation to the independently reconciled
     # amount, retaining full-precision observations and the raw digest.
-    return {**raw, "pnl": round(values[0][3], 6), "initial_cash": values[0][1],
+    return {**raw, "pnl": round(values[0][3], 6) + 0.0, "initial_cash": values[0][1],
             "pnl_currency": currency, "pnl_definition": values[0][4],
             "pnl_period_start_at": obs["period_start_at"], "pnl_at": obs["as_of"]}
 
 
-def pnl_scope(raw, stage, binding_id):
+def pnl_scope(raw, stage, binding_id, *, binding=None, degraded_is_stale=False):
     currency, conflict = ledger_currency(raw, binding_id)
     start, end = raw.get("pnl_period_start_at"), raw.get("pnl_at")
     definition = pnl_definition(raw)
     first, last = _time(start), _time(end)
-    if (conflict or source_stale(raw, binding_id=binding_id) or not all((stage, currency, definition))
+    if (conflict or source_stale(raw, binding_id=binding_id, binding=binding, degraded_is_stale=degraded_is_stale)
+            or not all((stage, currency, definition))
             or first is None or last is None or last < first):
         return None
     return stage, currency, start, end, definition
 
 
-def capital_return(raw, stage, binding_id):
+def capital_return(raw, stage, binding_id, *, binding=None, degraded_is_stale=False):
     """Independent PnL / initial cash for the exact raw ledger sample.
 
     Never accept a return scalar or capital copied from a Pulse DTO. An
     observation can supply capital only for the same runtime, binding, period,
     currency, definition and valuation instant, reconciled against equity.
     """
-    scope = pnl_scope(raw, stage, binding_id)
+    scope = pnl_scope(raw, stage, binding_id, binding=binding, degraded_is_stale=degraded_is_stale)
     pnl = number(raw.get("pnl"))
     if scope is None or scope[4] != "fill_cash_ledger_mark_to_market" or pnl is None:
         return None
@@ -375,6 +651,31 @@ def _flat_book(raw, binding_id):
     return equity is not None and cash is not None and abs(equity - cash) < 1e-6
 
 
+def _carried_stale_scope(fact):
+    binding = fact.get("binding")
+    raw = fact["raw"]
+    bid = fact["binding_id"]
+    if fact["stage"] != "paper" or not source_stale(raw, binding_id=bid, binding=binding):
+        return None
+    if not _is_market_input_stale_paper_pause(binding, raw=raw, binding_id=bid, allow_pending=False):
+        return None
+    proven = _proven_flat_paper_book(raw, bid, binding=binding)
+    if proven is None:
+        return None
+    obs, _, _, _, currency = proven
+    return "paper", currency, obs["period_start_at"], obs["as_of"], _LEDGER_DEFINITION
+
+
+def carried_stale_cohorts(facts):
+    """Return {(stage, currency, definition)} cohorts containing a proven carried stale flat paper book."""
+    cohorts = set()
+    for fact in facts:
+        scope = _carried_stale_scope(fact)
+        if scope is not None:
+            cohorts.add((scope[0], scope[1], scope[4]))
+    return cohorts
+
+
 def pnl_groups(facts, *, include_members=False):
     """Comparable economic scope; coverage denominator is every operator in the stage.
 
@@ -387,31 +688,48 @@ def pnl_groups(facts, *, include_members=False):
     member_runtime_ids across all scoped cohort members (including eligible
     members with missing PnL); non-ledger groups and default callers stay unchanged.
     Historical row PnL stays numeric even when its source is no longer current.
+    Stale flat paper books paused on unresumed market_input_stale with a fully
+    proven ledger_book form a carried stale cohort marked source_status="stale"
+    and stale_runtime_count.
     """
+    carried_cohorts = carried_stale_cohorts(facts)
     scoped = []
     for fact in facts:
-        scope = pnl_scope(fact["raw"], fact["stage"], fact["binding_id"])
+        carried_scope = _carried_stale_scope(fact)
+        if carried_scope is not None:
+            scoped.append((fact, carried_scope, None, True))
+            continue
+        binding = fact.get("binding")
+        raw = fact["raw"]
+        bid = fact["binding_id"]
+        scope = pnl_scope(raw, fact["stage"], bid, binding=binding)
         if scope is None:
             continue
+        if _is_market_input_stale_paper_pause(binding, raw=raw, binding_id=bid, allow_pending=True):
+            if _proven_flat_paper_book(raw, bid, binding=binding) is None:
+                continue
+        if (scope[0], scope[1], scope[4]) in carried_cohorts:
+            if _telemetry_degraded(raw) or _proven_flat_paper_book(raw, bid, binding=binding) is None:
+                continue
         day = None
-        if scope[4] == _LEDGER_DEFINITION and not _flat_book(fact["raw"], fact["binding_id"]):
+        if scope[4] == _LEDGER_DEFINITION and not _flat_book(raw, bid):
             day = _time(scope[3]).astimezone(_TAIPEI).date().isoformat()
-        scoped.append((fact, scope, day))
+        scoped.append((fact, scope, day, False))
     latest_open_day = {}
-    for _, scope, day in scoped:
+    for _, scope, day, _ in scoped:
         if day:
             cohort = (scope[0], scope[1])
             latest_open_day[cohort] = max(day, latest_open_day.get(cohort, day))
 
     groups = {}
-    for fact, scope, day in scoped:
+    for fact, scope, day, carried in scoped:
         stage, currency, start, end, definition = scope
         key = scope
         if definition == _LEDGER_DEFINITION:
             key = (stage, currency, definition, day or latest_open_day.get((stage, currency)))
         group = groups.setdefault(key, {"stage": stage, "currency": currency, "start": start, "end": end,
                                         "definition": definition, "value": None, "covered": set(),
-                                        "members": set()})
+                                        "members": set(), "stale_count": 0})
         if _time(start) < _time(group["start"]):
             group["start"] = start
         if _time(end) > _time(group["end"]):
@@ -425,10 +743,14 @@ def pnl_groups(facts, *, include_members=False):
         if value is not None:
             group["value"] = (group["value"] or 0) + value
             group["covered"].add(fact["persona_id"])
+        if carried:
+            group["stale_count"] += 1
     return [{"stage": g["stage"], "currency": g["currency"], "period": g["start"], "period_start_at": g["start"],
              "period_end_at": g["end"], "as_of": g["end"], "pnl_definition": g["definition"], "value": g["value"],
              "covered_persona_count": len(g["covered"]),
              "eligible_persona_count": len({f["persona_id"] for f in facts if f["stage"] == g["stage"]}),
+             **({"source_status": "stale", "stale_runtime_count": g["stale_count"]}
+                if g["stale_count"] > 0 else {}),
              **({"member_runtime_ids": sorted(g["members"])}
                 if include_members and g["definition"] == _LEDGER_DEFINITION else {})}
             for g in sorted(groups.values(), key=lambda g: (
@@ -454,7 +776,7 @@ def _quantity_unit(unit, symbol):
     return labels.get(aliases.get(code, code), unit)
 
 
-def fill_rate_facts(raw, symbol=""):
+def fill_rate_facts(raw, symbol="", *, binding=None, degraded_is_stale=False):
     """Availability of source quantity evidence, preserving its values and window.
 
     An absent status retains the old known-ratio interpretation only when both
@@ -468,7 +790,8 @@ def fill_rate_facts(raw, symbol=""):
     reason = raw.get("fill_rate_unavailable_reason") or raw.get("fill_rate_reason") or details.get("reason")
     if status == "unavailable" or reason in {"source_unavailable", "telemetry_unavailable"}:
         state = "unavailable"
-    elif source_stale(raw) or status == "stale" or reason in {"stale", "telemetry_stale"}:
+    elif (source_stale(raw, binding=binding, degraded_is_stale=degraded_is_stale)
+          or status == "stale" or reason in {"stale", "telemetry_stale"}):
         state = "stale"
     elif (reason == "no_submitted_orders" or status == "no_orders"
           or (status == "known" and denominator == 0 and numerator in (None, 0))):

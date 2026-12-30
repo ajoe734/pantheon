@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from runpy import run_path
 from acceptance.trading_pulse_facts import (
-    number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return, ledger_pnl_facts,
+    number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
+    ledger_pnl_facts, carried_stale_cohorts, pnl_definition,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -121,7 +122,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 raise Unverifiable("independent_telemetry_unavailable")
             # Preserve all raw evidence while projecting the same independent
             # facts used by browser QA, before consistency and ranking checks.
-            raw = raws[key] = ledger_pnl_facts(raw, key[1])
+            raw = raws[key] = ledger_pnl_facts(raw, key[1], binding=expected[key])
             ctx = by_key[key].get("performance_context") or {}
             if ctx.get("latest_report_at") != (raw.get("last_event_at") or raw.get("collected_at")) or ctx.get("pnl_at") != raw.get("pnl_at"):
                 agree = False
@@ -254,12 +255,14 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                     failures.append("journey_navigation_missing")
         elif actual.get("journey_id") is not None:
             failures.append("unproven_latest_outcome")
-    facts = [{"persona_id": expected[key]["persona_id"],
+    facts = [{"persona_id": expected[key]["persona_id"], "runtime_id": key[0],
               "stage": expected[key].get("deployment_stage") or expected[key].get("deployment_mode"),
-              "binding_id": key[1], "raw": raw} for key, raw in raw_by_key.items()]
+              "binding_id": key[1], "binding": expected[key], "raw": raw}
+             for key, raw in raw_by_key.items()]
+    carried = carried_stale_cohorts(facts)
     wanted = pnl_groups(facts)
     fields = ("stage", "currency", "period_start_at", "period_end_at", "as_of", "pnl_definition")
-    signature = lambda g: tuple(g.get(f) for f in fields)
+    signature = lambda g: (*tuple(g.get(f) for f in fields), g.get("source_status") == "stale")
     expected_groups = {signature(g): g for g in wanted}
     actual_groups = summary.get("pnl_groups") or []
     if (len(actual_groups) != len(expected_groups)
@@ -271,7 +274,10 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             continue
         if not same(group.get("value"), wanted_group["value"]):
             failures.append("pnl_group_value_mismatch")
-        if any(group.get(f) != wanted_group[f] for f in ("covered_persona_count", "eligible_persona_count")):
+        if (any(group.get(f) != wanted_group[f] for f in ("covered_persona_count", "eligible_persona_count"))
+                or (group.get("stale_runtime_count") or 0) != (wanted_group.get("stale_runtime_count") or 0)
+                or (wanted_group.get("source_status") == "stale"
+                    and group.get("stale_runtime_count") != wanted_group["stale_runtime_count"])):
             failures.append("pnl_group_denominator_mismatch")
     # Coverage is a metric-specific count over the same independently read fleet.
     for metric, coverage in (summary.get("metric_coverage") or {}).items():
@@ -290,9 +296,13 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         metric = block.get("metric")
         eligible_keys = set()
         for key, raw in raw_by_key.items():
+            stage = expected[key].get("deployment_stage") or expected[key].get("deployment_mode")
+            degraded_is_stale = (stage, currency[key], pnl_definition(raw)) in carried
             value = ((by_key.get(key, {}).get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
-            stale_source = source_stale(raw, binding_id=key[1])
-            comparable = pnl_scope(raw, expected[key].get("deployment_stage") or expected[key].get("deployment_mode"), key[1]) is not None if metric == "pnl" else bool(raw.get(metric + "_at") and (raw.get("window") or raw.get(metric + "_period_start_at") or (raw.get("pnl_period_start_at") if metric == "drawdown" else None)))
+            stale_source = source_stale(raw, binding_id=key[1], binding=expected[key],
+                                        degraded_is_stale=degraded_is_stale)
+            comparable = pnl_scope(raw, stage, key[1], binding=expected[key],
+                                   degraded_is_stale=degraded_is_stale) is not None if metric == "pnl" else bool(raw.get(metric + "_at") and (raw.get("window") or raw.get(metric + "_period_start_at") or (raw.get("pnl_period_start_at") if metric == "drawdown" else None)))
             if metric == "fill_rate":
                 window = (raw.get("fill_rate_details") or {}).get("window") or {}
                 comparable = comparable or bool(window.get("start_at") and window.get("end_exclusive_at"))
@@ -319,15 +329,19 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             if metric == "pnl":
                 raw = raw_by_key[key]
                 stage = expected[key].get("deployment_stage") or expected[key].get("deployment_mode")
-                economic_scope = pnl_scope(raw, stage, key[1])
+                degraded_is_stale = (stage, currency[key], pnl_definition(raw)) in carried
+                economic_scope = pnl_scope(raw, stage, key[1], binding=expected[key],
+                                           degraded_is_stale=degraded_is_stale)
                 rank_scope = item.get("comparison_scope") or {}
                 ctx = item.get("performance_context") or {}
                 if ctx.get("pnl_at") != raw.get("pnl_at"):
                     raise Unverifiable("ranking_sample_changed_during_read")
-                if source_stale(raw, binding_id=key[1]):
+                if source_stale(raw, binding_id=key[1], binding=expected[key],
+                                degraded_is_stale=degraded_is_stale):
                     failures.append("ranked_comparison_scope_mismatch")
                     continue
-                ratio = capital_return(raw, stage, key[1])
+                ratio = capital_return(raw, stage, key[1], binding=expected[key],
+                                       degraded_is_stale=degraded_is_stale)
                 uses_return = rank_scope.get("basis") == "return_on_capital"
                 if uses_return and ratio is None:
                     raise Unverifiable("independent_capital_evidence_missing")
