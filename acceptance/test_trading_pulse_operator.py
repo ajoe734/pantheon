@@ -2925,10 +2925,11 @@ def contradict_qinghe_book(mutation, raws):
 @pytest.mark.parametrize("mutation", CONTRADICTORY_QINGHE_BOOK)
 def test_formal_witness_rejects_subtotal_over_contradictory_paused_book(mutation):
     people, bindings, raws = paused_three_row_world()
-    contradict_qinghe_book(mutation, raws)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    contradict_qinghe_book(mutation, world["raw"])
     assert ledger_pnl_facts(raws[bindings[1]["runtime_id"]], bindings[1]["binding_id"],
                             binding=bindings[1]).get("pnl") is None
-    report = probe.check(after_close_fetcher(_build_bff_pulse_world(people, bindings, raws)), "tenant-dev")
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert not report["passed"] and "pnl_group_value_mismatch" in report["failed"], report
 
 
