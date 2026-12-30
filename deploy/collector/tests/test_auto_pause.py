@@ -150,28 +150,129 @@ def test_single_block_followed_by_success_resets_counter_and_config_change_resum
     runner = CollectorRunner(config, root_dir=tmp_path, hasher=test_hasher, transport=transport)
 
     # 1 block then 1 success -> resets consecutive_blocks to 0
-    r1 = runner.run_source("collector-tw-threads", run_id="r1")
+    r1 = runner.run_source(
+        "collector-tw-threads",
+        run_id="r1",
+        started_at="2026-11-10T01:00:00Z",
+        finished_at="2026-11-10T01:00:05Z",
+    )
     assert r1.state.consecutive_blocks == 1
-    r2 = runner.run_source("collector-tw-threads", run_id="r2")
+    r2 = runner.run_source(
+        "collector-tw-threads",
+        run_id="r2",
+        started_at="2026-11-10T02:00:00Z",
+        finished_at="2026-11-10T02:00:05Z",
+    )
     assert r2.status == "complete"
     assert r2.state.consecutive_blocks == 0
 
-    # Now 2 consecutive blocks (403 then 429) -> pauses
-    runner.run_source("collector-tw-threads", run_id="r3")
-    r4 = runner.run_source("collector-tw-threads", run_id="r4")
+    # Now 2 consecutive blocks (403 then 429) -> pauses with both auth and retry_at requirements
+    runner.run_source(
+        "collector-tw-threads",
+        run_id="r3",
+        started_at="2026-11-10T03:00:00Z",
+        finished_at="2026-11-10T03:00:05Z",
+    )
+    r4 = runner.run_source(
+        "collector-tw-threads",
+        run_id="r4",
+        started_at="2026-11-10T04:00:00Z",
+        finished_at="2026-11-10T04:00:05Z",
+    )
     assert r4.status == "paused"
     assert r4.state.paused is True
+    assert r4.state.retry_at == "2026-11-11T04:00:05Z"
 
-    # Operator updates fetch policy (e.g., increases min_interval_seconds) -> resumes source
+    # Operator updates fetch policy (e.g., increases min_interval_seconds)
     updated_raw = copy.deepcopy(raw)
     updated_raw["sources"]["collector-tw-threads"]["min_interval_seconds"] = 30.0
     updated_config = validate_collector_config(updated_raw, env={})
     resumed_runner = CollectorRunner(
         updated_config, root_dir=tmp_path, hasher=test_hasher, transport=transport
     )
-    r5 = resumed_runner.run_source("collector-tw-threads", run_id="r5")
+    calls_before_retry = len(transport.calls)
+
+    # 1) Policy change before 429 retry_at must remain paused with no HTTP request
+    with pytest.raises(SourcePausedError, match="auto-paused"):
+        resumed_runner.run_source(
+            "collector-tw-threads",
+            run_id="r5-early-policy",
+            started_at="2026-11-10T05:00:00Z",
+            finished_at="2026-11-10T05:00:05Z",
+        )
+    assert len(transport.calls) == calls_before_retry
+
+    # 2) Past 429 retry_at without policy change must remain paused with no HTTP request
+    with pytest.raises(SourcePausedError, match="auto-paused"):
+        runner.run_source(
+            "collector-tw-threads",
+            run_id="r5-no-policy",
+            started_at="2026-11-11T05:00:00Z",
+            finished_at="2026-11-11T05:00:05Z",
+        )
+    assert len(transport.calls) == calls_before_retry
+
+    # 3) Both policy change AND retry_at satisfied -> resumes source
+    r5 = resumed_runner.run_source(
+        "collector-tw-threads",
+        run_id="r5",
+        started_at="2026-11-11T05:00:00Z",
+        finished_at="2026-11-11T05:00:05Z",
+    )
     assert r5.status == "complete"
     assert r5.state.paused is False
+    assert r5.state.retry_at is None
+
+
+def test_authorization_only_pause_resumes_immediately_on_policy_change(
+    tmp_path: Path,
+    fixtures_dir: Path,
+    test_hasher: AuthorHasher,
+) -> None:
+    raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    config = validate_collector_config(raw, env={})
+    good_html = (fixtures_dir / "threads_search.html").read_bytes()
+
+    url = "https://www.threads.com/search?q=台股&serp_type=default"
+    seq = [
+        FetchResponse(requested_url=url, final_url=url, http_status=403, body=b"forbidden 1"),
+        FetchResponse(requested_url=url, final_url=url, http_status=403, body=b"forbidden 2"),
+        FetchResponse(requested_url=url, final_url=url, http_status=200, body=good_html),
+    ]
+    transport = FixtureTransport({"https://www.threads.com/search": lambda _u: seq.pop(0)})
+    runner = CollectorRunner(config, root_dir=tmp_path, hasher=test_hasher, transport=transport)
+
+    runner.run_source(
+        "collector-tw-threads",
+        run_id="auth-1",
+        started_at="2026-11-10T01:00:00Z",
+        finished_at="2026-11-10T01:00:05Z",
+    )
+    r2 = runner.run_source(
+        "collector-tw-threads",
+        run_id="auth-2",
+        started_at="2026-11-10T02:00:00Z",
+        finished_at="2026-11-10T02:00:05Z",
+    )
+    assert r2.status == "paused"
+    assert r2.state.paused is True
+    assert r2.state.retry_at is None
+
+    updated_raw = copy.deepcopy(raw)
+    updated_raw["sources"]["collector-tw-threads"]["min_interval_seconds"] = 30.0
+    updated_config = validate_collector_config(updated_raw, env={})
+    resumed_runner = CollectorRunner(
+        updated_config, root_dir=tmp_path, hasher=test_hasher, transport=transport
+    )
+    r3 = resumed_runner.run_source(
+        "collector-tw-threads",
+        run_id="auth-3",
+        started_at="2026-11-10T02:10:00Z",
+        finished_at="2026-11-10T02:10:05Z",
+    )
+    assert r3.status == "complete"
+    assert r3.state.paused is False
+    assert r3.state.retry_at is None
 
 
 def test_news_rss_one_route_error_does_not_abort_block_or_auto_pause_other_routes(

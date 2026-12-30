@@ -1,0 +1,100 @@
+{
+  "task_id": "BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "phase": "RC2-Management-Truth-Consistency",
+  "functional_evidence_only": true,
+  "base_commit": "6c8ce73c9786c6661b3680b70c0284235f563919",
+  "hosted": "Not run. ACCEPTANCE_BFF_URL and viewer credentials are unset in the worker, and hosted dev does not run this head. The live cross-page probe remains for the coordinator/acceptance stage after merge and deploy.",
+  "root_cause": "Runtime binding selection took the first binding per capital pool, including retired ones. Point fixes then left separate fallback paths in fleet and health: at 8d1732e01d an active binding identified only by runtime_binding_id/binding_id let a legacy league row and its telemetry supply the retired rt-old runtime ID, PnL and drawdown.",
+  "changes": [
+    {
+      "path": "services/control-plane/bff/personas/service.py",
+      "summary": "One resolver (_resolve_persona_fleet_runtime) returns the selected binding, valid and retired runtime ID sets, binding IDs, pool and the sanitized league row for both fleet and health. One function (_attribute_persona_fleet_telemetry) decides telemetry ownership. With binding records the runtime ID comes only from the selected non-retired binding, otherwise null. A league row naming a retired runtime loses its ID and metrics. Removed the duplicated per-entry filtering, unused runtime indexes and unused selector helpers. A summary with no runtime tag whose id names a recorded runtime is now indexed and filtered as that runtime, so a persona_id tag cannot carry a retired runtime's metrics onto the live binding. Telemetry ownership is also decided per metric: a metric whose own *_binding_id names a retired binding, or one outside the resolved live bindings, is dropped from the attributed summary (including its nested summary) for both fleet and health. Untagged metrics are kept."
+    },
+    {
+      "path": "scripts/probe_management_cross_page_invariants.py",
+      "summary": "fleet_runtime_bindings invariant rejects a retired runtime_binding.state for an active cockpit trading persona. Unchanged in this round."
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+      "summary": "Added a 160-case matrix (identity field x league row x summary tag x same/different runtime ID x input order) asserting both entry points, plus a retired-only case with and without a league row. Updated assertions that expected a retired runtime ID to null, and two tests that called removed helpers. Added id-only persona summary cases (retired id rejected; live id and an id naming no runtime kept; league row and input order varied) asserting both entry points. Added four per-metric ownership cases (both metrics retired; only PnL retired; both live; legacy without per-metric tags) asserting both entry points."
+    },
+    {
+      "path": "docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json",
+      "summary": "This manifest."
+    }
+  ],
+  "verification": {
+    "environment": "Checkout-scoped .venv-pantheon, base origin/dev 6c8ce73c9786c6661b3680b70c0284235f563919, head of this commit.",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py -p no:cacheprovider",
+        "exit_code": 0,
+        "result": "345 passed (run as two batches: test_bff_b3_persona_fleet.py 207, remaining six files 138)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page -p no:cacheprovider",
+        "exit_code": 0,
+        "result": "9 passed, 518 deselected"
+      },
+      {
+        "command": "pytest test_bff_b3_persona_fleet.py -k id_only_persona_summary against service.py at a6ffe88a0f",
+        "exit_code": 1,
+        "result": "4 failed, 8 passed (expected: reproduces the reviewer finding)"
+      },
+      {
+        "command": "pytest test_bff_b3_persona_fleet.py -k each_metric against service.py at 3fdc118a76",
+        "exit_code": 1,
+        "result": "2 failed, 2 passed (expected: reproduces the reviewer's per-metric finding)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_pathreon_market_persona_fleet_contract.py -p no:cacheprovider",
+        "exit_code": 1,
+        "result": "10 failed, 58 passed, 8 skipped, same counts as at origin/dev 6c8ce73c97 and a6ffe88a0f. Not counted in total_passed."
+      },
+      {
+        "command": "new matrix and retired-only tests replayed against service.py at 8d1732e01d",
+        "exit_code": 1,
+        "result": "54 failed, 108 passed (expected: reproduces the defect)"
+      },
+      {
+        "command": "git diff --check; python3 scripts/git/diff_budget.py --base origin/dev",
+        "exit_code": 0,
+        "result": "no whitespace errors"
+      }
+    ],
+    "total_passed": 354,
+    "total_failed": 0
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "persistent_growth_bytes_per_day": 0,
+    "cadence": "On demand per BFF read / read-only acceptance probe; no recurring job, emitter, or writer added.",
+    "cleanup": "None required (no persistent state written)."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    {
+      "location": "services/control-plane/bff/personas/service.py, _project_persona_fleet_cohort_row (origin/dev 75bd04a87d: 12360-12368)",
+      "summary": "Pre-existing on base: raw_metadata.get(\"runtime_id\") precedes runtime.get(\"runtime_id\"), so a stale metadata.runtime_id=rt-old can pair an active rb-new with a retired rt-old. Out of scope for this task; track separately.",
+      "status": "Base finding retained for history. With binding records the resolver now ignores metadata.runtime_id, so this no longer reproduces on this head; without records the declared ID is still used."
+    },
+    {
+      "location": "services/control-plane/bff/personas/service.py, _persona_fleet_runtime_binding_id (origin/dev 75bd04a87d: 12112-12131)",
+      "summary": "Pre-existing on base: _persona_fleet_runtime_binding_id checks capital binding fields before runtime_id/id, so it can return a capital binding ID for a runtime record identified only by id (observed cb-id instead of new-id). Out of scope for this task; track separately.",
+      "status": "Still open, out of scope."
+    },
+    {
+      "location": "services/control-plane/bff/test_pathreon_market_persona_fleet_contract.py",
+      "summary": "Pre-existing on base 6c8ce73c97: 10 tests fail (ranking eligibility and read-count assertions among them). Same failing set before and after this task.",
+      "status": "Open, out of scope; track separately."
+    }
+  ],
+  "behavior_changes": [
+    "A persona whose only binding is retired keeps runtime_binding.state=retired but now reports runtime_id=null and no telemetry from it.",
+    "Health takes one summary per valid runtime ID (as fleet already did) and no longer counts a persona-tagged summary that names a runtime outside that set.",
+    "A persona with no binding records now has fleet attribute telemetry for its declared legacy runtime ID, matching health.",
+    "When a rebinding keeps the same runtime ID, a league row carrying only that ID and no retired binding tag is treated as the live runtime's data; it cannot be told apart from stale metrics."
+  ]
+}

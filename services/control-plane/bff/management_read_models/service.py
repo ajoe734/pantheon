@@ -117,6 +117,7 @@ from services.control_plane.bff.management_read_models.cockpit_read_model import
 from services.control_plane.bff.management_read_models.models import ManagementObservation
 from services.control_plane.bff.management_read_models.trading_performance import (
     _ISO_CURRENCY_PLACEHOLDERS,
+    _telemetry_is_explicitly_stale,
     admit_trading_scope,
     binding_id_of,
     extract_incident_ids_and_component,
@@ -132,6 +133,7 @@ from services.control_plane.bff.management_read_models.trading_performance impor
 from services.control_plane.bff.ports.persona_training import OwnerReadUnconfiguredError
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source
+from services.execution.lean_runtime.performance_telemetry import is_portfolio_mark_fresh
 from services.execution.market_snapshot_admission import TAIPEI_TZ
 from services.control_plane.bff.core.display_names import _persona_label
 
@@ -2325,6 +2327,10 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     if resolved_currency is None and currency_reason:
         reasons["pnl_currency"] = currency_reason
     stale = raw.get("staleness") or {}
+    # Telemetry attaches this block only to an expired heartbeat, with the age cut
+    # to whole seconds (90.5s reads as 90), so the block itself is the verdict.
+    expired = isinstance(stale, dict) and bool(
+        stale.get("is_stale") or stale.get("last_known_at") and stale.get("threshold_seconds") is not None)
     row["performance_context"] = {
         **{key: raw.get(key) for key in ("ledger_fill_count", "pnl_currency", "pnl_period_start_at", "pnl_at", "pnl_definition", "fill_rate_details", "sharpe_ratio_status", "sharpe_ratio_reason", "staleness")},
         "pnl_currency": resolved_currency,
@@ -2332,7 +2338,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         "pnl_currency_reason": currency_reason,
         "metric_reasons": reasons, "latest_report_at": raw.get("last_event_at") or raw.get("collected_at"),
         "last_fill_at": raw_last_fill_at(raw),
-        "snapshot_at": snap, "source_status": "unavailable" if not raw else "stale" if isinstance(stale, dict) and (stale.get("is_stale") or stale.get("status") == "stale" or stale.get("age_seconds", 0) > stale.get("threshold_seconds", float("inf"))) else "available",
+        "snapshot_at": snap, "source_status": "unavailable" if not raw else "stale" if expired or _telemetry_is_explicitly_stale(raw) else "available",
     }
     ctx = row["performance_context"]
     row["pnl_currency"] = resolved_currency
@@ -2359,6 +2365,9 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     if ledger_perf["has_valued_sample"]:
         if metrics.get("pnl") is None and ledger_perf["pnl"] is not None:
             metrics["pnl"] = ledger_perf["pnl"]
+            # The valuation history supplied it: no longer "not observed".
+            if reasons.get("pnl") == "not_observed":
+                del reasons["pnl"]
         if not ctx.get("pnl_at") and ledger_perf["as_of"]:
             ctx["pnl_at"] = ledger_perf["as_of"]
         if not ctx.get("pnl_period_start_at") and ledger_perf["period_start_at"]:
@@ -2396,6 +2405,8 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     ctx["return_on_capital"] = ledger_perf["return_on_capital"]
     ctx["as_of"] = row["as_of"]
     ctx["valuation_status"] = ledger_perf["valuation_status"]
+    if expired and ctx["valuation_status"] == "current":
+        ctx["valuation_status"] = "stale"
     ctx["valuation_failure_reason"] = ledger_perf["valuation_failure_reason"]
 
     if isinstance(valuation_failure, dict) and valuation_failure:
@@ -2468,6 +2479,12 @@ def _strategy_runtime_status(binding: Dict[str, Any]) -> Tuple[str, Optional[str
             return "paused_market_input", reason
         return "paused_operator", reason or None
     return "unknown", f"binding_status_{status or 'missing'}"
+
+
+def _market_input_pause_withholds_rank(binding: Dict[str, Any]) -> bool:
+    """An unresumed market-input pause other than the expected after-close one."""
+    status, reason = _strategy_runtime_status(binding)
+    return status == "paused_market_input" and reason != "market_input_session_closed"
 
 
 def read_strategy_bindings(store: Any) -> Optional[List[Any]]:
@@ -2669,12 +2686,229 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
+def _pulse_row_valuation_marks(
+    raw: Dict[str, Any], row: Dict[str, Any], lineage: List[str], book_fills: Any
+) -> Optional[List[Any]]:
+    """One retained owner valuation must back the row's amount, time, currency, method and binding.
+
+    The row is assembled from the summary's latest scalars and its newest
+    accepted valuation, which can be different samples. Require the newest
+    sample to be accepted and every value shown or published to be its own.
+    Every sample sharing that time must count the book's fills, so their
+    arrival order cannot decide the total.
+    The runtime's valuation names no currency: only then does the single one
+    this ledger's own summary records stand for it. A named one must match.
+    Failed valuation attempts are not samples; ``_valuation_failure`` covers them.
+    Returns each latest sample's ``mark_refs``, or None when the row is not backed.
+    """
+    ctx, unknown = row["performance_context"], _parse_time(None)
+    samples = [
+        (_parse_time(o.get("as_of")), o) for o in raw.get("quarter_equity_observations") or []
+        if isinstance(o, dict)
+        and o.get("reason") not in {"marks_unavailable", "invalid_ledger", "invalid_drawdown_series"}
+    ]
+    if not samples or any(at == unknown for at, _ in samples):
+        return None
+    newest = max(at for at, _ in samples)
+    shown = _trading_pulse_metric_map(row)
+    marks: List[Any] = []
+
+    def _is(value: Any, expected: float) -> bool:
+        number = _pulse_number(value)
+        return number is not None and abs(number - expected) <= 1e-5
+
+    for at, sample in samples:
+        if at != newest:
+            continue
+        pnl, equity, capital = (_pulse_number(sample.get(k)) for k in ("pnl", "equity", "initial_cash"))
+        currency = _normalize_iso_currency(sample.get("currency"))
+        if sample.get("currency") is None and ctx.get("pnl_currency_status") == "single_currency":
+            currency = ctx.get("pnl_currency")
+        start = _parse_time(sample.get("period_start_at"))
+        fills = sample.get("fill_count")
+        if (sample.get("status") != "known" or sample.get("binding_id") not in lineage
+                or type(fills) is not int or fills != book_fills
+                or sample.get("runtime_id") != row.get("runtime_id")
+                or sample.get("valuation_method") != ctx.get("pnl_definition")
+                or None in (pnl, equity, capital, currency) or start == unknown):
+            return None
+        if not (_is(shown.get("pnl"), pnl) and _is(row.get("portfolio_value"), equity)
+                and _is(row.get("initial_cash"), capital) and ctx.get("pnl_currency") == currency
+                and _parse_time(ctx.get("pnl_at")) == at == _parse_time(row.get("as_of"))
+                and _parse_time(ctx.get("pnl_period_start_at")) == start):
+            return None
+        # A published scalar may be absent, but never from another sample.
+        if (any(raw.get(k) is not None and not _is(raw[k], v) for k, v in
+                (("pnl", pnl), ("portfolio_value", equity), ("initial_cash", capital)))
+                or raw.get("pnl_at") and _parse_time(raw["pnl_at"]) != at
+                or raw.get("pnl_currency") and _normalize_iso_currency(raw["pnl_currency"]) != currency):
+            return None
+        marks.append(sample.get("mark_refs"))
+    return marks
+
+
+def _pulse_paused_book_is_proven(
+    binding: Dict[str, Any], raw: Dict[str, Any], row: Dict[str, Any]
+) -> bool:
+    """The one proof a market-input-paused paper book needs before its P&L is summed.
+
+    Heartbeat age proves nothing about the ledger, so fresh and stale rows are
+    held to the same facts: a published, unrefused paper book for this binding,
+    dated no later than the snapshot, covering every observed fill, and a
+    valuation, taken from one retained sample, that does not contradict its
+    capital or cash. A fill stamped at the
+    book's own time cannot be ordered against it, so it counts as uncovered.
+    Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
+    then the last valued sample stays visible but is not current proof. A flat
+    book needs a valuation that used no quote. An open book needs every holding
+    of the booked kind and multiplier, worth quantity times multiplier times its
+    mark, adding up to the valuation's equity, and every mark sourced and still
+    current at the snapshot: a served summary keeps the ``market_value`` it
+    computed when the mark was fresh.
+    """
+    ctx = row.get("performance_context") or {}
+    book = raw.get("ledger_book")
+    if (ctx.get("pnl_definition") != "fill_cash_ledger_mark_to_market"
+            or "pnl" in (ctx.get("metric_reasons") or {}) or raw.get("_valuation_failure")
+            or raw.get("positions_source") != "ledger_book" or not isinstance(book, dict)
+            or book.get("refusal") is not None):
+        return False
+    account = book.get("paper_account")
+    if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
+        return False
+    bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
+    if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
+        return False
+    facts = book.get("account_facts")
+    if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
+        return False
+    # The book must name its binding. A predecessor's book, or any published
+    # lineage, has to cover this binding as well as the book's own.
+    booked_by, lineage = book.get("binding_id"), facts.get("binding_lineage")
+    if not isinstance(booked_by, str) or not booked_by or (lineage is None and booked_by != bid):
+        return False
+    if lineage is not None and (not isinstance(lineage, list) or bid not in lineage or booked_by not in lineage):
+        return False
+    valued_marks = _pulse_row_valuation_marks(raw, row, lineage or [booked_by], facts.get("fill_count"))
+    if valued_marks is None:
+        return False
+    positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
+    if (not isinstance(positions, list) or not isinstance(open_count, int)
+            or isinstance(open_count, bool) or bool(open_count) != bool(positions)
+            or (not positions and raw.get("positions") not in (None, []))):
+        return False
+    # Fills delivered before the first book raise only the event counters: their
+    # number and the highest ledger sequence seen must fit inside the book too.
+    # A counter or fill row of any other shape proves nothing, so it refuses.
+    def _count(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    covered, ahead, since = facts.get("fill_count"), raw.get("_counted_fill_ahead"), raw.get("_fills_since_book")
+    counts = [raw[k] for k in ("_counted_fill_through", "executed_trade_count", "ledger_fill_count")
+              if raw.get(k) is not None]
+    if ahead is not None and (not isinstance(ahead, str) or not re.fullmatch("[0-9a-f]+", ahead)):
+        return False
+    if since is not None and (not isinstance(since, list) or not all(
+            isinstance(fill, list) and len(fill) == 3 and _count(fill[0]) for fill in since)):
+        return False
+    if not _count(covered) or not all(map(_count, counts)):
+        return False
+    sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
+    if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
+        return False
+    unknown = _parse_time(None)
+    booked_at = _parse_time(book.get("event_time"))
+    collected_at = _parse_time(raw.get("collected_at") or raw.get("last_event_at"))
+    if booked_at == unknown or booked_at > max(_parse_time(ctx.get("snapshot_at")), collected_at):
+        return False
+    if raw.get("last_fill") is not None:
+        if not isinstance(raw["last_fill"], dict):
+            return False
+        filled_at = _parse_time(raw["last_fill"].get("at"))
+        if filled_at == unknown or filled_at >= booked_at:
+            return False
+    pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
+    book_cash, book_initial, cash, value, initial = (
+        _pulse_number(v) for v in (facts.get("cash"), facts.get("initial_cash"),
+                                   row.get("cash"), row.get("portfolio_value"), row.get("initial_cash"))
+    )
+    if any(v is None for v in (pnl, book_cash, book_initial, cash, value, initial)):
+        return False
+    if max(abs(book_cash - cash), abs(book_initial - initial), abs(value - initial - pnl)) > 1e-5:
+        return False
+    if not positions:
+        # A quote in the valuation means it still priced a holding.
+        return all(refs == [] for refs in valued_marks) and abs(cash - value) <= 1e-5
+    # One booked row, one holding and one valued quote per instrument.
+    unmatched: Dict[str, Tuple[float, str, float]] = {}
+    for booked in positions:
+        if not isinstance(booked, dict):
+            return False
+        instrument = str(booked.get("instrument_id") or "")
+        key = instrument if instrument.startswith("ssf:") else booked.get("symbol")
+        quantity, multiplier = (_pulse_number(booked.get(k)) for k in ("quantity", "multiplier"))
+        kind = booked.get("kind")
+        if (not isinstance(key, str) or not key.strip() or key in unmatched or quantity is None
+                or kind != ("stock_future" if instrument.startswith("ssf:") else "cash_share")
+                or multiplier is None or multiplier <= 0):
+            return False
+        unmatched[key] = (quantity, kind, multiplier)
+    held = raw.get("positions")
+    if (not isinstance(held, list) or not len(held) == open_count == len(unmatched)
+            or any(not isinstance(refs, list) or len(refs) != len(held) for refs in valued_marks)):
+        return False
+    holdings = 0.0
+    for item in held:
+        if not isinstance(item, dict):
+            return False
+        # Same symbol key, age and provenance rule Telemetry ages marks with. The
+        # symbol picks that rule, so it must be text naming a booked position.
+        instrument = str(item.get("instrument_id") or "")
+        symbol = instrument if instrument.startswith("ssf:") else item.get("symbol")
+        source_ref = item.get("mark_source_ref")
+        marked_at = _parse_time(item.get("mark_as_of"))
+        quantity, multiplier, price, worth = (
+            _pulse_number(item.get(k)) for k in ("quantity", "multiplier", "mark_price", "market_value"))
+        if (worth is None or marked_at == unknown or price is None
+                or not isinstance(source_ref, str) or not source_ref.strip()
+                or not isinstance(symbol, str) or not symbol.strip()
+                or symbol not in unmatched
+                or (quantity, item.get("kind"), multiplier) != unmatched.pop(symbol)
+                or abs(worth - quantity * multiplier * price) > 1e-5
+                or not is_portfolio_mark_fresh(
+                    symbol=symbol,
+                    mark_as_of=marked_at, now_dt=_parse_time(ctx.get("snapshot_at")),
+                    observed_at=item.get("mark_observed_at"), lineage=item.get("mark_lineage"),
+                    calendar_evidence=item.get("mark_calendar_evidence"))):
+            return False
+        # The valuation must have used this very quote: a newer one from
+        # another event says nothing about the amount already computed.
+        for refs in valued_marks:
+            used = [ref for ref in refs if isinstance(ref, dict) and ref.get("symbol") == symbol]
+            if (len(used) != 1 or used[0].get("source_ref") != source_ref
+                    or _pulse_number(used[0].get("price")) != price
+                    or _parse_time(used[0].get("as_of")) != marked_at):
+                return False
+        # A future adds only its gain over entry to equity, not its notional.
+        if item.get("kind") == "stock_future":
+            entry = _pulse_number(item.get("average_price"))
+            if entry is None:
+                return False
+            worth -= quantity * multiplier * entry
+        holdings += worth
+    # Rows round average entry to six places; a cent absorbs that on futures.
+    return abs(value - cash - holdings) <= 0.01
+
+
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups = {}
     comparable = []
     for row in rows:
         ctx = row["performance_context"]
-        if ctx.get("source_status") != "available":
+        if ctx.get("source_status") != "available" and not ctx.get("pnl_carry_basis"):
+            continue
+        # An unproven paused book cannot be summed, however fresh its heartbeat.
+        if ctx["metric_reasons"].get("pnl_comparison") == "ledger_book_unverified":
             continue
         # Exact valuation interval and definition: no implicit currency or period.
         key = (row.get("deployment_stage"), ctx.get("pnl_currency"), ctx.get("pnl_period_start_at"), ctx.get("pnl_at"), ctx.get("pnl_definition"))
@@ -2724,6 +2958,9 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             group["value"] = (group["value"] or 0) + value
             group["covered_persona_ids"].add(row["persona_id"])
             group["covered_runtime_count"] += 1
+        if row["performance_context"].get("pnl_carry_basis"):
+            group["source_status"] = "stale"
+            group["stale_runtime_count"] = group.get("stale_runtime_count", 0) + 1
     out = []
     for group in groups.values():
         group["covered_persona_count"] = len(group.pop("covered_persona_ids"))
@@ -2732,6 +2969,42 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         group["eligible_runtime_count"] = sum(r["deployment_stage"] == group["stage"] for r in rows)
         out.append(group)
     return out
+
+
+def _pulse_telemetry_degraded(raw: Optional[Dict[str, Any]]) -> bool:
+    """No heartbeat, or one reporting a fault, even when nothing has expired."""
+    return bool(raw) and (raw.get("health_summary") or {}).get("telemetry") == "degraded"
+
+
+def _pulse_mark_not_current(ctx: Dict[str, Any]) -> None:
+    ctx["source_status"] = "stale"
+    if ctx["valuation_status"] == "current":
+        ctx["valuation_status"] = "stale"
+
+
+def _pulse_withhold_unproven_from_carry(books: List[Tuple[Dict[str, Any], Any, Dict[str, Any]]]) -> None:
+    """A sum holding a carried flat book admits only proven books, whatever their pause reason.
+
+    A participant with degraded telemetry is stale there, and ranks as a stale
+    row. Sums without a carried book, and their rows, are left as they were.
+    """
+    def _sum_of(row: Dict[str, Any]) -> Tuple[Any, ...]:
+        ctx = row["performance_context"]
+        return row.get("deployment_stage"), ctx.get("pnl_currency"), ctx.get("pnl_definition")
+
+    carried = {_sum_of(row) for _, _, row in books if row["performance_context"].get("pnl_carry_basis")}
+    for binding, raw, row in books:
+        ctx = row["performance_context"]
+        if _sum_of(row) not in carried or ctx.get("pnl_carry_basis") or ctx.get("source_status") != "available":
+            continue
+        if _pulse_telemetry_degraded(raw):
+            _pulse_mark_not_current(ctx)
+            continue
+        if raw and _pulse_paused_book_is_proven(binding, raw, row):
+            continue
+        ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
+        if ctx.get("market_input_paused") and ctx["valuation_status"] == "current":
+            ctx["valuation_status"] = "stale"
 
 
 def _trading_pulse_stage(row: Dict[str, Any]) -> str:
@@ -2947,7 +3220,8 @@ def _trading_pulse_sort_operator_rows(rows: List[Dict[str, Any]]) -> List[Dict[s
 
 def _pulse_comparison_scope(item: Dict[str, Any], metric: str) -> Optional[Dict[str, Any]]:
     ctx = item.get("performance_context") or {}
-    if ctx.get("source_status") in {"stale", "unavailable"}:
+    # A live heartbeat does not lift a market-input data pause the owner has not resumed.
+    if ctx.get("source_status") in {"stale", "unavailable"} or ctx.get("market_input_paused"):
         return None
     period = (ctx.get("metric_periods") or {}).get(metric) or {}
     scope = {"stage": item.get("deployment_stage"), "period": period,
@@ -5047,7 +5321,7 @@ class ManagementService:
         # Excluded identities never contribute even to diagnostic counters.
         retired_runtime_count = 0
 
-        runtime_rows = []
+        runtime_rows, books = [], []
         for index, binding in enumerate(runtime_bindings):
             if not isinstance(binding, dict):
                 continue
@@ -5073,8 +5347,28 @@ class ManagementService:
             symbol = symbols[0] if isinstance(symbols, list) and len(symbols) == 1 else None
             row.update(tenant_id=binding.get("tenant_id"), persona_name=_persona_label(person) or None,
                        strategy_name=strategy.get("name") or strategy.get("title"),
-                       underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (raw or {}).get("last_fill", {}).get("symbol"))
+                       underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (last_fill if isinstance(last_fill := (raw or {}).get("last_fill"), dict) else {}).get("symbol"))
             _pulse_performance(row, raw, snap)
+            ctx = row["performance_context"]
+            pause_status, pause_reason = _strategy_runtime_status(binding)
+            if _market_input_pause_withholds_rank(binding):
+                ctx["market_input_paused"] = True
+            if _trading_pulse_stage(row) == "paper" and pause_reason == "market_input_stale" and ctx.get("market_input_paused"):
+                # A degraded summary (no heartbeat, or one reporting a fault) cannot
+                # vouch for a current book.
+                if _pulse_telemetry_degraded(raw):
+                    _pulse_mark_not_current(ctx)
+                # No usable summary (missing, other tenant or binding) is unproven too.
+                if not raw or not _pulse_paused_book_is_proven(binding, raw, row):
+                    ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
+                    # A fresh heartbeat does not make an unproven valuation current.
+                    if ctx["valuation_status"] == "current":
+                        ctx["valuation_status"] = "stale"
+                elif (ctx.get("source_status") == "stale" and raw.get("position_count") == 0
+                        # pending_pause has not stopped the worker: its book can still move.
+                        and str(binding.get("status") or "").strip().lower() == "paused"):
+                    # A stale cumulative total on a proven all-cash book cannot have moved.
+                    ctx["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
             row["latest_outcome"] = (enriched.get(("outcome", index), (False, None))[1]
                                      or _pulse_latest_outcome(None, binding, snap))
             if not row.get("underlying_symbol"):
@@ -5088,6 +5382,8 @@ class ManagementService:
                 from urllib.parse import urlencode
                 row["links"]["journey"] = f"/management/trade-journeys/{row['latest_outcome']['journey_id']}?" + urlencode({"tenant_id": binding.get("tenant_id"), "environment": row["deployment_stage"]})
             runtime_rows.append(row)
+            books.append((binding, raw, row))
+        _pulse_withhold_unproven_from_carry(books)
 
         if store is not None and hasattr(store, "list_paper_live_drift_reports") and any(
             _trading_pulse_stage(row) in {"live", "canary"} for row in runtime_rows
@@ -5388,7 +5684,11 @@ class ManagementService:
             "telemetry_coverage_count": len(telemetry_rows),
             "by_status": by_status,
             "by_stage": by_stage,
-            "total_pnl": pnl_groups[0]["value"] if len(pnl_groups) == 1 and pnl_groups[0]["covered_runtime_count"] == len(pnl_values) else None,
+            # With a carried or unproven row, a subtotal is a fleet total only when it covers every runtime.
+            "total_pnl": pnl_groups[0]["value"] if len(pnl_groups) == 1 and pnl_groups[0]["covered_runtime_count"] == len(pnl_values)
+            and (len(pnl_values) == len(runtime_rows) or not (pnl_groups[0].get("stale_runtime_count") or any(
+                r["performance_context"]["metric_reasons"].get("pnl_comparison") == "ledger_book_unverified"
+                for r in runtime_rows))) else None,
             "worst_drawdown": max(drawdown_values) if drawdown_values else None,
             "average_fill_rate": _management_avg(fill_rate_values),
             "worst_slippage_bps": max(slippage_values) if slippage_values else None,
@@ -5641,6 +5941,7 @@ class ManagementService:
         completed_contributors: Optional[Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = None,
         contributors: Optional[Sequence[str]] = None,
         compact: bool = False,
+        meeting_action_detail: bool = False,
     ) -> Dict[str, Any]:
         """Compose the human inbox from its contributors, read concurrently.
 
@@ -5664,6 +5965,7 @@ class ManagementService:
             identity=identity,
             contributors=target_contributors,
             only_human_needed=True,
+            meeting_action_detail=meeting_action_detail,
         )
         if not readers:
             return self.compose_human_inbox(
@@ -5774,10 +6076,11 @@ class ManagementService:
 
         completed_snapshot = dict(completed)
         if (failures.get("meetings", {}).get("reason") == "read_timeout"
-                and not hasattr(store, "list_meetings")):
+                and (meeting_action_detail or not hasattr(store, "list_meetings"))):
             from services.control_plane.bff.meetings.client import cached_human_inbox_meeting_items
             cached_items, cached_surface = cached_human_inbox_meeting_items(
                 snap, identity=identity, reason=failures["meetings"]["reason"],
+                research_only=meeting_action_detail,
             )
             if cached_surface.get("staleness", {}).get("served_from") == "cache":
                 completed_snapshot["meetings"] = cached_items, cached_surface
@@ -5819,6 +6122,7 @@ class ManagementService:
         identity: Optional[Any] = None,
         contributors: Optional[Sequence[str]] = None,
         only_human_needed: bool = True,
+        meeting_action_detail: bool = False,
     ) -> Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]]:
         """One reader per contributor; each returns (records, surface) or raises."""
         readers: Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = {}
@@ -5886,7 +6190,9 @@ class ManagementService:
 
         def _meetings() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
             from services.control_plane.bff.meetings.client import read_human_inbox_meeting_items
-            return read_human_inbox_meeting_items(snap, store=store, identity=identity)
+            return read_human_inbox_meeting_items(
+                snap, store=store, identity=identity, research_only=meeting_action_detail,
+            )
 
         if store is not None:
             if allowed is None or "approval_queue" in allowed:
@@ -5900,7 +6206,9 @@ class ManagementService:
         if allowed is None or "meetings" in allowed:
             from services.consultation.client import ConsultationServiceClient
             from services.control_plane.bff.research.client import resolve_orchestrator_base_url
-            if (store is not None and hasattr(store, "list_meetings")) or ConsultationServiceClient.configured() or resolve_orchestrator_base_url():
+            # An unconfigured Research owner must report an incomplete action read.
+            if (meeting_action_detail or hasattr(store, "list_meetings")
+                    or ConsultationServiceClient.configured() or resolve_orchestrator_base_url()):
                 readers["meetings"] = _meetings
         return readers
 
@@ -6010,6 +6318,7 @@ class ManagementService:
     ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
         target_contributors = _human_inbox_contributors_for_item_id(item_id)
         target_source_type = _human_inbox_source_type_for_item_id(item_id)
+        meeting_action_detail = target_source_type == "meeting" and item_id.strip().lower().startswith("meeting_action:")
         inbox_kwargs: Dict[str, Any] = {
             "page_size": 2000,
             "identity": identity,
@@ -6021,10 +6330,11 @@ class ManagementService:
                 params = inspect.signature(self.get_human_inbox).parameters
             except (TypeError, ValueError):
                 params = {}
-            if "contributors" in params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
+            accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "contributors" in params or accepts_kwargs:
                 inbox_kwargs["contributors"] = target_contributors
+            if meeting_action_detail and ("meeting_action_detail" in params or accepts_kwargs):
+                inbox_kwargs["meeting_action_detail"] = True
         res = self.get_human_inbox(**inbox_kwargs)
         items = res.get("data", {}).get("items", [])
         raw_failures = list(res.get("meta", {}).get("degradation", {}).get("contributors", []) or [])
@@ -6037,9 +6347,8 @@ class ManagementService:
                 if isinstance(sub_surfaces, dict):
                     consult_surf = sub_surfaces.get("consultation") if isinstance(sub_surfaces.get("consultation"), dict) else {}
                     research_surf = sub_surfaces.get("research") if isinstance(sub_surfaces.get("research"), dict) else {}
-                    clean_id = str(item_id or "").strip().lower()
                     if (
-                        not clean_id.startswith("meeting_action:")
+                        not meeting_action_detail
                         and consult_surf.get("status") == "ok"
                         and research_surf.get("reason") == "research_owner_unconfigured"
                     ):

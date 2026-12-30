@@ -538,3 +538,85 @@ def test_previous_release_reader_proof_both_directions_through_the_harness(tmp_p
     new_reads = _run_journal_driver("HEAD", tmp_path, written_by_old, "read", receipt_file)
     assert new_reads["receipts"]["ingest-hist-driver"]["normalized"] == 120
     assert new_reads["max_line"] > 0 and written_by_old.stat().st_size < 100_000  # rewritten in place
+
+
+def _mixed_receipt(inline_size, bundle_size, *, compact=True):
+    # Two stores hit the old per-store limit of 32 on the same 500/500 run.
+    refs = {f"{store}_refs": [{"dataset": "tw_price_daily", "uri": f"/{store}/{n}/" + "市" * inline_size}
+                              for n in range(500)] for store in ("raw", "normalized")}
+    refs["summary"] = {"raw_ref_count": 500, "normalized_ref_count": 500}
+    if compact:
+        refs, _ = new_scheduler.compact_receipt_storage_refs(refs)
+    bundles = [f"bundle-{n}-" + "x" * bundle_size for n in range(500)]
+    return IngestReceipt.from_dict({
+        **_legacy_receipt(1).to_dict(), "raw_count": 500, "normalized_count": 500,
+        "created_at": "2026-12-29T00:00:00Z", "storage_refs": refs,
+        "evidence_refs": {"evidence_bundle_ids": bundles, "evidence_bundle_id": bundles[-1]},
+    })
+
+
+def _receipt_row(receipt):
+    return (json.dumps({"schema_version": "ingest_schedule_store.v1", "record_type": "ingest_receipt",
+                        "record_id": receipt.ingest_run_id, "payload": receipt.to_dict()},
+                       sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+@pytest.mark.parametrize("inline_size,bundle_size", [(18, 4), (50, 4), (18, 32), (50, 32)])
+def test_combined_v2_byte_budget_on_append_and_rewrite(tmp_path, inline_size, bundle_size):
+    import hashlib
+
+    original = _mixed_receipt(inline_size, bundle_size)
+    before = _receipt_row(original)
+    assert len(before) > STORAGE_LINE_BOUND
+    path = tmp_path / "schedule.jsonl"
+    path.write_bytes(before)
+    store = JsonlIngestScheduleStore(path, retention_days=0)
+    after = path.read_bytes()
+    assert len(after) <= STORAGE_LINE_BOUND
+    assert new_scheduler.journal_backup_path(path).read_bytes() == before
+    assert store.journal_stats()["receipt_lines_over_budget"] == 0
+    assert not store.enforce_retention()["rewritten"]
+    assert new_scheduler.rewrite_journal_line(after, frozenset()) == after
+    loaded = store.get_receipt(original.ingest_run_id)
+    assert _receipt_row(loaded) == after
+    refs = loaded.storage_refs
+    for key in ("digest", "summary", "stores", "ref_counts", "compact_schema"):
+        assert refs[key] == original.storage_refs[key]
+    assert refs["unlisted_ref_count"] + sum(map(len, refs.get("inline_refs", {}).values())) == 1000
+    evidence = loaded.evidence_refs
+    assert evidence["evidence_bundle_id"] == original.evidence_refs["evidence_bundle_id"]
+    ids = original.evidence_refs["evidence_bundle_ids"]
+    if "evidence_bundle_ids" in evidence:
+        assert evidence["evidence_bundle_ids"] == ids
+    else:
+        assert evidence["evidence_bundle_id_count"] == 500
+        assert evidence["evidence_bundle_ids_sha256"] == hashlib.sha256(
+            json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+    for compact in (False, True):
+        new_path = tmp_path / f"append-{compact}.jsonl"
+        writer = JsonlIngestScheduleStore(new_path, retention_days=0)
+        incoming = _mixed_receipt(inline_size, bundle_size, compact=compact)
+        saved = writer.upsert_receipt(incoming)
+        assert new_path.read_bytes() == after == _receipt_row(saved)
+        assert writer.get_receipt(saved.ingest_run_id) == saved
+        assert JsonlIngestScheduleStore(new_path, retention_days=0).get_receipt(saved.ingest_run_id) == saved
+        assert incoming.evidence_refs["evidence_bundle_ids"] == ids
+        assert not new_scheduler.journal_backup_path(new_path).exists()
+    assert _receipt_row(original) == before
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_v2_budget_includes_newline_and_preserves_exact_fit(tmp_path, extra):
+    from dataclasses import replace
+
+    receipt = _mixed_receipt(1, 2)
+    padding = STORAGE_LINE_BOUND + extra - len(_receipt_row(receipt))
+    assert padding > 0
+    receipt = replace(receipt, trace_id=receipt.trace_id + "a" * padding)
+    before = _receipt_row(receipt)
+    assert len(before) == STORAGE_LINE_BOUND + extra
+    path = tmp_path / "schedule.jsonl"
+    saved = JsonlIngestScheduleStore(path, retention_days=0).upsert_receipt(receipt)
+    assert len(path.read_bytes()) <= STORAGE_LINE_BOUND
+    assert path.read_bytes() == _receipt_row(saved) == new_scheduler.rewrite_journal_line(before, frozenset())
+    assert (path.read_bytes() == before) == (extra == 0)

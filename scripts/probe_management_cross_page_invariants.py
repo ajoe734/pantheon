@@ -23,6 +23,10 @@ MAX_BYTES = 8 * 1024 * 1024
 MAX_PAGES = 10
 TOLERANCE = Decimal("0.05")
 OPEN = ("open", "investigating")  # incidents owner open_only used by cockpit health
+RETIRED_RUNTIME_STATES = frozenset({
+    "retired", "terminated", "stopped", "decommissioned",
+    "superseded", "cancelled", "archived", "expired", "revoked",
+})
 PATHS = {
     "cockpit": "/bff/management/cockpit?view=overview",
     "fleet": "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200",
@@ -226,7 +230,29 @@ def risk(pages):
     require(states == Counter(label(row["risk_state"]) for row in items))
 
 
-CHECKS = (roster, pnl_currency, pnl, strategy_buckets, persona_buckets, ranking_evidence, incidents, risk)
+def fleet_runtime_bindings(pages):
+    today_items = rows(pages["cockpit"]["data"]["today"]["items"])
+    active_cockpit_ids = {
+        label(item["persona_id"])
+        for item in today_items
+        if str(item.get("runtime_status") or "").strip().lower() not in RETIRED_RUNTIME_STATES
+    }
+    fleet_by_id = {
+        label(row["persona_id"]): row
+        for row in rows(pages["fleet"]["data"]["items"])
+    }
+    for persona_id in active_cockpit_ids:
+        binding = fleet_by_id[persona_id].get("runtime_binding")
+        if binding is None:
+            continue
+        require(isinstance(binding, dict))
+        state = binding.get("state")
+        if state is None:
+            continue
+        require(label(state).lower() != "retired")
+
+
+CHECKS = (roster, fleet_runtime_bindings, pnl_currency, pnl, strategy_buckets, persona_buckets, ranking_evidence, incidents, risk)
 
 
 def validate(pages):

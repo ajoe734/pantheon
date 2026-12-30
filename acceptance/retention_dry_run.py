@@ -1,4 +1,7 @@
-"""Retention dry run and snapshot dual-write readback (SOURCE-RETENTION-PINS-WIRED-20261224).
+"""Read-only retention and snapshot checks.
+
+Run this module directly for dry-run evidence only. The scheduled state probe calls main() to
+check the current mode, including completed enforcement after cutover.
 
 GET only; never calls /retention/run. Reads GET /api/source-ingest/retention (RetentionSweeper.health) and
 GET /health (snapshot mode and latest_market_snapshot_journal.snapshot_current.mismatch_count). Only a report dated
@@ -16,8 +19,9 @@ from typing import Any, Mapping
 from acceptance.daily_bars_volume import resolve_base_url
 
 FIXED_AFTER = date(2026, 12, 24)  # the blocked report of that day predates the pin wiring
-STORES = ("daily_bars", "lineage", "snapshot_current", "keyed")  # retention.STORES
+STORES = ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")  # retention.STORES
 COUNTS = ("would_delete_rows", "would_delete_partitions", "would_delete_bytes")
+DELETED = ("deleted_rows", "deleted_partitions", "deleted_bytes")
 
 
 def _report_day(retention: Mapping[str, Any]) -> date | None:
@@ -48,22 +52,37 @@ def _valid_count(value: Any) -> bool:
 
 
 def retention_problems(retention: Mapping[str, Any]) -> list[str]:
+    """Strict pre-cutover evidence. Never infer the expected mode from the service."""
+    return _report_problems(retention, expected_mode="dry_run")
+
+
+def _report_problems(retention: Mapping[str, Any], *, expected_mode: str) -> list[str]:
+    enforcing = expected_mode == "enforce"
     problems: list[str] = []
     if retention.get("alarm") == "retention_report_unreadable":
         problems.append(f"retention report unreadable: {retention.get('last_run_reason')}")
-    if retention.get("alarm") == "retention_never_ran":
+    elif retention.get("alarm") == "retention_never_ran":
         problems.append("retention_never_ran conflicts with report data")
-    if _report_day(retention) is None:
+    elif retention.get("alarm"):
+        problems.append(f"retention alarm: {retention['alarm']}")
+    day = _report_day(retention)
+    if day is None:
         problems.append("last_run_date is missing or invalid (expected YYYY-MM-DD)")
-    if retention.get("mode_problem") not in (None, ""):
+    elif day <= FIXED_AFTER:
+        problems.append(f"last_run_date must be after {FIXED_AFTER}")
+    if retention.get("mode_problem") not in (None, "") or retention.get("last_run_mode_problem"):
         # sweep_mode includes the raw environment value in the diagnostic.
         problems.append("mode_problem reported by the retention service")
     status = retention.get("last_run_status")
-    if status != "dry_run":
-        problems.append(f"last_run_status is {status!r}, not 'dry_run' (reason: {retention.get('last_run_reason')})")
+    expected_status = "completed" if enforcing else "dry_run"
+    if status != expected_status:
+        problems.append(f"last_run_status is {status!r}, expected {expected_status!r} (reason: {retention.get('last_run_reason')})")
+    # Older dry-run health payloads signal unresolved pins through blocked status only.
+    if (enforcing or "pins_resolved" in retention) and retention.get("pins_resolved") is not True:
+        problems.append("pin resolution not confirmed")
     for key in ("last_run_mode", "mode"):
-        if retention.get(key) != "dry_run":
-            problems.append(f"{key} is {retention.get(key)!r}, not 'dry_run'")
+        if retention.get(key) != expected_mode:
+            problems.append(f"{key} is {retention.get(key)!r}, expected {expected_mode!r}")
     # A blocked listing still reports status dry_run, with zero counts that were never planned.
     warrant = retention.get("warrant_step") or {}
     if warrant.get("status") != "ok":
@@ -77,7 +96,10 @@ def retention_problems(retention: Mapping[str, Any]) -> list[str]:
         for marker in ("blocked", "refused", "note"):
             if store.get(marker):
                 problems.append(f"stores.{name} {marker}: {store[marker]}")
-        for field in COUNTS:
+        if not enforcing and any(field in store and (not _valid_count(store[field]) or store[field] != 0)
+                                 for field in DELETED):
+            problems.append(f"stores.{name} has invalid or nonzero dry-run deletion counts")
+        for field in (COUNTS + DELETED if enforcing else COUNTS):
             if not _valid_count(store.get(field)):
                 problems.append(f"stores.{name}.{field} is missing or invalid (expected a non-negative integer)")
     return problems
@@ -104,18 +126,20 @@ def snapshot_problems(health: Mapping[str, Any]) -> list[str]:
 def summary(retention: Mapping[str, Any]) -> str:
     """Report date and per store counts, the figures the original task records."""
     stores = retention.get("stores") or {}
+    enforcing = retention.get("mode") == "enforce"
     lines = [f"run_date {_report_day(retention) or 'invalid'} at {retention.get('last_run_at')}, "
-             f"status {retention.get('last_run_status')}, alarm {retention.get('alarm')}"]
+             f"mode {retention.get('mode')}, status {retention.get('last_run_status')}, alarm {retention.get('alarm')}"]
     for name in STORES:
         store = stores.get(name)
         if not isinstance(store, Mapping):
             lines.append(f"  {name}: missing")
             continue
         counts = []
-        for field in COUNTS:
+        for field in (DELETED if enforcing else COUNTS):
             value = store.get(field)
-            counts.append(f"{field.removeprefix('would_delete_')} {value if _valid_count(value) else 'invalid'}")
-        lines.append(f"  {name}: would delete {', '.join(counts)}")
+            counts.append(f"{field.rsplit('_', 1)[-1]} {value if _valid_count(value) else 'invalid'}")
+        action = "deleted" if enforcing else "would delete"
+        lines.append(f"  {name}: {action} {', '.join(counts)}")
     return "\n".join(lines)
 
 
@@ -128,7 +152,7 @@ def fetch(base_url: str, path: str) -> Mapping[str, Any]:
     return payload
 
 
-def main() -> int:
+def main(*, require_dry_run: bool = False) -> int:
     base = resolve_base_url(os.environ)
     if not base:
         print("skipped: ACCEPTANCE_SOURCE_INGEST_URL is not set")
@@ -138,7 +162,11 @@ def main() -> int:
         if not has_report(retention):
             print(f"skipped: no retention report after {FIXED_AFTER} (last run {retention.get('last_run_date')})")
             return 77
-        problems = retention_problems(retention) + snapshot_problems(fetch(base, "/health"))
+        if not require_dry_run and retention.get("mode") == "enforce":
+            problems = _report_problems(retention, expected_mode="enforce")
+        else:
+            problems = retention_problems(retention)
+        problems += snapshot_problems(fetch(base, "/health"))
         detail = summary(retention)
     except Exception as exc:  # noqa: BLE001 - an unreadable service is a failed check, not a pass
         print(f"failed: {type(exc).__name__}: {exc}"[:300])
@@ -148,3 +176,7 @@ def main() -> int:
         print(f"  problem: {problem[:150]}")
     print(("failed: " if problems else "passed: ") + detail)
     return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(require_dry_run=True))
