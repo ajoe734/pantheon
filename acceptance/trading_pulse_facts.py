@@ -358,6 +358,43 @@ def ambiguous_registry_identity(people, bindings):
             or any(not _binding_claims_match(b, _binding_id(b)) for b in bindings if _binding_id(b)))
 
 
+def _same_records(before, after, identity, view=lambda record: record):
+    """True when two reads hold the same records, whatever their list order.
+
+    A list without one unique identity per object is compared exactly.
+    """
+    if before == after:
+        return True
+    keyed = []
+    for records in (before, after):
+        if not isinstance(records, list) or not all(isinstance(r, dict) and identity(r) for r in records):
+            return False
+        by_id = {identity(r): view(r) for r in records}
+        if len(by_id) != len(records):
+            return False
+        keyed.append(by_id)
+    return keyed[0] == keyed[1]
+
+
+def _without_retired_update_time(binding):
+    retired = str(binding.get("status") or "").strip().lower() == "retired" or binding.get("retired_at")
+    return {**binding, "updated_at": None} if retired and "updated_at" in binding else binding
+
+
+def same_personas(before, after):
+    """Both witnesses join personas by identity, never by position."""
+    return _same_records(before, after, lambda p: p.get("persona_id") or p.get("id"))
+
+
+def same_runtime_bindings(before, after):
+    """Both witnesses join bindings by identity and exclude retired ones.
+
+    So list order and a retired binding's updated_at value carry nothing; every
+    other field must be equal.
+    """
+    return _same_records(before, after, _binding_id, _without_retired_update_time)
+
+
 def market_input_pause_withholds_rank(binding):
     """Unresumed market-input pause, other than the after-close one, per the registry.
 

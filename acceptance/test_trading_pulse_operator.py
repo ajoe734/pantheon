@@ -546,6 +546,60 @@ def test_lost_or_moving_sources_are_unverifiable(change):
         probe.check(fetch, "tenant-a")
 
 
+def closing_read_fetcher(path, rewrite):
+    """The fixture plus one retired binding, where only the closing read of `path` is rewritten."""
+    world = fixture()
+    world["bindings"].append({"runtime_id": "r-old", "binding_id": "b-old", "persona_id": "p1", "status": "retired",
+                              "metadata": {"tenant_id": "tenant-a"}, "deployment_stage": "paper", "updated_at": START})
+    base, calls = fetcher(world), []
+
+    def fetch(requested):
+        calls.append(requested)
+        doc = base(requested)
+        if requested == path and calls.count(path) > 1:
+            return {"data": rewrite(copy.deepcopy(doc["data"]))}
+        return doc
+    return fetch, calls
+
+
+def patched(key, **change):
+    return lambda data: [{**r, **change} if key in r.values() else r for r in data]
+
+
+@pytest.mark.parametrize("path,rewrite", [
+    ("/api/v1/runtime-bindings", patched("b-old", updated_at=AT)),
+    ("/api/v1/runtime-bindings", lambda data: data[::-1]),
+    ("/api/v1/personas", lambda data: data[::-1]),
+])
+def test_probe_ignores_retired_timestamp_and_order_changes(path, rewrite):
+    plain, plain_calls = closing_read_fetcher(path, lambda data: data)
+    fetch, calls = closing_read_fetcher(path, rewrite)
+    assert probe.check(fetch, "tenant-a") == probe.check(plain, "tenant-a")
+    assert calls == plain_calls and calls.count(path) == 2
+
+
+@pytest.mark.parametrize("path,rewrite", [
+    ("/api/v1/runtime-bindings", patched("b-p1", updated_at=AT)),
+    ("/api/v1/runtime-bindings", patched("b-old", retired_at=AT)),
+    ("/api/v1/runtime-bindings", patched("b-old", status="active")),
+    ("/api/v1/runtime-bindings", patched("b-old", status="paused")),
+    ("/api/v1/runtime-bindings", patched("b-old", metadata={"tenant_id": "tenant-b"})),
+    ("/api/v1/runtime-bindings", patched("b-old", strategy_id="s9")),
+    ("/api/v1/runtime-bindings", patched("b-old", persona_id="p2")),
+    ("/api/v1/runtime-bindings", patched("b-old", binding_id="b-new")),
+    ("/api/v1/runtime-bindings", patched("b-p1", status="paused")),
+    ("/api/v1/runtime-bindings", lambda data: data[1:]),
+    ("/api/v1/runtime-bindings", lambda data: data[:-1]),
+    ("/api/v1/runtime-bindings", lambda data: data + [data[-1]]),
+    ("/api/v1/personas", patched("p1", updated_at=AT)),
+    ("/api/v1/personas", lambda data: data + [data[0]]),
+])
+def test_probe_effective_or_unproven_roster_change_stays_unverifiable(path, rewrite):
+    fetch, _ = closing_read_fetcher(path, rewrite)
+    with pytest.raises(probe.Unverifiable, match="roster_changed_during_read"):
+        probe.check(fetch, "tenant-a")
+
+
 def test_missing_environment_is_skip_not_pass(monkeypatch):
     for key in ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET", "ACCEPTANCE_TENANT_ID"):
         monkeypatch.delenv(key, raising=False)
