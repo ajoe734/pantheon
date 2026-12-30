@@ -2241,11 +2241,24 @@ def test_hosted_identity_floor_and_retained_snapshots(tmp_path):
             expected.remove(storage.hashlib.sha256(
                 f"{sid}|{digest}|{status}|{storage._unpack_snapshot(text)}".encode()
             ).digest())
-        for block in conn.execute("SELECT data FROM distillation_skip_blocks"):
-            for row in storage._decode_skips(block[0]):
+        # Every folded source must remain reachable, including when slots
+        # collide. Check the directory in both directions after VACUUM.
+        lookups = {tuple(r) for r in conn.execute("SELECT slot, block FROM distillation_skip_lookup")}
+        print("lookup rows", len(lookups))
+        if conn.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
+            print("allocated bytes", dict(conn.execute(
+                "SELECT name, sum(pgsize) FROM dbstat WHERE name GLOB 'distillation_skip_*' GROUP BY name"
+            )))
+        for block, n, data in conn.execute("SELECT id,n,data FROM distillation_skip_blocks"):
+            rows = storage._decode_skips(data)
+            assert len(rows) == n
+            for slot in {storage._source_slot(row["source_id"]) for row in rows}:
+                lookups.remove((slot, block))
+            for row in rows:
                 expected.remove(storage.hashlib.sha256(
                     f"{row['source_id']}|{row['source_digest']}|{row['status']}|{row['snapshot']}".encode()
                 ).digest())
+        assert not lookups
         assert not expected
     assert before["file_bytes"] > storage.QUEUE_CAP_BYTES
     assert after["file_bytes"] < (100_000_000 if full else 20_000_000)
