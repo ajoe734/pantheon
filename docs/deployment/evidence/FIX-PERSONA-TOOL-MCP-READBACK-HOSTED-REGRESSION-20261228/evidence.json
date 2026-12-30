@@ -1,0 +1,322 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "register_class": "RC2",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "base_sha": "6ae498cccd489afaa169e7957d22530cbabeb9fc",
+  "delivery_state": "ready_for_review",
+  "operator_authorization": {
+    "authorized_at": "2026-12-29T21:30:06Z",
+    "scope": "DEV-5 one-time existing-owner MCP broker-ref recovery and governed Governance revoke + Persona reconcile-revocation for stale grant toolcap-db7dd7b16a449372272905f7 on persona-2448c7053e33ea48da47"
+  },
+  "upstream_child_prs_merged_on_dev": [
+    {
+      "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV",
+      "pr": 9459,
+      "merge_commit": "c72c30fb32b57e3773be4d7823d2e16f54e4f9ba",
+      "merged_at": "2026-12-28T11:25:25Z"
+    },
+    {
+      "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-2",
+      "pr": 9467,
+      "merge_commit": "21954b62a0991d5f70844b2d1c18c08f4ee2c2b2",
+      "merged_at": "2026-12-28T22:00:40Z"
+    },
+    {
+      "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-3",
+      "pr": 9475,
+      "merge_commit": "9ef4a4649c52b8aa9875edc6be7b655e04840a2c",
+      "merged_at": "2026-12-29T05:35:44Z"
+    },
+    {
+      "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
+      "pr": 9497,
+      "merge_commit": "f6c346d7d07cf948bde99dfa196e2d22a0a35741",
+      "merged_at": "2026-12-29T21:30:43Z"
+    },
+    {
+      "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-4",
+      "pr": 9490,
+      "merge_commit": "09cfce597842fd5920470c498045ce8e1236c1a8",
+      "merged_at": "2026-12-29T21:35:24Z"
+    }
+  ],
+  "retained_historical_evidence": {
+    "rollback_lab": {
+      "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-rollback-20261229T122156Z.json",
+      "sha256": "acccb3514feebb3f37bd04b7f023a5659445cf8d39bf6b8c28ace78d8e918c0f"
+    },
+    "shape_readback": {
+      "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-shape-20261229T123404Z.json",
+      "sha256": "bbf80741df2548fc5918eeeaf80823fa94bc9f36526d7e0f033da1fdbda8cac2"
+    }
+  },
+  "hosted_release_pair_during_remediation": {
+    "backend": "8a225f921dbe3d1e028b9d447beea83432a09e5a",
+    "frontend": "31a8ffb9e82741018775cc541a9db6e21248c911",
+    "pair": "8dafd34eb8c6db25477744fe19e53ab1e49ea768f98a41d6189b6c8e31ef636c",
+    "deploy_workflow_run": 52608877896,
+    "dev4_dev5_rollout_note": "DEV-4 (09cfce597842fd5920470c498045ce8e1236c1a8) and DEV-5 (f6c346d7d07cf948bde99dfa196e2d22a0a35741) are merged on origin/dev and will roll out on the next routine nonprod-deploy.yml; the remediated hosted dev state is idempotent under ensure_governed_mcp_servers."
+  },
+  "hosted_remediation_step1_mcp_recovery": {
+    "runbook": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/09_DEPLOYMENT_AND_ROLLBACK.md",
+    "executed_at_date": "2026-12-29",
+    "no_active_deploy": true,
+    "code_digests_verified": true,
+    "adapter_code_sha256": {
+      "services/openclaw-gateway-adapter/main.py": "ddfdd34398fbc5f901ab6efb90ee0c55c658ff5a6c38d525729486a28562de1a",
+      "integrations/openclaw/persona_agent_sync.py": "37bb3e0b796ad54490c5e0060192966f22cc1794661e4007bf8ebdbd5b58aa71"
+    },
+    "provenance_verified": true,
+    "config_audit_continuity": {
+      "total_entries_since_20261227T1858Z": 298,
+      "broken_chain_links": 0,
+      "mcp_servers_writes": [
+        {
+          "ts": "2026-12-27T18:59:18.615Z",
+          "delta_bytes": 813
+        },
+        {
+          "ts": "2026-12-27T19:55:30.472Z",
+          "delta_bytes": -297
+        }
+      ]
+    },
+    "all_seven_historical_flags_true": true,
+    "has_include": false,
+    "release_pair_verified": true,
+    "recovered": true,
+    "pre_servers_sha256": "a40e68768bf8d24041381c45d0cd8c2d0371094ace2ad98308729cc1747fddb0",
+    "staged_servers_sha256": "009a7ff24a8c99955ee9c78948b639ecc4c983047425612fb5038146d66243ca",
+    "post_servers_sha256": "2fb3b850326c544b5db8143c7b8cf7006718c45b3d05a8abb666a4a409b8bbeb",
+    "expected_servers_sha256": "2fb3b850326c544b5db8143c7b8cf7006718c45b3d05a8abb666a4a409b8bbeb",
+    "post_matches_expected": true,
+    "pre_agents_sha256": "8b4218edcded84ca842efcb54e337d0a61728093dde7e8d547c7ed20109ad654",
+    "post_agents_sha256": "8b4218edcded84ca842efcb54e337d0a61728093dde7e8d547c7ed20109ad654",
+    "agents_unchanged": true,
+    "agents_count": 43,
+    "deny_all_violations": 0,
+    "server_count": 3,
+    "registered": [
+      "pantheon-market-data-mcp",
+      "pantheon-research-authority-mcp"
+    ],
+    "removed": [],
+    "unchanged": [],
+    "idempotency": {
+      "registered": [],
+      "removed": [],
+      "unchanged": [
+        "pantheon-market-data-mcp",
+        "pantheon-research-authority-mcp",
+        "pantheon-research-worker-gateway-mcp"
+      ],
+      "servers_sha256_unchanged": true,
+      "agents_sha256_unchanged": true
+    },
+    "openclaw_config_validate_exit_code": 0,
+    "adapter_readback": {
+      "http_status": 200,
+      "status": "ok",
+      "desired_active": {
+        "pantheon-market-data-mcp": true,
+        "pantheon-research-authority-mcp": true,
+        "pantheon-research-worker-gateway-mcp": true
+      },
+      "registered": [
+        "pantheon-market-data-mcp",
+        "pantheon-research-authority-mcp",
+        "pantheon-research-worker-gateway-mcp"
+      ],
+      "deny_all_violations": []
+    },
+    "config_audit_post_recovery": {
+      "broken_chain_links": 0,
+      "writes_since_20261229T2154Z": [
+        {
+          "ts": "2026-12-29T21:55:21.125Z",
+          "delta_bytes": 7,
+          "suspicious": []
+        },
+        {
+          "ts": "2026-12-29T21:55:30.094Z",
+          "delta_bytes": 290,
+          "suspicious": []
+        }
+      ],
+      "net_delta_bytes": 297,
+      "matches_inverse_of_original_redaction": true
+    },
+    "hosted_steady_services_verified_healthy": true,
+    "direct_probe_exit_code": 0,
+    "direct_probe_passed": true
+  },
+  "hosted_remediation_step2_governance_revoke": {
+    "persona_id": "persona-2448c7053e33ea48da47",
+    "tenant_id": "tenant-dev",
+    "decision_id": "toolcap-db7dd7b16a449372272905f7",
+    "request_id": "tcr-a867cfe5690a063b95b31f36",
+    "previous_active_revision": "ptp-persona-2448c7053e33ea48da47-r4:f513417c7f6b",
+    "governance_revoke": {
+      "actor_id": "pantheon-dev-risk-owner",
+      "actor_role": "risk_owner",
+      "idempotency_key": "revoke-toolcap-db7dd7b16a449372272905f7-20261229",
+      "http_status": 200,
+      "expected_version": 2,
+      "resulting_version": 3,
+      "decision_state": "revoked",
+      "decision": "approved",
+      "risk_level": "high",
+      "revoked_at": "2026-12-29T21:55:50Z",
+      "expires_at": "2027-01-08T10:51:13Z"
+    },
+    "persona_reconcile_revocation": {
+      "http_status": 200,
+      "status": "revoked",
+      "governance_state": "revoked",
+      "active_revision": "ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd",
+      "snapshot_id": "snap-persona-2448c7053e33ea48da47-ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd",
+      "gateway_sync_status": "synced",
+      "snapshot_sync_status": "synced",
+      "propagation_latency_ms": 2492,
+      "sla_breached": false,
+      "revoked_decisions": [
+        "toolcap-8b14d5420f34d6043317e033",
+        "toolcap-db7dd7b16a449372272905f7"
+      ]
+    },
+    "post_revoke_tool_absence": {
+      "active_profile_revision": "ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd",
+      "gateway_profile_revision": "ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd",
+      "market_data_get_snapshot_in_effective_tools": false,
+      "market_data_get_snapshot_in_gateway_allow": false,
+      "effective_tools_count": 11,
+      "gateway_allow_count": 11
+    },
+    "direct_probe_exit_code": 0,
+    "direct_probe_passed": true,
+    "direct_probe_persona_2448_failures": []
+  },
+  "official_dev_state_probes_comparison": {
+    "before": {
+      "run_id": 52619598391,
+      "artifact_id": 18186224678,
+      "document_sha256": "40c25830b066b347ffa2b110c0c5488fb840c0dc4db322206b266a6f2f914bb3",
+      "generated_at": "2026-12-29T21:47:33Z",
+      "served_pair": {
+        "backendSha": "8a225f921dbe3d1e028b9d447beea83432a09e5a",
+        "frontendSha": "31a8ffb9e82741018775cc541a9db6e21248c911"
+      },
+      "probe_revision": "8a225f921dbe3d1e028b9d447beea83432a09e5a",
+      "acceptance": "failed",
+      "counts": {
+        "failed": 3,
+        "passed": 11,
+        "skipped": 5,
+        "total": 19
+      },
+      "target_probes": {
+        "probe:persona-tool-mcp-registration-readback": {
+          "status": "failed",
+          "exit_code": 1,
+          "seconds": 2.74
+        },
+        "probe:persona-tool-profile-revision-readback": {
+          "status": "failed",
+          "exit_code": 1,
+          "seconds": 3.28
+        }
+      }
+    },
+    "after": {
+      "acceptance": "failed",
+      "archive_sha256": "06f07078dc38f91ac8078d495b941d389d858a1084661840147c8fb605d16865",
+      "artifact_id": 18188846001,
+      "checkout_revision": "26b7f3d6e8152d323e205d01a6716c44355172aa",
+      "counts": {
+        "failed": 1,
+        "passed": 13,
+        "skipped": 5,
+        "total": 19
+      },
+      "document_sha256": "0a0720b606c25eaa582f04331e69e268400fd8d256ad10c29e2605ae13a036bb",
+      "generated_at": "2026-12-29T22:04:13Z",
+      "probe_revision": "8a225f921dbe3d1e028b9d447beea83432a09e5a",
+      "run_id": 52622449364,
+      "served_pair": {
+        "backendSha": "8a225f921dbe3d1e028b9d447beea83432a09e5a",
+        "frontendSha": "31a8ffb9e82741018775cc541a9db6e21248c911"
+      },
+      "target_probes": {
+        "probe:persona-tool-mcp-registration-readback": {
+          "detail_len": 387,
+          "exit_code": 0,
+          "seconds": 2.95,
+          "status": "passed"
+        },
+        "probe:persona-tool-profile-revision-readback": {
+          "detail_len": 1872,
+          "exit_code": 0,
+          "seconds": 3.36,
+          "status": "passed"
+        }
+      }
+    }
+  },
+  "local_verification": [
+    {
+      "suite": "acceptance/test_persona_tool_probes.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_persona_tool_probes.py",
+      "result": "162 passed, 2 warnings in 10.01s",
+      "exit_code": 0
+    },
+    {
+      "suite": "integrations/openclaw/test_governed_mcp_registration.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_governed_mcp_registration.py",
+      "result": "89 passed, 4 warnings in 9.76s",
+      "exit_code": 0
+    },
+    {
+      "suite": "services/openclaw-gateway-adapter/test_main.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py",
+      "result": "180 passed, 5 warnings, 35 subtests passed in 21.25s",
+      "exit_code": 0
+    },
+    {
+      "suite": "services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+      "result": "144 passed, 4 skipped, 187 warnings in 110.67s",
+      "exit_code": 0
+    },
+    {
+      "suite": "services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py",
+      "result": "9 passed in 3.65s",
+      "exit_code": 0
+    },
+    {
+      "suite": "services/persona/test_tool_profile_revisions.py -k reconcile_revocation",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_profile_revisions.py -k reconcile_revocation",
+      "result": "2 passed, 29 deselected, 1 warning in 4.19s",
+      "exit_code": 0
+    },
+    {
+      "suite": "scripts/test_dev_acceptance_stage.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "result": "527 passed, 1 warning in 194.82s",
+      "exit_code": 0
+    }
+  ],
+  "invariants": {
+    "strict_schema_and_entitlement_preserved": true,
+    "auth_and_tenant_boundaries_preserved": true,
+    "no_new_recurring_job_or_persistent_writer": true,
+    "storage_manifest_touched": false,
+    "secrets_or_raw_openclaw_config_disclosed": false
+  },
+  "out_of_scope_observations": [
+    "openclaw config validate executed inside pantheon-openclaw-gateway-adapter-1 emits 4 warnings about unresolved env vars (CLAUDE_CODE_OAUTH_TOKEN and PERSONA_TOOL_BROKER_URL) that are not set in the adapter container shell; exit code is 0 and Gateway remains healthy.",
+    "In official Dev State Probes run 52622449364 (counts: 13 passed, 1 failed, 5 skipped, total 19), the sole remaining failed probe is probe:persona-pool-refill (exit_code=1), unrelated to MCP registration or profile revision readback; tracked separately outside this task scope.",
+    "DEV-4 (PR #9490, 09cfce597842fd5920470c498045ce8e1236c1a8) and DEV-5 (PR #9497, f6c346d7d07cf948bde99dfa196e2d22a0a35741) are merged on origin/dev and pending the next routine nonprod-deploy.yml rollout; hosted dev was verified at 8a225f921dbe3d1e028b9d447beea83432a09e5a + 31a8ffb9e82741018775cc541a9db6e21248c911."
+  ]
+}
