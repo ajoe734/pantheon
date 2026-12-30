@@ -1,0 +1,48 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "PERSONA-TOOL-P01-REPLAY-ATTRIBUTION-20261230",
+  "title": "Replay verification attributes to exactly one original receipt",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "base_branch": "dev",
+  "resolves": "RES-P03-003 (docs/deployment/evidence/PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221/evidence.json), new writes only",
+  "manifest_sync_required": false,
+  "manifest_note": "No new or changed job, emitter or persistent writer. Same persona.personas metadata record, same CAS writer, same receipt, replay and work summary caps.",
+  "changes": {
+    "services/persona/tool_usage_measurements.py": [
+      "record_replay_receipt matches tenant, persona, work_ref, original_attempt_id and any supplied original_source_event_id, and backfills only that receipt",
+      "rejects without writing: 404 original_attempt_not_found, 409 original_attempt_ambiguous, 409 replay_provenance_mismatch (simulated and real)",
+      "an exact retry is deduplicated; a reused replay_receipt_id with different supplied content is 409 replay_receipt_conflict",
+      "work summaries link a replay only to a work holding a matching receipt of the same provenance",
+      "simulation classification reuses tool_experience._is_simulated_receipt and its producer tokens, matching the P03 consumer"
+    ],
+    "services/persona/test_tool_usage_measurements.py": [
+      "added: same attempt across works and across two events in one work, reload readback, unchanged attempts and cost, exact retry, id reuse, rejection with byte-identical store",
+      "three-producer E2E now retargets original_source_event_id to the Broker receipt along with work_ref and attempt"
+    ],
+    "services/persona/test_tool_lifecycle_governance.py": [
+      "writes that relied on the old matching now assert rejection and no write, then seed the historical contaminated record explicitly with _inject_legacy_replay",
+      "P03 consumer assertions on that data are kept; round19 subcase C runs for both a current write and a historical backfilled record",
+      "lifecycle implementation unchanged; no test skipped"
+    ]
+  },
+  "verification": [
+    {
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_usage_measurements.py services/persona/test_tool_lifecycle_governance.py",
+      "exit_code": 0,
+      "summary": "61 passed in 246.65s"
+    },
+    {
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
+      "exit_code": 0,
+      "summary": "74 passed in 228.82s"
+    }
+  ],
+  "residual_findings": [
+    "Historical records are not migrated. Receipts already backfilled by the old writer keep that reproducibility block, and a work summary can still show it when such a receipt decides the work. The P03 consumer defences remain the protection for this data.",
+    "A historical replay without original_source_event_id that matches several receipts of one work and attempt is still counted in that work's summary.",
+    "research verify_formal_experiment_replay emits the Research Authority source_event_id, attempt and work_ref, which differ from the Broker receipt identity. No production caller posts it to the Persona replay route; a future caller must send the Broker receipt identity or the write is rejected.",
+    "Replay id reuse is detected only while the earlier replay is within the 100-record cap."
+  ],
+  "not_performed": "No hosted access, SSH, deployment, historical data change, approval change or lifecycle implementation change."
+}
