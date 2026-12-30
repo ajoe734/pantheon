@@ -232,7 +232,7 @@ def execute(signal: dict[str, Any], algo: Any) -> None:
                 algo,
                 lean_symbol,
                 signal_id,
-                noop_reason="hold_signal",
+                noop_reason=signal_context.get("reject_reason", "hold_signal"),
                 requested_quantity=quantity,
                 quantity_type=quantity_type,
                 order_type=order_type,
@@ -359,6 +359,13 @@ def execute(signal: dict[str, Any], algo: Any) -> None:
 def _signal_context_metadata(signal: dict[str, Any]) -> dict[str, Any]:
     metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
     context: dict[str, Any] = {}
+    # A blocked signal can arrive as HOLD. Preserve the rejection on its no-op
+    # without carrying a stale reason into an executable order.
+    if signal.get("action") == "HOLD":
+        for reason in (signal.get("reject_reason"), metadata.get("reject_reason")):
+            if isinstance(reason, str) and reason.strip():
+                context["reject_reason"] = reason.strip()
+                break
     for key in ("signal_id", "strategy_id", "source_worker", "run_id", "binding_id"):
         value = signal.get(key)
         if value not in (None, ""):
@@ -1267,7 +1274,7 @@ def _execute_taiwan(
                 algo,
                 signal["symbol"],
                 signal_id,
-                noop_reason="hold_signal",
+                noop_reason=signal_context.get("reject_reason", "hold_signal"),
                 requested_quantity=quantity,
                 quantity_type=quantity_type,
                 order_type=order_type,
