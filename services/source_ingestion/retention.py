@@ -20,7 +20,8 @@ Fail closed (a readable reason in the report and the health payload, nothing del
 * the listing is unreadable or older than the last trading day -> no daily bars are deleted (neither warrants nor
   retention: the delisted-share rule needs a current listing), no snapshot record is deleted.
 
-Dry run is the default and reports status ``dry_run``. The real run needs ``SOURCE_INGEST_RETENTION_SWEEP_MODE=delete``. A real run refuses to delete
+Dry run is the default and reports status ``dry_run``. Set ``SOURCE_INGEST_RETENTION_SWEEP_MODE=enforce`` to apply the plan
+(the earlier ``delete`` spelling still works). A real run refuses to delete
 more than ``MAX_DELETE_SHARE`` (20 %) of a store in one run unless ``SOURCE_INGEST_RETENTION_ALLOW_LARGE_DELETE=1``.
 It runs at most once per trading day (the report file records the day) and raises ``alarm`` in the health payload when
 no run happened for ``ALARM_AFTER_TRADING_DAYS`` (2) trading days.
@@ -50,9 +51,10 @@ from .pin_source import PinSource, PinSourceUnavailable
 from .security_listing import ListingState, bare_symbol
 
 SCHEMA_VERSION = "retention_report.v1"
-MODE_ENV = "SOURCE_INGEST_RETENTION_SWEEP_MODE"  # the one named setting: unset / dry_run = report only, delete = real
+MODE_ENV = "SOURCE_INGEST_RETENTION_SWEEP_MODE"
 ALLOW_LARGE_ENV = "SOURCE_INGEST_RETENTION_ALLOW_LARGE_DELETE"  # explicit override of MAX_DELETE_SHARE
-MODES = ("dry_run", "delete")
+APPLY_MODES = ("enforce", "delete")
+MODES = ("dry_run", *APPLY_MODES)
 MAX_DELETE_SHARE = 0.20  # one real run never deletes more than 20 % of a store without the override
 ALARM_AFTER_TRADING_DAYS = 2
 REPORT_FILENAME = "retention-last-run.jsonl"
@@ -183,6 +185,8 @@ class RetentionSweeper:
         last = report.get("run_date")
         out.update(last_run_date=last, last_run_at=report.get("finished_at"), last_run_status=report.get("status"),
                    last_run_reason=report.get("reason"), last_run_mode=report.get("mode"), stores=report.get("stores"),
+                   pins_resolved=(report.get("pins") or {}).get("resolved"),
+                   last_run_mode_problem=bool(report.get("mode_problem")),
                    warrant_step=report.get("warrant_step"), duration_seconds=report.get("duration_seconds"))
         try:
             age = self._tdb(date.fromisoformat(last), date.fromisoformat(today))
@@ -219,7 +223,7 @@ class RetentionSweeper:
         started = self._clock()
         today = self._today()
         mode, mode_problem = sweep_mode(self._environ)
-        real = mode == "delete"
+        real = mode in APPLY_MODES
         override = _flag(self._environ, ALLOW_LARGE_ENV)
         report: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION, "run_date": today, "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

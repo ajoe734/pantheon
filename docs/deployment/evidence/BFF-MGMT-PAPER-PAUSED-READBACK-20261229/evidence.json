@@ -1,0 +1,92 @@
+{
+  "task_id": "BFF-MGMT-PAPER-PAUSED-READBACK-20261229",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "recorded_at": "2026-12-30",
+  "regression": {
+    "root": "52451323762",
+    "switch": "a17e0b5e52",
+    "fe": "66d9aaea3c",
+    "verdict": "dev-acceptance-verdict-52451323762-1",
+    "failed_check": "check:management-cross-page-invariants",
+    "labels": [
+      "pnl",
+      "ranking_evidence"
+    ],
+    "source": "task brief; hosted reads are not repeated by this worker"
+  },
+  "causes": {
+    "pnl": "Trading Pulse subtotals skipped every stale row, so three flat books paused at close had no group and total_pnl was null.",
+    "ranking_evidence": "Telemetry references were built only from fresh records, so rows excluded for degraded telemetry carried no reference.",
+    "pnl_history_only": "A book whose ledger sample exists only in quarter_equity_observations kept metric_reasons.pnl=not_observed after the value was filled, which blocked the carry."
+  },
+  "current_rules": {
+    "pulse_book_proof": "On an unresumed market_input_stale paper row, fresh or stale, P&L is summed only with a proven ledger book: published, unrefused, paper, covering this binding and every observed fill, no unresolved valuation failure, and owned by the newest retained valuation (amount, time, currency, method). Open books also need holdings, booked rows and mark_refs matching one to one with current sourced marks; flat books need empty mark_refs.",
+    "pulse_carry": "A stale, proven, flat book on binding status paused is carried; the group reads stale with stale_runtime_count. A carried total needs every runtime covered.",
+    "pulse_carried_sum": "In a sum holding a carried book, every other participant needs the same proof whatever its pause reason or activity, and degraded telemetry (no heartbeat, or one reporting a fault) makes it stale and leaves it out. A stale row follows the existing rule in Pulse rankings. Sums without a carried book are unchanged.",
+    "ranking": "An unresumed market-input pause, except market_input_session_closed, withholds rank. Such a quarterly row uses a summary only when it names the runtime, tenant and binding (or a covering lineage). Excluded rows cite that summary when stale or degraded."
+  },
+  "local_proof": {
+    "composition": "BFF routes and ManagementService over RuntimeSummaryProjectionStore summaries; unchanged probe checks pnl_currency, pnl and ranking_evidence pass. Test stores stand in for owners.",
+    "review_round_23": {
+      "reviewed_head": "9c8db917ed87",
+      "findings": [
+        "Beside carried books, an open book on stale_refresh, invalid, session_closed or active with no heartbeat or a degraded one stayed available/current and was summed 3/3.",
+        "This file added 420 lines, above the 400-line cap."
+      ],
+      "change": "The carried-sum filter applies the degraded-telemetry rule the market_input_stale branch already had; this file is condensed.",
+      "controls": "Production list read then Pulse: 3 heartbeat states x 5 binding states. Degraded gives 2/3 1316.522438 TWD and total_pnl null; healthy gives 3/3 17978.114634 TWD. With service.py at the reviewed head 8 of the 15 fail; with the fix all pass.",
+      "tests_at_fix": {
+        "test_bff_pm12_persona_league.py": "329 passed",
+        "trading pulse, quarterly read latency, portfolio book contract, ledger book, cross-page probe, management cockpit": "387 passed, 4 subtests passed",
+        "ranking evidence composition": "5 passed",
+        "pulse session scope and snapshot freshness, cockpit trading overview, cause codes, pnl_today": "108 passed",
+        "cockpit tenant read model, management read-model router": "115 passed",
+        "owner read wiring, owner unavailable 503": "50 passed"
+      },
+      "not_counted": "One nine-file batch hit its 590s limit (exit 124); its files were rerun in smaller batches above."
+    }
+  },
+  "unverified": [
+    "Hosted summaries are assumed to publish ledger_book with position_count=0 for the three paused books. If they do not, pnl stays unavailable by design; the coordinator's hosted read must confirm.",
+    "Hosted books are assumed to carry no unresolved _valuation_failure, and any open paused book a current mark for every holding. Otherwise the total stays null by design; the coordinator's hosted read must confirm.",
+    "An open paused book also needs hosted mark_refs that match its holdings' current quote; a newer quote without a newer P&L sample keeps the total null by design.",
+    "Hosted was not checked by this worker."
+  ],
+  "limits_and_residuals": [
+    "Telemetry keeps only the last currency label when one instrument fills in USD then TWD, and bounds labels to 200 instrument rows per paper account; the writer is outside this task's artifacts.",
+    "Base behaviour: a running row whose heartbeat reports degraded connectivity is still promoted to fresh by the quarterly ledger fallback.",
+    "The summary ownership filter covers quarterly ranking only; rolling league surfaces still read an unowned summary's metrics, though a paused row is not ranked there.",
+    "No production writer of market_input_session_closed was found; the exception keeps the existing dev contract.",
+    "Earlier rounds saw failures that also occur on an export of origin/dev (promotion review governance, management delta routes, architecture boundaries, strategy ranking router, main composition seam, postmortem owner read) and load-dependent cockpit timing failures."
+  ],
+  "owner_reads_added": 0,
+  "new_persistent_outputs": [],
+  "manifest_sync_required": false,
+  "trading_behavior_changed": false,
+  "register": "docs/operations/problem-register.md: note added to the cross-page class row and the scheduled market_input_stale row",
+  "review_history": [
+    "r2 398f474708: reconcile book initial_cash and identity; refuse unowned or future exclusion refs.",
+    "r3 4f1f865810: refuse superseded flat books and contradictory binding fields.",
+    "r4 458ce93ca7: fresh heartbeat no longer skips the book proof for a missing fill.",
+    "r5 96c1e05683: one proof rule for fresh and stale paused rows.",
+    "r6 525e507f4e: refuse unresolved valuation failures and unvalued holdings.",
+    "r7 c02b770269: count fills before the first book; mark rows with no usable summary.",
+    "r8 8e1c7ee05e: book must cover the binding lineage; pending_pause never carries; malformed counters refuse the row.",
+    "r9 f8737871b1: row values must come from the newest accepted valuation; explicit stale flags count.",
+    "r10 2af36671db: every latest sample must count the book's fills.",
+    "r11 9b61afb200: unnamed valuation currency takes the ledger's single currency.",
+    "dev sync a80844cecb: merged dev 296205e31f for the refresh sweep split (#9506); no source change.",
+    "r12 dcd79a7f90: open holdings need current marks.",
+    "r13 51f69c1907: mark symbol and source must be text naming a booked position.",
+    "r14 3899097892: booked rows, holdings and mark_refs agree one to one.",
+    "r15 07350accd8: flat mark_refs empty; market_value equals quantity x multiplier x price.",
+    "r16 9a04b06df9: the Telemetry staleness block is the expiry verdict.",
+    "r17 f72a7b35be: paused rows without a heartbeat are stale.",
+    "r18 5e7ee52d80: running rows keep base rank; unowned summaries supply nothing to degraded paused rows.",
+    "r19: paused rows are never running and need an owned summary.",
+    "r20: Pulse rankings exclude paused rows; unproven valuations read stale.",
+    "r21 a3e9c9c7dd: market_input_session_closed keeps its rank, as on dev.",
+    "r22 e7fad543b4: carried sums require proof from every participant of any pause reason."
+  ]
+}
