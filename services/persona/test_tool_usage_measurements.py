@@ -1996,3 +1996,36 @@ def test_replay_time_retries_across_time_and_rejects_blank_or_changed_values(tmp
         record(3, replayed_at="2026-12-07T10:00:04Z")
     assert (exc.value.status_code, exc.value.reason) == (409, "replay_receipt_conflict")
     assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("event", ["e1", None])
+@pytest.mark.parametrize("cost", [
+    {"cost_source": "simulation", "amount": 0},
+    {"cost_source": "mock", "amount": 1},
+    {"source": "actual-owner", "cost_source": "fixture", "amount": 0},
+])
+def test_cost_source_simulation_marker_survives_incomplete_billing(tmp_path, cost, event):
+    record, reload, store_path = _attribution_owner(tmp_path, [_actual_receipt(cost=cost)])
+    assert reload()["receipts"][0]["is_simulation"] is True
+
+    stored = store_path.read_bytes()
+    assert _ingest(store_path, [_actual_receipt(cost=cost)])["deduplicated"] == 1
+    assert store_path.read_bytes() == stored
+    real = {**cost, "cost_source": "actual-owner"}
+    _assert_conflict(store_path, lambda: _ingest(store_path, [_actual_receipt(cost=real)]), "receipt_conflict")
+    _assert_conflict(store_path, lambda: record(_replay_body("rp", event=event)), "replay_provenance_mismatch")
+
+    view = reload()
+    work = view["works"]["w1"]
+    assert (work["reproducibility_status"] == "verified", work["replay_count"]) == (False, 0)
+    assert work["cost_summary"]["zero_with_source_attempts"] == 0
+    experience = consolidate_tool_measurements_for_experience(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        hypothesis_class="replay_attribution",
+        target_tool=view["receipts"][0]["effective_tool"],
+        receipts=view["receipts"],
+        replay_receipts=view["replay_receipts"],
+        min_real_works=1,
+    )
+    assert (experience.get("tool_experience") or {}).get("replay_distribution", {}).get("verified", 0) == 0

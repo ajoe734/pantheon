@@ -939,7 +939,13 @@ def _is_simulated_evidence(evidence: Mapping[str, Any]) -> bool:
     from services.persona.tool_experience import _SIMULATION_PRODUCER_TOKENS, _is_simulated_receipt
 
     verifier_tokens = re.split(r"[-_:/.\s]+", str(evidence.get("verifier") or "").strip().lower())
-    return _is_simulated_receipt(evidence) or any(t in _SIMULATION_PRODUCER_TOKENS for t in verifier_tokens)
+    cost = evidence.get("cost") if isinstance(evidence.get("cost"), Mapping) else {}
+    # ``cost.cost_source`` is an accepted alias, and incomplete billing clears it on normalization.
+    return (
+        _is_simulated_receipt(evidence)
+        or _is_simulated_receipt({"cost": {"source": cost.get("cost_source")}})
+        or any(t in _SIMULATION_PRODUCER_TOKENS for t in verifier_tokens)
+    )
 
 
 def _keep_simulation_class(raw: Mapping[str, Any], normalized: dict[str, Any]) -> None:
