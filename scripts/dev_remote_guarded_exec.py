@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 import uuid
-from typing import Callable
+from typing import Callable, Mapping
 
 # Direct workflow execution uses PYTHONSAFEPATH=1; import only this
 # accepted script's siblings, not the caller's working directory.
@@ -35,6 +35,9 @@ else:
 
 
 FAILURE = 75
+MAX_DEADLINE_SECONDS = 7200
+MIN_INNER_DEADLINE_HEADROOM_SECONDS = 60
+INTRADAY_CONNECTOR_IDS = frozenset({"tw-finmind-kbar-1m"})
 MAX_SCRIPT_BYTES = 512 * 1024
 MAX_SOURCE_BYTES = 128 * 1024
 RECEIPT_DIGEST = re.compile(r"(?!0{64}$)[0-9a-f]{64}")
@@ -195,9 +198,54 @@ class OutputObserver:
         return self.eof and not self.buffer and not self.forward
 
 
+def resolve_inner_timeout_seconds(env: Mapping[str, str] | None = None) -> int | None:
+    """Resolve explicit or intraday-connector inner timeout budget from env."""
+    source = os.environ if env is None else env
+    raw = source.get("DEV_DEPLOY_INNER_TIMEOUT_SECONDS")
+    if raw is None or not str(raw).strip():
+        connector = str(source.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") or "").strip()
+        if connector not in INTRADAY_CONNECTOR_IDS:
+            return None
+        raw = source.get("SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS")
+        if raw is None or not str(raw).strip():
+            return None
+    text = str(raw).strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        raise TransportError("invalid inner timeout")
+    value = int(text)
+    if not 1 <= value <= MAX_DEADLINE_SECONDS:
+        raise TransportError("invalid inner timeout")
+    return value
+
+
+def validate_outer_inner_deadline(
+    deadline_seconds: int,
+    inner_timeout_seconds: int | None,
+    *,
+    min_headroom_seconds: int = MIN_INNER_DEADLINE_HEADROOM_SECONDS,
+) -> None:
+    """Fail closed when outer transport deadline lacks headroom over inner budget."""
+    if inner_timeout_seconds is None:
+        return
+    if type(inner_timeout_seconds) is not int or not 1 <= inner_timeout_seconds <= MAX_DEADLINE_SECONDS:
+        raise TransportError("invalid inner timeout")
+    if type(min_headroom_seconds) is not int or min_headroom_seconds < 1:
+        raise TransportError("invalid inner deadline headroom")
+    required = inner_timeout_seconds + min_headroom_seconds
+    if deadline_seconds < required:
+        print(
+            f"[artifact-transport] outer deadline_seconds={deadline_seconds} required>={required} "
+            f"(inner_timeout_seconds={inner_timeout_seconds} + headroom={min_headroom_seconds})",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise TransportError("outer deadline below inner timeout headroom")
+
+
 def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
             heartbeat_seconds: float = 1.0, poll_seconds: float = 0.05,
-            observer: Callable[[bytes], str | None] | None = None) -> int:
+            observer: Callable[[bytes], str | None] | None = None,
+            inner_timeout_seconds: int | None = None) -> int:
     """Unit-level entry point. Production CLI has no timing override.
 
     Optional observer(bytes_line) -> digest/None owns receipt validation and
@@ -220,8 +268,14 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
         lease_id = os.environ.get("PANTHEON_DEV_ENVIRONMENT_LEASE_GUARD_LEASE_ID", "")
         if not lease_id or str(uuid.UUID(lease_id)) != lease_id.lower() or uuid.UUID(lease_id).int == 0:
             raise TransportError("guard lease identity required")
-        if type(deadline_seconds) is not int or not 1 <= deadline_seconds <= 7200:
+        if type(deadline_seconds) is not int or not 1 <= deadline_seconds <= MAX_DEADLINE_SECONDS:
             raise TransportError("invalid deadline")
+        effective_inner = (
+            resolve_inner_timeout_seconds()
+            if inner_timeout_seconds is None
+            else inner_timeout_seconds
+        )
+        validate_outer_inner_deadline(deadline_seconds, effective_inner)
         if not 0 < poll_seconds < heartbeat_seconds <= 1:
             raise TransportError("invalid sender timings")
         if ssh_helper.name != "dev_vm_ssh.sh" or not os.access(ssh_helper, os.X_OK):
@@ -239,7 +293,8 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
         envelope = (json.dumps({"script": base64.b64encode(script).decode(), "nonce": nonce,
                                 "deadline_seconds": deadline_seconds}, separators=(",", ":")) + "\n").encode()
         initial = base64.b64encode(source) + b"\n" + envelope + _frame(nonce, 1)
-        deadline = time.monotonic() + deadline_seconds
+        started = time.monotonic()
+        deadline = started + deadline_seconds
         # Deliberately NO setsid/start_new_session: outer guard owns this pgid.
         child = subprocess.Popen([str(ssh_helper), "exec", REMOTE_COMMAND], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE if observer is not None else None, bufsize=0)
@@ -248,8 +303,16 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
         os.set_blocking(fd, False)
         offset = 0
         while offset < len(initial):
-            if interrupted or time.monotonic() >= deadline:
+            if interrupted:
                 raise TransportError("startup interrupted")
+            if time.monotonic() >= deadline:
+                elapsed = max(0.0, time.monotonic() - started)
+                print(
+                    f"[artifact-transport] outer deadline expired elapsed={elapsed:.3f}s deadline={deadline_seconds}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise TransportError("startup deadline exceeded")
             status = child.poll()
             if status is not None:
                 if status != 0:
@@ -267,8 +330,16 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
         sequence = 1
         last_sent = time.monotonic()
         while True:
-            if interrupted or time.monotonic() >= deadline:
+            if interrupted:
                 raise TransportError("execution interrupted")
+            if time.monotonic() >= deadline:
+                elapsed = max(0.0, time.monotonic() - started)
+                print(
+                    f"[artifact-transport] outer deadline expired elapsed={elapsed:.3f}s deadline={deadline_seconds}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise TransportError("execution deadline exceeded")
             if output is not None:
                 output.pump()
             result = child.poll()
