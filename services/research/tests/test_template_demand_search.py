@@ -2575,11 +2575,13 @@ def _attempted(row):
     return [r['template_id'] for r in row['discovery']['template_search']['attempts'].values()]
 
 
-def _signal_context():
+def _signal_context(history_days=130):
     # Two recorded symbols alone never meet the screen minimum. A third test
     # name exercises actual orders without claiming another source instrument.
     ds = governed_view()
-    days = sorted({r['date'] for r in ds['records']})[:130]
+    days = sorted(set.intersection(*[
+        {r['date'] for r in ds['records'] if r['instrument'] == symbol}
+        for symbol in ('0050.TW', '2330.TW')]))[:history_days]
     ds['records'] = [r for r in ds['records'] if r['date'] in days]
     ds['records'] += [dict(r, instrument='9999.TW') for r in ds['records'] if r['instrument'] == '2330.TW']
     ds['candidate_pool_market'] = market_from_dataset(ds)

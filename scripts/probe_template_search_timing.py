@@ -17,10 +17,16 @@ then the median and maximum gate seconds over the day. Exit 0 only when the medi
 maximum at most 150 s, at least one gate was measured, and every run that evaluated something new has gate
 times. Failures and unlinked daily receipts remain errors even after retry. Each logical gate contributes
 once. A run that only reused receipts has none and is not an error.
+
+Append --verify-backtests to compare fresh daily performance groups with the W3
+baseline and recheck the seven daily numerical decisions. Equal metrics alone
+cannot prove equal orders. Diversity is descriptive, with no new admission floor.
 """
 import argparse
+from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 import json
+import math
 from pathlib import Path
 from statistics import median
 
@@ -54,9 +60,53 @@ def evaluated_without_time(day, result):
         for receipt in (result.get("attempts") or {}).values())
 
 
-def audit(day, runs, demands=()):
+def _verified_performance(gate):
+    """Independent readback of the daily template gate, including undefined Sharpes."""
+    result, = [r for r in gate["results"] if r["criterion_id"] == "real_backtest_validation"]
+    d = result["details"]
+    costs = d["transaction_costs"]
+    n = d["family_total_trial_count"]
+    threshold = round(0.50 + 0.25 * math.sqrt(2 * math.log(n)), 6)
+    if (not d["backtest_run_id"] or d["deflated_sharpe_threshold"] != threshold
+            or d["mandate_max_drawdown"] != 0.25
+            or d["fill_convention"] != "daily_decision_close_d_fills_open_d_plus_1"
+            or costs["applied_on_every_fill"] is not True
+            or not costs["citations"]
+            or (costs["commission_rate"], costs["equity_transaction_tax_rate"], costs["etf_transaction_tax_rate"])
+            != (0.001425, 0.003, 0.001)):
+        raise ValueError("daily gate policy mismatch")
+    training, oos = d["in_sample_sharpe_ratio"], d["out_of_sample_sharpe_ratio"]
+    hold, index = d["buy_and_hold_sharpe_ratio"], d["tw_0050_sharpe_ratio"]
+    drawdown, trips = d["out_of_sample_max_drawdown"], d["out_of_sample_round_trips"]
+    folds, returns = tuple(d["walk_forward_fold_sharpes"]), tuple(d["walk_forward_fold_returns"])
+    if len(folds) != 3 or len(returns) != 3:
+        raise ValueError("expected three folds")
+
+    def finite(x):
+        return type(x) in (float, int) and math.isfinite(x)
+
+    positive = [r for r in returns if finite(r) and r > 0]
+    checks = {
+        "sharpe_values_finite": all(map(finite, (training, oos, hold, index, *folds))),
+        "oos_sharpe_positive_after_costs": finite(oos) and oos > 0,
+        "oos_sharpe_exceeds_deflated_threshold": finite(oos) and oos > threshold,
+        "oos_sharpe_beats_buy_and_hold": finite(oos) and finite(hold) and oos > hold,
+        "oos_max_drawdown_within_mandate": finite(drawdown) and drawdown <= 0.25,
+        "oos_minimum_round_trips_met": trips >= 20,
+        "walk_forward_consistent_across_folds": all(finite(s) and s > 0 for s in folds)
+        and len(positive) >= 2 and max(positive) / sum(positive) < 1,
+    }
+    if (set(d["checks"]) != set(checks) or any(d["checks"][k] is not v for k, v in checks.items())
+            or result["passed"] is not all(checks.values())):
+        raise ValueError("daily gate decisions disagree")
+    return d["backtest_run_id"], (training, oos, drawdown, trips, hold, index, folds, returns,
+                                  d["out_of_sample_total_return"])
+
+
+def audit(day, runs, demands=(), *, verify_backtests=False):
     rows, gates, errors = [], [], []
     seen = set()
+    backtests, groups, by_demand = set(), Counter(), defaultdict(set)
     for run_id in sorted(runs):
         run = runs[run_id]
         if (run.get("parameters") or {}).get("action_type") != "template_search":
@@ -87,6 +137,17 @@ def audit(day, runs, demands=()):
             errors.append({"original_start_unknown": run_id})
         durations, previous = [], None if result.get("start_upper_bound") else run_at
         for stamp, identity in stamps:
+            if verify_backtests and identity not in seen:
+                did, aid, _ = identity
+                try:
+                    backtest, metrics = _verified_performance(result["attempts"][aid]["gate"])
+                    if backtest in backtests:
+                        raise ValueError("duplicate backtest id")
+                    groups[metrics] += 1
+                    by_demand[did].add(metrics)
+                    backtests.add(backtest)
+                except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                    errors.append({"unverified_backtest": aid, "reason": str(exc)})
             if previous is not None and identity not in seen:
                 durations.append(seconds(stamp, previous))
             seen.add(identity)
@@ -120,6 +181,10 @@ def audit(day, runs, demands=()):
     report = {"day": day.isoformat(), "runs": rows, "gate_count": len(gates),
               "median_gate_seconds": median(gates) if gates else None,
               "max_gate_seconds": max(gates) if gates else None, "errors": errors}
+    if verify_backtests:
+        report["backtests"] = {"verified": len(backtests), "decisions_checked": 7 * len(backtests),
+                               "performance_groups": len(groups), "largest_group": max(groups.values(), default=0),
+                               "groups_by_demand": {did: len(values) for did, values in by_demand.items()}}
     if not gates:
         errors.append("no_gate_seconds")
     elif report["median_gate_seconds"] > MEDIAN_LIMIT_SECONDS:
@@ -132,11 +197,13 @@ def audit(day, runs, demands=()):
 def main(argv=None, root=Path("/data/research-orchestrator")):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("day", type=date.fromisoformat)
+    parser.add_argument("--verify-backtests", action="store_true")
     args = parser.parse_args(argv)
     with (root / "research_runs.json").open() as handle:
         runs = json.load(handle)
     path = root / "research_demands.json"
-    report = audit(args.day, runs, json.loads(path.read_text()) if path.exists() else ())
+    report = audit(args.day, runs, json.loads(path.read_text()) if path.exists() else (),
+                   verify_backtests=args.verify_backtests)
     print(json.dumps(report, sort_keys=True, indent=2))
     return int(bool(report["errors"]))
 
