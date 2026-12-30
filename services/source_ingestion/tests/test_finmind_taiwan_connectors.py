@@ -755,3 +755,57 @@ def test_r23_branch_detail_row_with_two_dates_is_refused() -> None:
     with pytest.raises(SourceEvidenceError, match="also states dates"):
         adapter.branch_detail_records_from_payload([row])
     assert adapter.branch_detail_records_from_payload([{**row, "mdate": "2026-12-24"}])
+
+
+def _broker_job(request: dict, job: dict):
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    return execute_provider_owned_adapter(
+        connector=adapter.connector(),
+        fetch={**adapter.fetch_config(), "request": {"symbols": ["2330"], **request}},
+        trace_id="trace-r23",
+        job_parameters=job,
+    )
+
+
+@pytest.mark.parametrize("request_dates, job", [
+    ({"date": "2026-12-24"}, {"run_date": "2026-12-25"}),
+    ({"trade_date": "2026-12-24"}, {"run_date": "2026-12-25"}),
+    ({"date": "2026-12-25", "trade_date": "2026-12-24"}, {"run_date": "2026-12-24"}),
+    ({"run_date": "2026-12-23"}, {"run_date": "2026-12-24"}),  # the merge would hide this one
+    ({"date": "2026-12-23"}, {"date": "2026-12-24"}),
+    ({}, {"trade_date": "2026-12-24", "run_date": "2026-12-23"}),
+    ({"date": "not-a-date"}, {"run_date": "2026-12-24"}),
+])
+def test_r23_broker_conflicting_request_dates_make_no_request(
+    monkeypatch: pytest.MonkeyPatch, request_dates: dict, job: dict,
+) -> None:
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": "2026-12-24"} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    replay = {"symbol": "2330", "payload": {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}}
+    with patch(_BROKER_TOKEN_PATH) as opened:
+        for extra in ({}, replay):  # live fetch and replayed payload
+            with pytest.raises(SourceEvidenceError, match="request date"):
+                _broker_job({**request_dates, **extra}, job)
+    opened.assert_not_called()
+
+
+@pytest.mark.parametrize("request_dates, job", [
+    ({"date": "2026-12-24", "trade_date": "2026-12-24"}, {"run_date": "2026-12-24"}),
+    ({"trade_date": "2026-12-24"}, {}),
+    ({"date": "2026-12-24", "run_date": ""}, {}),
+    ({}, {"run_date": "2026-12-24"}),
+])
+def test_r23_broker_agreeing_or_single_request_date_fetches_once(
+    monkeypatch: pytest.MonkeyPatch, request_dates: dict, job: dict,
+) -> None:
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": "2026-12-24"} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    payload = {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}
+    with patch(_BROKER_TOKEN_PATH, side_effect=lambda *a, **k: _mock_http_response(payload)) as opened:
+        records = _broker_job(request_dates, job)
+    assert opened.call_count == 1
+    assert records and {r.source_id.split(":")[2] for r in records} == {"2026-12-24"}
