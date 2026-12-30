@@ -20,44 +20,9 @@
   ],
   "manifest_sync_required": true
  },
- "r55": {
-  "note": "r55 is verbatim under r55 in this blob (git cat-file -p <blob>).",
+ "rounds_48_55": {
+  "note": "r55 is verbatim under r55 in this blob (git cat-file -p <blob>), and r48-r54 are referenced there by blob.",
   "blob": "e8190a06ca03a7a50bd09ac5801ead131fa66120",
-  "manifest_sync_required": true
- },
- "r54": {
-  "note": "r54 is verbatim under r54 in this blob (git cat-file -p <blob>).",
-  "blob": "62f6bc18f86d5397336f4d8fb4db6ed7fcd5d7ca",
-  "manifest_sync_required": true
- },
- "r53": {
-  "note": "r53 is verbatim under r53 in this blob (git cat-file -p <blob>).",
-  "blob": "6ab676bf8a9bde583ca415acee0793aa06648042",
-  "manifest_sync_required": true
- },
- "r52": {
-  "note": "r52 is verbatim under r52 in this blob (git cat-file -p <blob>); r52.limits[0] is superseded by r53.supersedes.",
-  "blob": "adea98624f7174653493eac259d429d07561d338",
-  "manifest_sync_required": true
- },
- "r51": {
-  "note": "r51 is verbatim under r51 in this blob (git cat-file -p <blob>); r51.persisted_state stands.",
-  "blob": "ec2a5f609b9feeab478e7aab4a866ee34395691c",
-  "manifest_sync_required": true
- },
- "r50": {
-  "note": "r50 is verbatim under r50 in this blob (git cat-file -p <blob>).",
-  "blob": "9cf65562a8bb9b9ee5b9afe41b47bf4bc9265259",
-  "manifest_sync_required": true
- },
- "r49": {
-  "note": "r49 is verbatim under r49 in this blob (git cat-file -p <blob>).",
-  "blob": "7caaaaaa655b6352748e4461d6870fe6eb16539c",
-  "manifest_sync_required": true
- },
- "r48": {
-  "note": "r48 is verbatim under r48 in this blob (git cat-file -p <blob>).",
-  "blob": "ebd490c3dc3ca43ba4c660651dfa7fb308348a47",
   "manifest_sync_required": true
  },
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
