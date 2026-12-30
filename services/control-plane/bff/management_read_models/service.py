@@ -2863,14 +2863,18 @@ def _pulse_paused_book_is_proven(
     # That later time counts only beside the collected_at and last_event_at Telemetry writes
     # together, and only when it is not past the read clock. A summary with neither of
     # those two can still be dated by its heartbeat, which Telemetry clears on a new
-    # binding, if it falls between the binding start and the read clock.
+    # binding, if it falls between the binding start and the read clock. Telemetry repeats
+    # a stale heartbeat as staleness.last_known_at, so a stale summary has to agree there.
     clock = max(_parse_time(ctx.get("snapshot_at")), collected_at)
     latest_at = _parse_time(raw.get("_binding_latest_event_at"))
     paired = _parse_time(raw.get("collected_at")) == _parse_time(raw.get("last_event_at")) != unknown
     source_until = max(collected_at, latest_at) if paired and latest_at <= clock else collected_at
     if not (raw.get("collected_at") or raw.get("last_event_at")):
         beat_at = _parse_time(raw.get("last_heartbeat_at"))
-        if _parse_time(binding.get("activated_at") or binding.get("created_at")) <= beat_at <= clock:
+        stale = raw.get("staleness")
+        agreed = "staleness" not in raw or (
+            isinstance(stale, dict) and _parse_time(stale.get("last_known_at")) == beat_at)
+        if agreed and _parse_time(binding.get("activated_at") or binding.get("created_at")) <= beat_at <= clock:
             source_until = beat_at
     if booked_at == unknown or booked_at > clock or max(booked_at, _parse_time(ctx.get("pnl_at"))) > source_until:
         return False

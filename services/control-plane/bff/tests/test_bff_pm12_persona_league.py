@@ -3680,6 +3680,47 @@ def test_close_pause_heartbeat_proves_no_more_than_its_own_time(change):
     _close_assert_uncovered(_close_heartbeat_only(change))
 
 
+_BEAT_47 = "2026-12-29T05:30:47Z"
+
+
+def _close_beat_and_known(beat, known):
+    def apply(summary):
+        summary["last_heartbeat_at"] = beat
+        summary["staleness"]["last_known_at"] = known
+        if known is None:
+            del summary["staleness"]["last_known_at"]
+    return apply
+
+
+@pytest.mark.parametrize("beat,known", [
+    (_HEARTBEATS[0], None), (_BEAT_47, _HEARTBEATS[0]), (_HEARTBEATS[0], _BEAT_47),
+    (_HEARTBEATS[0], "2026-12-29T06:13:01Z"), (_HEARTBEATS[0], "not-a-time"), ("not-a-time", "not-a-time"),
+    ("2027-03-01T00:00:00Z", "2027-03-01T00:00:00Z"), ("2026-12-29T05:29:59Z", "2026-12-29T05:29:59Z"),
+], ids=["no_known", "later_beat", "later_known", "future_known", "bad_known", "bad_both", "future_both",
+        "before_binding"])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+def test_close_pause_stale_heartbeat_needs_an_agreeing_last_known_time(start, beat, known):
+    _close_assert_uncovered(_close_heartbeat_only(_close_beat_and_known(beat, known), **{start: _HEARTBEATS[0]}))
+
+
+@pytest.mark.parametrize("dated", [_close_book_dated, _close_valuation_dated], ids=["book", "valuation"])
+def test_close_pause_contradicting_heartbeat_cannot_extend_the_source_time(dated):
+    def apply(summary):
+        dated(_BEAT_47)(summary)
+        summary["last_heartbeat_at"] = _BEAT_47
+
+    _close_assert_uncovered(_close_heartbeat_only(apply))
+
+
+@pytest.mark.parametrize("change", [
+    _close_beat_and_known(_HEARTBEATS[0], "2026-12-29T05:30:00+00:00"),
+    lambda summary: summary.pop("staleness"),
+], ids=["same_instant", "fresh_without_staleness"])
+def test_close_pause_sums_a_book_dated_by_an_uncontradicted_heartbeat(change):
+    total = _close_heartbeat_only(change, activated_at=_HEARTBEATS[0])["total_pnl"]
+    assert total == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
 def test_close_pause_sums_a_valuation_delivered_before_an_older_heartbeat():
     store = _ClosePauseStore()
     _close_projected_events(_HEARTBEATS[0], _close_later_valuation("2026-12-29T05:30:01Z"))(store)
