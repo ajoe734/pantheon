@@ -380,6 +380,42 @@ def _claims_equal(record, keys, expected):
                for key in keys if record.get(key) is not None)
 
 
+def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids):
+    """raw with only the currency evidence attributable to this paper book.
+
+    A record may inherit the summary's identity by omitting a claim, but every
+    claim it supplies must be this book's. A held mark must name its binding, as
+    the telemetry writer always does; quote refs carry none.
+    """
+    def mine(record):
+        if not isinstance(record, dict):
+            return False
+        for keys, owned in ((("tenant_id",), {tenant}), (("runtime_id",), {runtime}),
+                            (("binding_id", "runtime_binding_id"), bindings),
+                            (("capital_pool_id", "paper_account_id"), account_ids)):
+            for key in keys:
+                value = record.get(key)
+                if value not in (None, "") and not (isinstance(value, str) and value in owned):
+                    return False
+        return _stage_claims(record) in (set(), {"paper"})
+
+    def own(records):
+        return [r for r in records or [] if mine(r)]
+
+    scoped = {**raw,
+              "_marks_by_symbol": {s: m for s, m in (raw.get("_marks_by_symbol") or {}).items()
+                                   if mine(m) and m.get("binding_id") in bindings},
+              "mark_refs": own(raw.get("mark_refs")),
+              "quarter_equity_observations": [{**o, "mark_refs": own(o.get("mark_refs"))}
+                                              for o in own(raw.get("quarter_equity_observations"))]}
+    for key in ("ledgers", "constituent_ledgers", "member_virtual_books"):
+        scoped[key] = own(raw.get(key))
+    for key in ("metrics", "account_facts", "last_fill"):
+        if not mine(raw.get(key)):
+            scoped.pop(key, None)
+    return scoped
+
+
 def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     """Independently prove a flat paper cash book from raw ledger evidence.
 
@@ -616,6 +652,10 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
             return None
         values.append((start, capital, equity, pnl, method))
     if any(value != values[0] for value in values[1:]):
+        return None
+    # Claims above can contradict the currency; only this book's evidence can prove it.
+    evidence = _book_currency_evidence(raw, runtime, tenant, obs_allowed, account_ids)
+    if ledger_currency(evidence, binding_id) != (currency, False):
         return None
 
     _, capital, equity, pnl, _ = values[0]

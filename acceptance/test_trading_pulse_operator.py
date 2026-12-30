@@ -2452,6 +2452,22 @@ def _currency_only_from_earlier_sample(raw, obs, *, drop=(), **patch):
         raw["quarter_equity_observations"][-1].pop(key)
 
 
+def _currency_only_from(raw, *, mark=None, ref=None):
+    """Qinghe's own facts name no currency; only an added quote does."""
+    raw.pop("_currency_by_symbol")
+    raw["last_fill"].pop("currency")
+    book = {"binding_id": raw["binding_id"], "quote_currency": "TWD"}
+    if mark is not None:
+        raw["_marks_by_symbol"] = {"2330.TWSE": {k: v for k, v in {**book, **mark}.items() if v is not None}}
+    if ref is not None:
+        raw["mark_refs"] = [{"quote_currency": "TWD", **ref}]
+
+
+def _outside_book_lineage(raw, obs):
+    raw["paper_account_lineage_binding_ids"].append("unbooked")
+    _currency_only_from_earlier_sample(raw, obs, binding_id="unbooked")
+
+
 _HELD = {"2330.TWSE": {"net_delta_units": 10, "instruments": [
     {"kind": "cash_share", "quantity": 10, "multiplier": 1, "currency": "TWD"}]}}
 
@@ -2496,6 +2512,13 @@ PAUSED_SOURCE_MUTATIONS = {
         r, o, drop=("runtime_id",)),
     "currency_from_unbound_obs": lambda b, r, o: _currency_only_from_earlier_sample(
         r, o, drop=("binding_id",)),
+    "currency_from_foreign_binding_ref": lambda b, r, o: _currency_only_from(r, ref={"binding_id": "foreign"}),
+    "currency_from_foreign_tenant_mark": lambda b, r, o: _currency_only_from(r, mark={"tenant_id": "foreign"}),
+    "currency_from_foreign_runtime_mark": lambda b, r, o: _currency_only_from(r, mark={"runtime_id": "foreign"}),
+    "currency_from_unbound_mark": lambda b, r, o: _currency_only_from(r, mark={"binding_id": None}),
+    "currency_from_unbooked_binding_obs": lambda b, r, o: _outside_book_lineage(r, o),
+    "currency_from_foreign_pool_obs": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, capital_pool_id="pool-other"),
     "held_underlying_beside_flat_book": lambda b, r, o: r.update(positions_by_underlying=copy.deepcopy(_HELD)),
     "positions_status_unavailable": lambda b, r, o: r.update(
         positions_status="unavailable", positions_unavailable_reason="ledger_book_superseded"),
@@ -2556,6 +2579,22 @@ def test_formal_witness_accepts_product_two_member_subtotal(mutation, scalar):
 def test_formal_witness_takes_currency_from_an_authorized_earlier_sample():
     people, bindings, raws = paused_three_row_world()
     _currency_only_from_earlier_sample(*_qinghe(bindings, raws)[1:])
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("quote", [
+    {"mark": {}}, {"ref": {}}, {"ref": {"binding_id": "current"}},
+])
+def test_formal_witness_takes_currency_from_an_authorized_quote(quote):
+    people, bindings, raws = paused_three_row_world()
+    _, raw, _ = _qinghe(bindings, raws)
+    if quote.get("ref"):
+        quote = {"ref": {"binding_id": raw["binding_id"]}}
+    _currency_only_from(raw, **quote)
     world = _build_bff_pulse_world(people, bindings, raws)
     group, = world["pulse"]["summary"]["pnl_groups"]
     assert group["covered_runtime_count"] == 3

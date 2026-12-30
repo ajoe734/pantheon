@@ -1454,6 +1454,24 @@ def test_browser_witness_recomputes_two_member_cohort_on_mutated_source(tmp_path
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
 
 
+@pytest.mark.parametrize("evidence", ["earlier_sample", "held_mark", "quote_ref"])
+def test_browser_witness_takes_currency_from_authorized_evidence(tmp_path, evidence):
+    from acceptance import test_trading_pulse_operator as formal
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    _, raw, obs = formal._qinghe(bindings, raws)
+    if evidence == "earlier_sample":
+        formal._currency_only_from_earlier_sample(raw, obs)
+    else:
+        formal._currency_only_from(raw, **({"mark": {}} if evidence == "held_mark" else {"ref": {}}))
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == 3
+    assert group["value"] == pytest.approx(17978.110563, abs=1e-6)
+
+
 @pytest.mark.parametrize("case", ["future_cash_time", "invalid_cash_time", "degraded_refusal"])
 def test_browser_witness_excludes_unproven_cash_time_and_degraded_book(tmp_path, case):
     people, bindings, raws = paused_three_row_world()
