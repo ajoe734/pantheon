@@ -570,6 +570,58 @@ def _git_ref_exists(repo_root: Path, ref: str) -> bool:
     return proc.returncode == 0
 
 
+def _resolve_direct_branch_ref(repo_root: Path, ref: str) -> str | None:
+    """Resolve a direct (non-symbolic) commit ref to its lowercase hex SHA."""
+    sym = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", ref],
+        cwd=repo_root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if sym.returncode != 1:
+        return None
+    direct = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", ref],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    commit = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if direct.returncode != 0 or commit.returncode != 0:
+        return None
+    sha = (direct.stdout or "").strip().lower()
+    commit_sha = (commit.stdout or "").strip().lower()
+    if sha != commit_sha or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        return None
+    return sha
+
+
+def _resolve_trusted_remote_branch_ref(
+    repo_root: Path, branch: str, base_sha: str,
+) -> str | None:
+    """Resolve refs/remotes/origin/<branch> only if direct and related to base_sha."""
+    remote_ref = f"refs/remotes/origin/{branch}"
+    remote_sha = _resolve_direct_branch_ref(repo_root, remote_ref)
+    if remote_sha is None:
+        return None
+    related = subprocess.run(
+        ["git", "merge-base", remote_sha, base_sha],
+        cwd=repo_root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return remote_sha if related.returncode == 0 else None
+
+
 def _fetch_worker_base_ref(
     repo_root: Path,
     base_ref: str,
@@ -781,11 +833,11 @@ def _create_worker_worktree(
             return False, f"Worker worktree path already exists and is not empty: {path}", None
 
     remote_ref = f"refs/remotes/origin/{branch}"
-    if _git_ref_exists(repo_root, f"refs/heads/{branch}"):
+    if _resolve_direct_branch_ref(repo_root, f"refs/heads/{branch}"):
         command = ["git", "worktree", "add", str(path), branch]
         origin = "existing_local_branch"
-    elif _git_ref_exists(repo_root, remote_ref):
-        command = ["git", "worktree", "add", "-b", branch, str(path), f"origin/{branch}"]
+    elif _resolve_trusted_remote_branch_ref(repo_root, branch, base_sha):
+        command = ["git", "worktree", "add", "-b", branch, str(path), remote_ref]
         origin = "existing_remote_branch"
     else:
         command = ["git", "worktree", "add", "-b", branch, str(path), base_sha]
@@ -808,43 +860,149 @@ _REUSABLE_DIRTY_PREFIXES = (
     ".orchestrator/reviews/",
 )
 
+_UNMERGED_PORCELAIN_STATUSES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+
+
+def _is_reusable_scratch_path(path: str) -> bool:
+    if not path or path.startswith("/") or "\\" in path or ".." in path.split("/"):
+        return False
+    return path.startswith(_REUSABLE_DIRTY_PREFIXES)
+
+
+def _parse_porcelain_z(raw_stdout: str | bytes) -> list[dict[str, str]]:
+    """Parse ``git status --porcelain=v1 -z`` preserving both rename/copy paths."""
+    text = os.fsdecode(raw_stdout) if isinstance(raw_stdout, (bytes, bytearray)) else raw_stdout
+    parts = text.split("\0")
+    entries: list[dict[str, str]] = []
+    index = 0
+    while index < len(parts):
+        raw = parts[index]
+        index += 1
+        if not raw:
+            continue
+        if len(raw) < 4 or raw[2] != " ":
+            raise RuntimeError("malformed_porcelain_z_record")
+        status = raw[:2]
+        path = raw[3:]
+        if not path:
+            raise RuntimeError("malformed_porcelain_z_path")
+        entry: dict[str, str] = {"status": status, "path": path}
+        if status[0] in {"R", "C"} or status[1] in {"R", "C"}:
+            if index >= len(parts) or not parts[index]:
+                raise RuntimeError("malformed_porcelain_z_rename_source")
+            entry["orig_path"] = parts[index]
+            index += 1
+        entries.append(entry)
+    return entries
+
+
+def _git_porcelain_z_entries(worktree_path: Path) -> list[dict[str, str]]:
+    """Read machine-readable NUL-delimited status entries; raise on git failure."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_LITERAL_PATHSPECS="1")
+    proc = subprocess.run(
+        [
+            "git", "status", "--porcelain=v1", "-z",
+            "--untracked-files=all", "--ignore-submodules=none",
+        ],
+        cwd=worktree_path,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (os.fsdecode(proc.stderr).strip() or "no diagnostic").splitlines()[0][:240]
+        raise RuntimeError(f"index_git_status_failed ({proc.returncode}): {detail}")
+    return _parse_porcelain_z(proc.stdout)
+
+
+def _classify_worktree_entries(entries: Sequence[Mapping[str, str]]) -> tuple[str, list[str]]:
+    """Classify structured porcelain-v1 entries, checking both ends of renames/copies."""
+    if not entries:
+        return "clean", []
+    involved: list[str] = []
+    for entry in entries:
+        status = str(entry.get("status") or "")
+        if "U" in status or status in _UNMERGED_PORCELAIN_STATUSES:
+            return "real", []
+        path = entry.get("path")
+        if not isinstance(path, str) or not _is_reusable_scratch_path(path):
+            return "real", []
+        involved.append(path)
+        if "orig_path" in entry:
+            orig_path = entry.get("orig_path")
+            if not isinstance(orig_path, str) or not _is_reusable_scratch_path(orig_path):
+                return "real", []
+            involved.append(orig_path)
+    return "scratch_only", sorted(set(involved))
+
+
+def _classify_worktree_path_dirt(worktree_path: Path) -> tuple[str, list[str]]:
+    """Classify dirtiness directly from a worktree using porcelain-v1 -z."""
+    return _classify_worktree_entries(_git_porcelain_z_entries(worktree_path))
+
 
 def _classify_worktree_dirt(porcelain_status: str) -> tuple[str, list[str]]:
-    """Classify reused-worktree dirtiness from `git status --porcelain` output.
+    """Classify reused-worktree dirtiness from ``git status --porcelain`` output.
 
     Returns (classification, paths):
       'clean'        - no tracked/staged changes; paths is []
-      'scratch_only' - every change is orchestrator-managed scratch
-                       (see _REUSABLE_DIRTY_PREFIXES); paths lists them
+      'scratch_only' - every change (including both ends of renames/copies) is
+                       orchestrator-managed scratch (see _REUSABLE_DIRTY_PREFIXES)
       'real'         - at least one change outside scratch -> must block dispatch
     """
+    if "\0" in porcelain_status:
+        try:
+            return _classify_worktree_entries(_parse_porcelain_z(porcelain_status))
+        except RuntimeError:
+            return "real", []
     lines = [ln for ln in porcelain_status.splitlines() if ln.strip()]
     if not lines:
         return "clean", []
     paths: list[str] = []
     for ln in lines:
+        status = ln[:2] if len(ln) >= 2 else ""
+        if "U" in status or status in _UNMERGED_PORCELAIN_STATUSES:
+            return "real", []
         body = ln[3:] if len(ln) > 3 else ln.strip()
-        # rename/copy lines render as "old -> new"; the new path is what exists.
-        path = body.split(" -> ")[-1].strip().strip('"')
-        if path:
+        # Rename/copy lines render as "old -> new"; both sides must stay inside scratch.
+        if (status and (status[0] in {"R", "C"} or status[1] in {"R", "C"})) or " -> " in body:
+            sides = body.split(" -> ")
+            if len(sides) != 2:
+                return "real", []
+            for raw_side in sides:
+                side = raw_side.strip().strip('"')
+                if not _is_reusable_scratch_path(side):
+                    return "real", []
+                paths.append(side)
+        else:
+            path = body.strip().strip('"')
+            if not _is_reusable_scratch_path(path):
+                return "real", []
             paths.append(path)
-    if any(not p.startswith(_REUSABLE_DIRTY_PREFIXES) for p in paths):
-        return "real", []
-    return "scratch_only", paths
+    return "scratch_only", sorted(set(paths))
 
 
 def _restore_reusable_scratch(worktree_path: Path, paths: list[str]) -> None:
     """Restore orchestrator scratch paths to HEAD and drop untracked scratch."""
-    if paths:
-        subprocess.run(
-            ["git", "checkout", "-q", "HEAD", "--", *sorted(set(paths))],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    for path in paths:
+        if not _is_reusable_scratch_path(path):
+            raise RuntimeError(f"unsafe_scratch_path: {path}")
     subprocess.run(
-        ["git", "clean", "-fq", "--", *_REUSABLE_DIRTY_PREFIXES],
+        ["git", "reset", "-q", "HEAD", "--", *_REUSABLE_DIRTY_PREFIXES],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    subprocess.run(
+        ["git", "checkout", "-q", "HEAD", "--", *_REUSABLE_DIRTY_PREFIXES],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    subprocess.run(
+        ["git", "clean", "-fdq", "--", *_REUSABLE_DIRTY_PREFIXES],
         cwd=worktree_path,
         capture_output=True,
         text=True,
@@ -1076,6 +1234,62 @@ def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[i
     return [_take_write_lease(path, guards, prefix="index_lock") for path in (lock, index)]
 
 
+def _review_competing_writer_refusal(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    *,
+    task_id: str,
+    worktree: Path,
+    queue_event_id: str | None,
+) -> str | None:
+    """Refuse review repair (locked or unlocked) if any competing writer touches task/path."""
+    if _conflicting_lease_refusal(state, task_id=task_id, worktree_path=worktree):
+        return "index_lock_conflicting_lease"
+    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
+    lease = leases.get(task_id)
+    lease_map = lease if isinstance(lease, Mapping) else {}
+    events = (state.get("queue") or {}).get("events") or {}
+    event = events.get(queue_event_id) if isinstance(events, Mapping) and queue_event_id else None
+    active_statuses = set(ready_dispatch_settings(config).get("active_worker_statuses", []))
+    active_statuses.update({"started", "running", "waiting_approval", "suspended_approval",
+                            "retry_backoff", "stalled"})
+
+    def active(record: Any) -> bool:
+        if not isinstance(record, Mapping):
+            return False
+        expiry = record.get("lease_expires_at")
+        expires = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
+        return bool(
+            record.get("status") in active_statuses
+            or _record_has_live_pid(record)
+            or (expiry and (not expires or expires >= datetime.now(timezone.utc)))
+        )
+
+    touching_events, touching_workers = _activity_touching(state, task_id, worktree)
+    last_id = str(lease_map.get("last_queue_event_id") or "")
+    last_event = events.get(last_id) if isinstance(events, Mapping) and last_id else None
+    if (
+        active(lease_map) or active(event)
+        or any(_paths_overlap(worktree, path) for path in active_worker_workspace_roots(config, state))
+        or any(
+            active(worker) or str(worker.get("status") or "") not in _QUIESCENT_WORKER_STATUSES
+            for worker in touching_workers
+        )
+        or any(
+            active(record) or _layer(record).get("status") not in _AT_REST_DELIVERY_STATUSES
+            for key, record in touching_events.items()
+            if key != queue_event_id
+        )
+        or (
+            bool(last_id) and last_id != queue_event_id
+            and isinstance(last_event, Mapping)
+            and (active(last_event) or _layer(last_event).get("status") not in _AT_REST_DELIVERY_STATUSES)
+        )
+    ):
+        return "index_lock_active_lease"
+    return None
+
+
 def _review_index_authority(
     config: dict[str, Any], state: dict[str, Any], request: DeliveryRequest, *,
     task_id: str, repository_id: str, source_root: Path, branch: str, worktree: Path,
@@ -1135,57 +1349,10 @@ def _review_index_authority(
         or (prior_agent != supervisor.canonical_agent_name(config, task["owner"]) and not reviewer_retry)
     ):
         raise RuntimeError("index_lock_lease_mismatch")
-    if (
-        _lease_is_occupied(lease)
-        or any(
-            key != task_id and isinstance(other, Mapping) and (
-                task_id in _named_task_ids(other)
-                or (
-                    isinstance(other.get("path"), str) and other["path"]
-                    and _paths_overlap(worktree, Path(other["path"]))
-                )
-            )
-            for key, other in leases.items()
-        )
+    if writer_refusal := _review_competing_writer_refusal(
+        config, state, task_id=task_id, worktree=worktree, queue_event_id=queue_event_id,
     ):
-        raise RuntimeError("index_lock_conflicting_lease")
-
-    active_statuses = set(ready_dispatch_settings(config).get("active_worker_statuses", []))
-    active_statuses.update({"started", "running", "waiting_approval", "suspended_approval",
-                            "retry_backoff", "stalled"})
-
-    def active(record: Mapping[str, Any]) -> bool:
-        expiry = record.get("lease_expires_at")
-        expires = _parse_iso_utc(expiry)
-        return bool(
-            record.get("status") in active_statuses
-            or pid_is_alive(record.get("pid"))
-            or (expiry and (not expires or expires >= datetime.now(timezone.utc)))
-        )
-
-    if (
-        active(lease) or active(event)
-        or any(_paths_overlap(worktree, path) for path in active_worker_workspace_roots(config, state))
-        or any(
-            active(worker) for worker in state["workers"].values()
-            if isinstance(worker, Mapping) and (
-                task_id in _named_task_ids(*_record_layers(worker))
-                or any(
-                    isinstance(layer.get("workspace_path"), str) and layer["workspace_path"]
-                    and _paths_overlap(worktree, Path(layer["workspace_path"]))
-                    for layer in _record_layers(worker)
-                )
-            )
-        )
-        or any(
-            active(record) for key, record in events.items()
-            if key != queue_event_id and isinstance(record, Mapping) and (
-                key == lease["last_queue_event_id"]
-                or task_id in _delivery_task_ids(record)
-            )
-        )
-    ):
-        raise RuntimeError("index_lock_active_lease")
+        raise RuntimeError(writer_refusal)
     return json.dumps([digest, lease, task_generation(task), task["reviewer"], queue_event_id], sort_keys=True)
 
 
@@ -1229,10 +1396,13 @@ def _restore_reused_index_split(
     worktree_path: Path, paths: list[str], *, index: Path, head: str,
     authorize: Callable[[str], str] | None, archive_root: Path | None,
     lock_id: tuple[int, ...] | None, index_id: tuple[int, ...],
+    check_unlocked_split: Callable[[], None] | None = None,
 ) -> str:
     """Build a candidate privately. Keep the existing Git lock through publication."""
     lock = index.with_name("index.lock")
     if not lock_id:
+        if check_unlocked_split is not None:
+            check_unlocked_split()
         _index_git(worktree_path, "restore", "--staged", "--source=" + head, "--", *paths)
         return "index_restored"
     if not authorize or not archive_root:
@@ -1458,6 +1628,7 @@ def _refresh_reused_worker_worktree(
     branch: str | None = None,
     authorize_index_lock: Callable[[str], str] | None = None,
     archive_root: Path | None = None,
+    check_unlocked_split: Callable[[], None] | None = None,
 ) -> tuple[bool, str]:
     """Fast-forward a reused worker worktree to the cycle's pinned base SHA.
 
@@ -1494,9 +1665,7 @@ def _refresh_reused_worker_worktree(
                 raise RuntimeError("index_lock_unsafe_base_relation")
 
         def status() -> tuple[str, list[str]]:
-            return _classify_worktree_dirt(_index_git(
-                worktree_path, "status", "--porcelain", "--untracked-files=all",
-            ))
+            return _classify_worktree_path_dirt(worktree_path)
 
         classification, scratch_paths = status()
         if lock_id and classification != "real":
@@ -1512,6 +1681,7 @@ def _refresh_reused_worker_worktree(
             index_restored = _restore_reused_index_split(
                 worktree_path, paths, index=index, head=head, authorize=authorize_index_lock,
                 archive_root=archive_root, lock_id=lock_id, index_id=index_id,
+                check_unlocked_split=check_unlocked_split,
             )
             classification, scratch_paths = status()
             if lock_id:
@@ -1632,6 +1802,7 @@ def _engineering_resume_refusal(
     worktree_path: Path,
     source_root: Path,
     base_ref: str,
+    queue_event_id: str | None = None,
 ) -> str | None:
     """Return why a blocked-then-rescoped task may not keep its dirty worktree.
 
@@ -1650,14 +1821,27 @@ def _engineering_resume_refusal(
     if refusal:
         return refusal
     lease = state["worker_worktrees"]["leases"][task_id]
-
-    record = ((state.get("queue") or {}).get("events") or {}).get(
-        str(lease.get("last_queue_event_id") or "")
-    )
+    events = (state.get("queue") or {}).get("events") or {}
+    leased_event_id = str(lease.get("last_queue_event_id") or "")
+    record = events.get(leased_event_id)
+    generation = task_generation(task)
+    if (
+        leased_event_id
+        and queue_event_id
+        and leased_event_id == queue_event_id
+        and isinstance(record, Mapping)
+        and _is_verified_prelaunch_retry(
+            config, state, leased_event_id, record, lease,
+            queue_event_id=queue_event_id, actor=actor, task_id=task_id,
+            generation=generation, require_prior_exit=False,
+        )
+    ):
+        prior_id = _layer(lease.get("prelaunch_admission")).get("prior_event_id")
+        if isinstance(prior_id, str) and prior_id:
+            record = events.get(prior_id)
     intent = _delivery_intent(record)
     if intent is None:
         return "lease.last_queue_event_id"
-    generation = task_generation(task)
     leased = intent.get("task_generation")
     if type(leased) is not int or not 0 < leased < generation:
         return "queue.task_generation"
@@ -1743,7 +1927,7 @@ def _lease_is_occupied(lease: Mapping[str, Any]) -> bool:
         return True
     if lease.get("status", "released") != "released":
         return True
-    if pid_is_alive(lease.get("pid")):
+    if _record_has_live_pid(lease):
         return True
     expiry = lease.get("lease_expires_at")
     if expiry not in (None, ""):
@@ -1813,6 +1997,8 @@ def _owner_lease_refusal(
         return "lease" if required or lease is not None else None
     if not isinstance(lease.get("wip_resume") or {}, Mapping):
         return "lease.wip_resume"
+    if not isinstance(lease.get("prelaunch_admission") or {}, Mapping):
+        return "lease.prelaunch_admission"
 
     def differs(field: str, matches: Callable[[str], bool], optional: bool = False) -> bool:
         value = str(lease.get(field) or "")
@@ -1859,16 +2045,19 @@ _EXITED_WORKER_STATUSES = frozenset(
 )
 
 
-# Any of these on a queue record shows that a run may once have held it.
 # Any of these shows that a delivery was leased, even if no run is named.
 _LEASE_TRACES = ("lease_acquired_at", "lease_expires_at", "lease_released_at")
 
 
-_LAUNCH_TRACES = (
+# Any of these on a queue record shows that a run may once have held it.
+# ``processed_at`` is separated because schedule_queue_event_retry writes it on
+# pre-launch transient failures before any worker or lease exists.
+_HARD_LAUNCH_TRACES = (
     "run_id", "lease_owner", "lease_acquired_at", "lease_expires_at", "lease_released_at",
-    "processed_at", "requeued_at", "requeue_reason", "retry_parent_run_id",
-    "approval_parent_run_id",
+    "requeued_at", "requeue_reason", "retry_parent_run_id", "approval_parent_run_id",
+    "skip_reason", "active_run_id",
 )
+_LAUNCH_TRACES = (*_HARD_LAUNCH_TRACES, "processed_at")
 
 
 # Statuses that show nobody is writing now. Anything else, known or not, is
@@ -1956,12 +2145,183 @@ def _lease_released(record: Mapping[str, Any]) -> bool:
     return started is not None and started <= released
 
 
+def _has_hard_launch_trace(record: Mapping[str, Any]) -> bool:
+    return any(record.get(key) not in (None, "") for key in _HARD_LAUNCH_TRACES)
+
+
 def _has_launch_trace(record: Mapping[str, Any]) -> bool:
     return any(record.get(key) not in (None, "") for key in _LAUNCH_TRACES)
 
 
 def _has_lease_trace(record: Mapping[str, Any]) -> bool:
     return any(record.get(key) not in (None, "") for key in _LEASE_TRACES)
+
+
+def _is_zoned_iso(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    parsed = _parse_iso_utc(value)
+    return parsed is not None and parsed.tzinfo is not None
+
+
+def _record_has_live_pid(record: Any) -> bool:
+    """True if any layer of a record carries a live or unverifiable pid/child_pid."""
+    for layer in _record_layers(record):
+        for key in ("pid", "child_pid"):
+            if pid_is_alive(layer.get(key)):
+                return True
+    return False
+
+
+def _event_has_workers(state: Mapping[str, Any], event_id: str) -> bool:
+    if not event_id:
+        return False
+    for worker in (state.get("workers") or {}).values():
+        if not isinstance(worker, Mapping):
+            continue
+        if any(str(layer.get("queue_event_id") or "") == event_id for layer in _record_layers(worker)):
+            return True
+    return False
+
+
+def _verify_prior_event_for_resume(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    prior_event_id: str,
+    lease: Mapping[str, Any],
+    *,
+    actor: str,
+    task_id: str,
+    generation: int,
+    require_exit: bool,
+) -> str | None:
+    """Verify the predecessor event preserved in prelaunch_admission."""
+    supervisor = _supervisor_module()
+    events = (state.get("queue") or {}).get("events") or {}
+    prior_rec = events.get(prior_event_id)
+    prior_intent = _delivery_intent(prior_rec)
+    if prior_intent is None:
+        return "lease.last_queue_event_id"
+    prior_gen = prior_intent.get("task_generation")
+    gen_ok = (prior_gen == generation) if require_exit else (
+        type(prior_gen) is int and 0 < prior_gen <= generation
+    )
+    if (
+        prior_intent.get("task_id") != task_id
+        or not gen_ok
+        or prior_intent.get("reason") not in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}
+        or supervisor.canonical_agent_name(config, str(prior_intent.get("target_agent") or "")) != actor
+    ):
+        return "queue.intent"
+    if _record_has_live_pid(prior_rec):
+        return "writer_live_pid"
+    named = _run_names(prior_rec, "lease_owner", "run_id") or set()
+    linked_workers = [
+        worker for run, worker in (state.get("workers") or {}).items()
+        if isinstance(worker, Mapping)
+        and (run in named or worker.get("queue_event_id") == prior_event_id)
+    ]
+    if any(
+        _delivery_contradicts(
+            config, lease, prior_event_id, prior_intent, worker,
+            record=prior_rec, owner=actor, max_generation=generation, expected_task_id=task_id,
+        )
+        for worker in linked_workers or [{}]
+    ):
+        return "writer_identity_conflict"
+    refusal, exited = _prior_run_state(config, state, prior_event_id, prior_rec, lease)
+    if refusal:
+        return refusal
+    if require_exit and not exited:
+        return "writer_exit_unproven"
+    if not exited and _has_launch_trace(prior_rec):
+        return "writer_exit_unproven"
+    return None
+
+
+def _is_verified_prelaunch_retry(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    event_id: str,
+    record: Mapping[str, Any],
+    lease: Mapping[str, Any],
+    *,
+    queue_event_id: str | None,
+    actor: str,
+    task_id: str,
+    generation: int,
+    require_prior_exit: bool,
+) -> bool:
+    """True only for an admitted, never-launched delivery retrying cleanly."""
+    same_event = bool(queue_event_id) and event_id == queue_event_id
+    if lease.get("last_queue_event_id") != event_id:
+        return False
+    admission = lease.get("prelaunch_admission")
+    if not isinstance(admission, Mapping):
+        return False
+    prior_attempt = admission.get("prior_attempt_count")
+    prior_retry = admission.get("prior_retry_count")
+    if (
+        admission.get("event_id") != event_id
+        or admission.get("task_generation") != generation
+        or type(prior_attempt) is not int or prior_attempt < 0
+        or type(prior_retry) is not int or prior_retry < 0
+    ):
+        return False
+    if (
+        _has_hard_launch_trace(record)
+        or _record_has_live_pid(record)
+        or record.get("pid") not in (None, "")
+        or _event_has_workers(state, event_id)
+    ):
+        return False
+    raw_attempt = record.get("attempt_count")
+    raw_retry = record.get("retry_count")
+    attempt_count = 0 if raw_attempt is None else raw_attempt
+    retry_count = 0 if raw_retry is None else raw_retry
+    if (
+        type(attempt_count) is not int or attempt_count < 0
+        or type(retry_count) is not int or retry_count < 0
+    ):
+        return False
+    delta_a = attempt_count - prior_attempt
+    delta_r = retry_count - prior_retry
+    status = record.get("status")
+    if status in {"queued", "pending"}:
+        if (
+            _has_launch_trace(record)
+            or delta_r != 0
+            or (delta_a not in {0, 1} if same_event else delta_a != 0)
+        ):
+            return False
+    elif status == "retry_backoff":
+        if not same_event:
+            return False
+        if not (
+            retry_count >= 1
+            and attempt_count >= retry_count
+            and (
+                (delta_a == 1 and delta_r == 1)
+                or (delta_a == 0 and delta_r == 0 and prior_retry >= 1)
+            )
+            and isinstance(record.get("error"), str)
+            and bool(record["error"].strip())
+            and _is_zoned_iso(record.get("processed_at"))
+            and _is_zoned_iso(record.get("next_retry_at"))
+            and _is_zoned_iso(record.get("last_attempt_at"))
+        ):
+            return False
+    else:
+        return False
+    prior_event_id = admission.get("prior_event_id")
+    if prior_event_id is None:
+        return not require_prior_exit
+    if not isinstance(prior_event_id, str) or not prior_event_id or prior_event_id == event_id:
+        return False
+    return _verify_prior_event_for_resume(
+        config, state, prior_event_id, lease,
+        actor=actor, task_id=task_id, generation=generation, require_exit=require_prior_exit,
+    ) is None
 
 
 def _exited_owner_resume_refusal(
@@ -1975,14 +2335,16 @@ def _exited_owner_resume_refusal(
     worktree_path: Path,
     source_root: Path,
     base_ref: str,
+    queue_event_id: str | None = None,
 ) -> str | None:
     """Return why the previous same-owner writer is not proven to have exited.
 
     The lease attributes the checkout; its queue event must belong to this
     assignment generation and show that it ended: a released (finalized)
     delivery, or only exited worker records. A delivery admitted here but
-    never launched is carried on the lease as ``wip_resume``. An expired
-    lease or a missing worker record alone proves nothing.
+    never launched (including a verified transient pre-launch retry_backoff)
+    must still prove its preserved predecessor event exited. An expired lease
+    or a missing worker record alone proves nothing.
     """
     supervisor = _supervisor_module()
     task_id = str(task.get("id") or "")
@@ -2000,9 +2362,10 @@ def _exited_owner_resume_refusal(
     intent = _delivery_intent(record)
     if intent is None:
         return "lease.last_queue_event_id"
+    generation = task_generation(task)
     if (
         intent.get("task_id") != task_id
-        or intent.get("task_generation") != task_generation(task)
+        or intent.get("task_generation") != generation
         or intent.get("reason") not in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}
         or supervisor.canonical_agent_name(config, str(intent.get("target_agent") or "")) != actor
     ):
@@ -2010,10 +2373,13 @@ def _exited_owner_resume_refusal(
     refusal, exited = _prior_run_state(config, state, event_id, record, lease)
     if refusal:
         return refusal
-    # Empty run fields prove nothing once a delivery was started and cleared.
     never_launched = (
-        not _has_launch_trace(record)
-        and (lease.get("wip_resume") or {}).get("event_id") == event_id
+        (lease.get("wip_resume") or {}).get("event_id") == event_id
+        and _is_verified_prelaunch_retry(
+            config, state, event_id, record, lease,
+            queue_event_id=queue_event_id, actor=actor, task_id=task_id,
+            generation=generation, require_prior_exit=True,
+        )
     )
     if not (exited or never_launched):
         return "writer_exit_unproven"
@@ -2025,6 +2391,8 @@ def _prior_run_state(
     record: Mapping[str, Any], lease: Mapping[str, Any],
 ) -> tuple[str | None, bool]:
     """(refusal, proven exited) for the run that held a delivery record."""
+    if _record_has_live_pid(record):
+        return "writer_live_pid", False
     intent = record.get("intent") or {}
     # Exit evidence must belong to the run that held this delivery. A requeue
     # erases that identity, so an older retry/approval parent cannot stand in.
@@ -2226,7 +2594,8 @@ def _run_exit_proven(
         and agent
         and canonical(config, agent) == canonical(config, str(intent.get("target_agent") or ""))
         and str(worker.get("status") or "") in _EXITED_WORKER_STATUSES
-        and not pid_is_alive(worker.get("pid"))
+        and not _record_has_live_pid(worker)
+        and not _record_has_live_pid(record)
     )
 
 
@@ -2287,23 +2656,25 @@ def _resume_conflict_refusal(
         intent = _delivery_intent(record)
         if not named_tasks:
             # Possibly ours: ignored only when visibly at rest.
-            if status in ("completed", "failed") or (
-                status in ("queued", "pending")
-                and (
-                    _lease_released(record)
-                    or _run_names(record, "lease_owner", "run_id") == set()
-                    and not _has_lease_trace(record)
+            if not _record_has_live_pid(record) and (
+                status in ("completed", "failed") or (
+                    status in ("queued", "pending")
+                    and (
+                        _lease_released(record)
+                        or _run_names(record, "lease_owner", "run_id") == set()
+                        and not _has_lease_trace(record)
+                    )
                 )
             ):
                 continue
             return "queue.unidentified"
         if intent is None:
             return "queue.malformed"
-        if status not in _AT_REST_DELIVERY_STATUSES:
+        if status not in _AT_REST_DELIVERY_STATUSES or _record_has_live_pid(record):
             return "queue.in_flight"
     if any(
         str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
-        or pid_is_alive(worker.get("pid"))
+        or _record_has_live_pid(worker)
         for worker in workers
     ):
         return "active_worker"
@@ -2352,8 +2723,19 @@ def _resume_conflict_refusal(
     refusal, exited = _prior_run_state(config, state, leased_id, record, lease)
     if refusal:
         return refusal
-    if not exited and _has_launch_trace(record):
-        return "writer_exit_unproven"
+    if not exited and (
+        _has_launch_trace(record)
+        or (
+            _layer(lease.get("prelaunch_admission")).get("event_id") == leased_id
+            and _layer(lease.get("prelaunch_admission")).get("prior_event_id")
+        )
+    ):
+        if not _is_verified_prelaunch_retry(
+            config, state, leased_id, record, lease,
+            queue_event_id=queue_event_id, actor=actor, task_id=task_id,
+            generation=generation, require_prior_exit=False,
+        ):
+            return "writer_exit_unproven"
     return None
 
 
@@ -2437,7 +2819,7 @@ def _checkout_writer_refusal(
         return refusal
     events, workers = _activity_touching(state, task_id, worktree_path)
     if any(
-        pid_is_alive(worker.get("pid"))
+        _record_has_live_pid(worker)
         or str(worker.get("status") or "") not in _QUIESCENT_WORKER_STATUSES
         for worker in workers
     ) or any(
@@ -2447,6 +2829,7 @@ def _checkout_writer_refusal(
         return "active_worker"
     if any(
         _layer(record).get("status") not in _AT_REST_DELIVERY_STATUSES
+        or _record_has_live_pid(record)
         for record in events.values()
     ):
         return "queue.in_flight"
@@ -2480,8 +2863,10 @@ def _branch_continues_lease(
         if newer <= older:
             return False
         ref = f"refs/heads/{recorded_branch}"
-        if not _git_ref_exists(candidate_path, ref):
-            return False
+        if not _resolve_direct_branch_ref(candidate_path, ref):
+            ref = f"refs/remotes/origin/{recorded_branch}"
+            if not _resolve_direct_branch_ref(candidate_path, ref):
+                return False
         ahead, behind = (
             _index_git(candidate_path, "rev-list", "--count", span).strip()
             for span in (f"{ref}..HEAD", f"HEAD..{ref}")
@@ -2561,7 +2946,7 @@ def _original_checkout_refusal(
         _check_visible_index(leased)
         _check_quiet_checkout(leased)
         if requested is not None and requested != leased:
-            if _classify_worktree_dirt(_index_git(leased, *_FULL_STATUS))[0] == "real":
+            if _classify_worktree_path_dirt(leased)[0] == "real":
                 return f"leased checkout {leased} still holds uncommitted work"
             leased_current = _index_git(leased, "branch", "--show-current").strip()
             leased_head = _index_git(leased, "rev-parse", "--verify", "HEAD^{commit}").strip()
@@ -2625,7 +3010,7 @@ def _owner_dispatch_safety_refusal(
             config, state, task_id=task_id, worktree_path=worktree_path,
         ):
             return refusal
-        if _index_git(worktree_path, *_FULL_STATUS):
+        if _git_porcelain_z_entries(worktree_path):
             lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
             if isinstance(lease, Mapping) and lease.get("branch") and lease["branch"] != branch:
                 return "lease.branch"
@@ -2695,9 +3080,13 @@ def _owner_wip_snapshot(
     unstaged = _index_git(worktree_path, "diff", "--raw", "--no-abbrev", "--no-renames", "-z")
     for fields in unstaged.split("\0")[:-1:2]:
         blob_size(fields.split()[2])
-    for entry in sorted(_git_dirty_entries(worktree_path), key=lambda item: item["path"]):
+    for entry in sorted(_git_porcelain_z_entries(worktree_path), key=lambda item: item["path"]):
         code, name = entry["status"], entry["path"]
-        if "U" in code or set(code) & {"R", "C"} or not _task_artifact_covers(artifacts, name):
+        if (
+            "U" in code or code in _UNMERGED_PORCELAIN_STATUSES
+            or "orig_path" in entry or set(code) & {"R", "C"}
+            or not _task_artifact_covers(artifacts, name)
+        ):
             raise RuntimeError("wip_out_of_scope")
         content, mode, size = "", 0, 0
         if os.path.lexists(worktree_path / name):
@@ -2907,8 +3296,7 @@ def _same_owner_reopen_wip_may_resume(
     def mark_applicable() -> None:
         # From here a "no" is a refusal: the caller must not repair or launch.
         # Scratch-only dirt is not owner WIP and keeps its ordinary cleanup.
-        porcelain = _index_git(worktree_path, *_FULL_STATUS)
-        if _classify_worktree_dirt(porcelain)[0] == "real":
+        if _classify_worktree_path_dirt(worktree_path)[0] == "real":
             request.metadata["owner_wip_resume_applies"] = True
 
     if lease is not None:
@@ -3003,12 +3391,13 @@ def _same_owner_reopen_wip_may_resume(
             config, state, task, actor=actor, repository_id=repository_id,
             branch=branch, worktree_path=worktree_path,
             source_root=source_root, base_ref=base_ref,
+            queue_event_id=queue_event_id,
         )
         if refusal:
             exit_refusal = _exited_owner_resume_refusal(
                 config, state, task, actor=actor, repository_id=repository_id,
                 branch=branch, worktree_path=worktree_path, source_root=source_root,
-                base_ref=base_ref,
+                base_ref=base_ref, queue_event_id=queue_event_id,
             )
             preserved = None if exit_refusal else _preserve_owner_wip(
                 config, state["worker_worktrees"]["leases"][task_id], worktree_path,
@@ -3390,7 +3779,7 @@ def _verify_leased_checkout(
     """Check the original lease before any other tree is found or created."""
     if requested is not None and requested != leased.resolve():
         # Another tree may replace the lease only if nothing is left behind.
-        if _classify_worktree_dirt(_index_git(leased, *_FULL_STATUS))[0] == "real":
+        if _classify_worktree_path_dirt(leased)[0] == "real":
             raise RuntimeError(f"leased checkout {leased} still holds uncommitted work")
         return requested
     if not leased.is_absolute() or first_symlink_component(leased) is not None:
@@ -3636,7 +4025,18 @@ def prepare_worker_workspace(
     if leased is None:
         # Rebuild a vanished checkout from the branch its lease recorded.
         recorded = str(_layer(leases.get(workspace_task_id)).get("branch") or "")
-        if recorded and _git_ref_exists(repo_root, f"refs/heads/{recorded}"):
+        if recorded and not request.metadata.get("workspace_path"):
+            if _resolve_direct_branch_ref(repo_root, f"refs/heads/{recorded}"):
+                branch = recorded
+            elif _resolve_trusted_remote_branch_ref(repo_root, recorded, base_sha):
+                branch = recorded
+            else:
+                return refuse(
+                    "leased_workspace_rejected",
+                    f"Cannot rebuild vanished workspace for {workspace_task_id}: "
+                    f"recorded branch {recorded} cannot be resolved locally or from origin.",
+                )
+        elif recorded and _resolve_direct_branch_ref(repo_root, f"refs/heads/{recorded}"):
             branch = recorded
     else:
         try:
@@ -3710,6 +4110,20 @@ def prepare_worker_workspace(
             record = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
             if record.get("status") in {"started", "waiting_approval"}:
                 return False, "review_workspace_already_leased"
+            try:
+                review_gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
+                (review_gitdir / "index.lock").lstat()
+            except FileNotFoundError:
+                if writer_refusal := _review_competing_writer_refusal(
+                    config, state, task_id=workspace_task_id,
+                    worktree=worktree_path, queue_event_id=queue_event_id,
+                ):
+                    return refuse(
+                        writer_refusal,
+                        f"Cannot reuse review workspace {worktree_path}: {writer_refusal}.",
+                    )
+            except (OSError, RuntimeError):
+                pass
         recovery_eligible = _lost_lease_replacement_may_recover_worktree(
             config, state, request,
             task_id=workspace_task_id,
@@ -3884,10 +4298,26 @@ def prepare_worker_workspace(
                     queue_event_id=queue_event_id, target_agent=target_agent, head=head,
                 )
 
+            def check_unlocked_review_split() -> None:
+                if writer_refusal := _review_competing_writer_refusal(
+                    config, state, task_id=workspace_task_id,
+                    worktree=worktree_path, queue_event_id=queue_event_id,
+                ):
+                    raise RuntimeError(writer_refusal)
+                gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
+                _check_index_operation(gitdir)
+                if _worktree_has_live_process(worktree_path):
+                    raise RuntimeError("index_lock_in_use")
+
             refresh_ok, refresh_status = _refresh_reused_worker_worktree(
                 worktree_path, base_sha, task_id=workspace_task_id, branch=branch,
                 authorize_index_lock=authorize_index_lock if reused else None,
                 archive_root=_worktree_archive_root(config),
+                check_unlocked_split=(
+                    check_unlocked_review_split
+                    if reused and request.reason == REASON_REVIEW_READY
+                    else None
+                ),
             )
         write_activity_log(config, {
             "type": "worker_worktree_refreshed",
@@ -3973,6 +4403,7 @@ def prepare_worker_workspace(
                 f"Cannot lease isolated worker worktree for {workspace_task_id}: "
                 f"worktree {worktree_path} owner_wip_changed_before_lease."
             )
+    prior_lease = leases.get(workspace_task_id)
     leases[workspace_task_id] = {
         "task_id": request.task_id,
         "workspace_task_id": workspace_task_id,
@@ -3992,6 +4423,28 @@ def prepare_worker_workspace(
     }
     if preserved := request.metadata.get("owner_wip_preserved"):
         leases[workspace_task_id]["wip_resume"] = preserved
+    if request.metadata.get("owner_wip_resume_admitted") is True:
+        prev_id = str(_layer(prior_lease).get("last_queue_event_id") or "")
+        prior_admission = _layer(_layer(prior_lease).get("prelaunch_admission"))
+        prev_event = _layer(events.get(prev_id) if isinstance(events, Mapping) and prev_id else None)
+        if (
+            prev_id
+            and prior_admission.get("event_id") == prev_id
+            and (prev_id == queue_event_id or not _has_launch_trace(prev_event))
+        ):
+            preserved_prior = prior_admission.get("prior_event_id")
+        else:
+            preserved_prior = prev_id or None
+        cur_event = _layer(events.get(queue_event_id) if isinstance(events, Mapping) and queue_event_id else None)
+        cur_attempt = cur_event.get("attempt_count")
+        cur_retry = cur_event.get("retry_count")
+        leases[workspace_task_id]["prelaunch_admission"] = {
+            "event_id": queue_event_id,
+            "prior_event_id": preserved_prior,
+            "prior_attempt_count": cur_attempt if type(cur_attempt) is int and cur_attempt >= 0 else 0,
+            "prior_retry_count": cur_retry if type(cur_retry) is int and cur_retry >= 0 else 0,
+            "task_generation": request.metadata.get("task_generation"),
+        }
     if recovery_receipt_id := str(
         request.metadata.get("recovery_receipt_id") or ""
     ).strip():
@@ -4040,23 +4493,10 @@ def _git_dirty_entries(cwd: Path | None = None) -> list[dict[str, str]]:
     )
     if proc.returncode != 0:
         return []
-    entries: list[dict[str, str]] = []
-    # Bytes, not text mode: newline translation would alias distinct names.
-    parts = os.fsdecode(proc.stdout).split("\0")
-    index = 0
-    while index < len(parts):
-        raw = parts[index]
-        index += 1
-        if not raw:
-            continue
-        status = raw[:2]
-        path = raw[3:] if len(raw) > 3 else ""
-        if not path:
-            continue
-        entries.append({"status": status, "path": path})
-        if status[:1] in {"R", "C"} and index < len(parts):
-            index += 1
-    return entries
+    try:
+        return _parse_porcelain_z(proc.stdout)
+    except RuntimeError:
+        return []
 
 
 def isolated_workspace_commit_sha(
