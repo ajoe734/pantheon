@@ -14,7 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from acceptance.trading_pulse_facts import ledger_pnl_facts, capital_return, pnl_groups, pnl_scope
+from acceptance.trading_pulse_facts import (
+    _proven_flat_paper_book, capital_return, ledger_pnl_facts, pnl_groups, pnl_scope)
 
 PATH = Path(__file__).parent / "probes/trading-pulse-operator"
 SPEC = importlib.util.spec_from_loader("trading_pulse_probe", SourceFileLoader("trading_pulse_probe", str(PATH)))
@@ -3468,6 +3469,72 @@ def test_formal_witness_bounds_cash_time_by_the_report_carrying_it(collected, la
     assert report["passed"] is (members == 3 or scalar), report
     if not report["passed"]:
         assert "metric_mismatch:pnl" in report["failed"], report
+
+
+# (collected_at, last_event_at, _binding_latest_event_at, valuation as_of, members); book at 23:36:30Z.
+_VALUATION_BOUND_TIMES = [
+    (30, 31, None, 31, 2), (30, 31, None, 30, 3), (30, 31, None, 29, 3), (30, 31, None, 32, 2),
+    (None, 31, None, 31, 3), (None, 31, None, 32, 2),
+    # A late heartbeat rewinds both report times below the owner's same-binding event.
+    (30, 30, 31, 31, 3), (30, 30, 31, 32, 2), (30, 30, None, 31, 2), (30, 30, 29, 31, 2),
+    (30, 31, 31, 31, 2), (30, 30, "2099-01-01T00:00:00Z", 31, 2), (30, 30, "unreadable", 31, 2),
+]
+
+
+def bound_qinghe_valuation(raws, collected, last_event, latest, as_of, scalar):
+    time_qinghe_report(raws, collected, last_event, 30)
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    if latest is not None:
+        raw["_binding_latest_event_at"] = f"2026-12-07T23:36:{latest}Z" if isinstance(latest, int) else latest
+    raw["quarter_equity_observations"][0]["as_of"] = f"2026-12-07T23:36:{as_of}Z"
+    if scalar:
+        publish_qinghe_scalar(raws)
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("collected,last_event,latest,as_of,members", _VALUATION_BOUND_TIMES)
+def test_formal_witness_bounds_valuation_time_by_the_report_carrying_it(
+        collected, last_event, latest, as_of, members, scalar):
+    people, bindings, raws = paused_three_row_world()
+    bound_qinghe_valuation(raws, collected, last_event, latest, as_of, scalar)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    subtotal_codes = [code for code in report["failed"] if "pnl_group_" in code]
+    assert bool(subtotal_codes) is (group["covered_runtime_count"] != members), report
+    if members == 3:
+        assert report["passed"], report
+
+
+@pytest.mark.parametrize("collected,last_event,latest,accepted", [
+    ("23:36:19", "23:36:21", None, False), ("23:36:20", "23:36:21", None, True),
+    (None, "23:36:21", None, True), (None, "23:36:19", None, False),
+    ("23:36:19", "23:36:19", "23:36:20", True), ("23:36:19", "23:36:19", "23:36:19", False),
+])
+def test_fresh_recovery_bounds_valuation_time_by_the_report_carrying_it(collected, last_event, latest, accepted):
+    raw = lineage_ledger_fixture()
+    del raw["collected_at"]
+    for key, time in (("collected_at", collected), ("last_event_at", last_event),
+                      ("_binding_latest_event_at", latest)):
+        if time is not None:
+            raw[key] = f"2026-12-03T{time}Z"
+    assert (ledger_pnl_facts(raw, "binding_3").get("pnl") is not None) is accepted
+
+
+@pytest.mark.parametrize("observed", ["05:29:20", "05:29:50"])
+@pytest.mark.parametrize("beat", ["05:29:19", "05:29:20", "05:29:49", "05:29:50", "05:30:00"])
+def test_witness_proves_a_book_whose_heartbeat_the_owner_received_late(observed, beat, tmp_path, monkeypatch):
+    """The product's own projection and list read, in every delivery order; no output edited."""
+    from services.control_plane.bff.tests import test_bff_pm12_persona_league as league
+
+    store = league._ClosePauseStore()
+    league._close_projected_events(
+        f"2026-12-29T{beat}Z", league._close_later_valuation(f"2026-12-29T{observed}Z"),
+        read=league._close_listed(tmp_path, monkeypatch))(store)
+    raw = store.summaries["rt-close-a"]
+    assert raw["collected_at"] == raw["last_event_at"] == f"2026-12-29T{beat}Z"
+    assert raw["_binding_latest_event_at"] == f"2026-12-29T{max(observed, beat)}Z"
+    assert _proven_flat_paper_book(raw, "rb-close-a", binding=store.runtime_bindings[0]) is not None
 
 
 @pytest.mark.parametrize("projection", ["pulse_row", "telemetry_row", "inline"])

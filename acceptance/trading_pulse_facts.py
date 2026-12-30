@@ -191,10 +191,25 @@ def _time(value):
         return None
 
 
-def _source_bound(*values):
-    """The latest of these source times that has happened; a future one raises no bound."""
-    now = datetime.now(timezone.utc)
-    return max((t for v in values if (t := _time(v)) is not None and t <= now), default=None)
+def _source_bound(value):
+    """This source time when it has happened; a future or unreadable one bounds nothing."""
+    at = _time(value)
+    return at if at is not None and at <= datetime.now(timezone.utc) else None
+
+
+def _valuation_bound(raw):
+    """The latest time this report's book and valuations may claim; None refuses them.
+
+    The report's time is collected_at, else last_event_at. A heartbeat delivered
+    late rewinds both to its own time, while the owner's same-binding event
+    watermark keeps the newer event it had already accepted.
+    """
+    collected = raw.get("collected_at")
+    bound = _source_bound(raw.get("last_event_at") if collected is None else collected)
+    if bound is None or collected is None or collected != raw.get("last_event_at"):
+        return bound
+    latest = _source_bound(raw.get("_binding_latest_event_at"))
+    return latest if latest is not None and latest > bound else bound
 
 
 def _heartbeat_stale(raw):
@@ -616,7 +631,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     if raw.get("last_event_at") is not None and last_event is None:
         return None
-    source_bound = _source_bound(raw.get("collected_at"), raw.get("last_event_at"))
+    source_bound = _valuation_bound(raw)
     if collected is None and last_event is None and isinstance(raw.get("staleness"), dict):
         source_bound = _source_bound(raw["staleness"].get("last_known_at"))
     if source_bound is None:
@@ -827,7 +842,7 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
     if raw.get("last_event_at") is not None and last_event is None:
         return raw
     if collected is not None or last_event is not None:
-        source_bound = _source_bound(raw.get("collected_at"), raw.get("last_event_at"))
+        source_bound = _valuation_bound(raw)
         if source_bound is None or end > source_bound:
             return raw
     values = []
