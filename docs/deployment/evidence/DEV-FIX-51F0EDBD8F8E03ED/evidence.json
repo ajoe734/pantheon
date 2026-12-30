@@ -112,5 +112,20 @@
       "test_supervisor": "517 passed, 1 failed, 218 subtests passed, exit 1; the failing test (known_failure above) fails the same way on an untouched origin/dev copy in this sandbox",
       "not_rerun": "shared_quota and dev_plan"
     }
+  },
+  "review_round_6": {
+    "reviewed_head": "336ceae69835",
+    "fixes": [
+      "Patches are generated and compared with textconv, external diff, colour and diff.* rewrites disabled (archive, reuse and recovery quarantine share one command list). Reuse and new archives must rebuild every staged blob and mode from HEAD with the staged patch; working files are compared byte and mode.",
+      "A provided task generation, event, isolation mode, base ref, status root or workspace identity on the leased intent or worker record that contradicts the lease is not exit evidence; lease.status_root must be this status root.",
+      "Review-requeue, scope-amendment and exited-writer resumes share one refusal check: conflicting or foreign lease, delivery in flight, active or live worker, unreleased delivery, contradicting leased delivery. Repository-prefixed artifacts are accepted on all of them."
+    ],
+    "new_regressions": "4 tests in RecoveryCurrentbaseDeliveryTests; all fail on the reviewed implementation (the two patch tests there only for lack of _PATCH_COMMANDS; their behaviour is the reviewer's reproduction)",
+    "validation": {
+      "test_worker_workspace": "152 passed, 70 subtests passed, exit 0",
+      "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 219 passed, 209 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
   }
 }
