@@ -938,7 +938,7 @@ def test_flow_cache_is_per_symbols_follows_new_files_and_stays_bounded(tmp_path,
 _FLOW_FIELDS = tuple(("tw_institutional_flows", f"{name}_net_shares") for name in ("foreign", "trust", "dealer"))
 
 
-def _t86_run(root, monkeypatch, day, count):
+def _t86_run(root, monkeypatch, day, count, *, run="run-00", corrected=False):
     from services.source_ingestion.connectors import collector_bundle as cb
     from services.source_ingestion.market_data_storage import MarketDataStorageWriter
     from services.source_ingestion.tests import test_collector_bundle_connector as fixtures
@@ -955,12 +955,13 @@ def _t86_run(root, monkeypatch, day, count):
         max_records=2000, read_budget_seconds=None, attribution_required=True, raw_root=str(root / "raw"),
         transport=fixtures.FakeTransport({**bundle, "bundles/index.json": json.dumps({"bundles": [entry]}).encode()}))
     with monkeypatch.context() as patch:
-        patch.setattr(cb, "publication_available_time", lambda *args: None)
+        if not corrected:
+            patch.setattr(cb, "publication_available_time", lambda *args: None)
         records = list(adapter.pull().records)
     assert len(records) == count
     MarketDataStorageWriter(root).write_run(connector=adapter.connector(), result=SimpleNamespace(
-        records=records, run=SimpleNamespace(ingest_run_id="run-00")))
-    return root / "normalized" / dataset / f"date={day}" / "run-00.jsonl"
+        records=records, run=SimpleNamespace(ingest_run_id=run)))
+    return root / "normalized" / dataset / f"date={day}" / f"{run}.jsonl"
 
 
 def _all_run_reference(paths, fields, symbols, sessions):
@@ -1166,3 +1167,19 @@ def test_t86_full_index_rescans_only_latest_day_after_each_new_copy(tmp_path, mo
         assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, days) == expected
         assert opened == first[:-1] + [p for p in paths if p.parent == new.parent]
         assert len(feed._FLOW_INDEX) == len(days)
+
+
+def test_t86_unchanged_keyed_manifest_cannot_prove_earliest_time(tmp_path, monkeypatch):
+    day = "2024-11-11"
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    old = _t86_run(tmp_path, monkeypatch, day, 60)
+    manifest, = feed._aux_keyed_manifest_paths(tmp_path, "tw_institutional_flow")
+    before = manifest.read_bytes()
+    fixed = _t86_run(tmp_path, monkeypatch, day, 60, run="run-01", corrected=True)
+    assert manifest.read_bytes() == before
+    symbols = tuple(f"{10000 + i}.TW" for i in range(60))
+    original = _all_run_reference([old], _FLOW_FIELDS, symbols, [day])
+    expected = _all_run_reference([old, fixed], _FLOW_FIELDS, symbols, [day])
+    assert original[_FLOW_FIELDS[0]][symbols[0]][0]["available_time"] == "2026-11-11T12:00:00Z"
+    assert expected[_FLOW_FIELDS[0]][symbols[0]][0]["available_time"] == f"{day}T12:00:00Z"
+    assert feed._read_flow_series([old, fixed], _FLOW_FIELDS, symbols, [day]) == expected
