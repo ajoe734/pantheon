@@ -1363,7 +1363,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(search_module.TemplateDemandSearch, 'run',
-                        lambda self, demand: self.store.record_template_search(
+                        lambda self, demand, *, checkpoint: self.store.record_template_search(
                             demand['tenant_id'], demand['demand_id'], result))
     demand = module.research_demand_store.open('tenant-a', BODY)
     module._search_demand_templates([demand])
@@ -1694,6 +1694,7 @@ def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_o
         mod = _load_service_module(data_dir=research_dir)
         monkeypatch.setattr(mod, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
         monkeypatch.setattr(mod, 'utc_now', lambda: wall_clock_iso)
+        monkeypatch.setattr(mod, "_persona_startup_readiness", lambda *_: None)
         monkeypatch.setattr(mod, '_retrain_call', lambda **kw: (
             {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'metadata': {}}
             if kw['service'] == 'persona' else []))
