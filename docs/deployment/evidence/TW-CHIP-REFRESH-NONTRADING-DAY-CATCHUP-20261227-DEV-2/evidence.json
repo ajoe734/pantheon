@@ -14,18 +14,19 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "8eb0120e9171041bb129e49261bdd2e60813b98f",
+  "frozen_review_base_dev_sha": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
   "r15_tests": "the verification entries below ran on this base plus the r15 code",
-  "r22_tests": "the round_22 verification ran on 5084c458185f8ca0971694e73d4d7852a0b9be00 plus the r22 code; the later dev sync to the frozen base changed only BFF, persona and two other tasks' evidence files, none of this task's files"
+  "r22_tests": "the round_22 verification ran on 5084c458185f8ca0971694e73d4d7852a0b9be00 plus the r22 code; the later dev sync to the frozen base changed only BFF, persona and two other tasks' evidence files, none of this task's files",
+  "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "parent_pr": 9427,
   "modified": false,
-  "provider_adapters_modified": false,
+  "provider_adapters_modified": "round 23 only: FinMind broker request date check, approved by artifact contract; #9449 not reapplied",
   "pr_9449_tests_modified": true,
   "outbound_or_hosted_actions": false
  },
@@ -34,9 +35,8 @@
   "before_fix": "preflight 12/23, prepare and fanout 12/24, record 12/23, no 12/24 partition",
   "after_fix": "preflight, prepare, fanout and stored 12/23; second preflight skipped/holiday with 0 external requests; 12/26 catch-up stores 12/24"
  },
- "changed_files": "git diff --name-only <frozen base>...HEAD (23 files, all in task artifacts)",
+ "changed_files": "git diff --name-only <frozen base>...HEAD (24 files, all in task artifacts)",
  "explicitly_unchanged": [
-  "services/source_ingestion/provider_adapters.py (#9449 already merged)",
   "docs/operations/storage-manifest.json",
   "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227/evidence.json",
   ".github/workflows/dev-tw-market-refresh.yml",
@@ -81,7 +81,13 @@
   "full_round_hourly": "2466 logical / 9864 wire",
   "forced_k20_seven_sources": "1386 logical / 5544 wire",
   "forced_k20_full_round_hourly": "3786 logical / 15144 wire",
-  "over_replay_cap": "k > 20 refused by RECOVER_DLQ_PY before any replay mutation (0 external replay requests)"
+  "over_replay_cap": "k > 20 refused by RECOVER_DLQ_PY before any replay mutation (0 external replay requests)",
+  "broker_two_year_backfill": {
+   "scope": "historical backfill, separate from the daily full-round budget; no scheduled job or writer added",
+   "counting": "requests_made counts every storage_objects call that left the process, failed ones included; a bare OSError counts because it cannot say whether it was sent; a local quota-ledger refusal (request_sent False) does not",
+   "per_run_logical": "min(max_requests, unfinished published sessions in the window); the deploy wrapper defaults max_requests to 180; the CLI has no default, so at most every session of the window (505 for the two years ending 2026-12-30)",
+   "per_run_wire": "one call per session and no in-run retry, up to 3 redirects: 720 at the deploy default, 2020 for an uncapped two-year CLI run"
+  }
  },
  "writer_runtime_budget": {
   "manifest_sync_required": true,
@@ -124,53 +130,49 @@
    "bound_proof": "keyed: 100000 B/day budget; run files and scheduler log: none, record cap 5000 per run only"
   }
  },
- "round_11": {"reviewed_head": "b1d0a26060d20d9fb0ba2fb6007ef732952349a3", "result": "rejected again in round 12 at 1507a5bd04 (fix 1 still dated a single missing session by exclusion)", "test_record": "503 passed in 439.16s at fa0ce42012 on base d83aedd876; diff_budget then exit 0, before the evidence file passed 400 added lines"},
- "round_12": {"reviewed_head": "1507a5bd04b6aac8612be014b6e6e50d60fa1bfe", "result": "fixes delivered at d7dce4acd9; rejected in round 13 (full text in git blob of this file at d7dce4acd9)"},
+ "round_11": {
+  "reviewed_head": "b1d0a26060d20d9fb0ba2fb6007ef732952349a3",
+  "result": "rejected again in round 12 at 1507a5bd04 (fix 1 still dated a single missing session by exclusion)",
+  "test_record": "503 passed in 439.16s at fa0ce42012 on base d83aedd876; diff_budget then exit 0, before the evidence file passed 400 added lines"
+ },
+ "round_12": {
+  "reviewed_head": "1507a5bd04b6aac8612be014b6e6e50d60fa1bfe",
+  "result": "fixes delivered at d7dce4acd9; rejected in round 13 (full text in git blob of this file at d7dce4acd9)"
+ },
  "verification": [
   {
-   "command": "pytest -q scripts/test_dev_tw_market_refresh.py (timeout 595)",
-   "result": "562 passed in 541.20s on a loaded host",
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+   "result": "616 passed in 473.33s (wall 474s, limit 600s)",
    "exit_code": 0,
-   "log_sha256": "14952b421dcaf5a1bb2de2a58debeff445b4f4d3af5e1d4514a600c596d3e9c7"
+   "log_sha256": "9787565ead80bd2e219b8ec0e3ab1dc9c771756db51f9d74337587782a7bd4df"
   },
   {
-   "command": "pytest -q chip_full_market, taiwan_official_connectors, provider_adapter_chip_session_and_bounds",
-   "result": "360 passed, 1 skipped",
-   "exit_code": 0
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider <the ten changed source test files>",
+   "result": "1196 passed, 1 skipped in 483.93s",
+   "exit_code": 0,
+   "log_sha256": "42eaf8185107e9023b989ddbfed3a0a9ca63c3f05826866a3440541c79559600"
   },
   {
-   "command": "pytest -q the other seven changed source test files",
-   "result": "623 passed",
-   "exit_code": 0
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py scripts/test_source_ingest_deploy_diagnostics_contract.py",
+   "result": "165 passed, 1 failed in 481.29s: test_named_component_dump_is_deduplicated_capped_and_cleared_after_success hit its own 30s subprocess timeout under load",
+   "exit_code": 1,
+   "log_sha256": "e7a10bea8c9c2af9582ec4cac33add0de10e79de089b2882b59b71bfbb00c96c"
   },
   {
-   "command": "pytest -q scripts/test_dev_tw_market_refresh_workflow.py",
-   "result": "110 passed in 223.16s",
-   "exit_code": 0
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py (rerun)",
+   "result": "56 passed in 163.64s",
+   "exit_code": 0,
+   "log_sha256": "9ec80cc4a504ed98fc92a9d0976088fa066c57059d906fe3b51b6d076a0a0cdf"
   },
   {
-   "command": "pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py",
-   "result": "56 passed",
-   "exit_code": 0
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'",
+   "result": "83 passed, 1 skipped, 281 deselected",
+   "exit_code": 0,
+   "log_sha256": "5c51582553ac7b051ddc356a957aebab82ae0e288e34b4b9b8967e620f6a9070"
   },
   {
-   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'",
-   "result": "81 passed, 1 skipped, 2 failed (the two pre-existing fixtures above; rerun after the fix: 2 passed)",
-   "exit_code": 1
-  },
-  {
-   "command": "pytest scripts/test_deploy_nonprod_vm.py -k '(source_ingest or bounded) and not (the previous selection)'",
-   "result": "56 passed",
-   "exit_code": 0
-  },
-  {
-   "command": "combined diagnostics+deploy selection (timeout 595)",
-   "result": "killed by timeout, not counted; one diagnostics case failed inside it and passed in the full diagnostics file run (subprocess timeout seen once in three reruns under load)",
-   "exit_code": 124
-  },
-  {
-   "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev",
-   "result": "clean",
+   "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; scripts/git/diff_budget.py --base origin/dev",
+   "result": "exit 0; net production +2184, test +7047",
    "exit_code": 0
   }
  ],
@@ -179,13 +181,13 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 179
+  "total_def_test_functions": 185
  },
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "8eb0120e9171041bb129e49261bdd2e60813b98f",
+  "base_dev_sha": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -237,14 +239,212 @@
   }
  ],
  "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
- "round_13": {"reviewed_head": "d7dce4acd9ae9f2f29d58dd9d7ed84cd2d87a660", "fixes": {"1": "a stored row whose session_chain the readback refuses, with no provider raw date, cannot anchor the next margin session and is not treated as a first load", "2": "broker per-symbol and whole-day JSON bodies read every adapter envelope form through broker_payload_rows; two filled containers, unknown filled fields or another date are not an empty day", "3": "a margin row stating a contract month other than the joined month is refused before writing; an SSF empty set carrying raw margin/market evidence is refused; raw_row wrappers are checked like the raw fields", "4": "one stored-receipt verdict for preflight and terminal: every receipt of the run, provider source time, freshness and latest_receipt state, keyed generation/content_digest, omitted entries; preflight requires the SSF schema_hash"}, "behaviour_change": "a stored run lacking any of this evidence is now judged incomplete and collected again", "changed_existing_tests": "no assertion changed; stored-run fixtures gained receipt source time, keyed generation and content_digest, freshness source_timestamp_status and SSF schema_hash"},
- "round_14": {"reviewed_head": "41bc59cc62063eb6908c345abe1b5a4984b25ad9", "fixes": {"1": "a broker JSON body is empty only with an explicit empty list and no error or unknown field; backfill, whole-market and adapter share that reading, two filled containers yield no rows", "2": "a previous margin row needs the same proof as readback: a provider raw date, or a valid chain where the raw rows state none", "3": "every receipt of the run passes the keyed, run-file and run_date checks and agrees per partition generation; latest_receipt count and source time and latest_source_record status are judged by the shared verdict", "4": "SSF readback resolves columns and raw_row levels as the writer does; chip raw dates include nested raw_row levels"}, "behaviour_change": "a broker body with a non-success msg or unknown filled field is refused and retried", "changed_existing_tests": "no assertion changed; fixtures gained latest_receipt.normalized_count and the raw date of dated stored margin rows", "test_record": {"scripts/test_dev_tw_market_refresh.py": "530 passed in 455.35s", "source_ingestion_files": "23 files (broker, taiwan, tw, chip, taifex, controller worker): 1198 passed, 1 skipped in 343.79s", "diagnostics_contract": "56 passed in 107.47s", "deploy_nonprod_vm_selection": "95 passed, 1 skipped, 269 deselected in 195.50s", "workflow": "110 passed in 284.00s", "old_source_with_new_tests": "24 new or extended cases fail on 41bc59cc62"}},
- "round_15": {"reviewed_head": "98aab19fce50937e6cc0e931aba9f54c4ce75dd0", "fixes": {"1": "stated rejected rows or a raw_count differing from the stored count make receipt, latest_receipt and latest_run incomplete; every SSF contract id must be one the writer can emit", "2": "a wrong chain refutes a stored row even with a raw date; a dateless row needs an acquisition time of its session, by the rule shared with the readback", "3": "a broker raw_row level may not carry an error or a row container, on envelopes, rows and parquet before aggregation", "4": "the latest broker batch is judged by the real latest_run, freshness and latest_source_record, including its trade date; older batches by their own receipts", "5": "official response envelopes with two filled containers or a raw_row beside a container or table set are refused"}, "behaviour_change": "a stored run or response with any of these contradictions is refused and collected again", "changed_existing_tests": "one expectation flipped as the review requires (wrong chain with a raw date is now refused); broker stored-run fixtures gained latest_receipt.normalized_count and latest_run"},
- "round_16": {"reviewed_head": "036ffaf2ac2674e0fe88fc615b92adc5d95299c3", "fixes": {"1": "the latest broker record, latest_run and latest_receipt must name one receipted batch and the record must state its stock and session", "2": "every receipt of a batch the refresh ran must be a success and a selected batch must own a record; stated covered/missing lists and job symbols are binding; records of the latest batch must agree on job symbols", "3": "a margin row with a chain but no date is not the legacy format; lookup, preflight and terminal share one rule requiring a session acquisition time for chained rows without a raw date, on both markets", "4": "numeric zero and False are stated values in raw_row merging and column alias checks", "5": "a broker row is judged by the same error/container rules as its raw_row levels, including parquet columns before aggregation", "6": "no official row level may carry data/results/items; a JSON text body is decoded before expansion so its header date is judged"}, "behaviour_change": "a stored run or response with any of these contradictions is refused and collected again", "changed_existing_tests": "no assertion changed; fixtures gained the broker stock code in latest source_id, ingest_time on chained dateless rows, one record per stock in the broker batch test, and a truly legacy row (no chain) in the undated-history test", "old_source_with_new_tests": "36 new cases fail on the source of 036ffaf2ac", "not_covered": "a preflight cannot know which failed batch a stock came from once no record names it; the terminal refuses such a selected batch"},
- "round_17": {"reviewed_head": "8ffb727ac9e42904d94b5ceb0fde8534d471a198", "fixes": {"1": "every date, raw_row and payload_raw_dates level of both stored layers is judged before a margin row counts as legacy; 0/False are broken dates; contradicting session_chain layers are refused by lookup and readback", "2": "broker date and stock-code aliases treat only None/blank as absent on envelope, row, nested and parquet paths", "3": "every selected broker batch needs its own record that passes date, stock, job and write proof; a broker ingest_job.run_date must equal the session", "4": "SSF write and readback refuse 0/False/'0' in contract, underlying, month and session columns", "5": "official chip datasets and TDCC compare a row envelope header with the row dates after decoding JSON text"}, "behaviour_change": "a stored broker record whose job day differs from its session is collected again", "preexisting_failures_fixed": "two cases in scripts/test_deploy_nonprod_vm.py (finmind partial preflight and readback union) failed at 8ffb727ac9 and passed on origin/dev; their fixtures now state the broker stock and session, assertions unchanged"},
- "round_18": {"reviewed_head": "bedd2c292c2dba092ea2bc19fafe53de57ab0045", "fixes": {"1": "margin and short previous/current balances are parsed without loss; a fraction, percent sign or other shape refuses the batch before the write, and refutes a stored row on preflight, readback and next-day lookup", "2": "one rule (stated_row_date_conflicts) judges every date on every layer before the write, on preflight, readback and next-day lookup", "3": "SSF contract, month, contract_id and underlying identity is judged on both stored layers; a venue-suffixed zero underlying is refused at the writer", "4": "a broker batch cannot claim more stocks than its stored rows and its records must name one job; record identity includes raw_row levels and refuses False/0 codes; parquet symbol columns are judged before the string cast", "5": "the cursor file name names the session; a body naming another one is not complete and is rebuilt; non-session files are ignored; the probe requires cursor, receipt and target dates to agree"}, "behaviour_change": "a stored run or cursor with any of these contradictions is collected again; a margin response with a malformed balance fails the whole batch", "verification": {"source_tests": "ten changed source test files: 1001 passed, 1 live skipped", "market_refresh": "python3 -m pytest -q scripts/test_dev_tw_market_refresh.py: 574 passed, 402.95s (wall 404s, limit 600s)", "deploy_selected": "test_deploy_nonprod_vm.py -k 'finmind or broker or transport or size or shared_helpers': 59 passed, 1 skipped", "workflow_diagnostics_selected": "39 passed", "syntax": "bash -n and git diff --check passed", "counterexamples": "the new round 18 cases fail on the reviewed head", "after_merge": "origin/dev 95402742e8 merged (no overlapping files): source tests 1001 passed, 1 skipped; market refresh 574 passed, 408.97s (wall 411s)"}},
- "round_19": {"reviewed_head": "e5e0d47b5ec8d136e8590f55e4b64fdffe41716d", "fixes": {"1": "every raw date layer is judged before TAIFEX writes and on SSF readback; a stored contract_family or dataset contradicting the record is refused", "2": "TAIFEX and full-market rows are written only for a governed session whose 13:30 close is at or before the acquisition time", "3": "margin raw security and four balances must match the stored values on preflight, terminal and both previous-session lookups", "4": "a rebuilt broker cursor keeps the symbols the partition proves; a whole-day receipt naming another session is rewritten from the verified partition without a request; the per-session backfill reuse copies only readback values and is unchanged", "5": "frozen base SHA and test function count corrected"}, "behaviour_change": "a response for a closed or not yet closed session fails the run; a stored run with the contradictions above is collected again; a stored previous margin row whose raw and stored values disagree stops the next dateless batch", "test_fixture_fixed": "_stub_state_with_ssf_evidence in scripts/test_dev_tw_market_refresh.py raised ValueError for a record with no date at all, failing test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_error; assertions unchanged", "verification": {"source_tests": "ten source test files in two batches: 584 passed in 131.50s; 458 passed, 1 live skipped in 136.60s", "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py after the fixture fix: 581 passed, 464.11s (wall 466s, limit 600s)", "deploy_nonprod_vm": "all 365 cases in two batches: 181 passed, 2 skipped in 324.01s; 182 passed in 533.03s; one unsplit run exceeded 595s and does not count", "workflow_diagnostics": "166 passed, 371.61s", "syntax": "bash -n and git diff --check passed; diff_budget exit 0", "not_run": "hosted CI for this head, hosted or outbound operations", "base_of_the_runs_above": "round 19 code on base 95402742e8", "after_merge_03c80b6fd9": {"source_tests": "same ten files: 1042 passed, 1 skipped in 423.30s", "market_refresh_two_batches": "581 cases: 240 passed in 275.87s and 341 passed in 374.76s, host load average 12-15", "market_refresh_single_command": "NOT PASSED on the merged head: the official single command exceeded its 570-596s limit three times at host load 12-34; the last passing single run is the 464.11s one before the merge", "deploy_nonprod_vm": "first batch 180 passed, 2 skipped, 1 failed by subprocess timeout under load (passed alone in 44s); second batch 182 passed", "workflow_diagnostics": "not rerun after the merge"}, "after_merge_772958aba0": "68 further dev commits, none in the tested files (problem-register.md auto-merged); tests not rerun", "final_single_command": {"tested_head": "e5b9de72ce411ca7ddf2907b352a4030577286c2 (later commits change this file only)", "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py: exit 0, 581 passed in 576.01s (wall 580s, limit 600s), host load average 7-15; the margin is 24s and earlier attempts at load 12-34 timed out"}, "after_last_dev_merge": {"scope": "dev added source_ingestion/scheduler.py receipt changes after the final single-command run", "affected_tests": "market refresh -k 'r8 or r13 or r15 or r18 or r19': 59 passed; adapter + receipt snapshot: 159 passed; full market chip: 113 passed; controller worker: 275 passed", "not_rerun": "the whole market refresh suite and deploy tests on this merge"}}},
- "round_20": {"reviewed_head": "137217cbef0178fe0e90c0fb4ee368bfccc0f194", "fixes": {"1": "margin anchors and readback compare dataset and every stated symbol layer (0/False included); a stated raw balance must be stored", "2": "response header and all rows of the dataset's contracts (after-hours and spread rows included) must state the session, price_date and event_time included; rows of other contracts need only agree with themselves", "3": "futures and put/call take the row date from the strict parser; an undated row fails the run", "4": "the four unprofiled official chip datasets share the closed-session and date-conflict write gate", "5": "broker JSON and parquet check every date name the readback reads", "6": "cash preflight uses the governed calendar for session days, force and the closed-day skip, as preparation and controller do", "7": "ingest_job.dataset must match the stored dataset"}, "behaviour_change": "a response with the conflicts above, or an undated futures/put-call row, now fails the run; a cash refresh on a governed makeup Saturday is no longer skipped as weekend", "request_caps": "unchanged; no new scheduled job or writer", "verification": {"source_tests": "ten source test files in two batches: 671 passed, 1 skipped in 359.14s; 426 passed in 209.44s", "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 586 passed in 424.80s (wall 426.11s, limit 600s), host load 10-14; earlier attempts at load 15-23 timed out and do not count", "workflow": "110 passed in 252.55s", "diagnostics": "56 passed in 110.85s", "deploy_nonprod_vm": "-k 'source_ingest or transport or payload_size or refresh': 66 passed, 299 deselected; the rest of that file not run", "syntax": "bash -n, git diff --check and diff_budget exit 0", "base_of_the_runs_above": "round 20 code on dev dddc6951de; later dev syncs touched ai_status, auto_integrator, distillation, openclaw and docs only, tests not rerun", "not_run": "hosted CI for this head, hosted or outbound operations"}},
- "round_21": {"reviewed_head": "0a50204e69760fe128f43055167cd628cc36938e", "fixes": {"1": "one broker trade-date gate (trading session, already published) before the per-symbol and whole-market split, in preparation, terminal coverage and the read-only proof", "2": "margin rows compare symbol, symbol_canonical, venue and dataset on every layer, ingest_job.dataset included, for both lookups and the readback", "3": "header-dated official rows and TDCC rows judge every raw date column; lending, day trading and TDCC read every row-date spelling", "4": "futures and put/call rows without their own provider date fail before writing; header and job dates are never borrowed", "5": "FinMind coverage and the storage readback apply the write's date rule to every layer of old and latest batches", "6": "FinMind ISO datetimes are accepted alike under date, mdate, trade_date and Date in JSON, nested rows and the parquet path's shared validator; contradictions are refused", "7": "a partial SSF source_id and a stated schema_hash other than the declared one are refused"}, "behaviour_change": "an explicit broker date on a closed or unpublished day now spends no request; the responses above now fail the run", "request_caps": "unchanged; no new scheduled job or writer", "verification": {"market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 590 passed in 380.17s (limit 600s). Three other single runs with this head's code were cut off at 595-598s while host load reached 11-22 and do not count; the same tests also passed in two parts (82 and 508). An r9/r8/finmind subset took 108s before this round and 101s after", "source_tests": "ten source test files: 1151 passed, 1 skipped in 491.76s", "workflow_and_diagnostics": "166 passed in 389.42s", "deploy_nonprod_vm": "-k 'finmind or diagnos or transport or source_refresh or bounded or size': 119 passed, 1 skipped, 245 deselected in 227.61s; the rest of that file not run", "not_run": "hosted CI for this head, hosted or outbound operations"}},
- "round_22": {"reviewed_head": "e6e5170863c6f0cb00afa1a3e39000c6e3fa2e2c", "fixes": {"1": "the broker fetcher refuses a closed or unpublished date before the request, and the adapter before building records (request date and row dates), so ordinary runs and DLQ replay spend no request and write nothing", "2": "preflight, preparation and terminal coverage read SOURCE_INGEST_BOUNDED_TRADE_DATE strictly by one rule; a refused date is a preflight error; the variable applies to the broker profile only", "3": "margin identity (symbol_canonical, venue, dataset) is judged on every raw_row level; the stored record source_id must be the writer's for its dataset, venue and stock", "4": "an SSF source_id must be the writer's five-part id; only a tombstone leaves contract and month empty; other official and TAIFEX chip records are held to their writer format too", "5": "TDCC undated rows are judged against every date name in the response header", "6": "frozen base SHAs and the problem-register tail corrected"}, "behaviour_change": "a stored chip record whose source_id is not its writer's is collected again; the responses above now fail the run", "request_caps": "unchanged; no new scheduled job or writer", "changed_existing_tests": "no assertion changed; fixtures now use writer-format source_id values", "not_covered": "the request gate sits in FinMindLiveFetcher.fetch_broker_report (provider_adapters.py is outside this task), so a test double replacing that method is not gated at request time; its records are still refused", "verification": {"market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 606 passed in 413.91s (wall 415s, limit 600s); log_sha256 4e270d62b93dfef9dfaa52e9d77405032cf479557517da32095e2d20a373db59", "source_tests": "ten source test files plus four broker files in two batches: 786 passed in 248.89s; 490 passed, 1 skipped in 175.49s", "workflow": "110 passed in 235.32s", "diagnostics_contract": "56 passed in 101.29s", "deploy_nonprod_vm_selection": "145 selected: 138 passed, 7 failed on a fixture id the writer cannot produce, 1 skipped; after the fixture fix the 7 passed", "static": "bash -n scripts/deploy_nonprod_vm.sh and git diff --check: exit 0"}}
+ "round_13": {
+  "reviewed_head": "d7dce4acd9ae9f2f29d58dd9d7ed84cd2d87a660",
+  "fixes": {
+   "1": "a stored row whose session_chain the readback refuses, with no provider raw date, cannot anchor the next margin session and is not treated as a first load",
+   "2": "broker per-symbol and whole-day JSON bodies read every adapter envelope form through broker_payload_rows; two filled containers, unknown filled fields or another date are not an empty day",
+   "3": "a margin row stating a contract month other than the joined month is refused before writing; an SSF empty set carrying raw margin/market evidence is refused; raw_row wrappers are checked like the raw fields",
+   "4": "one stored-receipt verdict for preflight and terminal: every receipt of the run, provider source time, freshness and latest_receipt state, keyed generation/content_digest, omitted entries; preflight requires the SSF schema_hash"
+  },
+  "behaviour_change": "a stored run lacking any of this evidence is now judged incomplete and collected again",
+  "changed_existing_tests": "no assertion changed; stored-run fixtures gained receipt source time, keyed generation and content_digest, freshness source_timestamp_status and SSF schema_hash"
+ },
+ "round_14": {
+  "reviewed_head": "41bc59cc62063eb6908c345abe1b5a4984b25ad9",
+  "fixes": {
+   "1": "a broker JSON body is empty only with an explicit empty list and no error or unknown field; backfill, whole-market and adapter share that reading, two filled containers yield no rows",
+   "2": "a previous margin row needs the same proof as readback: a provider raw date, or a valid chain where the raw rows state none",
+   "3": "every receipt of the run passes the keyed, run-file and run_date checks and agrees per partition generation; latest_receipt count and source time and latest_source_record status are judged by the shared verdict",
+   "4": "SSF readback resolves columns and raw_row levels as the writer does; chip raw dates include nested raw_row levels"
+  },
+  "behaviour_change": "a broker body with a non-success msg or unknown filled field is refused and retried",
+  "changed_existing_tests": "no assertion changed; fixtures gained latest_receipt.normalized_count and the raw date of dated stored margin rows",
+  "test_record": {
+   "scripts/test_dev_tw_market_refresh.py": "530 passed in 455.35s",
+   "source_ingestion_files": "23 files (broker, taiwan, tw, chip, taifex, controller worker): 1198 passed, 1 skipped in 343.79s",
+   "diagnostics_contract": "56 passed in 107.47s",
+   "deploy_nonprod_vm_selection": "95 passed, 1 skipped, 269 deselected in 195.50s",
+   "workflow": "110 passed in 284.00s",
+   "old_source_with_new_tests": "24 new or extended cases fail on 41bc59cc62"
+  }
+ },
+ "round_15": {
+  "reviewed_head": "98aab19fce50937e6cc0e931aba9f54c4ce75dd0",
+  "fixes": {
+   "1": "stated rejected rows or a raw_count differing from the stored count make receipt, latest_receipt and latest_run incomplete; every SSF contract id must be one the writer can emit",
+   "2": "a wrong chain refutes a stored row even with a raw date; a dateless row needs an acquisition time of its session, by the rule shared with the readback",
+   "3": "a broker raw_row level may not carry an error or a row container, on envelopes, rows and parquet before aggregation",
+   "4": "the latest broker batch is judged by the real latest_run, freshness and latest_source_record, including its trade date; older batches by their own receipts",
+   "5": "official response envelopes with two filled containers or a raw_row beside a container or table set are refused"
+  },
+  "behaviour_change": "a stored run or response with any of these contradictions is refused and collected again",
+  "changed_existing_tests": "one expectation flipped as the review requires (wrong chain with a raw date is now refused); broker stored-run fixtures gained latest_receipt.normalized_count and latest_run"
+ },
+ "round_16": {
+  "reviewed_head": "036ffaf2ac2674e0fe88fc615b92adc5d95299c3",
+  "fixes": {
+   "1": "the latest broker record, latest_run and latest_receipt must name one receipted batch and the record must state its stock and session",
+   "2": "every receipt of a batch the refresh ran must be a success and a selected batch must own a record; stated covered/missing lists and job symbols are binding; records of the latest batch must agree on job symbols",
+   "3": "a margin row with a chain but no date is not the legacy format; lookup, preflight and terminal share one rule requiring a session acquisition time for chained rows without a raw date, on both markets",
+   "4": "numeric zero and False are stated values in raw_row merging and column alias checks",
+   "5": "a broker row is judged by the same error/container rules as its raw_row levels, including parquet columns before aggregation",
+   "6": "no official row level may carry data/results/items; a JSON text body is decoded before expansion so its header date is judged"
+  },
+  "behaviour_change": "a stored run or response with any of these contradictions is refused and collected again",
+  "changed_existing_tests": "no assertion changed; fixtures gained the broker stock code in latest source_id, ingest_time on chained dateless rows, one record per stock in the broker batch test, and a truly legacy row (no chain) in the undated-history test",
+  "old_source_with_new_tests": "36 new cases fail on the source of 036ffaf2ac",
+  "not_covered": "a preflight cannot know which failed batch a stock came from once no record names it; the terminal refuses such a selected batch"
+ },
+ "round_17": {
+  "reviewed_head": "8ffb727ac9e42904d94b5ceb0fde8534d471a198",
+  "fixes": {
+   "1": "every date, raw_row and payload_raw_dates level of both stored layers is judged before a margin row counts as legacy; 0/False are broken dates; contradicting session_chain layers are refused by lookup and readback",
+   "2": "broker date and stock-code aliases treat only None/blank as absent on envelope, row, nested and parquet paths",
+   "3": "every selected broker batch needs its own record that passes date, stock, job and write proof; a broker ingest_job.run_date must equal the session",
+   "4": "SSF write and readback refuse 0/False/'0' in contract, underlying, month and session columns",
+   "5": "official chip datasets and TDCC compare a row envelope header with the row dates after decoding JSON text"
+  },
+  "behaviour_change": "a stored broker record whose job day differs from its session is collected again",
+  "preexisting_failures_fixed": "two cases in scripts/test_deploy_nonprod_vm.py (finmind partial preflight and readback union) failed at 8ffb727ac9 and passed on origin/dev; their fixtures now state the broker stock and session, assertions unchanged"
+ },
+ "round_18": {
+  "reviewed_head": "bedd2c292c2dba092ea2bc19fafe53de57ab0045",
+  "fixes": {
+   "1": "margin and short previous/current balances are parsed without loss; a fraction, percent sign or other shape refuses the batch before the write, and refutes a stored row on preflight, readback and next-day lookup",
+   "2": "one rule (stated_row_date_conflicts) judges every date on every layer before the write, on preflight, readback and next-day lookup",
+   "3": "SSF contract, month, contract_id and underlying identity is judged on both stored layers; a venue-suffixed zero underlying is refused at the writer",
+   "4": "a broker batch cannot claim more stocks than its stored rows and its records must name one job; record identity includes raw_row levels and refuses False/0 codes; parquet symbol columns are judged before the string cast",
+   "5": "the cursor file name names the session; a body naming another one is not complete and is rebuilt; non-session files are ignored; the probe requires cursor, receipt and target dates to agree"
+  },
+  "behaviour_change": "a stored run or cursor with any of these contradictions is collected again; a margin response with a malformed balance fails the whole batch",
+  "verification": {
+   "source_tests": "ten changed source test files: 1001 passed, 1 live skipped",
+   "market_refresh": "python3 -m pytest -q scripts/test_dev_tw_market_refresh.py: 574 passed, 402.95s (wall 404s, limit 600s)",
+   "deploy_selected": "test_deploy_nonprod_vm.py -k 'finmind or broker or transport or size or shared_helpers': 59 passed, 1 skipped",
+   "workflow_diagnostics_selected": "39 passed",
+   "syntax": "bash -n and git diff --check passed",
+   "counterexamples": "the new round 18 cases fail on the reviewed head",
+   "after_merge": "origin/dev 95402742e8 merged (no overlapping files): source tests 1001 passed, 1 skipped; market refresh 574 passed, 408.97s (wall 411s)"
+  }
+ },
+ "round_19": {
+  "reviewed_head": "e5e0d47b5ec8d136e8590f55e4b64fdffe41716d",
+  "fixes": {
+   "1": "every raw date layer is judged before TAIFEX writes and on SSF readback; a stored contract_family or dataset contradicting the record is refused",
+   "2": "TAIFEX and full-market rows are written only for a governed session whose 13:30 close is at or before the acquisition time",
+   "3": "margin raw security and four balances must match the stored values on preflight, terminal and both previous-session lookups",
+   "4": "a rebuilt broker cursor keeps the symbols the partition proves; a whole-day receipt naming another session is rewritten from the verified partition without a request; the per-session backfill reuse copies only readback values and is unchanged",
+   "5": "frozen base SHA and test function count corrected"
+  },
+  "behaviour_change": "a response for a closed or not yet closed session fails the run; a stored run with the contradictions above is collected again; a stored previous margin row whose raw and stored values disagree stops the next dateless batch",
+  "test_fixture_fixed": "_stub_state_with_ssf_evidence in scripts/test_dev_tw_market_refresh.py raised ValueError for a record with no date at all, failing test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_error; assertions unchanged",
+  "verification": {
+   "source_tests": "ten source test files in two batches: 584 passed in 131.50s; 458 passed, 1 live skipped in 136.60s",
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py after the fixture fix: 581 passed, 464.11s (wall 466s, limit 600s)",
+   "deploy_nonprod_vm": "all 365 cases in two batches: 181 passed, 2 skipped in 324.01s; 182 passed in 533.03s; one unsplit run exceeded 595s and does not count",
+   "workflow_diagnostics": "166 passed, 371.61s",
+   "syntax": "bash -n and git diff --check passed; diff_budget exit 0",
+   "not_run": "hosted CI for this head, hosted or outbound operations",
+   "base_of_the_runs_above": "round 19 code on base 95402742e8",
+   "after_merge_03c80b6fd9": {
+    "source_tests": "same ten files: 1042 passed, 1 skipped in 423.30s",
+    "market_refresh_two_batches": "581 cases: 240 passed in 275.87s and 341 passed in 374.76s, host load average 12-15",
+    "market_refresh_single_command": "NOT PASSED on the merged head: the official single command exceeded its 570-596s limit three times at host load 12-34; the last passing single run is the 464.11s one before the merge",
+    "deploy_nonprod_vm": "first batch 180 passed, 2 skipped, 1 failed by subprocess timeout under load (passed alone in 44s); second batch 182 passed",
+    "workflow_diagnostics": "not rerun after the merge"
+   },
+   "after_merge_772958aba0": "68 further dev commits, none in the tested files (problem-register.md auto-merged); tests not rerun",
+   "final_single_command": {
+    "tested_head": "e5b9de72ce411ca7ddf2907b352a4030577286c2 (later commits change this file only)",
+    "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py: exit 0, 581 passed in 576.01s (wall 580s, limit 600s), host load average 7-15; the margin is 24s and earlier attempts at load 12-34 timed out"
+   },
+   "after_last_dev_merge": {
+    "scope": "dev added source_ingestion/scheduler.py receipt changes after the final single-command run",
+    "affected_tests": "market refresh -k 'r8 or r13 or r15 or r18 or r19': 59 passed; adapter + receipt snapshot: 159 passed; full market chip: 113 passed; controller worker: 275 passed",
+    "not_rerun": "the whole market refresh suite and deploy tests on this merge"
+   }
+  }
+ },
+ "round_20": {
+  "reviewed_head": "137217cbef0178fe0e90c0fb4ee368bfccc0f194",
+  "fixes": {
+   "1": "margin anchors and readback compare dataset and every stated symbol layer (0/False included); a stated raw balance must be stored",
+   "2": "response header and all rows of the dataset's contracts (after-hours and spread rows included) must state the session, price_date and event_time included; rows of other contracts need only agree with themselves",
+   "3": "futures and put/call take the row date from the strict parser; an undated row fails the run",
+   "4": "the four unprofiled official chip datasets share the closed-session and date-conflict write gate",
+   "5": "broker JSON and parquet check every date name the readback reads",
+   "6": "cash preflight uses the governed calendar for session days, force and the closed-day skip, as preparation and controller do",
+   "7": "ingest_job.dataset must match the stored dataset"
+  },
+  "behaviour_change": "a response with the conflicts above, or an undated futures/put-call row, now fails the run; a cash refresh on a governed makeup Saturday is no longer skipped as weekend",
+  "request_caps": "unchanged; no new scheduled job or writer",
+  "verification": {
+   "source_tests": "ten source test files in two batches: 671 passed, 1 skipped in 359.14s; 426 passed in 209.44s",
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 586 passed in 424.80s (wall 426.11s, limit 600s), host load 10-14; earlier attempts at load 15-23 timed out and do not count",
+   "workflow": "110 passed in 252.55s",
+   "diagnostics": "56 passed in 110.85s",
+   "deploy_nonprod_vm": "-k 'source_ingest or transport or payload_size or refresh': 66 passed, 299 deselected; the rest of that file not run",
+   "syntax": "bash -n, git diff --check and diff_budget exit 0",
+   "base_of_the_runs_above": "round 20 code on dev dddc6951de; later dev syncs touched ai_status, auto_integrator, distillation, openclaw and docs only, tests not rerun",
+   "not_run": "hosted CI for this head, hosted or outbound operations"
+  }
+ },
+ "round_21": {
+  "reviewed_head": "0a50204e69760fe128f43055167cd628cc36938e",
+  "fixes": {
+   "1": "one broker trade-date gate (trading session, already published) before the per-symbol and whole-market split, in preparation, terminal coverage and the read-only proof",
+   "2": "margin rows compare symbol, symbol_canonical, venue and dataset on every layer, ingest_job.dataset included, for both lookups and the readback",
+   "3": "header-dated official rows and TDCC rows judge every raw date column; lending, day trading and TDCC read every row-date spelling",
+   "4": "futures and put/call rows without their own provider date fail before writing; header and job dates are never borrowed",
+   "5": "FinMind coverage and the storage readback apply the write's date rule to every layer of old and latest batches",
+   "6": "FinMind ISO datetimes are accepted alike under date, mdate, trade_date and Date in JSON, nested rows and the parquet path's shared validator; contradictions are refused",
+   "7": "a partial SSF source_id and a stated schema_hash other than the declared one are refused"
+  },
+  "behaviour_change": "an explicit broker date on a closed or unpublished day now spends no request; the responses above now fail the run",
+  "request_caps": "unchanged; no new scheduled job or writer",
+  "verification": {
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 590 passed in 380.17s (limit 600s). Three other single runs with this head's code were cut off at 595-598s while host load reached 11-22 and do not count; the same tests also passed in two parts (82 and 508). An r9/r8/finmind subset took 108s before this round and 101s after",
+   "source_tests": "ten source test files: 1151 passed, 1 skipped in 491.76s",
+   "workflow_and_diagnostics": "166 passed in 389.42s",
+   "deploy_nonprod_vm": "-k 'finmind or diagnos or transport or source_refresh or bounded or size': 119 passed, 1 skipped, 245 deselected in 227.61s; the rest of that file not run",
+   "not_run": "hosted CI for this head, hosted or outbound operations"
+  }
+ },
+ "round_22": {
+  "reviewed_head": "e6e5170863c6f0cb00afa1a3e39000c6e3fa2e2c",
+  "fixes": {
+   "1": "the broker fetcher refuses a closed or unpublished date before the request, and the adapter before building records (request date and row dates), so ordinary runs and DLQ replay spend no request and write nothing",
+   "2": "preflight, preparation and terminal coverage read SOURCE_INGEST_BOUNDED_TRADE_DATE strictly by one rule; a refused date is a preflight error; the variable applies to the broker profile only",
+   "3": "margin identity (symbol_canonical, venue, dataset) is judged on every raw_row level; the stored record source_id must be the writer's for its dataset, venue and stock",
+   "4": "an SSF source_id must be the writer's five-part id; only a tombstone leaves contract and month empty; other official and TAIFEX chip records are held to their writer format too",
+   "5": "TDCC undated rows are judged against every date name in the response header",
+   "6": "frozen base SHAs and the problem-register tail corrected"
+  },
+  "behaviour_change": "a stored chip record whose source_id is not its writer's is collected again; the responses above now fail the run",
+  "request_caps": "unchanged; no new scheduled job or writer",
+  "changed_existing_tests": "no assertion changed; fixtures now use writer-format source_id values",
+  "not_covered": "the request gate sits in FinMindLiveFetcher.fetch_broker_report (provider_adapters.py is outside this task), so a test double replacing that method is not gated at request time; its records are still refused",
+  "verification": {
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 606 passed in 413.91s (wall 415s, limit 600s); log_sha256 4e270d62b93dfef9dfaa52e9d77405032cf479557517da32095e2d20a373db59",
+   "source_tests": "ten source test files plus four broker files in two batches: 786 passed in 248.89s; 490 passed, 1 skipped in 175.49s",
+   "workflow": "110 passed in 235.32s",
+   "diagnostics_contract": "56 passed in 101.29s",
+   "deploy_nonprod_vm_selection": "145 selected: 138 passed, 7 failed on a fixture id the writer cannot produce, 1 skipped; after the fixture fix the 7 passed",
+   "static": "bash -n scripts/deploy_nonprod_vm.sh and git diff --check: exit 0"
+  }
+ },
+ "round_23": {
+  "reviewed_head": "05619a7562fa79f26a1d1e73ca9e5d9d5bd8da90",
+  "fixes": {
+   "1": "preflight and preparation select the session by one clock rule",
+   "2": "margin write, both previous-session lookups and readback agree on balances, identity and chain claims",
+   "3": "backfill walks governed published sessions and counts sent but failed requests, a bare OSError included",
+   "4": "chip and broker readback check writer identity and every declared date, whole-market included",
+   "5": "execute_provider_owned_adapter refuses disagreeing or unreadable trade_date/date/run_date across adapter_config, request and job before any request or replay; branch-detail rows with two dates are refused"
+  },
+  "behaviour_change": "a broker fetch config or job whose declared dates differ now fails the run, also where the job previously overrode a same-named static value",
+  "changed_existing_tests": "no assertion changed against the reviewed head; fixtures in test_deploy_nonprod_vm.py and one margin fixture now carry writer-format source ids and the balances their chain claims"
+ },
+ "verification_head": "8e5424251ad329f156a355f2259f991c21d274e0"
 }
