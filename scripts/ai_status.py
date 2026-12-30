@@ -201,6 +201,7 @@ from common import (
     DuplicateActivityJSONKeyError,
     WORKER_PROCESS_GENERATION_PREFIX,
     WORKER_PROCESS_GENERATION_SCHEMA_VERSION,
+    _activity_archive_signature,
     activity_audit_invariant_error,
     activity_audit_lock_path,
     activity_audit_source_paths_unlocked,
@@ -6973,21 +6974,13 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
 _ReassignmentAuditCache = dict[str, list[tuple[datetime, dict[str, Any]]]]
 
 
-def reject_stale_reviewer_trailer_at_handoff(
+def _handoff_reviewer_drift(
     task: Mapping[str, Any], binding: Mapping[str, Any],
-    *, audit_cache: _ReassignmentAuditCache | None = None,
-) -> None:
-    """Refuse a delivered head whose Reviewer trailer names a replaced reviewer.
-
-    Only fires when an audited reassignment chain already carries the trailer's
-    reviewer to the current reviewer; everything else is left to the existing
-    done-time verification. Best effort on unavailable git/audit data.
-    """
-
+) -> str:
     head = str(binding.get("head_sha") or "").strip().lower()
     current = canonical_agent_name(task.get("reviewer"))
     if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not current:
-        return
+        return ""
     try:
         repository_root = Path.cwd()
         body = run_git_command(
@@ -6996,21 +6989,39 @@ def reject_stale_reviewer_trailer_at_handoff(
             required=False,
         )
     except OSError:
-        return
+        return ""
     trailer = _commit_trailer_checker().parse_trailers(body).get("Reviewer")
     trailer_reviewer = canonical_agent_name(trailer) if trailer else ""
     if not trailer_reviewer or trailer_reviewer == current:
-        return
+        return ""
     if trailer_reviewer not in KNOWN_AGENTS:
+        return ""
+    return trailer
+
+
+def reject_stale_reviewer_trailer_at_handoff(
+    task: Mapping[str, Any], binding: Mapping[str, Any],
+    *, audit_cache: _ReassignmentAuditCache | None = None,
+    expected_drift: str | None = None,
+) -> None:
+    """Refuse only a proven replacement. Unavailable audit remains best effort."""
+    trailer = _handoff_reviewer_drift(task, binding)
+    if expected_drift is not None and expected_drift != trailer:
+        raise SystemExit("Reviewer trailer changed during handoff preflight")
+    if not trailer:
         return
+    head = str(binding["head_sha"]).strip().lower()
+    current = canonical_agent_name(task.get("reviewer"))
+    trailer_reviewer = canonical_agent_name(trailer)
     task_id = str(task.get("id") or "").strip()
     try:
-        audited = _audited_reassignment_events(
-            task_id, source="handoff reviewer trailer admission", unavailable_message=""
-        )
-        # Only a complete read can supply evidence for the separate owner walk.
-        if audit_cache is not None:
-            audit_cache[task_id] = audited
+        audited = audit_cache.get(task_id) if audit_cache is not None else None
+        if audited is None:
+            audited = _audited_reassignment_events(
+                task_id, source="handoff reviewer trailer admission", unavailable_message=""
+            )
+            if audit_cache is not None:
+                audit_cache[task_id] = audited
         _walk_audited_role_chain(
             audited,
             role="reviewer",
@@ -7200,6 +7211,7 @@ def reviewer_authored_head_message(
 def reject_owner_trailer_mismatch_at_handoff(
     task: Mapping[str, Any], binding: Mapping[str, Any],
     *, audit_cache: _ReassignmentAuditCache | None = None,
+    expected_commits: list[tuple[str, str, str]] | None = None,
 ) -> None:
     """Refuse a delivered head whose task commits name an agent other than the owner.
 
@@ -7218,7 +7230,10 @@ def reject_owner_trailer_mismatch_at_handoff(
     # The handoff holds the task lock. Reuse this task's audit for each commit.
     if audit_cache is None:
         audit_cache = {}
-    for sha, found, commit_ts in _task_commit_agents(task_id, binding, trailers_only=True):
+    commits = _task_commit_agents(task_id, binding, trailers_only=True)
+    if expected_commits is not None and commits != expected_commits:
+        raise SystemExit("Task commits changed during handoff preflight")
+    for sha, found, commit_ts in commits:
         if canonical_agent_name(found) == owner:
             continue
         try:
@@ -7237,6 +7252,76 @@ def reject_owner_trailer_mismatch_at_handoff(
                 f"it; amend the commit so its LLM-Agent trailer is `{owner}` "
                 f"before review."
             ) from None
+
+
+@dataclass(frozen=True)
+class _HandoffArchiveAudit:
+    task_digest: str
+    binding: dict[str, Any]
+    log: Path
+    reviewer_drift: str
+    commits: list[tuple[str, str, str]]
+    signatures: list[tuple[Any, ...]]
+    events: list[tuple[datetime, dict[str, Any]]]
+
+    def finish(self, task: dict[str, Any], binding: dict[str, Any]) -> _ReassignmentAuditCache:
+        """Revalidate the archive prefix and read every remaining source under lock."""
+        if (self.task_digest != task_mutation_cas_digest(task)
+                or self.binding != binding or self.log != LOG_FILE):
+            raise SystemExit("Task or delivery changed during handoff audit")
+        count = len(self.signatures)
+        task_id = task["id"]
+        try:
+            with activity_audit_lock_file(LOG_FILE, shared=True):
+                paths = activity_audit_source_paths_unlocked(LOG_FILE)
+                prefix = [_activity_archive_signature(path) for path in paths[:count]]
+                if prefix != self.signatures or not paths or paths[-1] != LOG_FILE:
+                    raise SystemExit("Activity sources changed during handoff audit")
+                # This includes any newly rotated archives and the entire live
+                # tail, even if only unrelated writers ran during preflight.
+                try:
+                    suffix = _audited_reassignment_events(
+                        task_id, source="handoff audit tail", unavailable_message="",
+                        validated_paths=paths[count:],
+                    )
+                except SystemExit:
+                    return {}
+        except (FileNotFoundError, RuntimeError):
+            # Use the original reader and its role-specific failure policies.
+            return {}
+        # Stable source order on ties, including backdated events in the tail.
+        return {task_id: sorted(self.events + suffix, key=lambda item: item[0])}
+
+
+def _prepare_handoff_archive_audit(
+    task: dict[str, Any], binding: dict[str, Any],
+) -> _HandoffArchiveAudit | None:
+    """Git drift triggers pre-reading only. No admission decision crosses locks."""
+    task_id = task["id"]
+    drift = _handoff_reviewer_drift(task, binding)
+    commits = _task_commit_agents(task_id, binding, trailers_only=True)
+    owner = canonical_agent_name(task.get("owner"))
+    if not drift and all(canonical_agent_name(agent) == owner for _, agent, _ in commits):
+        return None
+    try:
+        with activity_audit_lock_file(LOG_FILE, shared=True):
+            paths = activity_audit_source_paths_unlocked(LOG_FILE)
+            if len(paths) < 2 or paths[-1] != LOG_FILE:
+                return None
+            archives = paths[:-1]
+            signatures = [_activity_archive_signature(path) for path in archives]
+        # Immutable archives only. Never hold even the audit lock while
+        # decoding historical rows. No partial scan can seed the owner walk.
+        events = _audited_reassignment_events(
+            task_id, source="handoff archive audit", unavailable_message="",
+            validated_paths=archives,
+        )
+    except (FileNotFoundError, RuntimeError, SystemExit):
+        return None
+    return _HandoffArchiveAudit(
+        task_mutation_cas_digest(task), deepcopy(binding), LOG_FILE, drift, commits,
+        signatures, events,
+    )
 
 
 def command_handoff(state: dict[str, Any], args: list[str]) -> None:
@@ -7264,9 +7349,14 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
     ):
         raise SystemExit(f"{task_id} review admission returned no evidence manifest identity")
     # Share validated events only within this locked handoff, never role decisions.
-    audit_cache: _ReassignmentAuditCache = {}
-    reject_stale_reviewer_trailer_at_handoff(task, binding, audit_cache=audit_cache)
-    reject_owner_trailer_mismatch_at_handoff(task, binding, audit_cache=audit_cache)
+    audit = preflight.get("handoff_archive_audit")
+    audit_cache = audit.finish(task, binding) if audit else {}
+    reject_stale_reviewer_trailer_at_handoff(
+        task, binding, audit_cache=audit_cache, expected_drift=audit.reviewer_drift if audit else None,
+    )
+    reject_owner_trailer_mismatch_at_handoff(
+        task, binding, audit_cache=audit_cache, expected_commits=audit.commits if audit else None,
+    )
     conflict = reviewer_authored_head_message(
         {**task, "status": "review", DELIVERY_BINDING_KEY: binding}, to_agent
     )
@@ -7516,6 +7606,7 @@ def _activity_events_across_sources(
     log_path: Path,
     *,
     source: str,
+    validated_paths: list[Path] | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """Yield activity-log event dicts across live + archived sources, oldest first.
 
@@ -7534,7 +7625,9 @@ def _activity_events_across_sources(
     line drop a reassignment hop out of the chain.
     """
 
-    for audit_source in activity_audit_source_paths_unlocked(log_path):
+    if validated_paths is None:
+        validated_paths = activity_audit_source_paths_unlocked(log_path)
+    for audit_source in validated_paths:
         if audit_source.suffix == ".gz":
             with gzip.open(audit_source, "rb") as handle:
                 payload = handle.read()
@@ -7554,10 +7647,13 @@ def _activity_events_across_sources(
 
 def _assignment_audit_events(
     *, source: str, unavailable_message: str,
+    validated_paths: list[Path] | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """Translate source failures during iteration without retaining past events."""
     try:
-        yield from _activity_events_across_sources(LOG_FILE, source=source)
+        yield from _activity_events_across_sources(
+            LOG_FILE, source=source, validated_paths=validated_paths
+        )
     except (FileNotFoundError, RuntimeError) as exc:
         raise SystemExit(unavailable_message) from exc
 
@@ -7567,6 +7663,7 @@ def _audited_reassignment_events(
     *,
     source: str,
     unavailable_message: str,
+    validated_paths: list[Path] | None = None,
 ) -> list[tuple[datetime, dict[str, Any]]]:
     """Return canonical audited `task_reassigned` events for a task, oldest first.
 
@@ -7585,7 +7682,9 @@ def _audited_reassignment_events(
     """
 
     audited: list[tuple[datetime, dict[str, Any]]] = []
-    for event in _assignment_audit_events(source=source, unavailable_message=unavailable_message):
+    for event in _assignment_audit_events(
+        source=source, unavailable_message=unavailable_message, validated_paths=validated_paths,
+    ):
         validated = task_machine.validate_assignment_activity_event(event)
         if validated is None or validated.task_id != task_id or not validated.old_owner:
             continue
@@ -9895,6 +9994,13 @@ def prepare_external_mutation_preflight(
             raise SystemExit(
                 f"{task_id} review admission returned no evidence manifest identity"
             )
+        if binding.get("kind") == "pull_request":
+            audit = _prepare_handoff_archive_audit(task, binding)
+            if audit is not None:
+                # A long scan must not widen the PR freshness window.
+                if resolve_handoff_delivery_binding(task, load_config()) != binding:
+                    raise SystemExit(f"{task_id} delivery changed during handoff audit")
+                payload["handoff_archive_audit"] = audit
         payload[DELIVERY_BINDING_KEY] = deepcopy(binding)
         return payload
 
