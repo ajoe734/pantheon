@@ -4,8 +4,8 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "b4db13bc731b597e86d6df9db9b172f3a4cd7c85",
- "code_commit": "e9a4d9233d6c92fe95f7a41f70d2090b2e4ad9de",
+ "base_commit": "40c5c00549606040e22f4a94f2c976cf73aa8f10",
+ "code_commit": "0ea4c85f2d495c2bbc2a90ba118f4653c269e7a6",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
@@ -71,50 +71,66 @@
   "Review of 1a291090b0: the probe refuses booleans as served amounts (same) and as inline rank claims, and refuses pnl_carry_basis on any layer (entry, performance_context, telemetry_summary) of a runtime row, inline ranking or ranking item not proven carried. 18 of the first 20 new cases failed before the fix.",
   "Review of 6bbdad90cc: with collected_at and last_event_at both absent, staleness.last_known_at is the report time only when it equals last_heartbeat_at, the field the telemetry owner derives it from and clears on rebind; the adopted time keeps the readable, not-future and binding-start checks, and primary times keep their priority. Paused fixtures now project both times. Cases: heartbeat missing, later, earlier, before the binding, future, unreadable, heartbeat without last_known_at, and a primary time without a heartbeat, on both witnesses; 48 of the selected 176 attribution runs fail on the previous helper.",
   "Review of 5e26aeb6d3 (AC2/3): report times and the collected_at/last_event_at pairing compare as readable zoned instants, not strings; when no last_known_at was written and the report is neither heartbeat-stale nor degraded, last_heartbeat_at alone attributes it. Expired or degraded reports still need both, naming one instant; unreadable, unzoned, future, contradictory and pre-binding times stay refused. Cases added to both witnesses; with the previous helper the suites give 40 failed, 1439 passed. The +08:00 and offset spellings are contract replays, not observed online.",
-  "Review of ba1518fb5d (AC2/3): a present staleness block is fresh only when it has a numeric age below a numeric threshold and no is_stale, stale status or last_known_at; an incomplete, at-threshold or non-object block is stale. Report attribution is unchanged: without a primary time, only a last_known_at naming the heartbeat instant dates such a block (stale, three members), otherwise the book is unproven (two members). Absent staleness is unchanged. Behavior change: age_seconds == threshold_seconds was fresh and is now stale, because the owner truncates the age. Five block cases x start field x scalar run on both witnesses; with the previous helper the suites give 42 failed, 1479 passed."
+  "Review of ba1518fb5d (AC2/3): a present staleness block is fresh only when it has a numeric age below a numeric threshold and no is_stale, stale status or last_known_at; an incomplete, at-threshold or non-object block is stale. Report attribution is unchanged: without a primary time, only a last_known_at naming the heartbeat instant dates such a block (stale, three members), otherwise the book is unproven (two members). Absent staleness is unchanged. Behavior change: age_seconds == threshold_seconds was fresh and is now stale, because the owner truncates the age. Five block cases x start field x scalar run on both witnesses; with the previous helper the suites give 42 failed, 1479 passed.",
+  "Rework after Branch CI run 52843819422 failed at head f6caa9aa16 (both parameters of test_release_probe_replays_heartbeat_between_pulse_and_owner_read refused independent_identity_ambiguous before telemetry): _binding_claims_match accepts a binding_id equal to the record's own persona_capital_binding_id only beside an explicit, matching runtime_binding_id (the capital authority reference, as in services/control-plane/bff/tests/test_pm12_request_scoped_reads.py and the runtime_binding_id-first order of _trading_pulse_binding_id). The check is shared by both witnesses and the paused-book proof. An unrelated binding_id, repeats and cross-tenant claims are still refused. No fixture was changed. Adds one positive unit test and one refusal case on both witnesses."
  ],
  "changed_sha256": {
-  "acceptance/trading_pulse_facts.py": "684129d22eb97283f5d8ea4fbe36bd3f01c4b0668f3fded406930d4b28637b1d",
+  "acceptance/trading_pulse_facts.py": "df3c25f13c3c69becb28779d5e084f598bdd9665d69d9b5f2b92a7c3e25f6102",
   "acceptance/probes/trading-pulse-operator": "76c4906b18ed03611425e32e99f94494ad68ce8fa704c33b5f25e6d8c11ab557",
-  "acceptance/test_trading_pulse_operator.py": "8e4ff223ab81b6210fd9233515cea8dc8581a5552b0fa6acb3598da4e097385c",
+  "acceptance/test_trading_pulse_operator.py": "b7a1bacb968f462314d1bff17190b34018849973c4de1e75e4e308ec001c905f",
   "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
-  "scripts/test_run_dev_trading_pulse_readonly_qa.py": "86a6082362df54c011341a1448aca97907952e52b2f7ebba794c9222875d9609"
+  "scripts/test_run_dev_trading_pulse_readonly_qa.py": "2f4f4a4930c8614f3452566416d5c1d549a3bbc4e817574e42ee1118a345cacc"
  },
  "validation": [
   {
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+   "exit_code": 0,
+   "result": "10 passed (after the CI rework; dev then merged again for a docs/operations/problem-register.md-only change)"
+  },
+  {
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py",
+   "exit_code": 0,
+   "result": "959 passed (after the CI rework; dev then merged again for a docs/operations/problem-register.md-only change)"
+  },
+  {
+   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_run_dev_trading_pulse_readonly_qa.py",
+   "exit_code": 0,
+   "result": "565 passed (after the CI rework; dev then merged again for a docs/operations/problem-register.md-only change)"
+  },
+  {
    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
    "exit_code": 0,
-   "result": "1521 passed (after merging dev b4db13bc73, head 58d799e919)"
+   "result": "Historical, not rerun at this head. 1521 passed (after merging dev b4db13bc73, head 58d799e919)"
   },
   {
    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k trading_pulse",
    "exit_code": 0,
-   "result": "6 passed, 521 deselected"
+   "result": "6 passed, 521 deselected (rerun after the CI rework)"
   },
   {
    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_cross_repo_release_controller.py -k trading_pulse",
    "exit_code": 0,
-   "result": "1 passed, 133 deselected"
+   "result": "1 passed, 133 deselected (rerun after the CI rework)"
   },
   {
    "command": "python3 scripts/check_storage_manifest.py",
    "exit_code": 0,
-   "result": "passed=true, entries=408"
+   "result": "passed=true, entries=408 (rerun after the CI rework)"
   },
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
    "exit_code": 0,
-   "result": "passed; production +1218/-133, test +2802/-6, docs/evidence +261/-3 (before this evidence refresh)"
+   "result": "passed; production +1220/-133, test +2823/-6, docs/evidence +266/-3 (before this evidence refresh)"
   },
   {
    "command": "the two witness suites with -k attributes_a_report, _pulse_paused_book_is_proven loaded in isolation from PR #9555 (head e2369b24dd) by a temporary plugin outside the repository",
    "exit_code": 0,
-   "result": "304 passed, 1217 deselected (after the dev merge)"
+   "result": "Historical, not rerun at this head. 304 passed, 1217 deselected (after the dev merge)"
   },
   {
    "command": "git diff --check origin/dev...HEAD",
    "exit_code": 0,
-   "result": "clean"
+   "result": "clean (rerun after the CI rework)"
   },
   {
    "command": "isolated 128-case Qinghe time matrix (collected_at, last_event_at, ledger_cash_as_of each 29/30/31s or absent around a 23:36:30Z book, with and without summary scalars)",
@@ -175,25 +191,25 @@
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
    "finding": "Re-measured after merging dev (with #9540): the BFF test projection still counts three members for these Qinghe-only mutations of the test matrix, where both witnesses report two (16072.833438 TWD). * = only without summary scalars, + = only with them: account_foreign_binding_id book_before_period book_deployment_stage_live book_foreign_runtime_binding_id book_holds_positions counted_fill_ids_exceed_book counted_fill_ids_not_a_list currency_from_foreign_binding_ref currency_from_foreign_pool_obs* currency_from_foreign_runtime_mark currency_from_foreign_runtime_obs* currency_from_foreign_tenant_mark currency_from_foreign_tenant_obs* currency_from_obs_ahead_of_book_fills* currency_from_obs_period_after_as_of* currency_from_unattributed_runtime_obs* currency_from_unbooked_binding_obs* currency_from_unbound_mark currency_from_unbound_obs* earlier_obs_ahead_of_book_fills earlier_obs_in_other_currency+ earlier_obs_mark_in_other_currency+ facts_deployment_mode_live facts_foreign_binding_id held_underlying_beside_flat_book last_fill_deployment_stage_live obs_foreign_pnl_binding_id obs_foreign_runtime_binding_id positions_status_unavailable positions_unavailable_reason_only raw_metrics_foreign_runtime zero_fills_with_last_fill zero_fills_with_pnl. The projection skips _pulse_matching_record, so the environment, activation-time and future-time cases it also counts as three are left out: the product join refuses them.",
-   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
+   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task. PR #9555 has since merged into dev; this product residual was not re-measured."
   },
   {
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
    "finding": "The witness is stricter than the product for two Qinghe-only mutations: ledger_book.initial_cash unlike the book capital, and an earlier sample's ledger_currency unlike the book currency. The BFF test projection counts three members with and without summary scalars; both witnesses count two (16072.833438 TWD).",
-   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
+   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task. PR #9555 has since merged into dev; this product residual was not re-measured."
   },
   {
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
    "finding": "The product bounds the book time by max(performance_context.snapshot_at, collected_at or last_event_at); the witness bounds it by the report's own time. A book written after collected_at, e.g. collected_at=23:36:29Z with event_time=23:36:30Z, is carried by the product and refused by the witness (20 of 128 time cases).",
-   "disposition": "Product source-bound residual. The witness is not loosened to follow the product (AC2); the probe reports the mismatch."
+   "disposition": "Product source-bound residual. The witness is not loosened to follow the product (AC2); the probe reports the mismatch. PR #9555 has since merged into dev; this product residual was not re-measured."
   },
   {
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback and stdlib witness",
    "finding": "When the product drops a contradictory book from the subtotal (e.g. cash seen after collection) and the summary has no scalar, the row still shows PnL projected from the valuation observation. The book is not independently proven, so the witness keeps reporting inline_pnl_mismatch/metric_mismatch:pnl while the subtotal checks pass.",
-   "disposition": "Row provability is judged separately from the subtotal refusal; stays fail-closed (AC2)."
+   "disposition": "Row provability is judged separately from the subtotal refusal; stays fail-closed (AC2). PR #9555 has since merged into dev; this product residual was not re-measured."
   },
   {
    "class": "RC6 WP6.5",
@@ -204,7 +220,7 @@
   {
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task.",
+   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task. PR #9555 has since merged into dev; this product residual was not re-measured.",
    "finding": "The product still counts Qinghe (three members, 17978.110563) where both witnesses count two (16072.833438) because a valuation is later than the report can prove: collected_at=23:36:30Z, last_event_at=as_of=23:36:31Z; as_of 32s; and a missing, earlier, future or unreadable watermark, or collected_at unlike last_event_at."
   },
   {
@@ -217,7 +233,7 @@
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_matching_record, outside this task's artifacts)",
    "finding": "The BFF join reads collected_at or last_event_at and skips the binding-start check when both are absent. Measured on the merged dev projection: with activated_at or created_at 06:00:00Z and only last_known_at 05:57:13Z the product counts three members (17978.110563), both witnesses two (16072.833438). Open PR #9555 (head 456d26ca13422124b1df70239132ccc76448d1be, BFF-MGMT-PAPER-PAUSED-BOOK-SOURCE-TIME-20261230) does not change _pulse_matching_record; its diff bounds the book by source event times, and was read, not run.",
-   "disposition": "Witness fails closed. BFF join tightening belongs to the BFF card; no BFF file changed here."
+   "disposition": "Witness fails closed. BFF join tightening belongs to the BFF card; no BFF file changed here. PR #9555 has since merged into dev; this product residual was not re-measured."
   },
   {
    "class": "RC6 WP6.5",
@@ -235,7 +251,7 @@
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
    "finding": "With collected_at and last_event_at both absent and a missing, contradictory or invalid heartbeat, both witnesses count two members. The dev projection (255f923f85) counts three in all seven such cases; the #9555 function (blob 7aaa8bd2b7) still counts three when last_heartbeat_at is a later valid time than last_known_at, or when only last_heartbeat_at is present.",
-   "disposition": "Witness fails closed, so hosted QA would report the difference. No BFF file changed here."
+   "disposition": "Witness fails closed, so hosted QA would report the difference. No BFF file changed here. PR #9555 has since merged into dev; this product residual was not re-measured."
   },
   {
    "class": "RC6 WP6.5",
