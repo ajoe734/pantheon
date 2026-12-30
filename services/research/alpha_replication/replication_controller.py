@@ -296,7 +296,8 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
     will apply (the weekly template evaluation is not running a batch, memory allows a 60-symbol evaluation, and
     the governed evaluation dataset loads, and any declared fundamental inputs cover every filer in the governed boundary
     before the gate's in-sample window starts), so no card is approved while its data is unavailable."""
-    from services.research.alpha_replication.admission import card_fundamental_coverage_reason
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication.admission import _card_strategy_inputs
     from services.research.alpha_replication.card_production_wiring import (
         GOVERNED_MARKET_DATASET_ID,
         WHOLE_MARKET_SCOPE,
@@ -309,33 +310,47 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig", *,
         note_refused_market_read,
     )
 
+    class ReadDeferred(Exception):
+        """A resource hold, separate from a missing or corrupt market series."""
+
     loaded: dict[str, Any] = {}
 
     def readiness(entry: Mapping[str, Any], demand: Mapping[str, Any]) -> str | None:
-        if reuse_loaded_market and "resolved" in loaded:
-            resolved_cached = loaded["resolved"]
-            market = resolved_cached.get("candidate_pool_market") if isinstance(resolved_cached, Mapping) else None
-            return card_fundamental_coverage_reason(entry, market, dataset=resolved_cached)
-        # Held, not just looked at: the dataset load below is itself a whole-market allocation.
-        if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
-            return TEMPLATE_BATCH_RUNNING_REASON
-        try:
+        locked = False
+
+        def guard_read() -> None:
+            # Acquire once per call, but recheck headroom before each new series.
+            nonlocal locked
+            if not locked:
+                locked = MARKET_EVALUATION_LOCK.acquire(blocking=False)
+                if not locked:
+                    raise ReadDeferred(TEMPLATE_BATCH_RUNNING_REASON)
             blocked = check_market_memory_or_in_flight(config.memory_probe)
             if blocked:
-                return blocked
-            reason, resolved = load()
-            CARD_MARKET_READ.set()
-            if reason is None:
+                raise ReadDeferred(blocked)
+
+        try:
+            resolved = loaded.get("resolved")
+            if resolved is None:
+                guard_read()
+                reason, resolved = load()
+                CARD_MARKET_READ.set()
+                if reason is not None:
+                    note_refused_market_read(config.memory_probe)
+                    return reason
                 MARKET_WORK_DONE.set()  # the dataset was loaded: its heap stays behind
-                if reuse_loaded_market and isinstance(resolved, Mapping):
+                if reuse_loaded_market:
                     loaded["resolved"] = resolved
-                market = resolved.get("candidate_pool_market") if isinstance(resolved, Mapping) else None
-                return card_fundamental_coverage_reason(entry, market, dataset=resolved)
-            else:
-                note_refused_market_read(config.memory_probe)
-            return reason
+            gaps = tds.gate_market_fundamental_coverage_gaps(
+                _card_strategy_inputs(entry), resolved.get("candidate_pool_market"),
+                dataset=resolved, before_mixed_read=guard_read,
+            )
+            return tds.format_fundamental_coverage_reason(gaps)
+        except ReadDeferred as exc:
+            return str(exc)
         finally:
-            MARKET_EVALUATION_LOCK.release()
+            if locked:
+                MARKET_EVALUATION_LOCK.release()
 
     def load() -> tuple[str | None, Mapping[str, Any] | None]:
         if config.dataset_resolver is None:
