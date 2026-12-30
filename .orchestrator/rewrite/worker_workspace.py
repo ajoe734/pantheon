@@ -1478,13 +1478,6 @@ def _engineering_resume_refusal(
     if refusal:
         return refusal
     lease = state["worker_worktrees"]["leases"][task_id]
-    active_statuses = set(ready_dispatch_settings(config).get("active_worker_statuses", []))
-    if any(
-        str(worker.get("task_id") or "") == task_id
-        and worker.get("status") in active_statuses
-        for worker in (state.get("workers") or {}).values()
-    ):
-        return "active_worker"
 
     record = ((state.get("queue") or {}).get("events") or {}).get(
         str(lease.get("last_queue_event_id") or "")
@@ -1566,6 +1559,10 @@ def _engineering_resume_refusal(
     return "history.incomplete"
 
 
+def _status_root(config: dict[str, Any]) -> str:
+    return str(config_path(config, "status_file").parents[0].resolve())
+
+
 def _owner_lease_refusal(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -1577,32 +1574,46 @@ def _owner_lease_refusal(
     worktree_path: Path,
     source_root: Path,
     base_ref: str,
+    required: bool = True,
 ) -> str | None:
-    """Return why the runtime lease does not attribute this checkout to actor."""
+    """Return why the runtime lease does not attribute this checkout to actor.
+
+    Without ``required`` a lease, or a field of it, may be absent; whatever it
+    does say must still agree.
+    """
     supervisor = _supervisor_module()
     leases = (state.get("worker_worktrees") or {}).get("leases") or {}
     lease = leases.get(task_id)
-    if not isinstance(lease, Mapping):
-        return "lease"
-    for field, expected in (
-        ("task_id", task_id), ("workspace_task_id", task_id),
-        ("repository_id", repository_id), ("base_ref", base_ref),
-    ):
-        if str(lease.get(field) or "") != expected:
-            return f"lease.{field}"
-    if str(lease.get("branch") or "") != branch:
-        return "lease.branch"
-    for field, expected_path in (("path", worktree_path), ("source_root", source_root)):
-        if not lease.get(field) or Path(str(lease[field])).resolve() != expected_path.resolve():
-            return f"lease.{field}"
-    if supervisor.canonical_agent_name(config, str(lease.get("last_target_agent") or "")) != actor:
-        return "lease.last_target_agent"
     if any(
         key != task_id and isinstance(other, Mapping) and other.get("path")
         and _paths_overlap(worktree_path, Path(str(other["path"])))
         for key, other in leases.items()
     ):
         return "conflicting_lease"
+    if not isinstance(lease, Mapping):
+        return "lease" if required or lease is not None else None
+
+    def differs(field: str, matches: Callable[[str], bool], optional: bool = False) -> bool:
+        value = str(lease.get(field) or "")
+        return not matches(value) if value else required and not optional
+
+    for field, expected in (
+        ("task_id", task_id), ("workspace_task_id", task_id),
+        ("repository_id", repository_id), ("base_ref", base_ref), ("branch", branch),
+    ):
+        if differs(field, expected.__eq__):
+            return f"lease.{field}"
+    for field, expected_path, optional in (
+        ("path", worktree_path, False), ("source_root", source_root, False),
+        ("status_root", Path(_status_root(config)), True),
+    ):
+        if differs(field, lambda value: Path(value).resolve() == expected_path.resolve(), optional):
+            return f"lease.{field}"
+    if differs(
+        "last_target_agent",
+        lambda value: supervisor.canonical_agent_name(config, value) == actor,
+    ):
+        return "lease.last_target_agent"
     return None
 
 
@@ -1632,7 +1643,6 @@ def _exited_owner_resume_refusal(
     worktree_path: Path,
     source_root: Path,
     base_ref: str,
-    queue_event_id: str | None,
 ) -> str | None:
     """Return why the previous same-owner writer is not proven to have exited.
 
@@ -1654,8 +1664,7 @@ def _exited_owner_resume_refusal(
         return "task.waiting_for"
     lease = state["worker_worktrees"]["leases"][task_id]
     event_id = str(lease.get("last_queue_event_id") or "")
-    events = (state.get("queue") or {}).get("events") or {}
-    record = events.get(event_id)
+    record = ((state.get("queue") or {}).get("events") or {}).get(event_id)
     intent = record.get("intent") if isinstance(record, Mapping) else None
     if not isinstance(intent, Mapping):
         return "lease.last_queue_event_id"
@@ -1666,27 +1675,6 @@ def _exited_owner_resume_refusal(
         or supervisor.canonical_agent_name(config, str(intent.get("target_agent") or "")) != actor
     ):
         return "queue.intent"
-    in_flight = {"started", "waiting_approval", "suspended_approval"}
-    if (events.get(queue_event_id) or {}).get("status") in in_flight or any(
-        key != queue_event_id and isinstance(other, Mapping)
-        and (other.get("intent") or {}).get("task_id") == task_id
-        and other.get("status") in in_flight
-        for key, other in events.items()
-    ):
-        return "queue.in_flight"
-    workers = [
-        worker for worker in (state.get("workers") or {}).values()
-        if worker.get("task_id") == task_id
-        or worker.get("workspace_path") == str(worktree_path)
-    ]
-    if any(
-        str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
-        or pid_is_alive(worker.get("pid"))
-        for worker in workers
-    ):
-        return "active_worker"
-    if _unreleased_delivery(config, state, task_id):
-        return "queue.unreleased_lease"
     # Exit evidence must belong to the run that held this delivery. A requeue
     # erases that identity, so an older retry/approval parent cannot stand in.
     named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
@@ -1718,6 +1706,35 @@ def _exited_owner_resume_refusal(
     return None
 
 
+def _delivery_contradicts(
+    config: dict[str, Any], lease: Mapping[str, Any], event_id: str,
+    intent: Mapping[str, Any], worker: Mapping[str, Any],
+) -> bool:
+    """True if any provided identity of a delivery disagrees with its lease.
+
+    A field a record does not carry proves nothing either way.
+    """
+    expected = {
+        "event_id": event_id, "queue_event_id": event_id,
+        "task_id": intent.get("task_id"), "task_generation": intent.get("task_generation"),
+        "workspace_mode": "isolated_worktree",
+        "workspace_path": lease.get("path"), "workspace_branch": lease.get("branch"),
+        "workspace_repository_id": lease.get("repository_id"),
+        "workspace_source_root": lease.get("source_root"),
+        "workspace_base_ref": lease.get("base_ref"), "status_root": _status_root(config),
+    }
+    snapshot = worker.get("request_snapshot") or {}
+    return any(
+        source.get(field) not in (None, "") and value not in (None, "")
+        and str(source[field]) != str(value)
+        for source in (
+            intent, intent.get("metadata") or {},
+            worker, snapshot, snapshot.get("metadata") or {},
+        )
+        for field, value in expected.items()
+    )
+
+
 def _run_exit_proven(
     config: dict[str, Any], state: Mapping[str, Any], event_id: str,
     intent: Mapping[str, Any], run: str, lease: Mapping[str, Any],
@@ -1726,15 +1743,7 @@ def _run_exit_proven(
     worker = (state.get("workers") or {}).get(run)
     if not isinstance(worker, Mapping):
         return False
-    # A record that places the run somewhere else is not about this checkout.
-    if any(
-        worker.get(field) and str(worker[field]) != str(lease.get(key) or "")
-        for field, key in (
-            ("workspace_path", "path"), ("workspace_branch", "branch"),
-            ("workspace_repository_id", "repository_id"),
-            ("workspace_source_root", "source_root"),
-        )
-    ):
+    if _delivery_contradicts(config, lease, event_id, intent, worker):
         return False
     canonical = _supervisor_module().canonical_agent_name
     agent = str(worker.get("logical_agent_id") or worker.get("agent_id") or "")
@@ -1760,6 +1769,62 @@ def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_
         if len(named) > 1 or not _run_exit_proven(config, state, event_id, intent, *named, lease):
             return True
     return False
+
+
+def _resume_conflict_refusal(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    *,
+    task_id: str,
+    actor: str,
+    repository_id: str,
+    branch: str,
+    worktree_path: Path,
+    source_root: Path,
+    base_ref: str,
+    queue_event_id: str | None,
+) -> str | None:
+    """Conflicts and competing writers that block every owner-WIP resume."""
+    refusal = _owner_lease_refusal(
+        config, state, task_id=task_id, actor=actor, repository_id=repository_id,
+        branch=branch, worktree_path=worktree_path, source_root=source_root,
+        base_ref=base_ref, required=False,
+    )
+    if refusal:
+        return refusal
+    events = (state.get("queue") or {}).get("events") or {}
+    in_flight = {"started", "waiting_approval", "suspended_approval"}
+    if (events.get(queue_event_id) or {}).get("status") in in_flight or any(
+        key != queue_event_id and isinstance(other, Mapping)
+        and (other.get("intent") or {}).get("task_id") == task_id
+        and other.get("status") in in_flight
+        for key, other in events.items()
+    ):
+        return "queue.in_flight"
+    workers = [
+        worker for worker in (state.get("workers") or {}).values()
+        if worker.get("task_id") == task_id
+        or worker.get("workspace_path") == str(worktree_path)
+    ]
+    if any(
+        str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
+        or pid_is_alive(worker.get("pid"))
+        for worker in workers
+    ):
+        return "active_worker"
+    if _unreleased_delivery(config, state, task_id):
+        return "queue.unreleased_lease"
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
+    leased_id = str(lease.get("last_queue_event_id") or "")
+    if leased_id in events:
+        intent = events[leased_id].get("intent") or {}
+        leased = [w for w in workers if w.get("queue_event_id") == leased_id]
+        if intent.get("task_id", task_id) != task_id or any(
+            _delivery_contradicts(config, lease, leased_id, intent, worker)
+            for worker in leased or [{}]
+        ):
+            return "writer_identity_conflict"
+    return None
 
 
 def _worktree_has_live_process(worktree_path: Path) -> bool:
@@ -1935,6 +2000,35 @@ def _bounded_git_bytes(worktree_path: Path, args: list[str], limit: int | None) 
     return bytes(output)
 
 
+# Archived patches must restore with `git apply`: no textconv, external diff,
+# colour or diff.* setting may rewrite them.
+_RAW_DIFF = (
+    "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.suppressBlankEmpty=false",
+    "diff", "--binary", "--no-textconv", "--no-ext-diff", "--no-color", "--unified=3",
+    "--submodule=short", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/",
+)
+_PATCH_COMMANDS = (
+    ("diff.patch", _RAW_DIFF),
+    ("diff-staged.patch", (*_RAW_DIFF, "--cached")),
+)
+
+
+def _staged_patch_restores_index(worktree_path: Path, patch: bytes) -> bool:
+    """True if HEAD plus the patch rebuilds every staged blob and mode."""
+    with tempfile.TemporaryDirectory() as scratch:
+        index, patch_file = Path(scratch) / "index", Path(scratch) / "staged.patch"
+        _index_git(worktree_path, "read-tree", "HEAD", index=index)
+        if patch:
+            patch_file.write_bytes(patch)
+            _index_git(
+                worktree_path, "apply", "--cached", "--whitespace=nowarn", str(patch_file),
+                index=index,
+            )
+        listing = ("ls-files", "--stage", "-z")
+        return _index_git(worktree_path, *listing, index=index) == _index_git(worktree_path, *listing)
+
+
 def _owner_archive_matches(
     config: dict[str, Any], archive_dir: Path, worktree_path: Path,
 ) -> bool:
@@ -1978,12 +2072,11 @@ def _owner_archive_matches(
         problem, patches = _verify_archive_payloads(archive_dir, manifest)
         if problem:
             return False
-        for name, args in (
-            ("diff.patch", ["diff", "--binary"]),
-            ("diff-staged.patch", ["diff", "--cached", "--binary"]),
-        ):
-            if _bounded_git_bytes(worktree_path, args, len(patches[name])) != patches[name]:
+        for name, args in _PATCH_COMMANDS:
+            if _bounded_git_bytes(worktree_path, [*args], len(patches[name])) != patches[name]:
                 return False
+        if not _staged_patch_restores_index(worktree_path, patches["diff-staged.patch"]):
+            return False
         # What is deleted, present and untracked comes from the checkout, never
         # from the manifest being checked.
         dirty = {entry["path"] for entry in _git_dirty_entries(worktree_path)}
@@ -2149,10 +2242,18 @@ def _same_owner_reopen_wip_may_resume(
         for active in active_worker_workspace_roots(config, state)
     ):
         return None
-    artifacts = [str(item) for item in (task.get("artifacts") or [])]
-    if record is None:
-        artifacts = [item.removeprefix(f"{repository_id}:") for item in artifacts]
+    artifacts = [
+        str(item).removeprefix(f"{repository_id}:") for item in (task.get("artifacts") or [])
+    ]
     if not _git_dirty_entries(worktree_path):
+        return None
+    conflict = _resume_conflict_refusal(
+        config, state, task_id=task_id, actor=actor, repository_id=repository_id,
+        branch=branch, worktree_path=worktree_path, source_root=source_root,
+        base_ref=base_ref, queue_event_id=queue_event_id,
+    )
+    if conflict:
+        request.metadata["owner_wip_resume_refusal"] = conflict
         return None
 
     def verify() -> tuple[str, str]:
@@ -2173,7 +2274,7 @@ def _same_owner_reopen_wip_may_resume(
             exit_refusal = _exited_owner_resume_refusal(
                 config, state, task, actor=actor, repository_id=repository_id,
                 branch=branch, worktree_path=worktree_path, source_root=source_root,
-                base_ref=base_ref, queue_event_id=queue_event_id,
+                base_ref=base_ref,
             )
             preserved = None if exit_refusal else _preserve_owner_wip(
                 config, state["worker_worktrees"]["leases"][task_id], worktree_path, snapshot[1],
@@ -2394,8 +2495,9 @@ def _quarantine_recovery_worktree(
         if preserved.returncode or preserved.stdout.strip() != source_head:
             return False, "recovery_source_ref_mismatch", binding
         current_status = git("status", "--porcelain", "--untracked-files=all")
-        current_diff = git("diff", "--binary", raw=True)
-        current_staged = git("diff", "--cached", "--binary", raw=True)
+        current_diff, current_staged = (
+            git(*command, raw=True) for _, command in _PATCH_COMMANDS
+        )
         current_untracked = git("ls-files", "--others", "--exclude-standard", "-z")
         if any(item.returncode for item in (current_status, current_diff, current_staged, current_untracked)):
             return False, "recovery_source_read_failed", binding
@@ -2457,8 +2559,9 @@ def _quarantine_recovery_worktree(
         # source or index edit during that interval must not be overwritten by
         # restoration from the earlier archive.
         published_status = git("status", "--porcelain", "--untracked-files=all")
-        published_diff = git("diff", "--binary", raw=True)
-        published_staged = git("diff", "--cached", "--binary", raw=True)
+        published_diff, published_staged = (
+            git(*command, raw=True) for _, command in _PATCH_COMMANDS
+        )
         published_untracked = git("ls-files", "--others", "--exclude-standard", "-z")
         published_branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
         published_head = git("rev-parse", "HEAD")
@@ -3251,7 +3354,7 @@ def _archive_dirty_worktree(
         # Text-mode pipes normalize CRLF, losing distinct staged bytes even
         # when the working-tree copy is preserved separately.
         patch_procs = []
-        for args in (["diff", "--binary"], ["diff", "--cached", "--binary"]):
+        for args in (list(command) for _, command in _PATCH_COMMANDS):
             if patch_budget is None:
                 patch_procs.append(run_git(args, raw=True))
                 continue

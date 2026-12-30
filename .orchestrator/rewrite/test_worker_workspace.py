@@ -3055,6 +3055,105 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(launches, [1])
 
+    def test_textconv_cannot_hollow_out_archived_patches(self) -> None:
+        config, task, state = self._exited_fixture()
+        attributes = Path(self._git(self.worktree, "rev-parse", "--git-path", "info/attributes"))
+        attributes = self.worktree / attributes
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text("scoped_service.py diff=preview\n", encoding="utf-8")
+        self._git(self.worktree, "config", "diff.preview.textconv", "head -n 1")
+        self._git(self.worktree, "config", "diff.noprefix", "true")
+        self._git(self.worktree, "config", "diff.context", "0")
+        # An archive written by the textconv-affected commands is not reused.
+        hollow = (("diff.patch", ("diff", "--binary")),
+                  ("diff-staged.patch", ("diff", "--cached", "--binary")))
+        with mock.patch.object(worker_workspace, "_PATCH_COMMANDS", hollow):
+            old = worker_workspace._archive_dirty_worktree(
+                self.worktree, self.root / "archive",
+                reason="owner_wip_resume_preserve", max_file_bytes=0,
+            )
+        self.assertEqual((old / "diff-staged.patch").read_bytes(), b"")
+        self.assertFalse(worker_workspace._owner_archive_matches(config, old, self.worktree))
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+        archive = Path(state["worker_worktrees"]["leases"][self.task_id]["wip_resume"]["archive"])
+        self.assertNotEqual(archive, old)
+        restored = self.root / "restored"
+        self._git(self.repo, "worktree", "add", "--detach", str(restored),
+                  self._git(self.worktree, "rev-parse", "HEAD"))
+        self._git(restored, "apply", "--index", str(archive / "diff-staged.patch"))
+        self.assertEqual(
+            self._git(restored, "ls-files", "--stage"),
+            self._git(self.worktree, "ls-files", "--stage"),
+        )
+
+    def test_unrestorable_staged_patch_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        lossy = (("diff.patch", ("diff", "--binary")),
+                 ("diff-staged.patch", ("diff", "--cached", "--stat")))
+        with mock.patch.object(worker_workspace, "_PATCH_COMMANDS", lossy):
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_contradicting_delivery_identity_is_not_exit_evidence(self) -> None:
+        config, task, state = self._exited_fixture()
+        events, lease = state["queue"]["events"], state["worker_worktrees"]["leases"][self.task_id]
+        finalized = events["evt-0"]
+        matching = self._worker(
+            task_generation=1, workspace_mode="isolated_worktree", workspace_base_ref="origin/dev",
+            status_root=str(self.root), workspace_path=str(self.worktree),
+        )
+        other = str(self.root / "other")
+        conflicts = [("worker", key, value) for key, value in (
+            ("task_generation", 2), ("workspace_base_ref", "origin/other"),
+            ("workspace_mode", "shared"), ("status_root", other),
+            ("request_snapshot", {"metadata": {"workspace_path": other}}),
+        )] + [("intent", "event_id", "evt-other"), ("lease", "status_root", other)]
+        for released in (True, False):
+            record = finalized if released else {
+                **finalized, "status": "queued", "lease_released_at": None,
+            }
+            for where, key, value in conflicts:
+                with self.subTest(released=released, where=where, key=key):
+                    events["evt-0"] = {**record, "intent": dict(record["intent"])}
+                    state["workers"] = {"run-0": dict(matching)}
+                    target = {"worker": state["workers"]["run-0"], "lease": lease,
+                              "intent": events["evt-0"]["intent"]}[where]
+                    target[key] = value
+                    self._assert_no_launch_untouched(config, task, state)
+                    lease.pop("status_root", None)
+        events["evt-0"] = finalized
+        state["workers"] = {"run-0": matching}
+        lease["status_root"] = str(self.root)
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+
+    def test_review_requeue_resume_refuses_conflicts_and_competing_writers(self) -> None:
+        config, task, state = self._exited_fixture()
+        task["review_requeue_intent"] = self._resume_fixture()[1]["review_requeue_intent"]
+        events, leases = state["queue"]["events"], state["worker_worktrees"]["leases"]
+        lease, intent = leases[self.task_id], events["evt-0"]["intent"]
+        cases = {
+            "other card holds the path": lambda: leases.update(OTHER={"path": str(self.worktree)}),
+            "lease of another task": lambda: lease.update(task_id="OTHER"),
+            "lease of another status root": lambda: lease.update(status_root=str(self.root / "x")),
+            "earlier delivery still started": lambda: events.update(
+                {"evt-0": {"status": "started", "intent": intent}}),
+            "worker of another generation": lambda: state["workers"].update(
+                {"run-0": self._worker(task_generation=2)}),
+        }
+        originals = dict(lease), dict(events["evt-0"])
+        for name, corrupt in cases.items():
+            with self.subTest(name):
+                corrupt()
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [], record)
+                leases.pop("OTHER", None)
+                lease.clear(), lease.update(originals[0])
+                events["evt-0"], state["workers"] = dict(originals[1]), {}
+                events.pop("evt-q", None)
+        task["artifacts"] = [f"pantheon:{item}" for item in task["artifacts"]]
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
 
 class OwnerWipResumeAutostashTests(unittest.TestCase):
     """Real-Git regression: WIP resume must never autostash or conflict-mark."""
