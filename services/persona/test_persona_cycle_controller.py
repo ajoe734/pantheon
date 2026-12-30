@@ -5370,6 +5370,75 @@ def test_cycle_tool_use_counts_only_broker_successes_and_matching_citations(syst
     assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["tool_use"] == use
 
 
+@pytest.mark.parametrize("tool,prefix", [
+    ("market_data_get_snapshot", "market_snapshot:"),
+    ("read_action_evidence_segment", "research_note:"),
+])
+def test_native_citation_consumes_one_ordered_attempt_per_authorization(tool, prefix):
+    segment = tool == "read_action_evidence_segment"
+    record = {"allowed_tools": ["tool_call", tool], "granted_tools": [] if segment else [tool],
+              "native_overflow": {"tool_call:" + tool: 2}}
+    auth = {"tool": "tool_call", "outcome": "ok", "native_target_id": tool}
+
+    def result(name, outcome="ok"):
+        return {"tool": tool, "outcome": outcome, "canonical_ids": [prefix + name]}
+
+    calls = [
+        result("early"), auth, result("native"), result("direct"),
+        auth, result("denied", "refused"), result("retry"),
+        auth, result("failed", "unavailable"), result("recovered"),
+        auth, {"tool": tool, "outcome": "ok", "canonical_ids": []}, result("after_empty"),
+        {**auth, "outcome": "refused"}, result("after_refusal"),
+        auth, auth, result("first"), result("second"), result("overflow"), auth,
+    ]
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, record, calls, sources)
+    assert use["tool_call_by_target"] == {tool: 9}
+    assert use["granted_tool_calls_ok"] == ({} if segment else {tool: 11})
+    assert use["read_action_evidence_segment_ok"] == (11 if segment else 0)
+    for name in ("early", "native", "direct", "retry", "recovered", "after_empty",
+                 "after_refusal", "first", "second", "overflow"):
+        proposal = CaseFileProposal(kind="no_action", reason="used one read", evidence_refs=[],
+                                    case_file_item_ids=[prefix + name])
+        output = regime_consumer.CaseFileTurnOutput(proposals=[proposal])
+        regime_consumer._record_tool_citations(use, output, sources)
+        assert use["cited_tools"] == [tool], name
+        assert use["cited_native_targets"] == ([tool] if name in {"native", "first", "second"} else []), name
+
+
+def test_native_citation_follows_proposal_order_and_run_boundaries():
+    tool = "market_data_get_snapshot"
+    record = {"allowed_tools": ["tool_call", tool], "granted_tools": [tool]}
+    auth = {"tool": "tool_call", "outcome": "ok", "native_target_id": tool}
+    submit = {"tool": "persona_proposal_submit", "outcome": "recorded"}
+    read = {"tool": tool, "outcome": "ok", "canonical_ids": ["market_snapshot:one"]}
+    use, sources = {}, {}
+
+    def check(ids, native):
+        output = regime_consumer.CaseFileTurnOutput(proposals=[
+            CaseFileProposal(kind="no_action", reason="checked", evidence_refs=[], case_file_item_ids=[ref])
+            for ref in ids])
+        regime_consumer._record_tool_citations(use, output, sources)
+        assert use["cited_tools"] == [tool]
+        assert use["cited_native_targets"] == ([tool] if native else [])
+
+    # A later native result repeats the direct receipt after the first submission.
+    other = {**read, "canonical_ids": ["market_snapshot:two"]}
+    regime_consumer._record_tool_use(use, record, [read, other, submit, auth, read, submit, auth], sources)
+    check(["market_snapshot:one", "market_snapshot:two"], False)
+    check(["market_snapshot:two", "market_snapshot:one"], True)
+    # Only actual results carry into a revision. Neither an unmatched draft
+    # authorization nor overflow can make the revision's direct read native.
+    revision = {**record, "native_overflow": {"tool_call:" + tool: 1}}
+    fresh = {**read, "canonical_ids": ["market_snapshot:three"]}
+    regime_consumer._record_tool_use(use, revision, [fresh, auth, submit], sources)
+    check(["market_snapshot:three"], False)
+    check(["market_snapshot:one"], True)
+    check(["market_snapshot:two"], False)
+    assert use["tool_call_by_target"] == {tool: 4}
+    assert use["granted_tool_calls_ok"] == {tool: 4}
+
+
 def test_revision_replaces_initial_citations_and_keeps_counts():
     use, sources = {}, {}
     segment = "read_action_evidence_segment"
