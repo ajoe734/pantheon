@@ -5375,3 +5375,86 @@ def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, trans
         historical["approved_delta"]["tool_pins"]["tool_call"] = pin
         evaluated = evaluate_participant_action_capability(persona, snapshot, run_purpose="daily_cycle")
         assert set(evaluated["effective_tools"]) == expected - {"tool_call"}
+
+        # Revoke the last grant too. The resulting r5 has the same tools as
+        # baseline v3 but a distinct identity in owner, snapshot and Gateway.
+        assert env["gov_client"].post(
+            f"/api/governance/approvals/{market_decision}/revoke",
+            json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+            headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "revoke-market"},
+        ).status_code == 200
+        owner.reconcile_revocation(**write, decision_id=market_decision)
+        _check_daily_ensure_after_last_revoke(env, scope, read, market_decision, monkeypatch)
+
+
+def _check_daily_ensure_after_last_revoke(env, scope, read, decision, monkeypatch):
+    from integrations.openclaw import persona_agent_sync as sync
+
+    pid = scope["persona_id"]
+    persona = env["persona_owner"].get(pid).model_dump(mode="json")
+    gw = env["gw"]
+    revision = f"ptp-{pid}-r5:ae7b25e09afd"
+    baseline = "persona-tool-profile-v3:ae7b25e09afd"
+    assert persona["metadata"]["tool_profile_state"]["active_revision"] == revision
+
+    def probe():
+        return verify_profile_revision_readback(
+            **scope, persona_get=read, decision_id=decision,
+            governance_get=lambda path: env["gov_client"].get(
+                path, headers={"Authorization": f"Bearer {env['viewer_token']}"},
+            ).json(),
+            gateway_get=lambda _: {"profile": sync.readback_agent_tool_profile(gw.runner, pid)},
+        )
+
+    def ensure(record):
+        policy = sync.resolve_persona_ensure_runtime_policy(
+            record, existing_target=gw.lookup(pid), base_runtime_policy=sync.persona_agent_runtime_policy(),
+        )
+        report = sync.sync_persona_agents(
+            [record], runner=gw.runner, soul_writer=lambda *_: None, runtime_policy=policy,
+        )
+        assert not report.failed, report.failed
+        profile = sync.readback_agent_tool_profile(gw.runner, pid)
+        assert profile["profile_revision"] == policy["profile_revision"] == revision
+        assert profile["computed_revision"] == baseline
+        assert profile["pantheon_tool_grants"] == {}
+        assert profile["tools"] == sync.PERSONA_NATIVE_AGENT_TOOL_PROFILE
+
+    assert probe()["passed"]
+    ensure(persona)
+    ensure(scope)  # A thin ensure has only the verified sidecar.
+    assert probe()["passed"]
+
+    # Reproduce the already-drifted persisted label, without changing tools.
+    path = Path(sync.agent_governance_metadata_path())
+    doc = json.loads(path.read_text())
+    doc["agents"][pid]["profile_revision"] = baseline
+    path.write_text(json.dumps(doc))
+    assert probe()["failures"] == ["gateway_profile_revision_mismatch"]
+    ensure(persona)
+    assert probe()["passed"]
+
+    # Filtered grants, inactive rows and changed profiles are not evidence
+    # for a grantless revision, even when the sidecar still holds r5.
+    for changes in ({"state": "superseded"}, {"config_digest": "0" * 64},
+                    {"active_grants": {"market_data_get_snapshot": {"governance_decision_id": decision}}}):
+        invalid = copy.deepcopy(persona)
+        invalid["metadata"]["tool_profile_state"]["revisions"][-1].update(changes)
+        policy = sync.resolve_persona_ensure_runtime_policy(invalid, existing_target=gw.lookup(pid))
+        assert policy["profile_revision"] == baseline
+        assert not policy["pantheon_tool_grants"]
+    for changes in ({"kill_switch_active": True}, {"tenant_id": "other"}, {"persona_id": "other"}):
+        invalid = copy.deepcopy(persona)
+        invalid["metadata"]["tool_profile_state"].update(changes)
+        policy = sync.resolve_persona_ensure_runtime_policy(invalid, existing_target=gw.lookup(pid))
+        assert policy["profile_revision"] == baseline
+    for changes in ({"tenant_id": "other"}, {"id": "other"}, {"tools": {}},
+                    {"pantheon_tool_grants": {"market_data_get_snapshot": {"expires_at": "2000-01-01T00:00:00Z"}}}):
+        policy = sync.resolve_persona_ensure_runtime_policy(scope, existing_target={**gw.lookup(pid), **changes})
+        assert policy["profile_revision"] == baseline
+        assert not policy["pantheon_tool_grants"]
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    for record in (persona, scope):
+        policy = sync.resolve_persona_ensure_runtime_policy(record, existing_target=gw.lookup(pid))
+        assert policy["profile_revision"] == sync.persona_tool_profile_revision(PERSONA_AGENT_TOOL_PROFILE)
+        assert "tool_search" not in policy["tools"]["allow"]
