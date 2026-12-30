@@ -14,13 +14,14 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
+  "frozen_review_base_dev_sha": "255f923f857279dded1f0db22b3755f85dd3bfab",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
   "r15_tests": "the verification entries below ran on this base plus the r15 code",
   "r22_tests": "the round_22 verification ran on 5084c458185f8ca0971694e73d4d7852a0b9be00 plus the r22 code; the later dev sync to the frozen base changed only BFF, persona and two other tasks' evidence files, none of this task's files",
-  "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test"
+  "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test",
+  "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -141,38 +142,41 @@
  },
  "verification": [
   {
-   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
-   "result": "616 passed in 473.33s (wall 474s, limit 600s)",
+   "command": "timeout 600s $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+   "result": "622 passed in 389.28s (wall 390s); an earlier run of the same code before the dev sync took wall 472s",
    "exit_code": 0,
-   "log_sha256": "9787565ead80bd2e219b8ec0e3ab1dc9c771756db51f9d74337587782a7bd4df"
+   "log_sha256": "caf61c0b7fb09eabc18c70e7001b0745dbba166947ea0cd4936a1d4c35458eb1"
   },
   {
-   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider <the ten changed source test files>",
-   "result": "1196 passed, 1 skipped in 483.93s",
+   "command": "... -m pytest test_finmind_broker_backfill.py test_finmind_broker_whole_market_per_symbol.py test_finmind_taiwan_connectors.py test_controller_worker.py (services/source_ingestion/tests)",
+   "result": "540 passed in 253.56s",
    "exit_code": 0,
-   "log_sha256": "42eaf8185107e9023b989ddbfed3a0a9ca63c3f05826866a3440541c79559600"
+   "log_sha256": "fa4375747b6655edf0825e363bf13439e7aa0fc8b839794d65fa063d47ff8279"
   },
   {
-   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py scripts/test_source_ingest_deploy_diagnostics_contract.py",
-   "result": "165 passed, 1 failed in 481.29s: test_named_component_dump_is_deduplicated_capped_and_cleared_after_success hit its own 30s subprocess timeout under load",
-   "exit_code": 1,
-   "log_sha256": "e7a10bea8c9c2af9582ec4cac33add0de10e79de089b2882b59b71bfbb00c96c"
-  },
-  {
-   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py (rerun)",
-   "result": "56 passed in 163.64s",
+   "command": "... -m pytest test_tw_official_chip_full_market.py test_taiwan_official_connectors.py test_provider_adapter_chip_session_and_bounds.py test_tw_margin_session_chain_wired.py test_chip_publication_schedule.py test_taifex_openapi_response_forms.py",
+   "result": "675 passed, 1 skipped in 133.49s",
    "exit_code": 0,
-   "log_sha256": "9ec80cc4a504ed98fc92a9d0976088fa066c57059d906fe3b51b6d076a0a0cdf"
+   "log_sha256": "171103c0d7b26b4a57bc00dfa08d32f56a1a9a3ffe97ec533a68d3d8c7736bfe"
   },
   {
-   "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'",
+   "command": "... -m pytest scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'",
    "result": "83 passed, 1 skipped, 281 deselected",
-   "exit_code": 0,
-   "log_sha256": "5c51582553ac7b051ddc356a957aebab82ae0e288e34b4b9b8967e620f6a9070"
+   "exit_code": 0
+  },
+  {
+   "command": "... -m pytest scripts/test_source_ingest_deploy_diagnostics_contract.py",
+   "result": "56 passed",
+   "exit_code": 0
+  },
+  {
+   "command": "... -m pytest scripts/test_dev_tw_market_refresh_workflow.py",
+   "result": "110 passed",
+   "exit_code": 0
   },
   {
    "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; scripts/git/diff_budget.py --base origin/dev",
-   "result": "exit 0; net production +2184, test +7047",
+   "result": "exit 0; net production +2278, test +7713",
    "exit_code": 0
   }
  ],
@@ -181,13 +185,13 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 185
+  "total_def_test_functions": 187
  },
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
+  "base_dev_sha": "255f923f857279dded1f0db22b3755f85dd3bfab",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -236,6 +240,12 @@
    "location": "services/execution/lean_runtime/test_paper_signal_producer.py:2485,2958,3247,3268",
    "summary": "Inherits PANTHEON_TELEMETRY_API_URL=http://telemetry:8083 without mocking emit_payload/urlopen, causing live DNS hangs.",
    "disposition": "deferred_out_of_scope_record_for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-KEYED-SAME-HASH-REPAIR",
+   "location": "services/source_ingestion/daily_bars_store.py (not in task artifacts)",
+   "summary": "KeyedDatasetStore keeps a stored row whose normalized_row is unchanged. tw_broker_top is repaired by a subclass in finmind_broker_backfill.py that overrides _write_partition/_read_partition; the other keyed datasets have no such repair for a broken outer id or connector.",
+   "disposition": "for_coordinator"
   }
  ],
  "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
@@ -251,5 +261,19 @@
   "behaviour_change": "a broker fetch config or job whose declared dates differ now fails the run, also where the job previously overrode a same-named static value",
   "changed_existing_tests": "no assertion changed against the reviewed head; fixtures in test_deploy_nonprod_vm.py and one margin fixture now carry writer-format source ids and the balances their chain claims"
  },
- "verification_head": "8e5424251ad329f156a355f2259f991c21d274e0"
+ "verification_head": "e8b7f138a14c97898ae4289ac431d2cd46e407c2",
+ "round_24": {
+  "reviewed_head": "99d237c2d7d476b9591384350e2facae52f11804",
+  "fixes": {
+   "1": "a chain claim counts rows without a previous balance against the write ratio; readback also judges the whole stored margin batch where rows are readable",
+   "2": "the tw_broker_top writers replace broken rows of the symbols being written and unreadable partitions in one new generation",
+   "3": "every symbol, side and rank alias of a stored broker record must name what its source_id names",
+   "4": "chip readback checks the keyed-writer aliases, the outer record connector/dataset/dates and the SSF empty-set key derived from its scope",
+   "5": "branch-detail records need a readable, agreeing envelope and rows that prove one stock and date",
+   "6": "backfill skips, completes and passes coverage only for a partition that reads back and agrees with its dates"
+  },
+  "behaviour_change": "records lacking a writer key (TX or SSF contract_id, SSF tombstone symbol) are judged incomplete and collected again; a branch-detail row without a stock or date now refuses the batch instead of being skipped",
+  "changed_existing_tests": "no assertion changed; fixtures gained writer keys and the previous balance their chain claims; the r23 broker repair test gained follow-up assertions",
+  "counterexamples": "the new r24 tests and the extended r23 test gave 25 failures against the reviewed source"
+ }
 }
