@@ -210,13 +210,16 @@ _TERMINAL_KEY_SQL = (
 )
 _TERMINAL_COUNT_UPSERT = (
     f"INSERT INTO {TERMINAL_COUNTS_TABLE} (tenant_id, source_type, status, reason, n)"
-    " SELECT {key}, {delta} WHERE {r}.status IN ('done', 'skipped')"
+    " SELECT {key}, {delta}{scope} {r}.status IN ('done', 'skipped')"
     " ON CONFLICT (tenant_id, source_type, status, reason) DO UPDATE SET n = n + excluded.n;"
 )
 
 
 def _terminal_count_upsert(row: str, delta: int) -> str:
-    return _TERMINAL_COUNT_UPSERT.format(key=_TERMINAL_KEY_SQL.format(r=row), delta=delta, r=row)
+    scope = " FROM distillation_outbox o WHERE o.job_id=? AND" if row == "o" else " WHERE"
+    return _TERMINAL_COUNT_UPSERT.format(
+        key=_TERMINAL_KEY_SQL.format(r=row), delta=delta, r=row, scope=scope,
+    )
 
 
 _PAYLOAD_FIELD_SQL = (
@@ -816,6 +819,180 @@ class DistillationRunResult:
         }
 
 
+# Move historical skips off the live queue's nine indexes. Each block is
+# independently readable and replaceable. The directory is a routing hint
+# only: equality always uses the entire source id and version digest.
+_SKIP_BLOCK_ROWS = 64
+_SKIP_BLOCK_BYTES = 512 * 1024
+_SKIP_WINDOW = 86400  # discovery_summary reads both 24 h windows directly
+_SKIP_AGE = "max(processed_at, enqueued_at, coalesce(pack_after, 0))"
+_SKIP_FILTER = "status = 'skipped' AND event_version = 'source_record.normalized.v1'"
+
+
+def _source_slot(source_id: str) -> int:
+    return int.from_bytes(hashlib.sha256(source_id.encode()).digest()[:8], "big", signed=True)
+
+
+def _decode_skips(data: bytes) -> list[dict[str, Any]]:
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(data, _SKIP_BLOCK_BYTES + 1)
+    if not decoder.eof or decoder.unused_data or len(raw) > _SKIP_BLOCK_BYTES:
+        raise DistillationError("invalid distillation skip block")
+    rows = json.loads(raw)
+    if not 0 < len(rows) <= _SKIP_BLOCK_ROWS:
+        raise DistillationError("invalid distillation skip count")
+    for row in rows:
+        source, digest = row["source_id"], row["source_digest"]
+        row["job_id"] = _stable_job_id(source, digest)
+        row["event_id"] = f"source-normalized:{source}:{digest}"
+        row["idempotency_key"] = f"distill:{source}:{digest}"
+    return rows
+
+
+def _skip_bytes(row: dict[str, Any]) -> bytes:
+    # Store every non-derived field (including fix history, seed and PIT).
+    return _canonical_json({k: v for k, v in row.items()
+                            if k not in ("job_id", "event_id", "idempotency_key")}).encode()
+
+
+def _write_skips(conn: sqlite3.Connection, rows: list[dict[str, Any]], block: int | None = None) -> None:
+    if block is not None:
+        conn.execute("DELETE FROM distillation_skip_blocks WHERE id=?", (block,))
+    if not rows:
+        return
+    raw = b"[" + b",".join(map(_skip_bytes, rows)) + b"]"
+    if len(raw) > _SKIP_BLOCK_BYTES or len(rows) > _SKIP_BLOCK_ROWS:
+        raise DistillationError("oversized distillation skip block")
+    oldest = min((r["processed_at"] for r in rows if r["pruned_at"] is None), default=None)
+    block = conn.execute(
+        "INSERT INTO distillation_skip_blocks(id, oldest, n, data) VALUES (?,?,?,?)",
+        (block, oldest, len(rows), zlib.compress(raw, 6)),
+    ).lastrowid
+    conn.executemany(
+        "INSERT INTO distillation_skip_lookup(slot, block) VALUES (?,?)",
+        [(_slot, block) for _slot in {_source_slot(r["source_id"]) for r in rows}],
+    )
+
+
+def _stored_skips(conn: sqlite3.Connection, source_id: str) -> Iterator[dict[str, Any]]:
+    for block, data in conn.execute(
+        """SELECT b.id, b.data FROM distillation_skip_lookup l
+             JOIN distillation_skip_blocks b ON b.id=l.block WHERE l.slot=?""",
+        (_source_slot(source_id),),
+    ):
+        for row in _decode_skips(data):
+            if row["source_id"] == source_id:
+                yield dict(row, block=block)
+
+
+def _restore_skip(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    """Return the latest archived version to the live ledger before reset or backdating."""
+    data = conn.execute("SELECT data FROM distillation_skip_blocks WHERE id=?", (row["block"],)).fetchone()[0]
+    keep = [r for r in _decode_skips(data) if r["job_id"] != row["job_id"]]
+    _write_skips(conn, keep, row["block"])
+    conn.execute(
+        "INSERT INTO distillation_source_versions VALUES (?,?,?,?,?)",
+        (row["source_id"], row["source_digest"], row["event_version"], row["snapshot"], row["committed_at"]),
+    )
+    for table, values in (("distillation_outbox", row), ("distillation_inbox", row["receipt"])):
+        if values:
+            columns = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})") if r["name"] in values]
+            conn.execute(
+                f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                tuple(values[k] for k in columns),
+            )
+    # Moving between representations changes no logical terminal total.
+    conn.execute(_terminal_count_upsert("o", -1), (row["job_id"],))
+
+
+def _pack_skips(conn: sqlite3.Connection, now: float, limit: int) -> int:
+    """Fold only an admission-order prefix, never hide a newer job from an older live one."""
+    candidates = conn.execute(
+        f"""SELECT rowid AS admission, * FROM distillation_outbox INDEXED BY distillation_pack_idx
+             WHERE {_SKIP_FILTER} AND {_SKIP_AGE} < ? ORDER BY {_SKIP_AGE}, rowid LIMIT ?""",
+        (now - _SKIP_WINDOW, limit),
+    ).fetchall()
+    group: list[dict[str, Any]] = []
+    size = 2
+    moved = 0
+    for candidate in candidates:
+        row = dict(candidate)
+        source, digest = row["source_id"], row["source_digest"]
+        job = row["job_id"]
+        # Revisit protected cases later without letting a full window starve
+        # other sources. No persistent cursor is invalidated by VACUUM.
+        conn.execute("UPDATE distillation_outbox SET pack_after=? WHERE job_id=?", (now, job))
+        if (not digest or job != _stable_job_id(source, digest)
+                or row["event_id"] != f"source-normalized:{source}:{digest}"
+                or row["idempotency_key"] != f"distill:{source}:{digest}"
+                or row["lease_token"] or row["lease_owner"] or row["lease_expires_at"] is not None
+                or row["registry_id"] or row["deferred_since"] is not None
+                or (row["pruned_at"] is None and (
+                    row["source_type"] != "market" or row["skip_reason"] != MARKET_SOURCE_SKIP_REASON))):
+            continue
+        if conn.execute(
+            """SELECT 1 FROM distillation_outbox WHERE source_id=? AND job_id<>?
+                AND (source_digest=? OR (enqueued_at,rowid) < (?,?))
+                UNION ALL SELECT 1 FROM distillation_dead_letters WHERE job_id=? LIMIT 1""",
+            (source, job, digest, row["enqueued_at"], row["admission"], job),
+        ).fetchone():
+            continue
+        version = conn.execute(
+            """SELECT payload_json, committed_at FROM distillation_source_versions
+                WHERE source_id=? AND source_digest=? AND event_version=?
+                  AND length(CAST(payload_json AS BLOB)) <= ?""",
+            (source, digest, row["event_version"], _MAX_PACKED_INPUT),
+        ).fetchone()
+        if not version or (version[0] == PRUNED_PAYLOAD_JSON) != (row["pruned_at"] is not None):
+            continue
+        receipt = conn.execute("SELECT * FROM distillation_inbox WHERE job_id=?", (job,)).fetchone()
+        if receipt and (receipt["event_id"] != row["event_id"] or receipt["status"] != "skipped"
+                        or receipt["lease_token"] or row["pruned_at"] is not None):
+            continue
+        row.update(snapshot=_unpack_snapshot(version[0]), committed_at=version[1],
+                   receipt=dict(receipt) if receipt else None)
+        length = len(_skip_bytes(row)) + 1
+        if length + 2 > _SKIP_BLOCK_BYTES:
+            continue
+        if size + length > _SKIP_BLOCK_BYTES or len(group) == _SKIP_BLOCK_ROWS:
+            _write_skips(conn, group)
+            group, size = [], 2
+        group.append(row)
+        size += length
+        conn.execute(_terminal_count_upsert("o", 1), (job,))
+        conn.execute("DELETE FROM distillation_inbox WHERE job_id=?", (job,))
+        conn.execute("DELETE FROM distillation_outbox WHERE job_id=?", (job,))
+        conn.execute("DELETE FROM distillation_source_versions WHERE source_id=? AND source_digest=?",
+                     (source, digest))
+        moved += 1
+    _write_skips(conn, group)
+    return moved
+
+
+def _expire_skips(conn: sqlite3.Connection, now: float, cutoff: float, limit: int,
+                  counts: dict[str, int]) -> None:
+    # Read one indexed block at a time. Recompute oldest even on a partial
+    # block so restart and a changed retention interval both work.
+    while limit > 0:
+        block = conn.execute(
+            "SELECT id,data FROM distillation_skip_blocks WHERE oldest < ? ORDER BY oldest LIMIT 1",
+            (cutoff,),
+        ).fetchone()
+        if block is None:
+            return
+        rows = _decode_skips(block[1])
+        for row in rows:
+            if row["pruned_at"] is None and row["processed_at"] < cutoff:
+                counts["bytes"] += len(row["snapshot"].encode())
+                counts["inbox"] += int(row["receipt"] is not None)
+                counts["payloads"] += 1
+                row.update(snapshot=PRUNED_PAYLOAD_JSON, receipt=None, pruned_at=now)
+                limit -= 1
+                if not limit:
+                    break
+        _write_skips(conn, rows, block[0])
+
+
 class DistillationJobQueue:
     """Transactional SQLite source-version outbox/inbox and worker ledger.
 
@@ -990,6 +1167,21 @@ class DistillationJobQueue:
                     resolved_at         REAL
                 );
 
+                CREATE TABLE IF NOT EXISTS distillation_skip_blocks (
+                    id INTEGER PRIMARY KEY,
+                    oldest REAL,
+                    n INTEGER NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS distillation_skip_expiry
+                ON distillation_skip_blocks(oldest) WHERE oldest IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS distillation_skip_lookup (
+                    slot INTEGER NOT NULL,
+                    block INTEGER NOT NULL REFERENCES distillation_skip_blocks(id) ON DELETE CASCADE,
+                    PRIMARY KEY (slot, block)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS distillation_skip_block_idx ON distillation_skip_lookup(block);
+
                 CREATE TABLE IF NOT EXISTS distillation_compaction (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     pruned_bytes INTEGER NOT NULL,
@@ -1030,7 +1222,7 @@ class DistillationJobQueue:
         first_bounded_migration = "lease_expiries" not in cols
         for name, kind in (("lease_expiries", "INTEGER NOT NULL DEFAULT 0"),
                            ("lease_started", "INTEGER NOT NULL DEFAULT 0"),
-                           ("pruned_at", "REAL")):
+                           ("pruned_at", "REAL"), ("pack_after", "REAL")):
             if name not in cols:
                 connection.execute(f"ALTER TABLE distillation_outbox ADD COLUMN {name} {kind}")
         if first_bounded_migration:
@@ -1080,6 +1272,8 @@ class DistillationJobQueue:
         # per-tick readbacks; none of them may require a sort or a scan that
         # grows with total history.
         for statement in (
+            f"""CREATE INDEX IF NOT EXISTS distillation_pack_idx
+                ON distillation_outbox({_SKIP_AGE}) WHERE {_SKIP_FILTER}""",
             # Tenant-scoped windows of the discovery summary (bounded reads).
             """CREATE INDEX IF NOT EXISTS distillation_outbox_tenant_enqueued_idx
                ON distillation_outbox(tenant_id, enqueued_at, source_type)""",
@@ -1177,7 +1371,7 @@ class DistillationJobQueue:
         )
 
     @staticmethod
-    def _job_from_row(row: sqlite3.Row) -> DistillationJob:
+    def _job_from_row(row: sqlite3.Row | dict[str, Any]) -> DistillationJob:
         row_keys = row.keys()
         return DistillationJob(
             job_id=str(row["job_id"]),
@@ -1354,6 +1548,22 @@ class DistillationJobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                archived = list(_stored_skips(connection, source_id))
+                if versioned:
+                    for old in archived:
+                        if old["source_digest"] == source_digest or (
+                            old["pruned_at"] is None and _same_version_identity(
+                                stored_payload_json=old["snapshot"], incoming_payload_json=payload_json,
+                                versioned=True,
+                            )
+                        ):
+                            if old["pruned_at"] is None and not _same_version_identity(
+                                stored_payload_json=old["snapshot"], incoming_payload_json=payload_json,
+                                versioned=True,
+                            ):
+                                raise DistillationError(f"source version identity collision: {source_id}:{source_digest}")
+                            connection.execute("COMMIT")
+                            return self._job_from_row(old)
                 source_digest = self._resolve_committed_source_digest(
                     connection,
                     source_id=source_id,
@@ -1442,6 +1652,10 @@ class DistillationJobQueue:
                     or str(row["event_version"]) != event_version
                 ):
                     raise DistillationError(f"distillation job identity collision: {job_id}")
+                if inserted and archived:
+                    latest = max(archived, key=lambda r: (r["enqueued_at"], r["admission"]))
+                    if latest["enqueued_at"] > enqueued_at:
+                        _restore_skip(connection, latest)
                 if inserted == 1 and versioned and source_digest:
                     # Only the newest version of a source is eligible: older
                     # versions still waiting are closed in the same transaction.
@@ -1498,6 +1712,7 @@ class DistillationJobQueue:
 
     def get(self, source_id: str, source_digest: str | None = None) -> DistillationJob | None:
         with self._connect() as connection:
+            connection.execute("BEGIN")
             if source_digest is None:
                 row = connection.execute(
                     """
@@ -1519,6 +1734,12 @@ class DistillationJobQueue:
                     (source_id, source_digest),
                 ).fetchone()
                 if row is None and source_digest:
+                    for old in _stored_skips(connection, source_id):
+                        if old["source_digest"] == source_digest or (
+                            old["pruned_at"] is None and source_version_digest_matches(
+                                SourceRecord.from_dict(json.loads(old["snapshot"])), source_digest)
+                        ):
+                            return self._job_from_row(old)
                     version_rows = connection.execute(
                         """
                         SELECT source_digest, payload_json
@@ -1546,6 +1767,11 @@ class DistillationJobQueue:
                             ).fetchone()
                             if row is not None:
                                 break
+            if source_digest is None:
+                latest = max(_stored_skips(connection, source_id), default=None,
+                             key=lambda r: (r["enqueued_at"], r["admission"]))
+                if latest and (row is None or latest["enqueued_at"] > row["enqueued_at"]):
+                    return self._job_from_row(latest)
         return self._job_from_row(row) if row is not None else None
 
     def list_pending(self) -> list[DistillationJob]:
@@ -1562,15 +1788,18 @@ class DistillationJobQueue:
 
     def list_all(self) -> list[DistillationJob]:
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM distillation_outbox ORDER BY enqueued_at, job_id"
-            ).fetchall()
-        return [self._job_from_row(row) for row in rows]
+            connection.execute("BEGIN")
+            rows = [dict(r) for r in connection.execute("SELECT * FROM distillation_outbox")]
+            for block in connection.execute("SELECT data FROM distillation_skip_blocks"):
+                rows.extend(_decode_skips(block[0]))
+            rows.sort(key=lambda r: (r["enqueued_at"], r["job_id"]))
+            return [self._job_from_row(row) for row in rows]
 
     def source_for_job(self, job: DistillationJob) -> SourceRecord | None:
         if not job.source_digest:
             return None
         with self._connect() as connection:
+            connection.execute("BEGIN")
             row = connection.execute(
                 """
                 SELECT payload_json
@@ -1579,6 +1808,10 @@ class DistillationJobQueue:
                 """,
                 (job.source_id, job.source_digest),
             ).fetchone()
+            if row is None:
+                for old in _stored_skips(connection, job.source_id):
+                    if old["source_digest"] == job.source_digest and old["pruned_at"] is None:
+                        return SourceRecord.from_dict(json.loads(old["snapshot"]))
         if row is None or str(row["payload_json"]) == PRUNED_PAYLOAD_JSON:
             return None
         payload = json.loads(_unpack_snapshot(str(row["payload_json"])))
@@ -1586,6 +1819,7 @@ class DistillationJobQueue:
 
     def version_count(self, source_id: str) -> int:
         with self._connect() as connection:
+            connection.execute("BEGIN")
             row = connection.execute(
                 """
                 SELECT COUNT(*) AS count
@@ -1594,7 +1828,7 @@ class DistillationJobQueue:
                 """,
                 (source_id,),
             ).fetchone()
-        return int(row["count"]) if row is not None else 0
+            return int(row["count"]) + sum(1 for _ in _stored_skips(connection, source_id))
 
     def _recover_expired(self, connection: sqlite3.Connection, *, now: float) -> None:
         """Release expired leases: bounded batch, backoff, capped expiries.
@@ -2475,6 +2709,10 @@ class DistillationJobQueue:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 current = self._select_job(connection, existing.job_id)
+                if current is None:
+                    old = next(r for r in _stored_skips(connection, source_id) if r["job_id"] == existing.job_id)
+                    _restore_skip(connection, old)
+                    current = self._select_job(connection, existing.job_id)
                 if current["status"] == "skipped" and current["source_type"] == "market":
                     # Restore the exact JSON before exposing live work to any reader.
                     key = (current["source_id"], current["source_digest"])
@@ -3653,7 +3891,8 @@ class DistillationJobQueue:
     def count(self) -> int:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT COUNT(*) AS count FROM distillation_outbox"
+                "SELECT COUNT(*) + (SELECT coalesce(sum(n),0) FROM distillation_skip_blocks) AS count "
+                "FROM distillation_outbox"
             ).fetchone()
         return int(row["count"]) if row is not None else 0
 
@@ -3675,6 +3914,7 @@ class DistillationJobQueue:
                 SELECT status, COUNT(*) AS count
                   FROM distillation_outbox
                  GROUP BY status
+                 UNION ALL SELECT 'skipped', coalesce(sum(n),0) FROM distillation_skip_blocks
                 """
             ).fetchall()
             # Every planned deferral, including ``extraction_tick_budget``
@@ -3698,7 +3938,7 @@ class DistillationJobQueue:
                 ),
             ).fetchone()[0])
         for row in rows:
-            metrics[str(row["status"])] = int(row["count"])
+            metrics[str(row["status"])] += int(row["count"])
         return metrics
 
     def external_text_closure_counts(self) -> dict[str, dict[str, int]]:
@@ -3778,6 +4018,19 @@ class DistillationJobQueue:
         jobs.sort(key=lambda job: job.processed_at or "", reverse=True)
         return jobs[:max(0, int(limit))]
 
+    @staticmethod
+    def _skip_pack_due(conn: sqlite3.Connection, now: float) -> bool:
+        # Keep small ledgers on the original representation. Once the first
+        # block exists, continue folding even after a successful VACUUM.
+        if not conn.execute("SELECT 1 FROM distillation_skip_blocks LIMIT 1").fetchone():
+            size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+            if size < COMPACT_AFTER_PRUNED_BYTES:
+                return False
+        return conn.execute(
+            f"SELECT 1 FROM distillation_outbox INDEXED BY distillation_pack_idx "
+            f"WHERE {_SKIP_FILTER} AND {_SKIP_AGE} < ? LIMIT 1", (now - _SKIP_WINDOW,),
+        ).fetchone() is not None
+
     def prune(
         self,
         *,
@@ -3843,6 +4096,12 @@ class DistillationJobQueue:
                         "UPDATE distillation_outbox SET pruned_at = ? WHERE job_id = ?",
                         (effective_now, str(row["job_id"])),
                     )
+                _expire_skips(connection, effective_now, cutoff, limit - len(rows), counts)
+                folded = 0
+                if self._skip_pack_due(connection, effective_now):
+                    folded = _pack_skips(connection, effective_now, min(limit, PRUNE_BATCH))
+                    if folded:
+                        counts["folded"] = folded
                 # Bound candidates *before* checking redrives. A long run of
                 # protected rows must neither force a scan nor starve later
                 # expirations. Wrap after the final window to revisit them.
@@ -3874,7 +4133,11 @@ class DistillationJobQueue:
                 )
                 counts["dead_letters"] = len(expired)
                 counts["bytes"] += sum(row["expired_bytes"] for row in expired)
-                if rows or expired:
+                if rows or expired or folded or counts["payloads"]:
+                    # Folded rows also free sparse leaves. Leave a durable
+                    # packing request even if SQLite freed no whole pages.
+                    if folded:
+                        connection.execute("UPDATE distillation_compaction SET packed_bytes=0")
                     # Commit the trigger with the prune, including when the tick
                     # runs out of time or the process dies before VACUUM.
                     connection.execute(
