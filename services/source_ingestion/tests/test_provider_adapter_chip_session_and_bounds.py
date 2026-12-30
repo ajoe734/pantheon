@@ -586,8 +586,8 @@ def test_r20_ssf_rows_dropped_by_the_join_still_state_their_date(monkeypatch, dr
 def test_r20_tx_rows_dropped_by_the_contract_filter_still_state_their_date(monkeypatch):
     pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
     call, rows = _dated_call("tx", TARGET)
-    rows.append({**rows[0], "Contract": "TE", "Date": "20261223"})
-    with pytest.raises(SourceEvidenceError, match="conflict"):
+    rows.append({**rows[0], "ContractMonth(Week)": "202701/202702", "Date": "20261223"})
+    with pytest.raises(SourceEvidenceError, match="conflict|mixes"):
         execute_provider_owned_adapter(**call)
 
 

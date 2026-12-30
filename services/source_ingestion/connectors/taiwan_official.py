@@ -3381,6 +3381,13 @@ def _refuse_response_date_conflict(dataset: str, holders: Sequence[Any], session
         raise SourceEvidenceError(f"{dataset}: raw dates {bad} conflict with session {session}")
 
 
+def _refuse_self_dated_row_conflict(dataset: str, row: Mapping[str, Any]) -> None:
+    """A row of another contract may state another day, but its own layers must agree."""
+    day = _extract_strict_chip_raw_date(row, connector_id="provider row", dataset=dataset)
+    if day:
+        _refuse_response_date_conflict(dataset, [row], day)
+
+
 def _refuse_unwritable_taifex_rows(dataset: str, rows: Sequence[Mapping[str, Any]]) -> None:
     """Every date any raw layer states is the row's session, and that session was collectable now."""
     from ..chip_publication_schedule import stated_row_date_conflicts
@@ -3558,7 +3565,9 @@ def taifex_ssf_normalized_rows(
             )
         is_known_ssf = bool(_SSF_CONTRACT_CODE.match(code)) and (code[:2] in units or code in margins)
         if not is_known_ssf:
+            _refuse_self_dated_row_conflict(TAIFEX_SSF_DATASET, row)
             continue
+        dated_rows.append(row)
         if session == "盤後" or "/" in month:
             continue
         price_date = _extract_strict_chip_raw_date(row, connector_id=code, dataset="DailyMarketReportFut")
@@ -3658,13 +3667,13 @@ def taifex_ssf_normalized_rows(
             f"DailyMarketReportFut mixed regular-session SSF dates: {sorted(ssf_regular_dates)!r}"
         )
     ssf_market_date = next(iter(ssf_regular_dates))
-    _refuse_response_date_conflict(TAIFEX_SSF_DATASET, [*dated_rows, *market_rows], ssf_market_date)
     margin_dates = {m["margin_date"] for m in margins.values()}
     if margin_dates - {""} and margin_dates != {ssf_market_date}:
         raise SourceEvidenceError(
             f"taifex_ssf_contracts margin table dates {sorted(margin_dates)!r} "
             f"do not all match the market date {ssf_market_date}"
         )
+    _refuse_response_date_conflict(TAIFEX_SSF_DATASET, dated_rows, ssf_market_date)
     if len(results) > limit:
         raise SourceEvidenceError(
             f"taifex_ssf_contracts rows ({len(results)}) exceed max_records {limit}; refusing to truncate"
@@ -3856,7 +3865,7 @@ def _refuse_envelope_date_conflict(payload: Mapping[str, Any], row_days: set[str
     for day in row_days:
         bad = stated_row_date_conflicts((payload,), date.fromisoformat(day))
         if bad:
-            raise SourceEvidenceError(f"response dates {bad} contradict the row dates {sorted(row_days)!r}")
+            raise SourceEvidenceError(f"response dates {bad} contradicts the row dates {sorted(row_days)!r}")
 
 
 def _refuse_header_row_date_conflict(payload: Any, connector_id: str, dataset: str) -> None:
@@ -3930,7 +3939,9 @@ def taifex_tx_daily_select_rows(
     } - {""}
     if len(days) == 1:  # mixed selected rows are refused by the normalizer
         header = payload if isinstance(payload, Mapping) else None
-        _refuse_response_date_conflict(TAIFEX_TX_DAILY_DATASET, [header, *rows], next(iter(days)))
+        _refuse_response_date_conflict(TAIFEX_TX_DAILY_DATASET, [header, *selected], next(iter(days)))
+    for row in rows:
+        _refuse_self_dated_row_conflict(TAIFEX_TX_DAILY_DATASET, row)
     return selected
 
 

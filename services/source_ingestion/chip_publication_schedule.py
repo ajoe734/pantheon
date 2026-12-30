@@ -1621,7 +1621,9 @@ def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequ
             if name in keys:
                 values.append(value)
             elif name == "eventtime":
-                values.append(_taipei_day(value))
+                day = _taipei_day(value)
+                if day and _parse_strict_tw_date(day) != session:
+                    broken.append(f"event_time {day}")
         pending += [source.get("raw_row"), source.get("payload_raw_dates")]
     # Only None and blank text are absent: 0 or False is a broken date, never an undated row.
     return sorted({str(v) for v in values if v is not None and str(v).strip() and _parse_strict_tw_date(v) != session}

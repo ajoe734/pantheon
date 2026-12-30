@@ -14,7 +14,7 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "c36743aa0a3d4c3b087d7f5ed2930ddbacfa7e78",
+  "frozen_review_base_dev_sha": "91a2eab3be74a6a3946545664c504528c352cc66",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -368,6 +368,30 @@
     "affected_tests": "market refresh -k 'r8 or r13 or r15 or r18 or r19': 59 passed; adapter + receipt snapshot: 159 passed; full market chip: 113 passed; controller worker: 275 passed",
     "not_rerun": "the whole market refresh suite and deploy tests on this merge"
    }
+  }
+ },
+ "round_20": {
+  "reviewed_head": "137217cbef0178fe0e90c0fb4ee368bfccc0f194",
+  "fixes": {
+   "1": "margin anchors and readback compare dataset and every stated symbol layer (0/False included); a stated raw balance must be stored",
+   "2": "response header and all rows of the dataset's contracts (after-hours and spread rows included) must state the session, price_date and event_time included; rows of other contracts need only agree with themselves",
+   "3": "futures and put/call take the row date from the strict parser; an undated row fails the run",
+   "4": "the four unprofiled official chip datasets share the closed-session and date-conflict write gate",
+   "5": "broker JSON and parquet check every date name the readback reads",
+   "6": "cash preflight uses the governed calendar for session days, force and the closed-day skip, as preparation and controller do",
+   "7": "ingest_job.dataset must match the stored dataset"
+  },
+  "behaviour_change": "a response with the conflicts above, or an undated futures/put-call row, now fails the run; a cash refresh on a governed makeup Saturday is no longer skipped as weekend",
+  "request_caps": "unchanged; no new scheduled job or writer",
+  "verification": {
+   "source_tests": "ten source test files in two batches: 671 passed, 1 skipped in 359.14s; 426 passed in 209.44s",
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 586 passed in 424.80s (wall 426.11s, limit 600s), host load 10-14; earlier attempts at load 15-23 timed out and do not count",
+   "workflow": "110 passed in 252.55s",
+   "diagnostics": "56 passed in 110.85s",
+   "deploy_nonprod_vm": "-k 'source_ingest or transport or payload_size or refresh': 66 passed, 299 deselected; the rest of that file not run",
+   "syntax": "bash -n, git diff --check and diff_budget exit 0",
+   "base_of_the_runs_above": "round 20 code on dev dddc6951de; later dev syncs touched ai_status, auto_integrator, distillation, openclaw and docs only, tests not rerun",
+   "not_run": "hosted CI for this head, hosted or outbound operations"
   }
  }
 }
