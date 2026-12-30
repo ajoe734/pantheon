@@ -1427,7 +1427,7 @@ def _signal_pattern(template, sample):
     return bytes(pattern) if pattern.count(2) < len(pattern) else None
 
 
-def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, expired=None):
+def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, expired=lambda: False):
     """Rotate formulas in their family slots, then prefer new signals within each priority tier."""
     def order(view):
         entry = view["entry"]
@@ -1438,7 +1438,7 @@ def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, 
     slots = defaultdict(list)
     first = {}
     seen_counts = Counter()
-    patterns, covered = {}, set()
+    candidate_slots, covered = set(), set()
     for index, view in enumerate(ordered):
         entry = view["entry"]
         if (entry.get("artifact_type") != "alpha_template"
@@ -1453,21 +1453,18 @@ def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, 
                 continue
         except AlphaTemplateValidationError:
             continue
-        if sample and not (expired and expired()):
-            pattern = _signal_pattern(tpl, sample)
-            if pattern is not None:
-                if tpl["template_id"] in seen:
-                    covered.add(pattern)
-                else:
-                    patterns[entry["registry_id"]] = pattern
         family = (tpl["origin"]["library"], tpl["family"])
         # The expression references parameter names. Their values vary across siblings.
         shape = _digest([family, tpl["expression"], sorted(tpl["inputs"], key=lambda inp: inp["name"])])
         first.setdefault(shape, index)
         if tpl["template_id"] in seen:
             seen_counts[shape] += 1
+            if sample and not expired() and (pattern := _signal_pattern(tpl, sample)) is not None:
+                covered.add(pattern)
         else:
             slots[family].append((index, shape))
+            if sample:
+                candidate_slots.add(index)
 
     for positions in slots.values():
         # One of each shape per round. Resume a partial round with the least
@@ -1480,22 +1477,26 @@ def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, 
         variants = [ordered[index] for *_, index in sorted(ranked)]
         for (index, _), view in zip(positions, variants):
             ordered[index] = view
-    # Keep match priority absolute. Within each tier use the formula rotation
-    # above as the tie-breaker, deferring repeats without dropping any trial.
-    # Rebuild coverage from ids on this same prefix, never historical metrics.
-    if patterns:
-        tiers = defaultdict(list)
-        for index, view in enumerate(ordered):
-            tier, rid = order(view)
-            if rid in patterns:
-                pattern = patterns[rid]
-                tiers[tier].append((index, pattern in covered))
-                covered.add(pattern)
-        for positions in tiers.values():
-            ranked = [ordered[i] for i, _ in sorted(positions, key=lambda pair: pair[1])]
-            for (index, _), view in zip(positions, ranked):
-                ordered[index] = view
-    return ordered
+    # Drain deferred matches before ordinary candidates. Rebuild coverage
+    # from receipt ids on this same prefix, never historical metrics.
+    deferred = []
+    for index, view in enumerate(ordered):
+        if deferred and order(view)[0] != order(deferred[0])[0]:
+            yield from deferred
+            deferred.clear()
+        pattern = None
+        if index in candidate_slots and not expired():
+            tpl = view["entry"]["metadata"]["alpha_template"]
+            pattern = _signal_pattern(tpl, sample)
+        if pattern in covered:
+            deferred.append(view)
+            continue
+        yield view
+        # The caller adds only terminal attempts and reuses to seen. A
+        # refused or exhausted family must not displace another candidate.
+        if pattern is not None and tpl["template_id"] in seen:
+            covered.add(pattern)
+    yield from deferred
 
 
 def day_receipts(demand, day):

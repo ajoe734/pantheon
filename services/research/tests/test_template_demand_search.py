@@ -2626,7 +2626,7 @@ def test_training_patterns_track_equal_orders_despite_different_formulas():
 
 
 def test_training_order_resumes_from_receipt_ids_and_keeps_repeats(tmp_path):
-    search, store, demand, context = setup_search(tmp_path, run_budget=1)
+    search, _, demand, context = setup_search(tmp_path, run_budget=1)
     context.update(_signal_context())
     first = search.run(demand)
     assert _attempted(first) == ['qlib_alpha158:CNTN10']
@@ -2646,6 +2646,14 @@ def test_training_order_resumes_from_receipt_ids_and_keeps_repeats(tmp_path):
     assert search.run(demand)['discovery']['template_search']['templates_attempted'] == 0
 
 
+def test_training_order_does_not_count_an_exhausted_family_as_coverage(tmp_path):
+    search, _, demand, context = setup_search(tmp_path, run_budget=2, family_budget=1)
+    context.update(_signal_context())
+    # CNTN10 is first and has VMA10's pattern, but cannot spend a trial.
+    search.gate.record_family_trial('template:qlib_alpha158:momentum')
+    assert _attempted(search.run(demand)) == ['qlib_alpha158:KMID', 'qlib_alpha158:VMA10']
+
+
 def test_training_order_respects_requested_tier_and_configured_calendar(tmp_path, monkeypatch):
     from services.research import template_demand_search as module
 
@@ -2654,11 +2662,11 @@ def test_training_order_respects_requested_tier_and_configured_calendar(tmp_path
     _request_match(store, demand, ['volume'])
     ds = context['dataset']
     market = ds['candidate_pool_market']
-    # A shorter configured IS, including one extra no-bar session, must
+    # A shorter configured IS, including extra no-bar sessions, must
     # never expand to the default 70% or use a per-symbol positional split.
     search.gate.config.in_sample_ratio = 0.6
-    market['trading_sessions'].append('2025-01-01')
-    split = int(131 * 0.6)
+    market['trading_sessions'].extend(['2025-01-01', '2025-01-02'])
+    split = int(132 * 0.6)
     for payload in market['symbols'].values():
         for bar in payload['bars'][split:]:
             bar.update(close=-1234, open=-1234, volume=-1234)
