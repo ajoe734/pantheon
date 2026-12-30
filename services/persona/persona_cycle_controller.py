@@ -785,6 +785,74 @@ def _fit_partial_meeting_excerpts(shown, minimal, render, floor, budget):
     return best
 
 
+def _common_fields(rows):
+    """Only share fields present and equal on every row, including JSON type."""
+    return {k: v for k, v in rows[0].items()
+            if all(k in row and _json_equal(v, row[k]) for row in rows[1:])}
+
+
+def _share_case_fields(case):
+    """Factor exact duplicates within a group and kind. Keep citation IDs and search previews local."""
+    groups = dict(case.get("groups", {}))
+    for name, group in groups.items():
+        items = group.get("items")
+        if ("shared_by_kind" in group or not isinstance(items, list) or len(items) < 2
+                or not all(isinstance(item, Mapping) for item in items)):
+            continue
+        compact = [dict(item) for item in items]
+        by_kind = {}
+        for item in compact:
+            kind = item.get("kind")
+            if isinstance(kind, str) and kind:
+                by_kind.setdefault(kind, []).append(item)
+        shared = {}
+        for kind, rows in by_kind.items():
+            if len(rows) < 2:
+                continue
+            fields = _common_fields(rows)
+            for key in ("item_id", "kind", "case_file_ref"):
+                fields.pop(key, None)
+            if kind == "search_excerpt":
+                fields.pop("excerpt", None)  # filled independently by the preview fitter
+            # The owner format embeds the whole source ID, including any
+            # further colons. Never infer this relationship on legacy rows.
+            prefix = f"{name}:{kind}:"
+            if all(isinstance(r.get("source_id"), str) and r["source_id"]
+                   and r.get("item_id") == prefix + r["source_id"] for r in rows):
+                fields["source_id"] = {"item_id_without_prefix": prefix}
+            for row in rows:
+                for key in fields:
+                    del row[key]
+            # E.g. lesson candidates share the packet and route, but have distinct IDs.
+            subjects = [r.get("subject_fields") for r in rows]
+            if all(isinstance(sf, Mapping) for sf in subjects):
+                common = _common_fields(subjects)
+                if common:
+                    fields["subject_fields"] = common
+                    for row, subject in zip(rows, subjects):
+                        row["subject_fields"] = {k: v for k, v in subject.items() if k not in common}
+            if fields:
+                shared[kind] = fields
+        if shared:
+            candidate = {**group, "shared_by_kind": shared, "items": compact}
+            if len(_compact_json(candidate).encode()) < len(_compact_json(group).encode()):
+                groups[name] = candidate
+    return {**case, "groups": groups}
+
+
+def _share_observation_keys(observe):
+    """Retain every observation in order (including Observe.observations slice targets)."""
+    rows = observe.get("observations")
+    if (not isinstance(rows, list) or len(rows) < 2 or "observation_columns" in observe
+            or not all(isinstance(row, Mapping) and row.keys() == rows[0].keys() for row in rows)):
+        return observe
+    columns = list(rows[0])
+    table = {"observation_columns": columns, "observations": [[r[k] for k in columns] for r in rows]}
+    if len(_compact_json(table).encode()) < len(_compact_json({"observations": rows}).encode()):
+        return {**observe, **table}
+    return observe
+
+
 def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_details=None,
                               advisory_cuts=None, budget=TURN_INPUT_BYTES_BUDGET):
     """Keep runnable meeting evidence ahead of old results and search, even after compaction.
@@ -823,16 +891,33 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
         return _largest_fitting_preview(lambda n: render(with_meeting(n)),
                                         _action_source_excerpt_max_bytes(base), best, budget)
 
-    def previews(limit):
-        return (_bound_search_excerpts(case, limit),
-                {k: _bound_search_excerpts(v, limit) for k, v in cases.items()})
+    def previews(limit, cycle_case, proposal_cases):
+        return (_bound_search_excerpts(cycle_case, limit),
+                {k: _bound_search_excerpts(v, limit) for k, v in proposal_cases.items()})
 
-    cycle, proposals = previews(0)
+    cycle, proposals = previews(0, case, cases)
     floor = render(required, cycle, proposals)
     size = len(floor.encode())
     shown = required
+    # Before losing the last experience, try sharing repeated fields. Keep
+    # the original floor and cut order if even one complete row cannot fit.
+    experiences = required.get("tool_experiences")
+    if (size > budget and isinstance(experiences, list) and experiences
+            and "tool_experiences" in _ADVISORY_OBSERVE_SECTIONS
+            and len(render({**required, "tool_experiences": experiences[:1]}, cycle, proposals).encode()) > budget):
+        compact = _share_observation_keys(required)
+        compact_case = _share_case_fields(case)
+        compact_cases = {k: _share_case_fields(v) for k, v in cases.items()}
+        zero = previews(0, compact_case, compact_cases)
+        first = {**compact, "tool_experiences": experiences[:1]}
+        if len(render(first, *zero).encode()) <= budget:
+            case, cases = compact_case, compact_cases
+            cycle, proposals = zero
+            shown = compact
+            floor = render(shown, cycle, proposals)
+            size = len(floor.encode())
     if size > budget:
-        for shown in _shortened_advisory(required):
+        for shown in _shortened_advisory(shown):
             floor = render(shown, cycle, proposals)
             size = len(floor.encode())
             if size <= budget:
@@ -853,7 +938,7 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
         maximum = max((len(i["excerpt"].encode()) for cf in (case, *cases.values())
                        for i in cf.get("groups", {}).get("evidence", {}).get("items", [])
                        if i.get("kind") == "search_excerpt" and isinstance(i.get("excerpt"), str)), default=0)
-        return _largest_fitting_preview(lambda n: render(shown, *previews(n)), maximum, floor, budget)
+        return _largest_fitting_preview(lambda n: render(shown, *previews(n, case, cases)), maximum, floor, budget)
     if failure_details is not None:
         # Fixed buckets, no owner-provided keys or text in the failure record.
         parts = {"case_file": len(_compact_json(cycle).encode()),
