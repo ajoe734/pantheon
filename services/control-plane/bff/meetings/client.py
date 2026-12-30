@@ -112,12 +112,16 @@ def _inbox_meetings_surface(snapshot_at, surfaces, **extra):
     return surface
 
 
+def _inbox_meeting_owners(research_only: bool) -> Tuple[str, ...]:
+    return ("research",) if research_only else ("consultation", "research")
+
+
 def cached_human_inbox_meeting_items(snapshot_at, *, identity=None, tenant_id=None,
-                                    reason="read_timeout"):
+                                    reason="read_timeout", research_only=False):
     """No owner I/O or waiting: fallback for the outer contributor deadline."""
     tenant = _inbox_tenant(tenant_id)
     items, surfaces = [], {}
-    for owner in ("consultation", "research"):
+    for owner in _inbox_meeting_owners(research_only):
         rows, surfaces[owner] = _inbox_owner_last_good(
             owner, tenant, identity, [], {"status": "unavailable", "reason": reason},
         )
@@ -3049,9 +3053,10 @@ def read_human_inbox_meeting_items(
     store: Any = None,
     tenant_id: Optional[str] = None,
     identity: Any = None,
+    research_only: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Contributor reader for ManagementService.get_human_inbox."""
-    if store is not None and hasattr(store, "list_meetings"):
+    if not research_only and hasattr(store, "list_meetings"):
         meetings = list(store.list_meetings() or [])
         proposals = list(store.list_meeting_proposals() or []) if hasattr(store, "list_meeting_proposals") else []
         catalogue = store.get_meetings_catalogue() if hasattr(store, "get_meetings_catalogue") else {}
@@ -3097,14 +3102,15 @@ def read_human_inbox_meeting_items(
             if research_future is None:
                 surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
 
-        results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
         consultation_future = None
-        if results:
-            consultation_future = _submit_inbox_consultation_projection(results, snapshot_at, projection_deadline)
-            if consultation_future is None:
-                surfaces["consultation"].update(
-                    status="unavailable", reason="owner_read_capacity_exhausted:project_human_inbox_meeting_items",
-                )
+        if not research_only:
+            results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
+            if results:
+                consultation_future = _submit_inbox_consultation_projection(results, snapshot_at, projection_deadline)
+                if consultation_future is None:
+                    surfaces["consultation"].update(
+                        status="unavailable", reason="owner_read_capacity_exhausted:project_human_inbox_meeting_items",
+                    )
 
         if research_future is not None:
             try:
@@ -3147,7 +3153,7 @@ def read_human_inbox_meeting_items(
 
     # Workers never publish snapshots. A late projection cannot overwrite a
     # newer success, repopulate a denied scope or mutate the returned rows.
-    for owner in ("consultation", "research"):
+    for owner in _inbox_meeting_owners(research_only):
         rows, surfaces[owner] = _inbox_owner_last_good(
             owner, eff_tenant, identity, projected.get(owner, []), surfaces[owner],
         )
