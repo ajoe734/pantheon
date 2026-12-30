@@ -543,7 +543,8 @@ def test_real_pg_30_day_controller_backfill(admission_stack, monkeypatch, pg_rep
     print("PROVENANCE_SCALE " + json.dumps(report, sort_keys=True))
 
 
-def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
+@pytest.mark.parametrize("first_tick_repeats", [False, True])
+def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch, first_tick_repeats):
     from services.source_ingestion import controller_worker as cw
     from services.source_ingestion.connectors import collector_bundle as cb
     from services.source_ingestion.tests.test_collector_index_row_event_time import SOURCE, make
@@ -575,14 +576,45 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
         files["bundles/index.json"] = json.dumps({"bundles": entries}).encode()
         return run
 
-    def consume(run, new, reused):
+    def consume(run, new, reused, finished=fetched):
         outcome = tick()
         assert outcome["summary"]["total_failed"] == 0, outcome["failed"]
         receipt = outcome["ran"][0]["receipt"]
         summary = receipt["storage_refs"]["summary"]
         assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (new, reused)
-        assert runtime.store.get_watermark(SOURCE).value == f"{fetched}#{run}"
+        assert runtime.store.get_watermark(SOURCE).value == f"{finished}#{run}"
         return receipt
+
+    if first_tick_repeats:
+        offer(rows)
+        for minute in range(1, 4):
+            finished = f"2026-12-30T07:0{minute}:00Z"
+            run = offer(rows[:1], finished=finished)
+        receipt = consume(run, 3, 2, finished)
+        assert len(receipt["evidence_refs"]["evidence_bundle_ids"]) == 3
+        root = runtime.market_data_storage_writer.root
+
+        def stored():
+            return [json.loads(line) for path in (root / "normalized").rglob("*.jsonl")
+                    for line in path.read_bytes().splitlines()]
+
+        initial = stored()
+        assert sorted(r["metadata"]["collector"]["run_id"] for r in initial) == ["run-1", "run-1", "run-2"]
+        assert all(r.metadata["collector_market_bundle"]["row_count"] == 1
+                   for r in runtime.evidence_repository.list_source_records())
+        finished = "2026-12-30T07:04:00Z"
+        consume(offer(rows[:1], finished=finished), 0, 1, finished)
+        assert stored() == initial
+        finished = "2026-12-30T07:05:00Z"
+        consume(offer(rows[:1], finished=finished, close_by_item={"index-28": 42712.25}), 1, 0, finished)
+        versions = stored()
+        assert len(versions) == 4
+        assert len({row["source_id"] for row in versions}) == 3
+        for row in versions:
+            read = http.get(f"/api/source-ingest/source-records/{row['source_id']}", headers=_read_headers("tenant-a"))
+            assert read.status_code == 200
+            assert read.json()["source_record"]["metadata"]["content_hash"] == row["metadata"]["content_hash"]
+        return
 
     first = consume(offer(rows[:1]), 1, 0)
     same = consume(offer(rows[:1]), 0, 1)
@@ -699,9 +731,9 @@ def test_partition_sibling_cannot_supply_missing_or_mismatched_proof(tmp_path, f
         collector_market_bundle_records(result, refs)
 
 
-def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tmp_path):
+def _receipt_stack(tmp_path, first):
     from services.source_ingestion.pipeline import (
-        IngestPipelineService, SourceEvidenceError, persist_ingest_receipt,
+        IngestPipelineService, persist_ingest_receipt,
     )
     from services.foundation import DeadLetterQueue
     from services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore
@@ -713,8 +745,6 @@ def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tm
     queue = DistillationJobQueue(tmp_path / "queue.jsonl")
     pipeline = IngestPipelineService(types.SimpleNamespace(
         manager=manager, store=store, market_data_storage_writer=MarketDataStorageWriter(tmp_path / "store")))
-    first, _, _ = bundle(tmp_path / "first", SPECS[0], count=2)
-    second, _, _ = bundle(tmp_path / "second", SPECS[0], count=4)
     manager.register_connector(first.connector())
 
     def save(records):
@@ -726,6 +756,15 @@ def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tm
         evidence = persist_source_evidence_refs(manager, repo, EvidenceBundleBuilder(repo), queue, result, storage)
         return persist_ingest_receipt(store, result, {**evidence, "storage_refs": storage})
 
+    return save, store, repo, queue
+
+
+def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tmp_path):
+    from services.source_ingestion.pipeline import SourceEvidenceError
+
+    first, _, _ = bundle(tmp_path / "first", SPECS[0], count=2)
+    second, _, _ = bundle(tmp_path / "second", SPECS[0], count=4)
+    save, store, repo, queue = _receipt_stack(tmp_path, first)
     initial_rows = first.pull().records
     original = save(initial_rows)
     next_rows = second.pull().records
@@ -752,3 +791,61 @@ def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tm
     store.reload()
     with pytest.raises(SourceEvidenceError, match="missing the normalized partition|missing or invalid"):
         save(initial_rows)
+
+
+@pytest.mark.parametrize("days", [200, 450])
+def test_taiex_digest_receipt_replay(tmp_path, days):
+    from services.source_ingestion.pipeline import SourceEvidenceError
+    from services.source_ingestion.scheduler import RECEIPT_LINE_BUDGET_BYTES
+    from services.source_ingestion.tests.test_collector_index_row_event_time import adapter, make
+
+    dataset = "tw_index_daily"
+    rows = [(f"index-{i}", (date(2026, 12, 29) - timedelta(days=i)).isoformat(), "2026-12-30T07:00:00Z")
+            for i in range(days)]
+    source = replace(adapter(tmp_path / "raw", dataset, [make(dataset, rows)]), max_records=500)
+    save, store, repo, _ = _receipt_stack(tmp_path, source)
+    records = source.pull().records
+    assert len(records) == days
+    original = save(records)
+    store.reload()
+    receipt = store.get_receipt(original.ingest_run_id)
+    proof = receipt.evidence_refs
+    assert "evidence_bundle_ids" not in proof and proof["evidence_bundle_id_count"] == days
+    assert len(proof["evidence_bundle_ids_sha256"]) == 64
+    assert max(len(line) for line in store.path.read_bytes().splitlines(keepends=True)
+               if json.loads(line)["record_type"] == "ingest_receipt") <= RECEIPT_LINE_BUDGET_BYTES
+    before = {p: p.stat().st_size for p in (tmp_path / "store").rglob("*.jsonl")}
+    for batch in (records, records[7:9]):
+        summary = save(batch).storage_refs["summary"]
+        assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (0, len(batch))
+        store.reload()
+    assert len(repo.list_source_records()) == days
+    assert before == {p: p.stat().st_size for p in (tmp_path / "store").rglob("*.jsonl")}
+    for bad in ({"evidence_bundle_id_count": days - 1}, {"evidence_bundle_ids_sha256": "0" * 64}):
+        store.upsert_receipt(replace(receipt, evidence_refs={**proof, **bad}))
+        store.reload()
+        with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+            save(records[7:9])
+
+
+def test_partial_replay_after_producing_receipt_expires(tmp_path):
+    from services.source_ingestion.pipeline import SourceEvidenceError
+
+    first, _, _ = bundle(tmp_path / "first", SPECS[0], count=1)
+    second, _, _ = bundle(tmp_path / "second", SPECS[0], count=2)
+    save, store, _, _ = _receipt_stack(tmp_path, first)
+    a, b = first.pull().records, second.pull().records[1:]
+    original = save(a + b)
+    assert len(original.storage_refs["normalized_refs"]) == 1
+    replay = save(a)
+    assert len(replay.evidence_refs["evidence_bundle_ids"]) == 1
+    # Make only the original older than the retention window and unpin it.
+    old = datetime.now(timezone.utc) - timedelta(days=32)
+    store.upsert_run(replace(store.get_run(original.ingest_run_id), started_at=old))
+    store.upsert_receipt(replace(original, created_at=old.isoformat()))
+    assert store.enforce_retention()["expired_rows"] > 0
+    store.reload()
+    assert store.get_receipt(original.ingest_run_id) is None
+    assert save(a).storage_refs["summary"]["reused_record_count"] == 1
+    with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+        save(b)
