@@ -4,8 +4,8 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "d94c44bb246f4f36d2368dc1a3b9aa0f544e23f3",
- "code_commit": "ee6c970152c0681f527cfac11ab7667a8466d9d7",
+ "base_commit": "dc6b4b8df76a459b46ac9673b668773c9c382c66",
+ "code_commit": "2de86386ce777b1c149424f50aeaf8a32c4daae9",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
