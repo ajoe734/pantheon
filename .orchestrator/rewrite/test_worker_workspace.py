@@ -3540,6 +3540,27 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 launches, _, _ = self._planned_exit_resume(declared(entry))
                 self.assertEqual(launches, expected)
 
+    def test_process_exiting_during_the_scan_is_not_a_user(self) -> None:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        self.addCleanup(os.waitpid, pid, 0)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        real = os.readlink
+
+        def before_exit(path, *args, **kwargs):
+            # cwd was read while it ran; its descriptors are refused afterwards.
+            if str(path) == f"/proc/{pid}/cwd":
+                return "/"
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(worker_workspace.os, "readlink", before_exit):
+            worker_workspace._scan_process_users(("/nonexistent",), prefix="checkout")
+            with mock.patch.object(worker_workspace, "_process_is_exiting", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "checkout_process_view_unknown"):
+                    worker_workspace._scan_process_users(("/nonexistent",), prefix="checkout")
+        self.assertFalse(worker_workspace._process_is_exiting(Path("/proc/self")))
+
     def _leased_paths(self, state):
         return state["worker_worktrees"]["leases"][self.task_id]["path"]
 

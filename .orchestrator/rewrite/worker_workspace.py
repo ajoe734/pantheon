@@ -893,6 +893,26 @@ def _index_identity(path: Path) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
 
+def _process_is_exiting(process: Path) -> bool:
+    """True only if every thread is gone or inside exit, so none can write.
+
+    Linux denies access to the proc entries of a process that is exiting.
+    """
+    try:
+        tasks = list((process / "task").iterdir())
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    for task in tasks:
+        try:
+            fields = (task / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        # State, then PF_EXITING in the kernel flags.
+        if fields[0] not in (b"Z", b"X") and not int(fields[6]) & 0x4:
+            return False
+    return True
+
+
 def _scan_process_users(
     roots: tuple[str, ...], *, prefix: str, lock_stat: os.stat_result | None = None,
 ) -> bool:
@@ -952,6 +972,9 @@ def _scan_process_users(
                         continue  # descriptor closed
             except (ProcessLookupError, FileNotFoundError):
                 continue  # exited
+            except PermissionError:
+                if not _process_is_exiting(process):
+                    raise
     except OSError as exc:
         raise RuntimeError(f"{prefix}_process_view_unknown: {exc}") from exc
     return hidden
