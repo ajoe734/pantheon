@@ -941,6 +941,34 @@ def _schedule_journal(path: Path, *, old: int, recent: int = 5) -> None:
                                         sort_keys=True, separators=(",", ":")) + "\n")
 
 
+def test_unreadable_gate_blocks_both_compose_retention_paths(tmp_path, monkeypatch):
+    env = _compose_source_ingest()["environment"]
+    paths = _hosted_evidence(tmp_path / "data", "2026-11-13", "2026-11-12")
+    pins = PinSource(paths.split(":"), run_files_root=tmp_path)
+    gate = tmp_path / "data/research-orchestrator/alpha-replication/replication_admissions.jsonl"
+
+    def denied(path, mode):
+        if path == gate:
+            raise PermissionError("unreadable gate")
+        return open(path, mode)
+
+    monkeypatch.setattr("services.source_ingestion.pin_source.open", denied, raising=False)
+    report = RetentionSweeper(daily_bars_store=DailyBarsStore(tmp_path), pin_source=pins,
+                              environ=env, report_path=tmp_path / ret.REPORT_FILENAME, today=lambda: TODAY).run()
+    assert report["status"] == "blocked" and "unreadable gate" in report["reason"]
+    assert all(store["deleted_bytes"] == 0 for store in report["stores"].values())
+
+    path = tmp_path / "ingest_schedule.jsonl"
+    _schedule_journal(path, old=2)
+    before = path.read_bytes()
+    monkeypatch.setenv("SOURCE_INGEST_RECEIPT_RETENTION_DAYS", env["SOURCE_INGEST_RECEIPT_RETENTION_DAYS"])
+    store = JsonlIngestScheduleStore(path, pinned_run_ids=pins.run_ids)
+    assert store.retention_days == 30
+    state = store.journal_stats()["receipt_pin_source"]
+    assert state["retention_dropped_nothing"] and "unreadable gate" in state["reason"]
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("old", [20, 200])
 def test_configured_retention_loads_the_same_receipts_however_long_the_history(tmp_path, old):
     path = tmp_path / "ingest_schedule.jsonl"
