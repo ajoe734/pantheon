@@ -794,3 +794,40 @@ def test_parquet_nested_wrapper_is_judged_before_aggregation_drops_it():
     with pytest.raises(backfill.FinMindFetchError, match="nested row"):
         backfill.aggregate_branch_rows(body({"date": "2026-06-05", "stock_id": "9999"}),
                                                  expected_trade_date="2026-06-08")
+
+
+_R16_ROW_FAULTS = [
+    {"status": 500, "error": "upstream unavailable"}, {"msg": "upstream unavailable"}, {"errors": ["x"]},
+    {"data": [{"stock_id": "9999", "date": "2026-06-05"}]}, {"results": [{"stock_id": "9999"}]}, {"items": []},
+]
+
+
+@pytest.mark.parametrize("fault", _R16_ROW_FAULTS)
+def test_r16_a_broker_row_with_an_error_or_its_own_rows_leaves_the_symbol_pending(tmp_path, fault):
+    class Errored(Fetcher):
+        def fetch_broker_report(self, symbol, day):
+            payload, meta = super().fetch_broker_report(symbol, day)
+            if symbol == "2330":
+                payload["data"][0].update(fault)
+            return payload, meta
+
+    result = run(tmp_path, Errored(), {"1101", "2330"})
+    assert result["status"] != "complete" and result["symbols_pending"] == 1, result
+    again = Errored()
+    assert run(tmp_path, again, {"1101", "2330"})["status"] != "already_complete" and again.calls
+
+
+@pytest.mark.parametrize("column,value", [
+    ("status", 500), ("error", "upstream unavailable"), ("data", [{"stock_id": "9999"}]),
+])
+def test_r16_parquet_row_errors_are_judged_before_aggregation_drops_them(column, value):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import io
+
+    sink = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist([{
+        "date": "2026-06-08", "stock_id": "2000", "securities_trader": "a", "securities_trader_id": "1",
+        "price": 10.0, "buy": 1000, "sell": 0, column: value}]), sink)
+    with pytest.raises(fbb.FinMindFetchError, match="error or container column"):
+        fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-06-08")

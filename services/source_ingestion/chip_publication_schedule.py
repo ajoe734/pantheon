@@ -1199,6 +1199,16 @@ def _raw_session_error(row, meta, day):
     return None if stated == {day} else f"raw provider dates {sorted(stated)!r} do not prove session {day}"
 
 
+def _margin_row_date_error(connector_id: str, row: Mapping[str, Any], meta: Mapping[str, Any], day: str) -> str | None:
+    """A row is dated by the provider's raw date; a chained row whose raw rows state none, by its acquisition time."""
+    problem = _raw_session_error(row, meta, day)
+    chained = any(x.get("session_chain") is not None for x in (meta, row))
+    if problem and chained and problem.startswith("raw provider dates []"):
+        return dateless_acquisition_error(
+            connector_id, [meta.get("ingest_time"), row.get("ingest_time")], date.fromisoformat(day))
+    return problem
+
+
 def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str | None:
     """Why a stored ``session_chain`` does not prove that a margin row belongs to session ``day``."""
     bad = f"invalid session_chain evidence: {chain!r}"
@@ -1361,9 +1371,8 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         # Rows stored before sessions were stamped carry an empty date and no chain; only TWSE margin ever did.
         # Their session is still checked against the acquisition time by the record-date rule.
         legacy = margin and schedule.body_date_field is None and not (meta.get("date") or row.get("date"))
-        problem = _raw_session_error(row, meta, day) if dated or not (chains or legacy) else None
-        # A dateless raw row states no date at all; a valid chain covers exactly that case.
-        if problem and not (chains and problem.startswith("raw provider dates []")):
+        problem = _margin_row_date_error(connector_id, row, meta, day) if dated or chains or not legacy else None
+        if problem:
             return e(problem)
     if mode == "keyed_only" and dataset in KEYED_DATASETS:
         return None  # the keyed store is the only store of this dataset and was proven above
@@ -1609,19 +1618,16 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
             saw_connector = True
             meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
             nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-            if not _stored_row_is_of_session(connector_id, meta, nrow, session):
-                continue
-            symbol = _anchor_symbol(connector_id, meta, nrow, session)
-            # The next batch is dated only by a row the readback would prove: the provider's own raw date, or a
-            # valid chain where the raw rows state no date at all.
-            day = session.isoformat()
-            problem = _raw_session_error(nrow, meta, day)
             chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
-            if problem and chains and problem.startswith("raw provider dates []"):
-                problem = dateless_acquisition_error(
-                    connector_id, [meta.get("ingest_time"), nrow.get("ingest_time")], session)
-            # A wrong chain refutes the row even when a raw date is present.
-            if problem or any(margin_session_chain_error(c, connector_id, day) for c in chains):
+            dated = _stored_row_is_of_session(connector_id, meta, nrow, session)
+            if not dated and not chains:
+                continue  # stored before sessions were stamped: neither a date nor a chain
+            symbol = _anchor_symbol(connector_id, meta, nrow, session)
+            # The next batch is dated only by a row the readback would prove. A wrong chain refutes the row even
+            # when a raw date is present, and a chained row without a stamped date is not the legacy format.
+            day = session.isoformat()
+            if (not dated or _margin_row_date_error(connector_id, nrow, meta, day)
+                    or any(margin_session_chain_error(c, connector_id, day) for c in chains)):
                 unproven.add(symbol)
                 continue
             out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}

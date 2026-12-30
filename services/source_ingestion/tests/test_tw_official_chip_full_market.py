@@ -1093,3 +1093,28 @@ def test_r12_one_missing_session_is_never_dated_by_exclusion(tmp_path: Path, mon
     with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
         _r11_margin_run(tmp_path, replay, 25)
     assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
+
+
+def test_r16_undated_row_with_a_contradicting_chain_is_not_a_legacy_first_load(tmp_path) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [{**r.metadata, "date": "", "normalized_row": {
+        **r.metadata["normalized_row"], "date": "",
+        "session_chain": {**r.metadata["normalized_row"]["session_chain"], "status": "gap_bridged"}}}
+        for r in records])
+    with pytest.raises(SourceEvidenceError, match="invalid session_chain evidence"):
+        fetch(payload)
+
+
+@pytest.mark.parametrize("extra", [
+    {"MarginPurchaseBalancePreviousDay": 0},
+    {"MarginPurchaseBalancePreviousDay": False},
+    {"raw_row": {"融資前日餘額": 0}},
+])
+def test_r16_numeric_zero_is_a_stated_balance(tmp_path, extra: dict) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [r.metadata for r in records])
+    following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "1000"} for row in payload]
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        fetch([{**row, **extra} for row in following])

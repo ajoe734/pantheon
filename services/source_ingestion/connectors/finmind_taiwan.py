@@ -265,7 +265,7 @@ def _broker_holders(value: Any) -> list[Mapping[str, Any]]:
 
 
 def _broker_wrapper_clean(value: Any) -> bool:
-    """A ``raw_row`` level only restates identity or provider row fields: no error and no row container."""
+    """A broker row and each ``raw_row`` level restate identity or row fields: no error and no row container."""
     if value is None or (isinstance(value, str) and not value.strip()):
         return True
     if not isinstance(value, Mapping):
@@ -358,7 +358,7 @@ def validate_broker_row_identity(
     expected_trade_date: str | None = None,
 ) -> tuple[str, str] | None:
     """Validate strict date, date-alias consistency, and symbol match for one broker row."""
-    if not isinstance(row, Mapping) or not _broker_wrapper_clean(row.get("raw_row")):
+    if not isinstance(row, Mapping) or not _broker_wrapper_clean(row):
         return None
     holders = _broker_holders(row)
     parsed_dates: set[str] = set()

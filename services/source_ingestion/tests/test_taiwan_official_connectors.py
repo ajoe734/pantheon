@@ -3815,3 +3815,41 @@ def test_response_envelope_never_drops_a_second_container(extra):
         to._tx_daily_source_rows({"DailyMarketReportFut": [], **extra})
     with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
         to.taifex_ssf_normalized_rows({"DailyMarketReportFut": [], **extra})
+
+
+_R16_OTHER_ROWS = [{"Date": "20261223"}]
+
+
+@pytest.mark.parametrize("row", [
+    {"Date": "20261224", "data": _R16_OTHER_ROWS},
+    {"Date": "20261224", "results": _R16_OTHER_ROWS},
+    {"Date": "20261224", "raw_row": {"items": _R16_OTHER_ROWS}},
+    {"Date": "20261224", "raw_row": _R16_OTHER_ROWS},
+    {"Date": "20261224", "raw_row": {"Date": False}},
+    {"Date": False, "raw_row": {"Date": "20261224"}},
+])
+def test_r16_a_row_never_drops_nested_rows_or_a_stated_false_date(row: dict) -> None:
+    from services.source_ingestion.connectors import taiwan_official as official
+
+    with pytest.raises(SourceEvidenceError):
+        official._rows_from_payload([row])
+    with pytest.raises(SourceEvidenceError):
+        official._taifex_text_rows(json.dumps([row]))
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize("cid,dataset,row", [
+    ("tw-official-tpex-institutional-flow", "tw_institutional_flow", {"SecuritiesCompanyCode": "6488"}),
+    ("tw-taifex-put-call", "taifex_options_chip", {"PutVolume": "1", "CallVolume": "1"}),
+    ("tw-taifex-institutional-positions", "taifex_futures_chip", {"Contract": "TX"}),
+])
+def test_r16_header_date_is_judged_for_text_and_mapping_bodies(cid: str, dataset: str, row: dict, as_text: bool) -> None:
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    provider = chip_profile_provider(cid)
+    body = {"Date": "1151223", "data": [{**row, "Date": "1151224"}]}
+    fetch = {**provider.fetch_config(), "request": {
+        "dataset": dataset, "payload": json.dumps(body) if as_text else body}}
+    with pytest.raises(SourceEvidenceError, match="contradicts|conflicting|different|mixed"):
+        execute_provider_owned_adapter(connector=provider.connector(), fetch=fetch, trace_id="r16", job_parameters={})

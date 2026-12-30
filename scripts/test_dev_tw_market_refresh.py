@@ -10409,6 +10409,9 @@ def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Pat
     ("dual", "run-b2", None), ("dual", None, "latest_receipt_count"), ("dual", None, "latest_receipt_status"),
     ("dual", None, "latest_run_status"), ("dual", None, "record_status"), ("dual", None, "record_trade_date"),
     ("dual", None, "freshness_time"), ("dual", None, "receipt_rejected"),
+    *((mode, None, fault) for mode in ("dual", "keyed_only") for fault in (
+        "latest_state_missing", "latest_state_other_batch", "job_symbols", "declared_missing",
+        "latest_source_date", "older_batch_rejected")),
 ])
 def test_r9_finmind_broker_every_batch_needs_its_write(
     tmp_path: Path, monkeypatch, mode: str, failing_batch, fault
@@ -10449,7 +10452,7 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
                          "source_timestamp_status": "valid",
                          "finished_at": finished if run_id == "run-b2" else "2026-12-26T00:26:00Z",
                          "storage_refs": json.loads(json.dumps(compact_receipt_storage_refs(manifest)[0]))})
-        for record in batch:
+        for record in batch[:1]:  # the production readback returns one row per stock
             stored = json.loads(json.dumps(record.to_dict()))
             stored["metadata"]["source_ingest_run_id"] = run_id
             records.append(stored)
@@ -10478,6 +10481,20 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
         state["source_timestamp_status"] = "invalid"
     elif fault == "receipt_rejected":
         receipts[-1].update(raw_count=receipts[-1]["normalized_count"] + 1, rejected_count=1)
+    elif fault == "latest_state_missing":
+        del state["latest_receipt"], state["latest_run"]
+    elif fault == "latest_state_other_batch":
+        state["latest_receipt"]["ingest_run_id"] = "run-b3"
+        state["latest_run"]["rejected_count"] = 5
+    elif fault == "job_symbols":
+        records[0]["metadata"]["ingest_job"]["symbols"] = ["2317"]
+    elif fault == "declared_missing":
+        records[0]["metadata"]["refresh_coverage"] = {"covered_symbols": [], "missing_symbols": ["2330"]}
+    elif fault == "latest_source_date":
+        latest_record["source_id"] = latest_record["source_id"].replace(day, "2026-12-23")
+    elif fault == "older_batch_rejected":
+        receipts[0].update(raw_count=receipts[0]["normalized_count"] + 1, rejected_count=1)
+        records[0]["metadata"]["source_ingest_run_id"] = "run-b2"
     for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {}),
                           ("records", {"source_records": records})):
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -10489,7 +10506,8 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
                str(tmp_path / "projection.json"), "2330.TW,2317.TW", ds],
         env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
              "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
-             "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log")},
+             "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log"),
+             "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": "fr-run-b1,fr-run-b2"},
         label="verify-r9-broker", fixed_now=finished)
     pf = _run_preflight_script(
         False, datetime.fromisoformat("2026-12-26T08:28:00+08:00"),
@@ -10549,6 +10567,30 @@ def test_r10_only_a_valid_margin_chain_replaces_the_raw_date(
     else:
         assert proc.returncode != 0 and "session_chain" in proc.stderr or "storage evidence" in proc.stderr, proc.stderr
         assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("cid", ["tw-official-tpex-margin-balances", "tw-official-twse-margin-balances"])
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+def test_r16_chained_undated_margin_row_needs_its_session_acquisition_time(
+    tmp_path: Path, monkeypatch, cid: str, mode: str
+) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            for key in ("Date", "payload_raw_dates"):
+                (holder.get("raw_row") or {}).pop(key, None)
+                holder.pop("payload_raw_dates", None)
+            holder.pop("session_chain", None)
+            holder["ingest_time"] = "2026-12-23T00:00:00Z"
+        meta["normalized_row"]["session_chain"] = _r10_chain(cid)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "acquisition time" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
 
 
 @pytest.mark.parametrize("mode,tamper", [

@@ -56,6 +56,7 @@ from .connectors.finmind_taiwan import (
     sanitize_finmind_message,
     _bare_tw_symbol,
     parse_strict_finmind_broker_date,
+    _broker_wrapper_clean,
     broker_envelope_conflicts,
     broker_payload_rows,
     validate_broker_row_identity,
@@ -760,6 +761,15 @@ def aggregate_branch_rows(raw: bytes, *, expected_trade_date: str | None = None)
             f"whole-day parquet has missing or conflicting dates: {sorted(all_parsed_dates)!r}"
         )
     canonical_date = next(iter(all_parsed_dates))
+    for name in ("status", "msg", "error", "errors", "data", "results", "items"):
+        if name not in names or table[name].null_count == table.num_rows:
+            continue
+        try:  # aggregation drops the column; a nested one has no unique() and is never a clean row
+            clean = all(_broker_wrapper_clean({name: v}) for v in pc.unique(table[name]).to_pylist())
+        except pa.ArrowException:
+            clean = False
+        if not clean:
+            raise FinMindFetchError(f"whole-day parquet rows carry an error or container column {name!r}")
     primary_sym_str = table[sym_col].cast(pa.string())
     if primary_sym_str.null_count > 0:
         raise FinMindFetchError(f"whole-day parquet has null value in {sym_col!r}")

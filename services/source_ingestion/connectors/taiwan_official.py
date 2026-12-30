@@ -1038,9 +1038,20 @@ def _prioritize_normalized_rows(
     )
 
 
+def _is_stated(value: Any) -> bool:
+    """A column that carries a value: numeric zero and ``False`` are values, only None/blank/empty are absent."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None and value != [] and value != {}
+
+
 def _merge_nested_raw_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Flatten ``raw_row`` into its row; neither level may silently override the other."""
     nested = row.get("raw_row")
+    # A row (at any level) holding rows of its own would silently lose them.
+    held = [str(k) for k, v in row.items() if _squash_key(str(k)) in _ROW_CONTAINERS and _is_stated(v)]
+    if held or (_is_stated(nested) and not isinstance(nested, Mapping)):
+        raise SourceEvidenceError(f"official row has ambiguous containers {held or ['raw_row']}; refusing to drop them")
     if not isinstance(nested, Mapping):
         return dict(row)
     merged: dict[str, Any] = {}
@@ -1048,9 +1059,9 @@ def _merge_nested_raw_row(row: Mapping[str, Any]) -> dict[str, Any]:
     dates: set[str] = set()
     for holder in (row, _merge_nested_raw_row(nested)):
         for key, value in holder.items():
-            text = _text(value)
-            if key == "raw_row" or not text:
+            if key == "raw_row" or not _is_stated(value):
                 continue
+            text = str(value).strip()
             name = _squash_key(str(key))
             if name in _CHIP_RAW_DATE_SQUASHED_KEYS:
                 parsed = _parse_strict_tw_date(value)
@@ -1063,6 +1074,16 @@ def _merge_nested_raw_row(row: Mapping[str, Any]) -> dict[str, Any]:
         raise SourceEvidenceError(f"official row and its raw_row state different dates: {sorted(dates)!r}")
     _refuse_conflicting_aliases("official row and its raw_row", merged, _FULL_MARKET_COLUMN_ALIASES)
     return merged
+
+
+def _decoded_payload(payload: Any) -> Any:
+    """A JSON text body as its value, so the response header is judged before rows are expanded; CSV stays text."""
+    if isinstance(payload, str) and payload.strip():
+        try:
+            return _strict_json_loads(payload.lstrip("\ufeff"))
+        except json.JSONDecodeError:
+            return payload
+    return payload
 
 
 def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str) -> tuple[dict[str, Any], ...]:
@@ -1826,6 +1847,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         if tier == "archive_universe" and dataset != "tw_price_daily":
             return tuple()
 
+        payload = _decoded_payload(payload)
         endpoint = dict(_endpoint_for(dataset, venue))
         source_dataset = source_dataset or str(endpoint.get("source_dataset") or dataset)
         api_endpoint = api_endpoint or str(endpoint.get("endpoint") or "")
@@ -3240,9 +3262,9 @@ def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequ
         names = {_squash_key(alias) for alias in aliases}
         values = set()
         for key, value in row.items():
-            if _squash_key(str(key)) in names and _text(value):
+            if _squash_key(str(key)) in names and _is_stated(value):
                 number = None if aliases[0] in _IDENTITY_ALIAS_HEADS else _float(value)
-                values.add(_text(value).upper() if number is None else number)
+                values.add(str(value).strip().upper() if number is None else number)
         if len(values) > 1:
             raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(map(str, values))!r}")
 
@@ -4333,7 +4355,12 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
             )
         if resolved_ds not in ("taifex_futures_chip", "taifex_options_chip"):
             raise SourceEvidenceError(f"unsupported TAIFEX dataset: {resolved_ds}")
+        payload = _decoded_payload(payload)
         rows = _rows_from_payload(payload)
+        if isinstance(payload, Mapping) and any(payload.get(key) for key in _ROW_CONTAINERS):
+            _refuse_envelope_date_conflict(payload, {
+                _extract_strict_chip_raw_date(r, connector_id=self.connector_id, dataset=resolved_ds)
+                for r in rows} - {""})
         limit = max_records or self.max_records
         resolved_endpoint = api_endpoint or _taifex_endpoint(resolved_ds)
         resolved_contracts = contracts if contracts is not None else self.contracts

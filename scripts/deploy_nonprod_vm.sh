@@ -2288,7 +2288,7 @@ if connector_id == "tw-finmind-broker-daily-report":
  os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
  or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
  )
- _batch_errors = []
+ _batch_errors = [e for e in (finmind_selected_batch_error(x, receipts, all_records, bool(_sel_fids or _sel_rd)) for x in sorted(_sched_rids or run_ids)) if e]
  def _fm_accept(rec):
   if rec.get("connector_id") != connector_id or finmind_record_run_id(rec) not in run_ids:
    return False
@@ -2643,20 +2643,35 @@ def finmind_record_run_id(record):
  return ids.pop() if len(ids) == 1 else ""
 def finmind_batch_storage_error(record, receipts, session, freshness=None, latest_record=None):
  # A source record is not a stored row: its batch receipt must prove the write of this session.
- rid = finmind_record_run_id(record)
- counts = [r.get("normalized_count") for r in receipts if isinstance(r, dict) and r.get("ingest_run_id") == rid]
- count = counts[-1] if rid and counts else None
+ rid, lid = finmind_record_run_id(record), finmind_record_run_id(latest_record)
+ count = lambda run_id: next((r.get("normalized_count") for r in reversed(receipts) if isinstance(r, dict) and r.get("ingest_run_id") == run_id), None)
  state = freshness if isinstance(freshness, dict) else {}
- latest = state.get("latest_receipt") if isinstance(state.get("latest_receipt"), dict) else {}
- check = lambda rec, run, fresh: chip_receipt_storage_error(
- "tw-finmind-broker-daily-report", "tw_broker_top", receipts, rid, session, count, rec.get("metadata"), run, fresh, rec)
- # The latest batch is judged by the real readback; older batches only have their own receipts.
- if rid and latest.get("ingest_run_id") == rid:
-  if finmind_record_run_id(latest_record) != rid:
-   return f"latest_source_record is not of the latest batch {rid!r}"
-  run = state.get("latest_run")
-  return check(latest_record, run, freshness) or check(record, run, freshness)
- return check(record, {"ingest_run_id": rid, "normalized_count": count, "status": "completed"}, None)
+ latest, run = (state.get(k) if isinstance(state.get(k), dict) else {} for k in ("latest_receipt", "latest_run"))
+ check = lambda rec, run_id, last_run, fresh: chip_receipt_storage_error(
+ "tw-finmind-broker-daily-report", "tw_broker_top", receipts, run_id, session, count(run_id), rec.get("metadata"), last_run, fresh, rec)
+ # The newest state is judged first, whichever batch the record is of: the latest record, run and receipt must name
+ # one batch that has a stored receipt, and only then do older batches rest on their own receipts.
+ if not lid or latest.get("ingest_run_id") != lid or run.get("ingest_run_id") != lid or count(lid) is None:
+  return f"latest_source_record/latest_run/latest_receipt are not one receipted batch: {lid!r}/{run.get('ingest_run_id')!r}/{latest.get('ingest_run_id')!r}"
+ if not rid or not finmind_coverage([latest_record], (), accept=lambda _: True, expected_date=session)[0]:
+  return f"latest_source_record or record does not state batch, stock and session {session!r} consistently"
+ if rid != lid:
+  return check(record, rid, {"ingest_run_id": rid, "normalized_count": count(rid), "status": "completed"}, None)
+ job = lambda rec: ((rec.get("metadata") or {}).get("ingest_job") or {}).get("symbols")
+ if job(record) != job(latest_record):
+  return f"records of batch {rid!r} disagree on its job symbols: {job(record)!r} != {job(latest_record)!r}"
+ return check(latest_record, lid, run, freshness) or check(record, rid, run, freshness)
+def finmind_selected_batch_error(run_id, receipts, records, attribute):
+ # Every receipt of a batch this refresh ran must be a success, and a selected batch must own at least one stock.
+ found = [r for r in receipts if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == "tw-finmind-broker-daily-report"]
+ for r in found:
+  stored = r.get("normalized_count")
+  refused = (r.get("storage_refs") or {}).get("keyed_rejections")
+  if r.get("status") != "completed" or r.get("typed_failure") is not None or r.get("rejected_count") not in (None, 0) or r.get("raw_count") not in (None, stored) or refused:
+   return f"storage evidence for batch {run_id!r}: receipt status={r.get('status')!r} rejected_count={r.get('rejected_count')!r} keyed_rejections={refused!r}"
+ if not found or (attribute and not any(finmind_record_run_id(x) == run_id for x in records)):
+  return f"storage evidence for batch {run_id!r}: no receipt or no source record names it"
+ return None
 def finmind_coverage(records, expected, *, accept, expected_date=None):
  import re as _fre
  covd,pm,seen=set(),set(),False
@@ -2700,8 +2715,12 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   rs=next(iter(sy))
   if isinstance(cv,dict):
    cc={finmind_bare_symbol(x) for x in(cv.get("covered_symbols") or []) if str(x or "").strip()}
-   if cc and rs not in cc:continue
-   pm.update(finmind_bare_symbol(x) for x in(cv.get("missing_symbols") or []))
+   gone={finmind_bare_symbol(x) for x in(cv.get("missing_symbols") or [])}
+   pm.update(gone)
+   # A stated list is binding, even an empty one: the stock must be covered and not declared missing.
+   if("covered_symbols" in cv and rs not in cc) or rs in gone:continue
+  job=m.get("ingest_job")
+  if isinstance(job,dict) and job.get("symbols") is not None and rs not in{finmind_bare_symbol(x) for x in job["symbols"]}:continue
   seen=True;covd.add(rs)
  return seen,[x for x in dict.fromkeys(wanted) if x not in covd],sorted(covd),sorted(pm)
 def load_monitored_close_snapshots(snap_path_raw=None):
