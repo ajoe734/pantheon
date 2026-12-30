@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -760,11 +761,12 @@ def test_r23_session_days_keep_makeup_days_and_history_outside_coverage(monkeypa
     assert list(fbb.session_days(date(2026, 12, 25), date(2026, 12, 28))) == [date(2026, 12, 26)]
 
 
-def test_r23_failed_requests_that_were_sent_count_against_max_requests(tmp_path) -> None:
+@pytest.mark.parametrize("error", [fbb.FinMindFetchError("boom", request_sent=True), ssl.SSLError("read")])
+def test_r23_failed_requests_that_were_sent_count_against_max_requests(tmp_path, error) -> None:
     class Failing(FakeFetcher):
         def fetch_storage_objects_raw(self, dataset, date):
             self.calls.append(date)
-            raise fbb.FinMindFetchError("boom", request_sent=True)
+            raise error
 
     fetcher = Failing()
     result = run_backfill(output_dir=tmp_path, start=date(2026, 12, 21), end=date(2026, 12, 24),

@@ -2652,7 +2652,7 @@ def test_finmind_preflight_partial_coverage_is_not_already_fresh_and_retries_mis
         "connector_id": "tw-finmind-broker-daily-report",
         "freshness": {"last_success_at": "2026-11-06T10:20:00Z"},
         "latest_source_record": {
-            "source_id": "finmind-broker-top:2330:x",
+            "source_id": "finmind-broker-top:2330:2026-11-06:buy:x",
             "status": "normalized",
             "metadata": {"date": "2026-11-06", "trade_date": "2026-11-06", "dataset": "tw_broker_top",
                          "symbol": "2330"},
@@ -2714,7 +2714,7 @@ def _run_finmind_verifier(covered_batches: list[tuple[list[str], list[str]]], tm
     (tmp_path / "readback.json").write_text(json.dumps({"connectors": [{
         "connector_id": connector,
         "freshness": {"latest_receipt": batch, "latest_run": {**batch, "status": "completed"}, "source_timestamp_status": "valid", "status": "fresh"},
-        "latest_source_record": {"source_id": "s1", "provenance": {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"},
+        "latest_source_record": {"source_id": "finmind-broker-top:2330:2026-11-06:buy:x", "provenance": {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"},
                                   "metadata": {"dataset": "tw_broker_top", "symbol": "2330",
                                                "trade_date": "2026-11-06"}},
     }]}))
@@ -5554,6 +5554,9 @@ def _chip_readback_entry(
             "snapshot_record_count": 1,
             "snapshot_market_date": session_date,
         })
+    if dataset == "tw_margin_short_balance":  # a chain claim needs balances it could have compared
+        norm_row.update({"margin_previous_balance": 9, "margin_balance": 10,
+                         "short_previous_balance": 1, "short_balance": 1})
     metadata: dict[str, Any] = {
         "dataset": dataset,
         "schema_hash": profile["schema_hash"],
@@ -5586,6 +5589,8 @@ def _chip_readback_entry(
                 if connector_id == "tw-taifex-futures-options-chip"
                 else f"{prefix}:{dataset}:TX:202612:regular:hash1"
                 if dataset == "taifex_tx_daily"
+                else f"{prefix}:{dataset}:TX:ALL:hash1"
+                if prefix == "tw-taifex"
                 else f"{prefix}:{dataset}:{venue}:2330:hash1"
             ),
             "status": "normalized",

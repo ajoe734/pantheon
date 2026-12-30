@@ -514,7 +514,8 @@ def run_backfill(
             break
         except (FinMindFetchError, OSError, ImportError) as exc:
             # A request that left the process is counted even when it failed, so max_requests bounds real calls.
-            result.requests_made += int(not counted and bool(getattr(exc, "request_sent", False)))
+            # A bare OSError (TLS failure while reading) cannot say whether it was sent, so it counts.
+            result.requests_made += int(not counted and bool(getattr(exc, "request_sent", isinstance(exc, OSError))))
             result.failed[day_s] = _safe_reason(exc, token)[:200]
             result.status = "partial"
             _emit_safe_traceback(day_s, token)
