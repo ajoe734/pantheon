@@ -36,40 +36,8 @@
     "manifest_sync_required": true
   },
   "r52": {
-    "scope": "Codex2 reopen of #9452 @d3471443b8: a resolved read proved a failed one; a tail read without policy hid the older writer's last policy write; served_view exposed LAST_SEEN_KEY.",
-    "fixes": [
-      "A stamped failure reason is matched against the listed read's own outcome (_extract_policy_fields); a resolved read proves no failure.",
-      "The ladder reader returns each event's database ingested_seq. An older writer's claim is also explained by the policy read of that day ingested last before its last arrival, only when that arrival and the latest instant it read are both listed and ingested in that order. The earlier latest-time rule is unchanged.",
-      "LAST_SEEN_KEY is hidden from served summaries and included in the backfill state comparison with LAST_ARRIVAL_KEY."
-    ],
-    "persisted_state": "No new persisted field, writer, table or schedule; ingested_seq is read, not stored by this change. r51.persisted_state stands.",
-    "limits": [
-      "ingested_seq is ingest order, used as evidence of the older writer's arrival order. Where it does not corroborate (database order differs, or the arrival or latest read is unlisted, e.g. a plain heartbeat), the history stays incomplete.",
-      "Concurrent ingest can number rows in an order other than the one the older writer projected; that is not detectable from the inventory."
-    ],
-    "ci_grouping_note": "25 r52 cases join telemetry-pool-risk. r51 estimated 340 s on CI against the 480 s bound; only the remote run proves the new total.",
-    "verification": [
-      {
-        "command": "pytest -q -n 6 test_pool_risk_ladder_event_reader.py -k r52 with d3471443b8 production code (isolated PostgreSQL)",
-        "result": "25 failed"
-      },
-      {
-        "command": "pytest -q -n 6 test_pool_risk_snapshot.py test_pool_risk_ladder_event_reader.py",
-        "result": "1364 passed, 4 skipped, exit 0, 242 s"
-      },
-      {
-        "command": "pytest -q -n 6 services/telemetry --ignore=<the two pool-risk files>",
-        "result": "826 passed, 3 skipped, 320 subtests, exit 0, 225 s"
-      },
-      {
-        "command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-        "result": "52 passed, 1 failed (test_misc_hang_reports_stack_and_respects_shared_deadline[policy-learning], load average about 14); test_ci_runtime_suite_bounds.py rerun alone 14 passed"
-      },
-      {
-        "command": "serial pytest -q test_pool_risk_snapshot.py test_runtime_summary_ledger_book.py test_main_routes.py test_ci_runtime_suite_bounds.py, 590 s bound",
-        "result": "exit 124; not counted as passed"
-      }
-    ],
+    "note": "r52 is verbatim under r52 in this blob (git cat-file -p <blob>); r52.limits[0] is superseded by r53.supersedes.",
+    "blob": "adea98624f7174653493eac259d429d07561d338",
     "manifest_sync_required": true
   },
   "r51": {
