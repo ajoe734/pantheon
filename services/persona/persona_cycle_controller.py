@@ -1167,10 +1167,12 @@ _SEGMENT_REF_SENTINEL = "\x00action_evidence:"
 _SEGMENT_TICKET_SENTINEL = "\x00action_evidence_ticket:"
 _SEGMENT_DIRECT_SENTINEL = "\x00action_evidence_direct:"
 _SEGMENT_ARTIFACT_PREFIXES = ("research_note:", "research_artifact:")
+# Tool, native attribution, first proposal index that could have seen the result.
+_ToolSources = dict[tuple[str, bool, int], set[str]]
 
 
 def _record_tool_use(use: dict, record: Mapping[str, Any], calls: list[Mapping[str, Any]],
-                     sources: dict[tuple[str, bool], set[str]]) -> None:
+                     sources: _ToolSources) -> None:
     """Accumulate the initial and revision runs. Keep returned ids in memory only."""
     allowed = set(record.get("allowed_tools") or [])
     grants = allowed.intersection(record.get("granted_tools") or [])
@@ -1192,12 +1194,30 @@ def _record_tool_use(use: dict, record: Mapping[str, Any], calls: list[Mapping[s
         c.get("tool") == segment for c in ok)
     for name in ("child_spawn", "child_announce", "child_completion", "child_artifact_readback_ok"):
         use[name] = use.get(name, 0) + record.get(name, 0)
-    # A native authorization has no output of its own. Only the corresponding
-    # successful target in this run can supply a citable result.
-    for call in ok:
+    # A revision can cite any draft result, but cannot consume a draft authorization.
+    for key in list(sources):
+        tool, native, first = key
+        if first:
+            sources.setdefault((tool, native, 0), set()).update(sources.pop(key))
+    # Broker calls are ordered. Each authorization covers at most the next
+    # matching attempt, including failures. Overflow has counts only.
+    pending = Counter()
+    submitted = 0
+    for call in calls:
         tool = call.get("tool")
+        if tool == "tool_call":
+            if call.get("outcome") == "ok" and call.get("native_target_id"):
+                pending[call["native_target_id"]] += 1
+            continue
+        if tool == "persona_proposal_submit" and call.get("outcome") == "recorded":
+            submitted += 1
+        native = pending[tool] > 0
+        if native:
+            pending[tool] -= 1
+        if call.get("outcome") != "ok":
+            continue
         if tool and (tool == segment or tool in grants or tool in targets):
-            bucket = sources.setdefault((tool, tool in targets), set())
+            bucket = sources.setdefault((tool, native, submitted), set())
             raw_ids = [
                 cid.strip()
                 for cid in (call.get("canonical_ids") or [])
@@ -1304,15 +1324,16 @@ def _proposal_segment_citations(proposal: Any) -> set[str]:
 
 
 def _record_tool_citations(use: dict, output: CaseFileTurnOutput,
-                           sources: dict[tuple[str, bool], set[str]]) -> None:
-    cited = {
-        ref.strip() for p in output.proposals
-        for ref in (*p.case_file_item_ids, *p.evidence_refs)
-        if isinstance(ref, str) and ref.strip() and "\x00" not in ref
-    }
-    for p in output.proposals:
+                           sources: _ToolSources) -> None:
+    matched = set()
+    for index, p in enumerate(output.proposals):
+        cited = {
+            ref.strip() for ref in (*p.case_file_item_ids, *p.evidence_refs)
+            if isinstance(ref, str) and ref.strip() and "\x00" not in ref
+        }
         cited.update(_proposal_segment_citations(p))
-    matched = {key for key, refs in sources.items() if cited.intersection(refs)}
+        matched.update((tool, native) for (tool, native, first), refs in sources.items()
+                       if index >= first and cited.intersection(refs))
     use["cited_tools"] = sorted({tool for tool, _ in matched})
     use["cited_native_targets"] = sorted(tool for tool, native in matched if native)
 
@@ -2190,7 +2211,7 @@ class PersonaCycleController:
                         ({"key": key, "bytes": len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))}
                          for key, value in bound_observe(observe).items()),
                         key=lambda item: (-item["bytes"], item["key"]))[:5]
-                    sources: dict[tuple[str, bool], set[str]] = {}
+                    sources: _ToolSources = {}
                     turn, output, returned = self._brokered_turn(
                         persona, turn_prompt, tool_use, cycle, sources=sources)
                     cycle["turn"] = turn.to_dict()
@@ -2377,7 +2398,7 @@ class PersonaCycleController:
     def _brokered_turn(self, persona: Mapping[str, Any], prompt: str,
                        tool_use: dict | None = None, cycle: dict | None = None,
                        *, revision: bool = False,
-                       sources: dict[tuple[str, bool], set[str]] | None = None,
+                       sources: _ToolSources | None = None,
                        ) -> tuple[Any, CaseFileTurnOutput, list[str]]:
         """Register the run with the broker as a daily cycle run, dispatch one turn, read that run's record.
 

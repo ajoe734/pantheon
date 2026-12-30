@@ -1603,15 +1603,19 @@ def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch,
         run = broker.register_run(pid, "daily_cycle", session, tenant_id=tenant)
         key = f"agent:{pid}:openai-user:{session}"
         kwargs = dict(agent=pid, run_id=session, session_key=key)
-        if native:
+
+        def authorize(target, args):
             auth = broker.handle(authorization=f"Bearer {TOKEN}", authorize_only=True, body={
                 "tool": "tool_call", "agent_id": pid, "run_id": session, "session_key": key,
-                "tool_call_id": "outer", "params": {"id": f"openclaw:pantheon-persona-tools:{tool}", "args": {}},
+                "tool_call_id": "outer", "params": {"id": f"openclaw:pantheon-persona-tools:{target}", "args": args},
             })
-            assert auth.status_code == 200 and auth.body["resolved_tool_target"] == tool
+            assert auth.status_code == 200 and auth.body["resolved_tool_target"] == target
             assert "result" not in auth.body
-            assert broker.run_record(run["run_ref"])["calls"][0]["canonical_ids"] == []
+            assert broker.run_record(run["run_ref"])["calls"][-1]["canonical_ids"] == []
 
+        late = mode in {"late_snapshot", "late_memory"}
+        if native and not late:
+            authorize(tool, {})
         proposal = PROPOSAL
         result = None
         if mode != "no_read":
@@ -1622,7 +1626,14 @@ def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch,
             if mode == "cite":
                 proposal = {"kind": "no_action", "reason": "Checked available tools and stayed solo.",
                             "evidence_refs": [], "case_file_item_ids": [result["canonical_ref"]]}
-        assert call(broker, "persona_memory_recall", {"query": "daily"}, **kwargs).status_code == 200
+        memory = call(broker, "persona_memory_recall", {"query": "daily"}, **kwargs)
+        assert memory.status_code == 200
+        if late:
+            target = "persona_memory_recall" if mode == "late_memory" else tool
+            ref = memory.body["result"]["hits"][0]["canonical_ref"] if mode == "late_memory" else result["canonical_ref"]
+            authorize(target, {"query": "daily"} if mode == "late_memory" else {})
+            proposal = {"kind": "no_action", "reason": "Used the earlier direct read.",
+                        "evidence_refs": [], "case_file_item_ids": [ref]}
         assert call(broker, "persona_proposal_submit", proposal, **kwargs).status_code == 200
 
         record = broker.run_record(run["run_ref"])
@@ -1632,6 +1643,10 @@ def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch,
         cc._record_tool_use(use, record, record["calls"], sources)
         cc._record_tool_citations(use, output, sources)
         adopted = native and mode == "cite"
+        if late:
+            assert [c["tool"] for c in record["calls"]] == [
+                tool, "persona_memory_recall", "tool_call", "persona_proposal_submit"]
+            assert use["tool_call_by_target"] == {target: 1}
         assert use["cited_native_targets"] == ([tool] if adopted else [])
         use["proposals_recorded"] = sum(c["outcome"] == "recorded" for c in record["calls"])
         search = _tool_capabilities({"tool_use": use, "output": output.model_dump(mode="json")})["v3_tool_search"]
@@ -1657,6 +1672,10 @@ def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch,
     _, _, other_run_ids = turn(ALPHA, "tenant-alpha", "no_read")
     with pytest.raises(cc.CaseFileCitationError):
         cc.check_proposal_citations(proposal, case, other_run_ids)
+    if native:
+        for pid, tenant in ((ALPHA, "tenant-alpha"), (BETA, "tenant-beta")):
+            turn(pid, tenant, "late_snapshot")
+            turn(pid, tenant, "late_memory")
 
 
 def test_daily_snapshot_without_owner_confirmation_has_no_receipt(tmp_path):
