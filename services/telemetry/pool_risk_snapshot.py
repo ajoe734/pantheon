@@ -1728,8 +1728,10 @@ def _row_facts(row: Mapping[str, Any]) -> str:
 def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
     """Every source event a stored summary names, as ``[id, time, kind, binding, source, facts]``.
 
-    Its last one and last heartbeat (no ``source`` or ``facts``), each metric, the retirement, and
-    each quarter equity and order observation, held or waiting for a book. ``time`` is the one stored
+    Its last one and last heartbeat (no ``source`` or ``facts``), each metric, the retirement, the
+    lifecycle identity (``facts`` is its policy), each counterfactual row and each quarter equity and
+    order observation, held or waiting for a book. A receipt that keeps the id alone (recent
+    lifecycle, counted fill, binding switch heartbeat) is ``source`` ``ref``. ``time`` is the one stored
     for that source, which for a metric or observation is its as-of and not always the event's.
     ``facts`` fingerprints the value stored from it. A missing, or too long to keep, id, time or
     binding stays ``None``, which nothing can match.
@@ -1747,33 +1749,57 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
             seen.add(key)
             named.append(entry)
 
+    from services.telemetry import runtime_summary  # it imports this module
+
     current = _current_runtime_binding_id(summary)
-    for id_key, at_key, kind in (
-            ("last_event_id", "last_event_at", summary.get("last_event_type")),
-            ("last_heartbeat_event_id", "last_heartbeat_at", "heartbeat")):
-        if summary.get(id_key):
-            add(summary[id_key], summary.get(at_key), kind, current)
-    for metric in _NAMED_METRICS:
-        if summary.get(f"{metric}_event_id") or summary.get(f"{metric}_at"):
-            facts = {key: summary.get(key) for key in (metric, *_METRIC_PROVENANCE.get(metric, ()))}
-            digest: Any = _facts_digest(facts)
-            # The fill counter raises total_trades past its event's value, which then only bounds it.
-            total, fills = _finite(summary.get(metric)), _finite(summary.get("executed_trade_count"))
-            if metric == "total_trades" and total is not None and fills and total <= fills:
-                digest = int(total)
-            add(summary.get(f"{metric}_event_id"), summary.get(f"{metric}_at"), None,
-                summary.get(f"{metric}_binding_id"), metric, digest)
-    if summary.get("retired_event_id"):
-        add(summary["retired_event_id"], summary.get("retired_at"), None,
-            summary.get("retired_binding_id"), "retired", _facts_digest({}))
     switch = summary.get("_binding_switch")
-    held = switch.get("held") if isinstance(switch, Mapping) else None
-    for holder in (summary, held if isinstance(held, Mapping) else {}):
+    switch = switch if isinstance(switch, Mapping) else {}
+    held = switch.get("held")
+    holders = (summary, held if isinstance(held, Mapping) else {})
+    refs: list[Any] = list(switch.get("heartbeat_ids") or ())
+    for holder in holders:
+        bound = current if holder is summary else _current_runtime_binding_id(holder)
+        for id_key, at_key, kind in (
+                ("last_event_id", "last_event_at", holder.get("last_event_type")),
+                ("last_heartbeat_event_id", "last_heartbeat_at", "heartbeat")):
+            if holder.get(id_key):
+                add(holder[id_key], holder.get(at_key), kind, bound)
+        for metric in _NAMED_METRICS:
+            if holder.get(f"{metric}_event_id") or holder.get(f"{metric}_at"):
+                facts = {key: holder.get(key) for key in (metric, *_METRIC_PROVENANCE.get(metric, ()))}
+                digest: Any = _facts_digest(facts)
+                # The fill counter raises total_trades past its event's value, which then only bounds it.
+                total, fills = _finite(holder.get(metric)), _finite(holder.get("executed_trade_count"))
+                if metric == "total_trades" and total is not None and fills and total <= fills:
+                    digest = int(total)
+                add(holder.get(f"{metric}_event_id"), holder.get(f"{metric}_at"), None,
+                    holder.get(f"{metric}_binding_id"), metric, digest)
+        if holder.get("retired_event_id"):
+            add(holder["retired_event_id"], holder.get("retired_at"), None,
+                holder.get("retired_binding_id"), "retired", _facts_digest({}))
+        identity = holder.get("last_lifecycle_identity")
+        if isinstance(identity, Mapping) and identity.get("event_id"):
+            meta = identity.get("metadata") if isinstance(identity.get("metadata"), Mapping) else {}
+            add(identity["event_id"], identity.get("created_at"), identity.get("event_type"),
+                _event_binding_id(identity, meta), "lifecycle", _facts_digest(meta.get("risk_policy_facts")))
+        for row in holder.get("instrument_counterfactuals") or ():
+            if isinstance(row, Mapping):
+                facts = {key: row.get(key) for key in runtime_summary._COUNTERFACTUAL_ROW_FIELDS}
+                add(row.get("event_id"), row.get("observed_at"),
+                    runtime_summary.PERSONA_INSTRUMENT_COUNTERFACTUAL_EVENT_TYPE, None,
+                    "counterfactual", _facts_digest(facts))
         for key, source in _NAMED_SERIES.items():
             for row in holder.get(key) or ():
                 if isinstance(row, Mapping):
                     add(row.get("event_id"), row.get("as_of"), None, row.get("binding_id"),
                         source, _row_facts(row))
+        for key in ("recent_lifecycle_event_ids", "_counted_fill_ids"):
+            refs.extend(holder.get(key) or ())
+    # An entry above already requires its event, so a bare receipt of it adds nothing.
+    covered = {entry[0] for entry in named}
+    for event_id in refs:
+        if event_id and _bounded_ladder_text(event_id, _MAX_NAMED_EVENT_ID_BYTES) not in covered:
+            add(event_id, None, None, None, "ref", None)
     if len(named) > _MAX_NAMED_EVENTS:
         return [*named[:_MAX_NAMED_EVENTS], [None, None, None, None]]
     return named
@@ -1786,6 +1812,15 @@ def _source_facts(ev: Mapping[str, Any], source: str) -> list[tuple[Any, Any]]:
     meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
     metrics = ev.get("metrics") if isinstance(ev.get("metrics"), Mapping) else {}
     created, kind = ev.get("created_at"), ev.get("event_type")
+    if source == "lifecycle":
+        return [(created, _facts_digest(meta.get("risk_policy_facts")))]
+    if source == "counterfactual":
+        if kind != runtime_summary.PERSONA_INSTRUMENT_COUNTERFACTUAL_EVENT_TYPE:
+            return []
+        facts = {key: meta.get(key) for key in runtime_summary._COUNTERFACTUAL_ROW_FIELDS}
+        for key in ("decision_id", "instrument_id"):
+            facts[key] = str(facts.get(key) or "").strip()
+        return [(created, _facts_digest(facts))]
     if source == "retired":
         if kind != "runtime_retired":
             return []
@@ -1856,11 +1891,14 @@ def _named_event_unproven(
         if event_id not in found:
             return True
         seen_at, seen_kind, seen_binding, ev = found[event_id]
+        if source and source[0] == "ref":
+            continue  # only the id was kept, so only the event itself can be required
         # An unreadable as-of is stored as the event gave it, so it matches only itself.
         if at is None:
             return True
         if source:
-            if binding is None or not _source_matches(ev, source[0], at, source[1]):
+            unbound = source[0] in ("lifecycle", "counterfactual")  # these need not record one
+            if (binding is None and not unbound) or not _source_matches(ev, source[0], at, source[1]):
                 return True
         elif not (seen_at == at or (_parse(at) is not None and _parse(seen_at) == _parse(at))):
             return True

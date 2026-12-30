@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import uuid
 from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1952,8 +1953,11 @@ def _r54_case(variant):
     return [*prefix, three, early, four, tail], [*prefix, three, early, tail, carry], four, carry
 
 
-def _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest):
-    """``ingest`` is the database order of the whole history; ``listed`` misses a read of it."""
+def _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest, unlisted=()):
+    """``ingest`` is the database order of the whole history; ``listed`` misses a read of it.
+
+    ``unlisted`` are ids the database holds but no inventory lists, as the history never reads them.
+    """
     by_time = sorted(ingest, key=lambda e: e["created_at"])
     fresh = _fresh(tmp_path, by_time)
     ordered = sorted(listed, key=lambda e: e["created_at"])
@@ -1965,8 +1969,9 @@ def _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, li
         assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
         _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
     source = postgres(ingest)
+    inventory = [e for e in by_time if e["event_id"] not in unlisted]
     for _ in range(2):
-        served = _upgrade(path, by_time, source, by_time, _through(by_time))
+        served = _upgrade(path, by_time, source, inventory, _through(by_time))
         assert served["pool_drawdown_ladder_history"]["history_complete"] is True
         assert _risk(served) == _risk(fresh)
 
@@ -2345,3 +2350,107 @@ def test_r57_every_name_is_read_and_a_shared_one_only_once(postgres):
     result = postgres([*beats, anchor]).pool_risk_ladder_events(**_scope([anchor]), order_event_ids=names)
     assert result["complete"] and [e["event_id"] for e in result["events"]] == [anchor["event_id"]]
     assert sorted(a["event_id"] for a in result["order_anchors"]) == sorted(names)
+
+
+# R59: the lifecycle identity and policy, and the receipts that keep an id alone, are sources too.
+
+
+def _r59_case(source):
+    """``(older, listed, early, unlisted)``: the older summary still points at ``early`` through ``source``."""
+    older, listed, early = _r57_case("drawdown")
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    early = copy.deepcopy(early)
+    early["event_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"r59-{source}"))
+    early["execution_mode"] = "paper"
+    early.pop("trace_id", None)
+    facts = early["metadata"]["risk_policy_facts"]
+    extra = []
+    if source in ("lifecycle_risk", "lifecycle_order", "recent_id"):
+        kind = "order_submitted" if source == "lifecycle_order" else "risk_evaluation"
+        early.update(event_type=kind, trace_id="trace-r59",
+                     metrics={"order_quantity": 2} if kind == "order_submitted" else {"action": "measure"},
+                     metadata={"risk_policy_facts": facts})
+        if source == "recent_id":
+            later = dict(copy.deepcopy(early), event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, "r59-later")),
+                         created_at=_r53_at(early, "05:00"), metadata={})
+            extra = [later]
+    elif source == "counterfactual":
+        early.update(event_type="persona_instrument_counterfactual", metrics={})
+        early["metadata"].update(decision_id="decision-r59", instrument_id="2330")
+    else:
+        assert source == "counted_fill"
+        early.update(event_type="paper_fill_simulated", metrics={"fill_quantity": 1, "fill_price": 10})
+        early["metadata"]["derived_from_threshold_evaluation"] = True
+    return [early, *extra, *listed], [*extra, *listed], early, {e["event_id"] for e in extra}
+
+
+_R59_SOURCES = ["lifecycle_risk", "lifecycle_order", "recent_id", "counterfactual", "counted_fill"]
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("source", _R59_SOURCES)
+def test_r59_a_lost_receipt_source_is_not_complete(postgres, tmp_path, monkeypatch, start, source):
+    older, listed, early, unlisted = _r59_case(source)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    assert early["event_id"] in path.read_text()  # the older file still points at the lost read
+    _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, older, unlisted)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("fault", ["nulled", "removed_and_unlisted", "removed"])
+@pytest.mark.parametrize("source", ["lifecycle_risk", "lifecycle_order"])
+def test_r59_a_lost_lifecycle_policy_is_not_complete(
+    postgres, tmp_path, monkeypatch, start, fault, source,
+):
+    """The event keeps its id, time, kind and binding, but no longer states the stored policy."""
+    older, listed, early, _ = _r59_case(source)
+    altered = copy.deepcopy(early)
+    if fault == "nulled":
+        altered["metadata"]["risk_policy_facts"].update(drawdown_risk_off=None, drawdown_warn=None)
+    else:
+        altered["metadata"].pop("risk_policy_facts")
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    start_list = listed if fault == "removed_and_unlisted" else [altered, *listed]
+    if start == "no_source":
+        _boot_without_inventory(path, start_list)
+    source_db = postgres([altered, *listed])
+    for _ in range(2):
+        served = _upgrade(path, start_list, source_db, start_list, _through(start_list))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+    source_db = postgres(older)
+    fresh = _fresh(tmp_path, older)
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, older, _through(older))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r59_a_lost_binding_switch_heartbeat_is_not_complete(postgres, tmp_path, monkeypatch, start):
+    """The new binding has no book yet, so only the switch wait still points at its policy heartbeat."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r59"
+    def state(day, hour, binding, **kw):
+        event = snap._idle_state_snapshot(
+            day, runtime=rt, binding=binding, created=f"{day}T{hour}:00:00Z", fill_count=1, **kw)
+        event.update(tenant_id="tenant-dev", capital_pool_id=snap.POOL, event_id=f"{rt}-{day}-{hour}")
+        event["metadata"]["runtime_binding_id"] = binding
+        return event
+
+    old = state(date(2026, 12, 7), "06", "rtb-paper-001")
+    first = state(days[0], "03", "rtb-paper-002", effective_at=f"{days[0]}T03:00:00Z")
+    first["metadata"].pop("account_facts")
+    beats = [dict(copy.deepcopy(first), event_type="heartbeat", metrics={},
+                  event_id=f"{rt}-{days[0]}-{hour}", created_at=f"{days[0]}T{hour}:00:00Z")
+             for hour in ("04", "05")]
+    beats[1]["metadata"].pop("risk_policy_facts")
+    rest = [snap._r49_read("valuation", rt, d, binding="rtb-paper-002", account=False) for d in days[1:]]
+    older = [old, first, *beats, *rest]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    assert beats[0]["event_id"] in path.read_text()
+    listed = [old, first, *rest]
+    _r54_refused_until_complete(
+        postgres, tmp_path, monkeypatch, path, start, listed, older, {beats[1]["event_id"]})

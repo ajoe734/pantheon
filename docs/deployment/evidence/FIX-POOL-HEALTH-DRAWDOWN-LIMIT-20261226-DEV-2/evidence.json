@@ -1,32 +1,29 @@
 {
-  "r58": {
-    "scope": "Codex2 review of #9452 @9a96f37ff0: (1) a named source rewritten under the same id, time, kind and binding was accepted; (2) an empty or over-long binding skipped the check and a lost order quantity kept its submission time; (3) a short or duplicated by-name page passed; (4) this file exceeded 400 added lines.",
+  "r59": {
+    "scope": "Codex2 review of #9452 @28660a0adc: the older projection kept sources that the named list skipped, so a lost or policy-stripped read was still marked history_complete.",
     "fixes": [
-      "Each named metric, retirement, quarter equity and order row keeps a 32-hex digest of the facts stored from it, recomputed from the event by the projection's own rules; a mismatch refuses the history until the read is restored.",
-      "total_trades at the executed fill counter only bounds its event's value from above.",
-      "A named source without a bounded binding is refused.",
-      "The by-name cursor checks total, ordinal, EOF count and duplicate ids, as the history cursor does."
+      "Named sources now cover, for the current and held state: last_lifecycle_identity (id, time, kind, binding, digest of its stored risk_policy_facts), instrument_counterfactuals rows, and id-only receipts from recent_lifecycle_event_ids, _counted_fill_ids and _binding_switch.heartbeat_ids.",
+      "They are saved before the first overwrite by the existing note_unseen_reads path; no new writer."
     ],
-    "trust_limit": "An event list (id -> binding) cannot show that content changed. A rewrite that only drops a read's policy facts, or changes anything the older projection stored no value from, is not detectable.",
+    "trust_limit": "An id-only receipt proves only that the event is present, not its content. Policy content is checked where the older projection stored it; an event it kept nothing from is not detectable.",
     "verification": [
-      "new r57 tests against the 9a96f37ff0 sources: 40 failed, 36 passed (quarter rows also fail there for the missing helper)",
-      "pytest -n 8 ladder event reader + pool_risk_snapshot: 1521 passed, 4 skipped, exit 0",
-      "pytest -n 6 services/telemetry --ignore=<those two>: 826 passed, 3 skipped, 320 subtests passed, exit 0",
-      "pytest test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py, scripts/test_ci_runtime_suite_bounds.py: 53 passed, exit 0"
+      "new r59 tests against the 28660a0adc pool_risk_snapshot.py: 14 failed, 10 passed, exit 1; with this change: 24 passed",
+      "pytest -n 10 services/telemetry, control-plane/persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py, scripts/test_ci_runtime_suite_bounds.py: 2424 passed, 7 skipped, 320 subtests passed, exit 0"
     ],
     "runtime_budget": {
       "writers": "No new writer, table or schedule.",
       "trigger": "_pool_risk_older_writer_named_events is written once, at this writer's first contact with a paper summary.",
-      "hosted_count_and_bytes": "3 summaries. <=5000 entries plus one refusal marker, each <= about 370 B compact (id<=128, time<=40, kind<=64, binding<=64, source, 32-hex facts digest): worst about 1.85 MB per summary, 5.6 MB for three. Hosted entry counts are not measured.",
+      "hosted_count_and_bytes": "3 summaries. <=5000 entries plus one refusal marker, each <= about 370 B compact: worst about 1.85 MB per summary, 5.6 MB for three. r59 adds the lifecycle identity (1), counterfactual rows, and id-only receipts (recent lifecycle <=512, counted fills <=1000, switch heartbeats <=4), current and held, inside the same cap. Hosted entry counts are not measured.",
       "growth_per_day": "0 B after the first write.",
       "cap": "_MAX_NAMED_EVENTS=5000; past it the history stays unproven.",
-      "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist."
+      "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist.",
+      "startup_read": "Named ids are fetched by the existing bounded by-name cursor (<=5000 ids, shared history byte budget). Past either bound, or for an id the database no longer holds, the history stays incomplete and the next startup retries."
     },
     "manifest_sync_required": true
   },
-  "rounds_56_57": {
-    "note": "r56 and r57 are verbatim in this blob (git cat-file -p <blob>); r58.runtime_budget replaces r57's.",
-    "blob": "70559c092737c93fac3fa16d445b61ea7cf069f7",
+  "rounds_56_58": {
+    "note": "r58 and the r56_57 pointer are verbatim in this blob (git cat-file -p <blob>); r59.runtime_budget replaces r58's.",
+    "blob": "96004b3e0e7d242a89b3e4b9a320b468d0ef5742",
     "manifest_sync_required": true
   },
   "rounds_48_55": {
