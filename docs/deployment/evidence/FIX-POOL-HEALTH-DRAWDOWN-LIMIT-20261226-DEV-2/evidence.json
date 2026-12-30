@@ -39,27 +39,7 @@
    "ci_runtime_risk": "The telemetry runtime job bound stays 480s and branch-ci.yml is unchanged; the local runs above used xdist and do not show the serial CI duration.",
    "manifest_sync_required": true
   },
-  "r48": {
-   "scope": "Codex reopen of #9452 @5c81827cb6: a flat row and the row it replaced were spelled from any listed amount and policy of the whole history.",
-   "fixes": [
-    "A flat row and its previous row are spelled only by two writes of that day: a closing event's own policy and amount; what it leaves unsaid comes from its own binding's reads.",
-    "A day a binding read without listing its close (unlisted close witness) may hold only what that binding read by that day.",
-    "gross_limit is compared with the reads in force and kept in the pre-quarantine claim."
-   ],
-   "persisted_state": "No new writer, table or schedule; daily increment 0 B. The pre-quarantine claim gains gross_limit: 696 -> 747 B per legacy row max, 896,400 B for three pools at 400 rows.",
-   "limits": [
-    "A day without a listed close whose row holds a value delivered late from a later day stays refused (fail closed)."
-   ],
-   "verification": [
-    {"command": "pytest -q test_pool_risk_ladder_event_reader.py -k r48 against 5c81827cb6 pool_risk_snapshot.py", "result": "36 failed, 16 passed (red before the fix)"},
-    {"command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py", "result": "294 passed, exit 0"},
-    {"command": "pytest -q services/telemetry/test_pool_risk_snapshot.py", "result": "955 passed, 4 skipped, exit 0"},
-    {"command": "pytest -q <all other services/telemetry/test_*.py>, two batches", "result": "789 passed, 3 skipped, 320 subtests, exit 0"},
-    {"command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py", "result": "50 passed, exit 0"}
-   ],
-   "ci_runtime_risk": "The ladder reader file took about 330s on this host alone; the runtime job bound is 480s. branch-ci.yml is unchanged: the granted split applies only if the post-approval runtime job times out.",
-   "manifest_sync_required": true
-  },
+  "r48": {"note": "r48 is verbatim under r48 in this blob (git cat-file -p <blob>).", "blob": "ebd490c3dc3ca43ba4c660651dfa7fb308348a47", "manifest_sync_required": true},
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
@@ -388,47 +368,5 @@
   "blob": "dd59f3286361bc6c2c156da71843deaf489f009f",
   "manifest_sync_required": true
  },
- "r47": {
-  "scope": "Codex reopen of #9452 @ee73829525, four findings on the older writer's flat rows.",
-  "fixes": [
-   "1-2: a non-exact flat row also stays unexplained unless listed amounts and policies (missing limit and gross_limit included) can spell both its digest and its previous_digest.",
-   "3: the policy or failed policy read of any earlier listed day may be delivered late, not only the previous day's; only that fact is carried, at most 8 distinct ones.",
-   "4: without a refusal in the list, neighbouring ledger revisions with the same flatness count as one, so repeats that differ only by revision cost their count."
-  ],
-  "persisted_state": "unchanged from r45: no new field, writer, table or schedule; daily increment 0 B",
-  "limits": [
-   "Removing the written-once / amount-in-states release outright refused complete inventories (72 snapshot tests), so it stays for rows whose every value is listed: an omitted write that carries no value absent from the list is left to the amount and same-policy checks.",
-   "A day whose distinct writes still exceed the search bound, or an inventory holding a refusal where revisions are not merged, stays refused (fail closed).",
-   "Earlier days with more than 8 distinct deliverable policy reads get no late delivery beyond the previous day's, and stay refused.",
-   "An incomplete list that is once certified is not rechecked by a later startup (unchanged)."
-  ],
-  "verification": [
-   {
-    "command": "test_r47_* against ee73829525 pool_risk_snapshot.py (first 27 cases)",
-    "result": "15 failed, 12 passed (red before the fix)"
-   },
-   {
-    "command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
-    "result": "242 passed, exit 0"
-   },
-   {
-    "command": "pytest -q services/telemetry/test_pool_risk_snapshot.py",
-    "result": "955 passed, 4 skipped, exit 0"
-   },
-   {
-    "command": "pytest -q <all other services/telemetry/test_*.py>",
-    "result": "789 passed, 3 skipped, 320 subtests, exit 0"
-   },
-   {
-    "command": "pytest -q persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-    "result": "50 passed, exit 0"
-   },
-   {
-    "command": "1500 random two-day write sets, all arrival orders, with and without merging revisions (ad hoc)",
-    "result": "465 had writes merged; rows and revision counts identical in all 1500"
-   }
-  ],
-  "ci_runtime_risk": "Not proven either way. CI took 394s of the 480s bound on fd0f9664ee; the ladder reader file has grown from 54s to 235s on this host since. branch-ci.yml is unchanged: the granted split applies only if the post-approval runtime job times out. Tests now reuse one fresh replay per event set.",
-  "manifest_sync_required": true
- }
+ "r47": {"note": "r47 is verbatim under r47 in this blob (git cat-file -p <blob>).", "blob": "ebd490c3dc3ca43ba4c660651dfa7fb308348a47", "manifest_sync_required": true}
 }
