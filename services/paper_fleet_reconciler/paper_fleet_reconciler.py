@@ -3435,7 +3435,7 @@ _RECONCILER: Optional[PaperFleetReconciler] = None
 
 
 def _strict_json_loads(raw: bytes) -> Any:
-    """Decode strict UTF-8 JSON rejecting duplicate keys, NaN/Inf, and lone surrogates."""
+    """Decode strict UTF-8 JSON rejecting duplicate keys, NaN/Inf, overflow, and lone surrogates."""
 
     def _reject_duplicate_pairs(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
         obj: Dict[str, Any] = {}
@@ -3448,10 +3448,17 @@ def _strict_json_loads(raw: bytes) -> Any:
     def _reject_constant(value: str) -> Any:
         raise ValueError(f"invalid JSON constant: {value}")
 
+    def _parse_finite_float(value: str) -> float:
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError(f"non-finite JSON float: {value!r}")
+        return num
+
     payload = json.loads(
         raw.decode("utf-8"),
         object_pairs_hook=_reject_duplicate_pairs,
         parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
     )
     if b"\\u" in raw and PaperFleetReconciler._has_lone_surrogate(payload):
         raise ValueError("JSON contains lone surrogate code point")
@@ -3465,7 +3472,7 @@ def _canonical_json_sha256(value: Any) -> str:
 
 
 def _json_exact_equal(left: Any, right: Any) -> bool:
-    """Type-exact JSON value equality (rejects bool/int and int/float coercion)."""
+    """Type-exact JSON value equality (rejects bool/int, int/float, and non-finite floats)."""
     if isinstance(left, Mapping) and isinstance(right, Mapping):
         if len(left) != len(right):
             return False
@@ -3478,8 +3485,8 @@ def _json_exact_equal(left: Any, right: Any) -> bool:
         return False
     if isinstance(left, float):
         return (
-            not math.isnan(left)
-            and not math.isnan(right)
+            math.isfinite(left)
+            and math.isfinite(right)
             and left == right
             and math.copysign(1.0, left) == math.copysign(1.0, right)
         )
@@ -3666,6 +3673,192 @@ def _validate_outbox_payload_binding_identities(
     return mismatches
 
 
+def _validate_paper_scope_fields(
+    obj: Mapping[str, Any],
+    *,
+    label: str,
+    check_reconciler: bool = False,
+) -> Optional[str]:
+    """Reject explicit non-paper scope fields on desired/fleet/proof/outbox objects."""
+    if "fleet_stages" in obj:
+        stages = obj["fleet_stages"]
+        if (
+            not isinstance(stages, list)
+            or not stages
+            or any(not isinstance(s, str) or s != "paper" for s in stages)
+        ):
+            return f"{label}.fleet_stages must be a non-empty list containing only 'paper': {stages!r}"
+    for key in ("deployment_mode", "stage", "environment"):
+        if key in obj and obj[key] != "paper":
+            return f"{label}.{key} must be 'paper', got {obj[key]!r}"
+    policy_env = obj.get("policy_envelope")
+    if isinstance(policy_env, Mapping) and "stage" in policy_env and policy_env["stage"] != "paper":
+        return f"{label}.policy_envelope.stage must be 'paper', got {policy_env['stage']!r}"
+    if check_reconciler and "reconciler" in obj and obj["reconciler"] != "paper_fleet_reconciler":
+        return f"{label}.reconciler must be 'paper_fleet_reconciler', got {obj['reconciler']!r}"
+    return None
+
+
+def _validate_paper_outbox_payload_scope(
+    outbox_payload: Mapping[str, Any],
+    *,
+    source_label: str,
+) -> List[str]:
+    """Verify outbox top-level, chain checkpoints, and pending records stay within paper scope."""
+    mismatches: List[str] = []
+    top_err = _validate_paper_scope_fields(outbox_payload, label=source_label)
+    if top_err is not None:
+        mismatches.append(top_err)
+    chains = outbox_payload.get("chains")
+    if isinstance(chains, Mapping):
+        for jid, cp in chains.items():
+            if not isinstance(cp, Mapping):
+                continue
+            env = cp.get("correlation_envelope")
+            if isinstance(env, Mapping):
+                env_val = env.get("environment")
+                if env_val != "paper":
+                    mismatches.append(
+                        f"{source_label}.chains[{jid!r}].correlation_envelope.environment must be 'paper', got {env_val!r}"
+                    )
+    pending = outbox_payload.get("pending")
+    if isinstance(pending, list):
+        for idx, rec in enumerate(pending):
+            if not isinstance(rec, Mapping):
+                continue
+            payload = rec.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            p_label = f"{source_label}.pending[{idx}].payload"
+            p_err = _validate_paper_scope_fields(payload, label=p_label)
+            if p_err is not None:
+                mismatches.append(p_err)
+            meta = payload.get("metadata")
+            if isinstance(meta, Mapping):
+                m_err = _validate_paper_scope_fields(meta, label=f"{p_label}.metadata")
+                if m_err is not None:
+                    mismatches.append(m_err)
+            env = payload.get("correlation_envelope")
+            if isinstance(env, Mapping):
+                env_val = env.get("environment")
+                if env_val != "paper":
+                    mismatches.append(
+                        f"{p_label}.correlation_envelope.environment must be 'paper', got {env_val!r}"
+                    )
+    return mismatches
+
+
+def _validate_strict_tenant_id_value(value: Any, *, label: str) -> tuple[Optional[str], Optional[str]]:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return (None, f"{label} must be a non-empty trimmed string, got {value!r}")
+    return (value, None)
+
+
+def _extract_optional_tenant_ids(
+    obj: Mapping[str, Any],
+    *,
+    label: str,
+    include_lookup: bool = True,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate and reconcile any tenant identifiers present on a mapping."""
+    found: List[tuple[str, str]] = []
+    keys = ("tenant_id", "lookup_tenant_id") if include_lookup else ("tenant_id",)
+    for key in keys:
+        if key in obj:
+            val, err = _validate_strict_tenant_id_value(obj[key], label=f"{label}.{key}")
+            if err is not None or val is None:
+                return (None, err or f"invalid {label}.{key}")
+            found.append((f"{label}.{key}", val))
+    meta = obj.get("metadata")
+    if isinstance(meta, Mapping) and "tenant_id" in meta:
+        val, err = _validate_strict_tenant_id_value(meta["tenant_id"], label=f"{label}.metadata.tenant_id")
+        if err is not None or val is None:
+            return (None, err or f"invalid {label}.metadata.tenant_id")
+        found.append((f"{label}.metadata.tenant_id", val))
+    env = obj.get("correlation_envelope")
+    if isinstance(env, Mapping) and "tenant_id" in env:
+        val, err = _validate_strict_tenant_id_value(
+            env["tenant_id"],
+            label=f"{label}.correlation_envelope.tenant_id",
+        )
+        if err is not None or val is None:
+            return (None, err or f"invalid {label}.correlation_envelope.tenant_id")
+        found.append((f"{label}.correlation_envelope.tenant_id", val))
+    distinct = {val for _path, val in found}
+    if len(distinct) > 1:
+        return (None, f"{label} has conflicting tenant_id values: {found!r}")
+    return (next(iter(distinct)) if distinct else None, None)
+
+
+def extract_strict_event_tenant_id(payload: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Extract and validate one unambiguous tenant_id from a telemetry event payload."""
+    if not isinstance(payload, Mapping):
+        return (None, "event payload must be a JSON object")
+    env = payload.get("correlation_envelope")
+    if not isinstance(env, Mapping) or "tenant_id" not in env:
+        return (None, "event payload missing correlation_envelope.tenant_id")
+    env_tid, env_err = _validate_strict_tenant_id_value(
+        env.get("tenant_id"),
+        label="event.correlation_envelope.tenant_id",
+    )
+    if env_err is not None or env_tid is None:
+        return (None, env_err or "invalid event.correlation_envelope.tenant_id")
+    merged_tid, merged_err = _extract_optional_tenant_ids(
+        payload,
+        label="event",
+        include_lookup=False,
+    )
+    if merged_err is not None or merged_tid is None:
+        return (None, merged_err or "event tenant_id mismatch")
+    if merged_tid != env_tid:
+        return (None, f"event tenant_id {merged_tid!r} conflicts with correlation_envelope.tenant_id {env_tid!r}")
+    return (merged_tid, None)
+
+
+def _validate_outbox_payload_tenants(
+    outbox_payload: Mapping[str, Any],
+    *,
+    source_label: str,
+    expected_tenant_id: Optional[str] = None,
+) -> List[str]:
+    mismatches: List[str] = []
+    chains = outbox_payload.get("chains")
+    if isinstance(chains, Mapping):
+        for jid, cp in chains.items():
+            if not isinstance(cp, Mapping):
+                continue
+            env = cp.get("correlation_envelope")
+            if not isinstance(env, Mapping) or "tenant_id" not in env:
+                mismatches.append(f"{source_label}.chains[{jid!r}] missing correlation_envelope.tenant_id")
+                continue
+            cp_tid, cp_err = _validate_strict_tenant_id_value(
+                env.get("tenant_id"),
+                label=f"{source_label}.chains[{jid!r}].correlation_envelope.tenant_id",
+            )
+            if cp_err is not None or cp_tid is None:
+                mismatches.append(cp_err or f"{source_label}.chains[{jid!r}] invalid tenant_id")
+            elif expected_tenant_id is not None and cp_tid != expected_tenant_id:
+                mismatches.append(
+                    f"{source_label}.chains[{jid!r}] tenant_id {cp_tid!r} != expected {expected_tenant_id!r}"
+                )
+    pending = outbox_payload.get("pending")
+    if isinstance(pending, list):
+        for idx, rec in enumerate(pending):
+            if not isinstance(rec, Mapping):
+                continue
+            payload = rec.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            rec_tid, rec_err = extract_strict_event_tenant_id(payload)
+            if rec_err is not None or rec_tid is None:
+                mismatches.append(f"{source_label}.pending[{idx}]: {rec_err or 'invalid tenant_id'}")
+            elif expected_tenant_id is not None and rec_tid != expected_tenant_id:
+                mismatches.append(
+                    f"{source_label}.pending[{idx}] tenant_id {rec_tid!r} != expected {expected_tenant_id!r}"
+                )
+    return mismatches
+
+
 def _validate_retirement_proof(
     retirement_proof: Any,
     state_filename: str,
@@ -3678,6 +3871,9 @@ def _validate_retirement_proof(
     binding_id = raw_bid.strip()
     if raw_bid != binding_id:
         return (False, binding_id, "retirement_proof binding_id must not contain surrounding whitespace")
+    scope_err = _validate_paper_scope_fields(retirement_proof, label="retirement_proof")
+    if scope_err is not None:
+        return (False, binding_id, scope_err)
     if "runtime_binding_id" in retirement_proof and retirement_proof["runtime_binding_id"] is not None:
         raw_rbid = retirement_proof["runtime_binding_id"]
         if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid.strip() != binding_id:
@@ -3692,6 +3888,13 @@ def _validate_retirement_proof(
         return (False, binding_id, "retirement_proof missing source")
     if not isinstance(verified_at, str) or not verified_at.strip():
         return (False, binding_id, "retirement_proof missing verified_at")
+    _rp_tid, rp_tid_err = _extract_optional_tenant_ids(
+        retirement_proof,
+        label="retirement_proof",
+        include_lookup=False,
+    )
+    if rp_tid_err is not None:
+        return (False, binding_id, rp_tid_err)
     return (True, binding_id, None)
 
 
@@ -3752,6 +3955,11 @@ def classify_outbox_binding_protection(
                 f"len(excluded)={len(excluded_bindings)}"
             )
             return base_result
+    desired_scope_err = _validate_paper_scope_fields(desired_state, label="desired_state")
+    if desired_scope_err is not None:
+        base_result["status"] = "non_paper_scope"
+        base_result["reason"] = desired_scope_err
+        return base_result
 
     if not isinstance(fleet_state, Mapping):
         base_result["status"] = "missing_fleet_state"
@@ -3771,6 +3979,15 @@ def classify_outbox_binding_protection(
                 f"len(workers)={len(workers)}"
             )
             return base_result
+    fleet_scope_err = _validate_paper_scope_fields(
+        fleet_state,
+        label="fleet_state",
+        check_reconciler=True,
+    )
+    if fleet_scope_err is not None:
+        base_result["status"] = "non_paper_scope"
+        base_result["reason"] = fleet_scope_err
+        return base_result
 
     matched_live: List[str] = []
     for item in desired_bindings:
@@ -3787,6 +4004,7 @@ def classify_outbox_binding_protection(
             matched_live.append(bid)
 
     matched_active_workers: List[str] = []
+    matched_worker_scope_err: Optional[tuple[str, str]] = None
     running_workers = 0
     for worker in workers:
         if not isinstance(worker, Mapping):
@@ -3803,6 +4021,13 @@ def classify_outbox_binding_protection(
         if _binding_state_filename(bid) == state_filename:
             if worker.get("status") != "stopped":
                 matched_active_workers.append(bid)
+            elif matched_worker_scope_err is None:
+                w_scope_err = _validate_paper_scope_fields(
+                    worker,
+                    label=f"fleet_state.workers[{bid}]",
+                )
+                if w_scope_err is not None:
+                    matched_worker_scope_err = (bid, w_scope_err)
     if "running_count" in fleet_state:
         running_count_val = fleet_state["running_count"]
         if type(running_count_val) is not int or running_count_val != running_workers:
@@ -3839,6 +4064,12 @@ def classify_outbox_binding_protection(
         base_result["reason"] = f"binding {matched_active_workers[0]} has a non-stopped worker"
         return base_result
 
+    if matched_worker_scope_err is not None:
+        base_result["status"] = "non_paper_scope"
+        base_result["binding_id"] = matched_worker_scope_err[0]
+        base_result["reason"] = matched_worker_scope_err[1]
+        return base_result
+
     if matched_excluded:
         matched_bids = {bid for bid, _item in matched_excluded}
         if len(matched_bids) != 1:
@@ -3851,6 +4082,7 @@ def classify_outbox_binding_protection(
         first_bid = next(iter(matched_bids))
         base_result["binding_id"] = first_bid
         statuses: Set[str] = set()
+        excluded_tenants: Set[str] = set()
         for _bid, item in matched_excluded:
             raw_status = item.get("status")
             if not isinstance(raw_status, str) or not raw_status.strip():
@@ -3860,6 +4092,17 @@ def classify_outbox_binding_protection(
                 )
                 return base_result
             statuses.add(raw_status.strip())
+            item_tid, item_tid_err = _extract_optional_tenant_ids(
+                item,
+                label=f"desired_state.excluded[{first_bid}]",
+                include_lookup=False,
+            )
+            if item_tid_err is not None:
+                base_result["status"] = "malformed_desired_state"
+                base_result["reason"] = item_tid_err
+                return base_result
+            if item_tid is not None:
+                excluded_tenants.add(item_tid)
         if "paused" in statuses:
             base_result["status"] = "protected_paused_binding"
             base_result["reason"] = f"binding {first_bid} is paused and strictly protected"
@@ -3870,15 +4113,94 @@ def classify_outbox_binding_protection(
                 f"binding {first_bid} has non-retired status(es): {sorted(statuses)}"
             )
             return base_result
+        if len(excluded_tenants) > 1:
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = (
+                f"desired_state.excluded has conflicting tenant_ids for {first_bid}: "
+                f"{sorted(excluded_tenants)}"
+            )
+            return base_result
+        excluded_tenant_id = next(iter(excluded_tenants)) if excluded_tenants else None
+        for _bid, item in matched_excluded:
+            item_scope_err = _validate_paper_scope_fields(
+                item,
+                label=f"desired_state.excluded[{first_bid}]",
+            )
+            if item_scope_err is not None:
+                base_result["status"] = "non_paper_scope"
+                base_result["reason"] = item_scope_err
+                return base_result
+        if retirement_proof is not None:
+            if not isinstance(retirement_proof, Mapping):
+                base_result["status"] = "contradictory_retirement_proof"
+                base_result["reason"] = "retirement_proof must be a JSON object"
+                return base_result
+            rp_scope_err = _validate_paper_scope_fields(retirement_proof, label="retirement_proof")
+            if rp_scope_err is not None:
+                base_result["status"] = "non_paper_scope"
+                base_result["reason"] = rp_scope_err
+                return base_result
+            ok_rp, proof_bid, rp_err = _validate_retirement_proof(retirement_proof, state_filename)
+            if proof_bid is None:
+                base_result["status"] = "contradictory_retirement_proof"
+                base_result["reason"] = rp_err or "invalid retirement_proof"
+                return base_result
+            rp_tid, rp_tid_err = _extract_optional_tenant_ids(
+                retirement_proof,
+                label="retirement_proof",
+                include_lookup=False,
+            )
+            if rp_tid_err is not None:
+                base_result["status"] = "contradictory_retirement_proof"
+                base_result["reason"] = rp_tid_err
+                return base_result
+            if _binding_state_filename(proof_bid) == state_filename:
+                if not ok_rp:
+                    base_result["status"] = "contradictory_retirement_proof"
+                    base_result["reason"] = (
+                        f"same-binding retirement_proof contradicts desired_state.excluded: {rp_err}"
+                    )
+                    return base_result
+                if proof_bid != first_bid:
+                    base_result["status"] = "ambiguous_binding_identity"
+                    base_result["reason"] = (
+                        f"retirement_proof binding_id {proof_bid!r} conflicts with "
+                        f"desired_state.excluded binding_id {first_bid!r}"
+                    )
+                    return base_result
+                if excluded_tenant_id is not None and rp_tid is not None and rp_tid != excluded_tenant_id:
+                    base_result["status"] = "contradictory_retirement_proof"
+                    base_result["reason"] = (
+                        f"retirement_proof tenant_id {rp_tid!r} conflicts with "
+                        f"desired_state.excluded tenant_id {excluded_tenant_id!r}"
+                    )
+                    return base_result
+                if excluded_tenant_id is None and rp_tid is not None:
+                    excluded_tenant_id = rp_tid
+        if excluded_tenant_id is not None:
+            base_result["tenant_id"] = excluded_tenant_id
         base_result["eligible"] = True
         base_result["status"] = "verified_retired"
         base_result["reason"] = f"binding {first_bid} verified retired in desired_state.excluded"
         return base_result
 
     if retirement_proof is not None:
+        if isinstance(retirement_proof, Mapping):
+            rp_scope_err = _validate_paper_scope_fields(retirement_proof, label="retirement_proof")
+            if rp_scope_err is not None:
+                base_result["status"] = "non_paper_scope"
+                base_result["reason"] = rp_scope_err
+                return base_result
         ok, proof_bid, err = _validate_retirement_proof(retirement_proof, state_filename)
         base_result["binding_id"] = proof_bid
         if ok:
+            rp_tid, _rp_tid_err = _extract_optional_tenant_ids(
+                retirement_proof,
+                label="retirement_proof",
+                include_lookup=False,
+            )
+            if rp_tid is not None:
+                base_result["tenant_id"] = rp_tid
             base_result["eligible"] = True
             base_result["status"] = "verified_retired_by_proof"
             base_result["reason"] = f"binding {proof_bid} verified retired by explicit retirement_proof"
@@ -3906,30 +4228,41 @@ _POSITIVE_APPLIED_BOOL_KEYS = (
 )
 
 
-def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[str]]:
-    """Strictly validate that an applied-event proof entry asserts positive persistence."""
+def validate_positive_applied_event_proof(
+    entry: Any,
+    *,
+    payload_keys: Optional[Set[str] | frozenset[str]] = None,
+) -> tuple[bool, Optional[str]]:
+    """Strictly validate that an applied-event proof entry asserts positive persistence.
+
+    When ``payload_keys`` is supplied (for an inner event payload object), keys that
+    belong to the event payload itself are treated as event data rather than outer
+    proof wrapper metadata.
+    """
     if not isinstance(entry, Mapping):
         return (False, "proof entry must be a JSON object")
-    if "error" in entry:
+    pk = frozenset(payload_keys) if payload_keys is not None else frozenset()
+    if "error" not in pk and "error" in entry:
         return (False, "proof entry contains 'error' field")
-    if "not_found" in entry:
+    if "not_found" not in pk and "not_found" in entry:
         return (False, "proof entry contains 'not_found' field")
-    if "event" in entry:
+    if "event" not in pk and "event" in entry:
         return (False, "unsupported nested 'event' field in applied event proof")
     for flag in _POSITIVE_APPLIED_BOOL_KEYS:
-        if flag in entry and entry[flag] is not True:
+        if flag not in pk and flag in entry and entry[flag] is not True:
             return (
                 False,
                 f"non-positive or non-boolean {flag!r} flag: {entry[flag]!r}",
             )
-    if "status" in entry:
+    if "status" not in pk and "status" in entry:
         raw_status = entry["status"]
         if not isinstance(raw_status, str) or raw_status not in _POSITIVE_APPLIED_PROOF_STATUSES:
             return (False, f"unsupported or non-positive status: {raw_status!r}")
     has_explicit_positive = (
-        entry.get("applied") is True
+        ("applied" not in pk and entry.get("applied") is True)
         or (
-            isinstance(entry.get("status"), str)
+            "status" not in pk
+            and isinstance(entry.get("status"), str)
             and entry["status"] in _POSITIVE_APPLIED_PROOF_STATUSES
         )
     )
@@ -3945,11 +4278,11 @@ def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[st
             False,
             "proof entry lacks explicit positive status/applied flag and full telemetry event identity",
         )
-    if "payload_sha256" in entry:
+    if "payload_sha256" not in pk and "payload_sha256" in entry:
         psha = entry["payload_sha256"]
         if not isinstance(psha, str) or not psha or psha != psha.strip():
             return (False, f"proof entry has invalid payload_sha256: {psha!r}")
-    if "proof_ref" in entry:
+    if "proof_ref" not in pk and "proof_ref" in entry:
         pref = entry["proof_ref"]
         if not isinstance(pref, str) or not pref.strip() or pref != pref.strip():
             return (False, f"proof entry has invalid proof_ref: {pref!r}")
@@ -3963,7 +4296,7 @@ def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[st
     return (True, None)
 
 
-_APPLIED_PROOF_WRAPPER_KEYS = frozenset(
+_OUTER_PROOF_METADATA_KEYS = frozenset(
     {
         "status",
         *_POSITIVE_APPLIED_BOOL_KEYS,
@@ -3971,8 +4304,18 @@ _APPLIED_PROOF_WRAPPER_KEYS = frozenset(
         "proof_ref",
         "payload_sha256",
         "event",
+        "lookup_tenant_id",
     }
 )
+_INNER_PROOF_ANNOTATION_KEYS = frozenset(
+    {
+        "status",
+        *_POSITIVE_APPLIED_BOOL_KEYS,
+        "proof_ref",
+        "payload_sha256",
+    }
+)
+_APPLIED_PROOF_WRAPPER_KEYS = _OUTER_PROOF_METADATA_KEYS
 
 
 def _compare_supplied_immutable_event_fields(
@@ -3981,28 +4324,37 @@ def _compare_supplied_immutable_event_fields(
     *,
     expected_journey_id: str,
     label_prefix: str,
+    is_outer_wrapper: bool = False,
+    skip_absent_keys: frozenset[str] = _INNER_PROOF_ANNOTATION_KEYS,
 ) -> Optional[str]:
-    """Compare every supplied non-wrapper event field against the pending payload."""
+    """Compare supplied event fields against the pending payload.
+
+    For event objects (``is_outer_wrapper=False``), every key present in
+    ``temp_payload`` is compared strictly even if its name overlaps proof
+    wrapper metadata (for example ``source``, ``status``, ``verified``,
+    ``proof_ref``, or ``payload_sha256``).
+    """
     for key, val in candidate.items():
-        if key in _APPLIED_PROOF_WRAPPER_KEYS:
+        if is_outer_wrapper:
+            if key in _OUTER_PROOF_METADATA_KEYS:
+                continue
+        if key in temp_payload:
+            if not _json_exact_equal(val, temp_payload[key]):
+                return f"{label_prefix}{key} does not match pending record payload"
+            continue
+        if key in skip_absent_keys:
             continue
         if key == "ingested_seq":
-            if "ingested_seq" in temp_payload:
-                if not _json_exact_equal(val, temp_payload["ingested_seq"]):
-                    return f"{label_prefix}ingested_seq does not match pending record payload"
-            elif type(val) is not int or val < 0:
+            if type(val) is not int or val < 0:
                 return f"{label_prefix}ingested_seq has invalid value {val!r}"
             continue
-        if key == "journey_id" and "journey_id" not in temp_payload:
+        if key == "journey_id":
             if val != expected_journey_id:
                 return f"{label_prefix}journey_id {val!r} does not match expected {expected_journey_id!r}"
             continue
-        if key in ("binding_id", "runtime_binding_id") and key not in temp_payload:
+        if key in ("binding_id", "runtime_binding_id"):
             continue
-        if key not in temp_payload:
-            return f"{label_prefix}{key!r} is absent from pending record payload"
-        if not _json_exact_equal(val, temp_payload[key]):
-            return f"{label_prefix}{key} does not match pending record payload"
+        return f"{label_prefix}{key!r} is absent from pending record payload"
     return None
 
 
@@ -4015,6 +4367,9 @@ def _verify_applied_event_result(
 ) -> tuple[str, str, Optional[str]]:
     if not isinstance(result, Mapping):
         return ("error", "applied_event_checker returned non-mapping result", None)
+    temp_tenant, temp_tid_err = extract_strict_event_tenant_id(temp_record["payload"])
+    if temp_tid_err is not None or temp_tenant is None:
+        return ("error", f"pending event tenant_id invalid: {temp_tid_err}", None)
     status = result.get("status")
     if not isinstance(status, str):
         return ("error", "applied_event_checker returned non-string status", None)
@@ -4024,6 +4379,15 @@ def _verify_applied_event_result(
             return ("error", "contradictory not_found applied_event_checker result", None)
         if "event" in result and result["event"] is not None:
             return ("error", "contradictory not_found applied_event_checker result contains event", None)
+        nf_tid, nf_tid_err = _extract_optional_tenant_ids(result, label="not_found result")
+        if nf_tid_err is not None:
+            return ("error", f"contradictory tenant_id in not_found applied_event_checker result: {nf_tid_err}", None)
+        if nf_tid is not None and nf_tid != temp_tenant:
+            return (
+                "error",
+                f"contradictory tenant_id in not_found applied_event_checker result: {nf_tid!r} != {temp_tenant!r}",
+                None,
+            )
         nf_entries = _collect_binding_identity_entries(
             result,
             source_label="outer",
@@ -4076,9 +4440,43 @@ def _verify_applied_event_result(
     else:
         event_obj = result
 
-    ok_proof, proof_err = validate_positive_applied_event_proof(event_obj)
+    payload_keys = frozenset(temp_record["payload"].keys())
+    ok_proof, proof_err = validate_positive_applied_event_proof(
+        event_obj,
+        payload_keys=payload_keys if event_obj is not result else None,
+    )
     if not ok_proof:
         return ("error", proof_err or "invalid applied event proof", None)
+
+    event_tid, event_tid_err = _extract_optional_tenant_ids(event_obj, label="event")
+    if event_tid_err is not None:
+        return ("error", event_tid_err, None)
+    outer_tid: Optional[str] = None
+    if event_obj is not result:
+        outer_tid, outer_tid_err = _extract_optional_tenant_ids(result, label="outer")
+        if outer_tid_err is not None:
+            return ("error", outer_tid_err, None)
+        if outer_tid is not None and event_tid is not None and outer_tid != event_tid:
+            return (
+                "mismatch",
+                f"contradictory outer tenant_id {outer_tid!r} and event tenant_id {event_tid!r}",
+                None,
+            )
+    for label, tid in (("outer", outer_tid), ("event", event_tid)):
+        if tid is not None and tid != temp_tenant:
+            return (
+                "mismatch",
+                f"{label} proof tenant_id {tid!r} does not match pending event tenant_id {temp_tenant!r}",
+                None,
+            )
+
+    if event_obj is not result:
+        outer_scope_err = _validate_paper_scope_fields(result, label="outer proof")
+        if outer_scope_err is not None:
+            return ("mismatch", outer_scope_err, None)
+    ev_scope_err = _validate_paper_scope_fields(event_obj, label="proof")
+    if ev_scope_err is not None:
+        return ("mismatch", ev_scope_err, None)
 
     event_entries = _collect_binding_identity_entries(event_obj, source_label="event")
     outer_entries = (
@@ -4215,6 +4613,8 @@ def _verify_applied_event_result(
         temp_record["payload"],
         expected_journey_id=expected_jid,
         label_prefix="proof ",
+        is_outer_wrapper=False,
+        skip_absent_keys=_OUTER_PROOF_METADATA_KEYS if event_obj is result else _INNER_PROOF_ANNOTATION_KEYS,
     )
     if field_mismatch is not None:
         return ("mismatch", field_mismatch, None)
@@ -4224,12 +4624,19 @@ def _verify_applied_event_result(
             temp_record["payload"],
             expected_journey_id=expected_jid,
             label_prefix="outer proof ",
+            is_outer_wrapper=True,
         )
         if outer_field_mismatch is not None:
             return ("mismatch", outer_field_mismatch, None)
 
-    has_outer_sha = "payload_sha256" in result
-    has_nested_sha = (event_obj is not result) and ("payload_sha256" in event_obj)
+    has_outer_sha = (event_obj is not result and "payload_sha256" in result) or (
+        event_obj is result and "payload_sha256" not in payload_keys and "payload_sha256" in result
+    )
+    has_nested_sha = (
+        (event_obj is not result)
+        and ("payload_sha256" not in payload_keys)
+        and ("payload_sha256" in event_obj)
+    )
     outer_sha: Optional[str] = None
     nested_sha: Optional[str] = None
     if has_outer_sha:
@@ -4258,7 +4665,11 @@ def _verify_applied_event_result(
                 None,
             )
 
-    if "source" in result and result["source"] is not None:
+    if (
+        (event_obj is not result or "source" not in payload_keys)
+        and "source" in result
+        and result["source"] is not None
+    ):
         raw_source = result["source"]
         if not isinstance(raw_source, str) or not raw_source.strip() or raw_source != raw_source.strip():
             return ("error", f"invalid applied event proof source: {raw_source!r}", None)
@@ -4267,16 +4678,20 @@ def _verify_applied_event_result(
         source = "telemetry"
     if source == "telemetry_http" and supplied_sha is None:
         for key in temp_record["payload"]:
-            if key in _APPLIED_PROOF_WRAPPER_KEYS:
-                continue
             if key not in event_obj:
                 return (
                     "mismatch",
                     f"telemetry proof omits immutable field {key!r} from pending record payload",
                     None,
                 )
-    has_outer_pref = "proof_ref" in result
-    has_nested_pref = (event_obj is not result) and ("proof_ref" in event_obj)
+    has_outer_pref = (event_obj is not result and "proof_ref" in result) or (
+        event_obj is result and "proof_ref" not in payload_keys and "proof_ref" in result
+    )
+    has_nested_pref = (
+        (event_obj is not result)
+        and ("proof_ref" not in payload_keys)
+        and ("proof_ref" in event_obj)
+    )
     outer_pref: Optional[str] = None
     nested_pref: Optional[str] = None
     if has_outer_pref:
@@ -4349,6 +4764,7 @@ def _plan_paper_outbox_temp_reconciliation_internal(
     fleet_state: Optional[Mapping[str, Any]] = None,
     retirement_proof: Optional[Mapping[str, Any]] = None,
     applied_event_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
+    expected_tenant_id: Optional[str] = None,
 ) -> tuple[Dict[str, Any], Optional[str]]:
     temp_path = Path(temp_path)
     target_path = Path(target_path)
@@ -4384,10 +4800,26 @@ def _plan_paper_outbox_temp_reconciliation_internal(
         },
     }
 
-    if min_age_seconds < 0 or min_age_seconds != min_age_seconds:
+    if (
+        isinstance(min_age_seconds, bool)
+        or not isinstance(min_age_seconds, (int, float))
+        or not math.isfinite(min_age_seconds)
+        or min_age_seconds < 0
+    ):
         blocking_reasons.append("invalid_min_age_seconds")
-        details["invalid_min_age_seconds"] = f"min_age_seconds must be non-negative: {min_age_seconds!r}"
+        details["invalid_min_age_seconds"] = f"min_age_seconds must be a finite non-negative number: {min_age_seconds!r}"
         return (plan, None)
+
+    normalized_expected_tenant: Optional[str] = None
+    if expected_tenant_id is not None:
+        normalized_expected_tenant, tid_err = _validate_strict_tenant_id_value(
+            expected_tenant_id,
+            label="expected_tenant_id",
+        )
+        if tid_err is not None or normalized_expected_tenant is None:
+            blocking_reasons.append("invalid_tenant_id")
+            details["invalid_tenant_id"] = tid_err or "invalid expected_tenant_id"
+            return (plan, None)
 
     if temp_path.parent != target_path.parent:
         blocking_reasons.append("temp_target_parent_mismatch")
@@ -4469,6 +4901,41 @@ def _plan_paper_outbox_temp_reconciliation_internal(
 
     temp_payload = parsed_temp["payload"]
     target_payload = parsed_target["payload"]
+    scope_mismatches = [
+        *_validate_paper_outbox_payload_scope(temp_payload, source_label="temp"),
+        *_validate_paper_outbox_payload_scope(target_payload, source_label="target"),
+    ]
+    if scope_mismatches:
+        if "non_paper_scope" not in blocking_reasons:
+            blocking_reasons.append("non_paper_scope")
+        details.setdefault("non_paper_scope", []).extend(scope_mismatches)
+    prot_tenant_id = protection.get("tenant_id") if isinstance(protection, Mapping) else None
+    effective_expected_tenant: Optional[str] = normalized_expected_tenant
+    if isinstance(prot_tenant_id, str) and prot_tenant_id:
+        if effective_expected_tenant is not None and effective_expected_tenant != prot_tenant_id:
+            if "event_tenant_mismatch" not in blocking_reasons:
+                blocking_reasons.append("event_tenant_mismatch")
+            details.setdefault("event_tenant_mismatches", []).append(
+                f"expected_tenant_id {effective_expected_tenant!r} conflicts with protection tenant_id {prot_tenant_id!r}"
+            )
+        else:
+            effective_expected_tenant = prot_tenant_id
+    tenant_mismatches = [
+        *_validate_outbox_payload_tenants(
+            temp_payload,
+            source_label="temp",
+            expected_tenant_id=effective_expected_tenant,
+        ),
+        *_validate_outbox_payload_tenants(
+            target_payload,
+            source_label="target",
+            expected_tenant_id=effective_expected_tenant,
+        ),
+    ]
+    if tenant_mismatches:
+        if "event_tenant_mismatch" not in blocking_reasons:
+            blocking_reasons.append("event_tenant_mismatch")
+        details.setdefault("event_tenant_mismatches", []).extend(tenant_mismatches)
     prot_state_filename = protection.get("state_filename")
     expected_state_filename = (
         prot_state_filename if isinstance(prot_state_filename, str) and prot_state_filename else None
@@ -4776,6 +5243,7 @@ def plan_paper_outbox_temp_reconciliation(
     fleet_state: Optional[Mapping[str, Any]] = None,
     retirement_proof: Optional[Mapping[str, Any]] = None,
     applied_event_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
+    expected_tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Read-only dry-run planner for reconciling a stale paper outbox ``.tmp`` file."""
     plan, _merged_text = _plan_paper_outbox_temp_reconciliation_internal(
@@ -4787,6 +5255,7 @@ def plan_paper_outbox_temp_reconciliation(
         fleet_state=fleet_state,
         retirement_proof=retirement_proof,
         applied_event_checker=applied_event_checker,
+        expected_tenant_id=expected_tenant_id,
     )
     return plan
 
@@ -5582,6 +6051,7 @@ def apply_paper_outbox_temp_reconciliation(
     retirement_proof: Optional[Mapping[str, Any]] = None,
     applied_event_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
     protection_state_provider: Optional[Callable[[], Mapping[str, Any]]] = None,
+    expected_tenant_id: Optional[str] = None,
     _before_lock_hook: Optional[Callable[[], None]] = None,
     _before_unlink_hook: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
@@ -5777,6 +6247,7 @@ def apply_paper_outbox_temp_reconciliation(
             fleet_state=fleet_state,
             retirement_proof=retirement_proof,
             applied_event_checker=applied_event_checker,
+            expected_tenant_id=expected_tenant_id,
         )
         if not resume_plan["eligible_for_apply"]:
             return {
@@ -6018,6 +6489,7 @@ def apply_paper_outbox_temp_reconciliation(
         fleet_state=fleet_state,
         retirement_proof=retirement_proof,
         applied_event_checker=applied_event_checker,
+        expected_tenant_id=expected_tenant_id,
     )
     if not plan["eligible_for_apply"]:
         return {

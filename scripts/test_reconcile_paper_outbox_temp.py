@@ -3295,6 +3295,606 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(out_ok["results"][0]["action"], "merge_and_unlink")
             self.assertFalse(temp.exists())
 
+    def test_pr9532_r7_finding1_applied_events_file_root_validation_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r7-f1"
+            temp, target, target_state, temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            ev2_id = temp_state["pending"][1]["event_id"]
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            # Exact reviewer reproduction plus additional root failure/contradiction variants.
+            bad_roots = [
+                (
+                    "reviewer_failed_export",
+                    {
+                        "status": "failed",
+                        "verified": False,
+                        "error": "unavailable",
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+                ("status_failed", {"status": "failed", "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("verified_false", {"verified": False, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("error_field", {"error": "unavailable", "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("partial_true", {"partial": True, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("truncated_true", {"truncated": True, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("status_complete_false", {"status": "complete", "complete": False, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("total_count_mismatch", {"status": "ok", "complete": True, "total_count": 2, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("canary_scope", {"status": "ok", "fleet_stages": ["canary"], "events": [{"event_id": ev2_id, "applied": True}]}),
+            ]
+            for label, bad_payload in bad_roots:
+                pf = self._write_json(meta / f"r7-f1-{label}.json", bad_payload)
+                rp = meta / f"r7-f1-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "blocked", label)
+                self.assertIn("input_load_error", out_d["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertEqual(out_a["status"], "blocked", label)
+                self.assertIn("input_load_error", out_a["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Positive control succeeds cleanly.
+            good_pf = self._write_json(
+                meta / "r7-f1-good.json",
+                {
+                    "status": "ok",
+                    "verified": True,
+                    "complete": True,
+                    "total_count": 1,
+                    "events": [{"event_id": ev2_id, "applied": True}],
+                },
+            )
+            rp_ok = meta / "r7-f1-good.receipt.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(good_pf),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target)
+            self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 1)
+
+    def test_pr9532_r7_finding2_payload_source_collision_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r7-f2"
+            temp, target, _target_state, temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            temp_state["pending"][1]["payload"]["source"] = "paper-original"
+            raw_target = target.read_bytes()
+            raw_temp = _pad_state_to_exact_bytes(temp_state, HOSTED_TEMP_BYTES, record_index=1)
+            temp.write_bytes(raw_temp)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            temp_state = json.loads(raw_temp.decode("utf-8"))
+            ev2_rec = temp_state["pending"][1]
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            # HTTP 200 with differing source="other" or missing source MUST block.
+            for label, bad_http in (
+                ("source_other", {**deepcopy(ev2_rec["payload"]), "source": "other"}),
+                ("source_omitted", {k: v for k, v in ev2_rec["payload"].items() if k != "source"}),
+            ):
+                rp = meta / f"r7-f2-{label}.receipt.json"
+                with _MockTelemetryServer({ev2_rec["event_id"]: bad_http}) as srv:
+                    rc_d, out_d = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--telemetry-url", srv.url,
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    rc_a, out_a = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--telemetry-url", srv.url,
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn("telemetry_event_identity_mismatch", out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn("telemetry_event_identity_mismatch", out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertFalse(rp.exists(), label)
+
+            # File proof with source="other" also blocks.
+            bad_pf = self._write_json(
+                meta / "r7-f2-file-bad.json",
+                {"complete": True, "events": [{**deepcopy(ev2_rec["payload"]), "source": "other"}]},
+            )
+            rp_f = meta / "r7-f2-file-bad.receipt.json"
+            rc_f, out_f = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_f),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(bad_pf),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_f, 1)
+            self.assertIn("telemetry_event_identity_mismatch", out_f["results"][0]["blocking_reasons"])
+            self.assertEqual(temp.read_bytes(), raw_temp)
+            self.assertEqual(target.read_bytes(), raw_target)
+            self.assertFalse(rp_f.exists())
+
+            # Positive control: exact matching source="paper-original" reconciles cleanly.
+            rp_ok = meta / "r7-f2-ok.receipt.json"
+            with _MockTelemetryServer({ev2_rec["event_id"]: deepcopy(ev2_rec["payload"])}) as srv:
+                rc_ok, out_ok = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_ok),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--telemetry-url", srv.url,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target)
+
+    def test_pr9532_r7_finding3_tenant_mismatch_404_real_ingest_service_17mb(self) -> None:
+        from services.telemetry.ingest_svc import TelemetryIngestService
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r7-f3"
+            temp, target, _target_state, temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            ev2_rec = temp_state["pending"][1]
+
+            # Real TelemetryIngestService returns event for "default" and None for "another".
+            svc = TelemetryIngestService(schema={})
+            svc._seen_event_ids[ev2_rec["event_id"]] = deepcopy(ev2_rec["payload"])
+            self.assertIsNotNone(svc.get_accepted_event(ev2_rec["event_id"], tenant_id="default"))
+            self.assertIsNone(svc.get_accepted_event(ev2_rec["event_id"], tenant_id="another"))
+
+            seen_tenants: List[Optional[str]] = []
+
+            class _TenantAwareHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+                    return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    prefix = "/api/telemetry/events/"
+                    eid = urllib.parse.unquote(self.path[len(prefix):])
+                    req_tenant = self.headers.get("X-Tenant-Id")
+                    seen_tenants.append(req_tenant)
+                    ev = svc.get_accepted_event(eid, tenant_id=req_tenant)
+                    if ev is None:
+                        body = json.dumps(
+                            {
+                                "error": {
+                                    "code": "TELEMETRY_EVENT_NOT_FOUND",
+                                    "message": f"No accepted telemetry event for {eid}",
+                                }
+                            }
+                        ).encode("utf-8")
+                        self.send_response(404)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = json.dumps(ev).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            server = HTTPServer(("127.0.0.1", 0), _TenantAwareHandler)
+            srv_url = f"http://127.0.0.1:{server.server_port}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                desired_file = self._write_json(
+                    meta / "desired.json",
+                    {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+                )
+                fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+                # Wrong tenant "another" MUST block without requeue.
+                rp_bad = meta / "r7-f3-bad.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--telemetry-url", srv_url,
+                        "--telemetry-tenant-id", "another",
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_bad),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--telemetry-url", srv_url,
+                        "--telemetry-tenant-id", "another",
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0)
+                self.assertEqual(out_d["status"], "dry_run_blocked")
+                self.assertIn("event_tenant_mismatch", out_d["results"][0]["blocking_reasons"])
+                self.assertEqual(rc_a, 1)
+                self.assertIn("event_tenant_mismatch", out_a["results"][0]["blocking_reasons"])
+                self.assertEqual(temp.read_bytes(), raw_temp)
+                self.assertEqual(target.read_bytes(), raw_target)
+                self.assertFalse(rp_bad.exists())
+
+                # Applied-events-file with wrong root tenant_id and complete=true MUST block.
+                wrong_tenant_pf = self._write_json(
+                    meta / "r7-f3-file-bad.json",
+                    {"complete": True, "tenant_id": "another", "events": []},
+                )
+                rp_fb = meta / "r7-f3-file-bad.receipt.json"
+                rc_fb, out_fb = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_fb),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(wrong_tenant_pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_fb, 1)
+                self.assertIn("telemetry_verification_error", out_fb["results"][0]["blocking_reasons"])
+                self.assertEqual(temp.read_bytes(), raw_temp)
+                self.assertEqual(target.read_bytes(), raw_target)
+                self.assertFalse(rp_fb.exists())
+
+                # Positive control 1: omitted --telemetry-tenant-id sends event tenant "default".
+                seen_tenants.clear()
+                rc_dry_ok, out_dry_ok = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--telemetry-url", srv_url,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_dry_ok, 0)
+                self.assertEqual(out_dry_ok["status"], "dry_run_eligible")
+                self.assertEqual(out_dry_ok["results"][0]["action"], "unlink_only_all_accounted")
+                self.assertEqual(seen_tenants, ["default"])
+
+                # Positive control 2: explicit --telemetry-tenant-id default accounts without requeue.
+                seen_tenants.clear()
+                rp_ok = meta / "r7-f3-ok.receipt.json"
+                rc_ok, out_ok = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_ok),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--telemetry-url", srv_url,
+                        "--telemetry-tenant-id", "default",
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(out_ok["status"], "reconciled")
+                self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+                self.assertEqual(seen_tenants, ["default"])
+                self.assertFalse(temp.exists())
+                self.assertEqual(target.read_bytes(), raw_target)
+                self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_pr9532_r7_finding4_contradictory_retirement_proof_and_non_paper_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r7-f4"
+            temp, target, _target_state, _temp_state = self._build_binding_files(root, bid)
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+
+            retired_desired = self._write_json(
+                meta / "retired_desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}], "fleet_stages": ["paper"]},
+            )
+            canary_desired = self._write_json(
+                meta / "canary_desired.json",
+                {"bindings": [], "excluded": [], "fleet_stages": ["canary"]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            paused_proof = self._write_json(
+                meta / "paused_proof.json",
+                {"binding_id": bid, "status": "paused", "source": "ops", "verified_at": "2026-12-30T06:22:37Z"},
+            )
+            retired_proof = self._write_json(
+                meta / "retired_proof.json",
+                {"binding_id": bid, "status": "retired", "source": "ops", "verified_at": "2026-12-30T06:22:37Z"},
+            )
+
+            for label, des_file, proof_file, expected_reason in (
+                ("contradictory_paused_proof", retired_desired, paused_proof, "contradictory_retirement_proof"),
+                ("canary_fleet_stages", canary_desired, retired_proof, "non_paper_scope"),
+            ):
+                rp = meta / f"r7-f4-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--retirement-proof-file", str(proof_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--retirement-proof-file", str(proof_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn(expected_reason, out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn(expected_reason, out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Canary envelope under paper desired state blocks.
+            canary_bid = "rb-pr9532-r7-f4-canary"
+            canary_target = root / f"{_binding_state_filename(canary_bid)}.lifecycle-outbox.json"
+            canary_temp = root / f"{canary_target.name}.deadbeef.tmp"
+            canary_env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "canary"},
+                producer="paper_runtime",
+                now="2026-10-15T00:00:00Z",
+            )
+            canary_payload = {
+                "event_id": canary_env["event_id"],
+                "aggregate_type": "trade_journey",
+                "aggregate_id": canary_env["journey_id"],
+                "sequence_no": 1,
+                "causal_parent_id": canary_env["causation_event_id"],
+                "correlation_envelope": canary_env,
+            }
+            canary_cp = {"sequence_no": 1, "event_id": canary_env["event_id"], "correlation_envelope": canary_env}
+            LifecycleTelemetryOutbox(canary_target).admit(payload=canary_payload, journey_id=canary_env["journey_id"], checkpoint=canary_cp)
+            canary_temp.write_bytes(canary_target.read_bytes())
+            os.utime(canary_temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            c_des = self._write_json(
+                meta / "c_desired.json",
+                {"bindings": [], "excluded": [{"binding_id": canary_bid, "status": "retired"}], "fleet_stages": ["paper"]},
+            )
+            rp_c = meta / "r7-f4-canary.receipt.json"
+            rc_c, out_c = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(canary_temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_c),
+                    "--desired-state-file", str(c_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_c, 1)
+            self.assertIn("non_paper_scope", out_c["results"][0]["blocking_reasons"])
+            self.assertTrue(canary_temp.exists())
+            self.assertFalse(rp_c.exists())
+
+            # Positive control: paper desired_state + matching retired proof reconciles.
+            rp_ok = meta / "r7-f4-ok.receipt.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(retired_desired),
+                    "--fleet-state-file", str(fleet_file),
+                    "--retirement-proof-file", str(retired_proof),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertFalse(temp.exists())
+
+    def test_pr9532_r7_finding5_overflow_numbers_rejected_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r7-f5"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.deadbeef.tmp"
+            ev1 = _make_event(note="base")
+            holder = meta / "holder.json"
+            LifecycleTelemetryOutbox(holder).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            base_state = json.loads(holder.read_text(encoding="utf-8"))
+            base_state["pending"][0]["payload"]["metrics"] = {"price": "__PRICE_SENTINEL__"}
+            template = json.dumps(base_state, sort_keys=True, allow_nan=False)
+            raw_target = template.replace('"__PRICE_SENTINEL__"', "1e999").encode("utf-8")
+            raw_temp = template.replace('"__PRICE_SENTINEL__"', "2e999").encode("utf-8")
+            target.write_bytes(raw_target)
+            temp.write_bytes(raw_temp)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            rp_bad = meta / "r7-f5-bad.receipt.json"
+
+            rc_d, out_d = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            rc_a, out_a = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_bad),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_d, 0)
+            self.assertEqual(out_d["status"], "dry_run_blocked")
+            self.assertIn("temp_invalid_json", out_d["results"][0]["blocking_reasons"])
+            self.assertEqual(rc_a, 1)
+            self.assertIn("temp_invalid_json", out_a["results"][0]["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), raw_target)
+            self.assertEqual(temp.read_bytes(), raw_temp)
+            self.assertFalse(rp_bad.exists())
+
+            # Positive control: finite price=123.45 reconciles and outbox snapshot is healthy ("ok").
+            finite_raw = template.replace('"__PRICE_SENTINEL__"', "123.45").encode("utf-8")
+            target.write_bytes(finite_raw)
+            temp.write_bytes(finite_raw)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            rp_ok = meta / "r7-f5-ok.receipt.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "unlink_only_identical")
+            self.assertFalse(temp.exists())
+            self.assertEqual(LifecycleTelemetryOutbox(target).snapshot()["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

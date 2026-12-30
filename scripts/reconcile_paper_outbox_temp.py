@@ -32,6 +32,7 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _strict_json_loads,
     apply_paper_outbox_temp_reconciliation,
     classify_outbox_binding_protection,
+    extract_strict_event_tenant_id,
     plan_paper_outbox_temp_reconciliation,
     validate_positive_applied_event_proof,
 )
@@ -183,15 +184,107 @@ def _load_protection_inputs(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+_APPLIED_FILE_POSITIVE_STATUSES = frozenset(
+    {"ok", "complete", "completed", "verified", "applied", "accepted", "success", "succeeded", "ready"}
+)
+_APPLIED_FILE_NEGATIVE_BOOL_KEYS = ("failed", "partial", "truncated", "degraded", "incomplete", "stale")
+_APPLIED_FILE_POSITIVE_BOOL_KEYS = (
+    "verified",
+    "ok",
+    "valid",
+    "success",
+    "succeeded",
+    "applied",
+    "found",
+    "exists",
+    "persisted",
+    "committed",
+)
+_APPLIED_FILE_COUNT_KEYS = ("count", "event_count", "events_count", "total", "total_count")
+
+
+def validate_applied_events_file_root(raw: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    """Reject failed, contradictory, non-paper, or malformed applied-events-file roots."""
+    for bad_key in ("error", "errors", "failure", "not_found"):
+        if bad_key in raw:
+            return (False, f"--applied-events-file root contains {bad_key!r} field")
+    for neg_key in _APPLIED_FILE_NEGATIVE_BOOL_KEYS:
+        if neg_key in raw and raw[neg_key] is not False:
+            return (False, f"--applied-events-file root has non-false {neg_key!r}: {raw[neg_key]!r}")
+    for pos_key in _APPLIED_FILE_POSITIVE_BOOL_KEYS:
+        if pos_key in raw and raw[pos_key] is not True:
+            return (False, f"--applied-events-file root has non-true {pos_key!r}: {raw[pos_key]!r}")
+    if "status" in raw:
+        raw_status = raw["status"]
+        if not isinstance(raw_status, str) or raw_status not in _APPLIED_FILE_POSITIVE_STATUSES:
+            return (False, f"--applied-events-file root has non-positive status: {raw_status!r}")
+    if "complete" in raw:
+        if not isinstance(raw["complete"], bool):
+            return (False, "--applied-events-file 'complete' must be a boolean")
+        if raw.get("status") in ("complete", "completed") and raw["complete"] is False:
+            return (False, "--applied-events-file root contradicts status='complete' with complete=false")
+    if "fleet_stages" in raw:
+        stages = raw["fleet_stages"]
+        if (
+            not isinstance(stages, list)
+            or not stages
+            or any(not isinstance(s, str) or s != "paper" for s in stages)
+        ):
+            return (False, f"--applied-events-file root has non-paper fleet_stages: {stages!r}")
+    for scope_key in ("environment", "stage", "deployment_mode"):
+        if scope_key in raw and raw[scope_key] != "paper":
+            return (False, f"--applied-events-file root has non-paper {scope_key}: {raw[scope_key]!r}")
+    if "binding_id" in raw:
+        raw_bid = raw["binding_id"]
+        if not isinstance(raw_bid, str) or not raw_bid.strip() or raw_bid != raw_bid.strip():
+            return (False, f"--applied-events-file root has invalid binding_id: {raw_bid!r}")
+    if "runtime_binding_id" in raw:
+        raw_rbid = raw["runtime_binding_id"]
+        if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid != raw_rbid.strip():
+            return (False, f"--applied-events-file root has invalid runtime_binding_id: {raw_rbid!r}")
+        if "binding_id" in raw and raw_rbid != raw["binding_id"]:
+            return (False, "--applied-events-file root has conflicting binding_id and runtime_binding_id")
+    root_tenant: Optional[str] = None
+    if "tenant_id" in raw:
+        raw_tid = raw["tenant_id"]
+        if not isinstance(raw_tid, str) or not raw_tid.strip() or raw_tid != raw_tid.strip():
+            return (False, f"--applied-events-file root has invalid tenant_id: {raw_tid!r}")
+        root_tenant = raw_tid
+    for tlist_key in ("tenants", "tenant_ids"):
+        if tlist_key in raw:
+            tlist = raw[tlist_key]
+            if (
+                not isinstance(tlist, list)
+                or not tlist
+                or any(not isinstance(t, str) or not t.strip() or t != t.strip() for t in tlist)
+            ):
+                return (False, f"--applied-events-file root has invalid {tlist_key}: {tlist!r}")
+            if root_tenant is not None and root_tenant not in tlist:
+                return (
+                    False,
+                    f"--applied-events-file root tenant_id {root_tenant!r} not in {tlist_key} {tlist!r}",
+                )
+    return (True, None)
+
+
 def _build_file_applied_checker(
     applied_events_file: str,
+    *,
+    tenant_id: Optional[str] = None,
 ) -> tuple[Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]], Optional[str]]:
+    if tenant_id is not None and (
+        not isinstance(tenant_id, str) or not tenant_id.strip() or tenant_id != tenant_id.strip()
+    ):
+        return (None, "--telemetry-tenant-id must be a non-empty trimmed string")
     try:
         raw = _load_json_file(applied_events_file)
     except Exception as exc:  # noqa: BLE001
         return (None, f"failed to load --applied-events-file: {type(exc).__name__}: {exc}")
 
     complete = False
+    file_tenant_id: Optional[str] = None
+    file_allowed_tenants: Optional[frozenset[str]] = None
+    file_binding_id: Optional[str] = None
     events_map: Dict[str, Mapping[str, Any]] = {}
 
     def _validate_and_register(eid: str, entry: Mapping[str, Any]) -> Optional[str]:
@@ -219,10 +312,39 @@ def _build_file_applied_checker(
             if err:
                 return (None, err)
     elif isinstance(raw, Mapping):
+        ok_root, root_err = validate_applied_events_file_root(raw)
+        if not ok_root:
+            return (None, root_err or "--applied-events-file root failed validation")
         if "complete" in raw:
-            if not isinstance(raw["complete"], bool):
-                return (None, "--applied-events-file 'complete' must be a boolean")
             complete = raw["complete"]
+        if "binding_id" in raw:
+            file_binding_id = raw["binding_id"]
+        elif "runtime_binding_id" in raw:
+            file_binding_id = raw["runtime_binding_id"]
+        if "tenant_id" in raw:
+            file_tenant_id = raw["tenant_id"]
+        allowed_sets: List[frozenset[str]] = []
+        for tlist_key in ("tenants", "tenant_ids"):
+            if tlist_key in raw:
+                allowed_sets.append(frozenset(raw[tlist_key]))
+        if allowed_sets:
+            intersected = allowed_sets[0]
+            for s in allowed_sets[1:]:
+                intersected = intersected & s
+            if not intersected:
+                return (None, "--applied-events-file root tenants and tenant_ids have empty intersection")
+            file_allowed_tenants = intersected
+        if tenant_id is not None:
+            if file_tenant_id is not None and tenant_id != file_tenant_id:
+                return (
+                    None,
+                    f"--telemetry-tenant-id {tenant_id!r} conflicts with --applied-events-file tenant_id {file_tenant_id!r}",
+                )
+            if file_allowed_tenants is not None and tenant_id not in file_allowed_tenants:
+                return (
+                    None,
+                    f"--telemetry-tenant-id {tenant_id!r} is not in --applied-events-file allowed tenants {sorted(file_allowed_tenants)!r}",
+                )
         events_field = raw.get("events")
         if isinstance(events_field, Mapping):
             for eid_key, entry in events_field.items():
@@ -256,20 +378,55 @@ def _build_file_applied_checker(
                     return (None, err)
         else:
             return (None, "--applied-events-file must contain 'events' object or list")
+        for count_key in _APPLIED_FILE_COUNT_KEYS:
+            if count_key in raw:
+                count_val = raw[count_key]
+                if type(count_val) is not int or count_val != len(events_map):
+                    return (
+                        None,
+                        f"--applied-events-file root {count_key}={count_val!r} does not match len(events)={len(events_map)}",
+                    )
     else:
         return (None, "--applied-events-file root must be a JSON object or list")
 
     def _check(record: Mapping[str, Any]) -> Mapping[str, Any]:
         eid = str(record["event_id"])
+        payload = record["payload"]
+        record_tenant, tid_err = extract_strict_event_tenant_id(payload)
+        if tid_err is not None or record_tenant is None:
+            return {
+                "status": "error",
+                "reason": f"pending event tenant_id invalid: {tid_err}",
+            }
+        if tenant_id is not None and tenant_id != record_tenant:
+            return {
+                "status": "error",
+                "reason": f"lookup tenant_id {tenant_id!r} does not match pending event tenant_id {record_tenant!r}",
+            }
+        if file_tenant_id is not None and file_tenant_id != record_tenant:
+            return {
+                "status": "error",
+                "reason": f"--applied-events-file tenant_id {file_tenant_id!r} does not match pending event tenant_id {record_tenant!r}",
+            }
+        if file_allowed_tenants is not None and record_tenant not in file_allowed_tenants:
+            return {
+                "status": "error",
+                "reason": f"pending event tenant_id {record_tenant!r} not in --applied-events-file tenants {sorted(file_allowed_tenants)!r}",
+            }
+        lookup_tenant = tenant_id or file_tenant_id or record_tenant
         entry = events_map.get(eid)
         if entry is not None:
-            ok_proof, proof_err = validate_positive_applied_event_proof(entry)
+            payload_keys = frozenset(payload.keys())
+            ok_proof, proof_err = validate_positive_applied_event_proof(
+                entry,
+                payload_keys=payload_keys,
+            )
             if not ok_proof:
                 return {
                     "status": "error",
                     "reason": f"invalid positive applied proof for {eid!r}: {proof_err}",
                 }
-            if "proof_ref" in entry:
+            if "proof_ref" in entry and "proof_ref" not in payload_keys:
                 raw_pref = entry["proof_ref"]
                 if not isinstance(raw_pref, str) or not raw_pref.strip() or raw_pref != raw_pref.strip():
                     return {
@@ -279,15 +436,26 @@ def _build_file_applied_checker(
                 proof_ref = raw_pref
             else:
                 proof_ref = f"applied_events_file:{eid}"
-            return {
+            out: Dict[str, Any] = {
                 "status": "applied",
                 "source": "applied_events_file",
                 "proof_ref": proof_ref,
+                "lookup_tenant_id": lookup_tenant,
                 "event": entry,
-                **({"payload_sha256": entry["payload_sha256"]} if "payload_sha256" in entry else {}),
             }
+            if file_binding_id is not None:
+                out["binding_id"] = file_binding_id
+            if "payload_sha256" in entry and "payload_sha256" not in payload_keys:
+                out["payload_sha256"] = entry["payload_sha256"]
+            return out
         if complete:
-            return {"status": "not_found"}
+            nf_out: Dict[str, Any] = {
+                "status": "not_found",
+                "lookup_tenant_id": lookup_tenant,
+            }
+            if file_binding_id is not None:
+                nf_out["binding_id"] = file_binding_id
+            return nf_out
         return {
             "status": "error",
             "reason": "event_id absent from incomplete --applied-events-file",
@@ -325,18 +493,32 @@ def _build_http_applied_checker(
 
     def _check(record: Mapping[str, Any]) -> Mapping[str, Any]:
         eid = str(record["event_id"])
+        payload = record["payload"]
+        record_tenant, tid_err = extract_strict_event_tenant_id(payload)
+        if tid_err is not None or record_tenant is None:
+            return {
+                "status": "error",
+                "reason": f"pending event tenant_id invalid: {tid_err}",
+            }
+        if tenant_id is not None and tenant_id != record_tenant:
+            return {
+                "status": "error",
+                "reason": (
+                    f"telemetry lookup tenant_id {tenant_id!r} does not match "
+                    f"pending event tenant_id {record_tenant!r}"
+                ),
+            }
+        lookup_tenant = tenant_id if tenant_id is not None else record_tenant
         encoded_eid = urllib.parse.quote(eid, safe="")
         url = f"{base}/api/telemetry/events/{encoded_eid}"
-        headers: Dict[str, str] = {}
+        headers: Dict[str, str] = {"X-Tenant-Id": lookup_tenant}
         if telemetry_token:
             headers["Authorization"] = f"Bearer {telemetry_token}"
-        if tenant_id:
-            headers["X-Tenant-Id"] = tenant_id
         status, data, err = _http_get_json(url, headers=headers, timeout=timeout)
         if status == 404:
             ok_nf, nf_err = _validate_owner_telemetry_not_found_404(data, eid)
             if ok_nf:
-                return {"status": "not_found"}
+                return {"status": "not_found", "lookup_tenant_id": lookup_tenant}
             return {
                 "status": "error",
                 "reason": (
@@ -349,19 +531,26 @@ def _build_http_applied_checker(
                 "status": "error",
                 "reason": err or f"unexpected telemetry HTTP status {status}",
             }
-        ok_proof, proof_err = validate_positive_applied_event_proof(data)
+        payload_keys = frozenset(payload.keys())
+        ok_proof, proof_err = validate_positive_applied_event_proof(
+            data,
+            payload_keys=payload_keys,
+        )
         if not ok_proof:
             return {
                 "status": "error",
                 "reason": f"telemetry response failed positive proof validation: {proof_err}",
             }
-        return {
+        out: Dict[str, Any] = {
             "status": "applied",
             "source": "telemetry_http",
             "proof_ref": f"telemetry:{eid}",
+            "lookup_tenant_id": lookup_tenant,
             "event": data,
-            **({"payload_sha256": data["payload_sha256"]} if "payload_sha256" in data else {}),
         }
+        if "payload_sha256" in data and "payload_sha256" not in payload_keys:
+            out["payload_sha256"] = data["payload_sha256"]
+        return out
 
     return _check
 
@@ -369,6 +558,13 @@ def _build_http_applied_checker(
 def _build_applied_event_checker(
     args: argparse.Namespace,
 ) -> tuple[Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]], Optional[str]]:
+    if args.telemetry_tenant_id is not None and (
+        not isinstance(args.telemetry_tenant_id, str)
+        or not args.telemetry_tenant_id.strip()
+        or args.telemetry_tenant_id != args.telemetry_tenant_id.strip()
+    ):
+        return (None, "--telemetry-tenant-id must be a non-empty trimmed string")
+
     if args.applied_events_file is not None and args.telemetry_url is not None:
         return (
             None,
@@ -378,7 +574,10 @@ def _build_applied_event_checker(
     if args.applied_events_file is not None:
         if not args.applied_events_file.strip():
             return (None, "--applied-events-file must be non-empty")
-        return _build_file_applied_checker(args.applied_events_file)
+        return _build_file_applied_checker(
+            args.applied_events_file,
+            tenant_id=args.telemetry_tenant_id,
+        )
 
     if args.telemetry_url is not None:
         if not args.telemetry_url.strip():
@@ -696,6 +895,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 fleet_state=prot["fleet_state"],
                 retirement_proof=prot["retirement_proof"],
                 applied_event_checker=applied_checker,
+                expected_tenant_id=args.telemetry_tenant_id,
             )
             if applied_checker is not None and plan["eligible_for_apply"]:
                 refreshed = _refresh_protection()
@@ -739,6 +939,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 retirement_proof=prot["retirement_proof"],
                 applied_event_checker=applied_checker,
                 protection_state_provider=_refresh_protection,
+                expected_tenant_id=args.telemetry_tenant_id,
             )
             results.append(res)
             if res.get("status") not in ("reconciled", "already_reconciled"):
