@@ -5803,7 +5803,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115947, 32592), (14, 116162, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115849, 32592), (14, 116064, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -5856,7 +5856,9 @@ def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     cycle = json.loads(prompt.split("\nRevision:")[0].rsplit("\n", 1)[1])
     assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
     if revision:
-        assert all("excerpt" not in r for row in view["meeting_actions"]["runnable"] for r in row["evidence_refs"])
+        for row, original in zip(view["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"], strict=True):
+            assert [r["excerpt"] for r in row["evidence_refs"]] == [r["excerpt"] for r in original["evidence_refs"]]
+            assert "source_excerpts_omitted" not in row
         revised = json.loads(prompt.split("ProposalCaseFiles: ")[1])["0"]
         assert c.case_file_item_ids(revised) == c.case_file_item_ids(proposal)
         sent = revised["groups"]["evidence"]["items"][-1]
@@ -6051,6 +6053,123 @@ def _advisory_entry(c, revision):
     return persona, obs, case, build
 
 
+@pytest.mark.parametrize("remaining,visible", [(0, 0), (225, 1), (365, 1), (690, 3)])
+def test_runnable_partial_previews_keep_snapshot_identity_and_segment_position(remaining, visible):
+    c = regime_consumer
+    persona = {"persona_id": "p"}
+    case = {"groups": {}}
+    note = dict(kind="research_note", artifact_id="n", checksum="c", excerpt="筆" * 800,
+                excerpt_truncated=True, excerpt_offset_bytes=60, excerpt_kept_bytes=2400,
+                excerpt_original_bytes=3000, continuation_hint=dict(kind="research_note", ticket_id="t",
+                artifact_id="n", checksum="c", next_offset_bytes=2460, remaining_bytes=540))
+    refs = [dict(kind="meeting_case_item", meeting_id="m", case_file_id="cf", checksum="d" * 64,
+                 artifact_id=f"facts:{i}", excerpt="證據" * 200) for i in range(3)]
+    row = dict(ticket_id="t", revision=5, evidence_refs=[note, *refs])
+    obs = {"meeting_actions": {"runnable": [row], "verified_results": []}}
+    original = copy.deepcopy(obs)
+    floor = c._bound_action_source_excerpts(c._compact_action_snapshot_fields(obs), 0)
+    size = len(c._render_case_file_prompt(persona, floor, case, projected=True).encode())
+    persona["mandate"] = "x" * (65536 - size - remaining + 2)
+    prompt = c.build_case_file_prompt(persona, obs, case)
+    assert len(prompt.encode()) <= 65536 and obs == original
+    assert "Expand snapshot via this ticket's source_snapshots" in prompt
+    _, sent, _ = _prompt_parts(prompt)
+    ticket, = sent["meeting_actions"]["runnable"]
+    assert ticket["source_excerpts_omitted"] is True and ticket["revision"] == 5
+    segment, *meetings = ticket["evidence_refs"]
+    assert "excerpt" not in segment and segment["excerpt_kept_bytes"] == 0
+    assert segment["continuation_hint"] == dict(note["continuation_hint"], next_offset_bytes=60, remaining_bytes=2940)
+    assert len(meetings) == 3
+    assert sum("excerpt" in ref for ref in meetings) == visible
+    for ref, source in zip(meetings, refs):
+        assert ref["artifact_id"] == source["artifact_id"]
+        assert ticket["source_snapshots"][ref["snapshot"]] == {
+            k: source[k] for k in ("kind", "meeting_id", "case_file_id", "checksum")}
+        assert "continuation_hint" not in ref
+        if "excerpt" in ref:
+            assert ref["excerpt_truncated"] and ref["excerpt_original_bytes"] == 1200
+            assert len(ref["excerpt"]) >= 20 and source["excerpt"].startswith(ref["excerpt"])
+            assert ref["excerpt_kept_bytes"] == len(ref["excerpt"].encode())
+
+
+def _review_material_turn(widths, revision):
+    """Neutral UTF-8 widths from the Dec 30 brief, never a hosted decision replay."""
+    from services.consultation.meeting_outputs import source_identity
+
+    c = regime_consumer
+    persona, obs, case = _neutral_turn_1223()
+    rows = obs["meeting_actions"]["runnable"]
+    del rows[len(widths):]
+    facts = case["groups"]["facts"]["items"]
+    del facts[2 + len(rows):5]
+    for ticket, (row, sizes) in enumerate(zip(rows, widths)):
+        refs = []
+        for i, size in enumerate(sizes):
+            version, index = divmod(i, 4)
+            label = f"{ticket}/{version}/{index} "
+            text = label + "證" * ((size - len(label)) // 3)
+            refs.append(dict(kind="meeting_case_item", artifact_id=f"facts:{index}",
+                             checksum=str(version) * 64, meeting_id=f"meeting-{version}",
+                             case_file_id=f"cf-{version}", excerpt=text + "." * (size - len(text.encode()))))
+        row["evidence_refs"] = refs
+        facts[2 + ticket]["evidence_refs"] = [source_identity(ref) for ref in refs]
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal.model_validate(OUTPUT["proposals"][0])])
+    proposal = {"groups": {"evidence": {"items": [dict(item_id="extra", kind="search_excerpt",
+                                                       excerpt="搜" * 1300, checksum="z" * 64)]}}}
+    args = (draft, {0: proposal}) if revision else ()
+    # Match the reconstructed 64,730 / 65,211 byte pressure with zero search on the pre-fix renderer.
+    padding = (1589, 432) if len(widths) == 1 else (2127, 1077)
+    persona["mandate"] = "x" * (padding[revision] + 2)
+    return persona, obs, case, args
+
+
+@pytest.mark.parametrize("revision", [False, True])
+@pytest.mark.parametrize("widths", [
+    [[340, 148, 148]],
+    [[375, 402, 402, 340, 148, 148, 148], [340, 148], [370]],
+])
+def test_runnable_meeting_excerpts_survive_search_and_old_results(widths, revision):
+    c = regime_consumer
+    persona, obs, case, args = _review_material_turn(widths, revision)
+    before = copy.deepcopy((obs, case))
+    cuts = {}
+    prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts)
+    assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET == 65536
+    assert (obs, case) == before
+    requests = []
+
+    def capture(url, body, headers, timeout):
+        requests.append((url, json.loads(body)["input"]))
+        return b'{"status":"cancelled"}'  # Only inspect transport, never supply a decision.
+
+    c.run_persona_ooda_turn(persona["persona_id"], prompt, post=capture, whole_turn_timeout=True,
+                            gateway_url="http://fixture.invalid", token="fixture")
+    assert requests == [("http://fixture.invalid/v1/responses", prompt)]
+    instructions, sent, cycle = _prompt_parts(requests[0][1])
+    assert "discovery.recheck" in instructions and "never yield via tool_call" in instructions
+    assert "blind check of existing excerpts" in instructions and "Never share private memory" in instructions
+    assert sent["retrieved_memory"] == obs["retrieved_memory"]
+    assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
+    for row in sent["meeting_actions"]["verified_results"]:
+        assert row["source_excerpts_omitted"] is True
+        assert all("excerpt" not in ref for ref in row["evidence_refs"])
+    assert any(item.get("excerpt") for item in cycle["groups"]["evidence"]["items"]
+               if item["kind"] == "search_excerpt")
+    assert ("ProposalCaseFiles: " in prompt) == revision
+    for row, original in zip(sent["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"], strict=True):
+        assert "source_excerpts_omitted" not in row
+        for key in ("ticket_id", "revision", "assignee", "acceptance_criterion", "review_decision", "reviewer_sources"):
+            assert row.get(key) == original.get(key)
+        expanded = [{**row["source_snapshots"][ref["snapshot"]],
+                     **{k: v for k, v in ref.items() if k != "snapshot"}} if "snapshot" in ref else ref
+                    for ref in row["evidence_refs"]]
+        assert expanded == original["evidence_refs"]
+    if len(widths) == 1:
+        assert not cuts and sent["tool_experiences"] == obs["tool_experiences"]
+    else:
+        assert cuts and all(cut["after"] == 0 for cut in cuts.values())
+
+
 @pytest.mark.parametrize("revision", [False, True])
 def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(monkeypatch, revision):
     c = regime_consumer
@@ -6076,8 +6195,19 @@ def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(mon
     assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET and not details
     assert (obs, case) == before
     _, observe, sent_case = _prompt_parts(prompt)
-    assert {k: v for k, v in observe.items() if k not in sections} == (
+    # The zero-preview floor must still match exactly after removing the restored text.
+    stripped = c._bound_action_source_excerpts(observe, 0)
+    assert {k: v for k, v in stripped.items() if k not in sections} == (
         {k: v for k, v in old_observe.items() if k not in sections})
+    returned = observe["meeting_actions"]["runnable"][0]
+    original = obs["meeting_actions"]["runnable"][0]["evidence_refs"]
+    restored = [r.get("excerpt") for r in returned["evidence_refs"]]
+    if revision:
+        assert returned["source_excerpts_omitted"] is True
+        assert sum(bool(text) for text in restored) == 1
+        assert original[1]["excerpt"] == restored[1]
+    else:
+        assert restored == [r["excerpt"] for r in original]
     for name in ("facts", "similar_history", "lessons"):
         assert sent_case["groups"][name] == old_case["groups"][name]
     assert [i["item_id"] for i in sent_case["groups"]["evidence"]["items"]] == (

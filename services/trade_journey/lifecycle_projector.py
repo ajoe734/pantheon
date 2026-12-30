@@ -353,6 +353,32 @@ def _finite_number(value: Any) -> int | float | None:
     return 0.0 if isinstance(value, float) and value == 0.0 else value
 
 
+def _reject_reason(source: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    for reason in (source.get("reject_reason"), metadata.get("reject_reason")):
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+    return None
+
+
+def _explicit_noop_reason(source: Mapping[str, Any], metadata: Mapping[str, Any]) -> Any:
+    noop = _first(source.get("noop_reason"), metadata.get("noop_reason"))
+    filtered = _first(source.get("filter_reason"), metadata.get("filter_reason"))
+    code = _first(source.get("reason_code"), metadata.get("reason_code"))
+    # Older executors stamped every HOLD with hold_signal, including NoTrade
+    # decisions. Only specific non-trade causes displace a genuine strategy HOLD.
+    if noop == "hold_signal":
+        if filtered is not None:
+            return filtered
+        if code in (
+            "candidates_unavailable",
+            "no_feasible_instrument",
+            "instrument_not_in_candidates",
+            _AT_TARGET_NO_TRADE_REASON,
+        ):
+            return code
+    return _first(noop, filtered, code)
+
+
 def _is_at_target_no_trade_with_sizing_evidence(
     source: Mapping[str, Any], metadata: Mapping[str, Any]
 ) -> bool:
@@ -369,17 +395,7 @@ def _is_at_target_no_trade_with_sizing_evidence(
         return False
     if str(metadata.get("reason_code") or "").strip() != _AT_TARGET_NO_TRADE_REASON:
         return False
-    effective_reason = str(
-        _first(
-            source.get("noop_reason"),
-            metadata.get("noop_reason"),
-            source.get("filter_reason"),
-            metadata.get("filter_reason"),
-            source.get("reason_code"),
-            metadata.get("reason_code"),
-        )
-        or ""
-    ).strip()
+    effective_reason = str(_explicit_noop_reason(source, metadata) or "").strip()
     if effective_reason != _AT_TARGET_NO_TRADE_REASON:
         return False
     if not isinstance(metadata.get("no_trade_sizing_evidence"), Mapping):
@@ -1213,24 +1229,7 @@ class RelationalLifecycleProjector:
                 and nonzero_generic_qty is None
                 and is_noop_order(source, metadata)
             )
-            reject_reason = _first(
-                source.get("reason_code"),
-                metadata.get("reason_code"),
-                source.get("reason"),
-                metadata.get("reason"),
-                source.get("reject_reason"),
-                metadata.get("reject_reason"),
-                source.get("broker_submission_status"),
-                metadata.get("broker_submission_status"),
-            )
-            explicit_noop_reason = _first(
-                source.get("noop_reason"),
-                metadata.get("noop_reason"),
-                source.get("filter_reason"),
-                metadata.get("filter_reason"),
-                source.get("reason_code"),
-                metadata.get("reason_code"),
-            )
+            explicit_noop_reason = _explicit_noop_reason(source, metadata) if is_noop else None
             is_futures_terminal_nonfill = (
                 not has_contradictory_fill_or_broker
                 and nonzero_generic_qty is None
@@ -1410,8 +1409,14 @@ class RelationalLifecycleProjector:
                     event["missing_evidence"] = missing_evidence
             elif is_explicit_no_trade:
                 event["reason_code"] = str(
-                    explicit_noop_reason
-                    or reject_reason
+                    _reject_reason(source, metadata)
+                    or explicit_noop_reason
+                    or _first(
+                        source.get("reason"),
+                        metadata.get("reason"),
+                        source.get("broker_submission_status"),
+                        metadata.get("broker_submission_status"),
+                    )
                     or (
                         source.get("event_type")
                         if is_futures_terminal_nonfill
@@ -1442,6 +1447,7 @@ class RelationalLifecycleProjector:
             ):
                 event["decision_status"] = "no_order"
                 decision_reason = _first(
+                    _reject_reason(source, metadata),
                     source.get("reason_code"),
                     metadata.get("reason_code"),
                     source.get("noop_reason"),
