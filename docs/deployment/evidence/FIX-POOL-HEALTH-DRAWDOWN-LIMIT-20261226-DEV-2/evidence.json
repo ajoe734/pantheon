@@ -1,4 +1,44 @@
 {
+ "r57": {
+  "scope": "Codex2 review of #9452 @0cf67dd162: (1) a metric source the stored summary names was lost from database and inventory and the history was reported complete; (2) the by-name and history reads each took 32 MiB.",
+  "named_sources": {
+   "checked": [
+    "last_event_id/last_event_at",
+    "last_heartbeat_event_id/last_heartbeat_at",
+    "kept claim last arrival",
+    "pnl, drawdown, sharpe_ratio, avg_slippage_bps, total_trades: <metric>_event_id, _at (as-of), _binding_id",
+    "retired_event_id, retired_at, retired_binding_id",
+    "quarter_equity_observations[] and order_execution_observations[] (also those held by _binding_switch): event_id, as_of, binding_id"
+   ],
+   "no_event_id_to_check": [
+    "fill_rate (derived from order observations)",
+    "ledger_book and ledger_cash_as_of",
+    "_marks_by_symbol",
+    "_valuation_margins"
+   ],
+   "not_risk_sources": [
+    "last_lifecycle_identity",
+    "recent_lifecycle_event_ids",
+    "instrument_counterfactuals",
+    "_counted_fill_ids"
+   ],
+   "rule": "Each must be found by id with the same binding, and the stored time must be one that event gives that source (its as-of for metrics and observations). Otherwise refused and retried at a later start."
+  },
+  "read_budget": "By-name and history reads share one 32 MiB budget; a read fetched by name is not sent again by the history query. By-name read: 100 rows/page, <=5000 rows, <=5000 ids, <=8 instants. History keeps its 5000-row bound.",
+  "ci_runtime": "Local serial time: pool-risk snapshot about 290s (one quarter shard 72s), ladder reader 365s, together above the 480s suite bound. Each now runs as its own group and SUITE_LIMIT_SECONDS is 720 (step limit 900s). CI run 52732383300 on dev-side code showed openclaw-gateway-adapter at 434s. The full runtime suites have not run on this head.",
+  "runtime_budget": {
+   "writers": "No new writer, table or schedule.",
+   "trigger": "_pool_risk_older_writer_named_events is written once, at this writer's first contact with a paper summary.",
+   "hosted_count_and_bytes": "3 summaries. Entries <=5000 plus one refusal marker, each <= about 270 B compact (worst about 1.35 MB per summary, 4.1 MB for three). Hosted entry counts are not measured.",
+   "growth_per_day": "0 B after the first write.",
+   "cap": "_MAX_NAMED_EVENTS=5000; past it the history stays unproven.",
+   "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist."
+  },
+  "residuals": [
+   "A summary with more than 5000 named sources, or a named source removed by retention, stays history_complete=false."
+  ],
+  "manifest_sync_required": true
+ },
  "r56": {
   "scope": "Codex2 review of #9452 @1a4fe8e51f: an event the older writer named (last event, last heartbeat) was missing or changed in the database, an equal-value read stood in for it, and the history was reported complete.",
   "fixes": [

@@ -1388,9 +1388,9 @@ def build_postgres_event_reader(
                             return {"complete": False, "reason": "ladder_row_limit"}
                         if row["total"] != total or row["ordinal"] != len(events) + 1:
                             return {"complete": False, "reason": "ladder_page_gap"}
-                        if not row["held"] and row["payload"] is None:
+                        if not row.get("held") and row["payload"] is None:
                             return {"complete": False, "reason": "ladder_byte_limit"}
-                        event = dict(named_events[row["event_id"]]) if row["held"] else _json.loads(row["payload"])
+                        event = dict(named_events[row["event_id"]]) if row.get("held") else _json.loads(row["payload"])
                         eid = row["event_id"]
                         if not isinstance(eid, str) or not eid.strip() or eid in seen:
                             return {"complete": False, "reason": "ladder_duplicate_or_invalid_event_id"}

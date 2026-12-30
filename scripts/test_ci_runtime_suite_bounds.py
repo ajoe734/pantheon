@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BRANCH_CI = ROOT / ".github" / "workflows" / "branch-ci.yml"
 STEP_NAME = "Run runtime service tests (parallel per service)"
 SUITES = ("telemetry", "openclaw-gateway-adapter", "capital", "pantheon-persona-tools")
-# The telemetry files that run as their own bounded group.
+# The telemetry files that each run as their own bounded group.
 POOL_RISK_FILES = ("services/telemetry/test_pool_risk_snapshot.py",
                    "services/telemetry/test_pool_risk_ladder_event_reader.py")
 KILL_AFTER_SECONDS = 30
@@ -41,15 +41,15 @@ def test_each_suite_is_bounded_below_the_step_limit():
     # Room after the kill for the step to print four logs.
     assert limit + KILL_AFTER_SECONDS + 60 <= int(step["timeout-minutes"]) * 60
     assert 0 < dump < limit
-    # Passing suites take at most about 3 minutes in total.
-    assert limit >= 2 * 180
+    # Passing suites have taken up to about 7.5 minutes.
+    assert limit >= 450 * 3 / 2
     script = step["run"]
     assert f"-k {KILL_AFTER_SECONDS} \"$SUITE_LIMIT_SECONDS\"" in script
     # Every suite starts through the bounded wrapper, and nothing else runs tests.
     # The commands stay literal so ci_test_inventory.py sees what the job covers.
-    assert script.count("-m pytest") == 4
+    assert script.count("-m pytest") == 5
     ignored = "".join(f" --ignore={path}" for path in POOL_RISK_FILES)
-    targets = {"telemetry": f"services/telemetry{ignored}", "telemetry-pool-risk": " ".join(POOL_RISK_FILES),
+    targets = {"telemetry": f"services/telemetry{ignored}", **dict(zip(("telemetry-pool-risk", "telemetry-pool-risk-ladder"), POOL_RISK_FILES)),
                **{name: f"services/{name}" for name in SUITES[1:3]}}
     for name, target in targets.items():
         assert (f"suite {name} ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider "
@@ -102,7 +102,8 @@ def test_a_hung_suite_is_named_with_its_stack_and_every_log_is_printed(tmp_path)
     assert "::error title=Runtime suite failed::capital exited 1" in out
     assert "capital boom" in out
     assert "::group::telemetry (exit 0," in out and "1 passed" in out
-    assert "::group::telemetry-pool-risk (exit 0," in out and "2 passed" in out
+    assert "::group::telemetry-pool-risk (exit 0," in out
+    assert "::group::telemetry-pool-risk-ladder (exit 0," in out
     assert "::group::pantheon-persona-tools (exit 0," in out and "npm test" in out
 
 
