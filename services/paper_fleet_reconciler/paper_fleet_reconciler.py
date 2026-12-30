@@ -3730,7 +3730,7 @@ def _validate_paper_scope_fields(
             meta_err = _validate_paper_scope_fields(
                 meta,
                 label=f"{label}.metadata",
-                check_reconciler=False,
+                check_reconciler=check_reconciler,
                 _check_metadata=False,
             )
             if meta_err is not None:
@@ -3971,6 +3971,11 @@ _PROTECTION_NEGATIVE_BOOL_KEYS = (
     "errored",
     "has_more",
     "more_available",
+    "paused",
+    "is_paused",
+    "draining",
+    "is_draining",
+    "pending_pause",
 )
 _PROTECTION_POSITIVE_BOOL_KEYS = (
     "verified",
@@ -3993,6 +3998,7 @@ def _validate_protection_evidence_health(
     check_root_status: bool = False,
     require_retired_flags: bool = False,
     allow_null_last_error: bool = False,
+    _check_metadata: bool = True,
 ) -> Optional[str]:
     """Reject explicit failure, incomplete, truncated, or contradictory protection evidence."""
     for bad_key in ("error", "errors", "failure", "failures", "not_found"):
@@ -4040,7 +4046,14 @@ def _validate_protection_evidence_health(
         ):
             if active_key in obj and obj[active_key] is not False:
                 return f"{label} has contradictory {active_key!r}: {obj[active_key]!r}"
-        for state_key in ("state", "binding_state", "binding_status", "lifecycle_state", "lifecycle_status"):
+        for state_key in (
+            "status",
+            "state",
+            "binding_state",
+            "binding_status",
+            "lifecycle_state",
+            "lifecycle_status",
+        ):
             if state_key in obj and obj[state_key] != "retired":
                 return f"{label} has contradictory {state_key!r} for retired binding: {obj[state_key]!r}"
         if "health" in obj:
@@ -4056,16 +4069,30 @@ def _validate_protection_evidence_health(
             pe = obj["policy_envelope"]
             if not isinstance(pe, Mapping):
                 return f"{label}.policy_envelope must be a JSON object"
-            if "fleet_eligible" in pe and pe["fleet_eligible"] is not False:
-                return (
-                    f"{label}.policy_envelope has contradictory fleet_eligible: "
-                    f"{pe['fleet_eligible']!r}"
-                )
-            if "exclusion_reason" in pe and pe["exclusion_reason"] != "terminal_status":
-                return (
-                    f"{label}.policy_envelope has contradictory exclusion_reason for retired binding: "
-                    f"{pe['exclusion_reason']!r}"
-                )
+            pe_err = _validate_protection_evidence_health(
+                pe,
+                label=f"{label}.policy_envelope",
+                check_root_status=False,
+                require_retired_flags=True,
+                allow_null_last_error=False,
+                _check_metadata=True,
+            )
+            if pe_err is not None:
+                return pe_err
+    if _check_metadata and "metadata" in obj and obj["metadata"] is not None:
+        meta = obj["metadata"]
+        if not isinstance(meta, Mapping):
+            return f"{label}.metadata must be a JSON object"
+        meta_err = _validate_protection_evidence_health(
+            meta,
+            label=f"{label}.metadata",
+            check_root_status=check_root_status,
+            require_retired_flags=require_retired_flags,
+            allow_null_last_error=allow_null_last_error,
+            _check_metadata=False,
+        )
+        if meta_err is not None:
+            return meta_err
     return None
 
 
@@ -4084,34 +4111,44 @@ def _validate_stopped_worker_evidence(
     )
     if health_err is not None:
         return health_err
-    for stopped_key in ("stopped", "is_stopped"):
-        if stopped_key in worker and worker[stopped_key] is not True:
-            return f"{label} has non-true {stopped_key!r}: {worker[stopped_key]!r}"
-    for active_key in (
-        "running",
-        "is_running",
-        "active",
-        "is_active",
-        "alive",
-        "is_alive",
-        "live",
-        "is_live",
-        "draining",
-        "is_draining",
-        "paused",
-        "is_paused",
-        "starting",
-        "stopping",
-    ):
-        if active_key in worker and worker[active_key] is not False:
-            return f"{label} has contradictory {active_key!r}: {worker[active_key]!r}"
-    for state_key in ("state", "worker_state", "worker_status", "process_state", "process_status"):
-        if state_key in worker and worker[state_key] != "stopped":
-            return f"{label} has contradictory {state_key!r} for stopped worker: {worker[state_key]!r}"
-    if "health" in worker:
-        raw_health = worker["health"]
-        if not isinstance(raw_health, str) or raw_health not in (_PROTECTION_POSITIVE_STATUSES | {"stopped"}):
-            return f"{label} has non-positive 'health': {raw_health!r}"
+    sources: List[tuple[Mapping[str, Any], str, bool]] = [(worker, label, False)]
+    meta = worker.get("metadata")
+    if isinstance(meta, Mapping):
+        sources.append((meta, f"{label}.metadata", True))
+    for src_obj, src_label, is_meta in sources:
+        for stopped_key in ("stopped", "is_stopped"):
+            if stopped_key in src_obj and src_obj[stopped_key] is not True:
+                return f"{src_label} has non-true {stopped_key!r}: {src_obj[stopped_key]!r}"
+        for active_key in (
+            "running",
+            "is_running",
+            "active",
+            "is_active",
+            "alive",
+            "is_alive",
+            "live",
+            "is_live",
+            "draining",
+            "is_draining",
+            "paused",
+            "is_paused",
+            "starting",
+            "stopping",
+        ):
+            if active_key in src_obj and src_obj[active_key] is not False:
+                return f"{src_label} has contradictory {active_key!r}: {src_obj[active_key]!r}"
+        state_keys = (
+            ("status", "state", "worker_state", "worker_status", "process_state", "process_status")
+            if is_meta
+            else ("state", "worker_state", "worker_status", "process_state", "process_status")
+        )
+        for state_key in state_keys:
+            if state_key in src_obj and src_obj[state_key] != "stopped":
+                return f"{src_label} has contradictory {state_key!r} for stopped worker: {src_obj[state_key]!r}"
+        if "health" in src_obj:
+            raw_health = src_obj["health"]
+            if not isinstance(raw_health, str) or raw_health not in (_PROTECTION_POSITIVE_STATUSES | {"stopped"}):
+                return f"{src_label} has non-positive 'health': {raw_health!r}"
     return None
 
 
@@ -4227,25 +4264,6 @@ def classify_outbox_binding_protection(
         base_result["status"] = "missing_desired_state"
         base_result["reason"] = "desired_state must contain list 'bindings' and list 'excluded'"
         return base_result
-    for count_key in ("active_count", "binding_count", "bindings_count"):
-        if count_key in desired_state:
-            count_val = desired_state[count_key]
-            if type(count_val) is not int or count_val != len(desired_bindings):
-                base_result["status"] = "malformed_desired_state"
-                base_result["reason"] = (
-                    f"desired_state.{count_key}={count_val!r} does not match "
-                    f"len(bindings)={len(desired_bindings)}"
-                )
-                return base_result
-    if "excluded_count" in desired_state:
-        excluded_count_val = desired_state["excluded_count"]
-        if type(excluded_count_val) is not int or excluded_count_val != len(excluded_bindings):
-            base_result["status"] = "malformed_desired_state"
-            base_result["reason"] = (
-                f"desired_state.excluded_count={excluded_count_val!r} does not match "
-                f"len(excluded)={len(excluded_bindings)}"
-            )
-            return base_result
     desired_health_err = _validate_protection_evidence_health(
         desired_state,
         label="desired_state",
@@ -4256,12 +4274,47 @@ def classify_outbox_binding_protection(
         base_result["status"] = "malformed_desired_state"
         base_result["reason"] = desired_health_err
         return base_result
-    if "include_excluded" in desired_state and desired_state["include_excluded"] is not True:
-        base_result["status"] = "malformed_desired_state"
-        base_result["reason"] = (
-            f"desired_state.include_excluded must be true, got {desired_state['include_excluded']!r}"
-        )
-        return base_result
+    desired_sources: List[tuple[Mapping[str, Any], str]] = [(desired_state, "desired_state")]
+    if isinstance(desired_state.get("metadata"), Mapping):
+        desired_sources.append((desired_state["metadata"], "desired_state.metadata"))
+    for d_obj, d_label in desired_sources:
+        for count_key in ("active_count", "binding_count", "bindings_count"):
+            if count_key in d_obj:
+                count_val = d_obj[count_key]
+                if type(count_val) is not int or count_val != len(desired_bindings):
+                    base_result["status"] = "malformed_desired_state"
+                    base_result["reason"] = (
+                        f"{d_label}.{count_key}={count_val!r} does not match "
+                        f"len(bindings)={len(desired_bindings)}"
+                    )
+                    return base_result
+        for excluded_count_key in ("excluded_count", "excluded_binding_count", "excluded_bindings_count"):
+            if excluded_count_key in d_obj:
+                excluded_count_val = d_obj[excluded_count_key]
+                if type(excluded_count_val) is not int or excluded_count_val != len(excluded_bindings):
+                    base_result["status"] = "malformed_desired_state"
+                    base_result["reason"] = (
+                        f"{d_label}.{excluded_count_key}={excluded_count_val!r} does not match "
+                        f"len(excluded)={len(excluded_bindings)}"
+                    )
+                    return base_result
+        for total_count_key in ("total_count", "total_bindings", "total_binding_count"):
+            if total_count_key in d_obj:
+                total_count_val = d_obj[total_count_key]
+                expected_total = len(desired_bindings) + len(excluded_bindings)
+                if type(total_count_val) is not int or total_count_val != expected_total:
+                    base_result["status"] = "malformed_desired_state"
+                    base_result["reason"] = (
+                        f"{d_label}.{total_count_key}={total_count_val!r} does not match "
+                        f"len(bindings)+len(excluded)={expected_total}"
+                    )
+                    return base_result
+        if "include_excluded" in d_obj and d_obj["include_excluded"] is not True:
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = (
+                f"{d_label}.include_excluded must be true, got {d_obj['include_excluded']!r}"
+            )
+            return base_result
     desired_tid, desired_tid_err = _extract_optional_tenant_ids(
         desired_state,
         label="desired_state",
@@ -4296,16 +4349,30 @@ def classify_outbox_binding_protection(
         base_result["status"] = "malformed_fleet_state"
         base_result["reason"] = fleet_health_err
         return base_result
-    if "cycle_count" in fleet_state:
-        cycle_val = fleet_state["cycle_count"]
-        if type(cycle_val) is not int or cycle_val < 1:
+    fleet_sources: List[tuple[Mapping[str, Any], str]] = [(fleet_state, "fleet_state")]
+    if isinstance(fleet_state.get("metadata"), Mapping):
+        fleet_sources.append((fleet_state["metadata"], "fleet_state.metadata"))
+    for f_obj, f_label in fleet_sources:
+        if "cycle_count" in f_obj:
+            cycle_val = f_obj["cycle_count"]
+            if type(cycle_val) is not int or cycle_val < 1:
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = f"{f_label}.cycle_count must be >= 1, got {cycle_val!r}"
+                return base_result
+        if "is_leader" in f_obj and f_obj["is_leader"] is not True:
             base_result["status"] = "malformed_fleet_state"
-            base_result["reason"] = f"fleet_state.cycle_count must be >= 1, got {cycle_val!r}"
+            base_result["reason"] = f"{f_label}.is_leader must be true, got {f_obj['is_leader']!r}"
             return base_result
-    if "is_leader" in fleet_state and fleet_state["is_leader"] is not True:
-        base_result["status"] = "malformed_fleet_state"
-        base_result["reason"] = f"fleet_state.is_leader must be true, got {fleet_state['is_leader']!r}"
-        return base_result
+        for worker_count_key in ("worker_count", "workers_count", "total_workers", "total_worker_count"):
+            if worker_count_key in f_obj:
+                worker_count_val = f_obj[worker_count_key]
+                if type(worker_count_val) is not int or worker_count_val != len(workers):
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{worker_count_key}={worker_count_val!r} does not match "
+                        f"len(workers)={len(workers)}"
+                    )
+                    return base_result
     fleet_tid, fleet_tid_err = _extract_optional_tenant_ids(
         fleet_state,
         label="fleet_state",
@@ -4315,15 +4382,6 @@ def classify_outbox_binding_protection(
         base_result["status"] = "malformed_fleet_state"
         base_result["reason"] = fleet_tid_err
         return base_result
-    if "worker_count" in fleet_state:
-        worker_count_val = fleet_state["worker_count"]
-        if type(worker_count_val) is not int or worker_count_val != len(workers):
-            base_result["status"] = "malformed_fleet_state"
-            base_result["reason"] = (
-                f"fleet_state.worker_count={worker_count_val!r} does not match "
-                f"len(workers)={len(workers)}"
-            )
-            return base_result
     fleet_scope_err = _validate_paper_scope_fields(
         fleet_state,
         label="fleet_state",
@@ -4354,6 +4412,7 @@ def classify_outbox_binding_protection(
     matched_worker_tenants: Set[str] = set()
     matched_worker_tenant_err: Optional[tuple[str, str]] = None
     running_workers = 0
+    stopped_workers = 0
     for worker in workers:
         if not isinstance(worker, Mapping):
             base_result["status"] = "malformed_fleet_state"
@@ -4366,6 +4425,8 @@ def classify_outbox_binding_protection(
             return base_result
         if worker.get("status") == "running":
             running_workers += 1
+        elif worker.get("status") == "stopped":
+            stopped_workers += 1
         if _binding_state_filename(bid) == state_filename:
             if worker.get("status") != "stopped":
                 matched_active_workers.append(bid)
@@ -4393,15 +4454,33 @@ def classify_outbox_binding_protection(
                     matched_worker_tenant_err = (bid, w_tid_err)
                 elif w_tid is not None:
                     matched_worker_tenants.add(w_tid)
-    if "running_count" in fleet_state:
-        running_count_val = fleet_state["running_count"]
-        if type(running_count_val) is not int or running_count_val != running_workers:
-            base_result["status"] = "malformed_fleet_state"
-            base_result["reason"] = (
-                f"fleet_state.running_count={running_count_val!r} does not match "
-                f"running workers count={running_workers}"
-            )
-            return base_result
+    for f_obj, f_label in fleet_sources:
+        for running_count_key in (
+            "running_count",
+            "running_worker_count",
+            "running_workers_count",
+            "active_worker_count",
+            "active_workers_count",
+        ):
+            if running_count_key in f_obj:
+                running_count_val = f_obj[running_count_key]
+                if type(running_count_val) is not int or running_count_val != running_workers:
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{running_count_key}={running_count_val!r} does not match "
+                        f"running workers count={running_workers}"
+                    )
+                    return base_result
+        for stopped_count_key in ("stopped_count", "stopped_worker_count", "stopped_workers_count"):
+            if stopped_count_key in f_obj:
+                stopped_count_val = f_obj[stopped_count_key]
+                if type(stopped_count_val) is not int or stopped_count_val != stopped_workers:
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{stopped_count_key}={stopped_count_val!r} does not match "
+                        f"stopped workers count={stopped_workers}"
+                    )
+                    return base_result
 
     matched_excluded: List[tuple[str, Mapping[str, Any]]] = []
     for item in excluded_bindings:
@@ -6408,6 +6487,17 @@ def _validate_reconciliation_receipt(
     )
     if bp_health_err is not None:
         return (False, bp_health_err)
+    if isinstance(bp.get("metadata"), Mapping):
+        bp_meta_err = _validate_protection_evidence_health(
+            bp["metadata"],
+            label="receipt.binding_protection.metadata",
+            check_root_status=False,
+            require_retired_flags=True,
+            allow_null_last_error=False,
+            _check_metadata=False,
+        )
+        if bp_meta_err is not None:
+            return (False, bp_meta_err)
     receipt_tid: Optional[str] = None
     if "tenant_id" in receipt and receipt["tenant_id"] is not None:
         receipt_tid, rt_err = _validate_strict_tenant_id_value(
@@ -6709,7 +6799,12 @@ def apply_paper_outbox_temp_reconciliation(
                 )
                 if not ok_w:
                     reason = "receipt_path_conflict" if w_code == "receipt_changed_before_finalize" else "receipt_write_failed"
-                    return _blocked(reason, w_err or "failed to finalize receipt")
+                    extra_finalize = (
+                        {}
+                        if w_code == "receipt_changed_before_finalize"
+                        else {"unlink_status": "unlinked_receipt_pending"}
+                    )
+                    return _blocked(reason, w_err or "failed to finalize receipt", **extra_finalize)
                 existing_receipt = updated
             return {
                 "status": "already_reconciled",

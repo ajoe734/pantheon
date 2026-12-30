@@ -5621,6 +5621,544 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(out_rok["results"][0]["action"], "unlink_only_all_accounted")
             self.assertFalse(rec_temp.exists())
 
+    def test_pr9532_r11_finding1_contradictory_protection_metadata_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r11-f1"
+            temp, target, _target_state, _temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+
+            good_desired_obj = {
+                "bindings": [],
+                "excluded": [{"binding_id": bid, "status": "retired", "deployment_mode": "paper"}],
+            }
+            good_fleet_obj = {"workers": []}
+            good_desired = self._write_json(meta / "good_desired.json", good_desired_obj)
+            good_fleet = self._write_json(meta / "good_fleet.json", good_fleet_obj)
+
+            bad_cases = (
+                (
+                    "excl_meta_paused",
+                    self._write_json(
+                        meta / "des_excl_meta_paused.json",
+                        {
+                            "bindings": [],
+                            "excluded": [
+                                {
+                                    "binding_id": bid,
+                                    "status": "retired",
+                                    "deployment_mode": "paper",
+                                    "metadata": {"binding_status": "paused", "is_paused": True},
+                                }
+                            ],
+                        },
+                    ),
+                    good_fleet,
+                    "malformed_desired_state",
+                ),
+                (
+                    "flt_meta_partial_and_wc",
+                    good_desired,
+                    self._write_json(
+                        meta / "flt_meta_partial_wc.json",
+                        {"workers": [], "metadata": {"partial": True, "worker_count": 1}},
+                    ),
+                    "malformed_fleet_state",
+                ),
+                (
+                    "flt_meta_wc_only",
+                    good_desired,
+                    self._write_json(
+                        meta / "flt_meta_wc_only.json",
+                        {"workers": [], "metadata": {"worker_count": 1}},
+                    ),
+                    "malformed_fleet_state",
+                ),
+                (
+                    "flt_meta_partial_only",
+                    good_desired,
+                    self._write_json(
+                        meta / "flt_meta_partial_only.json",
+                        {"workers": [], "metadata": {"partial": True}},
+                    ),
+                    "malformed_fleet_state",
+                ),
+                (
+                    "des_meta_partial",
+                    self._write_json(
+                        meta / "des_meta_partial.json",
+                        {**good_desired_obj, "metadata": {"partial": True}},
+                    ),
+                    good_fleet,
+                    "malformed_desired_state",
+                ),
+                (
+                    "des_meta_active_count_1",
+                    self._write_json(
+                        meta / "des_meta_active_count.json",
+                        {**good_desired_obj, "metadata": {"active_count": 1}},
+                    ),
+                    good_fleet,
+                    "malformed_desired_state",
+                ),
+                (
+                    "des_meta_include_excluded_false",
+                    self._write_json(
+                        meta / "des_meta_include_excl_false.json",
+                        {**good_desired_obj, "metadata": {"include_excluded": False}},
+                    ),
+                    good_fleet,
+                    "malformed_desired_state",
+                ),
+            )
+            for label, des_f, flt_f, expected_reason in bad_cases:
+                rp = meta / f"r11-f1-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(flt_f),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(flt_f),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn(expected_reason, out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertEqual(out_a["status"], "blocked", label)
+                self.assertIn(expected_reason, out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # HTTP protection refresh injecting fleet_state.metadata.partial=True on calls 1, 2, and 3
+            # (initial CLI load is call 1; inside apply_paper_outbox_temp_reconciliation calls 2/3/4 are refreshes 1/2/3).
+            for target_refresh in (1, 2, 3):
+                target.write_bytes(raw_target)
+                temp.write_bytes(raw_temp)
+                os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+                fleet_calls = [0]
+                fail_on_http_call = 1 + target_refresh
+
+                class _PartialFleetHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        fleet_calls[0] += 1
+                        payload = (
+                            {"workers": [], "metadata": {"partial": True}}
+                            if fleet_calls[0] == fail_on_http_call
+                            else good_fleet_obj
+                        )
+                        body = json.dumps(payload).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv = HTTPServer(("127.0.0.1", 0), _PartialFleetHandler)
+                srv_url = f"http://127.0.0.1:{srv.server_port}"
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                rp = meta / f"r11-f1-refresh-{target_refresh}.receipt.json"
+                try:
+                    rc_r, out_r = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp),
+                            "--desired-state-file", str(good_desired),
+                            "--reconciler-url", srv_url,
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_r, 1, f"refresh={target_refresh}")
+                    self.assertIn(
+                        "malformed_fleet_state",
+                        out_r["results"][0]["blocking_reasons"],
+                        f"refresh={target_refresh}",
+                    )
+                    self.assertEqual(temp.read_bytes(), raw_temp, f"refresh={target_refresh}")
+                    if target_refresh in (1, 2):
+                        self.assertEqual(target.read_bytes(), raw_target, f"refresh={target_refresh}")
+                        self.assertFalse(rp.exists(), f"refresh={target_refresh}")
+                    else:
+                        self.assertEqual(out_r["results"][0].get("unlink_status"), "pending_unlink")
+                        self.assertEqual(
+                            json.loads(rp.read_text(encoding="utf-8"))["unlink_status"],
+                            "pending_unlink",
+                        )
+                        # Resume blocked on contradictory metadata preserves pending_unlink & temp.
+                        bad_flt_resume = self._write_json(
+                            meta / "flt_resume_partial.json",
+                            {"workers": [], "metadata": {"partial": True}},
+                        )
+                        rc_rb, out_rb = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(rp),
+                                "--desired-state-file", str(good_desired),
+                                "--fleet-state-file", str(bad_flt_resume),
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                        self.assertEqual(rc_rb, 1)
+                        self.assertIn("malformed_fleet_state", out_rb["results"][0]["blocking_reasons"])
+                        self.assertTrue(temp.exists())
+                        self.assertEqual(
+                            json.loads(rp.read_text(encoding="utf-8"))["unlink_status"],
+                            "pending_unlink",
+                        )
+
+                        # Clean resume succeeds with consistent metadata.
+                        clean_desired = self._write_json(
+                            meta / "clean_desired.json",
+                            {
+                                "bindings": [],
+                                "excluded": [
+                                    {
+                                        "binding_id": bid,
+                                        "status": "retired",
+                                        "deployment_mode": "paper",
+                                        "metadata": {"binding_status": "retired", "is_paused": False},
+                                    }
+                                ],
+                                "metadata": {"active_count": 0, "excluded_count": 1, "partial": False},
+                            },
+                        )
+                        clean_fleet = self._write_json(
+                            meta / "clean_fleet.json",
+                            {"workers": [], "metadata": {"worker_count": 0, "running_count": 0, "partial": False}},
+                        )
+                        rc_ok, out_ok = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(rp),
+                                "--desired-state-file", str(clean_desired),
+                                "--fleet-state-file", str(clean_fleet),
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                        self.assertEqual(rc_ok, 0)
+                        self.assertEqual(out_ok["status"], "reconciled")
+                        self.assertFalse(temp.exists())
+                        self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 2)
+                        self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "unlinked")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_pr9532_r11_finding2_directory_apply_interrupted_receipt_17mb(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            receipt_dir = meta / "scan_receipts"
+            bid = "rb-pr9532-r11-f2"
+            temp, target, _target_state, _temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "deployment_mode": "paper"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            expected_receipt = cli._deterministic_receipt_path(receipt_dir, temp)
+
+            # 1. Simulate post-unlink receipt finalization failure during directory-scan --apply.
+            with patch.object(
+                pfr,
+                "_finalize_receipt_conditional",
+                return_value=(False, "receipt_finalize_failed", "simulated post-unlink finalize error"),
+            ):
+                rc1, out1 = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-dir", str(receipt_dir),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc1, 1)
+            self.assertEqual(out1["status"], "blocked")
+            self.assertEqual(out1["results"][0].get("unlink_status"), "unlinked_receipt_pending")
+            self.assertFalse(temp.exists())
+            merged_target_bytes = target.read_bytes()
+            self.assertEqual(len(merged_target_bytes), HOSTED_TEMP_BYTES)
+            self.assertEqual(len(json.loads(merged_target_bytes.decode("utf-8"))["pending"]), 2)
+            self.assertTrue(expected_receipt.exists())
+            self.assertEqual(json.loads(expected_receipt.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 2. Dry-run directory scan reports pending_unlink receipt without mutating it.
+            rc_dr, out_dr = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_dr, 0)
+            self.assertEqual(out_dr["status"], "dry_run_blocked")
+            self.assertEqual(out_dr["candidate_count"], 1)
+            self.assertEqual(out_dr["results"][0]["receipt_path"], str(expected_receipt))
+            self.assertIn("pending_unlink_receipt_requires_apply", out_dr["results"][0]["blocking_reasons"])
+            self.assertEqual(json.loads(expected_receipt.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 3. Repeating identical --receipt-dir --apply while finalize still fails MUST return rc=1
+            # with explicit paths and never silently return rc=0 noop_no_candidates.
+            with patch.object(
+                pfr,
+                "_finalize_receipt_conditional",
+                return_value=(False, "receipt_finalize_failed", "simulated retry finalize error"),
+            ):
+                rc2, out2 = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-dir", str(receipt_dir),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(out2["status"], "blocked")
+            self.assertEqual(out2["candidate_count"], 1)
+            self.assertEqual(out2["results"][0]["temp_path"], str(temp))
+            self.assertEqual(out2["results"][0]["target_path"], str(target))
+            self.assertEqual(out2["results"][0]["receipt_path"], str(expected_receipt))
+            self.assertEqual(out2["results"][0].get("unlink_status"), "unlinked_receipt_pending")
+            self.assertEqual(json.loads(expected_receipt.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 4. Clean retry of identical --receipt-dir --apply finalizes the pending receipt.
+            rc3, out3 = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(out3["status"], "reconciled")
+            self.assertEqual(out3["candidate_count"], 1)
+            self.assertEqual(out3["results"][0]["status"], "already_reconciled")
+            self.assertEqual(out3["results"][0]["unlink_status"], "unlinked")
+            finalized = json.loads(expected_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(finalized["unlink_status"], "unlinked")
+            self.assertTrue(bool(finalized.get("unlinked_at")))
+            self.assertEqual(target.read_bytes(), merged_target_bytes)
+
+            # 5. Subsequent clean rerun returns rc=0 noop_no_candidates.
+            rc4, out4 = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc4, 0)
+            self.assertEqual(out4["status"], "noop_no_candidates")
+            self.assertEqual(out4["candidate_count"], 0)
+            self.assertEqual(out4["results"], [])
+
+        # Unresolved recovery cases on small fixture.
+        with (
+            tempfile.TemporaryDirectory() as state_d,
+            tempfile.TemporaryDirectory() as other_d,
+            tempfile.TemporaryDirectory() as meta_d,
+        ):
+            root = Path(state_d)
+            other_root = Path(other_d)
+            meta = Path(meta_d)
+            receipt_dir = meta / "shared_receipts"
+            receipt_dir.mkdir(parents=True, exist_ok=True)
+            bid = "rb-pr9532-r11-f2-sm"
+            temp, target, _t_state, _tmp_state = self._build_binding_files(root, bid)
+            des_file = self._write_json(
+                meta / "des.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            flt_file = self._write_json(meta / "flt.json", {"workers": []})
+            det_receipt = cli._deterministic_receipt_path(receipt_dir, temp)
+
+            # Unrelated state_root pending receipt in shared receipt_dir is ignored.
+            other_temp = other_root / f"{_binding_state_filename('rb-other')}.lifecycle-outbox.json.123456.tmp"
+            other_target = other_root / f"{_binding_state_filename('rb-other')}.lifecycle-outbox.json"
+            self._write_json(
+                receipt_dir / "unrelated-other-root.receipt.json",
+                {
+                    "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                    "temp_path": str(other_temp),
+                    "target_path": str(other_target),
+                    "unlink_status": "pending_unlink",
+                },
+            )
+
+            # (a) Target mutated after unlink -> idempotent_target_mismatch (rc=1).
+            with patch.object(
+                pfr,
+                "_finalize_receipt_conditional",
+                return_value=(False, "receipt_finalize_failed", "simulated error"),
+            ):
+                rc_init, _out_init = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-dir", str(receipt_dir),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(flt_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc_init, 1)
+            orig_merged = target.read_bytes()
+            target.write_bytes(orig_merged + b"\n")
+            rc_mm, out_mm = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(des_file),
+                    "--fleet-state-file", str(flt_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_mm, 1)
+            self.assertIn("idempotent_target_mismatch", out_mm["results"][0]["blocking_reasons"])
+            self.assertEqual(json.loads(det_receipt.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+            target.write_bytes(orig_merged)
+            # Finalize it cleanly so next checks isolate their own unresolved receipts.
+            rc_fin, out_fin = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(des_file),
+                    "--fleet-state-file", str(flt_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_fin, 0)
+            self.assertEqual(out_fin["status"], "reconciled")
+
+            # (b) Non-deterministic pending_unlink receipt path for this state_root -> unresolved_pending_receipt.
+            nondet_receipt = receipt_dir / "custom-manual-name.receipt.json"
+            self._write_json(
+                nondet_receipt,
+                {
+                    "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                    "temp_path": str(temp),
+                    "target_path": str(target),
+                    "unlink_status": "pending_unlink",
+                },
+            )
+            rc_nd, out_nd = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(des_file),
+                    "--fleet-state-file", str(flt_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_nd, 1)
+            self.assertEqual(out_nd["status"], "blocked")
+            self.assertIn("unresolved_pending_receipt", out_nd["results"][0]["blocking_reasons"])
+            self.assertEqual(out_nd["results"][0]["receipt_path"], str(nondet_receipt))
+            self.assertEqual(out_nd["results"][0]["temp_path"], str(temp))
+            nondet_receipt.unlink()
+
+            # (c) Corrupted .receipt.json -> unresolved_pending_receipt with explicit path.
+            corrupt_receipt = receipt_dir / "corrupt.receipt.json"
+            corrupt_receipt.write_text("{broken json", encoding="utf-8")
+            rc_cr, out_cr = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(des_file),
+                    "--fleet-state-file", str(flt_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_cr, 1)
+            self.assertEqual(out_cr["status"], "blocked")
+            self.assertIn("unresolved_pending_receipt", out_cr["results"][0]["blocking_reasons"])
+            self.assertEqual(out_cr["results"][0]["receipt_path"], str(corrupt_receipt))
+            corrupt_receipt.unlink()
+
+            # (d) Removing unresolved files leaves only finalized + unrelated other-root receipt -> noop_no_candidates.
+            rc_clean, out_clean = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-dir", str(receipt_dir),
+                    "--desired-state-file", str(des_file),
+                    "--fleet-state-file", str(flt_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_clean, 0)
+            self.assertEqual(out_clean["status"], "noop_no_candidates")
+            self.assertEqual(out_clean["candidate_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

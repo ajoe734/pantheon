@@ -10207,6 +10207,539 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
                     self.assertEqual(res_ok["status"], "reconciled")
                     self.assertFalse(temp.exists())
 
+    def test_pr9532_r11_contradictory_protection_metadata(self) -> None:
+        from copy import deepcopy
+        import hashlib
+
+        import paper_fleet_reconciler as pfr
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        bid = "rb-pr9532-r11-meta"
+        target_name = f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+        empty_desired = {"bindings": [], "excluded": []}
+        good_excluded = {
+            "binding_id": bid,
+            "status": "retired",
+            "deployment_mode": "paper",
+            "metadata": {"binding_status": "retired", "is_paused": False, "partial": False},
+            "policy_envelope": {"stage": "paper", "fleet_eligible": False, "exclusion_reason": "terminal_status"},
+        }
+        good_desired = {
+            "bindings": [],
+            "excluded": [good_excluded],
+            "active_count": 0,
+            "excluded_count": 1,
+            "metadata": {"active_count": 0, "excluded_count": 1, "total_count": 1, "include_excluded": True, "partial": False},
+        }
+        good_worker = {
+            "binding_id": bid,
+            "status": "stopped",
+            "metadata": {"stopped": True, "running": False, "is_paused": False, "partial": False},
+        }
+        good_fleet = {
+            "reconciler": "paper_fleet_reconciler",
+            "cycle_count": 2,
+            "is_leader": True,
+            "worker_count": 1,
+            "running_count": 0,
+            "workers": [good_worker],
+            "metadata": {
+                "reconciler": "paper_fleet_reconciler",
+                "cycle_count": 2,
+                "is_leader": True,
+                "worker_count": 1,
+                "running_count": 0,
+                "stopped_count": 1,
+                "partial": False,
+            },
+        }
+        good_proof = {
+            "binding_id": bid,
+            "status": "retired",
+            "source": "runtime-manager",
+            "verified_at": "2026-12-30T12:00:00Z",
+            "metadata": {"binding_status": "retired", "is_paused": False, "partial": False},
+        }
+
+        # Positive control with consistent metadata passes.
+        ok = pfr.classify_outbox_binding_protection(
+            target_name,
+            desired_state=good_desired,
+            fleet_state=good_fleet,
+            retirement_proof=good_proof,
+        )
+        self.assertTrue(ok["eligible"])
+        self.assertEqual(ok["status"], "verified_retired")
+
+        # Unit rejection matrix for contradictory metadata across all protection objects.
+        bad_cases = (
+            (
+                "excl_meta_binding_paused",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": {"binding_status": "paused", "is_paused": True}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_meta_status_paused",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": {"status": "paused"}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_meta_active_true",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": {"active": True}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_meta_retired_false",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": {"retired": False}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_meta_partial_true",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": {"partial": True}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_meta_exclusion_draining",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": {"exclusion_reason": "draining"}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_meta_non_dict",
+                {**good_desired, "excluded": [{**good_excluded, "metadata": "paused"}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_pe_is_paused",
+                {**good_desired, "excluded": [{**good_excluded, "policy_envelope": {"is_paused": True}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_pe_status_active",
+                {**good_desired, "excluded": [{**good_excluded, "policy_envelope": {"status": "active"}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "excl_pe_partial_true",
+                {**good_desired, "excluded": [{**good_excluded, "policy_envelope": {"partial": True}}]},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "flt_meta_partial_and_wc",
+                good_desired,
+                {**good_fleet, "metadata": {"partial": True, "worker_count": 2}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_partial_only",
+                good_desired,
+                {**good_fleet, "metadata": {"partial": True}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_wc_mismatch",
+                good_desired,
+                {**good_fleet, "metadata": {"worker_count": 2}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_running_mismatch",
+                good_desired,
+                {**good_fleet, "metadata": {"running_count": 1}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_stopped_mismatch",
+                good_desired,
+                {**good_fleet, "metadata": {"stopped_count": 0}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_is_leader_false",
+                good_desired,
+                {**good_fleet, "metadata": {"is_leader": False}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_cycle_zero",
+                good_desired,
+                {**good_fleet, "metadata": {"cycle_count": 0}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_status_degraded",
+                good_desired,
+                {**good_fleet, "metadata": {"status": "degraded"}},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "flt_meta_bad_reconciler",
+                good_desired,
+                {**good_fleet, "metadata": {"reconciler": "live_fleet_reconciler"}},
+                None,
+                "non_paper_scope",
+            ),
+            (
+                "flt_meta_non_dict",
+                good_desired,
+                {**good_fleet, "metadata": ["partial"]},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "des_meta_partial_true",
+                {**good_desired, "metadata": {"partial": True}},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "des_meta_active_count_1",
+                {**good_desired, "metadata": {"active_count": 1}},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "des_meta_excluded_count_0",
+                {**good_desired, "metadata": {"excluded_count": 0}},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "des_meta_total_count_5",
+                {**good_desired, "metadata": {"total_count": 5}},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "des_meta_include_excluded_false",
+                {**good_desired, "metadata": {"include_excluded": False}},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "des_meta_is_paused_true",
+                {**good_desired, "metadata": {"is_paused": True}},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "des_meta_non_dict",
+                {**good_desired, "metadata": 1},
+                good_fleet,
+                None,
+                "malformed_desired_state",
+            ),
+            (
+                "worker_meta_running_true",
+                good_desired,
+                {**good_fleet, "workers": [{**good_worker, "metadata": {"running": True}}]},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "worker_meta_worker_status_running",
+                good_desired,
+                {**good_fleet, "workers": [{**good_worker, "metadata": {"worker_status": "running"}}]},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "worker_meta_is_paused_true",
+                good_desired,
+                {**good_fleet, "workers": [{**good_worker, "metadata": {"is_paused": True}}]},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "worker_meta_stopped_false",
+                good_desired,
+                {**good_fleet, "workers": [{**good_worker, "metadata": {"stopped": False}}]},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "worker_meta_partial_true",
+                good_desired,
+                {**good_fleet, "workers": [{**good_worker, "metadata": {"partial": True}}]},
+                None,
+                "malformed_fleet_state",
+            ),
+            (
+                "proof_empty_meta_paused",
+                empty_desired,
+                good_fleet,
+                {**good_proof, "metadata": {"binding_status": "paused", "is_paused": True}},
+                "unverified_binding_status",
+            ),
+            (
+                "proof_empty_meta_partial",
+                empty_desired,
+                good_fleet,
+                {**good_proof, "metadata": {"partial": True}},
+                "unverified_binding_status",
+            ),
+            (
+                "proof_ret_meta_paused",
+                good_desired,
+                good_fleet,
+                {**good_proof, "metadata": {"binding_status": "paused", "is_paused": True}},
+                "contradictory_retirement_proof",
+            ),
+            (
+                "proof_ret_meta_partial",
+                good_desired,
+                good_fleet,
+                {**good_proof, "metadata": {"partial": True}},
+                "contradictory_retirement_proof",
+            ),
+        )
+        for label, des, flt, prf, expected_status in bad_cases:
+            res = pfr.classify_outbox_binding_protection(
+                target_name,
+                desired_state=des,
+                fleet_state=flt,
+                retirement_proof=prf,
+            )
+            self.assertFalse(res["eligible"], label)
+            self.assertEqual(res["status"], expected_status, label)
+
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as rd:
+            root = Path(sd)
+            meta = Path(rd)
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / target_name
+            temp = root / f"{target_name}.r1100001.tmp"
+
+            ev1 = self._make_event_record(note="base")
+            LifecycleTelemetryOutbox(target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            t_state = json.loads(target.read_text(encoding="utf-8"))
+            ev2 = self._make_event_record(note="ev2", prior=t_state["pending"][0])
+            tmp_state = deepcopy(t_state)
+            tmp_state["pending"].append(
+                {
+                    "admission_no": tmp_state["next_admission_no"],
+                    "journey_id": ev2[1],
+                    "event_id": ev2[0]["event_id"],
+                    "sequence_no": ev2[2]["sequence_no"],
+                    "payload": ev2[0],
+                }
+            )
+            tmp_state["next_admission_no"] += 1
+            tmp_state["chains"][ev2[1]] = ev2[2]
+            orig_target = target.read_bytes()
+            orig_temp = json.dumps(tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            # _validate_reconciliation_receipt rejects contradictory binding_protection.metadata.
+            sample_receipt = {
+                "schema_version": pfr.OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                "operator_authorization": "op-auth",
+                "reconciled_at": "2026-12-30T12:00:00Z",
+                "action": "merge_and_unlink",
+                "temp_path": str(temp),
+                "target_path": str(target),
+                "age_seconds": 90_000,
+                "binding_protection": {
+                    "eligible": True,
+                    "status": "verified_retired",
+                    "binding_id": bid,
+                    "state_filename": pfr._binding_state_filename(bid),
+                    "metadata": {"binding_status": "paused", "is_paused": True},
+                },
+                "temp_before": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest()},
+                "target_before": {"bytes": len(orig_target), "sha256": hashlib.sha256(orig_target).hexdigest()},
+                "target_after": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest(), "pending_count": 2},
+                "event_summary": {
+                    "temp_pending_count": 2,
+                    "target_pending_count": 1,
+                    "already_in_target_count": 1,
+                    "already_applied_in_telemetry_count": 0,
+                    "already_applied_by_proof_count": 0,
+                    "merged_count": 1,
+                    "blocked_count": 0,
+                    "already_in_target_event_ids": [ev1[0]["event_id"]],
+                    "already_applied_event_ids": [],
+                    "merged_event_ids": [ev2[0]["event_id"]],
+                    "proof_refs": {},
+                },
+                "unlink_status": "pending_unlink",
+                "unlinked_at": None,
+            }
+            ok_rec, rec_err = pfr._validate_reconciliation_receipt(
+                sample_receipt,
+                temp_path=temp,
+                target_path=target,
+                allowed_unlink_statuses={"pending_unlink"},
+            )
+            self.assertFalse(ok_rec)
+            self.assertIn("receipt.binding_protection.metadata", rec_err or "")
+
+            # Initial plan + apply rejection preserves target/temp and creates no receipt.
+            bad_des_paused = {
+                **good_desired,
+                "excluded": [{**good_excluded, "metadata": {"binding_status": "paused", "is_paused": True}}],
+            }
+            bad_flt_partial = {**good_fleet, "metadata": {"partial": True}}
+            for label, des, flt, expected_reason in (
+                ("init_excl_meta_paused", bad_des_paused, good_fleet, "malformed_desired_state"),
+                ("init_flt_meta_partial", good_desired, bad_flt_partial, "malformed_fleet_state"),
+            ):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r11-{label}.receipt.json"
+                plan = pfr.plan_paper_outbox_temp_reconciliation(
+                    temp, target, now_ns=now_ns, desired_state=des, fleet_state=flt
+                )
+                self.assertFalse(plan["eligible_for_apply"], label)
+                self.assertIn(expected_reason, plan["blocking_reasons"], label)
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=des,
+                    fleet_state=flt,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn(expected_reason, res["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), orig_target, label)
+                self.assertEqual(temp.read_bytes(), orig_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Refresh calls 1, 2, and 3 introducing fleet_state.metadata.partial=True
+            # and excluded[0].metadata.is_paused=True.
+            for fail_call, f_des, f_flt, expected_reason in (
+                (1, good_desired, bad_flt_partial, "malformed_fleet_state"),
+                (2, good_desired, bad_flt_partial, "malformed_fleet_state"),
+                (3, good_desired, bad_flt_partial, "malformed_fleet_state"),
+                (1, bad_des_paused, good_fleet, "malformed_desired_state"),
+                (2, bad_des_paused, good_fleet, "malformed_desired_state"),
+                (3, bad_des_paused, good_fleet, "malformed_desired_state"),
+            ):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r11-ref-{fail_call}-{expected_reason}.receipt.json"
+                calls = {"n": 0}
+
+                def _prov(_fc: int = fail_call, _c: Dict[str, int] = calls, _d=f_des, _f=f_flt):
+                    _c["n"] += 1
+                    if _c["n"] == _fc:
+                        return {"desired_state": _d, "fleet_state": _f, "retirement_proof": good_proof}
+                    return {"desired_state": good_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=good_desired,
+                    fleet_state=good_fleet,
+                    retirement_proof=good_proof,
+                    protection_state_provider=_prov,
+                )
+                self.assertEqual(res["status"], "blocked", f"{fail_call}/{expected_reason}")
+                self.assertIn(expected_reason, res["blocking_reasons"], f"{fail_call}/{expected_reason}")
+                self.assertEqual(temp.read_bytes(), orig_temp, f"{fail_call}/{expected_reason}")
+                if fail_call in (1, 2):
+                    self.assertEqual(target.read_bytes(), orig_target, f"{fail_call}/{expected_reason}")
+                    self.assertFalse(rp.exists(), f"{fail_call}/{expected_reason}")
+                else:
+                    self.assertEqual(res.get("unlink_status"), "pending_unlink")
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    # Resume initial + refresh calls 1 and 2 blocked, preserving pending_unlink & temp.
+                    res_ri = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=f_des,
+                        fleet_state=f_flt,
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_ri["status"], "blocked")
+                    self.assertIn(expected_reason, res_ri["blocking_reasons"])
+                    self.assertTrue(temp.exists())
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    for r_call in (1, 2):
+                        rcalls = {"n": 0}
+
+                        def _rprov(_rc: int = r_call, _cnt: Dict[str, int] = rcalls, _d=f_des, _f=f_flt):
+                            _cnt["n"] += 1
+                            if _cnt["n"] == _rc:
+                                return {"desired_state": _d, "fleet_state": _f, "retirement_proof": good_proof}
+                            return {"desired_state": good_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                        res_rr = pfr.apply_paper_outbox_temp_reconciliation(
+                            temp,
+                            target,
+                            receipt_path=rp,
+                            operator_authorization="op-auth",
+                            now_ns=now_ns,
+                            desired_state=good_desired,
+                            fleet_state=good_fleet,
+                            retirement_proof=good_proof,
+                            protection_state_provider=_rprov,
+                        )
+                        self.assertEqual(res_rr["status"], "blocked", f"resume {r_call}/{expected_reason}")
+                        self.assertIn(expected_reason, res_rr["blocking_reasons"], f"resume {r_call}/{expected_reason}")
+                        self.assertTrue(temp.exists())
+                        self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    # Clean resume succeeds.
+                    res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=good_desired,
+                        fleet_state=good_fleet,
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_ok["status"], "reconciled")
+                    self.assertFalse(temp.exists())
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "unlinked")
+
 
 if __name__ == "__main__":
     import sys
