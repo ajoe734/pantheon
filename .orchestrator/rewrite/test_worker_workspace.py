@@ -2447,7 +2447,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_mutate):
             (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
         self.assertFalse(ok)
-        self.assertIn("owner_wip_changed_before_lease", error)
+        self.assertIn("owner_wip_changed_before_refresh", error)
         self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
 
     def test_out_of_scope_change_after_archive_is_refused(self) -> None:

@@ -53,7 +53,9 @@
     "A non-dumpable, non-git process whose cwd is inside the checkout but which holds no file open cannot be seen without privileges; it is treated as a bystander, as in the review index-lock path.",
     "A newly damaged archive is kept when the checkout also changed during the same admission, because it may be the only copy of what changed; the disposal sweep bounds it.",
     "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task.",
-    "A queue record whose status is not a string still raises in supervisor.py process_queue, before worker_workspace runs; supervisor.py is outside this task's artifacts."
+    "A queue record whose status is not a string still raises in supervisor.py process_queue, before worker_workspace runs; supervisor.py is outside this task's artifacts.",
+    "A writer starting between the pre-refresh recheck and the fast-forward itself is not detectable here.",
+    "An in-flight queue record that names no task blocks owner-WIP resume of every card until it ends."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -155,6 +157,21 @@
     "new_regressions": "4 tests in RecoveryCurrentbaseDeliveryTests through build_dispatch_plan, reserve_dispatch_plan and process_queue; over the reviewed implementation 19 cases fail and the controls pass",
     "validation": {
       "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 228 passed, 270 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_9": {
+    "reviewed_head": "3e10a0a46302",
+    "fixes": [
+      "Branch, HEAD, processes, git state and WIP are rechecked after archiving and before any fast-forward or context write; the last check before the lease stays.",
+      "A queue record naming no task refuses unless completed, failed, or queued/pending without an unreleased run; task names in intent metadata and embedded task count.",
+      "Run identities must be strings. A release counts only as a zoned timestamp not before the acquisition.",
+      "A recorded PID that cannot be judged counts as alive, so the checkout is left alone."
+    ],
+    "new_regressions": "4 tests in RecoveryCurrentbaseDeliveryTests through build_dispatch_plan, reserve_dispatch_plan and process_queue; over the reviewed implementation 17 cases fail",
+    "validation": {
+      "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 232 passed, 298 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
       "not_rerun": "shared_quota and dev_plan"
     }
