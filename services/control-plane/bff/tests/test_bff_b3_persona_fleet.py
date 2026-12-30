@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -1652,21 +1653,6 @@ def test_runtime_binding_selector_helpers_and_health_items_prefer_active_latest(
         == "rb-retired-new"
     )
 
-    indexed = personas_service._index_preferred_runtime_bindings_by_pool(
-        [
-            retired_old,
-            active_older,
-            active_newer,
-            retired_for_paused_pool,
-            paused_binding,
-            retired_earlier,
-            retired_new,
-        ]
-    )
-    assert indexed["pool-selector"]["id"] == "rb-active-newer"
-    assert indexed["pool-paused"]["id"] == "rb-paused"
-    assert indexed["pool-only-retired"]["id"] == "rb-retired-new"
-
     with tempfile.TemporaryDirectory() as td:
         client = _fresh_client(td)
         store = client.app.state.store
@@ -1967,7 +1953,7 @@ def test_persona_fleet_shared_pool_isolates_retired_owner_from_other_persona_tel
 
         row_a = rows["persona-retired-a"]
         assert row_a["runtime_binding_id"] == "rb-A-retired"
-        assert row_a["runtime_id"] == "rt-A-retired"
+        assert row_a["runtime_id"] is None
         assert row_a["health"] != "critical"
         reasons_a = set(row_a["runtime_health"].get("reasons") or [])
         assert "drawdown_threshold" not in reasons_a
@@ -2504,8 +2490,8 @@ def test_persona_fleet_pool_scoping_pre_dedup_unresolved_cb_and_missing_pool_fal
         assert rows["persona-unresolved-cb"]["runtime_binding_id"] == "rb-unres-A"
         assert rows["persona-unresolved-cb"]["runtime_id"] == "rt-unres-A"
         assert rows["persona-pool-a-retired-only"]["runtime_binding_id"] == "rb-A-only-retired"
-        assert rows["persona-pool-a-retired-only"]["runtime_id"] == "rt-A-only-retired"
-        assert health_items["persona-pool-a-retired-only"]["runtime_id"] == "rt-A-only-retired"
+        assert rows["persona-pool-a-retired-only"]["runtime_id"] is None
+        assert health_items["persona-pool-a-retired-only"]["runtime_id"] is None
         assert rows["persona-no-pool"]["runtime_binding_id"] == "rb-no-pool-active"
         assert rows["persona-no-pool"]["runtime_id"] == "rt-no-pool-active"
         assert health_items["persona-no-pool"]["runtime_id"] == "rt-no-pool-active"
@@ -2535,33 +2521,25 @@ def test_runtime_candidate_dedup_key_preserves_and_namespaces_binding_identities
     assert dedup_key({"runtime_binding_id": "rb-dup"}) == ("binding_id", "rb-dup")
     assert dedup_key({}) is None
 
-    selected = personas_service._select_persona_candidate_runtime_bindings(
-        persona_id="persona-dup",
-        pool_id="pool-dup",
-        p_binding_keys=set(),
-        runtimes_by_owner={
-            "persona-dup": [
-                {
-                    "runtime_binding_id": "rb-dup",
-                    "persona_id": "persona-dup",
-                    "capital_pool_id": "pool-dup",
-                    "status": "retired",
-                    "state": "retired",
-                    "effective_at": "2026-12-01T00:00:00Z",
-                },
-                {
-                    "binding_id": "rb-dup",
-                    "persona_id": "persona-dup",
-                    "capital_pool_id": "pool-dup",
-                    "status": "active",
-                    "state": "active",
-                    "effective_at": "2026-12-29T00:00:00Z",
-                },
-            ]
+    selected = personas_service._dedup_persona_candidate_runtime_bindings(
+        [
+        {
+            "runtime_binding_id": "rb-dup",
+            "persona_id": "persona-dup",
+            "capital_pool_id": "pool-dup",
+            "status": "retired",
+            "state": "retired",
+            "effective_at": "2026-12-01T00:00:00Z",
         },
-        runtimes_by_unresolved_cb={},
-        unowned_runtimes_by_pool={},
-        pool_claimants={"pool-dup": {"persona-dup"}},
+        {
+            "binding_id": "rb-dup",
+            "persona_id": "persona-dup",
+            "capital_pool_id": "pool-dup",
+            "status": "active",
+            "state": "active",
+            "effective_at": "2026-12-29T00:00:00Z",
+        },
+        ]
     )
     assert len(selected) == 1
     assert selected[0]["status"] == "active"
@@ -4060,3 +4038,192 @@ def test_persona_health_rejects_retired_runtime_id_persona_match_and_preserves_m
     assert rows[pid]["has_trading_telemetry"] is True
     assert rows[pid]["performance_summary"]["pnl"] == 250.0
     assert health[pid]["has_trading_telemetry"] is True
+
+
+_MATRIX_IDENTITY_FIELDS = ("runtime_id", "id", "runtime_binding_id", "binding_id")
+_MATRIX_SUMMARY_TAGS = ("persona", "binding", "runtime", "conflicting_pool", "untagged")
+_MATRIX_RETIRED_PNL = -500.0
+_MATRIX_RETIRED_DRAWDOWN = 0.25
+
+
+def _matrix_runtime_record(
+    identity_field: str, identity: str, *, state: str, day: str, runtime_id: str | None
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        identity_field: identity,
+        "persona_id": "persona-matrix",
+        "capital_pool_id": "pool-matrix",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "deployment_mode": "paper",
+        "status": state,
+        "state": state,
+        "effective_at": f"2026-12-{day}T00:00:00Z",
+    }
+    if runtime_id is not None:
+        record["runtime_id"] = runtime_id
+    return record
+
+
+def _matrix_entry_points(
+    td: str,
+    *,
+    records: list[dict[str, Any]],
+    summary: dict[str, Any],
+    league_runtime_id: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    client = _fresh_client(td)
+    store = client.app.state.store
+    personas_service._persona_fleet_shared_cache_clear()
+    _seed_shared_pool_persona(
+        store,
+        persona_id="persona-matrix",
+        name="Matrix",
+        pool_id="pool-matrix",
+        capital_binding_id="cb-matrix",
+    )
+    existing = dict(store.data.get("runtime_bindings") or {})
+    store.data["runtime_bindings"] = {
+        **{f"matrix-{index}": record for index, record in enumerate(records)},
+        **existing,
+    }
+    _seed_telemetry_summary(store, summary.get("runtime_id") or "matrix-summary", summary)
+    if league_runtime_id is not None:
+        store.data["persona_league"] = [
+            {
+                "persona_id": "persona-matrix",
+                "runtime_id": league_runtime_id,
+                "capital_pool_id": "pool-matrix",
+                "metrics": {
+                    "pnl": _MATRIX_RETIRED_PNL,
+                    "max_drawdown": _MATRIX_RETIRED_DRAWDOWN,
+                },
+            }
+        ]
+    response = client.get(
+        "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=50",
+        headers=OPERATOR_HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    fleet = {item["persona_id"]: item for item in response.json()["data"]["items"]}
+    personas_service._persona_fleet_shared_cache_clear()
+    token = personas_service._current_persona_service.set(client.app.state.service)
+    try:
+        health = {
+            item["persona_id"]: item
+            for item in personas_service._build_persona_health_items_impl("2026-12-29T12:00:00Z")
+        }
+    finally:
+        personas_service._current_persona_service.reset(token)
+    return fleet["persona-matrix"], health["persona-matrix"]
+
+
+@pytest.mark.parametrize("retired_first", (True, False))
+@pytest.mark.parametrize("same_runtime_id", (False, True))
+@pytest.mark.parametrize("summary_tag", _MATRIX_SUMMARY_TAGS)
+@pytest.mark.parametrize("with_league", (False, True))
+@pytest.mark.parametrize("identity_field", _MATRIX_IDENTITY_FIELDS)
+def test_persona_fleet_and_health_share_one_runtime_decision(
+    identity_field: str,
+    with_league: bool,
+    summary_tag: str,
+    same_runtime_id: bool,
+    retired_first: bool,
+) -> None:
+    """A retired binding never supplies the runtime ID or performance, and both
+    entry points make the same decision whatever identity field names the
+    active binding."""
+    if identity_field in ("runtime_id", "id"):
+        new_runtime = "rt-old" if same_runtime_id else "rt-new"
+        active = _matrix_runtime_record(
+            identity_field, new_runtime, state="active", day="29", runtime_id=None
+        )
+    else:
+        new_runtime = "rt-old" if same_runtime_id else None
+        active = _matrix_runtime_record(
+            identity_field, "rb-new", state="active", day="29", runtime_id=new_runtime
+        )
+    retired = _matrix_runtime_record(
+        "runtime_binding_id", "rb-old", state="retired", day="01", runtime_id="rt-old"
+    )
+    # The sole summary is the retired runtime's unless the IDs coincide and it
+    # is meant to describe the live runtime.
+    summary: dict[str, Any] = {
+        "runtime_id": "rt-old",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-29T10:00:00Z",
+        "pnl": _MATRIX_RETIRED_PNL,
+        "max_drawdown": _MATRIX_RETIRED_DRAWDOWN,
+    }
+    summary.update(
+        {
+            "persona": {"persona_id": "persona-matrix"},
+            "binding": {"runtime_binding_id": "rb-old"},
+            "runtime": {},
+            "conflicting_pool": {"capital_pool_id": "pool-other"},
+            "untagged": {},
+        }[summary_tag]
+    )
+    if summary_tag == "runtime":
+        summary["execution_runtime_id"] = "rt-old"
+    records = [retired, active] if retired_first else [active, retired]
+
+    with tempfile.TemporaryDirectory() as td:
+        fleet, health = _matrix_entry_points(
+            td,
+            records=records,
+            summary=summary,
+            league_runtime_id="rt-old" if with_league else None,
+        )
+
+    # Untagged telemetry keyed by a runtime ID the live binding also carries is
+    # legitimate legacy telemetry; anything naming the retired binding or a
+    # foreign pool is not.
+    owns_summary = same_runtime_id and summary_tag in ("persona", "runtime", "untagged")
+    assert fleet["runtime_id"] == new_runtime
+    assert health["runtime_id"] == new_runtime
+    assert fleet["runtime_binding"]["state"] == "active"
+    assert health["has_trading_telemetry"] is owns_summary
+    assert fleet["has_trading_telemetry"] is owns_summary
+    # A league row naming the live runtime ID is that runtime's own data; only
+    # a row left naming a retired ID must lose its performance.
+    if not owns_summary and not (with_league and same_runtime_id):
+        for row in (fleet, health):
+            rendered = json.dumps(row, sort_keys=True)
+            assert str(_MATRIX_RETIRED_PNL) not in rendered
+            assert str(_MATRIX_RETIRED_DRAWDOWN) not in rendered
+            if not same_runtime_id:
+                assert "rt-old" not in rendered
+
+
+@pytest.mark.parametrize("with_league", (False, True))
+def test_persona_fleet_and_health_return_null_runtime_for_retired_only_binding(
+    with_league: bool,
+) -> None:
+    retired = _matrix_runtime_record(
+        "runtime_binding_id", "rb-old", state="retired", day="01", runtime_id="rt-old"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        fleet, health = _matrix_entry_points(
+            td,
+            records=[retired],
+            summary={
+                "runtime_id": "rt-old",
+                "persona_id": "persona-matrix",
+                "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+                "deployment_stage": "paper",
+                "collected_at": "2026-12-29T10:00:00Z",
+                "pnl": _MATRIX_RETIRED_PNL,
+                "max_drawdown": _MATRIX_RETIRED_DRAWDOWN,
+            },
+            league_runtime_id="rt-old" if with_league else None,
+        )
+    assert fleet["runtime_id"] is None
+    assert health["runtime_id"] is None
+    assert health["has_trading_telemetry"] is False
+    for row in (fleet, health):
+        rendered = json.dumps(row, sort_keys=True)
+        assert "rt-old" not in rendered
+        assert str(_MATRIX_RETIRED_PNL) not in rendered
+        assert str(_MATRIX_RETIRED_DRAWDOWN) not in rendered

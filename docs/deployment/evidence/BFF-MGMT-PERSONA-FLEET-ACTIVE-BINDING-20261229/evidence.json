@@ -1,55 +1,55 @@
 {
   "task_id": "BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229",
-  "owner": "Antigravity2",
+  "owner": "Claude2",
   "reviewer": "Codex2",
   "phase": "RC2-Management-Truth-Consistency",
   "functional_evidence_only": true,
   "base_commit": "6c8ce73c9786c6661b3680b70c0284235f563919",
-  "hosted": "No hosted checks run by worker. Exact-version hosted verification remains with coordinator/acceptance stage after merge and deploy.",
-  "root_cause": "Three runtime binding selection paths could select an older retired/terminal binding instead of a newer active binding for the same capital_pool_id or runtime_id, initial fixes leaked bindings across shared-pool owners or foreign pools, candidate deduplication dropped active runtime bindings identified solely by runtime_binding_id or binding_id (both accepted by RuntimePort.list_runtime_bindings in ports/persona_capital_runtime.py:824-846), and on same-runtime_id rollover (rb-old retired Dec 1..10 before rb-new active Dec 29) both _persona_fleet_slim_list_payload and _build_persona_health_items_impl still indexed/joined telemetry summaries by runtime_id alone after deduplication lost the retired binding identity, allowing rb-old telemetry (e.g., pnl=-500, drawdown=0.25) to degrade or criticalize the active rb-new row; additionally, _persona_fleet_telemetry_binding_ids initially missed nested summary.binding_id / summary.runtime_binding_id (recognized by PM12 at pm12/service.py:2876-2879) as well as summary.metadata/summary.params, and _persona_fleet_telemetry_eligible_for_binding returned True early whenever runtime binding tags were absent, allowing telemetry tagged only by a revoked/retired/foreign capital binding (persona_capital_binding_id / capital_binding_id) or another persona (persona_id / personaId) to leak onto an active runtime sharing the same runtime_id (both single-persona rollover cb-old->cb-new and shared-pool two-persona handovers), and previously gated binding mismatch checks on has_non_retired_runtime (allowing retired-only persona-old to absorb active persona-new telemetry when capital binding ownership was absent). AC2 reopen on ac8239b093 further reproduced two gaps when binding tags are absent: (a) cross-pool same-runtime_id rollover (rb-old on pool-old retired before rb-new on pool-new active) accepted Dec 9 summaries carrying explicit capital_pool_id/pool_id=pool-old (top-level or nested summary.capital_pool_id) in both list and get_telemetry_summary fallback paths, and (b) in _build_persona_health_items_impl, same-pool distinct rt-old retired -> rt-new active accepted old summaries tagged persona_id + rt-old via the persona_id match branch, reporting has_trading_telemetry=true despite fleet false. Fixes: (1) _runtime_for_pool uses _select_preferred_runtime_binding; (2) _build_persona_health_items_impl ranks/scopes runtime bindings, excludes runtime_binding_id from incident runtime_ids, guards None runtime_id, rejects conflicting pool/capital-binding/persona/retired-binding tags, and prevents persona_id matching from overriding a known retired runtime ID while preserving legitimate multiple active runtimes; (3) _persona_fleet_slim_list_payload uses namespaced candidate dedup, retains multiple summaries per runtime_id, and applies the same binding, capital-binding, persona, pool-tag, and retired-runtime-ID filtering on both list and get_telemetry_summary fallback paths while preserving valid active and genuinely untagged legacy summaries.",
+  "hosted": "Not run. ACCEPTANCE_BFF_URL and viewer credentials are unset in the worker, and hosted dev does not run this head. The live cross-page probe remains for the coordinator/acceptance stage after merge and deploy.",
+  "root_cause": "Runtime binding selection took the first binding per capital pool, including retired ones. Point fixes then left separate fallback paths in fleet and health: at 8d1732e01d an active binding identified only by runtime_binding_id/binding_id let a legacy league row and its telemetry supply the retired rt-old runtime ID, PnL and drawdown.",
   "changes": [
     {
       "path": "services/control-plane/bff/personas/service.py",
-      "summary": "Added shared lifecycle/recency selector helpers (_persona_fleet_runtime_is_retired_or_terminal, _persona_fleet_runtime_binding_rank, _select_preferred_runtime_binding, _index_preferred_runtime_bindings_by_pool), ownership-and-pool resolution helpers (_persona_fleet_capital_binding_owners, _persona_fleet_capital_binding_pools, _persona_fleet_runtime_pool_id, _persona_fleet_runtime_explicit_owner, _index_runtime_bindings_by_owner_and_pool, _persona_fleet_binding_keys, _persona_fleet_pool_claimants, _persona_fleet_pool_scoped_runtime_candidates, _dedup_persona_candidate_runtime_bindings, _select_persona_candidate_runtime_bindings), namespaced candidate dedup helper (_persona_fleet_runtime_candidate_dedup_key), and telemetry filtering helpers (_persona_fleet_runtime_binding_ids, _persona_fleet_runtime_capital_binding_ids, _persona_fleet_capital_binding_ids, _persona_fleet_capital_binding_is_retired_or_revoked, _persona_fleet_active_persona_capital_binding_ids, _persona_fleet_tag_scalar, _persona_fleet_telemetry_tag_values, _persona_fleet_telemetry_binding_ids, _persona_fleet_telemetry_capital_binding_ids, _persona_fleet_telemetry_persona_ids, _persona_fleet_telemetry_pool_ids, _persona_fleet_telemetry_runtime_ids, _persona_fleet_retired_runtime_ids, _persona_fleet_telemetry_eligible_for_binding, _select_persona_fleet_telemetry_summary). Extracted binding_id/runtime_binding_id, persona_capital_binding_id/capital_binding_id, persona_id/personaId, capital_pool_id/pool_id, and runtime_id/execution_runtime_id (with camelCase and nested summary/metadata/params/summary.metadata/summary.params variants, never mapping summary id to runtime_id). Checked persona, runtime binding, capital binding (incl. pool consistency via cb_pool_by_id), capital pool, and known retired runtime ID dimensions independently without returning True early when runtime binding tags are missing, using retired_only_runtime_ids_all unioned with row/owned retired runtime IDs minus persona active runtime IDs so same-runtime handovers and multi-active runtimes are preserved. Ranked matching runtime binding > capital binding > pool tag > untagged legacy. Wired both _persona_fleet_slim_list_payload (list + get_telemetry_summary fallback, keeping telemetry_cache intact for _pm12_quarterly_items_shared) and _build_persona_health_items_impl (preventing persona_id match or stale runtime_id_key from overriding a known retired runtime ID while matching all effective_runtime_ids for multi-active personas). _runtime_for_pool uses _select_preferred_runtime_binding."
+      "summary": "One resolver (_resolve_persona_fleet_runtime) returns the selected binding, valid and retired runtime ID sets, binding IDs, pool and the sanitized league row for both fleet and health. One function (_attribute_persona_fleet_telemetry) decides telemetry ownership. With binding records the runtime ID comes only from the selected non-retired binding, otherwise null. A league row naming a retired runtime loses its ID and metrics. Removed the duplicated per-entry filtering, unused runtime indexes and unused selector helpers."
     },
     {
       "path": "scripts/probe_management_cross_page_invariants.py",
-      "summary": "Added RETIRED_RUNTIME_STATES and fleet_runtime_bindings invariant in CHECKS asserting no active cockpit trading persona has runtime_binding.state == retired in persona-fleet (case-insensitive), while tolerating fixtures that omit runtime_binding or runtime_status."
+      "summary": "fleet_runtime_bindings invariant rejects a retired runtime_binding.state for an active cockpit trading persona. Unchanged in this round."
     },
     {
       "path": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
-      "summary": "Added regression tests covering (a) same-runtime_id lineage and pool-only distinct-runtime_id retired/degraded bindings preceding newer active/healthy bindings on GET /bff/management/persona-fleet, (b) selector helpers, _runtime_for_pool, and _build_persona_health_items_impl ranking/tie-breaking/fallback semantics, (c) cross-page probe rejection of retired fleet runtime_binding for active cockpit trading personas, (d) shared-pool active binding ownership isolation in both fleet and health items, (e) shared-pool retired-A isolation from B-only critical telemetry (pnl=-500, drawdown=0.25), (f) shared-pool ambiguous unowned binding + unresolved foreign persona_capital_binding_id exclusion while preserving solo-pool unambiguous fallback, (g) multi-pool single-persona agreement without cross-pool telemetry leakage, (h) pre-dedup same-runtime_id cross-pool collision, unresolved-CB foreign-pool exclusion, retired-only pool-A non-crossing into active pool-B, and missing-pool fallbacks, (i) RuntimePort.list_runtime_bindings + route/health/dedup regressions for both runtime_binding_id-only and binding_id-only active bindings, (j) AC2 same-runtime_id rollover telemetry exclusion via _fresh_client + DomainTelemetryPort (incl. nested summary.* binding tags and get_telemetry_summary fallback), (k) AC2 capital-binding and persona telemetry filtering when binding_id/runtime_binding_id are absent (single-persona cb-old->cb-new and shared-pool two-persona rt-shared handovers), (l) AC2 cross-pool same-runtime_id rollover pool-tag rejection (top-level capital_pool_id, nested summary.capital_pool_id, pool_id, and conflicting top-level/nested tags for pnl=-500 and drawdown=0.25 on both list and fallback paths, retaining active pool-new critical, paired orders, and untagged legacy summaries), and (m) AC2 health retired runtime_id rejection against persona_id matching (rt-old retired -> rt-new active, top-level and nested summary.runtime_id) plus legitimate multiple active runtimes preservation (rt-active-1 + rt-active-2 alongside retired rt-old)."
+      "summary": "Added a 160-case matrix (identity field x league row x summary tag x same/different runtime ID x input order) asserting both entry points, plus a retired-only case with and without a league row. Updated assertions that expected a retired runtime ID to null, and two tests that called removed helpers."
     },
     {
       "path": "docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json",
-      "summary": "Task evidence manifest recording root cause, binding-only dedup, same-runtime rollover retired-predecessor telemetry exclusion (incl. nested summary.* binding tags, capital-binding/persona filtering, conflicting pool-tag rejection, and retired runtime_id rejection against persona_id match in health), deterministic verification results, both residual base findings, and zero new persistent writers."
+      "summary": "This manifest."
     }
   ],
   "verification": {
-    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py inheriting $PANTHEON_DEPENDENCY_PYTHON (/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3, Python 3.12.3). Verified with pool-tag and retired-runtime-ID telemetry filtering fixes applied on base origin/dev 6c8ce73c9786c6661b3680b70c0284235f563919.",
+    "environment": "Checkout-scoped .venv-pantheon, base origin/dev 6c8ce73c9786c6661b3680b70c0284235f563919, head of this commit.",
     "commands": [
       {
-        "command": "git diff --check && python3 -m py_compile services/control-plane/bff/personas/service.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py scripts/probe_management_cross_page_invariants.py && python3 -m json.tool docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json >/dev/null && python3 scripts/git/diff_budget.py --base origin/dev",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py -p no:cacheprovider",
         "exit_code": 0,
-        "result": "py_compile OK; no whitespace errors; JSON valid; diff_budget exited 0 (re-checked after commit before push)"
+        "result": "329 passed"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page -p no:cacheprovider",
         "exit_code": 0,
-        "result": "159 passed, 3 warnings in 86.99s (0:01:26)"
+        "result": "9 passed, 518 deselected"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page",
-        "exit_code": 0,
-        "result": "9 passed, 518 deselected in 3.84s"
+        "command": "new matrix and retired-only tests replayed against service.py at 8d1732e01d",
+        "exit_code": 1,
+        "result": "54 failed, 108 passed (expected: reproduces the defect)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py",
+        "command": "git diff --check; python3 scripts/git/diff_budget.py --base origin/dev",
         "exit_code": 0,
-        "result": "8 passed, 3 warnings in 41.60s"
+        "result": "no whitespace errors"
       }
     ],
-    "total_passed": 176,
+    "total_passed": 338,
     "total_failed": 0
   },
   "runtime_budget": {
@@ -61,12 +61,20 @@
   "manifest_sync_required": false,
   "residual_findings": [
     {
-      "location": "services/control-plane/bff/personas/service.py:13069-13077 (origin/dev 75bd04a87d: 12360-12368)",
-      "summary": "Pre-existing on base: raw_metadata.get(\"runtime_id\") precedes runtime.get(\"runtime_id\"), so a stale metadata.runtime_id=rt-old can pair an active rb-new with a retired rt-old. Out of scope for this task; track separately."
+      "location": "services/control-plane/bff/personas/service.py, _project_persona_fleet_cohort_row (origin/dev 75bd04a87d: 12360-12368)",
+      "summary": "Pre-existing on base: raw_metadata.get(\"runtime_id\") precedes runtime.get(\"runtime_id\"), so a stale metadata.runtime_id=rt-old can pair an active rb-new with a retired rt-old. Out of scope for this task; track separately.",
+      "status": "Base finding retained for history. With binding records the resolver now ignores metadata.runtime_id, so this no longer reproduces on this head; without records the declared ID is still used."
     },
     {
-      "location": "services/control-plane/bff/personas/service.py:12821-12840 (origin/dev 75bd04a87d: 12112-12131)",
-      "summary": "Pre-existing on base: _persona_fleet_runtime_binding_id checks capital binding fields before runtime_id/id, so it can return a capital binding ID for a runtime record identified only by id (observed cb-id instead of new-id). Out of scope for this task; track separately."
+      "location": "services/control-plane/bff/personas/service.py, _persona_fleet_runtime_binding_id (origin/dev 75bd04a87d: 12112-12131)",
+      "summary": "Pre-existing on base: _persona_fleet_runtime_binding_id checks capital binding fields before runtime_id/id, so it can return a capital binding ID for a runtime record identified only by id (observed cb-id instead of new-id). Out of scope for this task; track separately.",
+      "status": "Still open, out of scope."
     }
+  ],
+  "behavior_changes": [
+    "A persona whose only binding is retired keeps runtime_binding.state=retired but now reports runtime_id=null and no telemetry from it.",
+    "Health takes one summary per valid runtime ID (as fleet already did) and no longer counts a persona-tagged summary that names a runtime outside that set.",
+    "A persona with no binding records now has fleet attribute telemetry for its declared legacy runtime ID, matching health.",
+    "When a rebinding keeps the same runtime ID, a league row carrying only that ID and no retired binding tag is treated as the live runtime's data; it cannot be told apart from stale metrics."
   ]
 }
