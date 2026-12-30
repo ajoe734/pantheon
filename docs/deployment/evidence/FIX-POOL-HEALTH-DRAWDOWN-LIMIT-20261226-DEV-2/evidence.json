@@ -1,24 +1,31 @@
 {
-  "r59": {
-    "scope": "Codex2 review of #9452 @28660a0adc: the older projection kept sources that the named list skipped, so a lost or policy-stripped read was still marked history_complete.",
+  "r60": {
+    "scope": "Codex2 review of #9452 @7d39016e51: the three id-only receipts were one 'ref' source, dropped whenever the same id was already named, so a read of another kind proved the history complete.",
     "fixes": [
-      "Named sources now cover, for the current and held state: last_lifecycle_identity (id, time, kind, binding, digest of its stored risk_policy_facts), instrument_counterfactuals rows, and id-only receipts from recent_lifecycle_event_ids, _counted_fill_ids and _binding_switch.heartbeat_ids.",
-      "They are saved before the first overwrite by the existing note_unseen_reads path; no new writer."
+      "Each receipt keeps its list: recent_lifecycle needs a lifecycle event type, a trace id (same derivation as the projection) and no other binding; counted_fill needs paper_fill_simulated and no foreign paper_account; switch_heartbeat needs a heartbeat of the awaited binding.",
+      "A receipt is no longer dropped because another source names the same id. The stored lifecycle identity also requires its trace id.",
+      "runtime_summary._event_trace_identity is the one trace derivation used by the projection and the proof."
     ],
-    "trust_limit": "An id-only receipt proves only that the event is present, not its content. Policy content is checked where the older projection stored it; an event it kept nothing from is not detectable.",
+    "trust_limit": "A receipt proves only that the read is of a kind its list admits, not its content. Counted fills are carried across bindings, so their binding is not checked.",
     "verification": [
-      "new r59 tests against the 28660a0adc pool_risk_snapshot.py: 14 failed, 10 passed, exit 1; with this change: 24 passed",
-      "pytest -n 10 services/telemetry, control-plane/persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py, scripts/test_ci_runtime_suite_bounds.py: 2424 passed, 7 skipped, 320 subtests passed, exit 0"
+      "new and extended r59/r60 tests against the 7d39016e51 production files: 24 failed (first run) plus 4 failed switch heartbeat cases after their setup was corrected; all pass with this change",
+      "pytest -n 10 services/telemetry, control-plane/persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py, scripts/test_ci_runtime_suite_bounds.py: 2464 passed, 11 skipped, 319 subtests passed, 4 failed, exit 1. The failures were 3 tight-deadline suite-bound tests and 1 age_seconds off-by-one subtest",
+      "scripts/test_ci_runtime_suite_bounds.py and services/telemetry/test_runtime_summary_projection.py rerun without xdist: 158 passed, 60 subtests passed, exit 0"
     ],
     "runtime_budget": {
       "writers": "No new writer, table or schedule.",
       "trigger": "_pool_risk_older_writer_named_events is written once, at this writer's first contact with a paper summary.",
-      "hosted_count_and_bytes": "3 summaries. <=5000 entries plus one refusal marker, each <= about 370 B compact: worst about 1.85 MB per summary, 5.6 MB for three. r59 adds the lifecycle identity (1), counterfactual rows, and id-only receipts (recent lifecycle <=512, counted fills <=1000, switch heartbeats <=4), current and held, inside the same cap. Hosted entry counts are not measured.",
+      "hosted_count_and_bytes": "3 summaries. Each id-only receipt is now stored beside the other sources of the same id. The 5000 cap counts distinct reads, so receipts of an id already named add entries, not reads: at most 2516 such entries (recent lifecycle 512, counted fills 1000 current and 1000 held, switch heartbeats 4). <=7516 entries plus one refusal marker, each <= about 370 B compact: worst about 2.8 MB per summary, 8.4 MB for three. Hosted entry counts are not measured.",
       "growth_per_day": "0 B after the first write.",
-      "cap": "_MAX_NAMED_EVENTS=5000; past it the history stays unproven.",
+      "cap": "_MAX_NAMED_EVENTS=5000 distinct reads; past it the history stays unproven.",
       "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist.",
       "startup_read": "Named ids are fetched by the existing bounded by-name cursor (<=5000 ids, shared history byte budget). Past either bound, or for an id the database no longer holds, the history stays incomplete and the next startup retries."
     },
+    "manifest_sync_required": true
+  },
+  "r59": {
+    "note": "Kept verbatim under r59 in this blob (git cat-file -p <blob>); r60.runtime_budget replaces r59's.",
+    "blob": "3feba6bfaf7c080a1a605ef228c2ce85c950dcb7",
     "manifest_sync_required": true
   },
   "rounds_56_58": {
