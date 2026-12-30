@@ -2419,6 +2419,342 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(rc_rerun, 0)
             self.assertEqual(out_rerun["results"][0]["status"], "already_reconciled")
 
+    def test_pr9532_r5_finding1_17mb_binding_mismatch_in_http_and_file_proofs(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r5-f1"
+            temp, target, target_state, temp_state = self._build_binding_files(root, bid)
+
+            # Set binding_id and runtime_binding_id on ev2 and re-pad to exact #9517 sizes.
+            ev2_rec = temp_state["pending"][1]
+            ev2_rec["payload"]["binding_id"] = bid
+            ev2_rec["payload"]["runtime_binding_id"] = bid
+            raw_target = _pad_state_to_exact_bytes(target_state, HOSTED_TARGET_BYTES, record_index=0)
+            raw_temp = _pad_state_to_exact_bytes(temp_state, HOSTED_TEMP_BYTES, record_index=1)
+            target.write_bytes(raw_target)
+            temp.write_bytes(raw_temp)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            temp_state = json.loads(raw_temp.decode("utf-8"))
+            ev2_rec = temp_state["pending"][1]
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            # HTTP 200 returns same payload with binding_id & runtime_binding_id swapped to other-binding.
+            spoofed_ev2 = deepcopy(ev2_rec["payload"])
+            spoofed_ev2["binding_id"] = "other-binding"
+            spoofed_ev2["runtime_binding_id"] = "other-binding"
+            spoofed_ev2["status"] = "applied"
+            r_http = meta / "r5-f1-http.receipt.json"
+            with _MockTelemetryServer({ev2_rec["event_id"]: spoofed_ev2}) as srv:
+                rc_http, out_http = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(r_http),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--telemetry-url", srv.url,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc_http, 1)
+            self.assertEqual(out_http["status"], "blocked")
+            self.assertIn("telemetry_event_identity_mismatch", out_http["results"][0]["blocking_reasons"])
+            self.assertEqual(temp.read_bytes(), raw_temp)
+            self.assertEqual(target.read_bytes(), raw_target)
+            self.assertFalse(r_http.exists())
+
+            # Small sample --applied-events-file with other-binding also blocks and preserves both files.
+            small_temp, small_target, _st_tgt, st_tmp = self._build_binding_files(root, "rb-pr9532-r5-f1-sm")
+            sm_bid = "rb-pr9532-r5-f1-sm"
+            st_tmp["pending"][1]["payload"]["binding_id"] = sm_bid
+            st_tmp["pending"][1]["payload"]["runtime_binding_id"] = sm_bid
+            sm_raw_temp = json.dumps(st_tmp, sort_keys=True, allow_nan=False).encode("utf-8")
+            sm_raw_target = small_target.read_bytes()
+            small_temp.write_bytes(sm_raw_temp)
+            os.utime(small_temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            sm_des = self._write_json(
+                meta / "sm-desired.json",
+                {"bindings": [], "excluded": [{"binding_id": sm_bid, "status": "retired"}]},
+            )
+            sm_spoof = deepcopy(st_tmp["pending"][1]["payload"])
+            sm_spoof["binding_id"] = "other-binding"
+            sm_spoof["runtime_binding_id"] = "other-binding"
+            sm_spoof["status"] = "applied"
+            sm_proof_file = self._write_json(meta / "sm-proof.json", {"complete": True, "events": [sm_spoof]})
+            r_file = meta / "r5-f1-file.receipt.json"
+            rc_file, out_file = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(small_temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(r_file),
+                    "--desired-state-file", str(sm_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(sm_proof_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_file, 1)
+            self.assertEqual(out_file["status"], "blocked")
+            self.assertIn("telemetry_event_identity_mismatch", out_file["results"][0]["blocking_reasons"])
+            self.assertEqual(small_temp.read_bytes(), sm_raw_temp)
+            self.assertEqual(small_target.read_bytes(), sm_raw_target)
+            self.assertFalse(r_file.exists())
+
+            # Positive control: matching binding_id and runtime_binding_id succeeds.
+            good_ev = deepcopy(st_tmp["pending"][1]["payload"])
+            good_ev["status"] = "applied"
+            good_proof = self._write_json(meta / "sm-good.json", {"complete": True, "events": [good_ev]})
+            r_good = meta / "r5-f1-good.receipt.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(small_temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(r_good),
+                    "--desired-state-file", str(sm_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(good_proof),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertFalse(small_temp.exists())
+
+    def test_pr9532_r5_finding2_rejects_dual_protection_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r5-f2"
+            temp, target, _target_state, _temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_temp = temp.read_bytes()
+            raw_target = target.read_bytes()
+
+            retired_desired = self._write_json(
+                meta / "desired-retired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            empty_fleet = self._write_json(meta / "fleet-empty.json", {"workers": []})
+            paused_body = json.dumps(
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "paused"}]}
+            ).encode("utf-8")
+            running_body = json.dumps(
+                {"workers": [{"binding_id": bid, "status": "running"}]}
+            ).encode("utf-8")
+
+            routes = {
+                "/api/runtime-fleet/desired-state?stage=paper&include_excluded=true": paused_body,
+                "/api/fleet/state": running_body,
+            }
+            with _MockRawJsonServer(routes) as srv:
+                # Dual desired-state sources (retired file + paused URL): dry-run and apply reject rc=2.
+                for apply_flag in ([], ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(meta / "r-dual-d.json")]):
+                    rc, out = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--desired-state-file", str(retired_desired),
+                            "--runtime-manager-url", srv.url,
+                            "--fleet-state-file", str(empty_fleet),
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                            *apply_flag,
+                        ]
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out["status"], "error")
+                    self.assertIn("conflicting_protection_sources", out["blocking_reasons"])
+                    self.assertEqual(temp.read_bytes(), raw_temp)
+                    self.assertEqual(target.read_bytes(), raw_target)
+                self.assertFalse((meta / "r-dual-d.json").exists())
+
+                # Dual fleet-state sources (empty file + running URL): dry-run and apply reject rc=2.
+                for apply_flag in ([], ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(meta / "r-dual-f.json")]):
+                    rc, out = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--desired-state-file", str(retired_desired),
+                            "--fleet-state-file", str(empty_fleet),
+                            "--reconciler-url", srv.url,
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                            *apply_flag,
+                        ]
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out["status"], "error")
+                    self.assertIn("conflicting_protection_sources", out["blocking_reasons"])
+                    self.assertEqual(temp.read_bytes(), raw_temp)
+                    self.assertEqual(target.read_bytes(), raw_target)
+                self.assertFalse((meta / "r-dual-f.json").exists())
+
+                # Single URL controls still block properly.
+                rc_rm, out_rm = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(meta / "r-rm.json"),
+                        "--runtime-manager-url", srv.url,
+                        "--fleet-state-file", str(empty_fleet),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_rm, 1)
+                self.assertIn("protected_paused_binding", out_rm["results"][0]["blocking_reasons"])
+
+                rc_rec, out_rec = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(meta / "r-rec.json"),
+                        "--desired-state-file", str(retired_desired),
+                        "--reconciler-url", srv.url,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_rec, 1)
+                self.assertIn("protected_active_worker", out_rec["results"][0]["blocking_reasons"])
+
+                # Direct helper checks reject dual sources.
+                ns_d = cli._build_parser().parse_args(
+                    ["--desired-state-file", str(retired_desired), "--runtime-manager-url", srv.url]
+                )
+                self.assertIsNone(cli._load_desired_state(ns_d)[0])
+                self.assertIn("conflicting dual", cli._load_desired_state(ns_d)[1] or "")
+                ns_f = cli._build_parser().parse_args(
+                    ["--fleet-state-file", str(empty_fleet), "--reconciler-url", srv.url]
+                )
+                self.assertIsNone(cli._load_fleet_state(ns_f)[0])
+                self.assertIn("conflicting dual", cli._load_fleet_state(ns_f)[1] or "")
+
+    def test_pr9532_r5_finding3_cli_preserves_admitted_batches_when_all_applied(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        for mode in ("http", "file"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                root = Path(state_d)
+                meta = Path(meta_d)
+                bid = f"rb-pr9532-r5-f3-{mode}"
+                target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+                temp = root / f"{target.name}.deadbeef.tmp"
+
+                ev1 = _make_event(note="base-event")
+                ob_target = LifecycleTelemetryOutbox(target)
+                ob_target.admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+                target_state = json.loads(target.read_text(encoding="utf-8"))
+                orig_target = target.read_bytes()
+
+                temp.write_bytes(orig_target)
+                ev2 = _make_event(note="batch-fill-123", prior=target_state["pending"][0])
+                batch_item = {"payload": ev2[0], "journey_id": ev2[1], "checkpoint": ev2[2]}
+                LifecycleTelemetryOutbox(temp).admit_many([batch_item], batch_id="fill-123")
+                orig_temp = temp.read_bytes()
+                os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+
+                desired_file = self._write_json(
+                    meta / "desired.json",
+                    {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+                )
+                fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+                receipt_path = meta / "r5-f3.receipt.json"
+                ev2_proof = {**deepcopy(ev2[0]), "status": "applied"}
+
+                def _invoke(extra_args: List[str], *, apply: bool) -> tuple[int, Dict[str, Any]]:
+                    argv = [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                        *extra_args,
+                    ]
+                    if apply:
+                        argv.extend(["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(receipt_path)])
+                    return _run_cli(argv)
+
+                if mode == "http":
+                    with _MockTelemetryServer({ev2[0]["event_id"]: ev2_proof}) as srv:
+                        proof_args = ["--telemetry-url", srv.url]
+                        rc_dry, out_dry = _invoke(proof_args, apply=False)
+                        self.assertEqual(rc_dry, 0)
+                        self.assertEqual(out_dry["results"][0]["action"], "merge_and_unlink")
+                        self.assertEqual(out_dry["results"][0]["event_summary"]["merged_count"], 0)
+                        self.assertEqual(out_dry["results"][0]["event_summary"]["merged_admitted_batches"], ["fill-123"])
+                        self.assertEqual(target.read_bytes(), orig_target)
+                        self.assertEqual(temp.read_bytes(), orig_temp)
+
+                        # Protection flip before replace preserves both temp and target.
+                        orig_refresh = pfr._refresh_binding_protection
+                        calls = {"n": 0}
+
+                        def _flip_on_replace(*args: Any, **kwargs: Any):
+                            calls["n"] += 1
+                            if calls["n"] == 2:
+                                return (
+                                    False,
+                                    {"eligible": False, "status": "protected_paused_binding", "binding_id": bid},
+                                    "protected_paused_binding",
+                                    "paused",
+                                )
+                            return orig_refresh(*args, **kwargs)
+
+                        with patch.object(pfr, "_refresh_binding_protection", side_effect=_flip_on_replace):
+                            rc_blk, out_blk = _invoke(proof_args, apply=True)
+                        self.assertEqual(rc_blk, 1)
+                        self.assertIn("protected_paused_binding", out_blk["results"][0]["blocking_reasons"])
+                        self.assertEqual(temp.read_bytes(), orig_temp)
+                        self.assertEqual(target.read_bytes(), orig_target)
+                        self.assertFalse(receipt_path.exists())
+
+                        rc_ok, out_ok = _invoke(proof_args, apply=True)
+                        rc_rerun, out_rerun = _invoke(proof_args, apply=True)
+                else:
+                    proof_file = self._write_json(meta / "proof.json", {"complete": True, "events": [ev2_proof]})
+                    proof_args = ["--applied-events-file", str(proof_file)]
+                    rc_dry, out_dry = _invoke(proof_args, apply=False)
+                    self.assertEqual(rc_dry, 0)
+                    self.assertEqual(out_dry["results"][0]["action"], "merge_and_unlink")
+                    self.assertEqual(out_dry["results"][0]["event_summary"]["merged_admitted_batches"], ["fill-123"])
+                    rc_ok, out_ok = _invoke(proof_args, apply=True)
+                    rc_rerun, out_rerun = _invoke(proof_args, apply=True)
+
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(out_ok["status"], "reconciled")
+                self.assertEqual(out_ok["results"][0]["action"], "merge_and_unlink")
+                self.assertFalse(temp.exists())
+                updated_target = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIn("fill-123", updated_target.get("admitted_batches", []))
+                self.assertEqual(len(updated_target["pending"]), 1)
+
+                # Replaying identical admit_many on target MUST keep pending length at 1 (not 2).
+                replayed = LifecycleTelemetryOutbox(target)
+                replayed.admit_many([batch_item], batch_id="fill-123")
+                self.assertEqual(len(replayed.pending()), 1)
+
+                self.assertEqual(rc_rerun, 0)
+                self.assertEqual(out_rerun["results"][0]["status"], "already_reconciled")
+
 
 if __name__ == "__main__":
     unittest.main()

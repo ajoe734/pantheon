@@ -82,7 +82,14 @@ def _load_json_file(path: str) -> Any:
 
 
 def _load_desired_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
-    if args.desired_state_file:
+    if args.desired_state_file is not None and args.runtime_manager_url is not None:
+        return (
+            None,
+            "conflicting dual desired-state sources: specify only one of --desired-state-file or --runtime-manager-url",
+        )
+    if args.desired_state_file is not None:
+        if not args.desired_state_file.strip():
+            return (None, "--desired-state-file must be non-empty")
         try:
             data = _load_json_file(args.desired_state_file)
         except Exception as exc:  # noqa: BLE001
@@ -90,7 +97,9 @@ def _load_desired_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str,
         if not isinstance(data, Mapping):
             return (None, "--desired-state-file root must be a JSON object")
         return (data, None)
-    if args.runtime_manager_url:
+    if args.runtime_manager_url is not None:
+        if not args.runtime_manager_url.strip():
+            return (None, "--runtime-manager-url must be non-empty")
         try:
             token = _resolve_bearer_token(args.runtime_manager_token, args.runtime_manager_token_file)
         except Exception as exc:  # noqa: BLE001
@@ -106,7 +115,14 @@ def _load_desired_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str,
 
 
 def _load_fleet_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
-    if args.fleet_state_file:
+    if args.fleet_state_file is not None and args.reconciler_url is not None:
+        return (
+            None,
+            "conflicting dual fleet-state sources: specify only one of --fleet-state-file or --reconciler-url",
+        )
+    if args.fleet_state_file is not None:
+        if not args.fleet_state_file.strip():
+            return (None, "--fleet-state-file must be non-empty")
         try:
             data = _load_json_file(args.fleet_state_file)
         except Exception as exc:  # noqa: BLE001
@@ -114,7 +130,9 @@ def _load_fleet_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, A
         if not isinstance(data, Mapping):
             return (None, "--fleet-state-file root must be a JSON object")
         return (data, None)
-    if args.reconciler_url:
+    if args.reconciler_url is not None:
+        if not args.reconciler_url.strip():
+            return (None, "--reconciler-url must be non-empty")
         base = args.reconciler_url.rstrip("/")
         url = f"{base}/api/fleet/state"
         status, data, err = _http_get_json(url, timeout=args.http_timeout_seconds)
@@ -125,8 +143,10 @@ def _load_fleet_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, A
 
 
 def _load_retirement_proof(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
-    if not args.retirement_proof_file:
+    if args.retirement_proof_file is None:
         return (None, None)
+    if not args.retirement_proof_file.strip():
+        return (None, "--retirement-proof-file must be non-empty")
     try:
         data = _load_json_file(args.retirement_proof_file)
     except Exception as exc:  # noqa: BLE001
@@ -433,6 +453,31 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.desired_state_file is not None and args.runtime_manager_url is not None:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["conflicting_protection_sources"],
+                    "error": "--desired-state-file and --runtime-manager-url are mutually exclusive",
+                }
+            )
+        )
+        return 2
+    if args.fleet_state_file is not None and args.reconciler_url is not None:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["conflicting_protection_sources"],
+                    "error": "--fleet-state-file and --reconciler-url are mutually exclusive",
+                }
+            )
+        )
+        return 2
 
     if args.apply:
         if not args.operator_authorization or not args.operator_authorization.strip():

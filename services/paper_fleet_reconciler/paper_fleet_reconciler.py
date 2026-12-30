@@ -3617,6 +3617,31 @@ def _extract_snapshot_binding_id(
     return (bid, None)
 
 
+def _collect_binding_identity_entries(
+    obj: Any,
+    *,
+    source_label: str,
+    skip_top_key: Optional[str] = None,
+) -> List[tuple[str, str, Any]]:
+    found: List[tuple[str, str, Any]] = []
+    stack: List[tuple[str, Any, bool]] = [(source_label, obj, True)]
+    while stack:
+        path_label, node, is_root = stack.pop()
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if is_root and skip_top_key is not None and key == skip_top_key:
+                    continue
+                if key in ("binding_id", "runtime_binding_id"):
+                    found.append((f"{path_label}.{key}", key, value))
+                elif isinstance(value, (Mapping, list, tuple)):
+                    stack.append((f"{path_label}.{key}", value, False))
+        elif isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((f"{path_label}[{idx}]", item, False))
+    return found
+
+
 def _validate_outbox_payload_binding_identities(
     outbox_payload: Mapping[str, Any],
     *,
@@ -3625,27 +3650,19 @@ def _validate_outbox_payload_binding_identities(
     source_label: str,
 ) -> List[str]:
     mismatches: List[str] = []
-    stack: List[tuple[str, Any]] = [(source_label, outbox_payload)]
-    while stack:
-        path_label, node = stack.pop()
-        if isinstance(node, Mapping):
-            for key, value in node.items():
-                if key in ("binding_id", "runtime_binding_id"):
-                    if not isinstance(value, str) or not value.strip() or value != value.strip():
-                        mismatches.append(f"{path_label}.{key}: invalid binding identity {value!r}")
-                    elif _binding_state_filename(value) != state_filename or (
-                        expected_binding_id is not None and value != expected_binding_id
-                    ):
-                        mismatches.append(
-                            f"{path_label}.{key}: {value!r} does not match target binding "
-                            f"{expected_binding_id or state_filename!r}"
-                        )
-                elif isinstance(value, (Mapping, list, tuple)):
-                    stack.append((f"{path_label}.{key}", value))
-        elif isinstance(node, (list, tuple)):
-            for idx, item in enumerate(node):
-                if isinstance(item, (Mapping, list, tuple)):
-                    stack.append((f"{path_label}[{idx}]", item))
+    for path_label, _key, value in _collect_binding_identity_entries(
+        outbox_payload,
+        source_label=source_label,
+    ):
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
+            mismatches.append(f"{path_label}: invalid binding identity {value!r}")
+        elif _binding_state_filename(value) != state_filename or (
+            expected_binding_id is not None and value != expected_binding_id
+        ):
+            mismatches.append(
+                f"{path_label}: {value!r} does not match target binding "
+                f"{expected_binding_id or state_filename!r}"
+            )
     return mismatches
 
 
@@ -3896,12 +3913,22 @@ def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[st
         pref = entry["proof_ref"]
         if not isinstance(pref, str) or not pref.strip() or pref != pref.strip():
             return (False, f"proof entry has invalid proof_ref: {pref!r}")
+    seen_bids: Set[str] = set()
+    for path_label, _key, val in _collect_binding_identity_entries(entry, source_label="proof"):
+        if not isinstance(val, str) or not val.strip() or val != val.strip():
+            return (False, f"proof entry {path_label} has invalid binding identity: {val!r}")
+        seen_bids.add(val)
+    if len(seen_bids) > 1:
+        return (False, f"proof entry has contradictory binding identities: {sorted(seen_bids)!r}")
     return (True, None)
 
 
 def _verify_applied_event_result(
     temp_record: Mapping[str, Any],
     result: Any,
+    *,
+    expected_state_filename: Optional[str] = None,
+    expected_binding_id: Optional[str] = None,
 ) -> tuple[str, str, Optional[str]]:
     if not isinstance(result, Mapping):
         return ("error", "applied_event_checker returned non-mapping result", None)
@@ -3914,6 +3941,37 @@ def _verify_applied_event_result(
             return ("error", "contradictory not_found applied_event_checker result", None)
         if "event" in result and result["event"] is not None:
             return ("error", "contradictory not_found applied_event_checker result contains event", None)
+        nf_entries = _collect_binding_identity_entries(
+            result,
+            source_label="outer",
+            skip_top_key="event",
+        )
+        nf_bids: Set[str] = set()
+        for _path_label, _key, val in nf_entries:
+            if not isinstance(val, str) or not val.strip() or val != val.strip():
+                return (
+                    "error",
+                    "contradictory binding identity in not_found applied_event_checker result",
+                    None,
+                )
+            nf_bids.add(val)
+        if len(nf_bids) > 1:
+            return (
+                "error",
+                "contradictory binding identity in not_found applied_event_checker result",
+                None,
+            )
+        if nf_bids:
+            nf_bid = next(iter(nf_bids))
+            if (
+                expected_state_filename is not None
+                and _binding_state_filename(nf_bid) != expected_state_filename
+            ) or (expected_binding_id is not None and nf_bid != expected_binding_id):
+                return (
+                    "error",
+                    "contradictory binding identity in not_found applied_event_checker result",
+                    None,
+                )
         return ("not_found", "", None)
     if status not in _POSITIVE_APPLIED_PROOF_STATUSES:
         reason = str(result.get("reason") or result.get("error") or "telemetry_verification_error")
@@ -3938,6 +3996,65 @@ def _verify_applied_event_result(
     ok_proof, proof_err = validate_positive_applied_event_proof(event_obj)
     if not ok_proof:
         return ("error", proof_err or "invalid applied event proof", None)
+
+    event_entries = _collect_binding_identity_entries(event_obj, source_label="event")
+    outer_entries = (
+        _collect_binding_identity_entries(result, source_label="outer", skip_top_key="event")
+        if event_obj is not result
+        else []
+    )
+    for path_label, _key, val in (*outer_entries, *event_entries):
+        if not isinstance(val, str) or not val.strip() or val != val.strip():
+            return ("error", f"invalid binding identity at {path_label}: {val!r}", None)
+    outer_bids = {val for _, _, val in outer_entries}
+    event_bids = {val for _, _, val in event_entries}
+    if len(outer_bids) > 1:
+        return (
+            "mismatch",
+            f"contradictory outer binding identities in applied event proof: {sorted(outer_bids)!r}",
+            None,
+        )
+    if len(event_bids) > 1:
+        return (
+            "mismatch",
+            f"contradictory event binding identities in applied event proof: {sorted(event_bids)!r}",
+            None,
+        )
+    if outer_bids and event_bids and outer_bids != event_bids:
+        return (
+            "mismatch",
+            f"contradictory outer {sorted(outer_bids)!r} and event {sorted(event_bids)!r} binding identities in applied event proof",
+            None,
+        )
+    all_proof_bids = outer_bids | event_bids
+    if all_proof_bids:
+        proof_bid = next(iter(all_proof_bids))
+        if expected_state_filename is not None and _binding_state_filename(proof_bid) != expected_state_filename:
+            return (
+                "mismatch",
+                f"proof binding identity {proof_bid!r} does not match target binding {expected_binding_id or expected_state_filename!r}",
+                None,
+            )
+        if expected_binding_id is not None and proof_bid != expected_binding_id:
+            return (
+                "mismatch",
+                f"proof binding identity {proof_bid!r} does not match verified binding {expected_binding_id!r}",
+                None,
+            )
+        temp_bids = {
+            val
+            for _, _, val in _collect_binding_identity_entries(
+                temp_record["payload"],
+                source_label="temp",
+            )
+            if isinstance(val, str) and val.strip() and val == val.strip()
+        }
+        if temp_bids and proof_bid not in temp_bids:
+            return (
+                "mismatch",
+                f"proof binding identity {proof_bid!r} does not match pending record binding {sorted(temp_bids)!r}",
+                None,
+            )
 
     expected_eid = temp_record["event_id"]
     proof_eid = event_obj.get("event_id")
@@ -4151,6 +4268,7 @@ def _plan_paper_outbox_temp_reconciliation_internal(
             "already_in_target_event_ids": [],
             "already_applied_event_ids": [],
             "merged_event_ids": [],
+            "merged_admitted_batches": [],
             "proof_refs": {},
         },
     }
@@ -4241,19 +4359,22 @@ def _plan_paper_outbox_temp_reconciliation_internal(
     temp_payload = parsed_temp["payload"]
     target_payload = parsed_target["payload"]
     prot_state_filename = protection.get("state_filename")
-    if isinstance(prot_state_filename, str) and prot_state_filename:
-        prot_bid = protection.get("binding_id")
-        expected_bid = prot_bid if isinstance(prot_bid, str) and prot_bid else None
+    expected_state_filename = (
+        prot_state_filename if isinstance(prot_state_filename, str) and prot_state_filename else None
+    )
+    prot_bid = protection.get("binding_id")
+    expected_bid = prot_bid if isinstance(prot_bid, str) and prot_bid else None
+    if expected_state_filename is not None:
         binding_mismatches = [
             *_validate_outbox_payload_binding_identities(
                 temp_payload,
-                state_filename=prot_state_filename,
+                state_filename=expected_state_filename,
                 expected_binding_id=expected_bid,
                 source_label="temp",
             ),
             *_validate_outbox_payload_binding_identities(
                 target_payload,
-                state_filename=prot_state_filename,
+                state_filename=expected_state_filename,
                 expected_binding_id=expected_bid,
                 source_label="target",
             ),
@@ -4302,7 +4423,12 @@ def _plan_paper_outbox_temp_reconciliation_internal(
                     blocking_reasons.append("telemetry_verification_error")
                 details.setdefault("telemetry_errors", []).append(f"{eid}: {type(exc).__name__}: {exc}")
                 continue
-            outcome, info, _source = _verify_applied_event_result(trec, raw_check)
+            outcome, info, _source = _verify_applied_event_result(
+                trec,
+                raw_check,
+                expected_state_filename=expected_state_filename,
+                expected_binding_id=expected_bid,
+            )
             if outcome in ("already_applied_in_telemetry", "already_applied_by_proof"):
                 if outcome == "already_applied_in_telemetry":
                     event_summary["already_applied_in_telemetry_count"] += 1
@@ -4333,146 +4459,152 @@ def _plan_paper_outbox_temp_reconciliation_internal(
             continue
         events_to_merge.append(deepcopy(trec))
 
-    merged_text: Optional[str] = None
-    if events_to_merge:
-        target_pending_by_jid: Dict[str, List[Dict[str, Any]]] = {}
-        for rec in target_pending:
-            target_pending_by_jid.setdefault(rec["journey_id"], []).append(rec)
-        merge_by_jid: Dict[str, List[Dict[str, Any]]] = {}
-        for rec in events_to_merge:
-            merge_by_jid.setdefault(rec["journey_id"], []).append(rec)
+    raw_temp_batches = temp_payload.get("admitted_batches")
+    target_batches = list(target_payload.get("admitted_batches") or [])
+    target_batches_set = set(target_batches)
+    missing_temp_batches: List[str] = []
+    if isinstance(raw_temp_batches, list) and raw_temp_batches:
+        seen_missing: Set[str] = set()
+        for batch_id in raw_temp_batches:
+            if batch_id not in target_batches_set and batch_id not in seen_missing:
+                missing_temp_batches.append(batch_id)
+                seen_missing.add(batch_id)
 
+    merged_text: Optional[str] = None
+    if events_to_merge or missing_temp_batches:
         merged_state: Dict[str, Any] = deepcopy(target_payload)
         spliced_prefixes: Dict[str, List[Dict[str, Any]]] = {}
         appended_records: List[Dict[str, Any]] = []
         target_max_adm = max((r["admission_no"] for r in target_pending), default=0)
 
-        for jid, j_records in merge_by_jid.items():
-            j_records.sort(key=lambda r: (r["sequence_no"], r["admission_no"]))
-            t_chain = target_payload["chains"].get(jid)
-            if t_chain is None:
-                err = _check_contiguous_records(j_records)
-                if err is not None:
-                    blocking_reasons.append("unmergeable_historical_event")
-                    details.setdefault("merge_errors", []).append(err)
+        if events_to_merge:
+            target_pending_by_jid: Dict[str, List[Dict[str, Any]]] = {}
+            for rec in target_pending:
+                target_pending_by_jid.setdefault(rec["journey_id"], []).append(rec)
+            merge_by_jid: Dict[str, List[Dict[str, Any]]] = {}
+            for rec in events_to_merge:
+                merge_by_jid.setdefault(rec["journey_id"], []).append(rec)
+
+            for jid, j_records in merge_by_jid.items():
+                j_records.sort(key=lambda r: (r["sequence_no"], r["admission_no"]))
+                t_chain = target_payload["chains"].get(jid)
+                if t_chain is None:
+                    err = _check_contiguous_records(j_records)
+                    if err is not None:
+                        blocking_reasons.append("unmergeable_historical_event")
+                        details.setdefault("merge_errors", []).append(err)
+                        continue
+                    appended_records.extend(j_records)
+                    merged_state["chains"][jid] = _checkpoint_from_record(j_records[-1])
                     continue
-                appended_records.extend(j_records)
-                merged_state["chains"][jid] = _checkpoint_from_record(j_records[-1])
-                continue
 
-            prefix_records = [r for r in j_records if r["sequence_no"] <= t_chain["sequence_no"]]
-            suffix_records = [r for r in j_records if r["sequence_no"] > t_chain["sequence_no"]]
+                prefix_records = [r for r in j_records if r["sequence_no"] <= t_chain["sequence_no"]]
+                suffix_records = [r for r in j_records if r["sequence_no"] > t_chain["sequence_no"]]
 
-            if prefix_records:
-                fork_hit = any(
-                    r["sequence_no"] == t_chain["sequence_no"] and r["event_id"] != t_chain["event_id"]
-                    for r in prefix_records
-                )
-                if fork_hit:
-                    blocking_reasons.append("chain_divergence_conflict")
-                    details.setdefault("merge_errors", []).append(
-                        f"journey {jid} diverged at sequence_no {t_chain['sequence_no']}"
+                if prefix_records:
+                    fork_hit = any(
+                        r["sequence_no"] == t_chain["sequence_no"] and r["event_id"] != t_chain["event_id"]
+                        for r in prefix_records
                     )
-                    continue
-                err = _check_contiguous_records(prefix_records)
-                if err is not None:
-                    blocking_reasons.append("unmergeable_historical_event")
-                    details.setdefault("merge_errors", []).append(err)
-                    continue
-                t_j_pending = target_pending_by_jid.get(jid) or []
-                if t_j_pending:
-                    earliest = t_j_pending[0]
+                    if fork_hit:
+                        blocking_reasons.append("chain_divergence_conflict")
+                        details.setdefault("merge_errors", []).append(
+                            f"journey {jid} diverged at sequence_no {t_chain['sequence_no']}"
+                        )
+                        continue
+                    err = _check_contiguous_records(prefix_records)
+                    if err is not None:
+                        blocking_reasons.append("unmergeable_historical_event")
+                        details.setdefault("merge_errors", []).append(err)
+                        continue
+                    t_j_pending = target_pending_by_jid.get(jid) or []
+                    if t_j_pending:
+                        earliest = t_j_pending[0]
+                        if (
+                            prefix_records[-1]["sequence_no"] + 1 != earliest["sequence_no"]
+                            or earliest["payload"]["causal_parent_id"] != prefix_records[-1]["event_id"]
+                        ):
+                            blocking_reasons.append("unmergeable_historical_event")
+                            details.setdefault("merge_errors", []).append(
+                                f"historical prefix for journey {jid} does not attach cleanly to target pending sequence {earliest['sequence_no']}"
+                            )
+                            continue
+                    else:
+                        last_p = prefix_records[-1]
+                        if (
+                            last_p["sequence_no"] != t_chain["sequence_no"]
+                            or last_p["event_id"] != t_chain["event_id"]
+                            or not _json_exact_equal(
+                                last_p["payload"]["correlation_envelope"],
+                                t_chain["correlation_envelope"],
+                            )
+                        ):
+                            blocking_reasons.append("unmergeable_historical_event")
+                            details.setdefault("merge_errors", []).append(
+                                f"historical prefix for journey {jid} does not match target chain checkpoint"
+                            )
+                            continue
+                    spliced_prefixes[jid] = prefix_records
+
+                if suffix_records:
+                    err = _check_contiguous_records(suffix_records)
+                    if err is not None:
+                        blocking_reasons.append("unmergeable_historical_event")
+                        details.setdefault("merge_errors", []).append(err)
+                        continue
+                    first_s = suffix_records[0]
                     if (
-                        prefix_records[-1]["sequence_no"] + 1 != earliest["sequence_no"]
-                        or earliest["payload"]["causal_parent_id"] != prefix_records[-1]["event_id"]
+                        first_s["sequence_no"] != t_chain["sequence_no"] + 1
+                        or first_s["payload"]["causal_parent_id"] != t_chain["event_id"]
                     ):
                         blocking_reasons.append("unmergeable_historical_event")
                         details.setdefault("merge_errors", []).append(
-                            f"historical prefix for journey {jid} does not attach cleanly to target pending sequence {earliest['sequence_no']}"
+                            f"suffix for journey {jid} does not chain cleanly from target sequence {t_chain['sequence_no']}"
                         )
                         continue
-                else:
-                    last_p = prefix_records[-1]
-                    if (
-                        last_p["sequence_no"] != t_chain["sequence_no"]
-                        or last_p["event_id"] != t_chain["event_id"]
-                        or not _json_exact_equal(
-                            last_p["payload"]["correlation_envelope"],
-                            t_chain["correlation_envelope"],
-                        )
-                    ):
-                        blocking_reasons.append("unmergeable_historical_event")
-                        details.setdefault("merge_errors", []).append(
-                            f"historical prefix for journey {jid} does not match target chain checkpoint"
-                        )
-                        continue
-                spliced_prefixes[jid] = prefix_records
-
-            if suffix_records:
-                err = _check_contiguous_records(suffix_records)
-                if err is not None:
-                    blocking_reasons.append("unmergeable_historical_event")
-                    details.setdefault("merge_errors", []).append(err)
-                    continue
-                first_s = suffix_records[0]
-                if (
-                    first_s["sequence_no"] != t_chain["sequence_no"] + 1
-                    or first_s["payload"]["causal_parent_id"] != t_chain["event_id"]
-                ):
-                    blocking_reasons.append("unmergeable_historical_event")
-                    details.setdefault("merge_errors", []).append(
-                        f"suffix for journey {jid} does not chain cleanly from target sequence {t_chain['sequence_no']}"
-                    )
-                    continue
-                appended_records.extend(suffix_records)
-                merged_state["chains"][jid] = _checkpoint_from_record(suffix_records[-1])
+                    appended_records.extend(suffix_records)
+                    merged_state["chains"][jid] = _checkpoint_from_record(suffix_records[-1])
 
         if not blocking_reasons:
-            new_pending: List[Dict[str, Any]] = []
-            inserted_jids: Set[str] = set()
-            for rec in merged_state["pending"]:
-                jid = rec["journey_id"]
-                if jid in spliced_prefixes and jid not in inserted_jids:
-                    new_pending.extend(spliced_prefixes[jid])
-                    inserted_jids.add(jid)
-                new_pending.append(rec)
-            for jid, p_records in spliced_prefixes.items():
-                if jid not in inserted_jids:
-                    new_pending.extend(p_records)
-                    inserted_jids.add(jid)
-            appended_records.sort(key=lambda r: (r["admission_no"], r["journey_id"], r["sequence_no"]))
-            new_pending.extend(appended_records)
+            if events_to_merge:
+                new_pending: List[Dict[str, Any]] = []
+                inserted_jids: Set[str] = set()
+                for rec in merged_state["pending"]:
+                    jid = rec["journey_id"]
+                    if jid in spliced_prefixes and jid not in inserted_jids:
+                        new_pending.extend(spliced_prefixes[jid])
+                        inserted_jids.add(jid)
+                    new_pending.append(rec)
+                for jid, p_records in spliced_prefixes.items():
+                    if jid not in inserted_jids:
+                        new_pending.extend(p_records)
+                        inserted_jids.add(jid)
+                appended_records.sort(key=lambda r: (r["admission_no"], r["journey_id"], r["sequence_no"]))
+                new_pending.extend(appended_records)
 
-            if spliced_prefixes:
-                # Re-number cleanly while preserving exact causal/admission order.
-                for idx, rec in enumerate(new_pending, start=1):
-                    rec["admission_no"] = idx
-            else:
-                next_adm = max(int(target_payload["next_admission_no"]), target_max_adm + 1)
-                for rec in appended_records:
-                    if rec["admission_no"] < next_adm:
-                        rec["admission_no"] = next_adm
-                    next_adm = rec["admission_no"] + 1
-                new_pending.sort(key=lambda r: r["admission_no"])
+                if spliced_prefixes:
+                    # Re-number cleanly while preserving exact causal/admission order.
+                    for idx, rec in enumerate(new_pending, start=1):
+                        rec["admission_no"] = idx
+                else:
+                    next_adm = max(int(target_payload["next_admission_no"]), target_max_adm + 1)
+                    for rec in appended_records:
+                        if rec["admission_no"] < next_adm:
+                            rec["admission_no"] = next_adm
+                        next_adm = rec["admission_no"] + 1
+                    new_pending.sort(key=lambda r: r["admission_no"])
 
-            merged_state["pending"] = new_pending
-            max_assigned_adm = max((r["admission_no"] for r in new_pending), default=0)
+                merged_state["pending"] = new_pending
+
+            max_assigned_adm = max((r["admission_no"] for r in merged_state["pending"]), default=0)
             merged_state["next_admission_no"] = max(
                 int(target_payload["next_admission_no"]),
                 int(temp_payload["next_admission_no"]),
                 max_assigned_adm + 1,
             )
 
-            temp_batches = temp_payload.get("admitted_batches")
-            if isinstance(temp_batches, list) and temp_batches:
-                merged_batches = list(merged_state.get("admitted_batches") or [])
-                seen_batches = set(merged_batches)
-                for batch_id in temp_batches:
-                    if batch_id not in seen_batches:
-                        merged_batches.append(batch_id)
-                        seen_batches.add(batch_id)
-                if merged_batches:
-                    merged_state["admitted_batches"] = merged_batches
+            if missing_temp_batches:
+                merged_state["admitted_batches"] = [*target_batches, *missing_temp_batches]
 
             try:
                 LifecycleTelemetryOutbox._validate_state(merged_state)
@@ -4484,6 +4616,7 @@ def _plan_paper_outbox_temp_reconciliation_internal(
                 merged_bytes = merged_text.encode("utf-8")
                 event_summary["merged_count"] = len(events_to_merge)
                 event_summary["merged_event_ids"] = [r["event_id"] for r in events_to_merge]
+                event_summary["merged_admitted_batches"] = list(missing_temp_batches)
                 plan["target_after"] = {
                     "bytes": len(merged_bytes),
                     "sha256": hashlib.sha256(merged_bytes).hexdigest(),
@@ -5291,6 +5424,20 @@ def _validate_reconciliation_receipt(
     if set(proof_refs.keys()) != applied_ids:
         return (False, "receipt event_summary.proof_refs keys must match already_applied_event_ids")
 
+    merged_admitted_batches: List[str] = []
+    if "merged_admitted_batches" in summary:
+        raw_merged_batches = summary["merged_admitted_batches"]
+        if not isinstance(raw_merged_batches, list):
+            return (False, "receipt event_summary.merged_admitted_batches must be a list")
+        seen_mb: Set[str] = set()
+        for batch_id in raw_merged_batches:
+            if not isinstance(batch_id, str) or not batch_id:
+                return (False, "receipt event_summary.merged_admitted_batches contains invalid batch_id")
+            if batch_id in seen_mb:
+                return (False, f"receipt event_summary.merged_admitted_batches contains duplicate batch_id {batch_id!r}")
+            seen_mb.add(batch_id)
+            merged_admitted_batches.append(batch_id)
+
     accounted_temp = (
         summary["already_in_target_count"]
         + summary["already_applied_in_telemetry_count"]
@@ -5301,10 +5448,13 @@ def _validate_reconciliation_receipt(
         return (False, "receipt event_summary counts do not sum to temp_pending_count")
     if summary["target_pending_count"] + summary["merged_count"] != target_after["pending_count"]:
         return (False, "receipt event_summary target_pending_count + merged_count != target_after.pending_count")
-    if action == "merge_and_unlink" and summary["merged_count"] <= 0:
-        return (False, "receipt merge_and_unlink requires merged_count > 0")
-    if action != "merge_and_unlink" and summary["merged_count"] != 0:
-        return (False, f"receipt {action} requires merged_count == 0")
+    if action == "merge_and_unlink":
+        if summary["merged_count"] <= 0 and not merged_admitted_batches:
+            return (False, "receipt merge_and_unlink requires merged_count > 0 or merged_admitted_batches")
+        if summary["merged_count"] == 0 and target_before["sha256"] == target_after["sha256"]:
+            return (False, "receipt merge_and_unlink with merged_count == 0 must update target snapshot")
+    elif summary["merged_count"] != 0 or merged_admitted_batches:
+        return (False, f"receipt {action} requires merged_count == 0 and empty merged_admitted_batches")
     return (True, None)
 
 
@@ -5396,10 +5546,16 @@ def apply_paper_outbox_temp_reconciliation(
                 rec_summary["merged_event_ids"]
             )
             rec_applied_ids = set(rec_summary["already_applied_event_ids"])
-            if not expected_present_ids.issubset(target_after_ids) or (target_after_ids & rec_applied_ids):
+            rec_merged_batches = set(rec_summary.get("merged_admitted_batches") or [])
+            target_batches_after = set(parsed_target["payload"].get("admitted_batches") or [])
+            if (
+                not expected_present_ids.issubset(target_after_ids)
+                or (target_after_ids & rec_applied_ids)
+                or not rec_merged_batches.issubset(target_batches_after)
+            ):
                 return _blocked(
                     "idempotent_target_mismatch",
-                    "current target pending event_ids do not match receipt event accounting",
+                    "current target pending event_ids or admitted_batches do not match receipt accounting",
                 )
             if existing_receipt.get("unlink_status") == "pending_unlink":
                 if existing_receipt_sig is None or not existing_receipt_sha256:
@@ -5488,6 +5644,9 @@ def apply_paper_outbox_temp_reconciliation(
             or target_parsed_resume["sha256"] != rec_target_after["sha256"]
             or target_parsed_resume["bytes"] != rec_target_after["bytes"]
             or len(target_parsed_resume["payload"]["pending"]) != rec_target_after["pending_count"]
+            or not set(rec_summary.get("merged_admitted_batches") or []).issubset(
+                set(target_parsed_resume["payload"].get("admitted_batches") or [])
+            )
         ):
             return _blocked(
                 "resume_target_mismatch",
@@ -5535,10 +5694,14 @@ def apply_paper_outbox_temp_reconciliation(
                 receipt_path=str(receipt_path),
                 unlink_status="pending_unlink",
             )
-        if resume_plan["event_summary"]["merged_count"] != 0:
+        if (
+            resume_plan["event_summary"]["merged_count"] != 0
+            or bool(resume_plan["event_summary"].get("merged_admitted_batches"))
+            or _resume_merged is not None
+        ):
             return _blocked(
                 "resume_event_verification_failed",
-                "temp still contains unmerged pending events not present in target_after",
+                "temp still contains unmerged pending events or admitted_batches not present in target_after",
                 receipt_path=str(receipt_path),
                 unlink_status="pending_unlink",
             )
