@@ -1,0 +1,47 @@
+{
+  "task_id": "ALPHA-WORKER-CARD-CACHED-MIXED-READ-20261230",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "scope": "RC2, residual 1 of #9495. Local Python 3.12.3, isolated mixed_store fixture. No hosted operations.",
+  "reproduction": {
+    "base": "03c80b6fd911439e9c5fcb19dc90139884af1054",
+    "test_commit": "14365eb977 (same tests as pre-rebase 16e6333bce)",
+    "command": "timeout 180 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_gate_market_fundamentals.py -k mixed_readiness",
+    "exit": 1,
+    "expected_failures": 10,
+    "observed": "For both TAIEX close and P/E, EPS then two mixed checks produced one unlocked read with only the original probe. The fresh path held the lock but did not probe again after resolving the market. All six cached busy, high RSS and in-flight cases returned None."
+  },
+  "acceptance": [
+    "Under template lock contention, 1022 MiB RSS with a 1024 MiB limit, or an outstanding daily-bars read, both cached first reads returned the existing deferral reason. No companion read, change to the market payload or mixed_reads entry. Retry read once on the same resolved universe.",
+    "Fresh and EPS-first paths held MARKET_EVALUATION_LOCK at the first series read and sampled memory again. The fresh path also deferred when the second probe lacked headroom. Retry then loaded both distinct series with one universe resolution. EPS and repeated mixed checks remained available with the lock busy.",
+    "Corrupt index input retained the named coverage gap and cached BadGzipFile, released the lock and never re-read. Existing disclosure gaps, unverified inputs, PIT coverage and no-I/O tallies are covered by the mixed regressions."
+  ],
+  "runtime_budget": "No new or changed recurring job, emitter or persistent writer. Uses the existing per-admission in-memory market, mixed series cache, lock and memory guard.",
+  "manifest_sync_required": false,
+  "residual_findings": [],
+  "out_of_scope": "The previously recorded source availability and historical coverage items in #9495 are unchanged.",
+  "code_commit_sha": "7beb6060dc6c898b615ce99a55d0507202f50809",
+  "base_dev_sha": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "verification": "The full suites ran before rebase. git diff --exit-code ed1913d930 HEAD -- services/research confirmed identical research files after rebasing onto #9491. The post-rebase selection overlaps the 127 full-suite tests.",
+  "tests": [
+    {
+      "command": "timeout 180 python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_replication_controller.py --durations=5",
+      "exit": 0,
+      "passed": 64,
+      "seconds": 156.89
+    },
+    {
+      "command": "timeout 300 python -m pytest -q --disable-warnings --tb=short services/research/tests/test_gate_market_fundamentals.py --durations=5",
+      "exit": 0,
+      "passed": 63,
+      "seconds": 199.47
+    },
+    {
+      "command": "timeout 180 python -m pytest -q --disable-warnings --tb=short services/research/alpha_replication/test_replication_controller.py services/research/tests/test_gate_market_fundamentals.py -k 'mixed or card_readiness or market_lock or template_step_waits or refused_or_failed_dataset_load or reserve_is_template or excludes_template' --durations=5",
+      "exit": 0,
+      "passed": 36,
+      "seconds": 17.28,
+      "stage": "after rebase"
+    }
+  ]
+}
