@@ -511,8 +511,8 @@ def test_run_without_cut_adds_nothing_and_invalid_override_returns_one(probe, mo
 
 
 @pytest.mark.parametrize("override,cut", [
-    (None, "2026-12-23T01:52:36Z"),
-    ("  ", "2026-12-23T01:52:36Z"),
+    (None, "2026-12-30T21:34:31Z"),
+    ("  ", "2026-12-30T21:34:31Z"),
     ("2026-12-23T08:00:00+08:00", "2026-12-23T00:00:00Z"),
 ])
 def test_main_splits_at_the_proven_deploy_unless_overridden(probe, monkeypatch, capsys, override, cut):
@@ -553,21 +553,21 @@ def test_time_split_survives_stage_tail_and_exit_stays_cumulative(probe, monkeyp
 
 
 def _hosted_case_files():
-    """Hosted shape read 2026-12-24: 25 pre-cut (6 rel, 15 5xx, 4 timeout) + 8 post-cut relevant."""
+    """Hosted shape read 2026-12-24 (25 pre-cut: 6 rel, 15 5xx, 4 timeout) + 8 relevant moved past the current cut."""
     old_5xx = [unavailable_5xx(f"old-5xx-{i}", f"2026-12-22T04:{30 + i:02d}:00Z") for i in range(15)]
     old_to = [dict(case(f"old-to-{i}", [], status="unavailable",
                         unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}]),
                    composed_at=f"2026-12-22T10:0{2 + i}:00Z") for i in range(4)]
     old_rel = [dict(case(f"old-rel-{i}"), composed_at=f"2026-12-21T1{i}:00:00Z") for i in range(6)]
-    new_rel = [dict(case(f"new-rel-{i}"), composed_at=f"2026-12-24T0{i}:00:00Z") for i in range(6)]
-    meetings = [dict(case(f"mtg-rel-{i}"), composed_at=f"2026-12-23T1{i}:00:00Z")["groups"]["evidence"]
+    new_rel = [dict(case(f"new-rel-{i}"), composed_at=f"2026-12-31T0{i}:00:00Z") for i in range(6)]
+    meetings = [dict(case(f"mtg-rel-{i}"), composed_at=f"2026-12-31T1{i}:00:00Z")["groups"]["evidence"]
                 for i in range(2)]
     return old_5xx + old_to + old_rel + new_rel, meetings
 
 
 def test_hosted_case_file_shape_passes_and_keeps_full_history_in_tail(probe):
     packets, meetings = _hosted_case_files()
-    cut = probe._parse_instant(probe.FIXED_AFTER)
+    cut = probe._parse_instant(probe.POST_9552_AFTER)
     responses = {
         "/bff/meetings?page_size=50": {"items": [{"meeting_id": f"m-{i}"} for i in range(2)]},
         "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": f"p-{i}"} for i in range(len(packets))]},
@@ -575,7 +575,7 @@ def test_hosted_case_file_shape_passes_and_keeps_full_history_in_tail(probe):
     for i, ev in enumerate(meetings):
         responses[f"/bff/meetings/m-{i}"] = {"data": {
             "meeting_id": f"m-{i}",
-            "evidence_search": {**ev, "composed_at": f"2026-12-23T1{i}:00:00Z"},
+            "evidence_search": {**ev, "composed_at": f"2026-12-31T1{i}:00:00Z"},
         }}
     for i, cf in enumerate(packets):
         responses[f"/bff/ooda/packets/p-{i}"] = {"data": {"case_file_view": {"case_files": [cf]}}}
@@ -595,23 +595,23 @@ def test_hosted_case_file_shape_passes_and_keeps_full_history_in_tail(probe):
 @pytest.mark.parametrize("bad_case,reason", [
     (dict(case("post-to", [], status="unavailable",
                unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}]),
-          composed_at="2026-12-24T09:00:00Z"), "search_timeout"),
-    (unavailable_5xx("post-5xx", "2026-12-24T09:00:00Z"), "search_http_5xx"),
-    (dict(case("post-short", GOOD[:1]), composed_at="2026-12-24T09:00:00Z"), "insufficient_excerpts"),
+          composed_at="2026-12-31T09:00:00Z"), "search_timeout"),
+    (unavailable_5xx("post-5xx", "2026-12-31T09:00:00Z"), "search_http_5xx"),
+    (dict(case("post-short", GOOD[:1]), composed_at="2026-12-31T09:00:00Z"), "insufficient_excerpts"),
     (dict(case("missing-time", [], status="unavailable",
                unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}])), "search_timeout"),
     (dict(case("bad-time", GOOD[:1]), composed_at="not-a-time"), "insufficient_excerpts"),
 ])
 def test_post_cut_or_unknown_failure_keeps_probe_red(probe, bad_case, reason):
     packets, _ = _hosted_case_files()
-    report = read_after(probe, [*packets, bad_case], probe._parse_instant(probe.FIXED_AFTER))
+    report = read_after(probe, [*packets, bad_case], probe._parse_instant(probe.POST_9552_AFTER))
     assert not report["passed"] and not report["skipped"]
     assert report["diagnostics"]["primary_reasons"][reason] == 1
 
 
 def test_only_pre_cut_case_files_skips_and_only_no_question_after_cut_fails(probe, monkeypatch, capsys):
     old_only = [unavailable_5xx("old", "2026-12-22T04:51:00Z"),
-                dict(case("old-rel"), composed_at="2026-12-23T01:52:36Z")]
+                dict(case("old-rel"), composed_at=probe.POST_9552_AFTER)]
     responses = {"/bff/auth/dev-login": {"access_token": "t"},
                  "/bff/meetings?page_size=50": {"items": []},
                  "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": "p"}]},
@@ -627,9 +627,46 @@ def test_only_pre_cut_case_files_skips_and_only_no_question_after_cut_fails(prob
     assert skipped["reason"] == probe.NO_CASE_FILE_AFTER_CUT
     assert skipped["diagnostics"]["time_split"]["at_or_before"]["search_http_5xx"] == 1
     no_q = read_after(probe, [dict(case("nq", [], status="empty", reason="no_question"),
-                                   composed_at="2026-12-24T00:00:00Z")],
-                      probe._parse_instant(probe.FIXED_AFTER))
+                                   composed_at="2026-12-31T00:00:00Z")],
+                      probe._parse_instant(probe.POST_9552_AFTER))
     assert not no_q["passed"] and not no_q["skipped"] and no_q["reason"] == "no_relevant_case"
+
+
+@pytest.mark.parametrize("passing,post_timeout,code", [
+    (0, False, 77), (1, False, 0), (100, False, 0), (0, True, 1), (100, True, 1),
+])
+def test_pre_9552_meeting_timeout_is_history_and_any_later_timeout_fails(probe, monkeypatch, capsys,
+                                                                        passing, post_timeout, code):
+    """main() with the default cut: the one pre-#9552 meeting timeout stays visible but no longer decides."""
+    def timed_out(composed_at):
+        group = case("t", [], status="unavailable",
+                     unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}])["groups"]["evidence"]
+        return {**group, "composed_at": composed_at}
+
+    meetings = {"old": timed_out("2026-12-30T16:00:00Z")}
+    if post_timeout:
+        meetings["new"] = timed_out("2026-12-30T21:34:32Z")
+    rows = [dict(case(f"ok-{i}"), composed_at="2026-12-30T22:00:00Z") for i in range(passing)]
+    responses = {"/bff/auth/dev-login": {"access_token": "t"},
+                 "/bff/meetings?page_size=50": {"items": [{"meeting_id": m} for m in meetings]},
+                 "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": "p"}]},
+                 "/bff/ooda/packets/p": {"data": {"case_file_view": {"case_files": rows}}},
+                 **{f"/bff/meetings/{m}": {"data": {"meeting_id": m, "evidence_search": group}}
+                    for m, group in meetings.items()}}
+    for key in probe.REQUIRED:
+        monkeypatch.setenv(key, "https://private.invalid")
+    monkeypatch.delenv("ACCEPTANCE_CASE_FILE_AFTER", raising=False)
+    monkeypatch.setattr(probe, "_request",
+                        lambda request: responses[request.full_url.removeprefix("https://private.invalid")])
+    assert probe.main() == code
+    tail = stage._clip(capsys.readouterr().out.strip())
+    expected = {"case_files": 1, "failed": 1, "reasons": {"search_timeout": 1}}
+    report = probe.run(lambda path: responses[path], probe._parse_instant(probe.POST_9552_AFTER))
+    history = report["diagnostics"]["time_split"]["at_or_before"]
+    assert {key: history[key] for key in expected} == expected
+    assert '"time_split":' + json.dumps(report["diagnostics"]["time_split"], sort_keys=True,
+                                        separators=(",", ":")) in tail
+    assert report["failed"] == int(post_timeout) and report["relevant"] == passing
 
 
 def _hosted_demand_page(demand_id="rd-49da96dd116b34d280f6", when="2026-12-24T10:10:32Z",

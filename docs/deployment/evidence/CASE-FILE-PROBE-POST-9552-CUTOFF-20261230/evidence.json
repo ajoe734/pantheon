@@ -1,0 +1,44 @@
+{
+  "task_id": "CASE-FILE-PROBE-POST-9552-CUTOFF-20261230",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "new_persistent_writer": false,
+  "new_schedule": false,
+  "manifest_sync_required": false,
+  "hosted_writes": 0,
+  "behavior": {
+    "cli_default_cut": "POST_9552_AFTER = 2026-12-30T21:34:31Z",
+    "previous_cut_retained": "FIXED_AFTER = 2026-12-23T01:52:36Z, no longer the CLI default; services/control-plane/bff/tests/test_case_file_views.py (outside this task's scope) still replays it through run()",
+    "judged": "composed_at after the cut, plus missing or unreadable composed_at (unchanged); any search_timeout there exits 1",
+    "history": "everything at or before the cut stays counted by verdict and reason in diagnostics.time_split.at_or_before, now one group covering both earlier windows",
+    "override": "ACCEPTANCE_CASE_FILE_AFTER unchanged",
+    "unchanged": "judging rules, thresholds, reads, output shape; no record is deleted or backfilled"
+  },
+  "hosted_cutoff_alignment": {
+    "source": "GitHub run, job and log reads of Pantheon Nonprod Deploy 52836377534",
+    "switch_job": "Admit and switch exact FE/BFF release (163580565161), completed 2026-12-30T21:34:31Z, success, release_outcome accepted",
+    "served_backend": "d0f985227c93d70a5c704b94f355bab9917ef011 (merge of #9552)",
+    "previous_backend": "35489d829db1e31364a4560eac2bc4a34f44c324 (does not contain #9552)",
+    "run_conclusion": "success",
+    "window_note": "The deploy job (163558656823) restarted the composing services from about 21:10Z. Case files composed between then and 21:34:31Z are counted as history, not judged; the cut follows the earlier convention of using the switch job end.",
+    "last_recorded_hosted_result": {
+      "run": "Dev State Probes 52831551821, generated 2026-12-30T20:23:12Z, served before #9552",
+      "cut_used": "2026-12-23T01:52:36Z",
+      "after": {"case_files": 22, "relevant": 21, "failed": 1, "reasons": {"search_timeout": 1}},
+      "at_or_before": {"case_files": 29, "relevant": 10, "not_relevant": 15, "failed": 4},
+      "unknown": {"case_files": 0},
+      "inference_for_new_cut": "All 51 case files have a composed_at and were read before the new cut, so the same records would give 0 judged and exit 77 no_case_file_after_cut, not a pass."
+    },
+    "hosted_run_of_this_change": "not_verified: the state probes run the probe from the served revision, so it takes effect only after this change is deployed; a pass also needs case files composed after the cut"
+  },
+  "test_replay": {
+    "runner": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider",
+    "results": {
+      "acceptance/test_case_file_research_evidence.py": "69 passed, exit 0",
+      "services/control-plane/bff/tests/test_case_file_views.py + services/knowledge/test_case_file.py + services/knowledge/test_case_file_integration.py": "187 passed, 1 skipped, 45 subtests passed, exit 0",
+      "scripts/test_dev_acceptance_stage.py -k 'case_file or state_probe'": "34 passed, 493 deselected, exit 0"
+    },
+    "residual_replay": "test_pre_9552_meeting_timeout_is_history_and_any_later_timeout_fails: a pre-cut meeting timeout with 1 or 100 later passing case files exits 0; a timeout one second after the cut exits 1 with 0 or 100 passing; with no later case file it exits 77"
+  },
+  "changed_existing_tests": "Default-cut expectations moved to 2026-12-30T21:34:31Z, and samples meant to be after the cut moved to 2026-12-31. No assertion on verdicts or counts was relaxed."
+}
