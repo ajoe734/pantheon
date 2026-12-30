@@ -29,8 +29,11 @@ from services.foundation.reliable_delivery import (  # noqa: E402
 )
 from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E402
     _RETIRED_BINDING_STORE_RE,
+    _extract_optional_tenant_ids,
     _strict_json_loads,
+    _validate_paper_scope_fields,
     _validate_refreshed_protection_binding,
+    _validate_strict_tenant_id_value,
     apply_paper_outbox_temp_reconciliation,
     classify_outbox_binding_protection,
     extract_strict_event_tenant_id,
@@ -186,9 +189,23 @@ def _load_protection_inputs(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 _APPLIED_FILE_POSITIVE_STATUSES = frozenset(
-    {"ok", "complete", "completed", "verified", "applied", "accepted", "success", "succeeded", "ready"}
+    {"ok", "healthy", "complete", "completed", "verified", "applied", "accepted", "success", "succeeded", "ready"}
 )
-_APPLIED_FILE_NEGATIVE_BOOL_KEYS = ("failed", "partial", "truncated", "degraded", "incomplete", "stale")
+_APPLIED_FILE_NEGATIVE_BOOL_KEYS = (
+    "failed",
+    "partial",
+    "truncated",
+    "degraded",
+    "incomplete",
+    "stale",
+    "unverified",
+    "missing",
+    "unavailable",
+    "offline",
+    "errored",
+    "has_more",
+    "more_available",
+)
 _APPLIED_FILE_POSITIVE_BOOL_KEYS = (
     "verified",
     "ok",
@@ -200,71 +217,178 @@ _APPLIED_FILE_POSITIVE_BOOL_KEYS = (
     "exists",
     "persisted",
     "committed",
+    "completed",
+    "ready",
+    "healthy",
+    "authoritative",
 )
 _APPLIED_FILE_COUNT_KEYS = ("count", "event_count", "events_count", "total", "total_count")
 
 
-def validate_applied_events_file_root(raw: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
-    """Reject failed, contradictory, non-paper, or malformed applied-events-file roots."""
-    for bad_key in ("error", "errors", "failure", "not_found"):
-        if bad_key in raw:
-            return (False, f"--applied-events-file root contains {bad_key!r} field")
+def _validate_applied_events_health_mapping(
+    obj: Mapping[str, Any],
+    *,
+    label: str,
+) -> Optional[str]:
+    """Reject failed, partial, truncated, paginated, or non-paper export metadata."""
+    for bad_key in ("error", "errors", "failure", "failures", "not_found", "last_error"):
+        if bad_key in obj:
+            return f"{label} contains {bad_key!r} field"
     for neg_key in _APPLIED_FILE_NEGATIVE_BOOL_KEYS:
-        if neg_key in raw and raw[neg_key] is not False:
-            return (False, f"--applied-events-file root has non-false {neg_key!r}: {raw[neg_key]!r}")
+        if neg_key in obj and obj[neg_key] is not False:
+            return f"{label} has non-false {neg_key!r}: {obj[neg_key]!r}"
     for pos_key in _APPLIED_FILE_POSITIVE_BOOL_KEYS:
-        if pos_key in raw and raw[pos_key] is not True:
-            return (False, f"--applied-events-file root has non-true {pos_key!r}: {raw[pos_key]!r}")
-    if "status" in raw:
-        raw_status = raw["status"]
-        if not isinstance(raw_status, str) or raw_status not in _APPLIED_FILE_POSITIVE_STATUSES:
-            return (False, f"--applied-events-file root has non-positive status: {raw_status!r}")
+        if pos_key in obj and obj[pos_key] is not True:
+            return f"{label} has non-true {pos_key!r}: {obj[pos_key]!r}"
+    for cursor_key in ("next_cursor", "next_page_token"):
+        if cursor_key in obj and obj[cursor_key] not in (None, ""):
+            return f"{label} is incomplete (non-empty {cursor_key!r}: {obj[cursor_key]!r})"
+    for trunc_key in ("truncated_count", "omitted_count", "dropped_count"):
+        if trunc_key in obj:
+            val = obj[trunc_key]
+            if type(val) is not int or val != 0:
+                return f"{label} has non-zero or invalid {trunc_key!r}: {val!r}"
+    for status_key in ("status", "health", "state"):
+        if status_key in obj:
+            raw_status = obj[status_key]
+            if not isinstance(raw_status, str) or raw_status not in _APPLIED_FILE_POSITIVE_STATUSES:
+                return f"{label} has non-positive {status_key!r}: {raw_status!r}"
+    scope_err = _validate_paper_scope_fields(obj, label=label)
+    if scope_err is not None:
+        return scope_err
+    return None
+
+
+def _extract_applied_events_file_root_tenants(
+    raw: Mapping[str, Any],
+) -> tuple[Optional[str], Optional[frozenset[str]], Optional[str]]:
+    """Extract and reconcile tenant_id, lookup_tenant_id, metadata tenant, and tenant lists."""
+    root_tenant, tid_err = _extract_optional_tenant_ids(
+        raw,
+        label="--applied-events-file root",
+        include_lookup=True,
+    )
+    if tid_err is not None:
+        return (None, None, tid_err)
+    meta_obj = raw.get("metadata")
+    if "metadata" in raw and meta_obj is not None:
+        if not isinstance(meta_obj, Mapping):
+            return (None, None, "--applied-events-file root 'metadata' must be a JSON object")
+        if "lookup_tenant_id" in meta_obj:
+            meta_lookup, meta_lookup_err = _validate_strict_tenant_id_value(
+                meta_obj["lookup_tenant_id"],
+                label="--applied-events-file root.metadata.lookup_tenant_id",
+            )
+            if meta_lookup_err is not None or meta_lookup is None:
+                return (None, None, meta_lookup_err or "invalid metadata.lookup_tenant_id")
+            if root_tenant is not None and meta_lookup != root_tenant:
+                return (
+                    None,
+                    None,
+                    f"--applied-events-file root.metadata.lookup_tenant_id {meta_lookup!r} conflicts with {root_tenant!r}",
+                )
+            root_tenant = meta_lookup
+    allowed_sets: List[frozenset[str]] = []
+    sources: List[tuple[Mapping[str, Any], str]] = [(raw, "--applied-events-file root")]
+    if isinstance(meta_obj, Mapping):
+        sources.append((meta_obj, "--applied-events-file root.metadata"))
+    for mapping_obj, src_label in sources:
+        for tlist_key in ("tenants", "tenant_ids"):
+            if tlist_key in mapping_obj:
+                tlist = mapping_obj[tlist_key]
+                if (
+                    not isinstance(tlist, list)
+                    or not tlist
+                    or any(not isinstance(t, str) or not t.strip() or t != t.strip() for t in tlist)
+                ):
+                    return (None, None, f"{src_label} has invalid {tlist_key}: {tlist!r}")
+                allowed_sets.append(frozenset(tlist))
+    intersected: Optional[frozenset[str]] = None
+    if allowed_sets:
+        acc = allowed_sets[0]
+        for s in allowed_sets[1:]:
+            acc = acc & s
+        if not acc:
+            return (None, None, "--applied-events-file root tenant lists have empty intersection")
+        if root_tenant is not None and root_tenant not in acc:
+            return (
+                None,
+                None,
+                f"--applied-events-file root tenant_id {root_tenant!r} not in allowed tenants {sorted(acc)!r}",
+            )
+        intersected = acc
+    return (root_tenant, intersected, None)
+
+
+def _extract_applied_events_file_root_binding(
+    raw: Mapping[str, Any],
+) -> tuple[Optional[str], Optional[str]]:
+    """Extract and reconcile binding_id / runtime_binding_id from root and root.metadata."""
+    found: List[tuple[str, str]] = []
+    sources: List[tuple[Mapping[str, Any], str]] = [(raw, "--applied-events-file root")]
+    meta_obj = raw.get("metadata")
+    if isinstance(meta_obj, Mapping):
+        sources.append((meta_obj, "--applied-events-file root.metadata"))
+    for mapping_obj, src_label in sources:
+        for bkey in ("binding_id", "runtime_binding_id"):
+            if bkey in mapping_obj:
+                raw_bid = mapping_obj[bkey]
+                if not isinstance(raw_bid, str) or not raw_bid.strip() or raw_bid != raw_bid.strip():
+                    return (None, f"{src_label} has invalid {bkey}: {raw_bid!r}")
+                found.append((f"{src_label}.{bkey}", raw_bid))
+    distinct = {val for _path, val in found}
+    if len(distinct) > 1:
+        return (None, f"--applied-events-file root has conflicting binding identities: {found!r}")
+    return (next(iter(distinct)) if distinct else None, None)
+
+
+def validate_applied_events_file_root(raw: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    """Reject failed, contradictory, paginated, non-paper, or malformed applied-events-file roots."""
+    health_err = _validate_applied_events_health_mapping(raw, label="--applied-events-file root")
+    if health_err is not None:
+        return (False, health_err)
     if "complete" in raw:
         if not isinstance(raw["complete"], bool):
             return (False, "--applied-events-file 'complete' must be a boolean")
-        if raw.get("status") in ("complete", "completed") and raw["complete"] is False:
-            return (False, "--applied-events-file root contradicts status='complete' with complete=false")
-    if "fleet_stages" in raw:
-        stages = raw["fleet_stages"]
-        if (
-            not isinstance(stages, list)
-            or not stages
-            or any(not isinstance(s, str) or s != "paper" for s in stages)
+        if raw["complete"] is False and (
+            raw.get("status") in ("complete", "completed")
+            or raw.get("state") in ("complete", "completed")
+            or raw.get("completed") is True
         ):
-            return (False, f"--applied-events-file root has non-paper fleet_stages: {stages!r}")
-    for scope_key in ("environment", "stage", "deployment_mode"):
-        if scope_key in raw and raw[scope_key] != "paper":
-            return (False, f"--applied-events-file root has non-paper {scope_key}: {raw[scope_key]!r}")
-    if "binding_id" in raw:
-        raw_bid = raw["binding_id"]
-        if not isinstance(raw_bid, str) or not raw_bid.strip() or raw_bid != raw_bid.strip():
-            return (False, f"--applied-events-file root has invalid binding_id: {raw_bid!r}")
-    if "runtime_binding_id" in raw:
-        raw_rbid = raw["runtime_binding_id"]
-        if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid != raw_rbid.strip():
-            return (False, f"--applied-events-file root has invalid runtime_binding_id: {raw_rbid!r}")
-        if "binding_id" in raw and raw_rbid != raw["binding_id"]:
-            return (False, "--applied-events-file root has conflicting binding_id and runtime_binding_id")
-    root_tenant: Optional[str] = None
-    if "tenant_id" in raw:
-        raw_tid = raw["tenant_id"]
-        if not isinstance(raw_tid, str) or not raw_tid.strip() or raw_tid != raw_tid.strip():
-            return (False, f"--applied-events-file root has invalid tenant_id: {raw_tid!r}")
-        root_tenant = raw_tid
-    for tlist_key in ("tenants", "tenant_ids"):
-        if tlist_key in raw:
-            tlist = raw[tlist_key]
-            if (
-                not isinstance(tlist, list)
-                or not tlist
-                or any(not isinstance(t, str) or not t.strip() or t != t.strip() for t in tlist)
-            ):
-                return (False, f"--applied-events-file root has invalid {tlist_key}: {tlist!r}")
-            if root_tenant is not None and root_tenant not in tlist:
+            return (False, "--applied-events-file root contradicts completion status with complete=false")
+    meta_obj = raw.get("metadata")
+    if "metadata" in raw and meta_obj is not None:
+        if not isinstance(meta_obj, Mapping):
+            return (False, "--applied-events-file root 'metadata' must be a JSON object")
+        meta_health_err = _validate_applied_events_health_mapping(
+            meta_obj,
+            label="--applied-events-file root.metadata",
+        )
+        if meta_health_err is not None:
+            return (False, meta_health_err)
+        if "complete" in meta_obj:
+            if not isinstance(meta_obj["complete"], bool):
+                return (False, "--applied-events-file root.metadata 'complete' must be a boolean")
+            if "complete" in raw and meta_obj["complete"] != raw["complete"]:
                 return (
                     False,
-                    f"--applied-events-file root tenant_id {root_tenant!r} not in {tlist_key} {tlist!r}",
+                    "--applied-events-file root 'complete' conflicts with root.metadata 'complete'",
                 )
+            if meta_obj["complete"] is False and (
+                raw.get("status") in ("complete", "completed")
+                or raw.get("state") in ("complete", "completed")
+                or raw.get("completed") is True
+            ):
+                return (
+                    False,
+                    "--applied-events-file root contradicts completion status with root.metadata.complete=false",
+                )
+    _root_bid, bid_err = _extract_applied_events_file_root_binding(raw)
+    if bid_err is not None:
+        return (False, bid_err)
+    _root_tid, _root_allowed, t_err = _extract_applied_events_file_root_tenants(raw)
+    if t_err is not None:
+        return (False, t_err)
     return (True, None)
 
 
@@ -294,6 +418,24 @@ def _build_file_applied_checker(
         ok_proof, proof_err = validate_positive_applied_event_proof(entry)
         if not ok_proof:
             return f"--applied-events-file entry for {eid!r} is not a valid positive applied proof: {proof_err}"
+        entry_tid, entry_tid_err = _extract_optional_tenant_ids(
+            entry,
+            label=f"--applied-events-file entry {eid!r}",
+            include_lookup=True,
+        )
+        if entry_tid_err is not None:
+            return entry_tid_err
+        if entry_tid is not None:
+            if file_tenant_id is not None and entry_tid != file_tenant_id:
+                return (
+                    f"--applied-events-file entry {eid!r} tenant_id {entry_tid!r} "
+                    f"conflicts with file root tenant_id {file_tenant_id!r}"
+                )
+            if file_allowed_tenants is not None and entry_tid not in file_allowed_tenants:
+                return (
+                    f"--applied-events-file entry {eid!r} tenant_id {entry_tid!r} "
+                    f"is not in file root allowed tenants {sorted(file_allowed_tenants)!r}"
+                )
         if "payload_sha256" in entry:
             psha = entry["payload_sha256"]
             if not isinstance(psha, str) or not psha.strip():
@@ -318,23 +460,12 @@ def _build_file_applied_checker(
             return (None, root_err or "--applied-events-file root failed validation")
         if "complete" in raw:
             complete = raw["complete"]
-        if "binding_id" in raw:
-            file_binding_id = raw["binding_id"]
-        elif "runtime_binding_id" in raw:
-            file_binding_id = raw["runtime_binding_id"]
-        if "tenant_id" in raw:
-            file_tenant_id = raw["tenant_id"]
-        allowed_sets: List[frozenset[str]] = []
-        for tlist_key in ("tenants", "tenant_ids"):
-            if tlist_key in raw:
-                allowed_sets.append(frozenset(raw[tlist_key]))
-        if allowed_sets:
-            intersected = allowed_sets[0]
-            for s in allowed_sets[1:]:
-                intersected = intersected & s
-            if not intersected:
-                return (None, "--applied-events-file root tenants and tenant_ids have empty intersection")
-            file_allowed_tenants = intersected
+        file_binding_id, bid_err = _extract_applied_events_file_root_binding(raw)
+        if bid_err is not None:
+            return (None, bid_err)
+        file_tenant_id, file_allowed_tenants, t_err = _extract_applied_events_file_root_tenants(raw)
+        if t_err is not None:
+            return (None, t_err)
         if tenant_id is not None:
             if file_tenant_id is not None and tenant_id != file_tenant_id:
                 return (
@@ -414,7 +545,7 @@ def _build_file_applied_checker(
                 "status": "error",
                 "reason": f"pending event tenant_id {record_tenant!r} not in --applied-events-file tenants {sorted(file_allowed_tenants)!r}",
             }
-        lookup_tenant = tenant_id or file_tenant_id or record_tenant
+        explicit_proof_tenant = tenant_id if tenant_id is not None else file_tenant_id
         entry = events_map.get(eid)
         if entry is not None:
             payload_keys = frozenset(payload.keys())
@@ -441,9 +572,10 @@ def _build_file_applied_checker(
                 "status": "applied",
                 "source": "applied_events_file",
                 "proof_ref": proof_ref,
-                "lookup_tenant_id": lookup_tenant,
                 "event": entry,
             }
+            if explicit_proof_tenant is not None:
+                out["lookup_tenant_id"] = explicit_proof_tenant
             if file_binding_id is not None:
                 out["binding_id"] = file_binding_id
             if "payload_sha256" in entry and "payload_sha256" not in payload_keys:
@@ -452,8 +584,9 @@ def _build_file_applied_checker(
         if complete:
             nf_out: Dict[str, Any] = {
                 "status": "not_found",
-                "lookup_tenant_id": lookup_tenant,
             }
+            if explicit_proof_tenant is not None:
+                nf_out["lookup_tenant_id"] = explicit_proof_tenant
             if file_binding_id is not None:
                 nf_out["binding_id"] = file_binding_id
             return nf_out

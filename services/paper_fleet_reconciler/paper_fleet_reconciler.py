@@ -3982,11 +3982,97 @@ def _validate_protection_evidence_health(
                 if not isinstance(raw_status, str) or raw_status not in _PROTECTION_POSITIVE_STATUSES:
                     return f"{label} has non-positive {status_key!r}: {raw_status!r}"
     if require_retired_flags:
-        if "retired" in obj and obj["retired"] is not True:
-            return f"{label} has non-true 'retired': {obj['retired']!r}"
-        for active_key in ("active", "paused", "running", "live"):
+        for retired_key in ("retired", "is_retired"):
+            if retired_key in obj and obj[retired_key] is not True:
+                return f"{label} has non-true {retired_key!r}: {obj[retired_key]!r}"
+        for active_key in (
+            "active",
+            "is_active",
+            "paused",
+            "is_paused",
+            "running",
+            "is_running",
+            "live",
+            "is_live",
+            "draining",
+            "is_draining",
+            "pending_pause",
+            "fleet_eligible",
+        ):
             if active_key in obj and obj[active_key] is not False:
                 return f"{label} has contradictory {active_key!r}: {obj[active_key]!r}"
+        for state_key in ("state", "binding_state", "binding_status", "lifecycle_state", "lifecycle_status"):
+            if state_key in obj and obj[state_key] != "retired":
+                return f"{label} has contradictory {state_key!r} for retired binding: {obj[state_key]!r}"
+        if "health" in obj:
+            raw_health = obj["health"]
+            if not isinstance(raw_health, str) or raw_health not in _PROTECTION_POSITIVE_STATUSES:
+                return f"{label} has non-positive 'health': {raw_health!r}"
+        if "exclusion_reason" in obj and obj["exclusion_reason"] != "terminal_status":
+            return (
+                f"{label} has contradictory exclusion_reason for retired binding: "
+                f"{obj['exclusion_reason']!r}"
+            )
+        if "policy_envelope" in obj and obj["policy_envelope"] is not None:
+            pe = obj["policy_envelope"]
+            if not isinstance(pe, Mapping):
+                return f"{label}.policy_envelope must be a JSON object"
+            if "fleet_eligible" in pe and pe["fleet_eligible"] is not False:
+                return (
+                    f"{label}.policy_envelope has contradictory fleet_eligible: "
+                    f"{pe['fleet_eligible']!r}"
+                )
+            if "exclusion_reason" in pe and pe["exclusion_reason"] != "terminal_status":
+                return (
+                    f"{label}.policy_envelope has contradictory exclusion_reason for retired binding: "
+                    f"{pe['exclusion_reason']!r}"
+                )
+    return None
+
+
+def _validate_stopped_worker_evidence(
+    worker: Mapping[str, Any],
+    *,
+    label: str,
+) -> Optional[str]:
+    """Reject contradictory health, running, or state claims on a stopped worker entry."""
+    health_err = _validate_protection_evidence_health(
+        worker,
+        label=label,
+        check_root_status=False,
+        require_retired_flags=False,
+        allow_null_last_error=True,
+    )
+    if health_err is not None:
+        return health_err
+    for stopped_key in ("stopped", "is_stopped"):
+        if stopped_key in worker and worker[stopped_key] is not True:
+            return f"{label} has non-true {stopped_key!r}: {worker[stopped_key]!r}"
+    for active_key in (
+        "running",
+        "is_running",
+        "active",
+        "is_active",
+        "alive",
+        "is_alive",
+        "live",
+        "is_live",
+        "draining",
+        "is_draining",
+        "paused",
+        "is_paused",
+        "starting",
+        "stopping",
+    ):
+        if active_key in worker and worker[active_key] is not False:
+            return f"{label} has contradictory {active_key!r}: {worker[active_key]!r}"
+    for state_key in ("state", "worker_state", "worker_status", "process_state", "process_status"):
+        if state_key in worker and worker[state_key] != "stopped":
+            return f"{label} has contradictory {state_key!r} for stopped worker: {worker[state_key]!r}"
+    if "health" in worker:
+        raw_health = worker["health"]
+        if not isinstance(raw_health, str) or raw_health not in (_PROTECTION_POSITIVE_STATUSES | {"stopped"}):
+            return f"{label} has non-positive 'health': {raw_health!r}"
     return None
 
 
@@ -4224,6 +4310,7 @@ def classify_outbox_binding_protection(
             matched_live.append(bid)
 
     matched_active_workers: List[str] = []
+    matched_worker_contra_err: Optional[tuple[str, str]] = None
     matched_worker_scope_err: Optional[tuple[str, str]] = None
     matched_worker_tenants: Set[str] = set()
     matched_worker_tenant_err: Optional[tuple[str, str]] = None
@@ -4244,6 +4331,13 @@ def classify_outbox_binding_protection(
             if worker.get("status") != "stopped":
                 matched_active_workers.append(bid)
             else:
+                if matched_worker_contra_err is None:
+                    w_contra_err = _validate_stopped_worker_evidence(
+                        worker,
+                        label=f"fleet_state.workers[{bid}]",
+                    )
+                    if w_contra_err is not None:
+                        matched_worker_contra_err = (bid, w_contra_err)
                 if matched_worker_scope_err is None:
                     w_scope_err = _validate_paper_scope_fields(
                         worker,
@@ -4294,6 +4388,12 @@ def classify_outbox_binding_protection(
         base_result["status"] = "protected_active_worker"
         base_result["binding_id"] = matched_active_workers[0]
         base_result["reason"] = f"binding {matched_active_workers[0]} has a non-stopped worker"
+        return base_result
+
+    if matched_worker_contra_err is not None:
+        base_result["status"] = "malformed_fleet_state"
+        base_result["binding_id"] = matched_worker_contra_err[0]
+        base_result["reason"] = matched_worker_contra_err[1]
         return base_result
 
     if matched_worker_scope_err is not None:
@@ -4538,10 +4638,12 @@ def validate_positive_applied_event_proof(
     if not isinstance(entry, Mapping):
         return (False, "proof entry must be a JSON object")
     pk = frozenset(payload_keys) if payload_keys is not None else frozenset()
-    if "error" not in pk and "error" in entry:
-        return (False, "proof entry contains 'error' field")
-    if "not_found" not in pk and "not_found" in entry:
-        return (False, "proof entry contains 'not_found' field")
+    for bad_key in ("error", "errors", "failure", "failures", "last_error", "not_found"):
+        if bad_key not in pk and bad_key in entry:
+            return (False, f"proof entry contains {bad_key!r} field")
+    for neg_key in ("failed", "partial", "truncated", "incomplete"):
+        if neg_key not in pk and neg_key in entry and entry[neg_key] is not False:
+            return (False, f"proof entry has non-false {neg_key!r} flag: {entry[neg_key]!r}")
     if "event" not in pk and "event" in entry:
         return (False, "unsupported nested 'event' field in applied event proof")
     for flag in _POSITIVE_APPLIED_BOOL_KEYS:

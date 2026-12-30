@@ -9616,6 +9616,282 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertFalse(temp.exists())
             self.assertEqual(target.read_bytes(), ok_raw)
 
+    def test_pr9532_r9_contradictory_retirement_and_worker_evidence(self) -> None:
+        from copy import deepcopy
+
+        import paper_fleet_reconciler as pfr
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        bid = "rb-pr9532-r9-contra"
+        target_name = f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+        empty_desired = {"bindings": [], "excluded": []}
+        good_excluded_entry = {
+            "binding_id": bid,
+            "status": "retired",
+            "exclusion_reason": "terminal_status",
+            "policy_envelope": {
+                "stage": "paper",
+                "fleet_eligible": False,
+                "exclusion_reason": "terminal_status",
+            },
+        }
+        retired_desired = {"bindings": [], "excluded": [good_excluded_entry]}
+        good_stopped_worker = {
+            "binding_id": bid,
+            "status": "stopped",
+            "running": False,
+            "stopped": True,
+            "state": "stopped",
+            "last_error": None,
+        }
+        good_fleet = {
+            "reconciler": "paper_fleet_reconciler",
+            "cycle_count": 1,
+            "is_leader": True,
+            "last_error": None,
+            "worker_count": 1,
+            "running_count": 0,
+            "workers": [good_stopped_worker],
+        }
+        good_proof = {
+            "binding_id": bid,
+            "status": "retired",
+            "state": "retired",
+            "retired": True,
+            "paused": False,
+            "source": "runtime-manager",
+            "verified_at": "2026-12-30T11:30:00Z",
+            "verified": True,
+        }
+
+        # Contradictory retirement_proof shapes rejected on both empty and retired desired states.
+        for label, bad_rp in (
+            ("state_paused", {**good_proof, "state": "paused"}),
+            ("binding_state_paused", {**good_proof, "binding_state": "paused"}),
+            ("lifecycle_state_active", {**good_proof, "lifecycle_state": "active"}),
+            ("exclusion_reason_draining", {**good_proof, "exclusion_reason": "draining"}),
+            ("draining_true", {**good_proof, "draining": True}),
+            ("fleet_eligible_true", {**good_proof, "fleet_eligible": True}),
+            ("is_retired_false", {**good_proof, "is_retired": False}),
+            (
+                "policy_envelope_draining",
+                {**good_proof, "policy_envelope": {"stage": "paper", "exclusion_reason": "draining"}},
+            ),
+            (
+                "policy_envelope_eligible",
+                {**good_proof, "policy_envelope": {"stage": "paper", "fleet_eligible": True}},
+            ),
+        ):
+            r_empty = pfr.classify_outbox_binding_protection(
+                target_name, desired_state=empty_desired, fleet_state=good_fleet, retirement_proof=bad_rp
+            )
+            self.assertFalse(r_empty["eligible"], label)
+            self.assertEqual(r_empty["status"], "unverified_binding_status", label)
+
+            r_ret = pfr.classify_outbox_binding_protection(
+                target_name, desired_state=retired_desired, fleet_state=good_fleet, retirement_proof=bad_rp
+            )
+            self.assertFalse(r_ret["eligible"], label)
+            self.assertEqual(r_ret["status"], "contradictory_retirement_proof", label)
+
+        # Contradictory desired_state.excluded entries rejected.
+        for label, bad_entry in (
+            ("exclusion_reason_draining", {**good_excluded_entry, "exclusion_reason": "draining"}),
+            ("exclusion_reason_non_active", {**good_excluded_entry, "exclusion_reason": "non_active_status"}),
+            ("state_paused", {**good_excluded_entry, "state": "paused"}),
+            ("draining_true", {**good_excluded_entry, "draining": True}),
+            (
+                "policy_envelope_draining",
+                {**good_excluded_entry, "policy_envelope": {"stage": "paper", "exclusion_reason": "draining"}},
+            ),
+            (
+                "policy_envelope_eligible",
+                {**good_excluded_entry, "policy_envelope": {"stage": "paper", "fleet_eligible": True}},
+            ),
+        ):
+            bad_des = {"bindings": [], "excluded": [bad_entry]}
+            r = pfr.classify_outbox_binding_protection(
+                target_name, desired_state=bad_des, fleet_state=good_fleet
+            )
+            self.assertFalse(r["eligible"], label)
+            self.assertEqual(r["status"], "malformed_desired_state", label)
+
+        # Contradictory matching stopped worker entries rejected.
+        for label, bad_worker in (
+            ("running_true", {**good_stopped_worker, "running": True}),
+            ("active_true", {**good_stopped_worker, "active": True}),
+            ("alive_true", {**good_stopped_worker, "alive": True}),
+            ("stopped_false", {**good_stopped_worker, "stopped": False}),
+            ("state_running", {**good_stopped_worker, "state": "running"}),
+            ("state_paused", {**good_stopped_worker, "state": "paused"}),
+            ("failed_true", {**good_stopped_worker, "failed": True}),
+            ("last_error", {**good_stopped_worker, "last_error": "stop_failed"}),
+        ):
+            bad_flt = {**good_fleet, "workers": [bad_worker]}
+            r = pfr.classify_outbox_binding_protection(
+                target_name, desired_state=retired_desired, fleet_state=bad_flt
+            )
+            self.assertFalse(r["eligible"], label)
+            self.assertEqual(r["status"], "malformed_fleet_state", label)
+
+        # Positive control passes.
+        ok = pfr.classify_outbox_binding_protection(
+            target_name, desired_state=retired_desired, fleet_state=good_fleet, retirement_proof=good_proof
+        )
+        self.assertTrue(ok["eligible"])
+        self.assertEqual(ok["status"], "verified_retired")
+
+        # Initial, refresh (calls 1, 2, 3), and pending_unlink resume checks.
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as rd:
+            root = Path(sd)
+            meta = Path(rd)
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / target_name
+            temp = root / f"{target_name}.deadbeef.tmp"
+            ev1 = self._make_event_record(note="base")
+            LifecycleTelemetryOutbox(target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            t_state = json.loads(target.read_text(encoding="utf-8"))
+            ev2 = self._make_event_record(note="ev2", prior=t_state["pending"][0])
+            tmp_state = deepcopy(t_state)
+            tmp_state["pending"].append(
+                {
+                    "admission_no": tmp_state["next_admission_no"],
+                    "journey_id": ev2[1],
+                    "event_id": ev2[0]["event_id"],
+                    "sequence_no": ev2[2]["sequence_no"],
+                    "payload": ev2[0],
+                }
+            )
+            tmp_state["next_admission_no"] += 1
+            tmp_state["chains"][ev2[1]] = ev2[2]
+            orig_target = target.read_bytes()
+            orig_temp = json.dumps(tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            # Initial failures: zero mutation, no receipt.
+            bad_proof_paused = {**good_proof, "state": "paused"}
+            bad_des_draining = {"bindings": [], "excluded": [{**good_excluded_entry, "exclusion_reason": "draining"}]}
+            bad_flt_running = {**good_fleet, "workers": [{**good_stopped_worker, "running": True}]}
+            for label, des, flt, prf, expected_reason in (
+                ("init_proof_paused", empty_desired, good_fleet, bad_proof_paused, "unverified_binding_status"),
+                ("init_excl_draining", bad_des_draining, good_fleet, None, "malformed_desired_state"),
+                ("init_worker_running", retired_desired, bad_flt_running, None, "malformed_fleet_state"),
+            ):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r9-{label}.receipt.json"
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=des,
+                    fleet_state=flt,
+                    retirement_proof=prf,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn(expected_reason, res["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), orig_target, label)
+                self.assertEqual(temp.read_bytes(), orig_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Refresh calls 1, 2, 3 inject each contradictory shape.
+            refresh_faults = (
+                (1, empty_desired, good_fleet, bad_proof_paused, "unverified_binding_status"),
+                (2, bad_des_draining, good_fleet, good_proof, "malformed_desired_state"),
+                (3, retired_desired, bad_flt_running, good_proof, "malformed_fleet_state"),
+            )
+            for fail_call, f_des, f_flt, f_prf, expected_reason in refresh_faults:
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r9-ref-{fail_call}.receipt.json"
+                calls = {"n": 0}
+
+                def _prov(_fc: int = fail_call, _c: Dict[str, int] = calls, _d=f_des, _f=f_flt, _p=f_prf):
+                    _c["n"] += 1
+                    if _c["n"] == _fc:
+                        return {"desired_state": _d, "fleet_state": _f, "retirement_proof": _p}
+                    return {"desired_state": retired_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=good_fleet,
+                    retirement_proof=good_proof,
+                    protection_state_provider=_prov,
+                )
+                self.assertEqual(res["status"], "blocked", f"fail_call={fail_call}")
+                self.assertIn(expected_reason, res["blocking_reasons"], f"fail_call={fail_call}")
+                self.assertEqual(temp.read_bytes(), orig_temp, f"fail_call={fail_call}")
+                if fail_call in (1, 2):
+                    self.assertEqual(target.read_bytes(), orig_target, f"fail_call={fail_call}")
+                    self.assertFalse(rp.exists(), f"fail_call={fail_call}")
+                else:
+                    self.assertEqual(res.get("unlink_status"), "pending_unlink")
+                    # Initial resume blocked on contradictory evidence.
+                    res_ri = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=bad_des_draining,
+                        fleet_state=good_fleet,
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_ri["status"], "blocked")
+                    self.assertIn("malformed_desired_state", res_ri["blocking_reasons"])
+                    self.assertTrue(temp.exists())
+
+                    # Resume refresh calls 1 and 2 blocked.
+                    for r_call, r_des, r_flt, r_prf, r_reason in (
+                        (1, empty_desired, good_fleet, bad_proof_paused, "unverified_binding_status"),
+                        (2, retired_desired, bad_flt_running, good_proof, "malformed_fleet_state"),
+                    ):
+                        rcalls = {"n": 0}
+
+                        def _rprov(_rc: int = r_call, _cnt: Dict[str, int] = rcalls, _d=r_des, _f=r_flt, _p=r_prf):
+                            _cnt["n"] += 1
+                            if _cnt["n"] == _rc:
+                                return {"desired_state": _d, "fleet_state": _f, "retirement_proof": _p}
+                            return {"desired_state": retired_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                        res_rr = pfr.apply_paper_outbox_temp_reconciliation(
+                            temp,
+                            target,
+                            receipt_path=rp,
+                            operator_authorization="op-auth",
+                            now_ns=now_ns,
+                            desired_state=retired_desired,
+                            fleet_state=good_fleet,
+                            retirement_proof=good_proof,
+                            protection_state_provider=_rprov,
+                        )
+                        self.assertEqual(res_rr["status"], "blocked", f"resume call={r_call}")
+                        self.assertIn(r_reason, res_rr["blocking_reasons"], f"resume call={r_call}")
+                        self.assertTrue(temp.exists(), f"resume call={r_call}")
+
+                    # Clean resume succeeds.
+                    res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=retired_desired,
+                        fleet_state=good_fleet,
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_ok["status"], "reconciled")
+                    self.assertFalse(temp.exists())
+
 
 if __name__ == "__main__":
     import sys

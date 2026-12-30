@@ -4485,6 +4485,537 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                 self.assertFalse(temp.exists(), ok_label)
                 self.assertEqual(target.read_bytes(), ok_raw, ok_label)
 
+    def test_pr9532_r9_finding1_applied_events_file_root_tenant_and_export_health(self) -> None:
+        from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+            apply_paper_outbox_temp_reconciliation,
+        )
+
+        def _assert_blocked_case(
+            *,
+            label: str,
+            root: Path,
+            meta: Path,
+            temp: Path,
+            target: Path,
+            raw_target: bytes,
+            raw_temp: bytes,
+            desired_file: Path,
+            fleet_file: Path,
+            proof_data: Mapping[str, Any],
+            tenant_arg: Optional[str],
+            expect_load_error: bool = True,
+        ) -> None:
+            pf = self._write_json(meta / f"r9-f1-{label}.json", proof_data)
+            rp = meta / f"r9-f1-{label}.receipt.json"
+            tenant_flags = ["--telemetry-tenant-id", tenant_arg] if tenant_arg is not None else []
+            rc_d, out_d = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(pf),
+                    *tenant_flags,
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            rc_a, out_a = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(pf),
+                    *tenant_flags,
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_d, 0, label)
+            self.assertEqual(rc_a, 1, label)
+            self.assertEqual(out_a["status"], "blocked", label)
+            if expect_load_error:
+                self.assertEqual(out_d["status"], "blocked", label)
+                self.assertIn("input_load_error", out_d["blocking_reasons"], label)
+                self.assertIn("input_load_error", out_a["blocking_reasons"], label)
+            else:
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn("telemetry_verification_error", out_d["results"][0]["blocking_reasons"], label)
+                self.assertIn("telemetry_verification_error", out_a["results"][0]["blocking_reasons"], label)
+            self.assertEqual(target.read_bytes(), raw_target, label)
+            self.assertEqual(temp.read_bytes(), raw_temp, label)
+            self.assertFalse(rp.exists(), label)
+
+        # Test both exact #9517-scale 17 MB fixture and small fixture.
+        for scale_label, t_bytes, tmp_bytes in (
+            ("17mb", HOSTED_TARGET_BYTES, HOSTED_TEMP_BYTES),
+            ("small", None, None),
+        ):
+            with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                root = Path(state_d)
+                meta = Path(meta_d)
+                bid = f"rb-pr9532-r9-f1-{scale_label}"
+                temp, target, _target_state, temp_state = self._build_binding_files(
+                    root,
+                    bid,
+                    target_bytes=t_bytes,
+                    temp_bytes=tmp_bytes,
+                )
+                raw_target = target.read_bytes()
+                raw_temp = temp.read_bytes()
+                ev2_id = temp_state["pending"][1]["event_id"]
+                desired_obj = {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]}
+                fleet_obj = {"workers": []}
+                desired_file = self._write_json(meta / "desired.json", desired_obj)
+                fleet_file = self._write_json(meta / "fleet.json", fleet_obj)
+
+                cases = [
+                    (
+                        f"{scale_label}_root_vs_meta_tenant",
+                        {
+                            "tenant_id": "default",
+                            "metadata": {"tenant_id": "other-x"},
+                            "complete": True,
+                            "events": [{"event_id": ev2_id, "applied": True}],
+                        },
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_meta_only_other_with_arg",
+                        {
+                            "metadata": {"tenant_id": "other-x"},
+                            "complete": True,
+                            "events": [{"event_id": ev2_id, "applied": True}],
+                        },
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_meta_only_other_no_arg",
+                        {
+                            "metadata": {"tenant_id": "other-x"},
+                            "complete": True,
+                            "events": [{"event_id": ev2_id, "applied": True}],
+                        },
+                        None,
+                    ),
+                    (
+                        f"{scale_label}_failures",
+                        {"failures": ["timeout"], "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_last_error",
+                        {"last_error": "db_err", "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_has_more",
+                        {"has_more": True, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_next_cursor",
+                        {"next_cursor": "p2", "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_next_page_token",
+                        {"next_page_token": "tok", "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_more_available",
+                        {"more_available": True, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_truncated_count",
+                        {"truncated_count": 1, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_meta_has_more",
+                        {"metadata": {"has_more": True}, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                    (
+                        f"{scale_label}_incomplete_has_more",
+                        {"complete": False, "has_more": True, "events": [{"event_id": ev2_id, "applied": True}]},
+                        "default",
+                    ),
+                ]
+                for label, proof_data, tenant_arg in cases:
+                    _assert_blocked_case(
+                        label=label,
+                        root=root,
+                        meta=meta,
+                        temp=temp,
+                        target=target,
+                        raw_target=raw_target,
+                        raw_temp=raw_temp,
+                        desired_file=desired_file,
+                        fleet_file=fleet_file,
+                        proof_data=proof_data,
+                        tenant_arg=tenant_arg,
+                        expect_load_error=not label.endswith("_meta_only_other_no_arg"),
+                    )
+
+                if scale_label == "small":
+                    # Recovery test: pending_unlink receipt blocks when resumed with bad tenant/pagination/error.
+                    rp_rec = meta / "r9-f1-resume.receipt.json"
+                    # Use protection_state_provider failure on 2nd (pre-unlink) call to leave a real pending_unlink receipt.
+                    p_calls = {"n": 0}
+
+                    def _fail_second() -> Dict[str, Any]:
+                        p_calls["n"] += 1
+                        if p_calls["n"] >= 2:
+                            return {"errors": ["simulated_pre_unlink_failure"]}
+                        return {"desired_state": desired_obj, "fleet_state": fleet_obj}
+
+                    res_pu = apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp_rec,
+                        operator_authorization=OP_AUTH,
+                        now_ns=int(FIXED_NOW_EPOCH * 1_000_000_000),
+                        desired_state=desired_obj,
+                        fleet_state=fleet_obj,
+                        applied_event_checker=lambda rec: (
+                            {"status": "applied", "source": "applied_events_file", "event": {"event_id": rec["event_id"], "applied": True}}
+                            if rec["event_id"] == ev2_id
+                            else {"status": "not_found"}
+                        ),
+                        protection_state_provider=_fail_second,
+                        expected_tenant_id="default",
+                    )
+                    self.assertEqual(res_pu["status"], "blocked")
+                    self.assertEqual(res_pu.get("unlink_status"), "pending_unlink")
+                    self.assertTrue(temp.exists())
+
+                    for bad_lbl, bad_proof in (
+                        ("resume_meta_other", {"metadata": {"tenant_id": "other-x"}, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                        ("resume_has_more", {"has_more": True, "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                        ("resume_last_error", {"last_error": "err", "complete": True, "events": [{"event_id": ev2_id, "applied": True}]}),
+                    ):
+                        bpf = self._write_json(meta / f"{bad_lbl}.json", bad_proof)
+                        rc_rb, out_rb = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(rp_rec),
+                                "--desired-state-file", str(desired_file),
+                                "--fleet-state-file", str(fleet_file),
+                                "--applied-events-file", str(bpf),
+                                "--telemetry-tenant-id", "default",
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                        self.assertEqual(rc_rb, 1, bad_lbl)
+                        self.assertIn("input_load_error", out_rb["blocking_reasons"], bad_lbl)
+                        self.assertTrue(temp.exists(), bad_lbl)
+
+                    # Positive control resumes cleanly.
+                    pos_proof = self._write_json(
+                        meta / "r9-f1-pos.json",
+                        {
+                            "tenant_id": "default",
+                            "metadata": {"tenant_id": "default"},
+                            "complete": True,
+                            "has_more": False,
+                            "next_cursor": None,
+                            "events": [{"event_id": ev2_id, "applied": True}],
+                        },
+                    )
+                    rc_ok, out_ok = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp_rec),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--applied-events-file", str(pos_proof),
+                            "--telemetry-tenant-id", "default",
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_ok, 0)
+                    self.assertEqual(out_ok["status"], "reconciled")
+                    self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+                    self.assertFalse(temp.exists())
+                else:
+                    # Positive control on 17 MB fixture.
+                    pos_proof = self._write_json(
+                        meta / "r9-f1-17mb-pos.json",
+                        {
+                            "tenant_id": "default",
+                            "metadata": {"tenant_id": "default"},
+                            "complete": True,
+                            "has_more": False,
+                            "next_cursor": None,
+                            "events": [{"event_id": ev2_id, "applied": True}],
+                        },
+                    )
+                    rp_ok = meta / "r9-f1-17mb-ok.receipt.json"
+                    rc_d, out_d = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--applied-events-file", str(pos_proof),
+                            "--telemetry-tenant-id", "default",
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_d, 0)
+                    self.assertEqual(out_d["status"], "dry_run_eligible")
+                    rc_ok, out_ok = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp_ok),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--applied-events-file", str(pos_proof),
+                            "--telemetry-tenant-id", "default",
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_ok, 0)
+                    self.assertEqual(out_ok["status"], "reconciled")
+                    self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+                    self.assertFalse(temp.exists())
+                    self.assertTrue(rp_ok.exists())
+
+    def test_pr9532_r9_finding2_contradictory_retirement_and_worker_evidence_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r9-f2"
+            temp, target, _target_state, _temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+
+            empty_desired = self._write_json(meta / "empty_desired.json", {"bindings": [], "excluded": []})
+            paused_desired = self._write_json(
+                meta / "paused_desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "paused"}]},
+            )
+            retired_draining = self._write_json(
+                meta / "retired_draining.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "exclusion_reason": "draining"}]},
+            )
+            retired_pe_draining = self._write_json(
+                meta / "retired_pe_draining.json",
+                {
+                    "bindings": [],
+                    "excluded": [
+                        {
+                            "binding_id": bid,
+                            "status": "retired",
+                            "policy_envelope": {"stage": "paper", "exclusion_reason": "draining"},
+                        }
+                    ],
+                },
+            )
+            good_retired_obj = {
+                "bindings": [],
+                "excluded": [
+                    {
+                        "binding_id": bid,
+                        "status": "retired",
+                        "exclusion_reason": "terminal_status",
+                        "policy_envelope": {
+                            "stage": "paper",
+                            "fleet_eligible": False,
+                            "exclusion_reason": "terminal_status",
+                        },
+                    }
+                ],
+            }
+            good_retired = self._write_json(meta / "good_retired.json", good_retired_obj)
+            good_fleet_obj = {
+                "reconciler": "paper_fleet_reconciler",
+                "cycle_count": 1,
+                "is_leader": True,
+                "last_error": None,
+                "worker_count": 1,
+                "running_count": 0,
+                "workers": [
+                    {
+                        "binding_id": bid,
+                        "status": "stopped",
+                        "running": False,
+                        "last_error": None,
+                    }
+                ],
+            }
+            good_fleet = self._write_json(meta / "good_fleet.json", good_fleet_obj)
+            worker_running_true = self._write_json(
+                meta / "worker_running_true.json",
+                {
+                    **good_fleet_obj,
+                    "workers": [{"binding_id": bid, "status": "stopped", "running": True, "last_error": None}],
+                },
+            )
+            worker_state_running = self._write_json(
+                meta / "worker_state_running.json",
+                {
+                    **good_fleet_obj,
+                    "workers": [{"binding_id": bid, "status": "stopped", "state": "running", "last_error": None}],
+                },
+            )
+            proof_state_paused = self._write_json(
+                meta / "proof_state_paused.json",
+                {
+                    "binding_id": bid,
+                    "status": "retired",
+                    "state": "paused",
+                    "source": "runtime-manager",
+                    "verified_at": "2026-12-30T11:30:00Z",
+                },
+            )
+
+            for label, des_f, flt_f, prf_f, expected_reason in (
+                ("proof_state_paused", empty_desired, good_fleet, proof_state_paused, "unverified_binding_status"),
+                ("excluded_draining", retired_draining, good_fleet, None, "malformed_desired_state"),
+                ("excluded_pe_draining", retired_pe_draining, good_fleet, None, "malformed_desired_state"),
+                ("worker_running_true", good_retired, worker_running_true, None, "malformed_fleet_state"),
+                ("worker_state_running", good_retired, worker_state_running, None, "malformed_fleet_state"),
+                ("explicit_paused_control", paused_desired, good_fleet, None, "protected_paused_binding"),
+            ):
+                rp = meta / f"r9-f2-{label}.receipt.json"
+                extra = ["--retirement-proof-file", str(prf_f)] if prf_f else []
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(flt_f),
+                        *extra,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(flt_f),
+                        *extra,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn(expected_reason, out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn(expected_reason, out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # HTTP refresh flipping to worker.running=True on 3rd call leaves pending_unlink receipt & preserves temp.
+            flt_calls = [0]
+
+            class _FlipFleetHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    flt_calls[0] += 1
+                    payload = (
+                        {
+                            **good_fleet_obj,
+                            "workers": [{"binding_id": bid, "status": "stopped", "running": True, "last_error": None}],
+                        }
+                        if flt_calls[0] >= 4
+                        else good_fleet_obj
+                    )
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = HTTPServer(("127.0.0.1", 0), _FlipFleetHandler)
+            srv_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            rp_ok = meta / "r9-f2-refresh-ok.receipt.json"
+            try:
+                rc_pu, out_pu = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_ok),
+                        "--desired-state-file", str(good_retired),
+                        "--reconciler-url", srv_url,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_pu, 1)
+                self.assertIn("malformed_fleet_state", out_pu["results"][0]["blocking_reasons"])
+                self.assertEqual(out_pu["results"][0].get("unlink_status"), "pending_unlink")
+                self.assertTrue(temp.exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Resume with draining excluded binding blocks and preserves temp.
+            rc_rb, out_rb = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(retired_draining),
+                    "--fleet-state-file", str(good_fleet),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_rb, 1)
+            self.assertIn("malformed_desired_state", out_rb["results"][0]["blocking_reasons"])
+            self.assertTrue(temp.exists())
+
+            # Clean positive control resumes and reconciles merge_and_unlink.
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(good_retired),
+                    "--fleet-state-file", str(good_fleet),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "merge_and_unlink")
+            self.assertFalse(temp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
