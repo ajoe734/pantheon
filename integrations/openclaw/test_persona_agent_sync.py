@@ -1,10 +1,14 @@
 """Unit tests for persona → OpenClaw agent sync (no live gateway)."""
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
+import multiprocessing
+import os
 import subprocess
 from pathlib import Path
+from time import monotonic
 from typing import Any, Dict, List
 
 import persona_agent_sync as sync
@@ -794,45 +798,84 @@ def test_deploy_script_fails_closed_without_shared_library(monkeypatch):
 
 # --- shared registry lock: cross-process permission boundary ---------------
 
-_LOCK_CHILD = """
-import os, sys, time
-sys.path[:0] = [sys.argv[2], sys.argv[3]]
-import persona_agent_sync as s
-t = time.time()
-with s.agent_registry_lock():
-    print(round(time.time() - t, 3), flush=True)
-"""
+def _deny_registry_writes(monkeypatch, lock):
+    # Even a privileged test runner must exercise the read-only open fallback.
+    real_open = os.open
+
+    def open_file(path, flags, *args, **kwargs):
+        if path == str(lock) and flags & os.O_ACCMODE != os.O_RDONLY:
+            raise PermissionError(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
 
 
-def _run_child(lock_path: Path, tmp: Path):
-    import os
-    import sys
+def _registry_lock_child(lock, events):
+    real_flock = fcntl.flock
 
-    root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK=str(lock_path), TMPDIR=str(tmp))
-    return subprocess.Popen(
-        [sys.executable, "-c", _LOCK_CHILD, "x", str(root), str(Path(__file__).parent)],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    def observe_flock(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            # Probe the descriptor chosen by the real reconciler, then let
+            # its blocking flock run on that same descriptor.
+            info = os.fstat(fd)
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            with _pytest_chain.raises(BlockingIOError):
+                real_flock(fd, operation | fcntl.LOCK_NB)
+            events.send(("contended", info.st_dev, info.st_ino))
+        return real_flock(fd, operation)
+
+    with events, _pytest_chain.MonkeyPatch.context() as patch:
+        _deny_registry_writes(patch, lock)
+        patch.setattr(fcntl, "flock", observe_flock)
+        with sync.agent_registry_lock():
+            events.send("entered")
+            # Keep holding the lock for the parent's reverse probe.
+            events.recv()
 
 
 def test_registry_lock_read_only_existing_file_still_shared_across_processes(tmp_path, monkeypatch):
     lock = tmp_path / "state" / "lock"
     lock.parent.mkdir()
     lock.write_bytes(b"")
-    lock.chmod(0o444)  # simulates root-owned file the other identity cannot append to
+    lock.chmod(0o444)
+    original = lock.stat()
     other_tmp = tmp_path / "gateway-tmp"
     other_tmp.mkdir()
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(lock))
-    import time
+    _deny_registry_writes(monkeypatch, lock)
 
-    with sync.agent_registry_lock():
-        child = _run_child(lock, other_tmp)
-        time.sleep(1.0)
-        assert child.poll() is None, "child entered critical section while parent held shared lock"
-    out, err = child.communicate(timeout=20)
-    assert child.returncode == 0, err
-    assert float(out.strip()) >= 0.5
+    # Spawn a fresh interpreter so the child cannot inherit the held lock.
+    ctx = multiprocessing.get_context("spawn")
+    parent, worker = ctx.Pipe()
+    child = ctx.Process(target=_registry_lock_child, args=(lock, worker))
+    deadline = monotonic() + 20  # One hang guard for the entire exchange.
+
+    def next_event():
+        if not parent.poll(max(0, deadline - monotonic())):
+            _pytest_chain.fail("registry lock child stalled")
+        return parent.recv()
+
+    with parent, worker:
+        try:
+            with sync.agent_registry_lock():
+                with monkeypatch.context() as env:
+                    env.setenv("TMPDIR", str(other_tmp))
+                    child.start()
+                worker.close()
+                assert next_event() == ("contended", original.st_dev, original.st_ino)
+            assert next_event() == "entered"
+            with lock.open("rb") as probe:
+                assert os.path.samestat(original, os.fstat(probe.fileno()))
+                with _pytest_chain.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            parent.send("checked")
+            child.join(timeout=max(0, deadline - monotonic()))
+            assert child.exitcode == 0
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+    assert not (other_tmp / ".pantheon-agent-registry.lock").exists()
 
 
 def test_registry_lock_unavailable_fails_closed_without_tmp_fallback(tmp_path, monkeypatch):
