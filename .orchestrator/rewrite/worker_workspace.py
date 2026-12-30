@@ -2384,7 +2384,7 @@ def _worker_has_active_layer(worker: Any, allowed_statuses: frozenset[str]) -> b
 def _release_timestamp_state(record: Any) -> tuple[bool, bool]:
     """Return (valid_released, has_invalid_timestamp) across all record layers."""
     layers = _checked_record_layers(record)
-    if layers is None:
+    if not layers:  # absent (null) or malformed: nothing is known to be released
         return False, True
     if _delivery_has_active_or_unreleased_layer(record):
         return False, False
@@ -4232,6 +4232,47 @@ def _verify_archive_payloads(
     return None, archived_bytes
 
 
+def _recovery_hold_prefix(worktree_path: Path) -> str:
+    return f".recovery-hold-{hashlib.sha256(os.fsencode(worktree_path)).hexdigest()[:16]}-"
+
+
+def _file_identity(fd: int) -> tuple[str, int]:
+    digest, offset = hashlib.sha256(), 0
+    while chunk := os.pread(fd, 1 << 20, offset):
+        digest.update(chunk)
+        offset += len(chunk)
+    return digest.hexdigest(), stat.S_IMODE(os.fstat(fd).st_mode)
+
+
+def _reclaim_recovery_holds(worktree_path: Path, archive_dir: Path | None) -> bool:
+    """Drop earlier holds that lose nothing; True if none is left.
+
+    A held name goes only when its content has another name or is in the
+    intact archive, and nobody has it open. Anything else stays.
+    """
+    archived: set[tuple[str, int]] = set()
+    if archive_dir is not None:
+        with suppress(OSError, ValueError, KeyError, TypeError, RuntimeError):
+            manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+            if not _verify_archive_payloads(archive_dir, manifest)[0]:
+                archived = {
+                    (checksum, manifest["file_modes"][name])
+                    for name, checksum in manifest["file_checksums"].items()
+                }
+    clear = True
+    for holding in worktree_path.parent.glob(f"{_recovery_hold_prefix(worktree_path)}*"):
+        held = holding / "source"
+        with suppress(OSError, RuntimeError):
+            if os.path.lexists(held):
+                with ExitStack() as guards:
+                    fd = _take_write_lease(held, guards, prefix="recovery_source")
+                    if os.fstat(fd).st_nlink > 1 or _file_identity(fd) in archived:
+                        held.unlink()
+            holding.rmdir()
+        clear = clear and not os.path.lexists(holding)
+    return clear
+
+
 def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: int) -> bool:
     """Delete source only if it is still the archived file and nobody has it.
 
@@ -4246,18 +4287,15 @@ def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: in
             fd = _take_write_lease(held, guards, prefix="recovery_source")
 
             def archived() -> bool:
-                digest, offset = hashlib.sha256(), 0
-                while chunk := os.pread(fd, 1 << 20, offset):
-                    digest.update(chunk)
-                    offset += len(chunk)
-                info = os.fstat(fd)
                 return (
-                    stat.S_ISREG(info.st_mode)
-                    and digest.hexdigest() == checksum
-                    and stat.S_IMODE(info.st_mode) == mode
+                    stat.S_ISREG(os.fstat(fd).st_mode)
+                    and _file_identity(fd) == (checksum, mode)
                 )
 
-            if not archived() or not os.path.samestat(os.fstat(fd), source.lstat()):
+            if not archived():
+                return False
+            if not (os.path.lexists(source) and os.path.samestat(os.fstat(fd), source.lstat())):
+                held.unlink()  # replaced: the archive has this, and nobody has it open
                 return False
             source.unlink()
             # An open already under way now waits on the lease.
@@ -4267,7 +4305,10 @@ def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: in
                 os.link(held, source, follow_symlinks=False)  # never over a new file
     finally:
         # Otherwise the held name stays: it may be the only copy of a change.
-        if removed or (os.path.lexists(source) and os.path.samestat(source.lstat(), held.lstat())):
+        if os.path.lexists(held) and (
+            removed
+            or (os.path.lexists(source) and os.path.samestat(source.lstat(), held.lstat()))
+        ):
             held.unlink()
     return removed
 
@@ -4324,6 +4365,13 @@ def _quarantine_recovery_worktree(
     try:
         if _restore_would_overwrite_untracked(worktree_path):
             return False, "recovery_tracked_untracked_overlap", binding
+        prior_archive = Path(str((binding or {}).get("archive_path") or ""))
+        # At most one held file per checkout: no new attempt while one remains.
+        if not _reclaim_recovery_holds(worktree_path, (
+            prior_archive if binding is not None
+            and prior_archive.resolve().is_relative_to(archive_root.resolve()) else None
+        )):
+            return False, "recovery_hold_pending", binding
         if binding is None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             ref_slug = _task_id_slug(task_id)
@@ -4506,6 +4554,10 @@ def _quarantine_recovery_worktree(
         if _seal(worktree_path, archive_dir) != sealed:
             return False, "recovery_changed_during_verification", binding
         if same_snapshot and tracked:
+            # Publication may have created ignored files, which neither the
+            # comparisons nor the seal above cover.
+            if _restore_would_overwrite_untracked(worktree_path):
+                return False, "recovery_tracked_untracked_overlap", binding
             restored = subprocess.run(
                 ["git", "-C", str(worktree_path), "--literal-pathspecs", "restore",
                  f"--source={source_head}", "--staged", "--worktree",
@@ -4520,7 +4572,9 @@ def _quarantine_recovery_worktree(
             # deleting a source would leave that source unguarded meanwhile.
             if _verify_archive_payloads(archive_dir, manifest)[0]:
                 return False, "recovery_archive_changed_after_publication", binding
-            holding = Path(tempfile.mkdtemp(prefix=".recovery-hold-", dir=worktree_path.parent))
+            holding = Path(tempfile.mkdtemp(
+                prefix=_recovery_hold_prefix(worktree_path), dir=worktree_path.parent,
+            ))
             try:
                 for rel_path in remaining_untracked:
                     if _tree_stamp(archive_dir) != sealed[1]:
@@ -4617,6 +4671,25 @@ def _context_write_alias(worktree_path: Path, task_id: str | None) -> str | None
     except (OSError, RuntimeError) as exc:
         return f"context_destination_unverifiable: {exc}"
     return None
+
+
+def _card_authority(config: dict[str, Any], task_id: str) -> Any:
+    """The canonical fields that decide who may continue a card, read afresh."""
+    supervisor = _supervisor_module()
+    try:
+        task = supervisor.task_index_from_status(config, load_status(config)).get(task_id)
+    except (RuntimeError, OSError, ValueError):
+        return "unreadable"
+    if task is None:
+        return None
+    return (
+        task_generation(task),
+        task.get(supervisor.REVIEW_REQUEUE_INTENT_KEY),
+        *(task.get(key) for key in (
+            "status", "owner", "reviewer", "artifacts", "waiting_for",
+            "target_repo", "repository_id",
+        )),
+    )
 
 
 def prepare_worker_workspace(
@@ -4817,15 +4890,19 @@ def prepare_worker_workspace(
             f"Cannot lease isolated worker worktree for {workspace_task_id}: malformed worker_worktrees.",
         )
 
+    judged_path = Path(str(_layer(leases.get(workspace_task_id)).get("path") or worktree_path))
+
     def lease_binding() -> Any:
-        """This card's lease and the deliveries it rests on, as they are now."""
+        """Lease, linked deliveries and workers, and card authority, as of now."""
         current = _runtime_leases(state)
         lease = None if current is None else current.get(workspace_task_id)
         queue = _layer(_layer(state.get("queue")).get("events"))
         ids = (queue_event_id, _layer(lease).get("last_queue_event_id"))
-        return copy.deepcopy(
-            (current is None, lease, [queue.get(str(item)) for item in ids if item])
-        )
+        return copy.deepcopy((
+            current is None, lease, [queue.get(str(item)) for item in ids if item],
+            _activity_touching(state, workspace_task_id, judged_path),
+            _card_authority(config, workspace_task_id),
+        ))
 
     approved_binding = lease_binding()
 
@@ -6095,6 +6172,7 @@ def _cleanup_worktree_protection(
     live_paths: set[Path],
     canonical_tasks: Mapping[str, Any] | None,
     exists: bool,
+    checkout_checked: bool = False,
 ) -> tuple[str, str] | None:
     """Shared cleanup/dispatch guard returning ('active'|'skipped', reason) if protected."""
     effective_task_id = str(
@@ -6104,7 +6182,7 @@ def _cleanup_worktree_protection(
         return "active", "active_worker_root"
     if any(_paths_overlap(wt_path, live) for live in live_paths):
         return "active", "live_process_path"
-    if exists:
+    if exists and not checkout_checked:
         try:
             _check_checkout_clean_state(wt_path)
         except (OSError, RuntimeError) as exc:
@@ -6114,7 +6192,7 @@ def _cleanup_worktree_protection(
             if reason in {"unmerged_index", "index_lock"}:
                 return "skipped", reason
             return "skipped", f"unsafe_git_state:{reason}"
-    else:
+    elif not exists:
         try:
             _scan_process_users((str(wt_path),), prefix="leased_checkout")
         except (OSError, RuntimeError):
@@ -6431,6 +6509,18 @@ def _cleanup_registered_worker_worktrees(
                 (None, {}, wt_path, _worktree_record_branch(record), repository_root)
             )
 
+    def card_of(branch: str | None) -> str | None:
+        """The card whose task branch a checkout without a lease is registered on."""
+        matches = [
+            str(task_id) for task_id in (canonical_tasks or {})
+            if branch and task_branch_matches(branch, worker_task_branch(config, str(task_id)))
+        ]
+        # A live card wins over a finished one that shares the branch name.
+        return min(matches, default=None, key=lambda task_id: str(
+            _layer(canonical_tasks[task_id]).get("status") or ""
+        ) in _TERMINAL_TASK_STATUSES)
+
+
     summary: dict[str, Any] = {
         "at": utc_now(),
         "source": source,
@@ -6455,6 +6545,7 @@ def _cleanup_registered_worker_worktrees(
         if summary["removed"] >= max_removals and wt_path.exists():
             break
         summary["checked"] += 1
+        task_ref = workspace_id if workspace_id is not None else card_of(branch)
         # What is removed must still be bound as it was when judged removable.
         leased = copy.deepcopy(leases.get(workspace_id)) if workspace_id is not None else None
         try:
@@ -6464,7 +6555,7 @@ def _cleanup_registered_worker_worktrees(
         protection = _cleanup_worktree_protection(
             config,
             state,
-            task_id=workspace_id,
+            task_id=task_ref,
             lease=lease_row,
             wt_path=wt_path,
             branch=branch,
@@ -6590,7 +6681,7 @@ def _cleanup_registered_worker_worktrees(
                 continue
 
         if late_writer := _checkout_writer_refusal(
-            config, state, task_id=workspace_id or "", worktree_path=wt_path,
+            config, state, task_id=task_ref or "", worktree_path=wt_path,
         ):
             summary["failed"] += 1
             summary["details"].append({"path": str(wt_path), "error": late_writer})
@@ -6637,14 +6728,42 @@ def _cleanup_registered_worker_worktrees(
                 bound is not None
                 and _cleanup_binding(repository_root, wt_path) == bound
                 and _seal(wt_path, archive_dir) == sealed
-                and (workspace_id is None or leases.get(workspace_id) == leased)
             )
             refusal = None if unchanged else "worktree_changed_before_remove"
         except (OSError, RuntimeError) as exc:
             refusal = str(exc)
-        refusal = refusal or _checkout_writer_refusal(
-            config, state, task_id=workspace_id or "", worktree_path=wt_path,
-        )
+        # The slow checks are done: take the lease from the state as it is now
+        # and put the whole protection judgment to it again.
+        current = _runtime_leases(state)
+        if refusal is None and (
+            current is None
+            or (workspace_id is not None and current.get(workspace_id) != leased)
+        ):
+            refusal = "worktree_changed_before_remove"
+        if refusal is None:
+            try:
+                current_tasks = _supervisor_module().task_index_from_status(
+                    config, load_status(config),
+                )
+            except (RuntimeError, OSError, ValueError):
+                current_tasks = None
+            protection = _cleanup_worktree_protection(
+                config,
+                state,
+                task_id=task_ref,
+                lease=_layer(current.get(workspace_id)) if workspace_id is not None else {},
+                wt_path=wt_path,
+                branch=branch,
+                repository_root=repository_root,
+                active_roots=active_worker_workspace_roots(config, state),
+                live_paths=live_paths,
+                canonical_tasks=current_tasks,
+                exists=True,
+                checkout_checked=True,
+            )
+            # A dirty tree is removed only once its archive has been verified.
+            if protection is not None and not (force_remove and protection[1] == "resumable_wip"):
+                refusal = protection[1]
         if refusal:
             summary["failed"] += 1
             summary["details"].append({"path": str(wt_path), "error": refusal})
@@ -6659,7 +6778,7 @@ def _cleanup_registered_worker_worktrees(
             )
             continue
         if workspace_id is not None:
-            leases.pop(workspace_id, None)
+            current.pop(workspace_id, None)
         summary["removed"] += 1
         removed_paths.append(str(wt_path))
         changed = True

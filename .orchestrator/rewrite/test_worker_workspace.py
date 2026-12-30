@@ -217,6 +217,70 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
         self.assertFalse(ok, status)
         self.assertEqual(draft.read_bytes(), b"untracked WIP\x00\n")
 
+    def test_ignored_content_created_during_publication_is_not_restored_over(self) -> None:
+        def as_directory():
+            (self.worktree / "source.txt").mkdir()
+            (self.worktree / "source.txt" / "kept.cache").write_text("only copy\n")
+            return self.worktree / "source.txt" / "kept.cache"
+
+        def as_file():
+            (self.worktree / "source.txt").write_text("only copy\n")
+            return self.worktree / "source.txt"
+
+        for name, create in (("ancestor", as_directory), ("same path", as_file)):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                if create is as_file:
+                    exclude = self._git(self.worktree, "rev-parse", "--git-path", "info/exclude")
+                    (self.worktree / exclude).write_text("source.txt\n")
+                self._git(self.worktree, "rm", "-q", "source.txt")
+                created = []
+
+                def publish(_binding, create=create):
+                    created.append(create())
+                    return True
+
+                ok, status, _ = self._quarantine(publish)
+                self.assertFalse(ok, status)
+                self.assertEqual(status, "recovery_tracked_untracked_overlap")
+                self.assertEqual(created[0].read_text(), "only copy\n")
+
+    def test_source_replaced_after_the_hold_link_leaves_no_hold(self) -> None:
+        self._dirty_worktree()
+        draft = self.worktree / "draft notes.txt"
+        real = os.link
+
+        def link(source, held, **kwargs):
+            real(source, held, **kwargs)
+            if Path(held).parent.name.startswith(".recovery-hold-"):
+                replacement = self.root / "replacement"
+                replacement.write_text("newer\n")
+                replacement.replace(source)
+
+        with mock.patch.object(worker_workspace.os, "link", link):
+            ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertFalse(ok, status)
+        self.assertEqual(draft.read_text(), "newer\n")
+        self.assertEqual(list(self.root.glob(".recovery-hold-*")), [])
+
+    def test_unconfirmed_hold_is_kept_and_blocks_further_attempts(self) -> None:
+        self._dirty_worktree()
+        holding = self.root / (
+            worker_workspace._recovery_hold_prefix(self.worktree) + "earlier"
+        )
+        holding.mkdir()
+        (holding / "source").write_text("only copy\n")
+        ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertEqual((ok, status), (False, "recovery_hold_pending"))
+        self.assertEqual((holding / "source").read_text(), "only copy\n")
+        self.assertFalse(self.archive_root.exists())
+        # A hold whose content has another name loses nothing.
+        os.link(holding / "source", self.root / "reconciled")
+        ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertTrue(ok, status)
+        self.assertFalse(holding.exists())
+
     def test_path_both_tracked_and_untracked_is_refused_untouched(self) -> None:
         def unstaged_delete():
             self._git(self.worktree, "rm", "-q", "--cached", "source.txt")
@@ -3583,6 +3647,52 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             return real(*args)
 
         return mock.patch.object(worker_workspace, "_owner_archive_matches", compare)
+
+    def test_authority_or_writer_changed_after_context_is_not_leased(self) -> None:
+        real = worker_workspace.materialize_worker_context_files
+        seen: dict = {}
+
+        def card(**fields):
+            def change():
+                status = json.loads(Path(seen["config"]["paths"]["status_file"]).read_text())
+                next(t for t in status["tasks"] if t["id"] == self.task_id).update(fields)
+                self._write_status(seen["config"], next(
+                    t for t in status["tasks"] if t["id"] == self.task_id
+                ))
+            return change
+
+        def writer():
+            seen["state"]["workers"]["run-0"] = self._worker(logical_agent_id="Codex")
+
+        def capture(state):
+            seen["state"] = state
+
+        for requeue in (False, True):
+            for name, change in {
+                "artifacts": card(artifacts=["docs/evidence/"]),
+                "owner": card(owner="Codex"),
+                "generation": card(generation=2),
+                "blocked": card(status="blocked"),
+                "prior writer": writer,
+            }.items():
+                def materialize(config, request, path, change=change):
+                    result = real(config, request, path)
+                    seen["config"] = config
+                    change()
+                    return result
+
+                with self.subTest(name, requeue=requeue), mock.patch.object(
+                    worker_workspace, "materialize_worker_context_files", materialize
+                ):
+                    launches, _, _ = self._planned_exit_resume(capture, requeue=requeue)
+                    self.assertEqual(launches, [])
+
+    def test_null_prior_delivery_is_refused_without_raising(self) -> None:
+        launches, before, _ = self._planned_exit_resume(
+            lambda state: state["queue"]["events"].update({"evt-0": None})
+        )
+        self.assertEqual(launches, [])
+        self.assertEqual(self._full_snapshot(), before)
 
     def test_checkout_changed_during_last_archive_compare_is_not_leased(self) -> None:
         def hold_writer():
