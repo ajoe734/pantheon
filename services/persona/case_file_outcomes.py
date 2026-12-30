@@ -53,7 +53,7 @@ def _repair_targets(state):
 
     outbox = state["outbox"]
     for identity, row in state["decisions"].items():
-        if row["status"] == "observed" and identity not in outbox:
+        if row["status"] == "observed" and outbox.get(identity, {}).get("status") != "pending":
             continue
         for lesson in row["lessons"]:
             lesson["item_ids"] = without_statuses(lesson["item_ids"])
