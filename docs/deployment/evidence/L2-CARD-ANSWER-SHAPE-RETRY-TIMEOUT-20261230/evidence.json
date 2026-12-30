@@ -172,11 +172,51 @@
     "storage_manifest": "docs/operations/storage-manifest.json untouched; no new writer to register."
   },
   "validation": {
-    "status": "pending_task_106",
+    "status": "passed",
+    "rebased_base_sha": "91a2eab3be74a6a3946545664c504528c352cc66",
+    "tested_head_before_evidence_commit": "bcd5a43086e1701ae0062ff7711e18be3ed8f5c5",
     "provision": "timeout 90s python3 scripts/dev/provision_python_distribution.py; exit 0 (.venv-pantheon)",
-    "focused_initial_note": "Initial focused run had 4 test-expectation mismatches (test card testability string, missing _today monkeypatch, compile-slot day rollover) and 0 production failures; fixed in test_hypothesis_extraction.py. Second focused run exposed Phase 2 executing both answer-shape and independent fixed-defect retries inside the same run_pending() call; updated test assertion.",
-    "fixed_single_test": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py -k test_subsequent_independent_fixed_defect_keeps_timeout_backoff; 1 passed, 240 deselected in 8.64s (exit 0)",
-    "full_affected_suite": "pending_task_106"
+    "earlier_runs": [
+      "Focused run 1: 18 passed, 4 failed (test-expectation mismatches only: card testability string monthly_revenue vs tw_monthly_revenue.yoy, missing _today() monkeypatch, and compile-slot day rollover; 0 production failures).",
+      "Focused run 2: 21 passed, 1 failed (test_subsequent_independent_fixed_defect_keeps_timeout_backoff because Phase 2 executed both answer-shape and independent fixed-defect retries inside the same run_pending() pass); updated assertion and reran (1 passed, 240 deselected in 8.64s, exit 0).",
+      "Combined 4-file batch (task-106): timeout 300s exited 124 at ~461/~500 tests with 0 failures; NOT counted as passed. Replaced by the three split bounded batches below on the rebased head."
+    ],
+    "split_batches": [
+      {
+        "batch": "A",
+        "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "exit_code": 0,
+        "passed": 241,
+        "failed": 0,
+        "warnings": 45,
+        "seconds": 112.59
+      },
+      {
+        "batch": "B",
+        "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py",
+        "exit_code": 0,
+        "passed": 213,
+        "failed": 0,
+        "warnings": 3,
+        "seconds": 156.56
+      },
+      {
+        "batch": "C",
+        "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py",
+        "exit_code": 0,
+        "passed": 45,
+        "failed": 0,
+        "warnings": 0,
+        "seconds": 175.17
+      }
+    ],
+    "total_passed": 499,
+    "whitespace": "git diff --check origin/dev...HEAD: exit 0",
+    "scoped_artifacts_verified": [
+      "docs/deployment/evidence/L2-CARD-ANSWER-SHAPE-RETRY-TIMEOUT-20261230/evidence.json",
+      "services/source_ingestion/distillation_worker.py",
+      "services/source_ingestion/tests/test_hypothesis_extraction.py"
+    ]
   },
   "unverified_risks": [
     "Pre-tag crash window inherited from #8137: if the worker crashes after ExtractionLedger.record() commits an event but before tag_model_answer_shape_retry() runs, neither the unmodified #8137 probe nor _prior_answer_shape_paid_outcome() can see the tag. The probe fails closed (selected_without_paid_outcome) rather than fabricating a pass.",
