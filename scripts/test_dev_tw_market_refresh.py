@@ -7710,6 +7710,7 @@ def _chip_readback_record(
         else f"{prefix}:{ds}:CDF:202611:{session}" if cid == "tw-taifex-futures-options-chip"
         else f"finmind-broker-top:2330:{session}:buy:rb" if cid == "tw-finmind-broker-daily-report"
         else f"{prefix}:{ds}:TX:202701:regular:{session}" if ds == "taifex_tx_daily"
+        else f"{prefix}:{ds}:TX:ALL:{session}" if ds in ("taifex_futures_chip", "taifex_options_chip")
         else f"{prefix}:{ds}:{venue}:{meta.get('symbol') or '2330'}:{session}"
     )
     return {
@@ -7996,7 +7997,8 @@ def test_unknown_readback_state_is_an_error_not_a_missing_dataset(failure: Any) 
         ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"},
           "normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "1151224"}}}, False),  # conflicting raw dates
         ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
-                            "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0}}, True),
+                            "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0},
+          "normalized_row": {"margin_previous_balance": 10, "margin_balance": 10}}, True),
         ({"session_chain": {"connector_id": "tw-official-tpex-margin-balances", "session": "2026-12-24",
                             "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0}}, False),
         ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
@@ -10233,7 +10235,8 @@ _R8_TX_ROW = {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "2027
 def _r8_plain_payload(cid: str) -> list:
     if cid.endswith("margin-balances"):
         key = "SecuritiesCompanyCode" if "tpex" in cid else "Code"
-        return [{key: "2330", "Date": "1151224", "MarginPurchaseBalance": "10", "ShortSaleBalance": "1"}]
+        return [{key: "2330", "Date": "1151224", "MarginPurchaseBalancePreviousDay": "9",
+                 "MarginPurchaseBalance": "10", "ShortSaleBalancePreviousDay": "1", "ShortSaleBalance": "1"}]
     if cid == "tw-official-tpex-institutional-flow":
         return [{"Date": "20261224", "SecuritiesCompanyCode": "6488"}]
     if cid == "tw-taifex-tx-daily":
@@ -11147,3 +11150,79 @@ def test_r22_broker_dlq_replay_cannot_fetch_or_write_a_closed_or_unpublished_day
             runtime.pipeline.replay_source_event(event)
     assert len(requests) == (1 if written else 0), requests
     assert bool(list((tmp_path / "store").rglob(f"date={day}*"))) is written
+
+
+@pytest.mark.parametrize("cid", ["tw-official-twse-margin-balances", "tw-official-tpex-margin-balances"])
+def test_r23_chain_claim_without_any_comparable_balance_is_not_complete(tmp_path: Path, monkeypatch, cid: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    key = "SecuritiesCompanyCode" if "tpex" in cid else "Code"
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            holder["raw_row"] = {key: "2330"}
+            holder["ingest_time"] = "2026-12-25T00:25:00Z"
+            holder.pop("payload_raw_dates", None)
+        for name in ("margin_previous_balance", "margin_balance", "short_previous_balance", "short_balance"):
+            meta["normalized_row"][name] = None
+        meta["normalized_row"]["session_chain"] = _r10_chain(cid)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "session_chain" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("cid,field,value", [
+    ("tw-taifex-tx-daily", "source_id", (":regular:", ":after_hours:")),
+    ("tw-taifex-tx-daily", "raw", ("Contract", "MTX")),
+    ("tw-taifex-institutional-positions", "source_id", None),
+    ("tw-taifex-put-call", "source_id", (":ALL:", ":OTHER:")),
+    ("tw-official-tpex-institutional-flow", "raw", ("SecuritiesCompanyCode", "9999")),
+])
+def test_r23_record_identity_must_match_its_id_and_raw_row(tmp_path: Path, monkeypatch, cid, field, value) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def change(meta: dict, stored: dict) -> None:
+        if field == "raw":
+            raws = [h["raw_row"] for h in (meta, meta["normalized_row"]) if h.get("raw_row")]
+            assert raws
+            for raw in raws:
+                raw[value[0]] = value[1]
+
+    def rename(connector: dict, receipts: list) -> None:
+        if field == "source_id":
+            record = connector["latest_source_record"]
+            if value is None:
+                parts = record["source_id"].split(":")
+                parts[3] = "OTHER"
+                record["source_id"] = ":".join(parts)
+            else:
+                assert value[0] in record["source_id"]
+                record["source_id"] = record["source_id"].replace(*value)
+
+    day = "2026-11-17" if cid == "tw-taifex-put-call" else "2026-12-24"
+    call = _r8_plain_call(cid, _r8_plain_payload(cid))
+    if day == "2026-11-17":
+        call = _r8_plain_call(cid, json.loads(
+            (_R8_TAIFEX / "put_call_ratio_json_recorded.json").read_text(encoding="utf-8-sig")))
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date=day,
+        now="2026-11-18T08:25:00+08:00" if day == "2026-11-17" else "2026-12-25T08:25:00+08:00",
+        symbols="2330.TW", tamper=change, tamper_state=rename)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("first,second", [("06:49", "06:50"), ("06:50", "06:49"), ("06:50", "06:50")])
+def test_r23_preflight_and_prepare_pick_one_session_from_two_clocks(monkeypatch, first: str, second: str) -> None:
+    preflight_now, selected = (f"2026-12-25T{clock}:00+08:00" for clock in (first, second))
+    monkeypatch.setenv("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", selected)
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    pinned = _run_preflight_script(
+        False, datetime.fromisoformat(preflight_now), _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"),
+        profile=(cid, ds), readback=None)
+    expected = "2026-12-24" if second >= "06:50" else "2026-12-23"
+    assert pinned["session_date"] == expected, pinned

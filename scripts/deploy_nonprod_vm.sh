@@ -3044,9 +3044,10 @@ import json, os, sys, urllib.error, urllib.parse, urllib.request
 from datetime import date, datetime, time, timedelta, timezone
 tz = timezone(timedelta(hours=8))
 force = str(sys.argv[1]).lower() == "true"
+# Same precedence as the refresh main flow, so preflight and prepare can never pick different sessions.
 pinned_now = (
-os.environ.get("PANTHEON_REFRESH_PREFLIGHT_NOW", "").strip()
-or os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
+os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
+or os.environ.get("PANTHEON_REFRESH_PREFLIGHT_NOW", "").strip()
 )
 try:
  now_u = datetime.fromisoformat(pinned_now.replace("Z", "+00:00")) if pinned_now else datetime.now(timezone.utc)

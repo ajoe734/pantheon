@@ -1,6 +1,6 @@
 """One-time and resumable FinMind broker-branch backfill (TaiwanStockTradingDailyReport).
 
-Walks weekdays over a two-year window (or a bounded date sub-window), fetches each date's
+Walks governed sessions (weekdays outside calendar coverage) over a two-year window (or a bounded date sub-window), fetches each date's
 SponsorPro storage-object parquet body through the bulk parquet adapter, aggregates per
 (date, symbol, branch) inside pyarrow, ranks the top-20 buy and top-20 sell branches by net
 quantity for every symbol, and writes compact records into the governed ``keyed/tw_broker_top``
@@ -55,6 +55,7 @@ from .connectors.finmind_taiwan import (
     FinMindLiveFetcher,
     FinMindQuotaError,
     FinMindTransientError,
+    broker_record_identity_error,
     sanitize_finmind_message,
     _broker_absent,
     _broker_symbol,
@@ -112,6 +113,15 @@ def weekdays(start: date, end: date) -> Iterable[date]:
     day = start
     while day <= end:
         if day.weekday() < 5:
+            yield day
+        day += timedelta(days=1)
+
+
+def session_days(start: date, end: date) -> Iterable[date]:
+    """Governed sessions: calendar closures skipped, makeup Saturdays kept; weekdays outside coverage."""
+    day = start
+    while day <= end:
+        if governed_chip_session_day(day):
             yield day
         day += timedelta(days=1)
 
@@ -303,6 +313,7 @@ def run_backfill(
     max_session_rows: int = BACKFILL_MAX_SESSION_ROWS,
     run_id: str = "",
     market_open_guard: Callable[[], str | None] | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> BackfillResult:
     from .daily_bars_store import DailyBudgetError, KeyedDatasetError, keyed_dataset_store
 
@@ -399,8 +410,10 @@ def run_backfill(
     last_request: float | None = None
     run_started = clock()
 
-    for day in weekdays(start, end):
+    for day in session_days(start, end):
         day_s = day.isoformat()
+        if broker_trade_date_error(day_s, now()):
+            continue  # not yet published: no request, no record, stays remaining
         if day_s in completed and (day_s in empty_set or day_s in partition_stats or not partition_stats):
             # If the date was marked complete in state and its keyed partition exists (or it was an empty holiday),
             # skip without refetching.
@@ -422,6 +435,7 @@ def run_backfill(
                 if (
                     readback["coverage"]["partition_verified"]
                     and readback["coverage"]["single_sided_count"] == 0
+                    and readback["coverage"]["identity_conflict_count"] == 0
                     and readback["coverage"]["symbols_with_both_sides"] >= MIN_STORED_SYMBOLS
                 ):
                     p_rows, p_bytes = partition_stats[day_s]
@@ -471,9 +485,11 @@ def run_backfill(
                     result.stopped_reason = "max_wall_seconds_reached"
                     break
         last_request = clock()
+        counted = False
         try:
             raw, meta = fetcher.fetch_storage_objects_raw(FINMIND_BROKER_REPORT_DATASET, day_s)
             result.requests_made += 1
+            counted = True
             if raw[:4] == PARQUET_MAGIC:
                 try:
                     agg = aggregate_branch_rows(raw, expected_trade_date=day_s)
@@ -489,12 +505,16 @@ def run_backfill(
                     raise FinMindFetchError("unexpected non-parquet storage_objects body")
                 agg = []
         except FinMindCredentialError as exc:
+            result.requests_made += int(not counted and bool(getattr(exc, "request_sent", False)))
             result.status, result.reason = "credential_unavailable", type(exc).__name__
             break
         except FinMindQuotaError as exc:
+            result.requests_made += int(not counted and bool(getattr(exc, "request_sent", False)))
             result.status, result.reason = "quota_exhausted", type(exc).__name__
             break
         except (FinMindFetchError, OSError, ImportError) as exc:
+            # A request that left the process is counted even when it failed, so max_requests bounds real calls.
+            result.requests_made += int(not counted and bool(getattr(exc, "request_sent", False)))
             result.failed[day_s] = _safe_reason(exc, token)[:200]
             result.status = "partial"
             _emit_safe_traceback(day_s, token)
@@ -607,8 +627,7 @@ def run_backfill(
 
     if result.failed and result.status == "ok":
         result.status = "partial"
-    all_weekdays = [d.isoformat() for d in weekdays(start, end)]
-    result.remaining_dates_count = sum(1 for d in all_weekdays if d not in completed)
+    result.remaining_dates_count = sum(1 for d in session_days(start, end) if d.isoformat() not in completed)
     result.total_stored_sessions = len(partition_stats)
     result.total_stored_rows = running_total_rows
     result.total_stored_bytes = running_total_bytes
@@ -836,14 +855,26 @@ def _emit_safe_traceback(day_s: str, token: str | None) -> None:
     print(f"[finmind_broker_backfill] session {day_s} failed:\n{tb.rstrip()}", file=sys.stderr, flush=True)
 
 
+def _identity_conflicts(store: Any, trade_date: str) -> set[str]:
+    """Symbols whose persisted rows contradict their own id, connector or dates; they are fetched again."""
+    out: set[str] = set()
+    for record in store.records(trade_date):
+        keyed = store.key_of(record)
+        if keyed is not None and (record.get("dataset") not in (None, "tw_broker_top")
+                                  or broker_record_identity_error(record, trade_date)):
+            out.add(keyed[0][0])
+    return out
+
+
 def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | None) -> dict[str, Any]:
     """Coverage is measured from verified persisted keys, including on a complete receipt's rerun."""
     check = store.verify_partition(trade_date)
     per_symbol: dict[str, set[str]] = defaultdict(set)
     sides = {"buy": 0, "sell": 0}
+    conflicting = _identity_conflicts(store, trade_date) if check.get("verified") else set()
     if check.get("verified"):
         for symbol, day, side, rank in check["keys"]:
-            if day == trade_date and side in sides:
+            if day == trade_date and side in sides and symbol not in conflicting:
                 per_symbol[symbol].add(side)
                 sides[side] += 1
     both_sides = {symbol for symbol, values in per_symbol.items() if values == {"buy", "sell"}}
@@ -854,6 +885,7 @@ def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | Non
         "partition_verified": bool(check.get("verified")),
         "symbols_with_both_sides": len(both_sides),
         "single_sided_count": len(single_sided), "single_sided_sample": single_sided[:20],
+        "identity_conflict_count": len(conflicting), "identity_conflict_sample": sorted(conflicting)[:20],
     }
     if expected is None:
         coverage.update(expected_symbols=None, missing_symbols=None)
@@ -866,6 +898,8 @@ def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | Non
         reason = f"coverage_unverified: persisted partition {check.get('reason')}"
     elif not expected:
         reason = "coverage_unverified: daily_bars has no traded share for the session"
+    elif conflicting:
+        reason = f"coverage_unverified: {len(conflicting)} stored symbols contradict their own identity"
     elif single_sided:
         reason = f"coverage incomplete: {len(single_sided)} stored symbols lack buy or sell side"
     elif ratio > COVERAGE_MAX_MISSING_RATIO or len(both_sides) < MIN_STORED_SYMBOLS:
@@ -1196,6 +1230,7 @@ def run_whole_market_session(
             if day == trade_date:
                 sides[symbol].add(side)
     done = {sym for sym, values in sides.items() if values == {"buy", "sell"}}
+    done -= _identity_conflicts(store, trade_date) if check.get("verified") else set()
     attempted = set(cursor.get("attempted_symbols", [])) & expected
     attempted.update(done & expected)
     if readback["status"] == "complete" and attempted >= expected:

@@ -1248,3 +1248,48 @@ def test_r22_margin_raw_layer_identity_cannot_anchor(tmp_path, key, value) -> No
     following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "500"} for row in _balances(1, 0)]
     with pytest.raises(SourceEvidenceError, match="inconsistent row"):
         fetch(following)
+
+
+@pytest.mark.parametrize("extra", [
+    {"venue": "TPEx"}, {"symbol_canonical": "9999.TWO"}, {"dataset": "tw_broker_top"},
+    {"raw_row": {"venue": "TPEx"}},
+])
+def test_r23_a_row_the_readback_would_refuse_is_never_written(tmp_path: Path, monkeypatch, extra: dict) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    _r11_margin_run(tmp_path, _r11_margin(10, 20), 24)  # stores 12/23
+    payload = _r11_margin(20, 30)
+    payload[0] = {**payload[0], **extra}
+    with pytest.raises(SourceEvidenceError):
+        _r11_margin_run(tmp_path, payload, 25)
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda row: row.update(source_id=row["source_id"].replace(":TWSE:", ":TPEx:")),
+    lambda row: row.update(dataset="tw_broker_top"),
+])
+def test_r23_lookups_judge_the_outer_identity_of_a_stored_row(tmp_path: Path, monkeypatch, tamper) -> None:
+    from services.source_ingestion.chip_publication_schedule import (
+        ChipSessionUndecidable, stored_margin_earlier_sessions_lookup, stored_margin_session_lookup,
+    )
+    import services.source_ingestion.chip_publication_schedule as schedule
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    _r11_margin_run(tmp_path, _r11_margin(10, 20), 24)
+    rows = schedule._stored_margin_rows(tmp_path, date(2026, 12, 23))
+    for row in rows:
+        tamper(row)
+    monkeypatch.setattr(schedule, "_stored_margin_rows", lambda root, session: rows)
+    for lookup in (stored_margin_session_lookup(tmp_path), stored_margin_earlier_sessions_lookup(tmp_path)):
+        with pytest.raises(ChipSessionUndecidable, match="inconsistent row"):
+            lookup(TWSE_MARGIN, date(2026, 12, 23))
+
+
+@pytest.mark.parametrize("rows,without_previous,without_current,refused", [
+    (1, 1, 1, True), (1, 1, 0, True), (1, 0, 1, True), (10, 1, 1, False), (10, 0, 0, False), (10, 0, 2, True),
+])
+def test_r23_a_chain_claim_must_be_possible_for_its_batch(rows, without_previous, without_current, refused) -> None:
+    from services.source_ingestion.chip_publication_schedule import margin_chain_claim_error
+
+    chain = {"matched_count": min(rows, 9), "mismatched_count": 0}
+    assert bool(margin_chain_claim_error(chain, rows, without_previous, without_current)) is refused

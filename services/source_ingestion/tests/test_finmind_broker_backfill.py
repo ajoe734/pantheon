@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -561,8 +561,8 @@ def test_two_year_default_backfill_window_survives_delete_mode_retention_sweep(t
         sleep=lambda s: None,
     )
     assert result.status == "ok"
-    expected_days = [d.isoformat() for d in weekdays(start_day, end_day)]
-    assert len(expected_days) >= 520
+    expected_days = [d.isoformat() for d in fbb.session_days(start_day, end_day)]
+    assert len(expected_days) >= 500
     assert result.completed == expected_days
 
     store = keyed_dataset_store(root, "tw_broker_top")
@@ -737,3 +737,37 @@ def test_backfill_refuses_a_body_dated_another_day(tmp_path) -> None:
     assert result.completed == ["2026-06-08"] and list(result.failed) == ["2026-06-09"]
     assert result.status == "partial"
     assert keyed_dataset_store(tmp_path, "tw_broker_top").records("2026-06-09") == []
+
+
+@pytest.mark.parametrize("day,requested", [
+    (date(2026, 12, 25), False),  # governed closure
+    (date(2027, 1, 5), False),  # a session, not yet published at the injected clock
+    (date(2026, 12, 24), True),
+])
+def test_r23_backfill_requests_only_published_sessions(tmp_path, day, requested) -> None:
+    fetcher = FakeFetcher()
+    result = run_backfill(output_dir=tmp_path, start=day, end=day, fetcher=fetcher, sleep=lambda s: None,
+                          now=lambda: datetime(2027, 1, 4, 8, 0, tzinfo=timezone.utc))
+    assert fetcher.calls == ([day.isoformat()] if requested else [])
+    assert result.requests_made == len(fetcher.calls)
+    assert result.completed == fetcher.calls
+
+
+def test_r23_session_days_keep_makeup_days_and_history_outside_coverage(monkeypatch) -> None:
+    assert date(2024, 11, 11) in set(fbb.session_days(date(2024, 11, 9), date(2024, 11, 11)))
+    assert date(2024, 11, 9) not in set(fbb.session_days(date(2024, 11, 9), date(2024, 11, 11)))
+    monkeypatch.setattr(fbb, "governed_chip_session_day", lambda d: d == date(2026, 12, 26))
+    assert list(fbb.session_days(date(2026, 12, 25), date(2026, 12, 28))) == [date(2026, 12, 26)]
+
+
+def test_r23_failed_requests_that_were_sent_count_against_max_requests(tmp_path) -> None:
+    class Failing(FakeFetcher):
+        def fetch_storage_objects_raw(self, dataset, date):
+            self.calls.append(date)
+            raise fbb.FinMindFetchError("boom", request_sent=True)
+
+    fetcher = Failing()
+    result = run_backfill(output_dir=tmp_path, start=date(2026, 12, 21), end=date(2026, 12, 24),
+                          fetcher=fetcher, sleep=lambda s: None, max_requests=1)
+    assert (len(fetcher.calls), result.requests_made) == (1, 1)
+    assert result.stopped_reason == "max_requests_reached"

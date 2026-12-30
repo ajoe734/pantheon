@@ -2139,6 +2139,14 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 f"{self.connector_id} {dataset}: mixed resolved session dates in one full-market batch: "
                 f"{sorted({r['date'] for r in out})!r}"
             )
+        if dataset == "tw_margin_short_balance":
+            # The readback and both previous-session lookups refuse such a row, so it is never written.
+            from ..chip_publication_schedule import margin_row_value_error
+
+            for row in out:
+                problem = margin_row_value_error(row, row, self.connector_id)
+                if problem:
+                    raise SourceEvidenceError(f"{self.connector_id} {dataset} {row.get('symbol')}: {problem}")
         if inferred_rows and dataset == "tw_margin_short_balance" and self.previous_session_lookup is not None:
             from ..chip_publication_schedule import (
                 previous_chip_session, refuse_unbalanced_margin_batch, verify_margin_session_chain,

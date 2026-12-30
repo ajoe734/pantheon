@@ -318,6 +318,31 @@ def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
     return stated_row_date_conflicts(holders, date.fromisoformat(day), also_keys=frozenset({"mdate"}), parse=parse)
 
 
+def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | None:
+    """Why a stored ``finmind-broker-top:symbol:date:side:x`` record contradicts its own id or declared dates.
+
+    ``x`` is the rank in the compact keyed form and a row hash in the adapter form."""
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+    holders = (record, meta, row)
+    source_id = str(record.get("source_id") or "")
+    parts = source_id.split(":")
+    if len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or not parts[4]:
+        return f"source_id {source_id!r} does not name a broker row of {day}"
+    for key, named in (("symbol", parts[1]), ("side", parts[3]), ("rank", parts[4])):
+        if key == "rank" and len(named) > 3:
+            continue
+        stated = {str(h[key]).strip() for h in (meta, row) if h.get(key) not in (None, "")}
+        if stated - {named}:
+            return f"source_id {source_id!r} contradicts {key} {sorted(stated)!r}"
+    connector = "tw-finmind-broker-daily-report"
+    stated = [h["connector_id"] for h in holders if h.get("connector_id") not in (None, "")]
+    if any(value != connector for value in stated):
+        return f"record names connector_id {stated!r}, not {connector!r}"
+    bad = broker_stated_date_conflicts(holders, day)
+    return f"record trade dates {bad} are not session {day}" if bad else None
+
+
 def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:
     """True when a date or stock code stated above the broker rows contradicts the request or a row."""
     if not isinstance(payload, Mapping):

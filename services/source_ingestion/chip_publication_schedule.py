@@ -1327,11 +1327,41 @@ def _chip_source_id_error(source_id: Any, connector_id: str, dataset: str, meta:
         symbols = {str(x["symbol"]).strip().upper() for x in (meta, row) if x.get("symbol")}
         if parts[2].upper() not in venues or stated - {parts[2].upper()} or symbols - {parts[3].upper()}:
             return bad
-        return None
-    for key, named in (("contract", parts[2]), ("contract_month", parts[3] if size == 6 else None)):
+        return _raw_identity_error(meta, row, {"symbol": parts[3].upper()}, bad)
+    if size == 6:
+        named = {"contract": parts[2], "contract_month": parts[3], "trading_session": parts[4]}
+    else:
+        named = {"contract": parts[2], "participant_group": parts[3]}
+    for key, value in named.items():
         stated = {str(x[key]).strip() for x in (meta, row) if x.get(key)}
-        if named is not None and stated - {named}:
+        # Put/call rows have no participant group; their writer names them ``ALL``.
+        if stated - {value} or (key == "participant_group" and not stated and value != "ALL"):
             return bad
+    return _raw_identity_error(meta, row, named, bad)
+
+
+def _raw_identity_error(meta: Mapping[str, Any], row: Mapping[str, Any], named: Mapping[str, str], bad: str) -> str | None:
+    """Every raw layer that states a part of the id must state the same one, read with the writer's own columns."""
+    from .connectors import taiwan_official as official
+
+    tx = "trading_session" in named
+    columns = {
+        "symbol": (official._FULL_MARKET_SYMBOL_COLUMNS, str.upper),
+        "contract": (("Contract", "契約名稱", "商品名稱", "商品代號", "契約代號", "contract", "ContractCode"),
+                     str.upper if tx else lambda v: official._TAIFEX_CONTRACT_ALIASES.get(v, v)),
+        "contract_month": (("ContractMonth(Week)",), str),
+        "trading_session": (("TradingSession",), lambda v: official._TX_DAILY_SESSIONS.get(v, v)),
+        "participant_group": (("身分別", "身份別", "ParticipantGroup", "participant_group", "Identity", "Item"), str),
+    }
+    for holder in (meta, row):
+        level = holder.get("raw_row")
+        while isinstance(level, Mapping):
+            for key, value in named.items():
+                names, canonical = columns[key]
+                if any(official._is_stated(level.get(name)) and canonical(str(level[name]).strip()) != value
+                       for name in names):
+                    return f"{bad}: raw {key} disagrees"
+            level = level.get("raw_row")
     return None
 
 
@@ -1351,6 +1381,35 @@ def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str |
     else:
         ok = False
     return None if ok else bad
+
+
+def margin_chain_claim_error(chain: Mapping[str, Any], rows: int, without_previous: int, without_current: int) -> str | None:
+    """Why a batch of ``rows`` stored rows cannot carry ``chain``: the write gates restated for readback and lookups."""
+    compared = chain.get("matched_count", 0) + chain.get("mismatched_count", 0)
+    if compared > rows - without_previous:
+        return (f"session_chain compares {compared} rows but only {rows - without_previous} of {rows} "
+                "carry a previous balance")
+    if rows - without_current < MARGIN_CHAIN_MIN_MATCH_RATIO * rows:
+        return f"session_chain batch has current balances on only {rows - without_current} of {rows} rows"
+    return None
+
+
+def _lacks_balances(row: Mapping[str, Any], *keys: str) -> bool:
+    return all(_numeric_balance(row.get(key)) is None for key in keys)
+
+
+def _refuse_impossible_chain_claims(connector_id: str, session: date,
+                                    chained: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Any]]]) -> None:
+    """``chained``: symbol -> (chain, normalized_row) of every chained row of one stored session."""
+    values = [nrow for _, nrow in chained.values()]
+    without_previous = sum(_lacks_balances(n, "margin_previous_balance", "short_previous_balance") for n in values)
+    without_current = sum(_lacks_balances(n, "margin_balance", "short_balance") for n in values)
+    for chain, _ in chained.values():
+        problem = margin_chain_claim_error(chain, len(values), without_previous, without_current)
+        if problem:
+            raise ChipSessionUndecidable(
+                f"{connector_id}: previous session {session.isoformat()} holds invalid session_chain evidence: {problem}"
+            )
 
 
 def _keyed_receipt_error(refs, dataset, run_id, day, count, content):
@@ -1472,6 +1531,12 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
                   for k in ("date", "trade_date")} - {"", day}
         if stated:
             return e(f"record trade dates {sorted(stated)!r} are not session {day}")
+        if record is not None:
+            from .connectors.finmind_taiwan import broker_record_identity_error
+
+            problem = broker_record_identity_error({**record, "metadata": meta}, day)
+            if problem:
+                return e(problem)
     mode = keyed_datasets_write_mode()
     if mode != "run_files" and dataset in KEYED_DATASETS:
         content: dict[tuple, tuple] = {}
@@ -1518,6 +1583,12 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         problem = margin_row_value_error(meta, row, connector_id)
         if problem:
             return e(problem)
+        if chains:
+            problem = margin_chain_claim_error(
+                chains[0], count, _lacks_balances(row, "margin_previous_balance", "short_previous_balance"),
+                _lacks_balances(row, "margin_balance", "short_balance"))
+            if problem:
+                return e(problem)
     if record is not None and not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
         problem = _chip_source_id_error(record.get("source_id"), connector_id, dataset, meta, row)
         if problem:
@@ -1691,7 +1762,8 @@ def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequ
                   | {str(v) for v in broken})
 
 
-def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> bool:
+def _stored_row_is_of_session(connector_id: str, row: Mapping[str, Any], meta: Mapping[str, Any],
+                              nrow: Mapping[str, Any], session: date) -> bool:
     """True for a row dated ``session``, False for an undated legacy row; a contradicting or broken date fails closed."""
     chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
     if any(chain != chains[0] for chain in chains):
@@ -1711,7 +1783,19 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds an inconsistent row: {problem}"
         )
-    return any(str(v or "").strip() for v in (meta.get("date"), nrow.get("date")))
+    dated = any(str(v or "").strip() for v in (meta.get("date"), nrow.get("date")))
+    if dated or chains:
+        if row.get("dataset") not in (None, "", MARGIN_DATASET):
+            problem = f"stored dataset {row.get('dataset')!r} is not {MARGIN_DATASET!r}"
+        elif row.get("source_id") not in (None, ""):
+            problem = _chip_source_id_error(row.get("source_id"), connector_id, MARGIN_DATASET, meta, nrow)
+        else:
+            problem = None
+        if problem:
+            raise ChipSessionUndecidable(
+                f"{connector_id}: stored margin partition {session.isoformat()} holds an inconsistent row: {problem}"
+            )
+    return dated
 
 
 def _taipei_day(value: Any) -> str:
@@ -1802,6 +1886,7 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
         out: dict[str, dict[str, Any]] = {}
         unproven: set[str] = set()
         saw_connector = False
+        chained: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
         for row in rows:
             if row.get("connector_id") != connector_id:
                 continue
@@ -1809,7 +1894,7 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
             meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
             nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
             chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
-            dated = _stored_row_is_of_session(connector_id, meta, nrow, session)
+            dated = _stored_row_is_of_session(connector_id, row, meta, nrow, session)
             if not dated and not chains:
                 continue  # stored before sessions were stamped: neither a date nor a chain
             symbol = _anchor_symbol(connector_id, meta, nrow, session)
@@ -1820,10 +1905,13 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
                     or any(margin_session_chain_error(c, connector_id, day) for c in chains)):
                 unproven.add(symbol)
                 continue
+            if chains:
+                chained[symbol] = (chains[0], nrow)
             out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
             out[symbol].update(
                 {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
             )
+        _refuse_impossible_chain_claims(connector_id, session, chained)
         if unproven - set(out):
             raise ChipSessionUndecidable(
                 f"{connector_id}: previous session {session.isoformat()} holds {len(unproven - set(out))} row(s) "
@@ -1852,14 +1940,19 @@ def stored_margin_earlier_sessions_lookup(
             if index:
                 session = previous_chip_session(session, is_session_day=is_session_day)
             out: dict[str, dict[str, Any]] = {}
+            chained: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
             for row in _stored_margin_rows(root, session):
                 if row.get("connector_id") != connector_id:
                     continue
                 meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
                 nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                if not _stored_row_is_of_session(connector_id, meta, nrow, session):
+                if not _stored_row_is_of_session(connector_id, row, meta, nrow, session):
                     continue
                 symbol = _anchor_symbol(connector_id, meta, nrow, session)
+                chain = meta.get("session_chain") or nrow.get("session_chain")
+                # A wrong chain proves nothing here either way; a well-formed one must be possible for its batch.
+                if chain is not None and not margin_session_chain_error(chain, connector_id, session.isoformat()):
+                    chained[symbol] = (chain, nrow)
                 entry: dict[str, Any] = {
                     "margin_balance": nrow.get("margin_balance"),
                     "short_balance": nrow.get("short_balance"),
@@ -1868,6 +1961,7 @@ def stored_margin_earlier_sessions_lookup(
                     entry["margin_previous_balance"] = nrow.get("margin_previous_balance")
                     entry["short_previous_balance"] = nrow.get("short_previous_balance")
                 out[symbol] = entry
+            _refuse_impossible_chain_claims(connector_id, session, chained)
             if out:
                 found.append((session, out))
         return tuple(found)
