@@ -1944,8 +1944,11 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 fetch_time,
                 payload_date=payload_date,
                 payload_raw_dates=payload_raw_dates,
+                received=[payload if isinstance(payload, Mapping) else None, *_rows_from_payload(payload)],
             )
             provider_listed_count = len(normalized_rows)
+        elif dataset in {*_GOVERNED_DAILY_FLOW_DATASETS, "tw_securities_lending", "tw_day_trading"}:
+            self._refuse_unwritable_official_rows(dataset, normalized_rows, payload, fetch_time)
         normalized_rows = _prioritize_normalized_rows(
             normalized_rows,
             _priority_symbols_for_venue(priority_symbols, venue),
@@ -1996,6 +1999,21 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
 
         return is_full_market_chip_connector(self.connector_id)
 
+    def _refuse_unwritable_official_rows(
+        self, dataset: str, rows: Sequence[Mapping[str, Any]], payload: Any, fetch_time: datetime | None
+    ) -> None:
+        """The full-market write gate for a generic chip dataset: a closed session and no contradicting date."""
+        label = f"{self.connector_id} {dataset}"
+        sessions = {str(row.get("date")) for row in rows}
+        for session in sorted(sessions):
+            _refuse_unacquirable_session(label, session, fetch_time or datetime.now(timezone.utc))
+        if isinstance(payload, Mapping) and sessions:
+            _refuse_envelope_date_conflict(payload, sessions)
+        for raw in _rows_from_payload(payload):
+            day = _extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=dataset)
+            if day:
+                _refuse_response_date_conflict(label, [raw], day)
+
     def _stamp_full_market_sessions(
         self,
         dataset: str,
@@ -2004,6 +2022,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         *,
         payload_date: str | None = None,
         payload_raw_dates: Mapping[str, Any] | None = None,
+        received: Sequence[Any] = (),
     ) -> tuple[dict[str, Any], ...]:
         """Every stored row carries its session date; rows are only kept when they are listed shares/ETFs.
 
@@ -2105,6 +2124,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 )
         for session in sorted({r["date"] for r in out}):
             _refuse_unacquirable_session(f"{self.connector_id} {dataset}", session, when)
+            _refuse_response_date_conflict(f"{self.connector_id} {dataset}", received, session)
         if len({r["date"] for r in out}) > 1:
             raise SourceEvidenceError(
                 f"{self.connector_id} {dataset}: mixed resolved session dates in one full-market batch: "
@@ -3351,6 +3371,16 @@ def _refuse_unacquirable_session(table: str, session: Any, acquired: datetime) -
         raise SourceEvidenceError(f"{table}: {problem}")
 
 
+def _refuse_response_date_conflict(dataset: str, holders: Sequence[Any], session: str) -> None:
+    """Every date the response header or any provider row states is ``session``. Run on the rows as received,
+    before a filter or a join drops some of them: they prove the date and the empty set."""
+    from ..chip_publication_schedule import stated_row_date_conflicts
+
+    bad = stated_row_date_conflicts(holders, date.fromisoformat(session))
+    if bad:
+        raise SourceEvidenceError(f"{dataset}: raw dates {bad} conflict with session {session}")
+
+
 def _refuse_unwritable_taifex_rows(dataset: str, rows: Sequence[Mapping[str, Any]]) -> None:
     """Every date any raw layer states is the row's session, and that session was collectable now."""
     from ..chip_publication_schedule import stated_row_date_conflicts
@@ -3359,9 +3389,7 @@ def _refuse_unwritable_taifex_rows(dataset: str, rows: Sequence[Mapping[str, Any
     for session in sorted({str(row.get("date")) for row in rows}):
         _refuse_unacquirable_session(dataset, session, now)
     for row in rows:
-        # ``event_time`` is left to the storage writer, which already refuses one outside the partition.
-        raws = [{k: v for k, v in (row.get(key) or {}).items() if k != "event_time"}
-                for key in ("raw_row", "raw_market_row", "raw_margin_row")]
+        raws = [row.get(key) for key in ("raw_row", "raw_market_row", "raw_margin_row")]
         bad = stated_row_date_conflicts(raws, date.fromisoformat(str(row["date"])))
         if bad:
             raise SourceEvidenceError(f"{dataset}: raw dates {bad} conflict with session {row['date']}")
@@ -3413,6 +3441,7 @@ def taifex_ssf_normalized_rows(
     scope_mode = "scoped" if scope else "all"
     scope_list = sorted(scope)
     margins: dict[str, dict[str, Any]] = {}
+    dated_rows: list[Mapping[str, Any]] = [payload]
     margin_contracts_by_underlying: dict[str, set[str]] = {}
     latest_margin_date = ""
     _refuse_envelope_wrappers(payload, tables=True)
@@ -3427,6 +3456,7 @@ def taifex_ssf_normalized_rows(
         if table not in payload:
             continue
         for row in _ssf_payload_rows(table, payload.get(table), _TAIFEX_SSF_MARGIN_REQUIRED):
+            dated_rows.append(row)
             _refuse_conflicting_aliases(table, row, _TAIFEX_SSF_COLUMN_ALIASES)
             _refuse_broken_identity(table, row)
             margin_date = _extract_strict_chip_raw_date(row, connector_id=table, dataset=TAIFEX_SSF_DATASET)
@@ -3628,7 +3658,7 @@ def taifex_ssf_normalized_rows(
             f"DailyMarketReportFut mixed regular-session SSF dates: {sorted(ssf_regular_dates)!r}"
         )
     ssf_market_date = next(iter(ssf_regular_dates))
-    _refuse_envelope_date_conflict(payload, {ssf_market_date})
+    _refuse_response_date_conflict(TAIFEX_SSF_DATASET, [*dated_rows, *market_rows], ssf_market_date)
     margin_dates = {m["margin_date"] for m in margins.values()}
     if margin_dates - {""} and margin_dates != {ssf_market_date}:
         raise SourceEvidenceError(
@@ -3821,10 +3851,12 @@ def _tx_daily_canonical_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _refuse_envelope_date_conflict(payload: Mapping[str, Any], row_days: set[str]) -> None:
     """A date stated above the rows must be the rows' date; it is never silently dropped."""
-    for key, value in _extract_payload_raw_dates(payload).items():
-        parsed = _parse_strict_tw_date(value)
-        if parsed is None or row_days - {parsed.isoformat()}:
-            raise SourceEvidenceError(f"response {key} {value!r} contradicts the row dates {sorted(row_days)!r}")
+    from ..chip_publication_schedule import stated_row_date_conflicts
+
+    for day in row_days:
+        bad = stated_row_date_conflicts((payload,), date.fromisoformat(day))
+        if bad:
+            raise SourceEvidenceError(f"response dates {bad} contradict the row dates {sorted(row_days)!r}")
 
 
 def _refuse_header_row_date_conflict(payload: Any, connector_id: str, dataset: str) -> None:
@@ -3890,10 +3922,16 @@ def taifex_tx_daily_select_rows(
     not involved and keeps its own contract-code and regular-session filters.
     """
     wanted = {str(c).strip().upper() for c in (contracts or TAIFEX_TX_DAILY_CONTRACTS)}
-    return tuple(
-        row for row in _tx_daily_source_rows(payload)
-        if _text(_first(row, "Contract", "契約代號")).upper() in wanted
-    )
+    rows = _tx_daily_source_rows(payload)
+    selected = tuple(row for row in rows if _text(_first(row, "Contract", "契約代號")).upper() in wanted)
+    days = {
+        _extract_strict_chip_raw_date(row, connector_id="DailyMarketReportFut", dataset=TAIFEX_TX_DAILY_DATASET)
+        for row in selected
+    } - {""}
+    if len(days) == 1:  # mixed selected rows are refused by the normalizer
+        header = payload if isinstance(payload, Mapping) else None
+        _refuse_response_date_conflict(TAIFEX_TX_DAILY_DATASET, [header, *rows], next(iter(days)))
+    return selected
 
 
 def taifex_tx_daily_normalized_rows(
@@ -3916,7 +3954,7 @@ def taifex_tx_daily_normalized_rows(
     all_rows = _tx_daily_source_rows(payload)
     if not all_rows:
         raise SourceEvidenceError("DailyMarketReportFut parse failure: response has no rows")
-    selected = taifex_tx_daily_select_rows(all_rows, contracts)
+    selected = taifex_tx_daily_select_rows(payload, contracts)
     if not selected:
         raise SourceEvidenceError("DailyMarketReportFut parse failure: no TX or MTX row in response")
     _refuse_mixed_sessions(TAIFEX_TX_DAILY_DATASET, {
@@ -4480,10 +4518,10 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         for raw in rows:
             if limit is not None and len(results) >= limit:
                 break
-            _extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
-            date = _roc_date_to_iso(_first(raw, "Date", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
+            date = (_extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
+                    or _roc_date_to_iso(trade_date))
             if not date:
-                continue
+                raise SourceEvidenceError(f"{self.connector_id} {resolved_ds}: row states no provider date")
 
             roll_day = self.is_contract_roll_day(date) if re.match(r"^\d{4}-\d{2}-\d{2}$", date) else False
             front_month = self.resolve_front_month_contract(date) if re.match(r"^\d{4}-\d{2}-\d{2}$", date) else ""
@@ -4570,6 +4608,14 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         if resolved_ds == "taifex_futures_chip":
             stated = {_extract_strict_chip_raw_date(r, connector_id=self.connector_id, dataset=resolved_ds) for r in rows}
             _refuse_mixed_sessions(resolved_ds, (stated - {""}) | {row["date"] for row in results})
+        # Each row agrees with itself and the header with every row, filtered ones included. PutCallRatio serves
+        # several dates; the futures report is one day (checked above).
+        header = payload if isinstance(payload, Mapping) else None
+        for raw in rows:
+            day = (_extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
+                   or _roc_date_to_iso(trade_date))
+            if day:
+                _refuse_response_date_conflict(resolved_ds, [header, raw], day)
         _refuse_unwritable_taifex_rows(resolved_ds, results)
         return tuple(results)
 

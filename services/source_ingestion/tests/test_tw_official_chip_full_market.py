@@ -1189,3 +1189,23 @@ def test_r19_raw_row_that_disagrees_with_the_stored_values_proves_nothing(tmp_pa
                               **r.metadata["normalized_row"]["raw_row"], column: value}}} for r in records])
     with pytest.raises(SourceEvidenceError, match="inconsistent row"):
         fetch(_r11_margin(20, 30))
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda m, n: [n.pop(k) for k in ("margin_previous_balance", "short_previous_balance")],
+    lambda m, n: [layer["raw_row"].update({"股票代號": 0}) for layer in (m, n)],
+    lambda m, n: [layer["raw_row"].update({"股票代號": False}) for layer in (m, n)],
+    lambda m, n: m.update(symbol="9999"),
+    lambda m, n: n.update(dataset="tw_broker_top"),
+])
+def test_r20_stored_anchor_identity_and_balances_cannot_be_skipped(tmp_path, tamper) -> None:
+    import json
+
+    payload = _r11_margin(20, 20)  # previous equals today: only the stored previous balances expose the replay
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    stored = [json.loads(json.dumps(r.metadata)) for r in records]
+    for meta in stored:
+        tamper(meta, meta["normalized_row"])
+    write("2026-12-23", stored)
+    with pytest.raises(SourceEvidenceError, match="inconsistent row"):
+        fetch(payload)

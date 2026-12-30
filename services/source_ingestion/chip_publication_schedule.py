@@ -1233,33 +1233,42 @@ def _raw_session_error(row, meta, day):
 
 
 def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any]) -> str | None:
-    """Why a raw margin row (any ``raw_row`` level) names another security or balance than the stored values."""
-    from .connectors.taiwan_official import _FULL_MARKET_COLUMN_ALIASES, _balance, _squash_key
+    """Why the layers of a margin row name another dataset, security or balance than each other.
+
+    Every stated value counts, ``0`` and ``False`` included: a raw balance must be stored in ``nrow``."""
+    from .connectors.taiwan_official import _FULL_MARKET_COLUMN_ALIASES, _balance, _is_stated, _squash_key
 
     fields = ("symbol", "margin_previous_balance", "margin_balance", "short_previous_balance", "short_balance")
     columns = {_squash_key(alias): field for field, aliases in zip(fields, _FULL_MARKET_COLUMN_ALIASES)
                for alias in aliases}
-    symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+    declared = [x["dataset"] for x in (meta, nrow) if _is_stated(x.get("dataset"))]
+    if any(value != MARGIN_DATASET for value in declared):
+        return f"row declares dataset {declared!r}, not {MARGIN_DATASET!r}"
+    symbols = [x["symbol"] for x in (meta, nrow) if _is_stated(x.get("symbol"))]
+    balances: list[tuple[str, str, Any]] = []
     for holder in (meta, nrow):
         level = holder.get("raw_row")
         while isinstance(level, Mapping):
             for key, value in level.items():
                 field = columns.get(_squash_key(str(key)))
-                if field is None:
-                    continue
-                if field == "symbol":
-                    # A row stored without a symbol is refused by the anchor rule, which says so.
-                    if symbol and str(value or "").strip() and str(value).strip().upper() != symbol:
-                        return f"raw security {value!r} is not stored symbol {symbol!r}"
-                    continue
-                try:
-                    raw = _balance(value)
-                except ValueError as exc:
-                    return f"raw balance refused: {exc}"
-                for layer in (meta, nrow):
-                    if field in layer and (isinstance(layer[field], bool) or layer[field] != raw):
-                        return f"{field} {layer[field]!r} does not match raw {str(key)!r}={value!r}"
+                if field == "symbol" and _is_stated(value):
+                    symbols.append(value)
+                elif field not in (None, "symbol"):
+                    balances.append((field, str(key), value))
             level = level.get("raw_row")
+    # A row stored without any symbol is refused by the anchor rule, which says so.
+    if len({str(value).strip().upper() for value in symbols}) > 1:
+        return f"row layers name different securities: {symbols!r}"
+    for field, key, value in balances:
+        try:
+            raw = _balance(value)
+        except ValueError as exc:
+            return f"raw balance refused: {exc}"
+        if raw is not None and field not in nrow:
+            return f"raw {key!r}={value!r} is missing from the stored {field}"
+        for layer in (meta, nrow):
+            if field in layer and (isinstance(layer[field], bool) or layer[field] != raw):
+                return f"{field} {layer[field]!r} does not match raw {key!r}={value!r}"
     return None
 
 
@@ -1395,7 +1404,8 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     if any(x.get("source_ingest_run_id") not in (None, run_id) for x in (meta, row)):
         return e("record names another source_ingest_run_id")
     day = str(session)[:10]
-    declared = [x["dataset"] for x in (meta, row) if x.get("dataset") not in (None, "")]
+    job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
+    declared = [x["dataset"] for x in (meta, row, job) if x.get("dataset") not in (None, "")]
     if any(value != dataset for value in declared):
         return e(f"record declares dataset {declared!r}, not {dataset!r}")
     if ssf:
@@ -1415,7 +1425,6 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             problem = _keyed_receipt_error(receipt["storage_refs"], dataset, run_id, day, count, content)
             if problem:
                 return e(problem)
-    job = meta.get("ingest_job") if isinstance(meta.get("ingest_job"), dict) else {}
     # A plain scheduled run of a single-endpoint source carries no session date: its job is absent or names only the
     # dataset. A fanout job (always the case for SSF) carries the schedule day, which is not the provider's data day:
     # an early publication is one session ahead of it.
@@ -1597,7 +1606,7 @@ def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequ
     next-day chain share this one rule."""
     from .connectors.taiwan_official import _CHIP_RAW_DATE_SQUASHED_KEYS, _parse_strict_tw_date, _squash_key
 
-    keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate"}
+    keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate", "pricedate"}
     values, broken = list(extra), []
     pending = list(holders)
     while pending:  # every layer with every raw_row and payload_raw_dates level under it
@@ -1607,9 +1616,13 @@ def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequ
         if not isinstance(source, Mapping):
             broken.append(source)
             continue
-        values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
+        for key, value in source.items():
+            name = _squash_key(str(key))
+            if name in keys:
+                values.append(value)
+            elif name == "eventtime":
+                values.append(_taipei_day(value))
         pending += [source.get("raw_row"), source.get("payload_raw_dates")]
-    values += [_taipei_day(source.get("event_time")) for source in holders if isinstance(source, Mapping)]
     # Only None and blank text are absent: 0 or False is a broken date, never an undated row.
     return sorted({str(v) for v in values if v is not None and str(v).strip() and _parse_strict_tw_date(v) != session}
                   | {str(v) for v in broken})

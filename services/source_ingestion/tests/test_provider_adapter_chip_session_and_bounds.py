@@ -545,3 +545,81 @@ def test_r19_any_raw_date_layer_is_checked_before_the_write(monkeypatch, kind, e
     rows[0].update(extra)
     with pytest.raises(SourceEvidenceError, match="conflict"):
         execute_provider_owned_adapter(**call)
+
+
+def _with_envelope(call, kind, rows, extra):
+    if kind == "ssf":
+        call["fetch"]["request"]["payload"].update(extra)
+    else:
+        table = "DailyMarketReportFut" if kind == "tx" else "data"
+        call["fetch"]["request"]["payload"] = {table: rows, **extra}
+    return call
+
+
+@pytest.mark.parametrize("kind", ["ssf", "tx", "futures", "put_call", "margin"])
+@pytest.mark.parametrize("extra", [
+    {"as_of_date": DELAYED}, {"payload_raw_dates": {"Date": "20261223"}}, {"event_time": DELAYED},
+    {"price_date": DELAYED},
+])
+def test_r20_response_header_and_row_date_layers(monkeypatch, kind, extra):
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    call, rows = _dated_call(kind, TARGET)
+    with pytest.raises(SourceEvidenceError, match="conflict|contradict"):
+        execute_provider_owned_adapter(**_with_envelope(call, kind, rows, extra))
+    call, rows = _dated_call(kind, TARGET)
+    rows[0].update(extra)
+    with pytest.raises(SourceEvidenceError, match="conflict|contradict"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("drop", ["clear", "pop"])
+def test_r20_ssf_rows_dropped_by_the_join_still_state_their_date(monkeypatch, drop):
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    call, rows = _dated_call("ssf", TARGET)
+    margins = call["fetch"]["request"]["payload"]["SingleStockFuturesMargining"]
+    margins.clear() if drop == "clear" else margins.pop(0)
+    rows[0]["payload_raw_dates"] = {"Date": "20261223"}
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        execute_provider_owned_adapter(**call)
+
+
+def test_r20_tx_rows_dropped_by_the_contract_filter_still_state_their_date(monkeypatch):
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    call, rows = _dated_call("tx", TARGET)
+    rows.append({**rows[0], "Contract": "TE", "Date": "20261223"})
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("kind,day", [("futures", "20261224"), ("put_call", "20261223")])
+def test_r20_a_row_dated_under_another_column_name_is_not_dropped(monkeypatch, kind, day):
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    call, rows = _dated_call(kind, TARGET)
+    second = {k: v for k, v in rows[0].items() if k not in ("Date", "日期")}
+    second["資料日期"] = day
+    for name in ("身分別", "身份別", "Item"):
+        if name in second:
+            second[name] = "another participant"
+    rows.append(second)
+    records = execute_provider_owned_adapter(**call)
+    assert len(records) == 2
+    assert {r.metadata["date"].replace("-", "") for r in records} == {"20261224", day}
+
+
+@pytest.mark.parametrize("dataset", [
+    "tw_margin_short_balance", "tw_securities_lending", "tw_day_trading", "tw_institutional_flow",
+])
+@pytest.mark.parametrize("extra,refused", [
+    ({"Date": "20261225"}, "not a trading session"), ({"Date": "20261228"}, "had not closed"),
+    ({"Date": "20261224", "as_of_date": DELAYED}, "conflict"), ({"Date": "20261224"}, None),
+])
+def test_r20_unprofiled_official_chip_shares_the_write_gate(monkeypatch, dataset, extra, refused):
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    provider = taiwan_official.TaiwanOfficialMarketDatasetAdapter()
+    call = scheduled(provider, dataset, [{"Code": "2330", **extra}], venues=["TPEx"])
+    if refused:
+        with pytest.raises(SourceEvidenceError, match=refused):
+            execute_provider_owned_adapter(**call)
+    else:
+        record, = execute_provider_owned_adapter(**call)
+        assert record.metadata["date"] == TARGET

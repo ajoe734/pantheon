@@ -10978,3 +10978,52 @@ def test_r19_margin_raw_and_normalized_values_must_agree(tmp_path: Path, monkeyp
         now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
     assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
     assert pf["status"] == "proceed", pf
+
+
+def test_r20_ssf_job_dataset_must_match_the_stored_dataset(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols="2000.TW,2001.TW",
+        tamper=lambda meta, stored: meta["ingest_job"].update(dataset="tw_broker_top"))
+    assert proc.returncode != 0 and "declares dataset" in proc.stderr, (proc.stderr, proc.stdout)
+    assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("now,snapshot_day,force,expected", [
+    ("2026-10-04T08:25:00+08:00", "2026-10-02", False, "2026-10-03"),
+    ("2026-10-04T08:25:00+08:00", None, False, "2026-10-03"),
+    ("2026-10-04T08:25:00+08:00", "2026-10-02", True, "2026-10-03"),
+    ("2026-10-26T08:25:00+08:00", "2026-10-21", False, "2026-10-22"),
+])
+def test_r20_cash_preflight_uses_the_governed_calendar(now, snapshot_day, force, expected) -> None:
+    from services.execution import market_snapshot_admission as msa
+    from services.source_ingestion import controller_worker
+    from services.source_ingestion.connectors import taiwan_official
+
+    when = datetime.fromisoformat(now)
+    original = taiwan_official.governed_taiwan_calendar_evidence
+    calendar, digest = _make_synthetic_calendar_snapshot(
+        "2026-10-02", coverage_start="2026-10-01", coverage_end="2026-10-05", holidays={},
+        trading_days=["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"])
+
+    def governed(*, venue: str, trade_date: str):
+        if "2026-10-01" <= trade_date <= "2026-10-05":
+            return calendar["calendar_evidence"]
+        return original(venue=venue, trade_date=trade_date)
+
+    snap = None
+    if snapshot_day:
+        snap = _preflight_snapshot(snapshot_day, calendar_day=snapshot_day)
+    with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": digest}), \
+         patch.object(taiwan_official, "governed_taiwan_calendar_evidence", governed):
+        res = _run_preflight_script(force, when, snap)
+        assert (res["status"], res["session_date"]) == ("proceed", expected), res
+        assert str(controller_worker._latest_eligible_session("tw-taifex-futures-options-chip", when)) == expected

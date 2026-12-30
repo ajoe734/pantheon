@@ -294,12 +294,22 @@ def _broker_wrapper_clean(value: Any) -> bool:
     return _broker_wrapper_clean(value.get("raw_row"))
 
 
+def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
+    """Dates under any name the storage readback reads (``as_of_date``, ``event_time``, ...) that are not ``day``."""
+    from ..chip_publication_schedule import stated_row_date_conflicts
+
+    return stated_row_date_conflicts(holders, date.fromisoformat(day))
+
+
 def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:
     """True when a date or stock code stated above the broker rows contradicts the request or a row."""
     if not isinstance(payload, Mapping):
         return False
     holders = _broker_holders(payload) + _broker_holders(payload.get("data"))
     rows = _rows_from_payload(payload)  # every supported form: data, data.data/results/items, results, items
+    day = parse_strict_finmind_broker_date(trade_date) if trade_date else None
+    if day and broker_stated_date_conflicts(holders, day):
+        return True
     for keys, parse, wanted in (
         (_BROKER_DATE_KEYS, parse_strict_finmind_broker_date, trade_date),
         (_BROKER_SYMBOL_KEYS, _broker_symbol, symbol),
@@ -390,6 +400,8 @@ def validate_broker_row_identity(
         expected_day = parse_strict_finmind_broker_date(expected_trade_date)
         if expected_day is None or row_date != expected_day:
             return None
+    if broker_stated_date_conflicts((row,), row_date):
+        return None
     row_symbols: set[str] = set()
     for raw in (h.get(key) for h in holders for key in _BROKER_SYMBOL_KEYS):
         if _broker_absent(raw):

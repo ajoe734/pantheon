@@ -60,6 +60,7 @@ from .connectors.finmind_taiwan import (
     parse_strict_finmind_broker_date,
     _broker_wrapper_clean,
     broker_envelope_conflicts,
+    broker_stated_date_conflicts,
     broker_payload_rows,
     validate_broker_row_identity,
     _quota_pause_until,
@@ -763,6 +764,15 @@ def aggregate_branch_rows(raw: bytes, *, expected_trade_date: str | None = None)
             f"whole-day parquet has missing or conflicting dates: {sorted(all_parsed_dates)!r}"
         )
     canonical_date = next(iter(all_parsed_dates))
+    for name in names - set(date_cols) - {"raw_row"}:  # aggregation drops these; the readback would read them
+        column = table[name].drop_null()
+        try:
+            values = pc.unique(column).to_pylist()
+        except pa.ArrowException:
+            values = column.to_pylist()
+        bad = broker_stated_date_conflicts([{name: value} for value in values], canonical_date)
+        if bad:
+            raise FinMindFetchError(f"whole-day parquet dates {bad} in {name!r} != {canonical_date!r}")
     for name in ("status", "msg", "error", "errors", "data", "results", "items"):
         if name not in names or table[name].null_count == table.num_rows:
             continue

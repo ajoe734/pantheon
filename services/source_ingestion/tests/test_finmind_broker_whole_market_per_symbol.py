@@ -682,6 +682,9 @@ class _NestedBody(_RawBody):
     ({"envelope": {"stock_id": "9999"}}, False),
     ({"nested": {"date": "2026-12-23"}}, False),
     ({"nested": {"stock_id": "9999"}}, False),
+    ({"nested": {"as_of_date": "2026-12-23"}}, False),
+    ({"nested": {"event_time": "2026-12-23"}}, False),
+    ({"nested": {"as_of_date": "2026-12-24"}}, True),
 ])
 def test_r11_broker_outer_and_inner_identity_must_agree(tmp_path, monkeypatch, kwargs, accepted):
     monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
@@ -918,3 +921,23 @@ def test_r19_evidence_naming_another_session_is_rebuilt_without_requests(tmp_pat
         assert fbb.verify_whole_market_session(tmp_path, "2026-12-24", expected_symbols=symbols)["passed"]
     else:
         assert fbb.read_whole_market_receipt(tmp_path, "2026-12-24")["trade_date"] == "2026-12-24"
+
+
+@pytest.mark.parametrize("column,value,accepted", [
+    ("as_of_date", "2026-12-23", False), ("event_time", "2026-12-23T00:00:00Z", False),
+    ("price_date", "2026-12-23", False), ("資料日期", "2026-12-23", False),
+    ("as_of_date", "2026-12-24", True), ("event_time", "2026-12-24T00:00:00Z", True),
+])
+def test_r20_parquet_checks_every_date_column_the_readback_reads(column, value, accepted):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import io
+
+    row = {"stock_id": "2330", "date": "2026-12-24", "securities_trader": "A", "buy": 1, "sell": 0, column: value}
+    sink = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist([row]), sink)
+    if accepted:
+        assert fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-12-24")
+    else:
+        with pytest.raises(fbb.FinMindFetchError, match="dates"):
+            fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-12-24")

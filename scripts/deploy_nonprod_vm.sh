@@ -3249,17 +3249,8 @@ def _latest_closed_session(is_day_fn):
   cursor -= timedelta(days=1)
  return cursor
 def _governed_fallback_session(extra_holidays=None):
- from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
- known_holidays = dict(extra_holidays or {})
- def _is_governed_day(day):
-  if day.weekday() >= 5:
-   return False
-  iso = day.isoformat()
-  if iso in known_holidays:
-   return False
-  ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso)
-  return not (isinstance(ev, dict) and iso in (ev.get("holidays") or {}))
- return _latest_closed_session(_is_governed_day)
+ from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+ return _latest_closed_session(lambda day: day.isoformat() not in (extra_holidays or {}) and governed_chip_session_day(day))
 def _official_cash_recovery_fields(extra_holidays=None):
  if not is_official_cash:
   return {}
@@ -3322,17 +3313,17 @@ if connector_id not in CATCHUP_CHIP_CONNECTORS:
    emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **_official_cash_recovery_fields(holidays))
 def is_session_day(day):
  iso = day.isoformat()
- if connector_id not in CATCHUP_CHIP_CONNECTORS:
-  return day.weekday() < 5 and iso not in holidays
+ catchup = connector_id in CATCHUP_CHIP_CONNECTORS
+ if not catchup and iso in holidays: return False
  from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
  c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso), now_dt=now_u)
  if not c_ok:
-  if (now_t.date() - day).days <= 20: _cal_err(f"calendar does not cover {iso}: {c_err}")
+  if catchup and (now_t.date() - day).days <= 20: _cal_err(f"calendar does not cover {iso}: {c_err}")
   return day.weekday() < 5
  holidays.update(c_norm.get("holidays") or {})
  return is_governed_cal_session(day, c_norm)
 is_session_day.authoritative_weekends = True
-if connector_id in CATCHUP_CHIP_CONNECTORS: is_session_day(now_t.date())
+today_is_session = is_session_day(now_t.date())  # also loads the governed closures for today's skip reason
 session_date = _latest_closed_session(is_session_day)
 session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
 profile = TW_CHIP_REFRESH_PROFILES.get(connector_id)
@@ -3608,10 +3599,8 @@ if pending_official:
  reason="official_rows_missing_collector_only",
  **pending_kwargs,
  )
-if now_t.weekday() >= 5:
- emit("skipped", reason="weekend", checked_at=now_u.isoformat())
-if d_str in holidays:
- emit("skipped", reason="holiday", checked_at=now_u.isoformat())
+if not today_is_session:
+ emit("skipped", reason="holiday" if d_str in holidays else "weekend", checked_at=now_u.isoformat())
 if now_t.time() < time(13, 30):
  emit("skipped", reason="session_not_closed", checked_at=now_u.isoformat())
 emit("noop", reason="already_fresh", session_date=str(session_date), snapshot_id=snaps[0][1].get("snapshot_id"), checked_at=now_u.isoformat())
