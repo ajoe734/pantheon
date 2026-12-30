@@ -253,7 +253,9 @@ def _case_query(client, monkeypatch, case_reader, decision, *, tenant=TENANT):
     group = cf._Group("evidence")
     budgets = cf.Budgets()
     cf._evidence(subject, caller, case_reader, budgets, group)
-    (status,) = statuses  # exactly one POST even on failure
+    # Only a timeout is sent again, once; the request assertions above hold for every attempt.
+    (status,) = set(statuses)
+    assert len(statuses) == (2 if status == 504 else 1)
     return status, group.render(budgets, with_search=decision == "consult")
 
 
@@ -296,12 +298,43 @@ def test_case_search_outcomes(stack, case_reader, monkeypatch, decision, outcome
     if outcome == "foreign":
         assert not backend.search_calls and not table.statements
     else:
-        failure.assert_called_once()
+        assert failure.call_count == (2 if outcome in ("retrieval", "evidence") else 1)
+    if status == 504:
+        assert not backend.recorded  # a definite Search 504 wrote no query-log row on either attempt
     assert status == {"foreign": 403, "capability": 501, "log": 501, "schema": 503,
                       "retrieval": 504, "evidence": 504}[outcome]
     assert group["status"] == "unavailable" and not group["items"]
     reason = {503: "http_503:timeout", 504: "owner_timeout:http_504"}.get(status, f"http_{status}")
     assert group["unavailable"] == [{"owner": "search_gateway", "reason": reason}]
+
+
+def test_case_search_lost_response_retries_identically_and_keeps_both_log_rows(stack, case_reader, monkeypatch):
+    """The first query is served and logged but its response never arrives (client-side timeout)."""
+    _, backend, build, _ = stack
+    backend.ordered_ids = ["news-2330-1"]
+    sent = []
+
+    with build() as client:
+        def send(request, timeout):
+            sent.append((request.data, dict(request.header_items()), timeout))
+            response = client.post(request.selector, content=request.data, headers=dict(request.header_items()))
+            assert response.status_code == 200
+            if len(sent) == 1:
+                raise TimeoutError("response lost")
+            return io.BytesIO(response.content)
+
+        monkeypatch.setattr(cf.urllib.request, "urlopen", send)
+        group, waits = cf._Group("evidence"), []
+        subject = cf.Subject("research_demand", "p1", TENANT, "momentum", underlyings=("2330",))
+        caller = cf.Caller("persona_cycle_controller", ("persona_session",), "packet-1",
+                           persona_id="p1", source_event_id="packet-1")
+        cf._evidence(subject, caller, case_reader, cf.Budgets(), group, sleep=waits.append)
+
+    assert len(sent) == 2 and sent[0] == sent[1] and waits == [cf.SEARCH_RETRY_BACKOFF_SECONDS]
+    first, second = backend.recorded
+    for key in ("request_id", "query", "caller_decision_type", "source_event_id"):
+        assert first[key] == second[key], key
+    assert len(group.items) == 1 and not group.unavailable
 
 
 def test_exact_citation_cancellation_is_a_timeout(stack, case_reader, monkeypatch):
