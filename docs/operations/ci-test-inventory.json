@@ -65,16 +65,6 @@
    "action": "owning domain makes the test hermetic (provide status_file config) then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
   },
   {
-   "path": "integrations/openclaw/test_dev_gates.py",
-   "owner": "domain:integrations",
-   "reason": "error: collection or setup error; 40 warnings, 1 error in 3.43s",
-   "failing_tests": [
-    "integrations/openclaw/test_dev_gates.py"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
    "path": "scripts/test_agora_v1_7_bundle.py",
    "owner": "domain:delivery-scripts",
    "reason": "failed when run once on the development host: 2 failed, 6 passed in 1.02s",
@@ -717,16 +707,6 @@
    "failing_tests": [
     "services/control-plane/bff/tests/test_bff_auth_facade.py::test_lifespan_schedules_first_probe_without_blocking_startup",
     "services/control-plane/bff/tests/test_bff_auth_facade.py::test_persona_fleet_owner_reads_allow_auth_and_portfolio_while_pending_and_batch_strategy_specs"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
-   "path": "services/control-plane/bff/tests/test_bff_b2_list_detail_facade.py",
-   "owner": "domain:bff",
-   "reason": "failed when run once on the development host: 1 failed, 50 passed, 3 warnings in 26.25s",
-   "failing_tests": [
-    "services/control-plane/bff/tests/test_bff_b2_list_detail_facade.py::test_persona_detail_field_for_field_identity_and_cpu_reduction"
    ],
    "measured": "2026-11-19",
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
