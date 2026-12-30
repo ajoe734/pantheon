@@ -3256,10 +3256,10 @@
     "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
    },
    "bound_status": "bounded",
-   "cap": "MAX_AUTHORIZATIONS = 2000 rows, oldest evicted first at write time; TTL AUTHORIZATION_TTL_SECONDS = 600s",
-   "cleanup": "row deleted on first use by the tool call (one-time), expired rows and rows over the cap deleted at each add_authorization write",
+   "cap": "MAX_AUTHORIZATIONS = 2000 rows, oldest evicted first at write time; TTL AUTHORIZATION_TTL_SECONDS = 600s. MAX_PLUGIN_RUNTIME_BYTES = 32768 per runtime_meta envelope, at most 65536000 metadata bytes excluding SQLite overhead and other columns.",
+   "cleanup": "Consume on first use. On insertion remove expired rows (600 s) and oldest excess rows.",
    "growth_driver": "one row per authorized persona tool call (before_tool_call hook)",
-   "growth_per_day": "about 15 per persona per daily cycle (3 trading personas = about 45 rows/day), each removed within 600s",
+   "growth_per_day": "About 15 per persona per daily cycle, 45 rows/day for three personas. Native descriptions enrich existing rows only. At eight successful snapshots/run and 3–10 runs/day, 24–80 envelopes could carry 786432–2621440 B before consumption. Scenario only, attempts can vary. Expiry is enforced on access or cleanup, with no timer.",
    "kind": "table",
    "name": "authorizations",
    "owner": "openclaw-gateway-adapter",
@@ -3273,7 +3273,7 @@
    "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000, MAX_MEASUREMENT_BYTES = 8192 per call measurement JSON (PERSONA-TOOL-P3-A-20261201), and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
    "cleanup": "persona_tool_broker.py deletes calls when their run expires (run_ttl_seconds = 3600s) or is atomically evicted by MAX_RUNS = 500 / MAX_CALLS = 10000 (never deleting individual rows from a still-live run) and refuses fail-closed when active runs fill MAX_CALLS; memory_llm_bridge.py and hypothesis_card.py cleanup tracked under RC3 WP3.1",
    "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls: <=80 granted-tool rows (sum of DEFAULT_RUN_LIMITS) plus <=32 native control rows (MAX_NATIVE_ROWS_PER_RUN; over the cap counted in native_overflow without a row) per run; refusal rows have no per-run cap and are not written once the store holds MAX_CALLS rows) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
-   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=800 granted-tool and <=320 native control rows/day plus refusal rows, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement on granted-tool rows only, <= ~1.2 MB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
+   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=800 granted-tool and <=320 native control rows/day plus refusal rows, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement on granted-tool rows only, <= ~1.2 MB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3) Included in broker traffic, one granted MCP snapshot per run models two audit rows at about 1.5 KB each, 9–30 KB/day before whole-run pruning. No separate ledger.",
    "kind": "table",
    "name": "calls",
    "owner": "openclaw-gateway-adapter",
@@ -5875,10 +5875,10 @@
     "file": "services/persona/tool_profile_revisions.py"
    },
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state (PERSONA-TOOL-P1-B-20261201) bounded by 50/200/200; incremental metadata.tool_usage_measurements (PERSONA-TOOL-P3-A-20261201) bounded synchronously by MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 (P01 estimate ~1 MB/persona excluding independent replays, count limits only; blocked on direct POST/PATCH /api/personas and HarnessPatch)",
-   "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time compaction in tool_profile_revisions.py::_prune_bounded_state (strictly <= 50 revisions via two-pass compaction dropping non-protected historical revisions of any state while preserving baseline r1, active_revision, and pending_revision; plus <= 200 revoked_decisions / <= 200 applied_decisions protecting active/pending refs) and services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state (drops oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write)",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state (P1-B) and metadata.tool_usage_measurements (P3-A) updates are event-driven via atomic PersistentPersonaOwner.try_metadata_cas (0 new recurring jobs, 0 new rows). P01 delivers verified daily broker measurements via the existing owner.",
-   "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state ~1-2 KB/day; incremental metadata.tool_usage_measurements at hosted dev scale (P01) 45-135 receipts/day at ~4.1 KB plus up to one ~1.5 KB keyed summary each gives ~252-756 KB/day before compaction across three personas. At capacity retained counts plateau and bytes fluctuate with payloads. Duplicate delivery adds 0 rows and 0 receipts.",
+   "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state (PERSONA-TOOL-P1-B-20261201) bounded by 50/200/200; incremental metadata.tool_usage_measurements (PERSONA-TOOL-P3-A-20261201) bounded synchronously by MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 (P01 estimate ~1 MB/persona excluding independent replays, count limits only; blocked on direct POST/PATCH /api/personas and HarnessPatch) Tool experience limits apply separately per persona to 40 outbox intents, 128 delivered identities and 40 queued events. Lifecycle recommendations have a separate 50-entry window.",
+   "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time compaction in tool_profile_revisions.py::_prune_bounded_state (strictly <= 50 revisions via two-pass compaction dropping non-protected historical revisions of any state while preserving baseline r1, active_revision, and pending_revision; plus <= 200 revoked_decisions / <= 200 applied_decisions protecting active/pending refs) and services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state (drops oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write) Evict only delivered experience intents to the FIFO ledger and prune only tool_experience_queued events. Lifecycle eviction protects pending work.",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state (P1-B) and metadata.tool_usage_measurements (P3-A) updates are event-driven via atomic PersistentPersonaOwner.try_metadata_cas (0 new recurring jobs, 0 new rows). P01 delivers verified daily broker measurements via the existing owner. P02 updates metadata.persona_harness by CAS for distinct source events. P03 and V3 share the versioned tool_profile_state budget below in runtime_budgets.",
+   "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state ~1-2 KB/day; incremental metadata.tool_usage_measurements at hosted dev scale (P01) 45-135 receipts/day at ~4.1 KB plus up to one ~1.5 KB keyed summary each gives ~252-756 KB/day before compaction across three personas. At capacity retained counts plateau and bytes fluctuate with payloads. Duplicate delivery adds 0 rows and 0 receipts. P02 and lifecycle deltas are itemized separately. They share these rows.",
    "kind": "schema_table",
    "name": "persona.personas",
    "owner": "schema:persona",
@@ -5886,10 +5886,35 @@
     "services/persona/write_owner.py",
     "services/persona/tool_profile_revisions.py",
     "services/control-plane/persona/persona_policy_resolver.py",
-    "services/persona/tool_usage_measurements.py"
+    "services/persona/tool_usage_measurements.py",
+    "services/persona/tool_experience.py",
+    "services/persona/tool_lifecycle_governance.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+   "tool_experience": {
+    "task": "PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
+    "cadence": "At daily cycle end, at most eight new tools per persona with at least two real works each. Duplicate delivery or retry adds no new intent or queued event.",
+    "count_at_hosted_scale": "Three personas. Local compact UTF-8 samples below apply to these keys only. At full windows, entry counts stabilize while byte sizes vary.",
+    "outbox": {
+     "size": "3131 B typical, 8623 B heavy, 15606 B near the nested limit. At 120 intents, about 376 KB to 1.87 MB for these samples.",
+     "growth_per_day": "About 9.4–28.2 KB/day at 3–9 new intents before filling.",
+     "cap": "40 experience intents per persona. Only the nested tool_experience has an 8192 B limit.",
+     "cleanup": "On admission, archive delivered intents first. A full pending queue refuses new intents after bounded drain attempts, preserving pending work."
+    },
+    "tool_experience_delivered": {
+     "size": "1539–2727 B per sampled identity, about 591 KB to 1.05 MB for 384 entries.",
+     "growth_per_day": "Zero until delivered evictions, then about 4.6–13.9 KB/day at 3–9 typical evictions.",
+     "cap": "128 per persona. Together with the outbox this covers 168 identities.",
+     "cleanup": "On eviction to the ledger, discard the lowest archived_seq first at capacity."
+    },
+    "events": {
+     "size": "226–366 B per sampled event, about 27–44 KB for 120 events.",
+     "growth_per_day": "About 0.68–8.8 KB/day at 3–24 queued events before filling.",
+     "cap": "40 tool_experience_queued events per persona.",
+     "cleanup": "Drop oldest queued events on write. Preserve other harness history."
+    }
+   }
   },
   {
    "bound_status": "unreviewed",
@@ -8242,10 +8267,10 @@
     "file": "services/persona/tool_profile_revisions.py"
    },
    "cadence": "Event-driven on Governance tool_use_grant apply, Gateway sync/activation, revocation reconciliation, rollback, or operator freeze/kill-switch control change; 0 new recurring jobs.",
-   "cap": "MAX_PROFILE_REVISIONS_PER_PERSONA = 50 revisions, MAX_REVOKED_DECISIONS_PER_PERSONA = 200 tombstones, and MAX_APPLIED_DECISIONS_PER_PERSONA = 200 applied decision receipts per persona row (<= ~50 KB typical steady-state, <= ~250 KB absolute worst-case ceiling per persona); direct POST/PATCH /api/personas and HarnessPatch cannot write metadata.tool_profile_state.",
+   "cap": "MAX_PROFILE_REVISIONS_PER_PERSONA = 50 revisions, MAX_REVOKED_DECISIONS_PER_PERSONA = 200 tombstones, and MAX_APPLIED_DECISIONS_PER_PERSONA = 200 applied decision receipts per persona row (about 50 KB typical and 250 KB high estimate per persona for revisions and decisions only, no overall byte ceiling); direct POST/PATCH /api/personas and HarnessPatch cannot write metadata.tool_profile_state.",
    "cleanup": "Synchronous write-time two-pass compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state strictly caps revisions at <= 50 (pass 1 drops oldest terminal/non-active revisions; pass 2 drops oldest remaining non-protected revisions of any state while preserving baseline revision_number==1, active_revision, and pending_revision) and trims revoked_decisions and applied_decisions maps to <= 200 entries while protecting decision_ids referenced by active/pending revisions; legacy whole-table persona.personas row retention remains RC3 WP3.1.",
    "count_at_hosted_scale": "3 enrolled ordinary dev personas -> 1 in-place metadata.tool_profile_state object per persona row (<= 1-2 grant transitions/persona/week typical; 0 new rows).",
-   "growth_per_day": "~1-2 KB/day across all 3 enrolled personas prior to steady-state cap; 0 B/day net persistent growth once per-persona revision/decision caps are reached.",
+   "growth_per_day": "About 1–2 KB/day for revisions and decisions across three personas until compaction stabilizes counts. V3 retention on grant, replacement, revoke, rollback or reconciliation adds an estimated 0–12 KB once for up to three stale profiles and zero on converged rechecks. Lifecycle recommendations are additional.",
    "kind": "in_place_jsonb_metadata_state",
    "name": "Persona versioned tool_profile_state (key metadata.tool_profile_state inside persona.personas)",
    "owner": "persona (services/persona/tool_profile_revisions.py)",
@@ -8253,11 +8278,26 @@
     "services/persona/write_owner.py",
     "services/persona/tool_profile_revisions.py",
     "services/control-plane/persona/persona_policy_resolver.py",
-    "services/persona/probe_tool_profile_revision_readback.py"
+    "services/persona/probe_tool_profile_revision_readback.py",
+    "services/persona/tool_lifecycle_governance.py"
    ],
    "size": "~2-4 KB per tool profile revision; <= 50 KB/persona typical steady-state (<= ~150 KB across 3 personas).",
    "task": "PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
-   "writer": "PersistentToolProfileRevisionOwner writes metadata.tool_profile_state in place on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas; no new table, file, queue, or background job."
+   "writer": "PersistentToolProfileRevisionOwner writes metadata.tool_profile_state in place on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas; no new table, file, queue, or background job.",
+   "lifecycle_recommendations": {
+    "task": "PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221",
+    "writer": "PersistentToolLifecycleOwner via metadata CAS",
+    "cadence": "New or duplicate P3-A and replay receipts, owner reconciliation, governance retry, terminal transitions and explicit reconcile.",
+    "count_at_hosted_scale": "Three personas × 50 entries. Estimate 1–6 new entries per persona per day.",
+    "size": "Local compact ASCII JSON, 1679 B typical, 2578 B with replacement canary, 20950 B CJK and 39976 B non-BMP (11446 and 14632 B for the latter two in UTF-8). At 150 entries about 252 KB typical or 3.14 MB for the escaped CJK fixture.",
+    "growth_per_day": "5037–30222 B/day typical or 62850–377100 B/day for escaped CJK before filling. At capacity, replacements change bytes but add no entries.",
+    "cap": "50 per persona, 10 automatic proposals per evaluation. Up to 16 evidence refs × 256 chars, 10 alternatives and 10 workflows × 120 chars each. Canary up to 10 repeats, 16 reasons × 120 chars and 4096 B compact ASCII. Idempotency key 200 chars (134 automatic), rationale 1000 chars. No total byte limit, including optional work_reconciliation.",
+    "cleanup": "_prune_bounded_state evicts oldest eligible terminal then other unprotected entries on write. Preserve applied_pending_sync, revoked_pending_sync and pending revision bindings. Refuse admission at 50 protected entries (409 after replay checks).",
+    "bound_proof": {
+     "file": "services/persona/tool_profile_revisions.py",
+     "contains": "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50"
+    }
+   }
   },
   {
    "bound_proof": {
@@ -8265,10 +8305,10 @@
     "file": "services/persona/write_owner.py"
    },
    "cadence": "Event-driven on P1-B tool_profile sync/reconcile/rollback or explicit capability snapshot publication; 0 new recurring jobs.",
-   "cap": "MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA = 50 snapshots per persona and MAX_TOTAL_CAPABILITY_SNAPSHOTS = 2000 globally across all personas (~2-5 KB/snapshot, <= ~250 KB/persona, <= ~10 MB global ceiling).",
-   "cleanup": "Synchronous write-time compaction in PersistentCapabilitySnapshotOwner._prune_snapshots_if_needed (services/persona/write_owner.py) deletes oldest excess snapshots beyond 50/persona and 2000 globally while always preserving the latest snapshot per (persona_id, scope).",
+   "cap": "Write-time targets MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA = 50 and MAX_TOTAL_CAPABILITY_SNAPSHOTS = 2000 globally. Latest scope snapshots and current upsert are protected. At 2–5 KB each, about 250 KB/persona and 10 MB globally at the high estimate. No byte quota.",
+   "cleanup": "Synchronous write-time compaction in PersistentCapabilitySnapshotOwner._prune_snapshots_if_needed (services/persona/write_owner.py) attempts to delete oldest eligible excess snapshots beyond 50/persona and 2000 globally while always preserving the latest snapshot per (persona_id, scope).",
    "count_at_hosted_scale": "3 enrolled ordinary dev personas x <= 2 scopes -> ~1-2 snapshots/persona/week typical (<= 150 retained across 3 personas).",
-   "growth_per_day": "<= ~5-15 KB/day prior to per-persona 50-snapshot cap; 0 B/day net steady state once cap is reached.",
+   "growth_per_day": "About 5–15 KB/day before compaction. V3 sync, rollback or reconcile can add 0–15 KB once across three profiles, zero on converged rechecks. Bytes vary as entries rotate.",
    "kind": "owner_store_table_and_json",
    "name": "Persona capability_snapshots (PersistentCapabilitySnapshotOwner: persona.capability_snapshots / capability_snapshots.json)",
    "owner": "persona (services/persona/write_owner.py)",
@@ -8538,10 +8578,10 @@
     "file": "integrations/openclaw/persona_agent_sync.py"
    },
    "bound_status": "bounded",
-   "cadence": "rewritten only when a persona's governed tool profile, revision, tenant or grants change (sync, grant, revoke, rollback) or an ensure finds the stored record differs; an unchanged ensure writes 0 bytes",
-   "cap": "one record keyed by agent id per persona agent; records are replaced in place, never appended",
-   "cleanup": "overwrite in place; a persona's record is replaced on its next sync; no history is kept",
-   "count_at_hosted_scale": "1 file in the OpenClaw state dir plus one transient same-directory .tmp sibling during replace",
+   "cadence": "rewritten only when a persona's governed tool profile, revision, tenant or grants change (sync, grant, revoke, rollback) or an ensure finds the stored record differs; an unchanged ensure writes 0 bytes. Includes V3 reconciliation and revision drift repair at ordinary daily ensure.",
+   "cap": "One current record per agent ID. Up to four distinct unpublished_mcp keys with fixed reasons per record. No whole-file byte quota.",
+   "cleanup": "Recompute on sync, omit empty unpublished_mcp, replace the keyed record without history. fsync and os.replace consume the temporary sibling on success.",
+   "count_at_hosted_scale": "One file in the OpenClaw state directory with seven agent records observed on Dev, including the three-persona planning population. One transient sibling under the registry lock.",
    "growth_per_day": "0 net bytes per day without a grant change; overwrite only, no history",
    "kind": "atomic_json_sidecar",
    "name": "pantheon-agent-governance-metadata.json",
@@ -8551,7 +8591,7 @@
     "integrations/openclaw/persona_agent_sync.py readback_agent_tool_profile"
    ],
    "register_class": "R1",
-   "size": "one record per ordinary persona agent (about 3 on Dev hosted, tens at most), each under 4 KB with grants and a 64 hex digest; the file stays under 256 KB",
+   "size": "Dev 2026-12-30 17:02 UTC 2154 B, 19:07 UTC 2166 B after one revision correction (+12 B). Earlier estimates under 4 KB/agent and 256 KB/file. Four unpublished_mcp reasons add up to 268 compact bytes per ordinary agent, 804 B for three or 1608 B with a replacement copy.",
    "task": "PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209",
    "writer": "integrations/openclaw/persona_agent_sync.py _reconcile_agent_model_policy via _write_governance_metadata, only under agent_registry_lock, tmp file + fsync + os.replace in the OpenClaw state dir; no scheduler or recurring writer"
   },
@@ -9063,6 +9103,46 @@
    "readers": [
     "acceptance/regime_capture.py --originals, after a read-only copy out of the persona container"
    ]
+  },
+  {
+   "name": "openclaw.json (mcp.servers and agents.list[].tools)",
+   "kind": "gateway_config",
+   "owner": "R1 OpenClaw adapter",
+   "task": "PERSONA-TOOL-R1-GRANTED-MCP-DISCOVERY-20261226",
+   "writer": "integrations/openclaw/persona_agent_sync.py ensure_governed_mcp_servers and profile sync",
+   "cadence": "Startup and existing reconciliation every 900 s by default, retry 60 s, minimum interval 30 s, disabled at <=0. Server writes only on drift. Profile sync on ensure or grant change.",
+   "count_at_hosted_scale": "One existing configuration, three ordinary personas.",
+   "size": "Compact JSON estimate of 1162 B for three servers. Four aliases add 122 B per full list, 366 B for three allow lists and separately 366 B for three deny lists.",
+   "growth_per_day": "0 B net with stable policy.",
+   "cap": "Three governed entries and four exact tool mappings. No new cap on unrelated configuration.",
+   "cleanup": "Replace in place. Disabled entries are removed on reconcile and revoked grants on sync. Existing Gateway backup retention applies.",
+   "readers": [
+    "integrations/openclaw/persona_agent_sync.py"
+   ],
+   "bound_proof": {
+    "file": "integrations/openclaw/persona_agent_sync.py",
+    "contains": "MCP_PUBLISHED_NAMES = "
+   }
+  },
+  {
+   "name": "/opt/research-http/uvicorn",
+   "kind": "image",
+   "owner": "Research HTTP image",
+   "task": "PERSONA-TOOL-R1-P2C-BACKTEST-COLD-START-20261226",
+   "writer": "services/research/Dockerfile COPY",
+   "cadence": "Existing Research image rebuilds only.",
+   "count_at_hosted_scale": "One launcher per image shared by three Compose services.",
+   "size": "55 B static file. Local Buildx comparison added 211 compressed layer bytes, 279 config and 188 manifest bytes.",
+   "growth_per_day": "Zero runtime growth. About 678 B per distinct build before deduplication and pruning in this comparison.",
+   "cap": "One static 55-byte file per Research image",
+   "cleanup": "Existing unused image cleanup in scripts/deploy_nonprod_vm.sh",
+   "readers": [
+    "services/research/Dockerfile"
+   ],
+   "bound_proof": {
+    "file": "services/research/Dockerfile",
+    "contains": "COPY --chmod=755 <<'SH' /opt/research-http/uvicorn"
+   }
   }
  ]
 }
