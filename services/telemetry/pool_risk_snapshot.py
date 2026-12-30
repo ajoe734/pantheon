@@ -1969,12 +1969,11 @@ def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[A
 
 def _left_trace_missing(
     stored: Mapping[str, Any], named: Sequence[Sequence[Any]], ev: Mapping[str, Any],
-) -> Optional[bool]:
+) -> bool:
     """Whether reading ``ev`` would have left something ``stored`` does not hold, by the older writer's rules.
 
-    ``True``: a receipt, observation or metric it would have kept is absent, so it was never read.
-    ``False``: the file keeps a lifecycle receipt list that can have dropped it, or its observations
-    have aged out of the series. ``None``: reading it can have left no sign either way.
+    A receipt, observation or metric it would still keep and does not shows it was never read. What
+    a bounded list, the series' quarter floor or its lineage filter can have dropped shows nothing.
     """
     from services.telemetry import runtime_summary  # it imports this module
 
@@ -1982,13 +1981,11 @@ def _left_trace_missing(
     metrics = ev.get("metrics") if isinstance(ev.get("metrics"), Mapping) else {}
     created, kind = ev.get("created_at"), ev.get("event_type")
     boundary = runtime_summary._strict_rfc3339(created)[1]
-    aged_or_dropped = None
     if _lifecycle_trace_id(ev):
         # Every one is listed until newer ones push it off the end of the bounded list.
         listed = {entry[0] for entry in named if entry[4:5] == ["recent_lifecycle"]}
         if len(listed) < runtime_summary._DEFAULT_RECENT_LIFECYCLE_EVENT_LIMIT:
             return True
-        aged_or_dropped = False
     if kind == runtime_summary.PERSONA_INSTRUMENT_COUNTERFACTUAL_EVENT_TYPE:
         key = tuple(str(meta.get(k) or "").strip() for k in ("decision_id", "instrument_id"))
         rows = stored.get("instrument_counterfactuals") or ()
@@ -2016,14 +2013,13 @@ def _left_trace_missing(
                  "quarter_equity_observations": [{**row, "binding_id": _event_binding_id(ev, meta)}]}
         runtime_summary._bound_account_series(probe, event_at=max(newest, default=None))
         if not probe["quarter_equity_observations"]:
-            aged_or_dropped = False
             continue
         # A quarter row is kept once however many reads state it; an order row is kept per event.
         if source != "quarter" or not any(
                 entry[4:5] == ["quarter"] and _parse(entry[1]) == _parse(row.get("as_of"))
                 and entry[5] == _row_facts(row) for entry in named):
             return True
-    return aged_or_dropped
+    return False
 
 
 def _older_writer_readable(
@@ -2034,7 +2030,7 @@ def _older_writer_readable(
 
     Those it named it did. Another one counts only if reading it could have left the file as it is:
     nothing it would have kept may be missing, and a heartbeat needs the file to keep one of that
-    binding. Unless a bounded list or series can have dropped it, it must also have been ingested by
+    binding. A heartbeat, or any other kind but a lifecycle identity, must also have been ingested by
     the last arrival: nothing else shows it was read. A database can ingest state snapshots in another
     order than they were delivered in, so a later one counts too, except that at the first instant it
     has to state a limit, or it could start the ladder later.
@@ -2052,9 +2048,10 @@ def _older_writer_readable(
 
     def can_have_read(seen: tuple[Any, ...]) -> bool:
         at, kind, _, ev, seq = seen
-        missing = _left_trace_missing(stored, named, ev)
-        if missing is not None:
-            return not missing
+        if _left_trace_missing(stored, named, ev):
+            return False
+        if _lifecycle_trace_id(ev):
+            return True  # a full receipt list can have dropped it
         in_order = isinstance(cut, int) and isinstance(seq, int) and seq <= cut
         if kind == "heartbeat":
             return beat_kept and in_order

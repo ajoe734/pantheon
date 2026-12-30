@@ -1,20 +1,15 @@
 {
-  "r64": {
-    "scope": "Codex2 review of #9452 @1dbf5c1695, two P1: (1) an event the older writer could not have read showed one of its binding times; (2) a deploy_completed, risk_evaluation or order_submitted that alone moved the binding was read for order only, so a complete history replayed without it.",
-    "fixes": "(1) An event the older writer did not name shows an end only if reading it could have left the file as it is: heartbeat and lifecycle kinds need one kept for that binding, a valuation must be older than its quarter series, and heartbeats and kinds that leave nothing must be ingested by its last arrival. A state snapshot ingested later counts, but at the first instant it must state a drawdown limit. (2) The history keeps the first event of any type carrying each binding boundary or rollback parent; one predicate, is_unlisted_witness, lets an inventory omit it. Rollback and lineage checks are unchanged.",
-    "residual": "A state snapshot ingested after the older writer's last arrival still shows the latest instant (and the first, if it states a limit): the older file cannot tell it from a late ingest of a real read (test_r51). Fail closed: an unnamed heartbeat or traceless event ingested after that arrival shows no end even if it is a real reordering.",
-    "verification": "test_r64: 27 late-event and 8 binding-move cases. pytest -n 4 services/telemetry services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py: 2538 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0. Offline and local only; hosted was not operated.",
-    "runtime_budget": {"writers": "No new writer, table, stored key or schedule.", "trigger": "Unchanged startup backfill; the reader stays read-only, now looking at every event type for binding boundaries.", "hosted_count_and_bytes": "A fourth element, the older last arrival id (<=64 B of text), in _pool_risk_older_writer_binding_bounds: under 80 B per paper summary, under 240 B for three pools. Returned rows stay inside the 5000-row and 32 MiB caps.", "growth_per_day": "0 B.", "cap": "64 B id cap, once per summary.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
+  "r65": {
+    "scope": "Codex2 review of #9452 @3d27394f84: (1) an older file that only named events was taken for a new one; (2) reads whose receipt or observation the older file lacks showed a binding time; (3) a derived valuation the older writer had read could not show its time; (4) the two reader cursors were capped at 5000 each.",
+    "fixes": "(1) A loaded paper summary that names events and lacks this writer's mark is pre-upgrade; the first live fold keeps it unverified. (2,3) An unnamed event counts only if nothing it would have left is missing (lifecycle receipt, counterfactual, metric, order or quarter row, under the writer's own list bound, quarter floor and lineage filter); kinds other than a full-list lifecycle identity and state snapshots must be ingested by the last arrival. (4) Named plus history event ids share one 5000 budget.",
+    "residual": "The r64 residual on late state snapshots stands, narrowed: one that would have left a quarter row or metric the file lacks now shows no end. Older files that named events stay incomplete until an independent inventory proves them.",
+    "verification": "test_r65: 30 cases, 28 of which fail on 3d27394f84's sources. Local, serial batches, all exit 0: ladder reader 724 passed 4 skipped; pool risk snapshot (includes the day acceptance probe) 979 passed 4 skipped; main routes 74 passed; other telemetry 752 passed 3 skipped; pool_policy 20 passed; CI suite bounds 14 passed. Hosted was not operated.",
+    "runtime_budget": {"writers": "No new writer, table, stored key or schedule.", "trigger": "Unchanged startup backfill and live projection.", "hosted_count_and_bytes": "An older paper summary that only named events now also gets the existing ladder evidence entry and named-event copy, under their existing caps.", "growth_per_day": "0 B.", "cap": "_MAX_NAMED_EVENTS, _MAX_NAMED_EVIDENCE_BYTES, _MAX_LADDER_EVIDENCE_POOLS; reader 5000 events and 32 MiB.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
     "manifest_sync_required": true
   },
-  "r63": {
-    "note": "r63 is verbatim under r63 in this blob (git cat-file -p <blob>); r63.runtime_budget stands.",
-    "blob": "a1dd8674a369f7563ac6532e908b8973e8e17596",
-    "manifest_sync_required": true
-  },
-  "r62": {
-    "note": "r62 is verbatim under r62 in this blob (git cat-file -p <blob>); r62.runtime_budget stands.",
-    "blob": "a1dd8674a369f7563ac6532e908b8973e8e17596",
+  "rounds_62_64": {
+    "note": "r64 is verbatim under r64 in this blob (git cat-file -p <blob>), with r62 and r63 referenced there; r63 and r64 runtime_budget stand.",
+    "blob": "f5e73ccbaf8c375b1657fe1af65041fa223e343e",
     "manifest_sync_required": true
   },
   "r61": {
