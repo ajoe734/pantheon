@@ -8,7 +8,6 @@ receipt path/directory outside ``--state-root``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import stat
@@ -30,10 +29,16 @@ from services.foundation.reliable_delivery import (  # noqa: E402
 from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E402
     OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
     PaperFleetReconciler,
+    _RECEIPT_SIGNATURE_KEYS,
     _RETIRED_BINDING_STORE_RE,
+    _canonicalize_leaf_path,
+    _deterministic_receipt_path,
+    _discover_pending_receipt_candidates,
     _extract_optional_tenant_ids,
     _inspect_receipt,
+    _is_accepted_receipt_filename,
     _is_path_within,
+    _path_parent_matches_root,
     _strict_json_loads,
     _validate_paper_scope_fields,
     _validate_reconciliation_receipt,
@@ -793,17 +798,13 @@ def _discover_outbox_temp_candidates(state_root: Path) -> List[tuple[Path, Path]
     return candidates
 
 
-def _deterministic_receipt_path(receipt_dir: Path, temp_path: Path) -> Path:
-    digest = hashlib.sha256(str(temp_path).encode("utf-8")).hexdigest()[:12]
-    safe_name = temp_path.name.replace(os.sep, "_")
-    return receipt_dir / f"{safe_name}.{digest}.receipt.json"
-
-
 _SAME_TARGET_DEFER_REASONS = frozenset(
     {
         "receipt_finalize_failed",
         "receipt_write_failed",
         "receipt_path_conflict",
+        "unresolved_pending_receipt",
+        "deferred_pending_target_receipt",
         "unlink_failed",
         "post_merge_verification_failed",
         "target_merge_write_failed",
@@ -829,402 +830,6 @@ def _should_defer_same_target(res: Mapping[str, Any], receipt_path: Path) -> boo
         if not (isinstance(payload, Mapping) and payload.get("unlink_status") == "unlinked"):
             return True
     return False
-
-
-_RECEIPT_SIGNATURE_KEYS = frozenset(
-    {
-        "temp_path",
-        "target_path",
-        "unlink_status",
-        "unlinked_at",
-        "temp_before",
-        "target_before",
-        "target_after",
-        "event_summary",
-        "binding_protection",
-        "operator_authorization",
-        "reconciled_at",
-    }
-)
-
-
-def _is_accepted_receipt_filename(name: str) -> bool:
-    if not name or name in (".", "..") or os.sep in name:
-        return False
-    if os.altsep and os.altsep in name:
-        return False
-    return name.endswith(".json") and name != ".json"
-
-
-def _path_parent_matches_root(path: Path, state_root: Path, resolved_state_root: Path) -> bool:
-    return (
-        path.parent == state_root
-        or path.parent.resolve(strict=False) == resolved_state_root
-    )
-
-
-def _discover_pending_receipt_candidates(
-    receipt_dir: Path,
-    state_root: Path,
-    *,
-    discovered_temp_paths: Set[Path],
-    explicit_receipt_path: Optional[Path] = None,
-    excluded_input_paths: Optional[Set[Path]] = None,
-) -> Dict[str, Any]:
-    """Scan ``receipt_dir`` for pending, malformed, or contradictory receipts.
-
-    Uses the unified accepted receipt filename predicate (``*.json``) and does
-    NOT skip leading-dot filenames because sweep-compatible staging temp names
-    start with ``.`` and their deterministic receipt names match.
-    """
-    pending_candidates: List[tuple[Path, Path, Path, bool]] = []
-    pending_temp_keys: Dict[Path, str] = {}
-    pending_target_keys: Dict[Path, str] = {}
-    unresolved_results: List[Dict[str, Any]] = []
-    unresolved_temp_keys: Dict[Path, str] = {}
-    unresolved_target_keys: Dict[Path, str] = {}
-    block_all_reason: Optional[str] = None
-    block_all_code: Optional[str] = None
-    explicit_receipt_info: Optional[Dict[str, Any]] = None
-
-    def _result() -> Dict[str, Any]:
-        pending_candidates.sort(
-            key=lambda item: (1 if item[3] else 0, str(item[1]), item[2].name)
-        )
-        return {
-            "pending_candidates": pending_candidates,
-            "pending_temp_keys": pending_temp_keys,
-            "pending_target_keys": pending_target_keys,
-            "unresolved_results": unresolved_results,
-            "unresolved_temp_keys": unresolved_temp_keys,
-            "unresolved_target_keys": unresolved_target_keys,
-            "block_all_reason": block_all_reason,
-            "block_all_code": block_all_code,
-            "explicit_receipt_info": explicit_receipt_info,
-        }
-
-    def _record_block_all(code: str, msg: str) -> None:
-        nonlocal block_all_reason, block_all_code
-        if block_all_reason is None:
-            block_all_reason = msg
-            block_all_code = code
-
-    if _is_path_within(receipt_dir, state_root):
-        msg = f"receipt_dir {receipt_dir} must be outside state root {state_root}"
-        _record_block_all("receipt_path_inside_state_root", msg)
-        unresolved_results.append(
-            {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_dir),
-                "blocking_reasons": ["receipt_path_inside_state_root"],
-                "details": {"receipt_path_inside_state_root": msg},
-            }
-        )
-        return _result()
-
-    try:
-        linfo = os.lstat(receipt_dir)
-    except FileNotFoundError:
-        return _result()
-    except OSError as exc:
-        msg = f"cannot stat --receipt-dir {receipt_dir}: {exc}"
-        _record_block_all("receipt_dir_invalid", msg)
-        unresolved_results.append(
-            {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_dir),
-                "blocking_reasons": ["receipt_dir_invalid"],
-                "details": {"receipt_dir_invalid": msg},
-            }
-        )
-        return _result()
-
-    if stat.S_ISLNK(linfo.st_mode):
-        try:
-            dinfo = os.stat(receipt_dir)
-        except OSError as exc:
-            msg = f"cannot stat --receipt-dir {receipt_dir}: {exc}"
-            _record_block_all("receipt_dir_invalid", msg)
-            unresolved_results.append(
-                {
-                    "status": "blocked",
-                    "action": "blocked",
-                    "eligible_for_apply": False,
-                    "receipt_path": str(receipt_dir),
-                    "blocking_reasons": ["receipt_dir_invalid"],
-                    "details": {"receipt_dir_invalid": msg},
-                }
-            )
-            return _result()
-    else:
-        dinfo = linfo
-
-    if not stat.S_ISDIR(dinfo.st_mode):
-        msg = f"--receipt-dir is not a directory: {receipt_dir}"
-        _record_block_all("receipt_dir_invalid", msg)
-        unresolved_results.append(
-            {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_dir),
-                "blocking_reasons": ["receipt_dir_invalid"],
-                "details": {"receipt_dir_invalid": msg},
-            }
-        )
-        return _result()
-
-    resolved_state_root = state_root.resolve(strict=False)
-    discovered_resolved = {p.resolve(strict=False) for p in discovered_temp_paths}
-    explicit_resolved = (
-        explicit_receipt_path.resolve(strict=False)
-        if explicit_receipt_path is not None
-        else None
-    )
-    excluded = excluded_input_paths or set()
-
-    try:
-        with os.scandir(receipt_dir) as entries:
-            sorted_entries = sorted(entries, key=lambda e: e.name)
-    except OSError as exc:
-        msg = f"cannot scan --receipt-dir {receipt_dir}: {exc}"
-        _record_block_all("receipt_dir_invalid", msg)
-        unresolved_results.append(
-            {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_dir),
-                "blocking_reasons": ["receipt_dir_invalid"],
-                "details": {"receipt_dir_invalid": msg},
-            }
-        )
-        return _result()
-
-    for entry in sorted_entries:
-        if not _is_accepted_receipt_filename(entry.name):
-            continue
-        receipt_path = receipt_dir / entry.name
-        receipt_resolved = receipt_path.resolve(strict=False)
-        if explicit_resolved is not None and receipt_resolved == explicit_resolved:
-            explicit_receipt_info = _inspect_receipt(receipt_path)
-            continue
-        if receipt_resolved in excluded:
-            continue
-
-        inspected = _inspect_receipt(receipt_path)
-        payload = inspected.get("payload")
-        if inspected.get("status") != "ok" or not isinstance(payload, Mapping):
-            msg = inspected.get("error") or f"invalid receipt file at {receipt_path}"
-            _record_block_all(
-                "unresolved_pending_receipt",
-                f"unattributable invalid receipt {receipt_path}: {msg}",
-            )
-            unresolved_results.append(
-                {
-                    "status": "blocked",
-                    "action": "blocked",
-                    "eligible_for_apply": False,
-                    "receipt_path": str(receipt_path),
-                    "blocking_reasons": ["unresolved_pending_receipt"],
-                    "details": {"unresolved_pending_receipt": msg},
-                }
-            )
-            continue
-
-        raw_temp_path = payload.get("temp_path")
-        raw_target_path = payload.get("target_path")
-        has_temp_str = isinstance(raw_temp_path, str) and bool(raw_temp_path.strip())
-        has_target_str = isinstance(raw_target_path, str) and bool(raw_target_path.strip())
-        cand_temp = Path(raw_temp_path) if has_temp_str else None
-        cand_target = Path(raw_target_path) if has_target_str else None
-        temp_in_root = cand_temp is not None and _path_parent_matches_root(
-            cand_temp, state_root, resolved_state_root
-        )
-        target_in_root = cand_target is not None and _path_parent_matches_root(
-            cand_target, state_root, resolved_state_root
-        )
-        inferred_target: Optional[Path] = None
-        if temp_in_root and cand_temp is not None and not target_in_root:
-            inferred_name = extract_stale_temp_target(cand_temp.name, _RETIRED_BINDING_STORE_RE)
-            if inferred_name and inferred_name.endswith(".lifecycle-outbox.json"):
-                inferred_target = cand_temp.parent / inferred_name
-
-        has_receipt_schema = payload.get("schema_version") == OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA
-        has_receipt_filename = (
-            entry.name.endswith(".receipt.json") or ".lifecycle-outbox.json." in entry.name
-        )
-        has_receipt_keys = bool(set(payload.keys()) & _RECEIPT_SIGNATURE_KEYS)
-        is_receipt_like = (
-            has_receipt_schema
-            or has_receipt_filename
-            or has_receipt_keys
-            or temp_in_root
-            or target_in_root
-        )
-        if not is_receipt_like:
-            continue
-
-        unambiguously_foreign = (
-            has_temp_str and has_target_str and not temp_in_root and not target_in_root
-        )
-        if unambiguously_foreign:
-            continue
-
-        if not has_receipt_schema:
-            msg = (
-                f"malformed receipt {receipt_path} with unexpected or missing "
-                f"schema_version {payload.get('schema_version')!r}"
-            )
-            eff_target = cand_target if target_in_root else inferred_target
-            temp_key = cand_temp.resolve(strict=False) if temp_in_root and cand_temp is not None else None
-            target_key = eff_target.resolve(strict=False) if eff_target is not None else None
-            if temp_key is not None:
-                unresolved_temp_keys.setdefault(temp_key, msg)
-            if target_key is not None:
-                unresolved_target_keys.setdefault(target_key, msg)
-            else:
-                _record_block_all(
-                    "unresolved_pending_receipt",
-                    f"unattributable receipt {receipt_path}: {msg}",
-                )
-            diag: Dict[str, Any] = {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_path),
-                "blocking_reasons": ["unresolved_pending_receipt"],
-                "details": {"unresolved_pending_receipt": msg},
-            }
-            if temp_in_root and cand_temp is not None:
-                diag["temp_path"] = str(cand_temp)
-            if eff_target is not None:
-                diag["target_path"] = str(eff_target)
-            unresolved_results.append(diag)
-            continue
-
-        if not (has_temp_str and has_target_str) or not (temp_in_root or target_in_root):
-            msg = f"receipt {receipt_path} missing valid string temp_path/target_path for state root {state_root}"
-            eff_target = cand_target if target_in_root else inferred_target
-            temp_key = cand_temp.resolve(strict=False) if temp_in_root and cand_temp is not None else None
-            target_key = eff_target.resolve(strict=False) if eff_target is not None else None
-            if temp_key is not None:
-                unresolved_temp_keys.setdefault(temp_key, msg)
-            if target_key is not None:
-                unresolved_target_keys.setdefault(target_key, msg)
-            else:
-                _record_block_all(
-                    "unresolved_pending_receipt",
-                    f"unattributable pending receipt {receipt_path}: {msg}",
-                )
-            diag = {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_path),
-                "unlink_status": payload.get("unlink_status"),
-                "blocking_reasons": ["unresolved_pending_receipt"],
-                "details": {"unresolved_pending_receipt": msg},
-            }
-            if temp_in_root and cand_temp is not None:
-                diag["temp_path"] = str(cand_temp)
-            if eff_target is not None:
-                diag["target_path"] = str(eff_target)
-            unresolved_results.append(diag)
-            continue
-
-        assert cand_temp is not None and cand_target is not None
-        temp_key = cand_temp.resolve(strict=False)
-        target_key = cand_target.resolve(strict=False)
-        temp_disk_kind, _temp_disk_sig = PaperFleetReconciler._lstat_file_state(cand_temp)
-        temp_exists_on_disk = temp_disk_kind != "absent"
-        is_live_temp = (
-            cand_temp in discovered_temp_paths
-            or temp_key in discovered_resolved
-            or temp_exists_on_disk
-        )
-        unlink_status = payload.get("unlink_status")
-
-        if unlink_status == "unlinked":
-            ok_unlinked, unlinked_err = _validate_reconciliation_receipt(
-                payload,
-                temp_path=cand_temp,
-                target_path=cand_target,
-                allowed_unlink_statuses={"unlinked"},
-            )
-            if ok_unlinked and not temp_exists_on_disk:
-                continue
-            if not ok_unlinked:
-                msg = (
-                    f"malformed unlinked receipt {receipt_path} for {cand_temp}: "
-                    f"{unlinked_err}"
-                )
-            else:
-                msg = (
-                    f"contradictory receipt {receipt_path}: unlink_status='unlinked' "
-                    f"while temp file {cand_temp} still exists on disk"
-                )
-            unresolved_temp_keys.setdefault(temp_key, msg)
-            unresolved_target_keys.setdefault(target_key, msg)
-            unresolved_results.append(
-                {
-                    "status": "blocked",
-                    "action": "blocked",
-                    "eligible_for_apply": False,
-                    "temp_path": str(cand_temp),
-                    "target_path": str(cand_target),
-                    "receipt_path": str(receipt_path),
-                    "unlink_status": unlink_status,
-                    "blocking_reasons": ["unresolved_pending_receipt"],
-                    "details": {"unresolved_pending_receipt": msg},
-                }
-            )
-            continue
-
-        is_deterministic_valid = (
-            unlink_status == "pending_unlink"
-            and cand_temp.parent == state_root
-            and cand_target.parent == state_root
-            and extract_stale_temp_target(cand_temp.name, _RETIRED_BINDING_STORE_RE) == cand_target.name
-            and cand_target.name.endswith(".lifecycle-outbox.json")
-            and _deterministic_receipt_path(receipt_dir, cand_temp) == receipt_path
-        )
-
-        if is_deterministic_valid:
-            pending_candidates.append((cand_temp, cand_target, receipt_path, is_live_temp))
-            pending_msg = (
-                f"pending deterministic receipt {receipt_path} for {cand_temp} "
-                f"must be finalized before mutating {cand_target}"
-            )
-            pending_temp_keys.setdefault(temp_key, pending_msg)
-            pending_target_keys.setdefault(target_key, pending_msg)
-            continue
-
-        msg = (
-            f"unresolved pending receipt {receipt_path} (unlink_status={unlink_status!r}) "
-            f"for {cand_temp}; reconcile explicitly with --temp-path and --receipt-path"
-        )
-        unresolved_temp_keys.setdefault(temp_key, msg)
-        unresolved_target_keys.setdefault(target_key, msg)
-        unresolved_results.append(
-            {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "temp_path": str(cand_temp),
-                "target_path": str(cand_target),
-                "receipt_path": str(receipt_path),
-                "unlink_status": unlink_status,
-                "blocking_reasons": ["unresolved_pending_receipt"],
-                "details": {"unresolved_pending_receipt": msg},
-            }
-        )
-
-    return _result()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1329,6 +934,63 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
+    is_single_temp = args.temp_path is not None
+
+    if not isinstance(args.state_root, str) or not args.state_root.strip():
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["invalid_state_root"],
+                    "error": "--state-root must be non-empty",
+                }
+            )
+        )
+        return 2
+    if is_single_temp:
+        raw_temp_arg = args.temp_path
+        if (
+            not isinstance(raw_temp_arg, str)
+            or not raw_temp_arg.strip()
+            or raw_temp_arg.endswith(os.sep)
+            or (os.altsep and raw_temp_arg.endswith(os.altsep))
+            or not Path(raw_temp_arg).parts
+            or Path(raw_temp_arg).name in ("", ".", "..")
+        ):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_temp_path"],
+                        "error": f"--temp-path must be a non-empty file path: {raw_temp_arg!r}",
+                    }
+                )
+            )
+            return 2
+
+    for flag_name, flag_val in (
+        ("--desired-state-file", args.desired_state_file),
+        ("--fleet-state-file", args.fleet_state_file),
+        ("--retirement-proof-file", args.retirement_proof_file),
+        ("--applied-events-file", args.applied_events_file),
+        ("--runtime-manager-token-file", args.runtime_manager_token_file),
+        ("--telemetry-token-file", args.telemetry_token_file),
+    ):
+        if flag_val is not None and (not isinstance(flag_val, str) or not flag_val.strip()):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_input_path"],
+                        "error": f"{flag_name} must be non-empty",
+                    }
+                )
+            )
+            return 2
+
     if args.receipt_path is not None and args.receipt_dir is not None:
         print(
             json.dumps(
@@ -1342,8 +1004,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
     if args.receipt_path is not None:
-        if not args.receipt_path.strip() or not _is_accepted_receipt_filename(
-            Path(args.receipt_path).name
+        if (
+            not args.receipt_path.strip()
+            or args.receipt_path.endswith(os.sep)
+            or (os.altsep and args.receipt_path.endswith(os.altsep))
+            or not _is_accepted_receipt_filename(Path(args.receipt_path).name)
         ):
             print(
                 json.dumps(
@@ -1384,7 +1049,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
             return 2
-        if args.temp_path and not args.receipt_path:
+        if is_single_temp and args.receipt_path is None:
             print(
                 json.dumps(
                     {
@@ -1395,7 +1060,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
             return 2
-        if not args.temp_path and not args.receipt_dir:
+        if not is_single_temp and args.receipt_dir is None:
             print(
                 json.dumps(
                     {
@@ -1407,11 +1072,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 2
 
-    state_root = Path(args.state_root)
-    if args.temp_path:
-        temp_path = Path(args.temp_path)
-        if not temp_path.is_absolute():
-            temp_path = state_root / temp_path
+    raw_state_root = Path(args.state_root)
+    if is_single_temp:
+        state_root = Path(os.path.abspath(str(raw_state_root))).resolve(strict=False)
+        raw_temp = Path(args.temp_path)
+        if not raw_temp.is_absolute() and len(raw_temp.parts) == 1:
+            temp_path = state_root / raw_temp.name
+        else:
+            temp_path = _canonicalize_leaf_path(raw_temp)
         target_name = extract_stale_temp_target(temp_path.name, _RETIRED_BINDING_STORE_RE)
         if target_name is None or not target_name.endswith(".lifecycle-outbox.json"):
             print(
@@ -1445,14 +1113,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         candidates = [(temp_path, state_root / target_name)]
     else:
         try:
-            root_info = os.lstat(state_root)
+            root_info = os.lstat(raw_state_root)
         except OSError as exc:
             print(
                 json.dumps(
                     {
                         "mode": "apply" if args.apply else "dry_run",
                         "status": "error",
-                        "error": f"cannot stat --state-root {state_root}: {exc}",
+                        "error": f"cannot stat --state-root {raw_state_root}: {exc}",
                     }
                 )
             )
@@ -1463,11 +1131,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     {
                         "mode": "apply" if args.apply else "dry_run",
                         "status": "error",
-                        "error": f"--state-root is not a directory: {state_root}",
+                        "error": f"--state-root is not a directory: {raw_state_root}",
                     }
                 )
             )
             return 2
+        state_root = Path(os.path.abspath(str(raw_state_root))).resolve(strict=False)
         candidates = _discover_outbox_temp_candidates(state_root)
 
     pending_receipt_candidates: List[tuple[Path, Path, Path, bool]] = []
@@ -1479,14 +1148,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     block_all_reason: Optional[str] = None
     block_all_code: Optional[str] = None
     explicit_receipt_info: Optional[Dict[str, Any]] = None
-    explicit_receipt_path = Path(args.receipt_path) if args.receipt_path is not None else None
+    explicit_receipt_path = (
+        _canonicalize_leaf_path(Path(args.receipt_path))
+        if args.receipt_path is not None
+        else None
+    )
     archive_dir = (
-        Path(args.receipt_dir)
+        Path(os.path.abspath(str(args.receipt_dir)))
         if args.receipt_dir is not None
         else (explicit_receipt_path.parent if explicit_receipt_path is not None else None)
     )
     excluded_input_paths: Set[Path] = {
-        Path(p).resolve(strict=False)
+        _canonicalize_leaf_path(Path(p))
         for p in (
             args.desired_state_file,
             args.fleet_state_file,
@@ -1502,7 +1175,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         block_all_reason = (
             f"receipt_path {explicit_receipt_path} must be outside state root {state_root}"
         )
-        if not args.temp_path:
+        if not is_single_temp:
             unresolved_receipt_results.append(
                 {
                     "status": "blocked",
@@ -1522,7 +1195,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             excluded_input_paths=excluded_input_paths,
         )
         pending_receipt_candidates = (
-            discovered_pending["pending_candidates"] if not args.temp_path else []
+            discovered_pending["pending_candidates"] if not is_single_temp else []
         )
         pending_temp_keys = discovered_pending["pending_temp_keys"]
         pending_target_keys = discovered_pending["pending_target_keys"]
@@ -1535,7 +1208,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     has_work = bool(
         candidates
-        or (not args.temp_path and (pending_receipt_candidates or unresolved_receipt_results))
+        or (not is_single_temp and (pending_receipt_candidates or unresolved_receipt_results))
     )
 
     initial_protection = _load_protection_inputs(args)
@@ -1576,7 +1249,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     prot_used_count = 0
     blocked_targets: Dict[Path, str] = dict(unresolved_target_keys)
     pending_live_temp_keys: Set[Path] = {
-        ct.resolve(strict=False)
+        _canonicalize_leaf_path(ct)
         for ct, _tgt, _rp, is_live in pending_receipt_candidates
         if is_live
     }
@@ -1587,8 +1260,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Phase 1: Recover deterministic pending_unlink receipts BEFORE any fresh candidate
     # mutation so shared targets never advance ahead of receipt finalization.
     for cand_temp, cand_target, receipt_path, _is_live_temp in pending_receipt_candidates:
-        temp_key = cand_temp.resolve(strict=False)
-        target_key = cand_target.resolve(strict=False)
+        temp_key = _canonicalize_leaf_path(cand_temp)
+        target_key = _canonicalize_leaf_path(cand_target)
         if temp_key in unresolved_temp_keys:
             blocked_targets.setdefault(
                 target_key,
@@ -1689,6 +1362,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             applied_event_checker=applied_checker,
             protection_state_provider=_refresh_protection,
             expected_tenant_id=args.telemetry_tenant_id,
+            archive_excluded_paths=excluded_input_paths,
         )
         results.append(res)
         if res.get("status") not in ("reconciled", "already_reconciled"):
@@ -1699,9 +1373,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Phase 2: Process fresh candidates only when not blocked by unresolved/pending receipts.
     for temp_path, target_path in candidates:
-        temp_key = temp_path.resolve(strict=False)
-        target_key = target_path.resolve(strict=False)
-        if args.temp_path:
+        temp_key = _canonicalize_leaf_path(temp_path)
+        target_key = _canonicalize_leaf_path(target_path)
+        if is_single_temp:
             if block_all_reason is not None:
                 reason_code = block_all_code or "unresolved_pending_receipt"
                 results.append(
@@ -1999,9 +1673,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 any_blocked = True
         else:
             receipt_path = (
-                Path(args.receipt_path)
-                if args.temp_path and args.receipt_path
-                else _deterministic_receipt_path(Path(args.receipt_dir), temp_path)
+                explicit_receipt_path
+                if is_single_temp and explicit_receipt_path is not None
+                else _deterministic_receipt_path(archive_dir, temp_path)
             )
             res = apply_paper_outbox_temp_reconciliation(
                 temp_path,
@@ -2016,6 +1690,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 applied_event_checker=applied_checker,
                 protection_state_provider=_refresh_protection,
                 expected_tenant_id=args.telemetry_tenant_id,
+                archive_excluded_paths=excluded_input_paths,
             )
             results.append(res)
             if res.get("status") not in ("reconciled", "already_reconciled"):
@@ -2027,7 +1702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
 
     # Phase 3: Append unresolved receipt diagnostics in directory-scan mode.
-    if not args.temp_path and unresolved_receipt_results:
+    if not is_single_temp and unresolved_receipt_results:
         results.extend(unresolved_receipt_results)
         any_blocked = True
 
