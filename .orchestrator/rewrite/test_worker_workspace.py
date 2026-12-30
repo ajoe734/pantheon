@@ -3346,6 +3346,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
 
         def removed(*, pid=None, drop=None, **fields):
             def corrupt(state):
+                self._git(self.worktree, "reset", "-q")
                 shutil.rmtree(self.worktree)
                 if pid:
                     state["workers"]["run-0"] = self._worker(pid=pid)
@@ -3404,15 +3405,140 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                         briefs = self.root.rglob(".orchestrator/worker-runtime/task-context/*")
                         self.assertEqual(list(briefs), [])
 
-    def _hold_wip_writer(self) -> None:
+    def _hold_wip_writer(self, path="scoped_service.py", cwd=None) -> None:
         holder = subprocess.Popen(
             [sys.executable, "-c",
              "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
-             "scoped_service.py"],
-            cwd=self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+             str(path)],
+            cwd=cwd or self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         )
         self.addCleanup(holder.communicate)
         holder.stdout.readline()
+
+    def test_vanished_checkout_keeps_what_only_its_private_gitdir_holds(self) -> None:
+        kept = {}
+
+        def vanished(change=lambda gitdir: None, *, clean=False):
+            def corrupt(state):
+                if clean:
+                    self._git(self.worktree, "reset", "-q")
+                gitdir = self._gitdir()
+                # Another task's vanished checkout, holding staged work.
+                other = self.root / "other-task"
+                self._git(self.repo, "worktree", "add", "-qb", "task/OTHER", str(other))
+                (other / "scoped_service.py").write_text("other staged\n", encoding="utf-8")
+                self._git(other, "add", "scoped_service.py")
+                shutil.rmtree(other)
+                shutil.rmtree(self.worktree)
+                change(gitdir)
+                kept.update(gitdir=gitdir, index=(gitdir / "index").read_bytes())
+            return corrupt
+
+        def locked(gitdir):
+            (gitdir / "index.lock").write_bytes(b"held")
+
+        def merging(gitdir):
+            (gitdir / "MERGE_HEAD").write_text(self.current_dev_sha + "\n", encoding="utf-8")
+
+        def held(gitdir):
+            self._hold_wip_writer(gitdir / "index", cwd=self.root)
+
+        for requeue in (False, True):
+            for name, corrupt, expected in (
+                ("clean", vanished(clean=True), [1]),
+                ("staged", vanished(), []),
+                ("index lock", vanished(locked, clean=True), []),
+                ("unfinished merge", vanished(merging, clean=True), []),
+                ("index held", vanished(held, clean=True), []),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    self.assertIn(
+                        "other-task", self._git(self.repo, "worktree", "list", "--porcelain")
+                    )
+                    if not expected:
+                        self.assertEqual((kept["gitdir"] / "index").read_bytes(), kept["index"])
+                        self.assertFalse(self.worktree.exists())
+
+    def test_moved_or_rebranched_original_is_never_replaced(self) -> None:
+        def moved(*switch):
+            def corrupt(state):
+                self._git(self.worktree, "switch", "-q", *switch)
+                away = self.root / "elsewhere" / "moved"
+                away.parent.mkdir()
+                self._git(self.repo, "worktree", "move", str(self.worktree), str(away))
+                self._hold_wip_writer(cwd=away)
+            return corrupt
+
+        def leased(branch, *, switch=None):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-qu")
+                if switch:
+                    self._git(self.worktree, "switch", "-qc", switch)
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = branch
+            return corrupt
+
+        def continued(state):
+            self._git(self.worktree, "stash", "push", "-qu")
+            self._git(self.worktree, "switch", "-qc", self.source_branch + "-v2")
+            self._git(self.worktree, "commit", "-q", "--allow-empty", "-m", "continued")
+
+        for requeue in (False, True):
+            with self.subTest("version with its own commits", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(continued, requeue=requeue)
+                self.assertEqual(launches, [1])
+            for name, corrupt in (
+                ("moved on a new version", moved("-c", self.source_branch + "-v2")),
+                ("detached and moved", moved("--detach")),
+                ("unrelated lease branch", leased("task/UNRELATED")),
+                ("unsynced version", leased(self.source_branch, switch=self.source_branch + "-v2")),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+
+    def test_unnamed_delivery_of_the_checkout_must_be_released(self) -> None:
+        def unnamed(status, *, clean=False, **extra):
+            def corrupt(state):
+                if clean:
+                    self._git(self.worktree, "stash", "push", "-qu")
+                state["queue"]["events"]["evt-9"] = {
+                    "status": status, "lease_owner": "run-9",
+                    "lease_acquired_at": "2026-12-29T00:00:00Z",
+                    "lease_expires_at": "2026-12-29T01:00:00Z",
+                    "intent": {"metadata": {"workspace_path": str(self.worktree)}},
+                    **extra,
+                }
+            return corrupt
+
+        for requeue in (False, True):
+            for name, corrupt, expected in (
+                ("queued, clean", unnamed("queued", clean=True), []),
+                ("completed, dirty", unnamed("completed"), []),
+                ("failed, dirty", unnamed("failed"), []),
+                ("released", unnamed("failed", lease_released_at="2026-12-29T01:00:00Z"), [1]),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+
+    def test_directory_artifact_covers_children_with_or_without_slash(self) -> None:
+        def declared(entry):
+            def corrupt(state):
+                status = self.root / "ai-status.json"
+                data = json.loads(status.read_text(encoding="utf-8"))
+                data["tasks"][0]["artifacts"] = ["scoped_service.py", entry]
+                status.write_text(json.dumps(data), encoding="utf-8")
+            return corrupt
+
+        for entry, expected in (
+            ("docs/evidence", [1]), ("pantheon:docs/evidence", [1]),
+            ("docs/evidence/", [1]), ("docs/evid", []),
+        ):
+            with self.subTest(entry):
+                launches, _, _ = self._planned_exit_resume(declared(entry))
+                self.assertEqual(launches, expected)
 
     def _leased_paths(self, state):
         return state["worker_worktrees"]["leases"][self.task_id]["path"]
