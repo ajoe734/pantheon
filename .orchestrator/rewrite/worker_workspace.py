@@ -2561,6 +2561,8 @@ def _original_checkout_refusal(
         _check_visible_index(leased)
         _check_quiet_checkout(leased)
         if requested is not None and requested != leased:
+            if _classify_worktree_dirt(_index_git(leased, *_FULL_STATUS))[0] == "real":
+                return f"leased checkout {leased} still holds uncommitted work"
             leased_current = _index_git(leased, "branch", "--show-current").strip()
             leased_head = _index_git(leased, "rev-parse", "--verify", "HEAD^{commit}").strip()
             if not _branch_continues_lease(
