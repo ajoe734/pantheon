@@ -11662,14 +11662,14 @@ class LostLeaseWorkspaceRecoveryTests(unittest.TestCase):
             draft.write_bytes(b"untracked WIP\n")
             task, receipt_id, event_id = self._fence_and_reassign(state)
             request = self._replacement_request(task, receipt_id, event_id)
-            real_unlink = Path.unlink
+            real_rename = os.rename
 
-            def interrupt_cleanup(path, *args, **kwargs):
-                if path == draft:
+            def interrupt_cleanup(source, target, *args, **kwargs):
+                if Path(source) == draft:
                     raise PermissionError("interrupted after canonical publication and tracked restore")
-                return real_unlink(path, *args, **kwargs)
+                return real_rename(source, target, *args, **kwargs)
 
-            with mock.patch.object(Path, "unlink", new=interrupt_cleanup):
+            with mock.patch.object(worker_workspace.os, "rename", interrupt_cleanup):
                 ok, error = self._prepare_replacement(state, request, event_id)
             self.assertFalse(ok, error)
             canonical = supervisor.load_status(self.config)
