@@ -1,4 +1,40 @@
 {
+  "r53": {
+    "scope": "Codex2 reopen of #9452 @68a43aae9f: a same-instant event moved the older writer's cutoff; a late earlier day borrowed an equal earlier read; the plain-heartbeat sample dropped the arrival that orders the reads.",
+    "fixes": [
+      "The cutoff is the ingest position of the event the older writer named (last_event_id), kept with its claim before it is overwritten. An unlisted or re-timed id gives no cutoff; another event of the same instant never stands in. The latest instant is satisfied by the first event ingested at it.",
+      "A late earlier day excuses a claim only when the policy read ingested last up to that arrival is that earlier day's and states the same policy. A tail without policy borrows nothing.",
+      "For a completeness claim only, the ladder reader also returns order_anchors (event_id, created_at, ingested_seq) for the named arrival and latest instants. They order reads; they are not history events, witness no coverage and are never replayed."
+    ],
+    "persisted_state": "No new writer, table or schedule. New bytes, written at most once per pool by the existing summary write: top-level _pool_risk_older_writer_last_event_id and legacy_policy.last_arrival_id, each an event id of at most 64 bytes (longer ones are omitted, which refuses). Growth 0 B/day; upper bound about 200 B per pool in all; removed with the summary. Hidden from served summaries.",
+    "read_bound": "One extra read in the same read-only repeatable-read transaction and 30 s deadline, only when an inventory is configured: at most 8 ids and 8 instants, per binding at most 8 rows by id and one per instant.",
+    "supersedes": "r52.limits[0]: an unlisted plain heartbeat that was the older writer's arrival is now read for its position.",
+    "limits": [
+      "Concurrent ingest can number rows in an order other than the one the older writer projected; that is not detectable from the inventory.",
+      "An arrival no longer retained in the database, or longer than 64 bytes, leaves claims that need ingest order unproven."
+    ],
+    "test_double_changes": "Explicit-signature fake readers accept the optional order arguments; test_round12's reader states ingested_seq as the real reader does.",
+    "ci_grouping_note": "10 r53 cases join telemetry-pool-risk (29 s serial here). Only the remote run proves the group total.",
+    "verification": [
+      {
+        "command": "pytest -q -k r53 test_pool_risk_ladder_event_reader.py with 68a43aae9f production code (isolated PostgreSQL)",
+        "result": "10 failed"
+      },
+      {
+        "command": "pytest -q -n 6 test_pool_risk_snapshot.py test_pool_risk_ladder_event_reader.py",
+        "result": "1374 passed, 4 skipped, exit 0, 161 s"
+      },
+      {
+        "command": "pytest -q -n 6 services/telemetry --ignore=<the two pool-risk files>",
+        "result": "826 passed, 3 skipped, 320 subtests, exit 0, 173 s"
+      },
+      {
+        "command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+        "result": "53 passed, exit 0, 68 s"
+      }
+    ],
+    "manifest_sync_required": true
+  },
   "r52": {
     "scope": "Codex2 reopen of #9452 @d3471443b8: a resolved read proved a failed one; a tail read without policy hid the older writer's last policy write; served_view exposed LAST_SEEN_KEY.",
     "fixes": [
