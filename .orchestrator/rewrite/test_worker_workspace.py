@@ -166,6 +166,40 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             },
         }
 
+    def test_each_removal_needs_authority_and_no_live_writer(self) -> None:
+        for change in ("writer", "authority"):
+            with self.subTest(change):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                (self.worktree / "z-draft").write_text("second\n", encoding="utf-8")
+                real = worker_workspace._remove_archived_source
+                removed: list = []
+
+                def remove(source, *args, change=change):
+                    result = real(source, *args)
+                    removed.append(source.name)
+                    if len(removed) == 1 and change == "writer":
+                        holder = subprocess.Popen(
+                            [sys.executable, "-c",
+                             "import sys; print(flush=True); sys.stdin.read()"],
+                            cwd=self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        )
+                        self.addCleanup(holder.communicate)
+                        holder.stdout.readline()
+                    return result
+
+                def authority(change=change):
+                    return "lease_changed" if change == "authority" and removed else None
+
+                with mock.patch.object(worker_workspace, "_remove_archived_source", remove):
+                    ok, status, _ = self._quarantine(
+                        lambda facts: True, authority_refusal=authority,
+                    )
+                self.assertFalse(ok, status)
+                self.assertEqual(removed, ["draft notes.txt"])
+                self.assertEqual((self.worktree / "z-draft").read_text(), "second\n")
+
     def test_archive_damaged_during_publication_keeps_the_checkout(self) -> None:
         for name in ("files/draft notes.txt", "diff-staged.patch"):
             with self.subTest(name):
@@ -386,7 +420,8 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                     self.assertEqual(held, [])
 
     def _quarantine(
-        self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None
+        self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None,
+        authority_refusal=None,
     ):
         return worker_workspace._quarantine_recovery_worktree(
             self.repo,
@@ -398,6 +433,7 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             max_file_bytes=max_file_bytes,
             publish_archive=publish_archive,
             existing_archive=existing_archive,
+            authority_refusal=authority_refusal,
         )
 
     def _check_split_refresh(self, old_tree, *, scratch=False):
@@ -2170,6 +2206,58 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                         self.assertTrue(workspace.exists())
                         self.assertIn(task["id"], state["worker_worktrees"]["leases"])
 
+    def test_delivery_arriving_during_the_last_checkout_look_keeps_the_tree(self) -> None:
+        for change in ("queued", "worker"):
+            with self.subTest(change):
+                fixture, task, state, workspace = self._cleanup_fixture()
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+
+                def apply(change=change, state=state, task=task):
+                    if change == "queued":
+                        state["queue"]["events"]["evt-new"] = self._queued_event(task["id"])
+                    else:
+                        state["workers"]["run-new"] = {
+                            "run_id": "run-new", "task_id": task["id"], "status": "running",
+                        }
+
+                patcher, seen = self._after("_check_checkout_clean_state", 4, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                self.assertGreaterEqual(len(seen), 4)
+                self.assertTrue((workspace / "draft.txt").exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_missing_lease_rebound_during_the_judgement_is_kept(self) -> None:
+        for rebound in (True, False):
+            with self.subTest(rebound=rebound):
+                fixture, task, state, workspace = self._cleanup_fixture(
+                    status="in_progress" if rebound else "done",
+                )
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                leases = state["worker_worktrees"]["leases"]
+                leases[task["id"]] = dict(
+                    leases[task["id"]], path=str(workspace.parent / "vanished"),
+                )
+                replacement = dict(leases[task["id"]], path=str(workspace))
+
+                def apply(rebound=rebound, leases=leases, task=task, replacement=replacement):
+                    if rebound:
+                        leases[task["id"]] = replacement
+
+                patcher, seen = self._after("_cleanup_worktree_protection", 1, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(
+                        fixture.config, state,
+                    )
+                self.assertTrue(seen)
+                if rebound:
+                    self.assertEqual(leases.get(task["id"]), replacement)
+                    self.assertEqual(
+                        state["worker_worktree_cleanup"]["last_run"]["missing_leases"], 0,
+                    )
+                else:
+                    self.assertNotIn(task["id"], leases)
+
     def test_cleanup_never_drops_a_lease_rebound_while_the_card_is_read(self) -> None:
         for when, hook, call in (
             ("card read", "load_status", 2), ("removal", "_remove_worker_worktree", 1),
@@ -3706,6 +3794,48 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         path.write_text("local wip\n", encoding="utf-8")
         return path
 
+    def test_ordinary_refresh_keeps_ignored_content_on_an_incoming_path(self) -> None:
+        for ignored, incoming in (
+            ("docs/evidence/local.bin", "docs/evidence/local.bin"),
+            ("docs/evidence/local.bin", "docs/evidence/local.bin/child"),
+            ("docs/evidence/cache/local.bin", "docs/evidence/cache"),
+            ("docs/evidence/local.bin", "upstream.txt"),
+        ):
+            with self.subTest(incoming=incoming):
+                self.doCleanups()
+                self.setUp()
+                config, task = self._resume_fixture()
+                local = self._ignored_file(ignored)
+                self._git(self.repo, "config", "merge.autoStash", "true")
+                self._advance_base(incoming)
+                head = self._git(self.worktree, "rev-parse", "HEAD")
+                launches, record = self._run_process_queue(
+                    config, task, "Claude2", state={"worker_worktrees": {"leases": {}}},
+                )
+                collides = incoming != "upstream.txt"
+                self.assertEqual(launches, [] if collides else [1], record)
+                self.assertEqual(local.read_text(), "local wip\n")
+                self.assertEqual(
+                    self._git(self.worktree, "rev-parse", "HEAD") == head, collides,
+                )
+
+    def test_branch_switched_after_the_judgement_is_not_fast_forwarded(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._advance_base("upstream.txt")
+        real = worker_workspace._fast_forward_would_alter_wip
+
+        def switch(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self._git(self.worktree, "switch", "-qc", "task/UNRELATED")
+            return result
+
+        head = self._git(self.worktree, "rev-parse", "HEAD")
+        with mock.patch.object(worker_workspace, "_fast_forward_would_alter_wip", switch):
+            (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok, error)
+        self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.worktree / "upstream.txt").exists())
+
     def test_fast_forward_never_overwrites_ignored_content(self) -> None:
         # Same path, a directory where the file is, and a file where its
         # parent directory is.
@@ -4092,6 +4222,49 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertEqual(launches, [])
                 self.assertEqual(self._full_snapshot(), before)
         self.assertIs(worker_workspace.load_status, real_load)
+
+    def test_lease_or_archive_changed_during_the_last_card_read_is_not_leased(self) -> None:
+        real = worker_workspace._card_authority
+        calls: list = []
+        seen: dict = {}
+
+        def count(config, task_id):
+            calls.append(1)
+            return real(config, task_id)
+
+        with mock.patch.object(worker_workspace, "_card_authority", count):
+            launches, _, _ = self._planned_exit_resume()
+        self.assertEqual(launches, [1])
+        last = len(calls)
+
+        def rebind():
+            leases = seen["state"]["worker_worktrees"]["leases"]
+            leases[self.task_id] = dict(leases[self.task_id], last_target_agent="Codex")
+
+        def damage():
+            for path in self.root.rglob("files/scoped_service.py"):
+                path.write_text("damaged\n")
+
+        for change in (rebind, damage):
+            calls.clear()
+
+            def authority(config, task_id, change=change):
+                result = count(config, task_id)
+                if len(calls) == last:
+                    change()
+                return result
+
+            with self.subTest(change.__name__), \
+                    mock.patch.object(worker_workspace, "_card_authority", authority):
+                launches, _, state = self._planned_exit_resume(
+                    lambda state: seen.update(state=state), lease_kept=False,
+                )
+                self.assertEqual(len(calls), last)
+                self.assertEqual(launches, [])
+                lease = state["worker_worktrees"]["leases"][self.task_id]
+                self.assertNotIn("wip_resume", lease)
+                if change is rebind:
+                    self.assertEqual(lease["last_target_agent"], "Codex")
 
     def test_checkout_changed_while_the_card_is_read_is_not_handed_over(self) -> None:
         real = worker_workspace._card_authority
@@ -7563,6 +7736,30 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             )
             self.assertTrue(ok, status)
             self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), f"{self.source_branch}-v2")
+
+class MergedTaskBranchTests(unittest.TestCase):
+    def test_checked_out_branches_are_listed_by_plain_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def git(*args: str, cwd: Path = repo) -> None:
+                subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=True)
+
+            git("init", "-q", "-b", "dev")
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                "commit", "-qm", "base", "--allow-empty")
+            git("branch", "task/PLAIN")
+            git("worktree", "add", "-qb", "task/LINKED", str(Path(tmp) / "linked"))
+            git("worktree", "add", "-qb", "task/AHEAD", str(Path(tmp) / "ahead"))
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                "commit", "-qm", "ahead", "--allow-empty", cwd=Path(tmp) / "ahead")
+            git("switch", "-qc", "task/CURRENT")
+            self.assertEqual(
+                worker_workspace._merged_task_branches(repo, "dev"),
+                {"task/PLAIN", "task/LINKED", "task/CURRENT"},
+            )
+
 
 class OwnerWipResumeAutostashTests(unittest.TestCase):
     """Real-Git regression: WIP resume must never autostash or conflict-mark."""
