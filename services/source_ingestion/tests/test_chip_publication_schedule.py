@@ -792,3 +792,22 @@ def test_r25_official_id_refuses_a_value_that_would_change_the_writer_key(field,
             "tw_margin_short_balance", {})
     assert _chip_source_id_error(*args, row) is None
     assert _chip_source_id_error(*args, {**row, field: value})
+
+
+@pytest.mark.parametrize("outcome,passes", [("null", True), ('"rows are gone"', False), ("noise", False), (None, False)])
+def test_r25_stored_probe_answers_from_the_container_and_fails_closed(monkeypatch, outcome, passes) -> None:
+    from services.source_ingestion import chip_publication_schedule as cps
+
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[1])
+        if outcome is None:
+            raise OSError("docker unavailable")
+        return cps.subprocess.CompletedProcess(cmd, 0, "cid-1\n" if cmd[1] == "compose" else outcome + "\n", "")
+
+    monkeypatch.setenv(cps.CHIP_STORE_SERVICE_ENV, "source-ingest")
+    monkeypatch.setattr(cps.subprocess, "run", run)
+    problem = cps._probe_stored_contract("tw-taifex-put-call", "taifex_options_chip", "run-1", "2026-12-24", 1)
+    assert (problem is None) is passes, problem
+    assert calls == (["compose", "exec"] if outcome is not None else ["compose"])

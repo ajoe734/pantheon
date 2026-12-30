@@ -1032,6 +1032,12 @@ def _run_embedded_preflight(
         "SOURCE_INGEST_BOUNDED_DATASET": dataset,
         "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
     }
+    import tempfile
+    from pathlib import Path
+
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
+    env.update(_child_store_env(Path(tempfile.mkdtemp())))
     try:
         proc = subprocess.run(
             ["python3", "-c", f"import sys\nexec(compile({body!r}, 'preflight', 'exec'))\n", "true" if force else "false"],

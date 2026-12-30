@@ -895,9 +895,11 @@ def _child_store_env(tmp_path: Path) -> dict[str, str]:
     """For a verifier run as a child process: a ``docker`` whose stored-data probe finds the claimed rows."""
     bin_dir = tmp_path / "fixture-docker"
     bin_dir.mkdir(exist_ok=True)
-    (bin_dir / "docker").write_text("#!/bin/sh\necho null\n")
+    (bin_dir / "docker").write_text(
+        '#!/bin/sh\n[ "$1" = compose ] && { echo cid-source-ingest; exit 0; }\n[ "$1 $2" = "exec -i" ] || exit 127\necho null\n'
+    )
     (bin_dir / "docker").chmod(0o755)
-    return {"TW_CHIP_STORE_CONTAINER": "fixture-source-ingest", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    return {"TW_CHIP_STORE_SERVICE": "source-ingest", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
 
 
 @pytest.fixture(autouse=True)

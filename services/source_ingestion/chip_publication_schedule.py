@@ -1671,7 +1671,7 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
 
 
 # Set by the host-side preflight and terminal verifier, which cannot read the source-ingest data volume themselves.
-CHIP_STORE_CONTAINER_ENV = "TW_CHIP_STORE_CONTAINER"
+CHIP_STORE_SERVICE_ENV = "TW_CHIP_STORE_SERVICE"
 _STORE_PROBE_SCRIPT = (
     "import json, sys\n"
     "from services.source_ingestion.chip_publication_schedule import chip_stored_contract_error\n"
@@ -1682,13 +1682,19 @@ _STORE_PROBE_SCRIPT = (
 def _probe_stored_contract(connector_id: str, dataset: str, run_id: str, day: str, count: int) -> str | None:
     """``chip_stored_contract_error`` run where the stored data is; an unreadable answer is never a pass."""
     args = {"connector_id": connector_id, "dataset": dataset, "run_id": run_id, "day": day, "count": count}
-    container = os.environ.get(CHIP_STORE_CONTAINER_ENV, "").strip()
-    if not container:
+    service = os.environ.get(CHIP_STORE_SERVICE_ENV, "").strip()
+    if not service:
         return chip_stored_contract_error(**args)
+
+    def docker(*command: str, stdin: str | None = None) -> str:
+        done = subprocess.run(["docker", *command], input=stdin, capture_output=True, text=True, timeout=60, check=True)
+        return done.stdout.strip().splitlines()[-1]
+
+    # Looked up only here: a run whose evidence already fails never touches the container.
     try:
-        done = subprocess.run(["docker", "exec", "-i", container, "python3", "-c", _STORE_PROBE_SCRIPT],
-                              input=json.dumps(args), capture_output=True, text=True, timeout=60, check=True)
-        answer = json.loads(done.stdout.strip().splitlines()[-1])
+        container = docker("compose", "-p", "pantheon", "-f", "docker-compose.yml", "ps", "-q", service)
+        answer = json.loads(docker("exec", "-i", container, "python3", "-c", _STORE_PROBE_SCRIPT,
+                                   stdin=json.dumps(args)))
     except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
         return f"stored data probe failed: {type(exc).__name__}"
     return answer if answer is None or isinstance(answer, str) else "stored data probe returned no verdict"

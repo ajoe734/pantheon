@@ -2051,6 +2051,10 @@ def _run_pinned_taiwan_preflight(
     }
     import tempfile
 
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
+    env.update(_child_store_env(Path(tempfile.mkdtemp())))
+
     records_file = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     records_file.write(json.dumps({"source_records": source_records or []}))
     records_file.close()
@@ -2723,6 +2727,9 @@ def _run_finmind_verifier(covered_batches: list[tuple[list[str], list[str]]], tm
     (tmp_path / "records.json").write_text(json.dumps({"source_records": records}))
     env = {**os.environ, "PYTHONPATH": str(ROOT), "TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script)}
     env.pop("FINMIND_SOURCE_RECORDS_PATH", None)
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
+    env.update(_child_store_env(tmp_path))
     if with_records:
         env["FINMIND_SOURCE_RECORDS_PATH"] = str(tmp_path / "records.json")
     return subprocess.run(
@@ -5691,7 +5698,7 @@ def _run_chip_entrypoint_harness(
 
     fresh_twse = _stored_tw_snapshot("2026-11-18", "2026-11-18T06:35:00Z")
     phase = {"mutated": False}
-    from scripts.test_dev_tw_market_refresh import _stub_state_with_ssf_evidence
+    from scripts.test_dev_tw_market_refresh import _child_store_env, _stub_state_with_ssf_evidence
 
     state = _stub_state_with_ssf_evidence({
         "readback_connectors": preflight_readback,
@@ -5755,7 +5762,7 @@ def _run_chip_entrypoint_harness(
     )
     harness = f"""
 set -euo pipefail
-export PATH="{os.environ['PATH']}"
+export PATH="{_child_store_env(tmp_path)['PATH']}"
 export PYTHONPATH="{ROOT}"
 export SOURCE_INGEST_API_URL="http://127.0.0.1:{server.server_port}"
 export PANTHEON_REFRESH_PREFLIGHT_NOW="{now_utc}"
@@ -6486,6 +6493,8 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
     passes coverage check when complete, fails as status=partial when a symbol is missing, and FINMIND_RECORDS_PY performs a bounded
     per-run read via receipts -> bundle -> source-records/{id} without calling unbounded /api/source-ingest/source-records.
     """
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
     import http.server
     import threading
     import urllib.parse
@@ -6709,6 +6718,7 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
         cwd=ROOT,
         env={
             **os.environ,
+            **_child_store_env(tmp_path),
             "PYTHONPATH": str(ROOT),
             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
             "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
@@ -6742,6 +6752,7 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
         cwd=ROOT,
         env={
             **os.environ,
+            **_child_store_env(tmp_path),
             "PYTHONPATH": str(ROOT),
             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "partial_records.json"),
             "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
@@ -6765,6 +6776,8 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
     import shutil
     import threading
     import urllib.parse
+
+    from scripts.test_dev_tw_market_refresh import _child_store_env
 
     from services.source_ingestion.routers.ingest_operations import _source_read_tenant
 
@@ -7014,6 +7027,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
                 bash_driver = f"""
 set -euo pipefail
 export PYTHONPATH="{workdir}"
+export PATH="{_child_store_env(tmp_path)['PATH']}"
 export PANTHEON_DEV_COMPOSE_PROFILES="source-ingest-scheduler"
 export SOURCE_INGEST_API_URL="http://127.0.0.1:{server.server_port}"
 export PORT="{server.server_port}"
