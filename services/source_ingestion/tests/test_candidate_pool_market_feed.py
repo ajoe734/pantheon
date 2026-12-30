@@ -931,3 +931,188 @@ def test_flow_cache_is_per_symbols_follows_new_files_and_stays_bounded(tmp_path,
     assert [key[3] for key in feed._FLOW_CACHE] == [("2454.TW",), ("2330.TW",)]
     assert len(_served(tmp_path, symbols=[f"{s}.TW" for s in names])) == 3
     assert [key[3] for key in feed._FLOW_CACHE] == [("2454.TW",), ("2330.TW",)]
+
+
+# T86 daily read index. The same adapter/writer path as the historical backfill,
+# including the collector's nested metadata, content hashes and ingest clocks.
+_FLOW_FIELDS = tuple(("tw_institutional_flows", f"{name}_net_shares") for name in ("foreign", "trust", "dealer"))
+
+
+def _t86_run(root, monkeypatch, day, count):
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.tests import test_collector_bundle_connector as fixtures
+
+    source, dataset = "collector-tw-twse-t86", "tw_institutional_flow"
+    bundle, entry = fixtures._intake_bundle(source, count, dataset, "TWSE", day)
+    # The recorded fixture was captured on Nov 11. Later trade dates need a later fetch.
+    if day > entry["date"]:
+        captured = entry["date"]
+        entry = {**entry, "date": day, "finished_at": f"{day}T12:00:00Z"}
+        bundle = {k.replace(captured, day): v.replace(captured.encode(), day.encode()) for k, v in bundle.items()}
+    adapter = cb.CollectorBundleAdapter(
+        connector_id=source, source_id=source, source_type="market", dataset=dataset,
+        max_records=2000, read_budget_seconds=None, attribution_required=True, raw_root=str(root / "raw"),
+        transport=fixtures.FakeTransport({**bundle, "bundles/index.json": json.dumps({"bundles": [entry]}).encode()}))
+    with monkeypatch.context() as patch:
+        patch.setattr(cb, "publication_available_time", lambda *args: None)
+        records = list(adapter.pull().records)
+    assert len(records) == count
+    MarketDataStorageWriter(root).write_run(connector=adapter.connector(), result=SimpleNamespace(
+        records=records, run=SimpleNamespace(ingest_run_id="run-00")))
+    return root / "normalized" / dataset / f"date={day}" / "run-00.jsonl"
+
+
+def _all_run_reference(paths, fields, symbols, sessions):
+    """Pre-index algorithm: full JSONL scan, catalogue conversion and stable global revision sort."""
+    from services.source_ingestion.feature_catalogue import default_available_time, observations_from_row, parse_time
+
+    versions = {}
+    for path in sorted(paths):
+        for record in feed._iter_normalized_rows(path):
+            meta = record["metadata"]
+            for dataset in {dataset for dataset, _ in fields}:
+                row = feed._with_stored_available_time(dataset, meta["normalized_row"], meta)
+                for obs in observations_from_row(dataset, row, ingest_time=meta.get("ingest_time") or meta["available_time"]):
+                    field = (dataset, obs["field"])
+                    day, symbol = obs["event_time"], feed._canonical(obs["entity"])
+                    if day not in sessions or symbol not in symbols or field not in fields:
+                        continue
+                    stored = parse_time(obs["available_time"])
+                    stored = max(stored, feed._parse_stored_available_time(row.get("available_time")) or stored)
+                    available = max(stored, parse_time(default_available_time(day, 0, hour=20)))
+                    versions.setdefault((field, symbol, day), []).append(
+                        (available, stored, obs["ingest_time"], obs["value"]))
+    expected = {field: {} for field in fields}
+    for field, symbol, day in sorted(versions):
+        previous = None
+        for available, _, _, value in sorted(versions[field, symbol, day], key=lambda v: v[:3]):
+            if value != previous:
+                expected[field].setdefault(symbol, []).append({
+                    "event_time": day, "available_time": available.isoformat().replace("+00:00", "Z"), "value": value})
+                previous = value
+    return expected
+
+
+def _track_flow_opens(monkeypatch):
+    import builtins
+    from pathlib import Path
+
+    opened = []
+    real_open = builtins.open
+
+    def track(path, *args, **kwargs):
+        if isinstance(path, (str, Path)) and ".jsonl" in Path(path).name:
+            opened.append(Path(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", track)
+    return opened
+
+
+@pytest.mark.parametrize("count,day", [(13, "2026-12-17"), (35, "2026-12-18")])
+def test_t86_full_window_reopens_one_verified_copy_and_invalidates_same_size_edit(tmp_path, monkeypatch, count, day):
+    import os
+    from datetime import date, timedelta
+
+    first = _t86_run(tmp_path, monkeypatch, day, 120)
+    payload = first.read_bytes()
+    for n in range(1, count):
+        # Ingest metadata varies between pulls of the same values.
+        (first.parent / f"run-{n:02}.jsonl").write_bytes(payload.replace(
+            b'"trace_id":""', f'"trace_id":"pull-{n:02}"'.encode()))
+    paths = sorted(first.parent.glob("*.jsonl"))
+    symbols = tuple(f"{10000 + i * 2}.TW" for i in range(60))
+    start = date.fromisoformat(day)
+    sessions = sorted((start - timedelta(days=i)).isoformat() for i in range(504))
+    expected = _all_run_reference(paths, _FLOW_FIELDS, symbols, sessions)
+    opened = _track_flow_opens(monkeypatch)
+    # No signature proof yet. A rolling window must reuse the verified day even on a result-cache miss.
+    assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, sessions[1:]) == expected
+    assert opened == paths
+    opened.clear()
+    assert feed._flow_series(tmp_path, _FLOW_FIELDS, symbols, paths, sessions, day) == expected
+    assert opened == [first]
+    edited = paths[-2]
+    stat = edited.stat()
+    edited.write_bytes(edited.read_bytes().replace(b'"foreign_net_shares":6500000', b'"foreign_net_shares":6600000'))
+    os.utime(edited, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert edited.stat().st_size == stat.st_size
+    expected = _all_run_reference(paths, _FLOW_FIELDS, symbols, sessions)
+    opened.clear()
+    assert feed._flow_series(tmp_path, _FLOW_FIELDS, symbols, paths, sessions, day) == expected
+    assert opened == paths
+    assert [o["value"] for o in expected[_FLOW_FIELDS[0]]["10000.TW"]] == [6500000, 6600000, 6500000]
+
+
+def test_t86_replays_corrected_time_partial_revision_and_change_back(tmp_path, monkeypatch):
+    from scripts import publish_index_t86_available_time_version as correction
+
+    day = "2024-11-11"
+    original = _t86_run(tmp_path, monkeypatch, day, 3)
+    rows = list(feed._iter_normalized_rows(original))
+    name, data, _ = correction._encode([
+        correction.corrected_row(correction._Copy("tw_institutional_flow", day, "collector-tw-twse-t86",
+                                                 row, original.relative_to(tmp_path).as_posix(), True))
+        for row in rows])
+    fixed = original.with_name(name)
+    fixed.write_bytes(data)
+    for n, value in enumerate([6600000, 6600000, 6500000], 1):
+        row = rows[0]
+        row["metadata"]["normalized_row"]["foreign_net_shares"] = value
+        row["metadata"]["available_time"] = f"2026-11-{11+n}T12:00:00.123456Z"
+        original.with_name(f"run-{n:02}.jsonl").write_text(json.dumps(row) + "\n")
+    paths = sorted(original.parent.glob("*.jsonl*"))
+    symbols = ("10000.TW", "10001.TW", "10002.TW")
+    expected = _all_run_reference(paths, _FLOW_FIELDS, symbols, [day])
+    assert [v["value"] for v in expected[_FLOW_FIELDS[0]]["10000.TW"]] == [6500000, 6600000, 6500000]
+    assert expected[_FLOW_FIELDS[0]]["10000.TW"][0]["available_time"] == f"{day}T12:00:00Z"
+    assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day]) == expected
+    opened = _track_flow_opens(monkeypatch)
+    assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day]) == expected
+    assert opened == [fixed, original.with_name("run-01.jsonl"), original.with_name("run-03.jsonl")]
+
+
+def test_t86_incomplete_keyed_market_and_absent_partition_stay_on_runs(tmp_path, monkeypatch):
+    from datetime import datetime
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+
+    first, day = "2024-11-11", "2026-11-19"
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "run_files")
+    _t86_run(tmp_path, monkeypatch, first, 2)
+    adapter = chip_profile_provider("tw-official-tpex-institutional-flow")
+    records = adapter.records_from_payload(
+        "tw_institutional_flow", "TPEx",
+        [{"Date": "1151119", "SecuritiesCompanyCode": "3000", "CompanyName": "OTC",
+          "ForeignInvestorsIncludeMainlandAreaInvestors-Difference": "215000", "Dealers-Difference": "-41000"}],
+        fetch_time=datetime.fromisoformat("2026-11-19T22:00:00+08:00"), trace_id="official")
+    MarketDataStorageWriter(tmp_path).write_run(connector=adapter.connector(), result=SimpleNamespace(
+        records=records, run=SimpleNamespace(ingest_run_id="run-otc")))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    _t86_run(tmp_path, monkeypatch, day, 2)
+    monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
+    assert [p.name for p in feed._aux_keyed_manifest_paths(tmp_path, "tw_institutional_flow")] == [f"date={day}.json"]
+    _write(tmp_path, [_row(s, d, 10) for s in ("10000.TW", "3000.TWO") for d in (first, day)])
+    market = feed.build_candidate_pool_market(tmp_path, INPUTS + FOREIGN + TPEX_FOREIGN, symbols=["10000.TW", "3000.TWO"])
+    assert [r["event_time"] for r in market["symbols"]["10000.TW"]["features"]["foreign"]] == [first, day]
+    assert market["symbols"]["3000.TWO"]["features"]["otc"][0]["value"] == 215000
+
+
+def test_t86_late_partition_can_interleave_previously_equal_copies(tmp_path, monkeypatch):
+    day, later = "2024-11-11", "2024-11-12"
+    first = _t86_run(tmp_path, monkeypatch, day, 1)
+    last = first.with_name("run-02.jsonl")
+    last.write_bytes(first.read_bytes().replace(b"2026-11-11T12:", b"2026-11-13T12:"))
+    symbols = ("10000.TW",)
+    # Both copies are equal until a late file puts a different value between them.
+    assert feed._read_flow_series([first, last], _FLOW_FIELDS, symbols, [day]) == _all_run_reference(
+        [first, last], _FLOW_FIELDS, symbols, [day])
+    late = first.parent.parent / f"date={later}" / "run-01.jsonl"
+    late.parent.mkdir()
+    late.write_bytes(first.read_bytes().replace(b"2026-11-11T12:", b"2026-11-12T12:").replace(
+        b'"foreign_net_shares":6500000', b'"foreign_net_shares":6700000'))
+    paths = [first, late, last]
+    expected = _all_run_reference(paths, _FLOW_FIELDS, symbols, [day, later])
+    assert [o["value"] for o in expected[_FLOW_FIELDS[0]]["10000.TW"]] == [6500000, 6700000, 6500000]
+    assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day, later]) == expected
