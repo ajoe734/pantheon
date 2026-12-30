@@ -15,11 +15,11 @@
     "The lease binding check is shared with the scope-amendment proof instead of duplicated."
   ],
   "validation": {
-    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 94 passed, 62 subtests passed, exit 0 (round 21, after origin/dev merge)",
-    "recovery_currentbase": "test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests: 122 passed, 470 subtests passed, exit 0 (round 21)",
-    "recovery_and_storage": "test_host_storage.py + test_worker_recovery.py: 36 passed, 112 subtests passed, exit 0 (round 21)",
-    "supervisor": "from repository root, TMPDIR=mktemp -d /var/tmp: Worktree/Workspace/OrphanUnmerged/BriefHygiene 50 passed, 27 subtests passed; restart owner test 1 passed, exit 0 (round 21)",
-    "baseline_reproduction": "round 21 regressions run over the bb1c021650 worker_workspace.py: 22 failures across the six new tests; all pass on the candidate.",
+    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 95 passed, 66 subtests passed, exit 0 (round 22)",
+    "recovery_currentbase": "test_worker_workspace.py -k RecoveryCurrentbaseDeliveryTests: 125 passed, 496 subtests passed, exit 0 (round 22)",
+    "recovery_and_storage": "test_host_storage.py + test_worker_recovery.py: 36 passed, 112 subtests passed, exit 0 (round 22)",
+    "supervisor": "from repository root, TMPDIR=mktemp -d /var/tmp: Worktree/Workspace/OrphanUnmerged/BriefHygiene 50 passed, 27 subtests passed; restart owner test 1 passed, exit 0 (round 22)",
+    "baseline_reproduction": "round 22 regressions run over the 2b913d4ce4 worker_workspace.py: 18 failed entries (subtests and one parent test), 4 passed; all pass on the candidate.",
     "shared_quota": "31 passed (first round, not rerun)",
     "dev_plan": "765 passed, 38 skipped (first round, not rerun)",
     "ci": "Same-head CI is required and not yet run for this candidate. The reviewer's restart-test exit 1 was under the dispatched TMPDIR (sandbox EROFS); it is not counted as passed there."
@@ -169,5 +169,16 @@
       "Finding 5: quarantine reverifies the published archive before restoring or unlinking; currentbase checkout uses --no-overwrite-ignore and the already_recovered retry requires no writer and only the staged in-scope patch.",
       "Removed the cleanup's separate git-state and pre-archive checks in favour of _check_checkout_clean_state."
     ]
+  },
+  "review_round_22": {
+    "reviewed_head": "2b913d4ce4d321d319ae79662a608c2b18cec3a5",
+    "fixes": [
+      "Finding 1: quarantine seals checkout and archive across the whole post-publication comparison, restores only the compared tracked paths, and rechecks the archive before each unlink.",
+      "Finding 2: disposal and owner-WIP archive comparisons require the archive tree unchanged throughout; prepare keeps it sealed until after the final WIP snapshot.",
+      "Finding 3: cleanup (forced and clean) rechecks registration, HEAD, branch, lease row, checkout and archive immediately before removal.",
+      "Finding 4: one run/owner/exit check for duplicate-wake holders, exit proof, delivery and worker records; unreadable or two run names occupy a lease and no longer collapse to an empty set.",
+      "Finding 5: recover_currentbase_worktree checks lease task, owner, generation, repository, branch, path, source root and occupancy on first call, after publication and on retry; the source branch must be this task's."
+    ],
+    "limits": "recover_currentbase_worktree takes no config, so it accepts only the default task/<TASK-ID>[-vN] source branch. It has no non-test caller in .orchestrator or scripts."
   }
 }
