@@ -1,0 +1,34 @@
+{
+  "task_id": "BFF-MGMT-PAPER-PAUSED-READBACK-CONTRADICTIONS-20261230",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "recorded_at": "2026-12-30",
+  "tested_tree": "24109cb5a59cc6e1b1ea7fb55343ae69ecfb2983",
+  "merged_base": "d976ce43428d756c8a463c89cf5392a631f2c48c",
+  "change": {
+    "judgement_point": "management_read_models/service.py::_pulse_paused_book_is_proven (the #9491 proof)",
+    "refuses": [
+      "runtime binding deployment_mode present and not paper",
+      "summary currency fields read by resolve_ledger_pnl_currency naming more than one ISO currency",
+      "only one of ledger_cash and ledger_cash_fill_count published",
+      "ledger_cash_fill_count different from the book's fill_count"
+    ],
+    "unchanged": "Absent optional fields keep the existing contract; a single correct currency is accepted. The currency resolver, the probe, the FE and deployment are untouched."
+  },
+  "local_proof": {
+    "before_fix": "cash count 3, binding mode live and TWD/USD each failed with total_pnl 17978.114634 (3 of 3), with expired and fresh heartbeats (6 failed, 3 one-currency controls passed).",
+    "after_fix": "Each contradiction, including either half of the cash pair alone: 2 of 3 covered, subtotal 16072.837509, total_pnl null, close-b not ranking eligible.",
+    "test_bff_pm12_persona_league.py": "343 passed",
+    "related_suites_on_merged_tree": "trading-pulse test files under services plus the cross-page probe test, -n 10: 1107 passed, 8 failed, 2 skipped; the 8 rerun in one process below.",
+    "serial_rerun": "4 passed, 4 failed. 3 of the 4 also fail on an unmodified export of origin/dev (two promotion review governance human-inbox tests and test_nl_ask_tenant_scopes_portfolio_summary). The fourth, a loop_health provider-prompt test, passed when rerun on its own.",
+    "not_counted": "Two earlier batches hit the 590s/600s limit and were rerun."
+  },
+  "limits_and_residuals": [
+    "The ledger_cash amount is not compared with the book cash directly; the existing check compares the row cash, which may come from the latest valuation sample.",
+    "Because #9491 applies the same proof to the other participants of a sum holding a carried book, these refusals apply there too.",
+    "Hosted was not read by this worker; acceptance after merge belongs to the release checks."
+  ],
+  "new_persistent_outputs": [],
+  "manifest_sync_required": false,
+  "trading_behavior_changed": false
+}
