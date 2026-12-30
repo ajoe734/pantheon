@@ -1675,11 +1675,30 @@ def _exited_owner_resume_refusal(
         or supervisor.canonical_agent_name(config, str(intent.get("target_agent") or "")) != actor
     ):
         return "queue.intent"
+    refusal, exited = _prior_run_state(config, state, event_id, record, lease)
+    if refusal:
+        return refusal
+    # Empty run fields prove nothing once a delivery was started and cleared.
+    never_launched = (
+        not any(record.get(key) for key in _LAUNCH_TRACES)
+        and (lease.get("wip_resume") or {}).get("event_id") == event_id
+    )
+    if not (exited or never_launched):
+        return "writer_exit_unproven"
+    return None
+
+
+def _prior_run_state(
+    config: dict[str, Any], state: Mapping[str, Any], event_id: str,
+    record: Mapping[str, Any], lease: Mapping[str, Any],
+) -> tuple[str | None, bool]:
+    """(refusal, proven exited) for the run that held a delivery record."""
+    intent = record.get("intent") or {}
     # Exit evidence must belong to the run that held this delivery. A requeue
     # erases that identity, so an older retry/approval parent cannot stand in.
     named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
     if len(named) > 1:
-        return "queue.run_conflict"
+        return "queue.run_conflict", False
     if not named and not record.get("requeued_at"):
         named = {
             str(record[key])
@@ -1687,33 +1706,79 @@ def _exited_owner_resume_refusal(
         }
         # Both parents can be set and neither is known to be the newer one.
         if len(named) > 1:
-            return "queue.run_conflict"
+            return "queue.run_conflict", False
     run = next(iter(named), "")
     proven = bool(run) and _run_exit_proven(config, state, event_id, intent, run, lease)
     if run and run in (state.get("workers") or {}) and not proven:
-        return "writer_identity_conflict"
+        return "writer_identity_conflict", False
     released = bool(
         run and record.get("status") in {"completed", "failed"}
         and record.get("lease_released_at")
     )
-    # Empty run fields prove nothing once a delivery was started and cleared.
-    never_launched = (
-        not any(record.get(key) for key in _LAUNCH_TRACES)
-        and (lease.get("wip_resume") or {}).get("event_id") == event_id
-    )
-    if not (released or proven or never_launched):
-        return "writer_exit_unproven"
-    return None
+    return None, released or proven
+
+
+def _mappings(*values: Any) -> list[Mapping[str, Any]] | None:
+    """The given record layers, or None if any present one is not a mapping."""
+    if any(value and not isinstance(value, Mapping) for value in values):
+        return None
+    return [value or {} for value in values]
+
+
+def _worker_workspace_paths(worker: Mapping[str, Any]) -> list[str]:
+    snapshot = worker.get("request_snapshot")
+    metadata = snapshot.get("metadata") if isinstance(snapshot, Mapping) else None
+    return [
+        str(layer["workspace_path"]) for layer in (worker, snapshot, metadata)
+        if isinstance(layer, Mapping) and layer.get("workspace_path")
+    ]
+
+
+def _workers_touching(
+    state: Mapping[str, Any], task_id: str, worktree_path: Path,
+) -> list[Mapping[str, Any]]:
+    """Workers of this task, or recorded anywhere as using this checkout."""
+    return [
+        worker for worker in (state.get("workers") or {}).values()
+        if worker.get("task_id") == task_id
+        or any(_paths_overlap(worktree_path, Path(path)) for path in _worker_workspace_paths(worker))
+    ]
 
 
 def _delivery_contradicts(
     config: dict[str, Any], lease: Mapping[str, Any], event_id: str,
     intent: Mapping[str, Any], worker: Mapping[str, Any],
 ) -> bool:
-    """True if any provided identity of a delivery disagrees with its lease.
+    """True if any provided identity of a delivery disagrees or is malformed.
 
     A field a record does not carry proves nothing either way.
     """
+    outer = _mappings(intent, worker)
+    if outer is None:
+        return True
+    intent, worker = outer
+    inner = _mappings(intent.get("metadata"), worker.get("request_snapshot"))
+    if inner is None:
+        return True
+    metadata, snapshot = inner
+    nested = _mappings(snapshot.get("metadata"))
+    if nested is None:
+        return True
+    snapshot_metadata = nested[0]
+    layers = (intent, metadata, worker, snapshot, snapshot_metadata)
+    for layer in (metadata, snapshot_metadata):
+        embedded = _mappings(layer.get("task"))
+        if embedded is None or str(embedded[0].get("id") or intent.get("task_id")) != str(
+            intent.get("task_id")
+        ):
+            return True
+    # agent_id names a dispatch slot unless no logical identity was recorded.
+    agents = [layer.get(key) for layer in layers for key in ("logical_agent_id", "target_agent")]
+    if not (worker.get("logical_agent_id") or snapshot_metadata.get("logical_agent_id")):
+        agents.append(worker.get("agent_id"))
+    canonical = _supervisor_module().canonical_agent_name
+    if len({canonical(config, str(agent)) for agent in agents if agent}) > 1:
+        return True
     expected = {
         "event_id": event_id, "queue_event_id": event_id,
         "task_id": intent.get("task_id"), "task_generation": intent.get("task_generation"),
@@ -1723,14 +1788,10 @@ def _delivery_contradicts(
         "workspace_source_root": lease.get("source_root"),
         "workspace_base_ref": lease.get("base_ref"), "status_root": _status_root(config),
     }
-    snapshot = worker.get("request_snapshot") or {}
     return any(
         source.get(field) not in (None, "") and value not in (None, "")
         and str(source[field]) != str(value)
-        for source in (
-            intent, intent.get("metadata") or {},
-            worker, snapshot, snapshot.get("metadata") or {},
-        )
+        for source in layers
         for field, value in expected.items()
     )
 
@@ -1762,7 +1823,9 @@ def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_
     """True if a delivery of this task still leases a run not shown to have exited."""
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
     for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
-        intent = record.get("intent") or {}
+        intent = record.get("intent")
+        if not isinstance(intent, Mapping):
+            continue
         named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
         if intent.get("task_id") != task_id or not named or record.get("lease_released_at"):
             continue
@@ -1801,11 +1864,7 @@ def _resume_conflict_refusal(
         for key, other in events.items()
     ):
         return "queue.in_flight"
-    workers = [
-        worker for worker in (state.get("workers") or {}).values()
-        if worker.get("task_id") == task_id
-        or worker.get("workspace_path") == str(worktree_path)
-    ]
+    workers = _workers_touching(state, task_id, worktree_path)
     if any(
         str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
         or pid_is_alive(worker.get("pid"))
@@ -1816,14 +1875,32 @@ def _resume_conflict_refusal(
         return "queue.unreleased_lease"
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
     leased_id = str(lease.get("last_queue_event_id") or "")
-    if leased_id in events:
-        intent = events[leased_id].get("intent") or {}
-        leased = [w for w in workers if w.get("queue_event_id") == leased_id]
-        if intent.get("task_id", task_id) != task_id or any(
-            _delivery_contradicts(config, lease, leased_id, intent, worker)
-            for worker in leased or [{}]
-        ):
-            return "writer_identity_conflict"
+    if leased_id not in events:
+        return None
+    record = events[leased_id]
+    intent = record.get("intent") if isinstance(record, Mapping) else None
+    if not isinstance(intent, Mapping):
+        return "queue.intent"
+    target = str(intent.get("target_agent") or "")
+    if intent.get("task_id", task_id) != task_id or (
+        target and _supervisor_module().canonical_agent_name(config, target) != actor
+    ):
+        return "writer_identity_conflict"
+    named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
+    leased = [
+        worker for run, worker in (state.get("workers") or {}).items()
+        if run in named or worker.get("queue_event_id") == leased_id
+    ]
+    if any(
+        _delivery_contradicts(config, lease, leased_id, intent, worker)
+        for worker in leased or [{}]
+    ):
+        return "writer_identity_conflict"
+    refusal, exited = _prior_run_state(config, state, leased_id, record, lease)
+    if refusal:
+        return refusal
+    if not exited and any(record.get(key) for key in _LAUNCH_TRACES):
+        return "writer_exit_unproven"
     return None
 
 
@@ -1832,19 +1909,24 @@ def _worktree_has_live_process(worktree_path: Path) -> bool:
     try:
         root = worktree_path.resolve()
         gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
-        if not _scan_process_users((str(root), str(gitdir)), prefix="checkout"):
-            return False
+        _scan_process_users((str(root), str(gitdir)), prefix="checkout")
 
         def unlisted(error: OSError) -> None:
             raise error
 
-        # Walk the disk, not git's listing: ignored files and nested
-        # repositories can be held open for writing too.
+        # Paths alone miss hard links from outside and shared mappings whose
+        # descriptor is closed; a lease is per inode and sees both. Walk the
+        # disk, not git's listing: ignored files and nested repositories can
+        # be held open for writing too.
         for top in (root, gitdir):
             for directory, _, names in os.walk(top, onerror=unlisted):
                 for name in names:
                     path = Path(directory, name)
-                    if stat.S_ISREG(path.lstat().st_mode):
+                    info = path.lstat()
+                    # Another user's read-only file cannot be leased or written.
+                    if stat.S_ISREG(info.st_mode) and (
+                        info.st_uid == os.geteuid() or os.access(path, os.W_OK)
+                    ):
                         with ExitStack() as guards:
                             _take_write_lease(path, guards, prefix="checkout")
         return False
@@ -1858,6 +1940,10 @@ _GIT_REDIRECT_ENV = (
 )
 
 
+# Overrides diff.ignoreSubmodules and .gitmodules, which hide submodule changes.
+_FULL_STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+
+
 def _check_visible_index(worktree_path: Path) -> None:
     """Refuse state in which git status cannot be trusted to show every change."""
     if any(name in os.environ for name in _GIT_REDIRECT_ENV):
@@ -1866,6 +1952,29 @@ def _check_visible_index(worktree_path: Path) -> None:
     # Lower-case tags are assume-unchanged, "S" is skip-worktree.
     if any(not entry.startswith(("H ", "M ")) for entry in entries):
         raise RuntimeError("index_hidden_entries")
+    _check_submodules(worktree_path)
+
+
+def _check_submodules(worktree_path: Path) -> None:
+    """WIP archives cannot hold submodule content, so it must provably be unchanged.
+
+    Recurses because config inside a submodule can hide its own submodules.
+    """
+    for entry in _index_git(worktree_path, "ls-files", "--stage", "-z").split("\0")[:-1]:
+        fields, name = entry.split("\t", 1)
+        mode, oid, _ = fields.split()
+        if mode != "160000":
+            continue
+        path = worktree_path / name
+        if first_symlink_component(path) is None and (
+            not os.path.lexists(path) or (path.is_dir() and not any(path.iterdir()))
+        ):
+            continue
+        if first_symlink_component(path) is not None or not (path / ".git").exists():
+            raise RuntimeError(f"submodule_unverifiable: {name}")
+        _check_visible_index(path)
+        if _index_git(path, "rev-parse", "HEAD").strip() != oid or _index_git(path, *_FULL_STATUS):
+            raise RuntimeError(f"submodule_changes: {name}")
 
 
 def _check_quiet_checkout(worktree_path: Path) -> None:
@@ -1892,15 +2001,13 @@ def _owner_dispatch_safety_refusal(
         _check_visible_index(worktree_path)
         if any(
             pid_is_alive(worker.get("pid"))
-            for worker in (state.get("workers") or {}).values()
-            if worker.get("task_id") == task_id
-            or worker.get("workspace_path") == str(worktree_path)
+            for worker in _workers_touching(state, task_id, worktree_path)
         ) or any(
             _paths_overlap(worktree_path, active)
             for active in active_worker_workspace_roots(config, state)
         ):
             return "active_worker"
-        if _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all"):
+        if _index_git(worktree_path, *_FULL_STATUS):
             lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
             if lease and lease.get("branch") and lease["branch"] != branch:
                 return "lease.branch"
@@ -1952,6 +2059,7 @@ def _owner_wip_snapshot(
     max_file, max_total = _owner_wip_limits(config)
     staged = _index_git(
         worktree_path, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z",
+        "--ignore-submodules=none",
     )
     digest, total = hashlib.sha256(f"{branch}\0{staged}".encode("utf-8", "surrogateescape")), 0
 
@@ -1964,6 +2072,8 @@ def _owner_wip_snapshot(
         return size
 
     for fields in staged.split("\0")[:-1:2]:
+        if "160000" in fields.lstrip(":").split()[:2]:
+            raise RuntimeError("wip_submodule")
         blob_size(fields.split()[2])
         total += blob_size(fields.split()[3])
     unstaged = _index_git(worktree_path, "diff", "--raw", "--no-abbrev", "--no-renames", "-z")
@@ -2175,7 +2285,7 @@ def _same_owner_reopen_wip_may_resume(
     def mark_applicable() -> None:
         # From here a "no" is a refusal: the caller must not repair or launch.
         # Scratch-only dirt is not owner WIP and keeps its ordinary cleanup.
-        porcelain = _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all")
+        porcelain = _index_git(worktree_path, *_FULL_STATUS)
         if _classify_worktree_dirt(porcelain)[0] == "real":
             request.metadata["owner_wip_resume_applies"] = True
 
@@ -3127,7 +3237,8 @@ def prepare_worker_workspace(
 
 def _git_dirty_entries(cwd: Path | None = None) -> list[dict[str, str]]:
     proc = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+         "--ignore-submodules=none"],
         cwd=cwd or _REPO_ROOT,
         capture_output=True,
         check=False,

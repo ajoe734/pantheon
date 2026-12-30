@@ -45,14 +45,14 @@
   },
   "limits": [
     "Source-level proof only. The running Supervisor is unchanged until the governed runtime promotion.",
-    "The process check covers cwd, argv and open files of same-user processes; kernel file leases cover open files of unreadable ones.",
+    "The process check covers cwd and argv of same-user processes. Every regular file under the checkout and its private git directory must also accept a kernel write lease, which sees hard links and descriptor-less mappings; read-only holders and large or ignored trees can therefore refuse a dispatch (about 1.3s for 19.7k tracked files here).",
+    "Another user's file that this user cannot write is not leased.",
     "Test runs before the fixture pinned its archive root left a few small test archives in /tmp/pantheon-worker-worktree-archive; they fall under the existing sweep.",
     "The snapshot is re-verified just before the lease is written; a writer starting after that instant is not detectable here.",
     "core.fsmonitor results are trusted as git reports them.",
     "A non-dumpable, non-git process whose cwd is inside the checkout but which holds no file open cannot be seen without privileges; it is treated as a bystander, as in the review index-lock path.",
     "A newly damaged archive is kept when the checkout also changed during the same admission, because it may be the only copy of what changed; the disposal sweep bounds it.",
-    "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task.",
-    "When an unreadable process exists, every regular file under the checkout and its private git directory must accept a write lease, ignored trees included; large or foreign-owned ignored files can therefore refuse a resume."
+    "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -125,6 +125,21 @@
       "test_worker_workspace": "152 passed, 70 subtests passed, exit 0",
       "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 219 passed, 209 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_7": {
+    "reviewed_head": "ffadf7476a7b",
+    "fixes": [
+      "The write-lease walk always runs, so hard-link writers outside the tree and shared mappings without a descriptor refuse.",
+      "All resume entries check the leased delivery the same way: agent identity and embedded task across intent, worker and request snapshot, run names, and exit proof once any launch trace exists. Workers are matched to the checkout by every recorded workspace path.",
+      "Status and diff override submodule ignore settings; a dirty, hidden, unverifiable or staged-pointer submodule refuses, recursively.",
+      "Non-mapping record layers refuse the delivery instead of raising out of process_queue."
+    ],
+    "new_regressions": "5 tests in RecoveryCurrentbaseDeliveryTests; over the reviewed implementation 21 cases fail and the legitimate controls pass",
+    "validation": {
+      "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 224 passed, 246 subtests passed, exit 0",
+      "test_supervisor": "516 passed, 2 failed, 218 subtests passed, exit 1; one is the known_failure above, the other (test_ignored_build_artifacts_do_not_dirty_worktree) needs the repo root as cwd and passes when rerun from it",
       "not_rerun": "shared_quota and dev_plan"
     }
   }

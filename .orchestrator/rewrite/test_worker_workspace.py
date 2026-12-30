@@ -9,6 +9,7 @@ still owns.
 from __future__ import annotations
 
 import fcntl
+import copy
 import os
 import sys
 import json
@@ -2234,6 +2235,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
 
     def _exited_fixture(self):
         config, task = self._resume_fixture()
+        self._resume_fixture_intent = task["review_requeue_intent"]
         task = {k: v for k, v in task.items() if k != "review_requeue_intent"}
 
         def event(status="failed", **extra):
@@ -2776,6 +2778,153 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertEqual(launches, [], record)
                 stray.write_text(original, encoding="utf-8")
         self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+
+    def _assert_alias_writer_refused(self, script):
+        config, task, state = self._exited_fixture()
+        target = self.worktree / "scoped_service.py"
+        alias = self.root / "alias"
+        os.link(target, alias)
+        outside = self.root / "outside"
+        outside.write_text("unrelated\n", encoding="utf-8")
+        for path, related in ((outside, False), (alias, True)):
+            writer = subprocess.Popen(
+                [sys.executable, "-c", script, str(path)], cwd=self.root,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            try:
+                self.assertEqual(writer.stdout.readline(), b"ready\n")
+                if related:
+                    self._assert_no_launch_untouched(config, task, state)
+                    writer.communicate(b"go\n", timeout=30)
+                    self.assertEqual(target.read_bytes()[:1], b"Y")
+                else:
+                    # An unrelated process of the same kind does not block.
+                    alias.unlink()
+                    launches, record = self._run_process_queue(
+                        config, task, "Claude2", state=copy.deepcopy(state))
+                    self.assertEqual(launches, [1], record)
+                    os.link(target, alias)
+            finally:
+                writer.kill()
+                writer.communicate()
+
+    def test_hard_link_writer_outside_the_tree_is_a_live_writer(self) -> None:
+        self._assert_alias_writer_refused(
+            "import sys\n"
+            "f = open(sys.argv[1], 'r+b', buffering=0)\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "f.write(b'Y')\n"
+        )
+
+    def test_shared_mapping_without_a_descriptor_is_a_live_writer(self) -> None:
+        # CPython's mmap keeps its own descriptor, so call mmap(2) directly.
+        self._assert_alias_writer_refused(
+            "import ctypes, os, sys\n"
+            "libc = ctypes.CDLL(None)\n"
+            "libc.mmap.restype = ctypes.c_void_p\n"
+            "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,"
+            " ctypes.c_int, ctypes.c_int, ctypes.c_long]\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "address = libc.mmap(None, 1, 3, 1, fd, 0)\n"
+            "os.close(fd)\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "ctypes.memmove(address, b'Y', 1)\n"
+        )
+
+    def _assert_every_entry_refuses(self, mutate):
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                if requeue:
+                    task["review_requeue_intent"] = self._resume_fixture_intent
+                mutate(state)
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_contradicting_or_unproven_prior_delivery_refuses_every_entry(self) -> None:
+        def event(state):
+            return state["queue"]["events"]["evt-0"]
+
+        def worker(state, **extra):
+            state["workers"]["run-0"] = self._worker(**extra)
+
+        def unproven(field):
+            def mutate(state):
+                state["queue"]["events"]["evt-0"] = {
+                    "status": "queued", "intent": event(state)["intent"],
+                    field: "2026-12-29T00:00:00Z",
+                }
+            return mutate
+
+        cases = {
+            "intent agent": lambda s: event(s)["intent"].update(target_agent="Codex"),
+            "worker agent": lambda s: worker(s, logical_agent_id="Codex"),
+            "snapshot agent": lambda s: worker(
+                s, request_snapshot={"metadata": {"logical_agent_id": "Codex"}}),
+            "other card": lambda s: event(s)["intent"].update(metadata={"task": {"id": "OTHER"}}),
+            "run conflict": lambda s: event(s).update(run_id="run-9"),
+            "requeued": unproven("requeued_at"),
+            "acquired": unproven("lease_acquired_at"),
+            "running elsewhere": lambda s: s["workers"].update({"run-7": {
+                "task_id": "OTHER", "status": "running",
+                "request_snapshot": {"metadata": {"workspace_path": str(self.worktree)}},
+            }}),
+            "snapshot string": lambda s: worker(s, request_snapshot="broken"),
+            "metadata list": lambda s: worker(s, request_snapshot={"metadata": ["broken"]}),
+            "intent metadata list": lambda s: event(s)["intent"].update(metadata=["broken"]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self._assert_every_entry_refuses(mutate)
+
+    def test_consistent_prior_delivery_is_admitted_by_both_entries(self) -> None:
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                if requeue:
+                    task["review_requeue_intent"] = self._resume_fixture_intent
+                state["workers"]["run-0"] = self._worker(
+                    agent_id="claude2-slot-2", logical_agent_id="Claude2",
+                    request_snapshot={"agent_id": "claude2-slot-2", "metadata": {
+                        "logical_agent_id": "Claude2", "workspace_path": str(self.worktree),
+                        "task": {"id": self.task_id},
+                    }},
+                )
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [1], record)
+
+    def test_hidden_submodule_changes_are_refused(self) -> None:
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                lean = self.worktree / "lean"
+                lean.mkdir()
+                repos = [lean]
+                if nested:
+                    repos.append(lean / "inner")
+                    repos[-1].mkdir()
+                for repo in reversed(repos):
+                    self._git(repo, "init", "-q")
+                    (repo / "engine.py").write_text("base\n", encoding="utf-8")
+                    self._git(repo, "add", ".")
+                    self._git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.com",
+                              "commit", "-qm", "base")
+                    self._git(repo, "config", "diff.ignoreSubmodules", "all")
+                # Commit only the gitlink, keeping the fixture's staged WIP staged.
+                head = self._git(lean, "rev-parse", "HEAD")
+                staged = self._git(self.worktree, "rev-parse", ":scoped_service.py")
+                self._git(self.worktree, "reset", "-q", "--", "scoped_service.py")
+                self._git(self.worktree, "update-index", "--add", "--cacheinfo", f"160000,{head},lean")
+                self._git(self.worktree, "commit", "-qm", "add gitlink")
+                self._git(self.worktree, "update-index", "--cacheinfo",
+                          f"100644,{staged},scoped_service.py")
+                self._git(self.worktree, "config", "diff.ignoreSubmodules", "all")
+                (repos[-1] / "engine.py").write_text("unauthorized\n", encoding="utf-8")
+                self._assert_no_launch_untouched(config, task, state)
 
     def test_archive_damaged_by_this_admission_is_removed_but_older_ones_kept(self) -> None:
         config, task, state = self._exited_fixture()
