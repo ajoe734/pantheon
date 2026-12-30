@@ -1841,3 +1841,91 @@ def test_r52_a_tail_without_policy_keeps_the_older_writers_last_read(
         assert _risk(served) == _risk(fresh)
         assert not {snap.prs.LAST_ARRIVAL_KEY, snap.prs.LAST_SEEN_KEY} & set(served)
     _assert_probes(monkeypatch, served, fresh, full, passes=not removed)
+
+
+# R53: the older writer's arrival is the event it named, not another one of that instant.
+
+
+def _r53_copy(event, **changes):
+    out = copy.deepcopy(event)
+    out.update(event_id=f"{event['event_id']}-copy", **changes)
+    return out
+
+
+def _r53_at(event, stamp):
+    return f"{event['created_at'][:11]}{stamp}:00{event['created_at'][19:]}"
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r53_a_same_instant_stand_in_does_not_move_the_arrival(postgres, tmp_path, monkeypatch, start):
+    prefix, (early, three, four, tail), _, carry = _r50_case("same_day", True)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [*prefix, three, four, tail])
+    listed = [*prefix, three, tail, early, _r53_copy(tail), carry]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    full = [*prefix, three, four, tail, early, _r53_copy(tail), carry]
+    _assert_refused_until_complete(
+        postgres, tmp_path, monkeypatch, path, listed, sorted(full, key=lambda e: e["created_at"]))
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r53_reads_ingested_after_the_arrival_refuse_nothing(postgres, tmp_path, monkeypatch, start):
+    prefix, (early, three, _, tail), _, carry = _r50_case("same_day", True)
+    path = tmp_path / "legacy.json"
+    older = [*prefix, three, early, tail]
+    snap._write_real_b9495a9d_summary(path, older)
+    between = _r53_copy(three, created_at=_r53_at(three, "02:30"))
+    ingest = [*older, between, _r53_copy(tail), carry]
+    full = sorted(ingest, key=lambda e: e["created_at"])
+    if start == "no_source":
+        _boot_without_inventory(path, full)
+    fresh = _fresh(tmp_path, full)
+    source = postgres(ingest)
+    for _ in range(2):
+        served = _upgrade(path, full, source, full, _through(full))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, full, passes=True)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r53_a_late_day_without_policy_borrows_no_earlier_read(postgres, tmp_path, monkeypatch, start):
+    prefix, (three, four, tail), _, carry = _r50_case("earlier_day", True)
+    day = date.fromisoformat(tail["created_at"][:10]) - timedelta(days=1)
+    moved = dict(copy.deepcopy(tail), event_id="moved", created_at=f"{day}T07{tail['created_at'][13:]}")
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [*prefix, three, four, moved])
+    listed = [*prefix, three, moved, carry]
+    if start == "no_source":
+        _boot_without_inventory(path, sorted(listed, key=lambda e: e["created_at"]))
+    full = [*prefix, three, four, moved, carry]
+    _assert_refused_until_complete(
+        postgres, tmp_path, monkeypatch, path,
+        sorted(listed, key=lambda e: e["created_at"]), sorted(full, key=lambda e: e["created_at"]))
+
+
+@pytest.mark.parametrize("hours", [("07", "08", "09", "10"), ("05",)])
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r53_the_reader_returns_the_older_writers_plain_tail(
+    postgres, tmp_path, monkeypatch, start, hours,
+):
+    older, events = _r51_later_read("idle", "06z_first", True, False)
+    beats = []
+    for hour in hours:
+        beat = dict(copy.deepcopy(older[-1]), event_id=f"plain-{hour}", event_type="heartbeat", metrics={},
+                    created_at=_r53_at(older[-1], f"{hour}:00"),
+                    metadata={"runtime_binding_id": older[-1]["binding_id"]})
+        beats.append(beat)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [*older, *beats])
+    through = _through([*events, *beats])
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    fresh = _fresh(tmp_path, sorted([*events, *beats], key=lambda e: e["created_at"]))
+    source = postgres([*older, *beats, *(e for e in events if e["event_id"] not in {o["event_id"] for o in older})])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, through)
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, events, passes=True)

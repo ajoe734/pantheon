@@ -2937,6 +2937,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.HEARTBEAT_SEEN_KEY,
             _pool_risk_snapshot.LAST_ARRIVAL_KEY,
             _pool_risk_snapshot.LAST_SEEN_KEY,
+            _pool_risk_snapshot.LAST_ARRIVAL_ID_KEY,
             "last_heartbeat_at",
             "last_heartbeat_event_id",
         )
@@ -3184,10 +3185,17 @@ class RuntimeSummaryProjectionStore:
                 if not needed and covered_through is None:
                     stats["skipped"] += 1
                     continue
+                # Only a completeness claim needs the older writer's arrival order.
+                order: dict[str, Any] = {}
+                if expected_event_bindings is not None:
+                    ids, instants = _pool_risk_snapshot.ladder_order_anchors(snapshot)
+                    if ids:
+                        order = {"order_event_ids": ids, "order_instants": instants}
                 try:
                     result = ladder_reader(
                         list(binding_ids),
                         tenant_id,
+                        **order,
                         runtime_id=runtime_id,
                         capital_pool_id=pool_id,
                         expected_event_bindings=expected_event_bindings,
@@ -3285,7 +3293,8 @@ class RuntimeSummaryProjectionStore:
                     # and leave the stored evidence unreconciled so every later startup sees it too.
                     if effective_verified and (
                         _pool_risk_snapshot.stored_policy_contradicted(
-                            live, replay_events, reads_covered=covered_through is not None)
+                            live, replay_events, reads_covered=covered_through is not None,
+                            order_anchors=result.get("order_anchors") or ())
                         or (covered_through is not None
                             and _pool_risk_snapshot.stored_reads_contradicted(live, replay_events))
                     ):

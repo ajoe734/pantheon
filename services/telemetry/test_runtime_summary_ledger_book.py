@@ -623,7 +623,7 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
                 return [binding_item] if requested_pool == pool_id else []
 
         class _ReentrantReader:
-            def pool_risk_ladder_events(self, binding_ids, req_tenant, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+            def pool_risk_ladder_events(self, binding_ids, req_tenant, *, runtime_id, capital_pool_id, expected_event_bindings=None, **_order):
                 store.project_event(dict(ev_07z))
                 return {"complete": True, "events": [ev_06z]}
 

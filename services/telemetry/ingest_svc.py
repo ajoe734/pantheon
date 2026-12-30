@@ -62,7 +62,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Coroutine, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 try:  # POSIX advisory locking makes the admission ledger replica-safe.
     import fcntl
@@ -1208,6 +1208,7 @@ def build_postgres_event_reader(
 
     async def _ladder_snapshot(
         binding_ids: list[str], identity: dict[str, str], expected: dict[str, str] | None,
+        order_event_ids: list[str], order_instants: list[datetime],
     ) -> dict[str, Any]:
         # Include legacy snapshots without facts and both valuation legs. A heartbeat
         # counts when it carries policy or account facts; a plain one witnesses nothing.
@@ -1299,13 +1300,37 @@ def build_postgres_event_reader(
             WINDOW ordered AS (ORDER BY created_at, ingested_seq, event_id)
             ORDER BY created_at, ingested_seq, event_id
         """
+        # The sample above can drop the reads an older writer ended on: fetch those by name, for
+        # their ingest position only. They are not events of the history.
+        order_sql = f"""
+            SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
+            CROSS JOIN LATERAL (
+                (SELECT event_id, ingested_seq, payload FROM {table}
+                 WHERE {owned} AND event_id = ANY($3::text[]) LIMIT 8)
+                UNION
+                (SELECT DISTINCT ON (created_at) event_id, ingested_seq, payload FROM {table}
+                 WHERE {owned} AND created_at = ANY($4::timestamptz[])
+                 ORDER BY created_at, ingested_seq)
+            ) probe
+        """
         pool = await _get_pool(5.0)
+        anchors: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
         seen: dict[str, str] = {}
         total = None
         previous = None
         async with pool.acquire(timeout=5.0) as conn:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
+                if order_event_ids:
+                    for row in await conn.fetch(
+                        order_sql, binding_ids, identity["tenant_id"], order_event_ids, order_instants,
+                        timeout=5.0,
+                    ):
+                        event = _json.loads(row["payload"])
+                        if (isinstance(event, dict) and event.get("event_id") == row["event_id"]
+                                and _ladder_binding(event, identity, binding_ids) is not None):
+                            anchors.append({"event_id": row["event_id"], "created_at": event.get("created_at"),
+                                            "ingested_seq": row["ingested_seq"]})
                 cursor = await conn.cursor(sql, binding_ids, identity["tenant_id"], timeout=5.0)
                 while True:
                     page = await cursor.fetch(100, timeout=5.0)
@@ -1357,11 +1382,14 @@ def build_postgres_event_reader(
         # A retained close witness reads no account or policy, so an inventory need not list it.
         if {k: v for k, v in seen.items() if k in expected or k not in witnesses} != expected:
             return {"complete": False, "reason": "ladder_coverage_gap"}
+        if order_event_ids:
+            return {"complete": True, "events": events, "order_anchors": anchors}
         return {"complete": True, "events": events}
 
     def _fetch_ladder_events(
         binding_ids: list[str], tenant_id: str, *, runtime_id: str, capital_pool_id: str,
         expected_event_bindings: Mapping[str, str] | None = None,
+        order_event_ids: Sequence[str] = (), order_instants: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Read paper policy evidence for an independently verified binding lineage.
 
@@ -1386,10 +1414,13 @@ def build_postgres_event_reader(
             if (any(not isinstance(eid, str) or not eid.strip() or bid not in binding_ids
                     for eid, bid in expected.items()) or set(expected.values()) != set(binding_ids)):
                 return {"complete": False, "reason": "ladder_invalid_coverage"}
+        if len(order_event_ids) > 8 or len(order_instants) > 8:
+            return {"complete": False, "reason": "ladder_invalid_coverage"}
         try:
+            instants = [datetime.fromisoformat(v.replace("Z", "+00:00")) for v in order_instants]
             loop = _ensure_loop()
-            future = asyncio.run_coroutine_threadsafe(
-                asyncio.wait_for(_ladder_snapshot(list(binding_ids), identity, expected), 30.0), loop)
+            future = asyncio.run_coroutine_threadsafe(asyncio.wait_for(_ladder_snapshot(
+                list(binding_ids), identity, expected, list(order_event_ids), instants), 30.0), loop)
             try:
                 return future.result(timeout=30.5)
             except concurrent.futures.TimeoutError:

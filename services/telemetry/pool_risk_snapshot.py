@@ -1170,6 +1170,7 @@ UNSEEN_READ_KEY = "_pool_risk_unseen_read_day"  # latest day of a pre-upgrade ac
 HEARTBEAT_SEEN_KEY = "_pool_risk_heartbeat_seen"  # last heartbeat this writer folded, "" for none
 LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only over an older writer's policy
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
+LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
 _PRECLOSE_REFUSAL = "_preclose_refusal"  # row refused for a pre-close read; judged again on every pass
@@ -1656,29 +1657,60 @@ def _older_writer_seen(stored: Mapping[str, Any]) -> Optional[datetime]:
     return None if HEARTBEAT_SEEN_KEY in stored else _parse(_older_writer_latest(stored))
 
 
-def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
+def _older_writer_arrival_id(stored: Mapping[str, Any]) -> Any:
+    """Which event the older writer folded last, or ``None`` when that is not known."""
+    noted = stored.get(LAST_ARRIVAL_KEY) is not None
+    return stored.get(LAST_ARRIVAL_ID_KEY if noted else "last_event_id")
+
+
+def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Event ids and instants whose ingest position shows what the older writer had read.
+
+    Its last arrival and latest instant can be plain reads that neither the policy history nor an
+    inventory holds, so the reader is asked for them by name. They order reads and witness nothing.
+    """
+    pool_str = str(stored.get("capital_pool_id") or "").strip()
+    store = stored.get(LADDER_EVIDENCE_KEY)
+    entry = store.get(pool_str) if isinstance(store, Mapping) else None
+    claim = entry.get(_LEGACY_POLICY_CLAIM) if isinstance(entry, Mapping) else None
+    claim = claim if isinstance(claim, Mapping) else {}
+    ids = (_older_writer_arrival_id(stored), claim.get("last_arrival_id"))
+    instants = (stored.get(LAST_ARRIVAL_KEY) or stored.get("last_event_at"), _older_writer_latest(stored),
+                stored.get(LAST_SEEN_KEY), claim.get("last_arrival"), claim.get("latest_read"))
+    return (sorted({v for v in ids if isinstance(v, str) and v}),
+            sorted({v for v in instants if isinstance(v, str) and _parse(v) is not None}))
+
+
+def stored_evidence_unlisted(
+    stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
+    order_anchors: Sequence[Mapping[str, Any]] = (),
+) -> bool:
     """True when dated policy evidence kept outside the rows names a read the events do not list.
 
     A rebuild from such events would erase it: an older ladder day, a pre-ladder error or policy,
     or a later read that removed a limit or found no facts. A claim with a read time needs the
     read of that instant. The older writer kept none, so its claim needs the day's latest listed
     read, the one a rebuild ends on; reads after its last arrival, once this writer noted it, are
-    ones it never saw. It wrote in arrival order, so the policy read ingested last before its last
-    arrival also explains the claim, when that arrival and the latest instant it read are listed
-    in that order. It did let a late delivery of an earlier day replace a later day's facts,
-    which only a last arrival before that day shows.
+    ones it never saw. It wrote in arrival order, so the policy read ingested last up to its last
+    arrival also explains the claim. That arrival is the event it names, never another one of the
+    same instant. It did let a late delivery of an earlier day replace a later day's facts, which
+    holds only when that late read is the one ingest order shows it kept.
     """
     listed: dict[str, Any] = {}
     ingested: list[tuple[int, datetime, bool, Optional[str], tuple[Any, ...]]] = []  # policy reads
-    arrivals: dict[datetime, int] = {}  # every listed event's instant -> its latest ingest position
+    positions: dict[Any, tuple[int, datetime]] = {}  # event id -> ingest position and instant
+    first_at: dict[datetime, int] = {}  # instant -> the first ingest position that reached it
+    for ev in (*order_anchors, *events):
+        at, seq = _parse(ev.get("created_at")), ev.get("ingested_seq")
+        if at is not None and isinstance(seq, int):
+            positions[ev.get("event_id")] = (seq, at)
+            first_at[at] = min(seq, first_at.get(at, seq))
     resolved: list[tuple[datetime, Optional[str], tuple[Any, ...]]] = []
     unresolved: list[tuple[datetime, Optional[str], str]] = []
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
         raw = meta.get("risk_policy_facts")
         at, seq = _parse(ev.get("created_at")), ev.get("ingested_seq")
-        if at is not None and isinstance(seq, int):
-            arrivals[at] = max(seq, arrivals.get(at, seq))
         if not isinstance(raw, Mapping):
             continue
         day = _taipei_date(ev.get("created_at"))
@@ -1696,46 +1728,53 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
             elif raw.get("unavailable_reason"):
                 ingested.append((seq, at, False, day_iso, str(raw["unavailable_reason"])))
 
+    def position(event_id: Any, last_arrival: Any) -> Optional[int]:
+        held = positions.get(event_id) if isinstance(event_id, str) else None
+        return held[0] if held is not None and held[1] == _parse(last_arrival) else None
+
     def found(reads: Sequence[tuple[Any, ...]], value: Any, day_iso: Optional[str], read_at: Any,
-              seen_until: Optional[datetime], last_arrival: Any) -> bool:
+              seen_until: Optional[datetime], last_arrival: Any, cut: Optional[int]) -> bool:
         if read_at:
             at = _parse(read_at)
             return any(seen_at == at and seen == value for seen_at, _, seen in reads)
         dated = [read for read in reads if (day_iso is None or read[1] == day_iso)
                  and not (seen_until is not None and read[0] > seen_until)]
-        # A delivery that moved time back was the last one folded, so its own read can be what is held.
         arrived = _parse(last_arrival)
-        if arrived is not None and seen_until is not None and arrived < seen_until and any(
-                seen_at == arrived and seen == value for seen_at, _, seen in dated):
-            return True
-        # The older writer overwrote in arrival order: its last policy read is what it held.
-        cut = arrivals.get(arrived) if arrived is not None else None
-        if cut is not None and seen_until is not None and arrivals.get(seen_until, cut + 1) <= cut:
+        if cut is not None and seen_until is not None:
             held = [read for read in ingested
                     if read[0] <= cut and read[2] == (reads is resolved)
                     and (day_iso is None or read[3] == day_iso)
                     and read[1] <= seen_until]
-            if held and max(held, key=lambda read: read[0])[4] == value:
+            # A delivery that moved time back was the last one folded, so its own read can be what is held.
+            if arrived < seen_until and any(read[0] == cut and read[4] == value for read in held):
+                return True
+            # The older writer overwrote in arrival order: its last policy read is what it held.
+            if first_at.get(seen_until, cut + 1) <= cut and held \
+                    and max(held, key=lambda read: read[0])[4] == value:
                 return True
         if not dated:
             return False
         latest = max(read[0] for read in dated)
         return all(seen == value for seen_at, _, seen in dated if seen_at == latest)
 
-    def delivered_late(value: Any, day_iso: Optional[str], last_arrival: Any) -> bool:
+    def delivered_late(value: Any, day_iso: Optional[str], last_arrival: Any, cut: Optional[int]) -> bool:
         arrived = _taipei_date(last_arrival)
-        if day_iso is None or arrived is None or arrived.isoformat() >= day_iso:
+        if cut is None or day_iso is None or arrived is None or arrived.isoformat() >= day_iso:
             return False
-        return any(day == day_iso for _, day, _ in resolved) and any(
-            day is not None and day < day_iso and seen == value for _, day, seen in resolved)
+        held = [read for read in ingested if read[0] <= cut and read[2]]
+        if not held or not any(day == day_iso for _, day, _ in resolved):
+            return False
+        _, _, _, day, seen = max(held, key=lambda read: read[0])  # the read that overwrote the day's
+        return day is not None and day < day_iso and seen == value
 
     noted = stored.get(LAST_ARRIVAL_KEY) is not None
     older_arrival = stored.get(LAST_ARRIVAL_KEY) if noted else stored.get("last_event_at")
     seen_until = _older_writer_seen(stored)
 
     def unexplained(policy: Any, day_iso: Optional[str], *, read_at: Any = None,
-                    claim_arrival: Any = None, claim_seen: Any = None) -> bool:
+                    claim_arrival: Any = None, claim_seen: Any = None, claim_id: Any = None) -> bool:
         last_arrival = older_arrival if claim_arrival is None else claim_arrival
+        cut = position(_older_writer_arrival_id(stored) if claim_arrival is None else claim_id, last_arrival)
         until = seen_until if claim_arrival is None else _parse(claim_seen or claim_arrival)
         if not isinstance(policy, Mapping):
             return False
@@ -1743,17 +1782,17 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
             return True
         if policy.get("risk_policy_digest"):
             facts = _policy_key_facts(policy)
-            if not found(resolved, facts, day_iso, read_at, until, last_arrival) and not (
-                    not read_at and delivered_late(facts, day_iso, last_arrival)):
+            if not found(resolved, facts, day_iso, read_at, until, last_arrival, cut) and not (
+                    not read_at and delivered_late(facts, day_iso, last_arrival, cut)):
                 return True
         elif (reason := policy.get("unavailable_reason")) not in (None, _QUARANTINE_UNAVAILABLE_REASON):
-            if not found(unresolved, str(reason), day_iso, read_at, until, last_arrival):
+            if not found(unresolved, str(reason), day_iso, read_at, until, last_arrival, cut):
                 return True
         side = policy.get("_unavailable")
         if isinstance(side, Mapping) and side.get("reason") not in (None, _QUARANTINE_UNAVAILABLE_REASON):
             u_day = _taipei_date(side.get("observed_at"))
             return not found(unresolved, str(side["reason"]), u_day.isoformat() if u_day is not None else None,
-                             side.get("observed_at"), until, last_arrival)
+                             side.get("observed_at"), until, last_arrival, cut)
         return False
 
     current_policy = stored.get(POLICY_KEY)
@@ -1778,7 +1817,8 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
         return False
     claim = entry.get(_LEGACY_POLICY_CLAIM)
     if isinstance(claim, Mapping) and unexplained(
-            claim, claim.get("day"), claim_arrival=claim.get("last_arrival"), claim_seen=claim.get("latest_read")):
+            claim, claim.get("day"), claim_arrival=claim.get("last_arrival"), claim_seen=claim.get("latest_read"),
+            claim_id=claim.get("last_arrival_id")):
         return True
     # The older writer dated no unresolved read, so any listed read of the kind explains an undated one.
     for flag, dated in (("ladder_without_day", "first_ladder_day"), ("error_without_day", "first_error_day")):
@@ -1847,6 +1887,9 @@ def preserve_stored_policy_evidence(current: dict[str, Any], *, pool_id: Any = N
         arrival = _bounded_ladder_text(arrival, _MAX_POLICY_OBSERVED_AT_BYTES)
         if arrival is not None:
             claim["last_arrival"] = arrival
+            event_id = _bounded_ladder_text(_older_writer_arrival_id(current), _MAX_LADDER_BINDING_ID_BYTES)
+            if event_id is not None:
+                claim["last_arrival_id"] = event_id
             latest = current.get(LAST_SEEN_KEY) if current.get(LAST_ARRIVAL_KEY) else _older_writer_latest(current)
             latest = _bounded_ladder_text(latest, _MAX_POLICY_OBSERVED_AT_BYTES)
             if _ts_compare(latest, arrival) == 1:
@@ -3842,6 +3885,9 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
             arrival = _bounded_ladder_text(current.get("last_event_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
             if arrival is not None:
                 current[LAST_ARRIVAL_KEY] = arrival
+                event_id = _bounded_ladder_text(current.get("last_event_id"), _MAX_LADDER_BINDING_ID_BYTES)
+                if event_id is not None:
+                    current[LAST_ARRIVAL_ID_KEY] = event_id
                 latest = _bounded_ladder_text(_older_writer_latest(current), _MAX_POLICY_OBSERVED_AT_BYTES)
                 if _ts_compare(latest, arrival) == 1:
                     current[LAST_SEEN_KEY] = latest
@@ -4279,7 +4325,8 @@ def _stamped_reads_unlisted(
 
 
 def stored_policy_contradicted(
-    stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]], *, reads_covered: bool = False
+    stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]], *, reads_covered: bool = False,
+    order_anchors: Sequence[Mapping[str, Any]] = (),
 ) -> bool:
     """True when a stored ladder limit is not explained by the events.
 
@@ -4295,7 +4342,7 @@ def stored_policy_contradicted(
         return (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"),
                 _finite(gross), _finite(limit), _finite(warn))
 
-    if stored_evidence_unlisted(stored, events) or _stamped_reads_unlisted(stored, events, fact):
+    if stored_evidence_unlisted(stored, events, order_anchors) or _stamped_reads_unlisted(stored, events, fact):
         return True
     pool_str = str(stored.get("capital_pool_id") or "").strip()
 
@@ -8232,6 +8279,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         HEARTBEAT_SEEN_KEY,
         LAST_ARRIVAL_KEY,
         LAST_SEEN_KEY,
+        LAST_ARRIVAL_ID_KEY,
     )
     rows = served_rows(summary)
     if rows is None:

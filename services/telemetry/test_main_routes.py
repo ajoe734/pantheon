@@ -3263,7 +3263,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                     def fake_reader(binding_id, tenant_id=None, limit=50):
                         return []
 
-                    def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+                    def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None, **_order):
                         calls.append((list(binding_ids), tenant_id, runtime_id, capital_pool_id, expected_event_bindings))
                         if expected_event_bindings == expected_map:
                             return {"complete": True, "events": events}
@@ -3332,7 +3332,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
             def fake_reader(*_a, **_k):
                 return []
 
-            def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+            def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None, **_order):
                 calls.append(expected_event_bindings)
                 return {
                     "complete": False,
@@ -3558,7 +3558,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 def fake_reader(*_a, **_k):
                     return []
 
-                def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+                def fake_ladder(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None, **_order):
                     seen_expected.append(expected_event_bindings)
                     return {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": events}
 
@@ -4628,7 +4628,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 def reader_fn(binding_id, tenant_id=None, limit=50):
                     return []
 
-                def ladder_fn(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+                def ladder_fn(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None, **_order):
                     calls.append(expected_event_bindings)
                     if expected_event_bindings is not None:
                         return {"complete": True, "events": all_ev}

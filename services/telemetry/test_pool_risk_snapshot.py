@@ -6570,6 +6570,9 @@ def _assert_only_refuses(refused, assumed):
 def _r12_upgrade_twice(tmp_path, seq, rt):
     """Real b9495a9d persistence, then two startups against the #9448 reader and inventory."""
     reader_ev = _r8_reader_events(seq)
+    # Like that reader, state the order ingest accepted each event: the order the older writer saw.
+    arrival = {e["event_id"]: n for n, e in enumerate(seq, 1)}
+    reader_ev = [dict(e, ingested_seq=arrival[e["event_id"]]) for e in reader_ev]
     path = tmp_path / "legacy.json"
     _write_real_b9495a9d_summary(path, seq)
     served = []
