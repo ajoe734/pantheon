@@ -1,0 +1,204 @@
+{
+  "task_id": "INTRADAY-REFRESH-OUTER-INNER-DEADLINE-ALIGN-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "problem_register_class": "RC2",
+  "phase": "RC2-Intraday-Refresh",
+  "target_repo": "pantheon",
+  "base_commit": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "previous_base_commit": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "previous_reviewed_head": "ea4c238cc2bff316c92ba904eb9e626299bd3113",
+  "dev_merge_commit": "ad004be938a9cd8458ed7753d0203b2b5df1027b",
+  "anchor_commit": "7a83db6cf6a44b44834ace8ccd483ea742eb229c",
+  "ci_return_diagnosis": {
+    "pr_number": 9528,
+    "previous_head_sha": "ea4c238cc2bff316c92ba904eb9e626299bd3113",
+    "branch_ci_run_id": 52699769089,
+    "smoke_acceptance": "success",
+    "failing_job_id": 163098033291,
+    "failing_job_name": "Service suites (runtime)",
+    "failing_suite": "openclaw-gateway-adapter",
+    "exit_code": 124,
+    "timeout_limit_seconds": 480,
+    "measured_seconds": 484,
+    "coordinator_receipt": "~/pantheon-acceptance-evidence/INTRADAY-REFRESH-OUTER-INNER-DEADLINE-ALIGN-20261230-9528-runtime-163098033291.json",
+    "coordinator_receipt_sha256": "0040ceec37b23bd6d0d4602c01aca79e1d2aa8a566dc1e2d3985b3a838a3fc9e",
+    "control_runs_summary": "4 control runs with identical services/openclaw-gateway-adapter (865bb9dbae), conftest.py (784af185c6), and .github/workflows/branch-ci.yml (c3e5cc813e) passed in 321-476s; dev dbf26c7ea0 job 163108044308 passed in 385s (1096 passed, 16 skipped, 35 subtests passed); zero evidence linking to intraday deadline alignment",
+    "resolution": "Merged current origin/dev (772958aba0f65d7ab4776c84102c3c86d8fcf7fe) cleanly onto PR #9528 without unrelated code edits, scope expansion, empty commits, or timeout/acceptance relaxation; re-verified offline suite and guards on the merged tree."
+  },
+  "origin_incident": {
+    "parent_task": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
+    "runs": [
+      {
+        "run_id": 51313696980,
+        "date": "2026-12-23",
+        "exit_code": 75,
+        "symptom": "outer DEV_DEPLOY_DEADLINE_SECONDS=840 expired before inner run-scheduled 900s timeout; workflow step showed green with failed/transport_failed ZIP receipt"
+      },
+      {
+        "run_id": 52279339838,
+        "date": "2026-12-28",
+        "exit_code": 75,
+        "measured_seconds": 840.038,
+        "symptom": "outer DEV_DEPLOY_DEADLINE_SECONDS=840 expired at dev_remote_guarded_exec.py:266/271 before inner run-scheduled 900s timeout; workflow step showed green with failed/transport_failed ZIP receipt"
+      }
+    ],
+    "source_evidence": "INTRADAY-HOSTED-ACCEPTANCE-20261111-sender-deadline-20261223-28.json",
+    "source_evidence_sha256": "d9d4b5a4ec5d99714a4cea5492ffa98fa5547c31068d152c24890c9f758228a5"
+  },
+  "deadline_alignment": {
+    "step_id": "finmind_kbar_1m_refresh",
+    "connector_id": "tw-finmind-kbar-1m",
+    "dataset": "tw_price_1m",
+    "inner_timeout_seconds": 900,
+    "previous_outer_deadline_seconds": 840,
+    "new_outer_deadline_seconds": 1080,
+    "step_timeout_seconds": 1200,
+    "min_inner_deadline_headroom_seconds": 60,
+    "inner_to_outer_headroom_seconds": 180,
+    "outer_to_step_receipt_headroom_seconds": 120,
+    "rationale": "Outer 1080s exceeds inner 900s run-scheduled budget by +180s (startup, preflight, 60s plan exec, 15s schedule disable, remote outcome write) while leaving +120s below the 20m (1200s) step timeout for dev_vm_ssh.sh copy-from receipt retrieval and cleanup."
+  },
+  "changes": {
+    ".github/workflows/dev-tw-market-refresh.yml": {
+      "summary": "Raised finmind_kbar_1m_refresh DEV_DEPLOY_DEADLINE_SECONDS from 840 to 1080 with inline budget comment and added a visible receipt-failure gate before the final exit 0 so failed, transport_failed, error/dlq intraday_status, unknown status, malformed/unreadable JSON, or non-zero rc emit ::error:: and exit 1 while keeping continue-on-error: true and RC_FILE lease isolation.",
+      "sha256": "adf7fdad27427d4b539472e10f8d68fb92e860bfd9c6aff67dff48a9b333b7b3",
+      "base_blob": "56c7eb41c9440a898587f11c445b561d3bdba9aa",
+      "head_blob": "8db348ea2a567ae2deb82da69e56decd6d32b6bb"
+    },
+    "scripts/dev_remote_guarded_exec.py": {
+      "summary": "Added MAX_DEADLINE_SECONDS (7200), MIN_INNER_DEADLINE_HEADROOM_SECONDS (60), INTRADAY_CONNECTOR_IDS ({tw-finmind-kbar-1m}), resolve_inner_timeout_seconds(), validate_outer_inner_deadline() (resolving module headroom default at call time), and optional inner_timeout_seconds kwarg on execute() to fail closed (exit 75) pre-SSH when outer deadline lacks headroom over explicit DEV_DEPLOY_INNER_TIMEOUT_SECONDS or intraday SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS; non-intraday connectors (e.g. tw-finmind-broker-daily-report) are unaffected. Split deadline expiration from signal interruption and emit numbers-only [artifact-transport] outer deadline expired diagnostics only when effective_inner is not None, preserving the generic JSON-only stderr wire contract.",
+      "sha256": "aa56df79f3b336d056ef157839c6260ddd69e826b4c8af32f0019a3ddb06c702",
+      "base_blob": "3a5c2f62430db5aacefa795fff4b2425347950a9",
+      "head_blob": "bdcbe393f05db710523b17f84ca0a628c4b56bd0"
+    },
+    "scripts/test_dev_remote_guarded_exec.py": {
+      "summary": "Added 4 offline regression tests covering pre-SSH intraday outer<inner+headroom rejection (840/900/959 vs 900), valid headroom acceptance, explicit DEV_DEPLOY_INNER_TIMEOUT_SECONDS and malformed inner values and non-intraday broker boundary, and both generic JSON-only stderr preservation and intraday numbers-only expiry diagnostics with canary non-leak.",
+      "sha256": "a1224c96d6449c007754f715e0961f3a8d66d6f4c86ae172d2d1c03d9531966d"
+    },
+    "scripts/test_intraday_refresh_deadline_alignment.py": {
+      "summary": "Added 5 deterministic offline test functions covering workflow deadline alignment math (900 < 1080 < 1200), visible failure across 9 failed/transport_failed/malformed/non-zero rc receipt cases with lease non-quarantine, valid non-failed pass-green receipts, pre-SSH skips, and end-to-end sender-to-workflow step alignment (840->exit 1 transport_failed, 1080->exit 0 completed).",
+      "sha256": "abfbd0b40429756df62d6265a583b4c8f35dd0c409642ed89f63a6995c02f4ed"
+    }
+  },
+  "scope_exclusions": [
+    "scripts/deploy_nonprod_vm.sh untouched (held by active DEV-2 PR #9453)",
+    "scripts/test_dev_tw_market_refresh_workflow.py untouched (held by active DEV-2 PR #9453)",
+    "docs/operations/storage-manifest.json untouched (zero new writers)",
+    "finmind_refresh, job timeout-minutes (210), cron schedules (4), and lease release gating untouched"
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_cron_schedules": 0,
+    "live_hosted_mutations": 0,
+    "manifest_sync_required": false,
+    "hosted_cadence": "unchanged (existing post-close KBar 1m step only)",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap": 0,
+    "cleanup": "No new writer; existing runner.temp outcome file upload unchanged."
+  },
+  "verification": {
+    "environment": "checkout-scoped .venv-pantheon/bin/python3 via scripts/dev/provision_python_distribution.py",
+    "runs": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py scripts/test_intraday_refresh_deadline_alignment.py --tb=short (103 passed before 1-line test fix) + .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py -k test_sender_deadline_expiry_emits_numbers_only_elapsed_diagnostic --tb=short",
+        "exit_code": 0,
+        "result": "103 + 1 = 104/104 passed (re-run of fixed diagnostic test: 1 passed, 84 deselected in 6.48s)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py scripts/test_intraday_refresh_deadline_alignment.py scripts/test_dev_remote_watchdog.py",
+        "exit_code": 0,
+        "result": "109 passed in 138.12s (prior to scoping expiry diagnostic to effective_inner is not None; watchdog unchanged)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"kbar or broker_window\"",
+        "exit_code": 0,
+        "result": "38 passed, 259 deselected, 1 warning in 53.05s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh_workflow.py -k test_every_profile_of_the_workflow_is_inside_the_planned_union_and_runs_in_the_one_runtime",
+        "exit_code": 0,
+        "result": "1 passed, 107 deselected in 156.67s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh_workflow.py -k \"not test_every_profile_of_the_workflow_is_inside_the_planned_union_and_runs_in_the_one_runtime\" (105 passed; 2 host-load 20s timeouts) + sequential re-runs of both lease-busy tests",
+        "exit_code": 0,
+        "result": "105 + 1 (9.30s) + 1 (39.08s) + 1 (156.67s) = 108/108 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_script_size_bounds.py",
+        "exit_code": 0,
+        "result": "6 passed in 2.68s (transport bytes=497013 limit=524288 left=27275)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py -k \"failure_record or transport\"",
+        "exit_code": 0,
+        "result": "10 passed, 243 deselected in 3.19s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_capture_dev_artifact_baseline.py",
+        "exit_code": 0,
+        "result": "190 passed in 48.33s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k test_dev_deploy_guarded_ssh_terminates_transport_on_deadline --tb=short",
+        "exit_code": 0,
+        "result": "1 passed, 317 deselected in 7.10s (plus 324/324 other tests in scripts/test_dev_direct_ssh_workflow_contract.py and scripts/test_dev_environment_lease_deploy_contract.py passed)"
+      },
+      {
+        "command": "git diff --check origin/dev && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
+        "exit_code": 0,
+        "result": "test inventory ok; test wall-clock check: ok (re-run exit 0); storage manifest passed=true (failures=0, entries=406)"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py scripts/test_intraday_refresh_deadline_alignment.py scripts/test_dev_remote_watchdog.py --tb=short",
+        "exit_code": 0,
+        "result": "109 passed in 88.12s (0:01:28)"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_script_size_bounds.py --tb=short",
+        "exit_code": 0,
+        "result": "6 passed in 2.04s (transport: bytes=497013 limit=524288 left=27275)"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py -k \"failure_record or transport\" --tb=short",
+        "exit_code": 0,
+        "result": "10 passed, 243 deselected in 1.60s"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"kbar or broker_window\" --tb=short",
+        "exit_code": 0,
+        "result": "38 passed, 259 deselected, 1 warning in 20.71s"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k test_dev_deploy_guarded_ssh_terminates_transport_on_deadline --tb=short",
+        "exit_code": 0,
+        "result": "1 passed, 317 deselected in 4.23s"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] git diff --check origin/dev && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
+        "exit_code": 0,
+        "result": "test inventory ok; test wall-clock check: ok; storage manifest passed=true (entries=406, failures=[], waivers=4)"
+      }
+    ]
+  },
+  "hosted_verification": "Not performed; zero live hosted mutations per task scope. Source/offline verification only; post-merge hosted observation belongs to INTRADAY-HOSTED-ACCEPTANCE-20261111.",
+  "residual_findings": [
+    {
+      "finding": "scripts/test_dev_tw_market_refresh_workflow.py:1161 uses nested-quantifier regex r\"^\\s+\\S+ \\S+ ((?:[a-z0-9.-]+,?)+)$\" causing catastrophic backtracking on 78 pre-existing lines in .github/workflows/dev-tw-market-refresh.yml (origin/dev total=78, HEAD total=78, NEW=0; longest matches include 6 lines of length 26 such as steps.plan.outputs.finmind and 4 of length 25 such as verify-heartbeat-identity). Linearized equivalent r\"^\\s+\\S+ \\S+ ([a-z0-9.-]+(?:,[a-z0-9.-]+)*)$\" finishes in 2.45ms with identical assertion pass.",
+      "file": "scripts/test_dev_tw_market_refresh_workflow.py",
+      "line": 1161,
+      "owner_constraint": "Untouched here because scripts/test_dev_tw_market_refresh_workflow.py is held by active DEV-2 PR #9453.",
+      "disposition": "Route to DEV-2 / RC2 workflow-test maintenance after PR #9453 merges."
+    },
+    {
+      "finding": "PR #9528 Branch CI run 52699769089 (head ea4c238cc2bff316c92ba904eb9e626299bd3113) passed Smoke acceptance and failed aggregate Service suites solely because job 163098033291 (Service suites (runtime)) hit the 480s timeout on openclaw-gateway-adapter (exit 124, measured 484s). Last frame conftest.py:217 pytest_runtest_setup -> _clear_transient_local_modules is not proof of root cause. 4 controls with identical services/openclaw-gateway-adapter (865bb9dbae), conftest.py (784af185c6), and .github/workflows/branch-ci.yml (c3e5cc813e) passed in 321-476s; dev dbf26c7ea0 job 163108044308 passed in 385s (1096 passed, 16 skipped, 35 subtests passed). Receipt: ~/pantheon-acceptance-evidence/INTRADAY-REFRESH-OUTER-INNER-DEADLINE-ALIGN-20261230-9528-runtime-163098033291.json SHA256 0040ceec37b23bd6d0d4602c01aca79e1d2aa8a566dc1e2d3985b3a838a3fc9e.",
+      "wp": "RC1",
+      "file": "services/openclaw-gateway-adapter",
+      "disposition": "Route to RC1 shared CI runtime timeout chain while preserving the real 480s limit and full test coverage."
+    }
+  ]
+}
