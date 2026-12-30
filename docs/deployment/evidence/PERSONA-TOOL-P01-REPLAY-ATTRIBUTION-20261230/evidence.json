@@ -25,7 +25,8 @@
       "review round 4: the replay writer records bound_source_event_id on the receipt it backfills; a summary with no linked replay ignores a replay verdict that is neither bound nor the receipt's own ingested evidence (digest mismatch), showing pending or unavailable",
       "review round 5: a work summary links only replays of the same simulation class as the receipt that decides the work; the other class cannot set its status, replay_count or replay ref",
       "review round 5: replay verifier, status, replayed_at, digests, replay_receipt_ref, source_kind, simulation flags, tolerance and artifact_refs, and receipt simulation flags, source_kind and cost source, are 422 when wrong-typed, over length or carrying control characters; identity fields now also refuse tab and line breaks and trim ASCII spaces only; a blank replay_receipt_ref is rejected",
-      "review round 5: a historical replay backfill is also recognised by original_attempt_id when its stored replay_receipt_ref is empty; read-only, no migration"
+      "review round 5: a historical replay backfill is also recognised by original_attempt_id when its stored replay_receipt_ref is empty; read-only, no migration",
+      "review round 6: identity and class-marker values with leading or trailing non-ASCII whitespace (including whitespace-only) are 422 without a write; work_ref readback trims ASCII spaces only, matching the writer; a blank replayed_at is 422, absent or null still means server-stamped"
     ],
     "services/persona/test_tool_usage_measurements.py": [
       "added: same attempt across works and across two events in one work, reload readback, unchanged attempts and cost, exact retry, id reuse, rejection with byte-identical store",
@@ -34,7 +35,8 @@
       "review round 2: 13 cases for simulation class across reload, id reuse in both directions, omitted source with a later e2 and with 200-cap eviction of e1 (receipts, tool filter, work and experience), and a stored source-less replay",
       "review round 3: 4 historical-summary cases (later other-work event, e1 eviction; explicit and omitted source) and 9 identity rejection cases with byte-identical store",
       "review round 4: 15 cases for identity aliasing at the limits, attempt-wide historical backfill (both receipt orders, same work, sim-harness, verified and diverged; reload, tool filter, dedup, experience, unchanged store) and verdicts that survive without a retained replay",
-      "review round 5: cases for mixed real and simulated replay in both orders, wrong-typed, control-character and over-length values with a byte-identical store, exact retry at the limits, and empty-ref historical backfill"
+      "review round 5: cases for mixed real and simulated replay in both orders, wrong-typed, control-character and over-length values with a byte-identical store, exact retry at the limits, and empty-ref historical backfill",
+      "review round 6: U+3000 and U+00A0 receipt and replay identity rejection with byte-identical store and no cross-work readback; blank, omitted and explicit replayed_at retries across time"
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
       "writes that relied on the old matching now assert rejection and no write, then seed the historical contaminated record explicitly with _inject_legacy_replay",
@@ -97,6 +99,11 @@
       "command": "round 5, after merging origin/dev: PYTHONHASHSEED=17 pytest services/persona/test_persona_cycle_controller.py",
       "exit_code": 0,
       "summary": "255 passed"
+    },
+    {
+      "command": "round 6: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, and test_persona_cycle_controller.py, in separate batches",
+      "exit_code": 0,
+      "summary": "100 passed, 42 passed, 74 passed, 255 passed; an earlier combined run hit the 600s limit during the cycle controller and is not counted"
     }
   ],
   "residual_findings": [

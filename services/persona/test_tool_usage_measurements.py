@@ -1897,3 +1897,70 @@ def test_historical_backfill_with_an_empty_ref_confers_nothing(tmp_path, verifie
     proven = 0 if verifier == "sim-harness" else 1
     assert owner.get_measurements(**scope)["aggregates"]["reproducibility_counts"]["verified"] == proven
     assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("space", ["\u3000", "\u00a0"])
+def test_unicode_padded_identity_is_refused_and_never_reads_another_work(tmp_path, space):
+    record, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    record(_replay_body("rp"))
+    stored = store_path.read_bytes()
+
+    for field in ("source_event_id", "attempt_id", "work_ref", "producer", "producer_revision"):
+        for value in (f"w1{space}", f"{space}w1", space):
+            with pytest.raises(ToolMeasurementError) as exc:
+                _ingest(store_path, [_actual_receipt(**{"source_event_id": "e2", field: value})])
+            assert (exc.value.status_code, exc.value.reason) == (422, "invalid_receipt_identity")
+    for overrides in (
+        {"verifier": space},
+        {"work_ref": f"w1{space}"},
+        {"original_source_event_id": space},
+        {"original_attempt_id": f"attempt-shared{space}"},
+        {"replay_receipt_id": f"rp{space}"},
+    ):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record({**_replay_body("rp2"), **overrides})
+        assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    padded = f"w1{space}"
+    view = owner.get_measurements(**scope, work_ref=padded)
+    assert (view["works"], view["receipts"], view["replay_receipts"]) == ({}, [], [])
+    with pytest.raises(ToolMeasurementError) as exc:
+        owner.get_work_summary(**scope, work_ref=padded)
+    assert (exc.value.status_code, exc.value.reason) == (404, "work_not_found")
+    # ASCII padding is trimmed the same way on write and read.
+    assert owner.get_work_summary(**scope, work_ref=" w1 ")["work"]["reproducibility_status"] == "verified"
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("supplied", [None, "2026-12-07T10:00:03Z"])
+def test_replay_time_retries_across_time_and_rejects_blank_or_changed_values(tmp_path, supplied):
+    persona_owner, store_path = _make_persona_owner(tmp_path)
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    PersistentToolMeasurementOwner(persona_owner).record_receipts(**scope, receipts=[_actual_receipt()], actor_id="test")
+
+    def record(second: int, **overrides: Any) -> dict[str, Any]:
+        owner = PersistentToolMeasurementOwner(
+            PersistentPersonaOwner.from_json_path(store_path),
+            now_fn=lambda: datetime(2026, 12, 7, 11, 0, second, tzinfo=timezone.utc),
+        )
+        return owner.record_replay_receipt(
+            **scope, replay_receipt={**_replay_body("rp"), **overrides}, actor_id="test"
+        )
+
+    stored = store_path.read_bytes()
+    for blank in ("", "   ", "\u3000"):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record(0, replayed_at=blank)
+        assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+    assert store_path.read_bytes() == stored
+
+    body = {"replayed_at": supplied} if supplied else {}
+    assert record(1, **body)["deduplicated"] is False
+    stored = store_path.read_bytes()
+    assert record(2, **body)["deduplicated"] is True
+    with pytest.raises(ToolMeasurementError) as exc:
+        record(3, replayed_at="2026-12-07T10:00:04Z")
+    assert (exc.value.status_code, exc.value.reason) == (409, "replay_receipt_conflict")
+    assert store_path.read_bytes() == stored

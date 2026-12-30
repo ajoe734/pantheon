@@ -222,10 +222,14 @@ def _exact_identity(
         return None
     if isinstance(value, str) and not _IDENTITY_CONTROL_RE.search(value):
         text = value.strip(" ")
-        if len(text) <= max_chars:
+        # Padding other than ASCII spaces is refused: it renders like the value without it.
+        if len(text) <= max_chars and text == text.strip():
             return text
     raise ToolMeasurementError(
-        reason, 422, f"{key} must be a string of at most {max_chars} characters without control characters"
+        reason,
+        422,
+        f"{key} must be a string of at most {max_chars} characters without control characters "
+        "or surrounding non-ASCII whitespace",
     )
 
 
@@ -865,6 +869,9 @@ def validate_and_normalize_replay_receipt(
     verifier = _exact_identity(raw, "verifier", 120)
     status_val = (_exact_identity(raw, "status", 32) or "").lower()
     replayed_at = _exact_identity(raw, "replayed_at", 64)
+    # A blank time would be server-stamped yet compared as supplied, so a retry would conflict.
+    if replayed_at == "":
+        raise ToolMeasurementError("invalid_replay_identity", 422, "replayed_at must not be blank")
     digests = {
         key: _exact_identity(raw, key, 128) or "unknown"
         for key in ("input_digest", "result_digest", "code_digest", "env_digest")
@@ -1711,7 +1718,7 @@ class PersistentToolMeasurementOwner:
         receipts = list(state["receipts"])
         replays = list(state["replay_receipts"])
 
-        clean_work = str(work_ref or "").strip() or None
+        clean_work = str(work_ref or "").strip(" ") or None
         clean_tool = str(effective_tool or "").strip() or None
         clean_run = str(run_ref or "").strip() or None
 
@@ -1752,7 +1759,7 @@ class PersistentToolMeasurementOwner:
         work_ref: str,
     ) -> dict[str, Any]:
         """Authorized tenant-scoped single-work reconciliation readback."""
-        clean_work = str(work_ref or "").strip()
+        clean_work = str(work_ref or "").strip(" ")
         if not clean_work:
             raise ToolMeasurementError("work_ref_required", 422, "work_ref is required")
         view = self.get_measurements(persona_id=persona_id, tenant_id=tenant_id, work_ref=clean_work)
