@@ -2654,7 +2654,8 @@ def test_finmind_preflight_partial_coverage_is_not_already_fresh_and_retries_mis
         "latest_source_record": {
             "source_id": "finmind-broker-top:2330:x",
             "status": "normalized",
-            "metadata": {"date": "2026-11-06", "trade_date": "2026-11-06", "dataset": "tw_broker_top"},
+            "metadata": {"date": "2026-11-06", "trade_date": "2026-11-06", "dataset": "tw_broker_top",
+                         "symbol": "2330"},
             "provenance": {"dataset": "tw_broker_top"},
         },
     }
@@ -2714,7 +2715,8 @@ def _run_finmind_verifier(covered_batches: list[tuple[list[str], list[str]]], tm
         "connector_id": connector,
         "freshness": {"latest_receipt": batch, "latest_run": {**batch, "status": "completed"}, "source_timestamp_status": "valid", "status": "fresh"},
         "latest_source_record": {"source_id": "s1", "provenance": {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"},
-                                  "metadata": {"dataset": "tw_broker_top"}},
+                                  "metadata": {"dataset": "tw_broker_top", "symbol": "2330",
+                                               "trade_date": "2026-11-06"}},
     }]}))
     (tmp_path / "agora.json").write_text("{}")
 

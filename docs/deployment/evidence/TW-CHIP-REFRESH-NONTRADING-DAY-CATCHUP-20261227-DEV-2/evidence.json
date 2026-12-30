@@ -134,37 +134,50 @@
  },
  "verification": [
   {
-   "command": "pytest -q scripts/test_dev_tw_market_refresh.py (timeout 599)",
-   "result": "556 passed in 373.46s",
+   "command": "pytest -q scripts/test_dev_tw_market_refresh.py (timeout 595)",
+   "result": "562 passed in 541.20s on a loaded host",
    "exit_code": 0,
-   "log_sha256": "10e2564370bdc29b29746c4a8e5b286db9e18f0243e45b9967a090ffc8ba6bcc"
+   "log_sha256": "14952b421dcaf5a1bb2de2a58debeff445b4f4d3af5e1d4514a600c596d3e9c7"
   },
   {
-   "command": "pytest -q <changed services/source_ingestion/tests files>",
-   "result": "926 passed, 1 skipped, 1 failed in 342.89s; the failure was a fixture writing a chain on a legacy row, fixed and its file rerun: 88 passed",
-   "exit_code": 1,
-   "log_sha256": "e3a124ed4f7f58226baa7cc07d9d7814bac862725a809812e4068f7194cb33ce"
-  },
-  {
-   "command": "pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_dev_tw_market_refresh_workflow.py",
-   "result": "166 passed in 361.78s",
-   "exit_code": 0,
-   "log_sha256": "008601066dcac1285d776e5ca3c914d3dc101ad99c7cc38de0d7380c135c1539"
-  },
-  {
-   "command": "pytest -q scripts/test_deploy_nonprod_vm.py -k 'source_ingest or size or transport or tw_ or chip or refresh'",
-   "result": "90 passed, 1 skipped, 274 deselected in 178.97s",
+   "command": "pytest -q chip_full_market, taiwan_official_connectors, provider_adapter_chip_session_and_bounds",
+   "result": "360 passed, 1 skipped",
    "exit_code": 0
+  },
+  {
+   "command": "pytest -q the other seven changed source test files",
+   "result": "623 passed",
+   "exit_code": 0
+  },
+  {
+   "command": "pytest -q scripts/test_dev_tw_market_refresh_workflow.py",
+   "result": "110 passed in 223.16s",
+   "exit_code": 0
+  },
+  {
+   "command": "pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py",
+   "result": "56 passed",
+   "exit_code": 0
+  },
+  {
+   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'",
+   "result": "81 passed, 1 skipped, 2 failed (the two pre-existing fixtures above; rerun after the fix: 2 passed)",
+   "exit_code": 1
+  },
+  {
+   "command": "pytest scripts/test_deploy_nonprod_vm.py -k '(source_ingest or bounded) and not (the previous selection)'",
+   "result": "56 passed",
+   "exit_code": 0
+  },
+  {
+   "command": "combined diagnostics+deploy selection (timeout 595)",
+   "result": "killed by timeout, not counted; one diagnostics case failed inside it and passed in the full diagnostics file run (subprocess timeout seen once in three reruns under load)",
+   "exit_code": 124
   },
   {
    "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev",
    "result": "clean",
    "exit_code": 0
-  },
-  {
-   "command": "network isolation, remaining deploy_nonprod_vm cases",
-   "result": "no DNS blocker was installed for this round (tests inject transport); unselected cases not run (CI covers)",
-   "exit_code": null
   }
  ],
  "log_retention": "log_sha256 identifies the raw logs of this run; they lived in the worker's temporary directory and are not retained",
@@ -172,7 +185,7 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 171
+  "total_def_test_functions": 172
  },
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -286,5 +299,17 @@
   "changed_existing_tests": "no assertion changed; fixtures gained the broker stock code in latest source_id, ingest_time on chained dateless rows, one record per stock in the broker batch test, and a truly legacy row (no chain) in the undated-history test",
   "old_source_with_new_tests": "36 new cases fail on the source of 036ffaf2ac",
   "not_covered": "a preflight cannot know which failed batch a stock came from once no record names it; the terminal refuses such a selected batch"
+ },
+ "round_17": {
+  "reviewed_head": "8ffb727ac9e42904d94b5ceb0fde8534d471a198",
+  "fixes": {
+   "1": "every date, raw_row and payload_raw_dates level of both stored layers is judged before a margin row counts as legacy; 0/False are broken dates; contradicting session_chain layers are refused by lookup and readback",
+   "2": "broker date and stock-code aliases treat only None/blank as absent on envelope, row, nested and parquet paths",
+   "3": "every selected broker batch needs its own record that passes date, stock, job and write proof; a broker ingest_job.run_date must equal the session",
+   "4": "SSF write and readback refuse 0/False/'0' in contract, underlying, month and session columns",
+   "5": "official chip datasets and TDCC compare a row envelope header with the row dates after decoding JSON text"
+  },
+  "behaviour_change": "a stored broker record whose job day differs from its session is collected again",
+  "preexisting_failures_fixed": "two cases in scripts/test_deploy_nonprod_vm.py (finmind partial preflight and readback union) failed at 8ffb727ac9 and passed on origin/dev; their fixtures now state the broker stock and session, assertions unchanged"
  }
 }
