@@ -5,7 +5,7 @@
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
   "base_commit": "91a2eab3be74a6a3946545664c504528c352cc66",
-  "code_commit": "c2f9273def5864cf4e2171fd22d7330798fab782",
+  "code_commit": "07d1db229c98603770f31c5c13f5c3d454a5c1c3",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -52,20 +52,21 @@
     "scripts/test_run_dev_trading_pulse_readonly_qa.py: browser witness tests reproducing the two-row mismatch when bindings are active, reconciling Root 52685981233 paused paper PnL and carried stale cohort matching real BFF _pulse_pnl_groups with unmodified raw digest and 3 telemetry GETs, degraded peer beside carried cohort, negative cases, known zero, conflicting raw runtime_binding_id unproven refusal, and 2-member 16072.833438 recomputation on foreign/tied obs, late fill, contradictory stage/pool/currency claims, ledger_cash_fill_count=9, and obs.as_of=2099 without collected_at.",
     "Rework after review of 37ff9b8563 (supersedes the portfolio_value fallback and runtime-ID-only inline check described above): latest and same-instant samples require their own equity; a supplied observation portfolio_value must equal it; every supplied cash/ledger_cash claim on the summary, account_facts, metrics or latest samples must equal the flat book cash; the last-valued-sample and flat/open sample matching no longer substitute an observation portfolio_value (raw summary portfolio_value/equity still classify fresh groups that have no sample). The probe checks each carried runtime row and inline pulse.rankings entry for the whole cash book in both entry and performance_context, single-currency provenance and no pnl reason, and rejects any ranking claim on an ineligible inline entry or disagreement with the /rankings P&L block. Tests add one shared Qinghe-only source mutation matrix run by both witnesses with and without summary scalars (replacing two narrower browser parametrizations whose cases it contains) plus probe response attacks and unranked-history positives.",
     "Rework after review of fe08c0079d: the probe checks inline pulse.rankings by full (runtime_id, runtime_binding_id), rejects foreign or duplicate entries and a missing carried entry, and checks inline historical pnl and every declared currency against the independent read; registry-derived market_input_pause_withholds_rank excludes unresumed market-input pauses (not session_closed) from every ranking metric and inline claim without changing source staleness or subtotal comparability; the proven-book path rejects an invalid or later-than-book ledger_cash_as_of; an unresumed market_input_stale paper pause with degraded telemetry recovers a missing scalar only with full flat-book proof, even without a heartbeat staleness block.",
-    "Rework after review of 7db59e2df9: the probe checks summary.pnl_groups on both the pulse and /rankings responses it already reads against one independently derived list (rankings codes carry a rankings_ prefix); both witnesses refuse a repeated tenant persona, runtime or binding, or a binding with conflicting IDs, before any telemetry read; with a carried subtotal the probe checks summary.total_pnl and the pnl card value, and it checks performance_context.ledger_fill_count on rows and carried inline entries."
+    "Rework after review of 7db59e2df9: the probe checks summary.pnl_groups on both the pulse and /rankings responses it already reads against one independently derived list (rankings codes carry a rankings_ prefix); both witnesses refuse a repeated tenant persona, runtime or binding, or a binding with conflicting IDs, before any telemetry read; with a carried subtotal the probe checks summary.total_pnl and the pnl card value, and it checks performance_context.ledger_fill_count on rows and carried inline entries.",
+    "Review of c554331da2: the paused-book proof refuses a period start after the last fill, a counted fill total above or an executed_trade_count unlike the book fill_count, and supplied non-numeric realized_pnl/total_costs; the formal probe checks rankings top_runtime_id, operator_scope tenant_id, last_fill_at claims and named portfolio pnl_currency on summaries and the pnl card, without new reads. Both consumers have regression tests for the book cases."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "e0f612d80c6cbc3f3e3be10879110b96c979c6cb3454e1287842a5a65942475b",
-    "acceptance/probes/trading-pulse-operator": "a3e4ffc6d861d522316f1916f1bf6e3605172fdf527853551918ea0376981156",
-    "acceptance/test_trading_pulse_operator.py": "f925dc94d8b1cee0d33aa10086392ce87417f66cbb33fe11d6f5636d17a72567",
+    "acceptance/trading_pulse_facts.py": "fb298d82464e1a3390a2dcb27a9d82f052bc63263c442b6592cc966c1a94fc8a",
+    "acceptance/probes/trading-pulse-operator": "0f43fda8533c9d8e75bcc26237c4120b35c1694a972bac60d35928c1968dea88",
+    "acceptance/test_trading_pulse_operator.py": "2487ba32999e12c560a533ad33d7b898f32befad744942af4229ffb399f94242",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "f23967872af9952acf2d88cdcd5931259e6fa19e142c0d68fa186f6f566e60bf",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "e7036737bba82c6d1e225125ab4a1e5e08047dc7053b860a3bc47460b10766dc"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "223bb8e7ea05a278d64c53815f8bfaff7d7e97bfa1186ea87866f3afe90e1372"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "620 passed"
+      "result": "635 passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -127,7 +128,7 @@
     {
       "class": "RC6 WP6.5",
       "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "On Qinghe-only source mutations binding_deployment_mode_live, raw_deployment_stage_live, last_fill_after_valuation_before_book, ledger_cash_fill_count_higher, obs_cash_not_numeric, obs_ledger_cash_one, obs_portfolio_value_conflict, obs_currency_vs_pnl_currency, raw_currency_vs_ledger_currency, raw_cash_one, raw_account_facts_cash_one and raw_metrics_cash_one the in-repo BFF projection still sums three members (17978.110563 TWD); both witnesses refuse and report two (16072.833438 TWD).",
+      "finding": "On Qinghe-only source mutations binding_deployment_mode_live, raw_deployment_stage_live, last_fill_after_valuation_before_book, ledger_cash_fill_count_higher, obs_cash_not_numeric, obs_ledger_cash_one, obs_portfolio_value_conflict, obs_currency_vs_pnl_currency, raw_currency_vs_ledger_currency, raw_cash_one, raw_account_facts_cash_one and raw_metrics_cash_one the in-repo BFF projection still sums three members (17978.110563 TWD); both witnesses refuse and report two (16072.833438 TWD). The same three-member subtotal remains for Qinghe-only period_start_after_last_fill, counted_fill_total_above_book, executed_trade_count_below_book and non-numeric total_costs.",
       "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
     },
     {
