@@ -72,7 +72,22 @@ def _http_get_json(
                 return (status, None, f"invalid strict JSON: {exc}")
             return (status, parsed, None)
     except urllib.error.HTTPError as exc:
-        return (int(exc.code), None, f"HTTP {exc.code}: {exc.reason}")
+        try:
+            raw = exc.read()
+        except Exception as read_exc:  # noqa: BLE001
+            return (int(exc.code), None, f"HTTP {exc.code}: {exc.reason} (body read failed: {read_exc})")
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not raw:
+            return (int(exc.code), None, f"HTTP {exc.code}: {exc.reason} (empty body)")
+        try:
+            parsed = _strict_json_loads(raw)
+        except (UnicodeDecodeError, ValueError, TypeError) as parse_exc:
+            return (int(exc.code), None, f"HTTP {exc.code}: {exc.reason} (invalid strict JSON: {parse_exc})")
+        return (int(exc.code), parsed, f"HTTP {exc.code}: {exc.reason}")
     except Exception as exc:  # noqa: BLE001
         return (0, None, f"{type(exc).__name__}: {exc}")
 
@@ -281,6 +296,24 @@ def _build_file_applied_checker(
     return (_check, None)
 
 
+def _validate_owner_telemetry_not_found_404(
+    data: Any,
+    expected_event_id: str,
+) -> tuple[bool, Optional[str]]:
+    """Strictly verify owner 404 TELEMETRY_EVENT_NOT_FOUND body (services/telemetry/main.py)."""
+    if not isinstance(data, Mapping) or set(data.keys()) != {"error"}:
+        return (False, "404 body must be a JSON object containing only 'error'")
+    err_obj = data.get("error")
+    if not isinstance(err_obj, Mapping) or set(err_obj.keys()) != {"code", "message"}:
+        return (False, "404 error object must contain only 'code' and 'message'")
+    if err_obj.get("code") != "TELEMETRY_EVENT_NOT_FOUND":
+        return (False, f"unexpected 404 error code: {err_obj.get('code')!r}")
+    expected_message = f"No accepted telemetry event for {expected_event_id}"
+    if err_obj.get("message") != expected_message:
+        return (False, f"unexpected 404 error message: {err_obj.get('message')!r}")
+    return (True, None)
+
+
 def _build_http_applied_checker(
     *,
     telemetry_url: str,
@@ -301,7 +334,16 @@ def _build_http_applied_checker(
             headers["X-Tenant-Id"] = tenant_id
         status, data, err = _http_get_json(url, headers=headers, timeout=timeout)
         if status == 404:
-            return {"status": "not_found"}
+            ok_nf, nf_err = _validate_owner_telemetry_not_found_404(data, eid)
+            if ok_nf:
+                return {"status": "not_found"}
+            return {
+                "status": "error",
+                "reason": (
+                    "telemetry HTTP 404 failed strict TELEMETRY_EVENT_NOT_FOUND validation: "
+                    f"{nf_err or err}"
+                ),
+            }
         if status != 200 or not isinstance(data, Mapping):
             return {
                 "status": "error",
@@ -327,35 +369,35 @@ def _build_http_applied_checker(
 def _build_applied_event_checker(
     args: argparse.Namespace,
 ) -> tuple[Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]], Optional[str]]:
-    file_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None
-    http_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None
+    if args.applied_events_file is not None and args.telemetry_url is not None:
+        return (
+            None,
+            "conflicting dual applied-event proof sources: specify only one of --applied-events-file or --telemetry-url",
+        )
 
-    if args.applied_events_file:
-        file_checker, err = _build_file_applied_checker(args.applied_events_file)
-        if err:
-            return (None, err)
+    if args.applied_events_file is not None:
+        if not args.applied_events_file.strip():
+            return (None, "--applied-events-file must be non-empty")
+        return _build_file_applied_checker(args.applied_events_file)
 
-    if args.telemetry_url:
+    if args.telemetry_url is not None:
+        if not args.telemetry_url.strip():
+            return (None, "--telemetry-url must be non-empty")
         try:
             tok = _resolve_bearer_token(args.telemetry_token, args.telemetry_token_file)
         except Exception as exc:  # noqa: BLE001
             return (None, f"failed to read telemetry token: {type(exc).__name__}: {exc}")
-        http_checker = _build_http_applied_checker(
-            telemetry_url=args.telemetry_url,
-            telemetry_token=tok,
-            tenant_id=args.telemetry_tenant_id,
-            timeout=args.http_timeout_seconds,
+        return (
+            _build_http_applied_checker(
+                telemetry_url=args.telemetry_url,
+                telemetry_token=tok,
+                tenant_id=args.telemetry_tenant_id,
+                timeout=args.http_timeout_seconds,
+            ),
+            None,
         )
 
-    if file_checker is not None and http_checker is not None:
-        def _combined(record: Mapping[str, Any]) -> Mapping[str, Any]:
-            res = file_checker(record)
-            if res.get("status") == "applied":
-                return res
-            return http_checker(record)
-
-        return (_combined, None)
-    return (file_checker or http_checker, None)
+    return (None, None)
 
 
 def _discover_outbox_temp_candidates(state_root: Path) -> List[tuple[Path, Path]]:
@@ -474,6 +516,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "status": "error",
                     "blocking_reasons": ["conflicting_protection_sources"],
                     "error": "--fleet-state-file and --reconciler-url are mutually exclusive",
+                }
+            )
+        )
+        return 2
+    if args.applied_events_file is not None and args.telemetry_url is not None:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["conflicting_proof_sources"],
+                    "error": "--applied-events-file and --telemetry-url are mutually exclusive",
                 }
             )
         )

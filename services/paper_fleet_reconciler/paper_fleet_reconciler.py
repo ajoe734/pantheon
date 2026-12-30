@@ -3733,6 +3733,25 @@ def classify_outbox_binding_protection(
         base_result["status"] = "missing_desired_state"
         base_result["reason"] = "desired_state must contain list 'bindings' and list 'excluded'"
         return base_result
+    for count_key in ("active_count", "binding_count", "bindings_count"):
+        if count_key in desired_state:
+            count_val = desired_state[count_key]
+            if type(count_val) is not int or count_val != len(desired_bindings):
+                base_result["status"] = "malformed_desired_state"
+                base_result["reason"] = (
+                    f"desired_state.{count_key}={count_val!r} does not match "
+                    f"len(bindings)={len(desired_bindings)}"
+                )
+                return base_result
+    if "excluded_count" in desired_state:
+        excluded_count_val = desired_state["excluded_count"]
+        if type(excluded_count_val) is not int or excluded_count_val != len(excluded_bindings):
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = (
+                f"desired_state.excluded_count={excluded_count_val!r} does not match "
+                f"len(excluded)={len(excluded_bindings)}"
+            )
+            return base_result
 
     if not isinstance(fleet_state, Mapping):
         base_result["status"] = "missing_fleet_state"
@@ -3743,6 +3762,15 @@ def classify_outbox_binding_protection(
         base_result["status"] = "missing_fleet_state"
         base_result["reason"] = "fleet_state must contain list 'workers'"
         return base_result
+    if "worker_count" in fleet_state:
+        worker_count_val = fleet_state["worker_count"]
+        if type(worker_count_val) is not int or worker_count_val != len(workers):
+            base_result["status"] = "malformed_fleet_state"
+            base_result["reason"] = (
+                f"fleet_state.worker_count={worker_count_val!r} does not match "
+                f"len(workers)={len(workers)}"
+            )
+            return base_result
 
     matched_live: List[str] = []
     for item in desired_bindings:
@@ -3759,6 +3787,7 @@ def classify_outbox_binding_protection(
             matched_live.append(bid)
 
     matched_active_workers: List[str] = []
+    running_workers = 0
     for worker in workers:
         if not isinstance(worker, Mapping):
             base_result["status"] = "malformed_fleet_state"
@@ -3769,9 +3798,20 @@ def classify_outbox_binding_protection(
             base_result["status"] = "malformed_fleet_state"
             base_result["reason"] = bid_err or "fleet_state.workers entry has invalid binding_id"
             return base_result
+        if worker.get("status") == "running":
+            running_workers += 1
         if _binding_state_filename(bid) == state_filename:
             if worker.get("status") != "stopped":
                 matched_active_workers.append(bid)
+    if "running_count" in fleet_state:
+        running_count_val = fleet_state["running_count"]
+        if type(running_count_val) is not int or running_count_val != running_workers:
+            base_result["status"] = "malformed_fleet_state"
+            base_result["reason"] = (
+                f"fleet_state.running_count={running_count_val!r} does not match "
+                f"running workers count={running_workers}"
+            )
+            return base_result
 
     matched_excluded: List[tuple[str, Mapping[str, Any]]] = []
     for item in excluded_bindings:
@@ -3921,6 +3961,49 @@ def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[st
     if len(seen_bids) > 1:
         return (False, f"proof entry has contradictory binding identities: {sorted(seen_bids)!r}")
     return (True, None)
+
+
+_APPLIED_PROOF_WRAPPER_KEYS = frozenset(
+    {
+        "status",
+        *_POSITIVE_APPLIED_BOOL_KEYS,
+        "source",
+        "proof_ref",
+        "payload_sha256",
+        "event",
+    }
+)
+
+
+def _compare_supplied_immutable_event_fields(
+    candidate: Mapping[str, Any],
+    temp_payload: Mapping[str, Any],
+    *,
+    expected_journey_id: str,
+    label_prefix: str,
+) -> Optional[str]:
+    """Compare every supplied non-wrapper event field against the pending payload."""
+    for key, val in candidate.items():
+        if key in _APPLIED_PROOF_WRAPPER_KEYS:
+            continue
+        if key == "ingested_seq":
+            if "ingested_seq" in temp_payload:
+                if not _json_exact_equal(val, temp_payload["ingested_seq"]):
+                    return f"{label_prefix}ingested_seq does not match pending record payload"
+            elif type(val) is not int or val < 0:
+                return f"{label_prefix}ingested_seq has invalid value {val!r}"
+            continue
+        if key == "journey_id" and "journey_id" not in temp_payload:
+            if val != expected_journey_id:
+                return f"{label_prefix}journey_id {val!r} does not match expected {expected_journey_id!r}"
+            continue
+        if key in ("binding_id", "runtime_binding_id") and key not in temp_payload:
+            continue
+        if key not in temp_payload:
+            return f"{label_prefix}{key!r} is absent from pending record payload"
+        if not _json_exact_equal(val, temp_payload[key]):
+            return f"{label_prefix}{key} does not match pending record payload"
+    return None
 
 
 def _verify_applied_event_result(
@@ -4127,6 +4210,24 @@ def _verify_applied_event_result(
                     None,
                 )
 
+    field_mismatch = _compare_supplied_immutable_event_fields(
+        event_obj,
+        temp_record["payload"],
+        expected_journey_id=expected_jid,
+        label_prefix="proof ",
+    )
+    if field_mismatch is not None:
+        return ("mismatch", field_mismatch, None)
+    if event_obj is not result:
+        outer_field_mismatch = _compare_supplied_immutable_event_fields(
+            result,
+            temp_record["payload"],
+            expected_journey_id=expected_jid,
+            label_prefix="outer proof ",
+        )
+        if outer_field_mismatch is not None:
+            return ("mismatch", outer_field_mismatch, None)
+
     has_outer_sha = "payload_sha256" in result
     has_nested_sha = (event_obj is not result) and ("payload_sha256" in event_obj)
     outer_sha: Optional[str] = None
@@ -4164,6 +4265,16 @@ def _verify_applied_event_result(
         source = raw_source
     else:
         source = "telemetry"
+    if source == "telemetry_http" and supplied_sha is None:
+        for key in temp_record["payload"]:
+            if key in _APPLIED_PROOF_WRAPPER_KEYS:
+                continue
+            if key not in event_obj:
+                return (
+                    "mismatch",
+                    f"telemetry proof omits immutable field {key!r} from pending record payload",
+                    None,
+                )
     has_outer_pref = "proof_ref" in result
     has_nested_pref = (event_obj is not result) and ("proof_ref" in event_obj)
     outer_pref: Optional[str] = None
