@@ -175,5 +175,19 @@
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
       "not_rerun": "shared_quota and dev_plan"
     }
+  },
+  "review_round_10": {
+    "reviewed_head": "2ac22316dc5e",
+    "fixes": [
+      "Task names and checkout paths are read from a worker, its metadata, its request snapshot and that snapshot's metadata; a hit in any layer is checked as a competing writer, and a contradiction in any layer is not exit evidence.",
+      "The delivery being admitted and its request must agree with the task, current generation and owner, checked like the leased delivery before archiving; target_display_name counts as a logical identity, dispatch slot ids do not.",
+      "A delivery of this task, or of no named task, that records a lease time but no run name refuses unless released or, for a named task, its parent run has its own exit record."
+    ],
+    "new_regressions": "3 tests in RecoveryCurrentbaseDeliveryTests through build_dispatch_plan, reserve_dispatch_plan and process_queue; over the reviewed implementation 18 cases fail",
+    "validation": {
+      "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 235 passed, 326 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
   }
 }
