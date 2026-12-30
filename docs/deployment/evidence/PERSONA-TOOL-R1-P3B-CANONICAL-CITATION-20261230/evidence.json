@@ -1,0 +1,199 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P3B-CANONICAL-CITATION-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2 WP2.3 Persona tool R1 (docs/operations/problem-register.md lines 1536 and 1542; #8196/#8268 P3-B; residual reported from #9557; #9553 integrated)",
+  "base_commit": "fd09155061c82d46252c7cd31e431548944aa2e3",
+  "linked_reference": {
+    "reported_from": "PR #9557",
+    "integrated_prerequisite": "PR #9553 (PERSONA-TOOL-R1-SNAPSHOT-CITATION-20261230)",
+    "design_doc": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P3_TOOL_USAGE_LEARNING.md",
+    "brief_evidence_sha256": "4cf764baa8907ab06e0d42a728de97f15586f13d386d901f21540b3a55ecd08c"
+  },
+  "source_sha256": {
+    "services/persona/tool_experience.py": {
+      "before": "32d84094e0f63d84aa97f539c809e46e38231e0a8432b0a69966cf2d63e5212a",
+      "r2_7e894ede87": "e93320cc3a4343de67a6f2413ad5df04cf249cf8c7354b6e56105741bf9f51f8",
+      "r3_3124ce5811": "83579077d0db30996bb4c6e39f61504d471bfb1e4e5b1fa0310d705300af3f76",
+      "r4_a8fcb9609c": "d8fad11e053ba1225bd0c98d13555333b96a483892e0792e471c3b4c3fa803b2",
+      "after": "8cf3b39a349baf08b51f5df4a40297a11a2a573a99618248e4be3cc6ca145960"
+    },
+    "services/persona/test_tool_experience.py": {
+      "r3_3124ce5811": "91f4752835a9dbdf9e1c46860591d30fa01bbe111e5ccb29bc83c33f474a954a",
+      "r4_a8fcb9609c": "7dcdd40e83531d1602761a7ac4accf502daeba816d011c041f2feb4fdab0a642",
+      "after": "d4efe8a10e8bd421955ed8ab72b68a984ee202f3bc0c2c326d000b694418dfed"
+    },
+    "services/persona/persona_cycle_controller.py": {
+      "unchanged": "dd039f09711f32adb2f4724d45021da9b805d78bf1eb543fa595837486716fae"
+    },
+    "integrations/openclaw/persona_ooda_runtime.py": {
+      "unchanged": "db11509a1d53da035f47509f01812f6a0e45991e393b042cca3b49eed9bb796b"
+    }
+  },
+  "summary_of_fix": "Updated evaluate_tool_experience_decisions in services/persona/tool_experience.py with minimal helpers (_valid_shown_canonical_ref and _contains_exact_ref_token) reusing the persona_memory:<id> canonical_ref contract of persona_cycle_controller._shown_tool_experience_refs and importing PACKET_LIST_BOUND (64) from integrations.openclaw.persona_ooda_runtime. Removed fallback synthesis of persona_memory:{memory_id}, removed matching against raw memory_id/source_event_id/source_refs/substring, enforced exact string equality on parameters.tool_experience_ref/experience_ref, evidence_refs, and case_file_item_ids, enforced full identifier-token boundaries in reason (rejecting prefix/suffix extensions while preserving natural-language punctuation and CJK prose), and attributed tool_experience_disposition/tool_experience_reason strictly to the item targeted by parameters.tool_experience_ref/experience_ref. Review r2 fix: evaluate the P0 capability snapshot drift-reread guard against each item's resolved candidate_disposition (covering both explicit 'adopted' and implicit default 'adopted') while preserving confounded 'ignored' semantics. Review r3 fix: return [] when observed_experiences is not a Sequence (or is str/bytes), is empty, or exceeds PACKET_LIST_BOUND (64), matching bound_observe elision and persona_cycle_controller._shown_tool_experience_refs without modifying controller or prompts. Review r4 fix: replaced ASCII-only regex boundaries (and re import) with unicodedata-based fail-closed natural-language boundary helpers (_is_cjk_prose_char, _is_valid_left_boundary, _is_valid_right_boundary, _find_exact_ref_spans) and excluded exact matches strictly covered by a longer shown canonical_ref span in _contains_exact_ref_token, rejecting fullwidth/non-ASCII and symbol identifier extensions (e.g., ７７, Ａ, .７, @v2, ?v=2, !v2, +1, é) and preventing mixed short/long double-counting while preserving literal matching and Chinese/CJK prose citations such as 引用{R}重測. Review r5 fix: require unicodedata.category(ch) == 'Lo' in _is_cjk_prose_char (rejecting combining marks such as U+3099/U+309A Mn, Sk, Lm, Pd, Po, Cn inside CJK/Kana blocks), allow bracket/quote categories (Ps/Pi/Pe/Pf) as immediate right boundaries (fixing 參考{R}（上次逾時），本輪重測。), and handle trailing sentence-terminal punctuation runs (., ．, ?, !) followed by end-of-string or an immediate boundary char (fixing Retest {R}?! and Retest {R}... while still rejecting ?!v2, ...v2, ..2, and ::x).",
+  "isolated_reproduction_before_after": {
+    "method": "Self-contained PersonaCycleController.consume_run harness (0 memory hits, 1 shown tool experience with nested source_refs ['persona_memory:pmem-inner', 'work:w-0'], synthetic no_action citing a valid pool fact, evidence_refs=[], parameters.tool_experience_disposition='retested', 1 ref inserted per row; longer appends '77' to canonical_ref), plus mixed A/B drift-reread cases (A non-drifted with parameters.tool_experience_ref=A and disposition='adopted', B drifted in evidence_refs, with and without persona_capability_snapshot call). No external fixture files, temp references, or hosted data used.",
+    "repro_script_sha256": "cc6c5ef90810f98d4455f8060b02be6055b64157e97200e8741367882f1168de",
+    "before_matrix_sha256": "c37281bf95c2ca4147ba9659fd51ff9bf3bb5b8f2416400f8f88b10762bb7c4a",
+    "r1_7c5693e_matrix_sha256": "59ce8df6293ffafb5fd405a296728f9a4d5091376874f02355f9bc1f17ab686a",
+    "after_matrix_sha256": "253ccf13a547b1049b13d65d31eccd6e217977a2d2ebf6900df563e7da8ea5a9",
+    "before_summary": {
+      "wrong_matches": 7,
+      "affected_fields": [
+        "tool_experience_ref raw",
+        "tool_experience_ref event",
+        "experience_ref raw",
+        "evidence_refs raw",
+        "evidence_refs event",
+        "reason event",
+        "reason longer"
+      ],
+      "matched_canonical": 4,
+      "case_rejected": 2,
+      "max_credited_tools": 0,
+      "max_credited_targets": 0
+    },
+    "after_summary": {
+      "wrong_matches": 0,
+      "affected_fields": [],
+      "matched_canonical": 4,
+      "case_rejected": 2,
+      "max_credited_tools": 0,
+      "max_credited_targets": 0
+    },
+    "changed_cases": [
+      "tool_experience_ref raw: cited true/retested -> false/not_referenced",
+      "tool_experience_ref event: cited true/retested -> false/not_referenced",
+      "experience_ref raw: cited true/retested -> false/not_referenced",
+      "evidence_refs raw: cited true/retested -> false/not_referenced",
+      "evidence_refs event: cited true/retested -> false/not_referenced",
+      "reason event: cited true/retested -> false/not_referenced",
+      "reason longer: cited true/retested -> false/not_referenced"
+    ]
+  },
+  "drift_reread_regression_verification": {
+    "r2_finding": "PR #9559 head 7c5693e3d35d58f80a7ed29538eaaab2b49548fa skipped the drift-reread check for drifted B when B excluded A's explicit disposition and fell back to default 'adopted'.",
+    "origin_dev_parity": {
+      "no_reread": {"a": "adopted (Adopt A, respected=true)", "b": "stale_unverified_ignored (reread_performed=false, respected=false)"},
+      "with_reread": {"a": "adopted (Adopt A, respected=true)", "b": "adopted (reread_performed=true, respected=true)"}
+    },
+    "r1_7c5693e_regression": {
+      "no_reread": {"a": "adopted (Adopt A, respected=true)", "b": "adopted (reread_performed=false, respected=false)"},
+      "with_reread": {"a": "adopted (Adopt A, respected=true)", "b": "adopted (reread_performed=true, respected=true)"}
+    },
+    "r2_after_fix": {
+      "no_reread": {"a": "adopted (Adopt A, respected=true)", "b": "stale_unverified_ignored (reread_performed=false, respected=false)"},
+      "with_reread": {"a": "adopted (Adopt A, respected=true)", "b": "adopted (reread_performed=true, respected=true)"}
+    },
+    "additional_tests_added": [
+      "Implicit adoption of a single drifted experience without snapshot reread -> stale_unverified_ignored, snapshot_drift_respected=false.",
+      "Mixed A (adopted/retested, tool_experience_ref=A) + drifted B (evidence_refs=[B]) unit and consume_run parametrized regressions with and without persona_capability_snapshot call.",
+      "Mixed A + drifted confounded B without snapshot reread -> B ignored, snapshot_drift_respected=true; A retains disposition."
+    ]
+  },
+  "elided_list_bound_verification": {
+    "r3_finding": "PR #9559 head 7e894ede87950ee11c6cace440d79a8c48278355 (and origin/dev) did not exclude > PACKET_LIST_BOUND (65) entries in evaluate_tool_experience_decisions, even though bound_observe elides the list into tool_experiences_elided and _shown_tool_experience_refs returns set(). With 65 distinct pmem-000..pmem-064 entries, prompt omitted persona_memory:pmem-000 yet parameters.tool_experience_ref, experience_ref, evidence_refs, and reason closed with 65 decisions (pmem-000 cited_in_proposals=true/retested).",
+    "before_r3_7e894ede87": {
+      "count_64_control": "has_elided=false, has_ref0=true, advisory_cuts=null; all 5 surfaces closed with 64 decisions (dec0 cited=true, disposition=retested)",
+      "count_65_non_case_surfaces": "has_elided=true, has_ref0=false, advisory_cuts=null; tool_experience_ref, experience_ref, evidence_refs, reason wrongly closed with 65 decisions (dec0 cited=true, disposition=retested)",
+      "count_65_case_file_item_ids": "has_elided=true, has_ref0=false; rejected observing / case_file_citation_invalid, 0 decisions"
+    },
+    "after_r3_fix": {
+      "count_64_control": "has_elided=false, has_ref0=true, advisory_cuts=null; all 5 surfaces closed with 64 decisions (pmem-000 cited=true/retested, pmem-001..pmem-063 cited=false/not_referenced, 0 credited tools/native targets)",
+      "count_65_non_case_surfaces": "has_elided=true, has_ref0=false; tool_experience_ref, experience_ref, evidence_refs, reason closed with 0 decisions ([]), 0 credited tools/native targets",
+      "count_65_case_file_item_ids": "has_elided=true, has_ref0=false; rejected observing / case_file_citation_invalid, 0 decisions, 0 credited tools/native targets"
+    },
+    "tests_added": [
+      "test_evaluate_tool_experience_decisions_elided_over_packet_list_bound (64 vs 65 across all 5 surfaces plus non-Sequence/str/bytes)",
+      "test_consume_run_tool_experience_packet_list_bound_64_vs_65 (10 parametrized consume_run cases capturing exact prompt)"
+    ]
+  },
+  "extended_id_boundary_verification": {
+    "r4_finding": "PR #9559 head 3124ce5811bc0b244b9d1bfa253d00820c9a6aa4 used ASCII-only regex boundaries in _contains_exact_ref_token, so fullwidth/non-ASCII and symbol identifier extensions (e.g., ７７ U+FF17, @v2, Ａ, .７) falsely matched single shown R in reason and double-counted both R and R+suffix when both were shown.",
+    "before_r3_3124ce5811": {
+      "single_reason_fw_77": "prompt_ok=true (only R shown), closed, cited=true/retested (expected false/not_referenced)",
+      "single_reason_ascii_77": "prompt_ok=true, closed, cited=false/not_referenced",
+      "single_reason_at_v2_fw_A_dot_fw7": "all 3 falsely closed with cited=true/retested",
+      "single_zh_pos": "closed, cited=true/retested (引用{R}重測)",
+      "single_fw_params_and_evidence": "tool_experience_ref, experience_ref, evidence_refs all cited=false/not_referenced; case_file_item_ids observing/case_file_citation_invalid",
+      "mixed_long_only": "fw_77, at_v2, fw_A, dot_fw7 all double-counted both short R and long R+suffix as cited=true/retested"
+    },
+    "after_r4_fix": {
+      "single_reason_extensions": "fw_77, ascii_77, at_v2, fw_A, dot_fw7 all prompt_ok=true, closed, cited=false/not_referenced",
+      "single_zh_pos": "prompt_ok=true, closed, cited=true/retested (引用{R}重測)",
+      "single_fw_params_and_evidence": "tool_experience_ref, experience_ref, evidence_refs all cited=false/not_referenced; case_file_item_ids observing/case_file_citation_invalid",
+      "mixed_long_only": "fw_77, at_v2, fw_A, dot_fw7 all prompt_ok=true, closed, ONLY long R+suffix cited=true/retested and short R cited=false/not_referenced",
+      "r4_15_case_matrix": "cases=15 (including experience_ref canonical), wrong_matches=0, matched_canonical=5, case_rejected=2, max_credited_tools=0, max_credited_targets=0"
+    },
+    "tests_added": [
+      "test_evaluate_tool_experience_decisions_reason_natural_language_boundaries (added CJK colon/comma, !, (R.), and ignored fullwidth/@v2 prior-mention cases)",
+      "test_evaluate_tool_experience_decisions_rejects_non_canonical_forms (added 12 fullwidth/symbol/Latin-ext prefix and suffix forms across all 5 surfaces)",
+      "test_evaluate_tool_experience_decisions_mixed_short_and_extended_ids (6 suffixes: ７７, @v2, Ａ, .７, :７, 重)",
+      "test_consume_run_extended_id_single_item_boundaries (single shown R with ７７/@v2/Ａ/.７, fullwidth non-reason surfaces, and 引用{R}重測 positive control)",
+      "test_consume_run_mixed_short_and_extended_ids (4 parametrized suffixes verifying long-only, short-only, and both-cited)"
+    ]
+  },
+  "r5_boundary_and_combining_mark_verification": {
+    "r5_finding": "PR #9559 head a8fcb9609c0ea674d6f811a793646f3002490877 missed right-side opening bracket and terminal punctuation runs (參考{R}（上次逾時），本輪重測。, Retest {R}?!, Retest {R}...) and treated U+3099 (Mn) inside the Hiragana/Katakana block as a CJK prose boundary (Retest: {R}\\u3099v2. falsely matched true/retested).",
+    "before_r4_a8fcb9609c": {
+      "zh_open_paren": "prompt_has_r=true, closed, cited=false/not_referenced",
+      "qmark_bang": "prompt_has_r=true, closed, cited=false/not_referenced",
+      "ellipsis": "prompt_has_r=true, closed, cited=false/not_referenced",
+      "cjk_combining_3099": "prompt_has_r=true, closed, cited=true/retested (expected false/not_referenced)",
+      "latin_combining_0301": "prompt_has_r=true, closed, cited=false/not_referenced"
+    },
+    "after_r5_fix": {
+      "zh_open_paren": "prompt_has_r=true, closed, cited=true/retested",
+      "qmark_bang": "prompt_has_r=true, closed, cited=true/retested",
+      "ellipsis": "prompt_has_r=true, closed, cited=true/retested",
+      "zh_inline": "prompt_has_r=true, closed, cited=true/retested",
+      "cjk_combining_3099": "prompt_has_r=true, closed, cited=false/not_referenced",
+      "latin_combining_0301": "prompt_has_r=true, closed, cited=false/not_referenced",
+      "extended_ids_preserved": "dot_fw7, at_v2, fw_77 all prompt_has_r=true, closed, cited=false/not_referenced",
+      "independent_25_case_matrix": "cases=25 (including experience_ref event/nested/longer), wrong_matches=0, matched_canonical=5, case_rejected=4, max_credited_tools=0, max_credited_targets=0",
+      "unicode_category_audit": "zero non-Lo code points accepted by _is_cjk_prose_char across all CJK/Kana/Bopomofo/Hangul ranges; 19/19 prose positives matched, 25/25 extended/combining negatives rejected"
+    },
+    "tests_added": [
+      "test_evaluate_tool_experience_decisions_reason_natural_language_boundaries (added 10 opening-paren, bracket, ?!, and ... prose cases)",
+      "test_evaluate_tool_experience_decisions_rejects_non_canonical_forms (added 9 combining-mark, prolonged-mark, ?!v2, ...v2, ..2, and :: forms across all 5 surfaces)",
+      "test_evaluate_tool_experience_decisions_mixed_short_and_extended_ids (added \\u3099v2 suffix)",
+      "test_consume_run_tool_experience_canonical_citation_matrix (added experience_ref event/nested/longer rows for full 25-case matrix)",
+      "test_consume_run_natural_language_prose_and_combining_mark_boundaries (6 prose positives + 6 combining/punctuation-extension negatives)"
+    ]
+  },
+  "validation": {
+    "environment": "Checkout-scoped .venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON.",
+    "commands": [
+      "inline r5 consume_run repro before fix on a8fcb9609c (exit 0): zh_open_paren/qmark_bang/ellipsis false/not_referenced; cjk_combining_3099 true/retested; latin_combining_0301 false/not_referenced",
+      "inline r5 consume_run repro after fix (exit 0): zh_open_paren/qmark_bang/ellipsis/zh_inline true/retested; cjk_combining_3099/latin_combining_0301/dot_fw7/at_v2/fw_77 false/not_referenced (AFTER_FIX_REPRO_OK)",
+      "inline r5 25-case canonical citation matrix (exit 0): cases=25, wrong_matches=0, matched_canonical=5, case_rejected=4, max_credited_tools=0, max_credited_targets=0",
+      "inline r5 Unicode category boundary audit (exit 0): zero non-Lo code points accepted by _is_cjk_prose_char; 19/19 prose positives matched, 25/25 extended/combining negatives rejected",
+      "git grep -n '\\bre\\.' services/persona/tool_experience.py (exit 0): clean, no re.* usage",
+      "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status (exit 0): Runtime mirror guard passed",
+      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py (exit 0): 372 passed, 2 skipped in 110.20s",
+      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'tool_experience or citation or advisory' (exit 0): 53 passed, 222 deselected, 1 warning in 49.87s",
+      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k 'p3c' (exit 0): 4 passed, 38 deselected, 1 warning in 12.59s",
+      ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py (exit 0): 53 passed in 9.87s",
+      ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check (exit 0): test wall-clock check: ok",
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check (exit 0): test inventory ok",
+      "git diff --check origin/dev (exit 0): clean",
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD (verified post-commit; evidence manifest <= 400 cap)"
+    ]
+  },
+  "runtime_budget": {
+    "new_or_changed_services": 0,
+    "new_or_changed_writers": 0,
+    "new_or_changed_jobs": 0,
+    "new_or_changed_schedules": 0,
+    "new_or_changed_tables": 0,
+    "new_or_changed_queues": 0,
+    "extra_persistent_bytes_per_day": 0,
+    "manifest_sync_required": false
+  },
+  "rollback": {
+    "code_rollback": "git revert the merge commit for this task PR; touches only services/persona/tool_experience.py, services/persona/test_tool_experience.py, and this evidence manifest with zero schema, prompt, controller, memory, permission, governance, or historical-log changes.",
+    "runtime_switch": "Existing PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false remains unchanged and stops new tool-experience projection writes and OODA injection while preserving canonical Memory records and readback."
+  },
+  "hosted_boundary": "Zero hosted operations performed and zero historical log backfill. Controlled isolated tests only. Delivery state at handoff is review (awaiting independent Codex review). Deployment verification and passive natural-cycle observation remain with the coordinator.",
+  "residual_findings": []
+}
