@@ -29,6 +29,12 @@ def iso(value):
     return code if code.isalpha() and 3 <= len(code) <= 5 and code not in _NOT_A_CURRENCY else None
 
 
+def served_trade_count(raw):
+    """The count readers show: ledger_fill_count, else total_trades when absent or null."""
+    count = raw.get("ledger_fill_count")
+    return raw.get("total_trades") if count is None else count
+
+
 def _authorized_lineage(raw, binding_id):
     allowed = {binding_id} if binding_id else set()
     if not binding_id or not isinstance(raw, dict):
@@ -851,7 +857,7 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
                 number(raw["initial_cash"]) is None
                 or not math.isclose(number(raw["initial_cash"]), capital, rel_tol=1e-9, abs_tol=1e-6)):
             return raw
-        fills = raw.get("ledger_fill_count", raw.get("total_trades"))
+        fills = served_trade_count(raw)
         if fills is not None and (number(fills) is None or number(obs.get("fill_count")) != number(fills)):
             return raw
         book = raw.get("ledger_book")

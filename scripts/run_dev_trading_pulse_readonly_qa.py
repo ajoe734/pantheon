@@ -48,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
     capital_return, carried_stale_cohorts, fill_rate_facts, ledger_currency, ledger_pnl_facts,
     pnl_definition, pnl_groups, raw_binding_matches, source_stale, ambiguous_registry_identity,
+    served_trade_count,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -345,7 +346,7 @@ class Caller:
             bindings_by_runtime[runtime] = b
             meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
             symbol, missing = self._strategy_symbol(bff, b, meta, spec_cache)
-            fills = raw.get("ledger_fill_count", raw.get("total_trades"))
+            fills = served_trade_count(raw)
             period = _pnl_period(raw)
             currency, conflict = ledger_currency(raw, bid)
             if conflict:

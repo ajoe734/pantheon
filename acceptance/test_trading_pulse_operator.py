@@ -1640,19 +1640,11 @@ def _build_bff_pulse_world(people, bindings, raws):
     for binding in bindings:
         rid, bid, pid = binding["runtime_id"], binding["binding_id"], binding["persona_id"]
         raw = raws[rid]
-        row = {
-            "runtime_id": rid, "runtime_binding_id": bid,
-            "persona_id": pid, "persona_name": by_pid[pid]["name"],
-            "tenant_id": binding["tenant_id"],
-            "deployment_stage": binding["deployment_stage"],
-            "status": binding["status"],
-            "telemetry_summary": {"metrics": {
-                "pnl": raw.get("pnl"), "drawdown": raw.get("drawdown"),
-                "sharpe_ratio": raw.get("sharpe_ratio"), "avg_slippage_bps": raw.get("avg_slippage_bps"),
-                "total_trades": raw.get("ledger_fill_count"), "fill_rate": None,
-            }},
-            "latest_outcome": {}, "links": {"persona": "/management/personas/" + pid},
-        }
+        # The product's own row projection, so served counts and flat fields are real.
+        row = bff._project_operator_runtime_state_row(
+            None, binding, telemetry_summary_record=raw, prefetched=True)
+        row.update(persona_name=by_pid[pid]["name"], tenant_id=binding["tenant_id"],
+                   latest_outcome={}, links={"persona": "/management/personas/" + pid})
         bff._pulse_performance(row, raw, _PAUSED_SNAP)
         ctx = row["performance_context"]
         pause_status, pause_reason = bff._strategy_runtime_status(binding)
@@ -1686,7 +1678,8 @@ def _build_bff_pulse_world(people, bindings, raws):
             "pnl_currency_status", "pnl_currency_reason", "initial_cash", "portfolio_value", "cash",
             "return_on_capital", "fill_count", "currency", "as_of", "runtime_id", "runtime_binding_id",
             "deployment_stage", "status")},
-         "pnl": r["telemetry_summary"]["metrics"].get("pnl")}
+         "pnl": r["telemetry_summary"]["metrics"].get("pnl"),
+         "total_trades": r["telemetry_summary"]["metrics"].get("total_trades")}
         for r in bff_rows
     ]
     observed = {i["runtime_binding_id"]: i for i in bff._trading_pulse_ranked_items(
@@ -3362,3 +3355,80 @@ def test_unproven_stale_book_supplies_no_missing_period_fact(key):
     del raw[key]
     raw["ledger_book"]["refusal"] = {"code": "book_unsaved"}
     assert ledger_pnl_facts(raw, raw["binding_id"], binding=binding) is raw
+
+
+PROJECTION_ATTACKS = {
+    "telemetry_foreign_binding": (("telemetry_summary", "binding_id"), "foreign", "row_identity_mismatch"),
+    "telemetry_live_stage": (("telemetry_summary", "deployment_stage"), "live", "row_stage_mismatch"),
+    "other_pool": (("capital_pool_id",), "pool-0", "row_identity_mismatch"),
+    "held_position_count": (("position_count",), 1, "row_position_mismatch"),
+    "held_positions": (("positions",), [{"symbol": "2330", "quantity": 1}], "row_position_mismatch"),
+    "telemetry_positions": (("telemetry_summary", "positions"), [{"symbol": "2330", "quantity": 1}],
+                            "row_position_mismatch"),
+    "executed_count": (("executed_trade_count",), 9, "ledger_fill_count_mismatch"),
+    "total_count": (("total_trades",), 9, "ledger_fill_count_mismatch"),
+    "telemetry_executed_count": (("telemetry_summary", "executed_trade_count"), 9, "ledger_fill_count_mismatch"),
+}
+
+
+@pytest.mark.parametrize("served", ["runtime_rows", "rankings", "ranking_blocks"])
+@pytest.mark.parametrize("attack", sorted(PROJECTION_ATTACKS))
+def test_probe_rejects_each_contradicting_claim_on_a_proven_book(served, attack):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+    # Ranking blocks carry only unwithheld rows, so a paused book has none: use a running one.
+    if served == "ranking_blocks":
+        world = fixture()
+        assert probe.check(fetcher(world), "tenant-a")["passed"]
+        entry = next(b for b in world["rankings"]["items"] if b["metric"] == "pnl")["items"][0]
+        read, tenant = fetcher, "tenant-a"
+    else:
+        entry = world["pulse"][served][1]
+        read, tenant = after_close_fetcher, "tenant-dev"
+    path, value, code = PROJECTION_ATTACKS[attack]
+    if len(path) == 2:
+        entry[path[0]] = {**(entry.get(path[0]) or {}), path[1]: value}
+    else:
+        entry[path[0]] = value
+    report = probe.check(read(world), tenant)
+    assert not report["passed"] and code in report["failed"], report
+
+
+def omit_ledger_fill_count(raws, shape, **counts):
+    """Qinghe states no ledger_fill_count; BFF reads total_trades instead."""
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    fills = raw.pop("ledger_fill_count")
+    if shape == "null":
+        raw["ledger_fill_count"] = None
+    raw.update({"total_trades": fills, "metrics": {"total_trades": fills}, **counts})
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("shape", ["absent", "null"])
+def test_formal_witness_reads_total_trades_without_a_ledger_fill_count(shape, scalar):
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    omit_ledger_fill_count(raws, shape)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    row = world["pulse"]["runtime_rows"][1]
+    assert row["fill_count"] == row["total_trades"] == 8
+    assert row["performance_context"]["ledger_fill_count"] is None
+    assert world["pulse"]["summary"]["pnl_groups"][0]["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+    row["total_trades"] = 9
+    assert "ledger_fill_count_mismatch" in probe.check(after_close_fetcher(world), "tenant-dev")["failed"]
+
+
+@pytest.mark.parametrize("counts", [
+    {"total_trades": 0}, {"total_trades": 9}, {"metrics": {"total_trades": 0}}, {"metrics": {"total_trades": 9}}])
+@pytest.mark.parametrize("shape", ["absent", "null"])
+def test_formal_witness_rejects_contradicting_fallback_trade_counts(shape, counts):
+    people, bindings, raws = paused_three_row_world()
+    omit_ledger_fill_count(raws, shape)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    world["raw"][_PAUSED_ROOT_ROWS[1][2]].update(counts)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"], report
+    assert {"pnl_group_value_mismatch", "pnl_group_scope_mismatch"} & set(report["failed"]), report

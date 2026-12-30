@@ -29,7 +29,7 @@ from acceptance.trading_pulse_facts import (
     number, ledger_currency, ledger_currency_mixed, pnl_scope, source_stale, pnl_groups, capital_return,
     ledger_pnl_facts, carried_stale_cohorts, carried_stale_book,
     pnl_definition, raw_binding_matches, market_input_pause_withholds_rank,
-    ambiguous_registry_identity,
+    ambiguous_registry_identity, served_trade_count, _stage_claims,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -182,8 +182,52 @@ def carried_entry_failures(entry, book, tenant, binding):
     if "fill_count" in entry and (type(entry.get("fill_count")) is not int
                                   or entry.get("fill_count") != book["fill_count"]):
         failures.append("carried_row_book_mismatch")
-    if "ledger_fill_count" in ctx and not same(ctx["ledger_fill_count"], book["fill_count"]):
+    # Absent or null when the source states none; served_claim_failures compares it with the source.
+    if ctx.get("ledger_fill_count") is not None and not same(ctx["ledger_fill_count"], book["fill_count"]):
         failures.append("carried_row_book_mismatch")
+    return failures
+
+
+def served_claim_failures(entry, raw, tenant, key, binding):
+    """Every identity, stage, flat-position and trade-count claim one projection supplies.
+
+    entry is a runtime row, an inline ranking or a ranking block item; each
+    claim is compared with the registry and telemetry reads on its own.
+    """
+    failures = []
+    ctx = entry.get("performance_context") or {}
+    telemetry = entry.get("telemetry_summary") or {}
+    stage = binding.get("deployment_stage") or binding.get("deployment_mode")
+    meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+    owned = {"tenant_id": tenant, "persona_id": str(binding["persona_id"]), "runtime_id": key[0],
+             "runtime_binding_id": key[1], "binding_id": key[1], "pnl_binding_id": key[1],
+             **{field: binding.get(field) or meta.get(field) or raw.get(field)
+                for field in ("capital_pool_id", "paper_account_id")}}
+    for record in (entry, telemetry):
+        for field, value in owned.items():
+            required = record is entry and field in ("tenant_id", "persona_id") and field in entry
+            if (required or record.get(field) not in (None, "")) and record.get(field) != value:
+                failures.append("row_identity_mismatch")
+    if any(field in entry and entry[field] != stage for field in ("deployment_stage", "deployment_mode")):
+        failures.append("row_stage_mismatch")
+    if _stage_claims(telemetry) not in (set(), {stage}):
+        failures.append("row_stage_mismatch")
+    if ("status" in entry and binding.get("status") not in (None, "")
+            and str(entry.get("status") or "").strip().lower() != str(binding.get("status") or "").strip().lower()):
+        failures.append("row_status_mismatch")
+
+    def differs(record, field, expected):
+        return field in record and (isinstance(record[field], bool) or not same(record[field], expected))
+
+    for field in ("position_count", "positions"):
+        if differs(entry, field, raw.get(field)) or differs(telemetry, field, raw.get(field)):
+            failures.append("row_position_mismatch")
+    ledger = raw.get("ledger_fill_count")
+    if (differs(entry, "total_trades", served_trade_count(raw))
+            or differs(entry, "executed_trade_count", raw.get("executed_trade_count") if ledger is None else ledger)
+            or differs(telemetry, "executed_trade_count", raw.get("executed_trade_count"))
+            or differs(ctx, "ledger_fill_count", ledger)):
+        failures.append("ledger_fill_count_mismatch")
     return failures
 
 
@@ -343,24 +387,10 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         if conflict:
             failures.append("raw_pnl_currency_ledger_mismatch")
         metrics = (row.get("telemetry_summary") or {}).get("metrics") or {}
-        if "tenant_id" in row and row.get("tenant_id") != tenant:
-            failures.append("row_identity_mismatch")
-        if "persona_id" in row and str(row.get("persona_id") or "") != str(binding["persona_id"]):
-            failures.append("row_identity_mismatch")
-        expected_stage = binding.get("deployment_stage") or binding.get("deployment_mode")
-        if "deployment_stage" in row and row.get("deployment_stage") != expected_stage:
-            failures.append("row_stage_mismatch")
-        if "deployment_mode" in row and row.get("deployment_mode") != expected_stage:
-            failures.append("row_stage_mismatch")
-        if ("status" in row and binding.get("status") not in (None, "")
-                and str(row.get("status") or "").strip().lower() != str(binding.get("status") or "").strip().lower()):
-            failures.append("row_status_mismatch")
+        failures.extend(served_claim_failures(row, raw, tenant, key, binding))
         if row.get("persona_name") != directory[binding["persona_id"]].get("name"):
             failures.append("persona_name_mismatch")
-        if "ledger_fill_count" in ctx and not same(ctx["ledger_fill_count"], raw.get("ledger_fill_count")):
-            failures.append("ledger_fill_count_mismatch")
-        expected_trades = raw.get("ledger_fill_count", raw.get("total_trades"))
-        if not same(metrics.get("total_trades"), expected_trades):
+        if not same(metrics.get("total_trades"), served_trade_count(raw)):
             failures.append("ledger_fill_count_mismatch")
         for metric in ("pnl", "drawdown", "sharpe_ratio", "avg_slippage_bps"):
             value = raw.get(metric)
@@ -469,6 +499,10 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         if claims_current((row, ctx), raw, key[1], binding,
                           (stage, currency[key], pnl_definition(raw)) in carried):
             failures.append("row_stale_claimed_current")
+    for entry in pulse.get("rankings") or []:
+        key = (entry.get("runtime_id"), entry.get("runtime_binding_id"))
+        if key in raw_by_key:
+            failures.extend(served_claim_failures(entry, raw_by_key[key], tenant, key, expected[key]))
     wanted = pnl_groups(facts, include_members=True, include_runtime_counts=True)
     actual_groups = summary.get("pnl_groups") or []
     failures.extend(pnl_group_failures(actual_groups, wanted, facts))
@@ -508,7 +542,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
     for metric, coverage in (summary.get("metric_coverage") or {}).items():
         missing = []
         for key, raw in raw_by_key.items():
-            value = raw.get("ledger_fill_count", raw.get("total_trades")) if metric == "total_trades" else raw.get(metric)
+            value = served_trade_count(raw) if metric == "total_trades" else raw.get(metric)
             if metric == "fill_rate" and isinstance(raw.get("fill_rate_details"), dict):
                 details = raw["fill_rate_details"]
                 n, d = number(details.get("numerator")), number(details.get("denominator"))
@@ -554,6 +588,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 failures.append("ranked_identity_missing_from_pulse")
                 continue
             row = by_key.get(key) or {}
+            failures.extend(served_claim_failures(item, raw_by_key[key], tenant, key, expected[key]))
             metric = block.get("metric")
             value = ((row.get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
             if metric == "pnl":

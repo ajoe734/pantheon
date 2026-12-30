@@ -1654,3 +1654,25 @@ def test_browser_witness_keeps_book_with_agreeing_layer_claims(tmp_path, case, s
     _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
     group, = src["pnl_groups"]
     assert group["covered_persona_count"] == group["stale_runtime_count"] == 3
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("shape", ["absent", "null"])
+@pytest.mark.parametrize("counts,members", [({}, 3), ({"total_trades": 9}, 2), ({"total_trades": 0}, 2),
+                                             ({"metrics": {"total_trades": 9}}, 2)])
+def test_browser_witness_reads_total_trades_without_a_ledger_fill_count(tmp_path, shape, scalar, counts, members):
+    from acceptance.test_trading_pulse_operator import (
+        paused_three_row_world, publish_qinghe_scalar, omit_ledger_fill_count, _PAUSED_ROOT_ROWS,
+    )
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    if scalar:
+        publish_qinghe_scalar(raws)
+    omit_ledger_fill_count(raws, shape, **counts)
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    row = next(r for r in src["rows"] if r["runtime_id"] == _PAUSED_ROOT_ROWS[1][2])
+    assert row["ledger_fill_count"] == counts.get("total_trades", 8)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == members
