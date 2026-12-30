@@ -33,8 +33,11 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     PaperFleetReconciler,
     _RECEIPT_SIGNATURE_KEYS,
     _RETIRED_BINDING_STORE_RE,
+    _binding_state_filename,
     _canonicalize_leaf_path,
     _canonicalize_leaf_path_strict,
+    _collect_binding_identity_entries,
+    _collect_state_filename_entries,
     _deterministic_receipt_path,
     _discover_pending_receipt_candidates,
     _extract_optional_tenant_ids,
@@ -42,6 +45,7 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _is_accepted_receipt_filename,
     _is_finite_non_negative_number,
     _is_path_within,
+    _iter_scope_containers,
     _json_exact_equal,
     _path_parent_matches_root,
     _raw_dir_has_final_dot_component,
@@ -53,6 +57,8 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _validate_paper_scope_fields,
     _validate_reconciliation_receipt,
     _validate_refreshed_protection_binding,
+    _validate_strict_binding_id_value,
+    _validate_strict_state_filename_value,
     _validate_strict_tenant_id_value,
     _verify_applied_event_checker_sources,
     _verify_protection_source_file_identities,
@@ -426,13 +432,16 @@ def _validate_applied_events_file_counts(
     *,
     expected_count: Optional[int] = None,
 ) -> Optional[str]:
-    """Validate all supplied count fields at root and root.metadata."""
-    sources: List[tuple[Mapping[str, Any], str]] = [(raw, "--applied-events-file root")]
-    meta_obj = raw.get("metadata")
-    if isinstance(meta_obj, Mapping):
-        sources.append((meta_obj, "--applied-events-file root.metadata"))
+    """Validate all supplied count fields across root and nested scope containers."""
+    containers, container_err = _iter_scope_containers(
+        raw,
+        label="--applied-events-file root",
+        include_correlation=False,
+    )
+    if container_err is not None:
+        return container_err
     seen_counts: List[tuple[str, int]] = []
-    for mapping_obj, src_label in sources:
+    for mapping_obj, src_label, _is_corr in containers:
         for count_key in _APPLIED_FILE_COUNT_KEYS:
             if count_key in mapping_obj:
                 count_val = mapping_obj[count_key]
@@ -453,7 +462,7 @@ def _validate_applied_events_file_counts(
 def _extract_applied_events_file_root_tenants(
     raw: Mapping[str, Any],
 ) -> tuple[Optional[str], Optional[frozenset[str]], Optional[str]]:
-    """Extract and reconcile tenant_id, lookup_tenant_id, metadata tenant, and tenant lists."""
+    """Extract and reconcile tenant_id, lookup_tenant_id, nested scope tenants, and tenant lists."""
     root_tenant, tid_err = _extract_optional_tenant_ids(
         raw,
         label="--applied-events-file root",
@@ -461,29 +470,15 @@ def _extract_applied_events_file_root_tenants(
     )
     if tid_err is not None:
         return (None, None, tid_err)
-    meta_obj = raw.get("metadata")
-    if "metadata" in raw and meta_obj is not None:
-        if not isinstance(meta_obj, Mapping):
-            return (None, None, "--applied-events-file root 'metadata' must be a JSON object")
-        if "lookup_tenant_id" in meta_obj:
-            meta_lookup, meta_lookup_err = _validate_strict_tenant_id_value(
-                meta_obj["lookup_tenant_id"],
-                label="--applied-events-file root.metadata.lookup_tenant_id",
-            )
-            if meta_lookup_err is not None or meta_lookup is None:
-                return (None, None, meta_lookup_err or "invalid metadata.lookup_tenant_id")
-            if root_tenant is not None and meta_lookup != root_tenant:
-                return (
-                    None,
-                    None,
-                    f"--applied-events-file root.metadata.lookup_tenant_id {meta_lookup!r} conflicts with {root_tenant!r}",
-                )
-            root_tenant = meta_lookup
+    containers, container_err = _iter_scope_containers(
+        raw,
+        label="--applied-events-file root",
+        include_correlation=False,
+    )
+    if container_err is not None:
+        return (None, None, container_err)
     allowed_sets: List[frozenset[str]] = []
-    sources: List[tuple[Mapping[str, Any], str]] = [(raw, "--applied-events-file root")]
-    if isinstance(meta_obj, Mapping):
-        sources.append((meta_obj, "--applied-events-file root.metadata"))
-    for mapping_obj, src_label in sources:
+    for mapping_obj, src_label, _is_corr in containers:
         for tlist_key in ("tenants", "tenant_ids"):
             if tlist_key in mapping_obj:
                 tlist = mapping_obj[tlist_key]
@@ -513,68 +508,93 @@ def _extract_applied_events_file_root_tenants(
 
 def _extract_applied_events_file_root_binding(
     raw: Mapping[str, Any],
-) -> tuple[Optional[str], Optional[str]]:
-    """Extract and reconcile binding_id / runtime_binding_id from root and root.metadata."""
-    found: List[tuple[str, str]] = []
-    sources: List[tuple[Mapping[str, Any], str]] = [(raw, "--applied-events-file root")]
-    meta_obj = raw.get("metadata")
-    if isinstance(meta_obj, Mapping):
-        sources.append((meta_obj, "--applied-events-file root.metadata"))
-    for mapping_obj, src_label in sources:
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Extract and reconcile binding_id, runtime_binding_id, and state_filename across scope containers."""
+    containers, container_err = _iter_scope_containers(
+        raw,
+        label="--applied-events-file root",
+        include_correlation=True,
+    )
+    if container_err is not None:
+        return (None, None, container_err)
+    found_bids: List[tuple[str, str]] = []
+    found_sfs: List[tuple[str, str]] = []
+    for mapping_obj, src_label, _is_corr in containers:
         for bkey in ("binding_id", "runtime_binding_id"):
             if bkey in mapping_obj:
-                raw_bid = mapping_obj[bkey]
-                if not isinstance(raw_bid, str) or not raw_bid.strip() or raw_bid != raw_bid.strip():
-                    return (None, f"{src_label} has invalid {bkey}: {raw_bid!r}")
-                found.append((f"{src_label}.{bkey}", raw_bid))
-    distinct = {val for _path, val in found}
-    if len(distinct) > 1:
-        return (None, f"--applied-events-file root has conflicting binding identities: {found!r}")
-    return (next(iter(distinct)) if distinct else None, None)
+                bid_val, bid_err = _validate_strict_binding_id_value(
+                    mapping_obj[bkey],
+                    label=f"{src_label}.{bkey}",
+                )
+                if bid_err is not None or bid_val is None:
+                    return (None, None, bid_err or f"{src_label} has invalid {bkey}: {mapping_obj[bkey]!r}")
+                found_bids.append((f"{src_label}.{bkey}", bid_val))
+        if "state_filename" in mapping_obj:
+            sf_val, sf_err = _validate_strict_state_filename_value(
+                mapping_obj["state_filename"],
+                label=f"{src_label}.state_filename",
+            )
+            if sf_err is not None or sf_val is None:
+                return (
+                    None,
+                    None,
+                    sf_err or f"{src_label} has invalid state_filename: {mapping_obj['state_filename']!r}",
+                )
+            found_sfs.append((f"{src_label}.state_filename", sf_val))
+    distinct_bids = {val for _path, val in found_bids}
+    if len(distinct_bids) > 1:
+        return (None, None, f"--applied-events-file root has conflicting binding identities: {found_bids!r}")
+    distinct_sfs = {val for _path, val in found_sfs}
+    if len(distinct_sfs) > 1:
+        return (None, None, f"--applied-events-file root has conflicting state_filename values: {found_sfs!r}")
+    resolved_bid = next(iter(distinct_bids)) if distinct_bids else None
+    resolved_sf = next(iter(distinct_sfs)) if distinct_sfs else None
+    if resolved_bid is not None and resolved_sf is not None and _binding_state_filename(resolved_bid) != resolved_sf:
+        return (
+            None,
+            None,
+            f"--applied-events-file root state_filename {resolved_sf!r} conflicts with binding_id {resolved_bid!r}",
+        )
+    return (resolved_bid, resolved_sf, None)
 
 
 def validate_applied_events_file_root(raw: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
     """Reject failed, contradictory, paginated, non-paper, or malformed applied-events-file roots."""
-    health_err = _validate_applied_events_health_mapping(raw, label="--applied-events-file root")
-    if health_err is not None:
-        return (False, health_err)
-    if "complete" in raw:
-        if not isinstance(raw["complete"], bool):
-            return (False, "--applied-events-file 'complete' must be a boolean")
-        if raw["complete"] is False and (
-            raw.get("status") in ("complete", "completed")
-            or raw.get("state") in ("complete", "completed")
-            or raw.get("completed") is True
+    containers, container_err = _iter_scope_containers(
+        raw,
+        label="--applied-events-file root",
+        include_correlation=False,
+    )
+    if container_err is not None:
+        return (False, container_err)
+    complete_values: List[tuple[str, bool]] = []
+    any_completion_claimed = False
+    for cur, cur_label, _is_corr in containers:
+        health_err = _validate_applied_events_health_mapping(cur, label=cur_label)
+        if health_err is not None:
+            return (False, health_err)
+        if "complete" in cur:
+            if not isinstance(cur["complete"], bool):
+                return (False, f"{cur_label} 'complete' must be a boolean")
+            complete_values.append((cur_label, cur["complete"]))
+        if (
+            cur.get("status") in ("complete", "completed")
+            or cur.get("state") in ("complete", "completed")
+            or cur.get("completed") is True
         ):
-            return (False, "--applied-events-file root contradicts completion status with complete=false")
-    meta_obj = raw.get("metadata")
-    if "metadata" in raw and meta_obj is not None:
-        if not isinstance(meta_obj, Mapping):
-            return (False, "--applied-events-file root 'metadata' must be a JSON object")
-        meta_health_err = _validate_applied_events_health_mapping(
-            meta_obj,
-            label="--applied-events-file root.metadata",
+            any_completion_claimed = True
+    distinct_completes = {val for _lbl, val in complete_values}
+    if len(distinct_completes) > 1:
+        return (
+            False,
+            f"--applied-events-file root has conflicting 'complete' flags: {complete_values!r}",
         )
-        if meta_health_err is not None:
-            return (False, meta_health_err)
-        if "complete" in meta_obj:
-            if not isinstance(meta_obj["complete"], bool):
-                return (False, "--applied-events-file root.metadata 'complete' must be a boolean")
-            if "complete" in raw and meta_obj["complete"] != raw["complete"]:
-                return (
-                    False,
-                    "--applied-events-file root 'complete' conflicts with root.metadata 'complete'",
-                )
-            if meta_obj["complete"] is False and (
-                raw.get("status") in ("complete", "completed")
-                or raw.get("state") in ("complete", "completed")
-                or raw.get("completed") is True
-            ):
-                return (
-                    False,
-                    "--applied-events-file root contradicts completion status with root.metadata.complete=false",
-                )
-    _root_bid, bid_err = _extract_applied_events_file_root_binding(raw)
+    if False in distinct_completes and any_completion_claimed:
+        return (
+            False,
+            "--applied-events-file root contradicts completion status with complete=false",
+        )
+    _root_bid, _root_sf, bid_err = _extract_applied_events_file_root_binding(raw)
     if bid_err is not None:
         return (False, bid_err)
     _root_tid, _root_allowed, t_err = _extract_applied_events_file_root_tenants(raw)
@@ -609,6 +629,7 @@ def _build_file_applied_checker(
     file_tenant_id: Optional[str] = None
     file_allowed_tenants: Optional[frozenset[str]] = None
     file_binding_id: Optional[str] = None
+    file_state_filename: Optional[str] = None
     events_map: Dict[str, Mapping[str, Any]] = {}
 
     def _validate_and_register(eid: str, entry: Mapping[str, Any]) -> Optional[str]:
@@ -635,6 +656,36 @@ def _build_file_applied_checker(
                     f"--applied-events-file entry {eid!r} tenant_id {entry_tid!r} "
                     f"is not in file root allowed tenants {sorted(file_allowed_tenants)!r}"
                 )
+        for path_label, _key, raw_bid in _collect_binding_identity_entries(
+            entry,
+            source_label=f"--applied-events-file entry {eid!r}",
+        ):
+            bid_val, bid_err = _validate_strict_binding_id_value(raw_bid, label=path_label)
+            if bid_err is not None or bid_val is None:
+                return bid_err or f"{path_label} has invalid binding identity: {raw_bid!r}"
+            if file_binding_id is not None and bid_val != file_binding_id:
+                return (
+                    f"{path_label} {bid_val!r} conflicts with file root binding_id {file_binding_id!r}"
+                )
+            if file_state_filename is not None and _binding_state_filename(bid_val) != file_state_filename:
+                return (
+                    f"{path_label} {bid_val!r} conflicts with file root state_filename {file_state_filename!r}"
+                )
+        for path_label, _key, raw_sf in _collect_state_filename_entries(
+            entry,
+            source_label=f"--applied-events-file entry {eid!r}",
+        ):
+            sf_val, sf_err = _validate_strict_state_filename_value(raw_sf, label=path_label)
+            if sf_err is not None or sf_val is None:
+                return sf_err or f"{path_label} has invalid state_filename: {raw_sf!r}"
+            if file_state_filename is not None and sf_val != file_state_filename:
+                return (
+                    f"{path_label} {sf_val!r} conflicts with file root state_filename {file_state_filename!r}"
+                )
+            if file_binding_id is not None and sf_val != _binding_state_filename(file_binding_id):
+                return (
+                    f"{path_label} {sf_val!r} conflicts with file root binding_id {file_binding_id!r}"
+                )
         if "payload_sha256" in entry:
             psha = entry["payload_sha256"]
             if not isinstance(psha, str) or not psha.strip():
@@ -659,7 +710,7 @@ def _build_file_applied_checker(
             return (None, root_err or "--applied-events-file root failed validation")
         if "complete" in raw:
             complete = raw["complete"]
-        file_binding_id, bid_err = _extract_applied_events_file_root_binding(raw)
+        file_binding_id, file_state_filename, bid_err = _extract_applied_events_file_root_binding(raw)
         if bid_err is not None:
             return (None, bid_err)
         file_tenant_id, file_allowed_tenants, t_err = _extract_applied_events_file_root_tenants(raw)
@@ -731,6 +782,21 @@ def _build_file_applied_checker(
                 "status": "error",
                 "reason": f"pending event tenant_id invalid: {tid_err}",
             }
+        wrap_tenant, wrap_tid_err = _extract_optional_tenant_ids(
+            record,
+            label="pending event",
+            include_lookup=True,
+        )
+        if wrap_tid_err is not None:
+            return {
+                "status": "error",
+                "reason": f"pending event wrapper tenant_id invalid: {wrap_tid_err}",
+            }
+        if wrap_tenant is not None and wrap_tenant != record_tenant:
+            return {
+                "status": "error",
+                "reason": f"pending event wrapper tenant_id {wrap_tenant!r} does not match payload tenant_id {record_tenant!r}",
+            }
         if tenant_id is not None and tenant_id != record_tenant:
             return {
                 "status": "error",
@@ -779,6 +845,8 @@ def _build_file_applied_checker(
                 out["lookup_tenant_id"] = explicit_proof_tenant
             if file_binding_id is not None:
                 out["binding_id"] = file_binding_id
+            if file_state_filename is not None:
+                out["state_filename"] = file_state_filename
             if "payload_sha256" in entry and "payload_sha256" not in payload_keys:
                 out["payload_sha256"] = entry["payload_sha256"]
             return out
@@ -790,6 +858,8 @@ def _build_file_applied_checker(
                 nf_out["lookup_tenant_id"] = explicit_proof_tenant
             if file_binding_id is not None:
                 nf_out["binding_id"] = file_binding_id
+            if file_state_filename is not None:
+                nf_out["state_filename"] = file_state_filename
             return nf_out
         return {
             "status": "error",
@@ -835,6 +905,24 @@ def _build_http_applied_checker(
             return {
                 "status": "error",
                 "reason": f"pending event tenant_id invalid: {tid_err}",
+            }
+        wrap_tenant, wrap_tid_err = _extract_optional_tenant_ids(
+            record,
+            label="pending event",
+            include_lookup=True,
+        )
+        if wrap_tid_err is not None:
+            return {
+                "status": "error",
+                "reason": f"pending event wrapper tenant_id invalid: {wrap_tid_err}",
+            }
+        if wrap_tenant is not None and wrap_tenant != record_tenant:
+            return {
+                "status": "error",
+                "reason": (
+                    f"pending event wrapper tenant_id {wrap_tenant!r} does not match "
+                    f"payload tenant_id {record_tenant!r}"
+                ),
             }
         if tenant_id is not None and tenant_id != record_tenant:
             return {

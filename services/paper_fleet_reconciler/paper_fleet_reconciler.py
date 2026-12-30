@@ -4049,50 +4049,128 @@ def _validate_strict_binding_id_value(
     return (value, None)
 
 
+_MAX_SCOPE_CONTAINER_DEPTH = 4
+
+
+def _iter_scope_containers(
+    obj: Mapping[str, Any],
+    *,
+    label: str,
+    include_correlation: bool = False,
+) -> tuple[List[tuple[Mapping[str, Any], str, bool]], Optional[str]]:
+    """Collect ``obj`` plus nested ``metadata``/``policy_envelope`` (and optional ``correlation_envelope``) containers."""
+    containers: List[tuple[Mapping[str, Any], str, bool]] = []
+    queue: List[tuple[Mapping[str, Any], str, int]] = [(obj, label, 0)]
+    seen_ids: Set[int] = {id(obj)}
+    q_idx = 0
+    while q_idx < len(queue):
+        cur, cur_label, depth = queue[q_idx]
+        q_idx += 1
+        containers.append((cur, cur_label, False))
+        if include_correlation and "correlation_envelope" in cur and cur["correlation_envelope"] is not None:
+            env = cur["correlation_envelope"]
+            if not isinstance(env, Mapping):
+                return ([], f"{cur_label}.correlation_envelope must be a JSON object")
+            containers.append((env, f"{cur_label}.correlation_envelope", True))
+        for sub_key in ("metadata", "policy_envelope"):
+            if sub_key in cur and cur[sub_key] is not None:
+                sub = cur[sub_key]
+                if not isinstance(sub, Mapping):
+                    return ([], f"{cur_label}.{sub_key} must be a JSON object")
+                if depth >= _MAX_SCOPE_CONTAINER_DEPTH:
+                    return (
+                        [],
+                        f"{cur_label}.{sub_key} exceeds maximum metadata/policy_envelope nesting depth",
+                    )
+                sub_id = id(sub)
+                if sub_id in seen_ids:
+                    return ([], f"{cur_label}.{sub_key} contains cyclic reference")
+                seen_ids.add(sub_id)
+                queue.append((sub, f"{cur_label}.{sub_key}", depth + 1))
+    return (containers, None)
+
+
+def _validate_strict_state_filename_value(
+    value: Any,
+    *,
+    label: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate that a ``state_filename`` identifier is a safe, non-empty, already-trimmed basename."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or value != value.strip()
+        or "\x00" in value
+        or value in (".", "..")
+        or os.sep in value
+        or (os.altsep and os.altsep in value)
+    ):
+        return (None, f"{label} must be a valid non-empty trimmed state_filename, got {value!r}")
+    return (value, None)
+
+
+def _collect_state_filename_entries(
+    obj: Any,
+    *,
+    source_label: str,
+    skip_top_key: Optional[str] = None,
+) -> List[tuple[str, str, Any]]:
+    found: List[tuple[str, str, Any]] = []
+    stack: List[tuple[str, Any, bool]] = [(source_label, obj, True)]
+    while stack:
+        path_label, node, is_root = stack.pop()
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if is_root and skip_top_key is not None and key == skip_top_key:
+                    continue
+                if key == "state_filename":
+                    found.append((f"{path_label}.state_filename", "state_filename", value))
+                elif isinstance(value, (Mapping, list, tuple)):
+                    stack.append((f"{path_label}.{key}", value, False))
+        elif isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((f"{path_label}[{idx}]", item, False))
+    return found
+
+
 def _validate_optional_binding_aliases(
     entry: Mapping[str, Any],
     *,
     expected_binding_id: str,
     field_label: str,
+    allow_null_values: bool = True,
 ) -> Optional[str]:
     """Require exact agreement for optional state_filename and nested binding aliases."""
+    containers, container_err = _iter_scope_containers(
+        entry,
+        label=field_label,
+        include_correlation=False,
+    )
+    if container_err is not None:
+        return container_err
     expected_sf = _binding_state_filename(expected_binding_id)
-    if "state_filename" in entry and entry["state_filename"] is not None:
-        raw_sf = entry["state_filename"]
-        if (
-            not isinstance(raw_sf, str)
-            or not raw_sf.strip()
-            or raw_sf != raw_sf.strip()
-            or raw_sf != expected_sf
-        ):
-            return (
-                f"{field_label} entry has invalid or conflicting state_filename: {raw_sf!r}"
-            )
-    for container_name in ("metadata", "policy_envelope"):
-        sub = entry.get(container_name)
-        if not isinstance(sub, Mapping):
-            continue
+    for sub, sub_label, _is_corr in containers:
         for key in ("binding_id", "runtime_binding_id"):
-            if key in sub and sub[key] is not None:
+            if key in sub and not (allow_null_values and sub[key] is None):
                 val, err = _validate_strict_binding_id_value(
                     sub[key],
-                    label=f"{field_label}.{container_name}.{key}",
+                    label=f"{sub_label}.{key}",
                 )
                 if err is not None or val != expected_binding_id:
                     return (
                         err
-                        or f"{field_label}.{container_name}.{key} {val!r} conflicts with {expected_binding_id!r}"
+                        or f"{sub_label}.{key} {val!r} conflicts with {expected_binding_id!r}"
                     )
-        if "state_filename" in sub and sub["state_filename"] is not None:
-            raw_sf = sub["state_filename"]
-            if (
-                not isinstance(raw_sf, str)
-                or not raw_sf.strip()
-                or raw_sf != raw_sf.strip()
-                or raw_sf != expected_sf
-            ):
+        if "state_filename" in sub and not (allow_null_values and sub["state_filename"] is None):
+            sf_val, sf_err = _validate_strict_state_filename_value(
+                sub["state_filename"],
+                label=f"{sub_label}.state_filename",
+            )
+            if sf_err is not None or sf_val != expected_sf:
                 return (
-                    f"{field_label}.{container_name}.state_filename has invalid or conflicting value: {raw_sf!r}"
+                    sf_err
+                    or f"{sub_label}.state_filename {sf_val!r} conflicts with {expected_sf!r}"
                 )
     return None
 
@@ -4211,6 +4289,20 @@ def _validate_outbox_payload_binding_identities(
                 f"{path_label}: {value!r} does not match target binding "
                 f"{expected_binding_id or state_filename!r}"
             )
+    for path_label, _key, value in _collect_state_filename_entries(
+        outbox_payload,
+        source_label=source_label,
+    ):
+        sf_val, sf_err = _validate_strict_state_filename_value(value, label=path_label)
+        if sf_err is not None or sf_val is None:
+            mismatches.append(sf_err or f"{path_label}: invalid state_filename {value!r}")
+        elif sf_val != state_filename or (
+            expected_binding_id is not None and sf_val != _binding_state_filename(expected_binding_id)
+        ):
+            mismatches.append(
+                f"{path_label}: {sf_val!r} does not match target state_filename "
+                f"{state_filename!r}"
+            )
     return mismatches
 
 
@@ -4228,43 +4320,29 @@ def _validate_paper_scope_fields(
     *,
     label: str,
     check_reconciler: bool = False,
-    _check_metadata: bool = True,
 ) -> Optional[str]:
     """Reject explicit non-paper scope fields on desired/fleet/proof/outbox objects."""
-    if "fleet_stages" in obj:
-        stages = obj["fleet_stages"]
-        if (
-            not isinstance(stages, list)
-            or not stages
-            or any(not isinstance(s, str) or s != "paper" for s in stages)
-        ):
-            return f"{label}.fleet_stages must be a non-empty list containing only 'paper': {stages!r}"
-    for key in _PAPER_SCOPE_SCALAR_KEYS:
-        if key in obj and obj[key] != "paper":
-            return f"{label}.{key} must be 'paper', got {obj[key]!r}"
-    policy_env = obj.get("policy_envelope")
-    if isinstance(policy_env, Mapping):
-        pe_err = _validate_paper_scope_fields(
-            policy_env,
-            label=f"{label}.policy_envelope",
-            check_reconciler=False,
-            _check_metadata=False,
-        )
-        if pe_err is not None:
-            return pe_err
-    if _check_metadata:
-        meta = obj.get("metadata")
-        if isinstance(meta, Mapping):
-            meta_err = _validate_paper_scope_fields(
-                meta,
-                label=f"{label}.metadata",
-                check_reconciler=check_reconciler,
-                _check_metadata=False,
-            )
-            if meta_err is not None:
-                return meta_err
-    if check_reconciler and "reconciler" in obj and obj["reconciler"] != "paper_fleet_reconciler":
-        return f"{label}.reconciler must be 'paper_fleet_reconciler', got {obj['reconciler']!r}"
+    containers, container_err = _iter_scope_containers(
+        obj,
+        label=label,
+        include_correlation=True,
+    )
+    if container_err is not None:
+        return container_err
+    for cur, cur_label, is_corr in containers:
+        if "fleet_stages" in cur:
+            stages = cur["fleet_stages"]
+            if (
+                not isinstance(stages, list)
+                or not stages
+                or any(not isinstance(s, str) or s != "paper" for s in stages)
+            ):
+                return f"{cur_label}.fleet_stages must be a non-empty list containing only 'paper': {stages!r}"
+        for key in _PAPER_SCOPE_SCALAR_KEYS:
+            if key in cur and cur[key] != "paper":
+                return f"{cur_label}.{key} must be 'paper', got {cur[key]!r}"
+        if check_reconciler and not is_corr and "reconciler" in cur and cur["reconciler"] != "paper_fleet_reconciler":
+            return f"{cur_label}.reconciler must be 'paper_fleet_reconciler', got {cur['reconciler']!r}"
     return None
 
 
@@ -4339,31 +4417,32 @@ def _extract_optional_tenant_ids(
     *,
     label: str,
     include_lookup: bool = True,
+    allow_null_top_tenant: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Validate and reconcile any tenant identifiers present on a mapping."""
+    """Validate and reconcile any tenant identifiers present on a mapping and nested scope containers."""
+    containers, container_err = _iter_scope_containers(
+        obj,
+        label=label,
+        include_correlation=True,
+    )
+    if container_err is not None:
+        return (None, container_err)
     found: List[tuple[str, str]] = []
-    keys = ("tenant_id", "lookup_tenant_id") if include_lookup else ("tenant_id",)
-    for key in keys:
-        if key in obj:
-            val, err = _validate_strict_tenant_id_value(obj[key], label=f"{label}.{key}")
-            if err is not None or val is None:
-                return (None, err or f"invalid {label}.{key}")
-            found.append((f"{label}.{key}", val))
-    meta = obj.get("metadata")
-    if isinstance(meta, Mapping) and "tenant_id" in meta:
-        val, err = _validate_strict_tenant_id_value(meta["tenant_id"], label=f"{label}.metadata.tenant_id")
-        if err is not None or val is None:
-            return (None, err or f"invalid {label}.metadata.tenant_id")
-        found.append((f"{label}.metadata.tenant_id", val))
-    env = obj.get("correlation_envelope")
-    if isinstance(env, Mapping) and "tenant_id" in env:
-        val, err = _validate_strict_tenant_id_value(
-            env["tenant_id"],
-            label=f"{label}.correlation_envelope.tenant_id",
+    for cur, cur_label, is_corr in containers:
+        cur_keys = (
+            ("tenant_id",)
+            if is_corr
+            else (("tenant_id", "lookup_tenant_id") if include_lookup else ("tenant_id",))
         )
-        if err is not None or val is None:
-            return (None, err or f"invalid {label}.correlation_envelope.tenant_id")
-        found.append((f"{label}.correlation_envelope.tenant_id", val))
+        for key in cur_keys:
+            if key not in cur:
+                continue
+            if allow_null_top_tenant and cur is obj and key == "tenant_id" and cur[key] is None:
+                continue
+            val, err = _validate_strict_tenant_id_value(cur[key], label=f"{cur_label}.{key}")
+            if err is not None or val is None:
+                return (None, err or f"invalid {cur_label}.{key}")
+            found.append((f"{cur_label}.{key}", val))
     distinct = {val for _path, val in found}
     if len(distinct) > 1:
         return (None, f"{label} has conflicting tenant_id values: {found!r}")
@@ -4372,78 +4451,31 @@ def _extract_optional_tenant_ids(
 
 def _extract_receipt_tenant_id(receipt: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
     """Validate and reconcile tenant_id values across receipt and binding_protection metadata."""
-    found: List[tuple[str, str]] = []
-
-    def _collect_from(obj: Mapping[str, Any], *, label: str, allow_null_top_tenant: bool) -> Optional[str]:
-        if "tenant_id" in obj and not (allow_null_top_tenant and obj["tenant_id"] is None):
-            val, err = _validate_strict_tenant_id_value(obj["tenant_id"], label=f"{label}.tenant_id")
-            if err is not None or val is None:
-                return err or f"invalid {label}.tenant_id"
-            found.append((f"{label}.tenant_id", val))
-        if "lookup_tenant_id" in obj:
-            val, err = _validate_strict_tenant_id_value(
-                obj["lookup_tenant_id"],
-                label=f"{label}.lookup_tenant_id",
-            )
-            if err is not None or val is None:
-                return err or f"invalid {label}.lookup_tenant_id"
-            found.append((f"{label}.lookup_tenant_id", val))
-        meta = obj.get("metadata")
-        if isinstance(meta, Mapping):
-            for key in ("tenant_id", "lookup_tenant_id"):
-                if key in meta:
-                    val, err = _validate_strict_tenant_id_value(
-                        meta[key],
-                        label=f"{label}.metadata.{key}",
-                    )
-                    if err is not None or val is None:
-                        return err or f"invalid {label}.metadata.{key}"
-                    found.append((f"{label}.metadata.{key}", val))
-        pe = obj.get("policy_envelope")
-        if isinstance(pe, Mapping):
-            for key in ("tenant_id", "lookup_tenant_id"):
-                if key in pe:
-                    val, err = _validate_strict_tenant_id_value(
-                        pe[key],
-                        label=f"{label}.policy_envelope.{key}",
-                    )
-                    if err is not None or val is None:
-                        return err or f"invalid {label}.policy_envelope.{key}"
-                    found.append((f"{label}.policy_envelope.{key}", val))
-            pe_meta = pe.get("metadata")
-            if isinstance(pe_meta, Mapping):
-                for key in ("tenant_id", "lookup_tenant_id"):
-                    if key in pe_meta:
-                        val, err = _validate_strict_tenant_id_value(
-                            pe_meta[key],
-                            label=f"{label}.policy_envelope.metadata.{key}",
-                        )
-                        if err is not None or val is None:
-                            return err or f"invalid {label}.policy_envelope.metadata.{key}"
-                        found.append((f"{label}.policy_envelope.metadata.{key}", val))
-        env = obj.get("correlation_envelope")
-        if isinstance(env, Mapping) and "tenant_id" in env:
-            val, err = _validate_strict_tenant_id_value(
-                env["tenant_id"],
-                label=f"{label}.correlation_envelope.tenant_id",
-            )
-            if err is not None or val is None:
-                return err or f"invalid {label}.correlation_envelope.tenant_id"
-            found.append((f"{label}.correlation_envelope.tenant_id", val))
-        return None
-
-    rec_err = _collect_from(receipt, label="receipt", allow_null_top_tenant=True)
+    rec_tid, rec_err = _extract_optional_tenant_ids(
+        receipt,
+        label="receipt",
+        include_lookup=True,
+        allow_null_top_tenant=True,
+    )
     if rec_err is not None:
         return (None, rec_err)
     bp = receipt.get("binding_protection")
+    bp_tid: Optional[str] = None
     if isinstance(bp, Mapping):
-        bp_err = _collect_from(bp, label="receipt.binding_protection", allow_null_top_tenant=True)
+        bp_tid, bp_err = _extract_optional_tenant_ids(
+            bp,
+            label="receipt.binding_protection",
+            include_lookup=True,
+            allow_null_top_tenant=True,
+        )
         if bp_err is not None:
             return (None, bp_err)
-    distinct = {val for _path, val in found}
-    if len(distinct) > 1:
-        return (None, f"receipt has conflicting tenant_id values: {found!r}")
-    return (next(iter(distinct)) if distinct else None, None)
+    if rec_tid is not None and bp_tid is not None and rec_tid != bp_tid:
+        return (
+            None,
+            f"receipt has conflicting tenant_id values: receipt={rec_tid!r}, binding_protection={bp_tid!r}",
+        )
+    return (rec_tid if rec_tid is not None else bp_tid, None)
 
 
 def extract_strict_event_tenant_id(payload: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
@@ -4531,12 +4563,25 @@ def _validate_outbox_payload_tenants(
         for idx, rec in enumerate(pending):
             if not isinstance(rec, Mapping):
                 continue
+            wrap_tid, wrap_err = _extract_optional_tenant_ids(
+                rec,
+                label=f"{source_label}.pending[{idx}]",
+                include_lookup=True,
+            )
+            if wrap_err is not None:
+                mismatches.append(wrap_err)
+                continue
             payload = rec.get("payload")
             if not isinstance(payload, Mapping):
                 continue
             rec_tid, rec_err = extract_strict_event_tenant_id(payload)
             if rec_err is not None or rec_tid is None:
                 mismatches.append(f"{source_label}.pending[{idx}]: {rec_err or 'invalid tenant_id'}")
+                continue
+            if wrap_tid is not None and wrap_tid != rec_tid:
+                mismatches.append(
+                    f"{source_label}.pending[{idx}] wrapper tenant_id {wrap_tid!r} conflicts with payload tenant_id {rec_tid!r}"
+                )
                 continue
             distinct_tenants.add(rec_tid)
             if expected_tenant_id is not None and rec_tid != expected_tenant_id:
@@ -4616,114 +4661,94 @@ def _validate_protection_evidence_health(
     require_retired_flags: bool = False,
     allow_null_last_error: bool = False,
     allowed_root_retired_statuses: Optional[frozenset[str]] = None,
-    _check_metadata: bool = True,
 ) -> Optional[str]:
     """Reject explicit failure, incomplete, truncated, or contradictory protection evidence."""
-    for bad_key in ("error", "errors", "failure", "failures", "not_found"):
-        if bad_key in obj:
-            return f"{label} contains {bad_key!r} field: {obj[bad_key]!r}"
-    if "last_error" in obj and not (allow_null_last_error and obj["last_error"] is None):
-        return f"{label} contains non-null last_error: {obj['last_error']!r}"
-    for neg_key in _PROTECTION_NEGATIVE_BOOL_KEYS:
-        if neg_key in obj and obj[neg_key] is not False:
-            return f"{label} has non-false {neg_key!r}: {obj[neg_key]!r}"
-    for pos_key in _PROTECTION_POSITIVE_BOOL_KEYS:
-        if pos_key in obj and obj[pos_key] is not True:
-            return f"{label} has non-true {pos_key!r}: {obj[pos_key]!r}"
-    for cursor_key in ("next_cursor", "next_page_token"):
-        if cursor_key in obj and obj[cursor_key] not in (None, ""):
-            return f"{label} is incomplete (non-empty {cursor_key!r}: {obj[cursor_key]!r})"
-    for trunc_key in ("truncated_count", "omitted_count", "dropped_count"):
-        if trunc_key in obj:
-            val = obj[trunc_key]
-            if type(val) is not int or val != 0:
-                return f"{label} has non-zero or invalid {trunc_key!r}: {val!r}"
-    if check_root_status:
-        for status_key in ("status", "health", "state"):
-            if status_key in obj:
-                raw_status = obj[status_key]
-                if not isinstance(raw_status, str) or raw_status not in _PROTECTION_POSITIVE_STATUSES:
-                    return f"{label} has non-positive {status_key!r}: {raw_status!r}"
-    if require_retired_flags:
-        for retired_key in ("retired", "is_retired"):
-            if retired_key in obj and obj[retired_key] is not True:
-                return f"{label} has non-true {retired_key!r}: {obj[retired_key]!r}"
-        for active_key in (
-            "active",
-            "is_active",
-            "paused",
-            "is_paused",
-            "running",
-            "is_running",
-            "live",
-            "is_live",
-            "draining",
-            "is_draining",
-            "pending_pause",
-            "fleet_eligible",
-        ):
-            if active_key in obj and obj[active_key] is not False:
-                return f"{label} has contradictory {active_key!r}: {obj[active_key]!r}"
-        for state_key in (
-            "status",
-            "state",
-            "binding_state",
-            "binding_status",
-            "lifecycle_state",
-            "lifecycle_status",
-        ):
-            if state_key in obj:
-                if state_key == "status" and allowed_root_retired_statuses is not None:
-                    if (
-                        not isinstance(obj[state_key], str)
-                        or obj[state_key] not in allowed_root_retired_statuses
-                    ):
+    containers, container_err = _iter_scope_containers(
+        obj,
+        label=label,
+        include_correlation=False,
+    )
+    if container_err is not None:
+        return container_err
+    for idx, (cur, cur_label, _is_corr) in enumerate(containers):
+        is_root = idx == 0
+        for bad_key in ("error", "errors", "failure", "failures", "not_found"):
+            if bad_key in cur:
+                return f"{cur_label} contains {bad_key!r} field: {cur[bad_key]!r}"
+        if "last_error" in cur and not (allow_null_last_error and cur["last_error"] is None):
+            return f"{cur_label} contains non-null last_error: {cur['last_error']!r}"
+        for neg_key in _PROTECTION_NEGATIVE_BOOL_KEYS:
+            if neg_key in cur and cur[neg_key] is not False:
+                return f"{cur_label} has non-false {neg_key!r}: {cur[neg_key]!r}"
+        for pos_key in _PROTECTION_POSITIVE_BOOL_KEYS:
+            if pos_key in cur and cur[pos_key] is not True:
+                return f"{cur_label} has non-true {pos_key!r}: {cur[pos_key]!r}"
+        for cursor_key in ("next_cursor", "next_page_token"):
+            if cursor_key in cur and cur[cursor_key] not in (None, ""):
+                return f"{cur_label} is incomplete (non-empty {cursor_key!r}: {cur[cursor_key]!r})"
+        for trunc_key in ("truncated_count", "omitted_count", "dropped_count"):
+            if trunc_key in cur:
+                val = cur[trunc_key]
+                if type(val) is not int or val != 0:
+                    return f"{cur_label} has non-zero or invalid {trunc_key!r}: {val!r}"
+        if check_root_status and not require_retired_flags:
+            for status_key in ("status", "health", "state"):
+                if status_key in cur:
+                    raw_status = cur[status_key]
+                    if not isinstance(raw_status, str) or raw_status not in _PROTECTION_POSITIVE_STATUSES:
+                        return f"{cur_label} has non-positive {status_key!r}: {raw_status!r}"
+        if require_retired_flags:
+            for retired_key in ("retired", "is_retired"):
+                if retired_key in cur and cur[retired_key] is not True:
+                    return f"{cur_label} has non-true {retired_key!r}: {cur[retired_key]!r}"
+            for active_key in (
+                "active",
+                "is_active",
+                "paused",
+                "is_paused",
+                "running",
+                "is_running",
+                "live",
+                "is_live",
+                "draining",
+                "is_draining",
+                "pending_pause",
+                "fleet_eligible",
+            ):
+                if active_key in cur and cur[active_key] is not False:
+                    return f"{cur_label} has contradictory {active_key!r}: {cur[active_key]!r}"
+            for state_key in (
+                "status",
+                "state",
+                "binding_state",
+                "binding_status",
+                "lifecycle_state",
+                "lifecycle_status",
+            ):
+                if state_key in cur:
+                    if is_root and state_key == "status" and allowed_root_retired_statuses is not None:
+                        if (
+                            not isinstance(cur[state_key], str)
+                            or cur[state_key] not in allowed_root_retired_statuses
+                        ):
+                            return (
+                                f"{cur_label} has contradictory {state_key!r} for retired binding: "
+                                f"{cur[state_key]!r}"
+                            )
+                    elif cur[state_key] != "retired":
                         return (
-                            f"{label} has contradictory {state_key!r} for retired binding: "
-                            f"{obj[state_key]!r}"
+                            f"{cur_label} has contradictory {state_key!r} for retired binding: "
+                            f"{cur[state_key]!r}"
                         )
-                elif obj[state_key] != "retired":
-                    return (
-                        f"{label} has contradictory {state_key!r} for retired binding: "
-                        f"{obj[state_key]!r}"
-                    )
-        if "health" in obj:
-            raw_health = obj["health"]
-            if not isinstance(raw_health, str) or raw_health not in _PROTECTION_POSITIVE_STATUSES:
-                return f"{label} has non-positive 'health': {raw_health!r}"
-        if "exclusion_reason" in obj and obj["exclusion_reason"] != "terminal_status":
-            return (
-                f"{label} has contradictory exclusion_reason for retired binding: "
-                f"{obj['exclusion_reason']!r}"
-            )
-        if "policy_envelope" in obj and obj["policy_envelope"] is not None:
-            pe = obj["policy_envelope"]
-            if not isinstance(pe, Mapping):
-                return f"{label}.policy_envelope must be a JSON object"
-            pe_err = _validate_protection_evidence_health(
-                pe,
-                label=f"{label}.policy_envelope",
-                check_root_status=False,
-                require_retired_flags=True,
-                allow_null_last_error=False,
-                _check_metadata=True,
-            )
-            if pe_err is not None:
-                return pe_err
-    if _check_metadata and "metadata" in obj and obj["metadata"] is not None:
-        meta = obj["metadata"]
-        if not isinstance(meta, Mapping):
-            return f"{label}.metadata must be a JSON object"
-        meta_err = _validate_protection_evidence_health(
-            meta,
-            label=f"{label}.metadata",
-            check_root_status=check_root_status,
-            require_retired_flags=require_retired_flags,
-            allow_null_last_error=allow_null_last_error,
-            _check_metadata=False,
-        )
-        if meta_err is not None:
-            return meta_err
+            if "health" in cur:
+                raw_health = cur["health"]
+                if not isinstance(raw_health, str) or raw_health not in _PROTECTION_POSITIVE_STATUSES:
+                    return f"{cur_label} has non-positive 'health': {raw_health!r}"
+            if "exclusion_reason" in cur and cur["exclusion_reason"] != "terminal_status":
+                return (
+                    f"{cur_label} has contradictory exclusion_reason for retired binding: "
+                    f"{cur['exclusion_reason']!r}"
+                )
     return None
 
 
@@ -4742,11 +4767,15 @@ def _validate_stopped_worker_evidence(
     )
     if health_err is not None:
         return health_err
-    sources: List[tuple[Mapping[str, Any], str, bool]] = [(worker, label, False)]
-    meta = worker.get("metadata")
-    if isinstance(meta, Mapping):
-        sources.append((meta, f"{label}.metadata", True))
-    for src_obj, src_label, is_meta in sources:
+    containers, container_err = _iter_scope_containers(
+        worker,
+        label=label,
+        include_correlation=False,
+    )
+    if container_err is not None:
+        return container_err
+    for idx, (src_obj, src_label, _is_corr) in enumerate(containers):
+        is_meta = idx > 0
         for stopped_key in ("stopped", "is_stopped"):
             if stopped_key in src_obj and src_obj[stopped_key] is not True:
                 return f"{src_label} has non-true {stopped_key!r}: {src_obj[stopped_key]!r}"
@@ -4917,9 +4946,18 @@ def classify_outbox_binding_protection(
         base_result["status"] = "malformed_desired_state"
         base_result["reason"] = desired_health_err
         return base_result
-    desired_sources: List[tuple[Mapping[str, Any], str]] = [(desired_state, "desired_state")]
-    if isinstance(desired_state.get("metadata"), Mapping):
-        desired_sources.append((desired_state["metadata"], "desired_state.metadata"))
+    desired_containers, desired_container_err = _iter_scope_containers(
+        desired_state,
+        label="desired_state",
+        include_correlation=False,
+    )
+    if desired_container_err is not None:
+        base_result["status"] = "malformed_desired_state"
+        base_result["reason"] = desired_container_err
+        return base_result
+    desired_sources: List[tuple[Mapping[str, Any], str]] = [
+        (c, lbl) for c, lbl, _is_corr in desired_containers
+    ]
     for d_obj, d_label in desired_sources:
         for count_key in ("active_count", "binding_count", "bindings_count"):
             if count_key in d_obj:
@@ -4992,9 +5030,18 @@ def classify_outbox_binding_protection(
         base_result["status"] = "malformed_fleet_state"
         base_result["reason"] = fleet_health_err
         return base_result
-    fleet_sources: List[tuple[Mapping[str, Any], str]] = [(fleet_state, "fleet_state")]
-    if isinstance(fleet_state.get("metadata"), Mapping):
-        fleet_sources.append((fleet_state["metadata"], "fleet_state.metadata"))
+    fleet_containers, fleet_container_err = _iter_scope_containers(
+        fleet_state,
+        label="fleet_state",
+        include_correlation=False,
+    )
+    if fleet_container_err is not None:
+        base_result["status"] = "malformed_fleet_state"
+        base_result["reason"] = fleet_container_err
+        return base_result
+    fleet_sources: List[tuple[Mapping[str, Any], str]] = [
+        (c, lbl) for c, lbl, _is_corr in fleet_containers
+    ]
     for f_obj, f_label in fleet_sources:
         if "cycle_count" in f_obj:
             cycle_val = f_obj["cycle_count"]
@@ -5216,24 +5263,34 @@ def classify_outbox_binding_protection(
                                 s_bid,
                                 f"fleet_state.monitoring_sessions[{s_bid}] has contradictory active status {norm_status!r}",
                             )
-                        elif isinstance(session.get("metadata"), Mapping):
-                            s_meta = session["metadata"]
-                            for m_active_key in ("active", "is_active", "running", "is_running"):
-                                if s_meta.get(m_active_key) is True:
-                                    matched_session_contra_err = (
-                                        s_bid,
-                                        f"fleet_state.monitoring_sessions[{s_bid}].metadata has contradictory {m_active_key}=true",
-                                    )
-                                    break
-                            if (
-                                matched_session_contra_err is None
-                                and isinstance(s_meta.get("status"), str)
-                                and s_meta["status"].strip().lower() in _ACTIVE_MONITORING_SESSION_STATUSES
-                            ):
-                                matched_session_contra_err = (
-                                    s_bid,
-                                    f"fleet_state.monitoring_sessions[{s_bid}].metadata has contradictory active status {s_meta['status']!r}",
-                                )
+                        else:
+                            s_containers, s_container_err = _iter_scope_containers(
+                                session,
+                                label=f"fleet_state.monitoring_sessions[{s_bid}]",
+                                include_correlation=False,
+                            )
+                            if s_container_err is not None:
+                                matched_session_contra_err = (s_bid, s_container_err)
+                            else:
+                                for s_meta, s_meta_label, _is_corr in s_containers[1:]:
+                                    for m_active_key in ("active", "is_active", "running", "is_running"):
+                                        if s_meta.get(m_active_key) is True:
+                                            matched_session_contra_err = (
+                                                s_bid,
+                                                f"{s_meta_label} has contradictory {m_active_key}=true",
+                                            )
+                                            break
+                                    if matched_session_contra_err is not None:
+                                        break
+                                    if (
+                                        isinstance(s_meta.get("status"), str)
+                                        and s_meta["status"].strip().lower() in _ACTIVE_MONITORING_SESSION_STATUSES
+                                    ):
+                                        matched_session_contra_err = (
+                                            s_bid,
+                                            f"{s_meta_label} has contradictory active status {s_meta['status']!r}",
+                                        )
+                                        break
                     if matched_session_scope_err is None:
                         s_scope_err = _validate_paper_scope_fields(
                             session,
@@ -5660,6 +5717,19 @@ def validate_positive_applied_event_proof(
         seen_bids.add(val)
     if len(seen_bids) > 1:
         return (False, f"proof entry has contradictory binding identities: {sorted(seen_bids)!r}")
+    seen_sfs: Set[str] = set()
+    for path_label, _key, val in _collect_state_filename_entries(entry, source_label="proof"):
+        sf_val, sf_err = _validate_strict_state_filename_value(val, label=f"proof entry {path_label}")
+        if sf_err is not None or sf_val is None:
+            return (False, sf_err or f"proof entry {path_label} has invalid state_filename: {val!r}")
+        seen_sfs.add(sf_val)
+    if len(seen_sfs) > 1:
+        return (False, f"proof entry has contradictory state_filename values: {sorted(seen_sfs)!r}")
+    if seen_bids and seen_sfs and _binding_state_filename(next(iter(seen_bids))) != next(iter(seen_sfs)):
+        return (
+            False,
+            f"proof entry state_filename {next(iter(seen_sfs))!r} conflicts with binding_id {next(iter(seen_bids))!r}",
+        )
     return (True, None)
 
 
@@ -5672,6 +5742,7 @@ _OUTER_PROOF_METADATA_KEYS = frozenset(
         "payload_sha256",
         "event",
         "lookup_tenant_id",
+        "state_filename",
     }
 )
 _INNER_PROOF_ANNOTATION_KEYS = frozenset(
@@ -5719,7 +5790,7 @@ def _compare_supplied_immutable_event_fields(
             if val != expected_journey_id:
                 return f"{label_prefix}journey_id {val!r} does not match expected {expected_journey_id!r}"
             continue
-        if key in ("binding_id", "runtime_binding_id"):
+        if key in ("binding_id", "runtime_binding_id", "state_filename"):
             continue
         return f"{label_prefix}{key!r} is absent from pending record payload"
     return None
@@ -5737,6 +5808,19 @@ def _verify_applied_event_result(
     temp_tenant, temp_tid_err = extract_strict_event_tenant_id(temp_record["payload"])
     if temp_tid_err is not None or temp_tenant is None:
         return ("error", f"pending event tenant_id invalid: {temp_tid_err}", None)
+    wrap_tenant, wrap_tid_err = _extract_optional_tenant_ids(
+        temp_record,
+        label="pending event",
+        include_lookup=True,
+    )
+    if wrap_tid_err is not None:
+        return ("error", f"pending event wrapper tenant_id invalid: {wrap_tid_err}", None)
+    if wrap_tenant is not None and wrap_tenant != temp_tenant:
+        return (
+            "error",
+            f"pending event wrapper tenant_id {wrap_tenant!r} conflicts with payload tenant_id {temp_tenant!r}",
+            None,
+        )
     status = result.get("status")
     if not isinstance(status, str):
         return ("error", "applied_event_checker returned non-string status", None)
@@ -5778,6 +5862,27 @@ def _verify_applied_event_result(
                 "contradictory binding identity in not_found applied_event_checker result",
                 None,
             )
+        nf_sf_entries = _collect_state_filename_entries(
+            result,
+            source_label="outer",
+            skip_top_key="event",
+        )
+        nf_sfs: Set[str] = set()
+        for path_label, _key, val in nf_sf_entries:
+            sf_val, sf_err = _validate_strict_state_filename_value(val, label=path_label)
+            if sf_err is not None or sf_val is None:
+                return (
+                    "error",
+                    f"contradictory state_filename in not_found applied_event_checker result: {sf_err}",
+                    None,
+                )
+            nf_sfs.add(sf_val)
+        if len(nf_sfs) > 1:
+            return (
+                "error",
+                "contradictory state_filename in not_found applied_event_checker result",
+                None,
+            )
         if nf_bids:
             nf_bid = next(iter(nf_bids))
             if (
@@ -5787,6 +5892,21 @@ def _verify_applied_event_result(
                 return (
                     "error",
                     "contradictory binding identity in not_found applied_event_checker result",
+                    None,
+                )
+        if nf_sfs:
+            nf_sf = next(iter(nf_sfs))
+            if (
+                (expected_state_filename is not None and nf_sf != expected_state_filename)
+                or (
+                    expected_binding_id is not None
+                    and nf_sf != _binding_state_filename(expected_binding_id)
+                )
+                or (nf_bids and _binding_state_filename(next(iter(nf_bids))) != nf_sf)
+            ):
+                return (
+                    "error",
+                    "contradictory state_filename in not_found applied_event_checker result",
                     None,
                 )
         return ("not_found", "", None)
@@ -5904,6 +6024,78 @@ def _verify_applied_event_result(
             return (
                 "mismatch",
                 f"proof binding identity {proof_bid!r} does not match pending record binding {sorted(temp_bids)!r}",
+                None,
+            )
+
+    event_sf_entries = _collect_state_filename_entries(event_obj, source_label="event")
+    outer_sf_entries = (
+        _collect_state_filename_entries(result, source_label="outer", skip_top_key="event")
+        if event_obj is not result
+        else []
+    )
+    outer_sfs: Set[str] = set()
+    event_sfs: Set[str] = set()
+    for path_label, _key, val in outer_sf_entries:
+        sf_val, sf_err = _validate_strict_state_filename_value(val, label=path_label)
+        if sf_err is not None or sf_val is None:
+            return ("error", sf_err or f"invalid state_filename at {path_label}: {val!r}", None)
+        outer_sfs.add(sf_val)
+    for path_label, _key, val in event_sf_entries:
+        sf_val, sf_err = _validate_strict_state_filename_value(val, label=path_label)
+        if sf_err is not None or sf_val is None:
+            return ("error", sf_err or f"invalid state_filename at {path_label}: {val!r}", None)
+        event_sfs.add(sf_val)
+    if len(outer_sfs) > 1:
+        return (
+            "mismatch",
+            f"contradictory outer state_filename values in applied event proof: {sorted(outer_sfs)!r}",
+            None,
+        )
+    if len(event_sfs) > 1:
+        return (
+            "mismatch",
+            f"contradictory event state_filename values in applied event proof: {sorted(event_sfs)!r}",
+            None,
+        )
+    if outer_sfs and event_sfs and outer_sfs != event_sfs:
+        return (
+            "mismatch",
+            f"contradictory outer {sorted(outer_sfs)!r} and event {sorted(event_sfs)!r} state_filename values in applied event proof",
+            None,
+        )
+    all_proof_sfs = outer_sfs | event_sfs
+    if all_proof_sfs:
+        proof_sf = next(iter(all_proof_sfs))
+        if expected_state_filename is not None and proof_sf != expected_state_filename:
+            return (
+                "mismatch",
+                f"proof state_filename {proof_sf!r} does not match target state_filename {expected_state_filename!r}",
+                None,
+            )
+        if expected_binding_id is not None and proof_sf != _binding_state_filename(expected_binding_id):
+            return (
+                "mismatch",
+                f"proof state_filename {proof_sf!r} does not match verified binding {expected_binding_id!r}",
+                None,
+            )
+        if all_proof_bids and _binding_state_filename(next(iter(all_proof_bids))) != proof_sf:
+            return (
+                "mismatch",
+                f"proof state_filename {proof_sf!r} conflicts with proof binding_id {next(iter(all_proof_bids))!r}",
+                None,
+            )
+        temp_sfs = {
+            val
+            for _, _, val in _collect_state_filename_entries(
+                temp_record["payload"],
+                source_label="temp",
+            )
+            if isinstance(val, str) and val.strip() and val == val.strip()
+        }
+        if temp_sfs and proof_sf not in temp_sfs:
+            return (
+                "mismatch",
+                f"proof state_filename {proof_sf!r} does not match pending record state_filename {sorted(temp_sfs)!r}",
                 None,
             )
 
@@ -7554,63 +7746,22 @@ def _validate_reconciliation_receipt(
         return (False, "receipt binding_protection missing valid binding_id")
     if _binding_state_filename(bp_bid) != expected_state_filename:
         return (False, "receipt binding_protection.binding_id does not match target filename")
-    if "state_filename" in bp and (
-        not isinstance(bp["state_filename"], str) or bp["state_filename"] != expected_state_filename
-    ):
-        return (False, "receipt binding_protection.state_filename does not match target filename")
-    if "runtime_binding_id" in bp:
-        bp_rbid = bp["runtime_binding_id"]
-        if (
-            not isinstance(bp_rbid, str)
-            or not bp_rbid.strip()
-            or bp_rbid != bp_rbid.strip()
-            or bp_rbid != bp_bid
-        ):
-            return (
-                False,
-                "receipt binding_protection.runtime_binding_id does not match binding_id",
-            )
-    for top_bid_key in ("binding_id", "runtime_binding_id"):
-        if top_bid_key in receipt:
-            top_bid = receipt[top_bid_key]
-            if (
-                not isinstance(top_bid, str)
-                or not top_bid.strip()
-                or top_bid != top_bid.strip()
-                or top_bid != bp_bid
-            ):
-                return (
-                    False,
-                    f"receipt {top_bid_key} does not match binding_protection.binding_id",
-                )
-    if "state_filename" in receipt and (
-        not isinstance(receipt["state_filename"], str)
-        or receipt["state_filename"] != expected_state_filename
-    ):
-        return (False, "receipt state_filename does not match target filename")
-    if isinstance(bp.get("metadata"), Mapping):
-        bp_meta = bp["metadata"]
-        for meta_bid_key in ("binding_id", "runtime_binding_id"):
-            if meta_bid_key in bp_meta:
-                meta_bid = bp_meta[meta_bid_key]
-                if (
-                    not isinstance(meta_bid, str)
-                    or not meta_bid.strip()
-                    or meta_bid != meta_bid.strip()
-                    or meta_bid != bp_bid
-                ):
-                    return (
-                        False,
-                        f"receipt binding_protection.metadata.{meta_bid_key} does not match binding_id",
-                    )
-        if "state_filename" in bp_meta and (
-            not isinstance(bp_meta["state_filename"], str)
-            or bp_meta["state_filename"] != expected_state_filename
-        ):
-            return (
-                False,
-                "receipt binding_protection.metadata.state_filename does not match target filename",
-            )
+    bp_alias_err = _validate_optional_binding_aliases(
+        bp,
+        expected_binding_id=bp_bid,
+        field_label="receipt.binding_protection",
+        allow_null_values=False,
+    )
+    if bp_alias_err is not None:
+        return (False, bp_alias_err)
+    rec_alias_err = _validate_optional_binding_aliases(
+        receipt,
+        expected_binding_id=bp_bid,
+        field_label="receipt",
+        allow_null_values=False,
+    )
+    if rec_alias_err is not None:
+        return (False, rec_alias_err)
     rec_scope_err = _validate_paper_scope_fields(receipt, label="receipt")
     if rec_scope_err is not None:
         return (False, rec_scope_err)
@@ -7910,13 +8061,29 @@ def _collect_plausible_affected_keys(
             )
             plausible_targets.add(resolved_state_root / sf_name)
 
+    def _walk_scope_alias_targets(root_container: Mapping[str, Any]) -> None:
+        queue: List[tuple[Mapping[str, Any], int]] = [(root_container, 0)]
+        seen_ids: Set[int] = {id(root_container)}
+        q_idx = 0
+        while q_idx < len(queue):
+            cur, depth = queue[q_idx]
+            q_idx += 1
+            _add_binding_alias_targets(cur)
+            if depth >= _MAX_SCOPE_CONTAINER_DEPTH:
+                continue
+            for sub_key in ("metadata", "policy_envelope"):
+                sub = cur.get(sub_key)
+                if isinstance(sub, Mapping):
+                    sub_id = id(sub)
+                    if sub_id not in seen_ids:
+                        seen_ids.add(sub_id)
+                        queue.append((sub, depth + 1))
+
     bp = payload.get("binding_protection")
     if isinstance(bp, Mapping):
-        _add_binding_alias_targets(bp)
-        if isinstance(bp.get("metadata"), Mapping):
-            _add_binding_alias_targets(bp["metadata"])
+        _walk_scope_alias_targets(bp)
 
-    _add_binding_alias_targets(payload)
+    _walk_scope_alias_targets(payload)
 
     if entry_name.endswith(".receipt.json"):
         stem = entry_name[: -len(".receipt.json")]

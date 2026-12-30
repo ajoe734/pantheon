@@ -12991,6 +12991,649 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                     self.assertEqual(temp.read_bytes(), raw_temp, label)
                     self.assertEqual(receipt_path.read_bytes(), raw_receipt, label)
 
+    def test_pr9532_r22_proof_file_and_nested_scope_regressions_17mb(self) -> None:
+        bid = "rb-9517-merge"
+        sf = _binding_state_filename(bid)
+        foreign_bid = "rb-foreign"
+        foreign_sf = _binding_state_filename(foreign_bid)
+
+        def _atomic_write_json(path: Path, payload: Any) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+
+        def _retired_entry(binding_id: str, **extra: Any) -> Dict[str, Any]:
+            entry: Dict[str, Any] = {
+                "binding_id": binding_id,
+                "status": "retired",
+                "deployment_mode": "paper",
+                "exclusion_reason": "terminal_status",
+            }
+            entry.update(extra)
+            return entry
+
+        ok_fleet = {"status": "healthy", "workers": []}
+        ok_desired = {"bindings": [], "excluded": [_retired_entry(bid)]}
+
+        # 1. --applied-events-file scope (exact Codex r21 repros + foreign-only + not_found + controls).
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            temp, target, _tgt_st, tmp_st = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            ev2_id = tmp_st["pending"][1]["event_id"]
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            desired_file = self._write_json(meta / "ok.desired.json", ok_desired)
+            fleet_file = self._write_json(meta / "ok.fleet.json", ok_fleet)
+
+            bad_proof_files = [
+                (
+                    "codex_repro_policy_envelope_conflict",
+                    {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "policy_envelope": {"binding_id": foreign_bid, "tenant_id": "other"},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "blocked",
+                ),
+                (
+                    "codex_repro_state_filename_conflict",
+                    {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "state_filename": foreign_sf,
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "blocked",
+                ),
+                (
+                    "codex_repro_pe_meta_deployment_mode_live",
+                    {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "policy_envelope": {"metadata": {"deployment_mode": "live"}},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "blocked",
+                ),
+                (
+                    "foreign_only_state_filename_applied",
+                    {
+                        "state_filename": foreign_sf,
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_binding_applied",
+                    {
+                        "policy_envelope": {"binding_id": foreign_bid},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_meta_binding_applied",
+                    {
+                        "policy_envelope": {"metadata": {"binding_id": foreign_bid}},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_tenant_applied",
+                    {
+                        "policy_envelope": {"tenant_id": "other"},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_meta_tenant_applied",
+                    {
+                        "policy_envelope": {"metadata": {"tenant_id": "other"}},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_state_filename_not_found",
+                    {
+                        "state_filename": foreign_sf,
+                        "complete": True,
+                        "events": [],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_binding_not_found",
+                    {
+                        "policy_envelope": {"binding_id": foreign_bid},
+                        "complete": True,
+                        "events": [],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_meta_binding_not_found",
+                    {
+                        "policy_envelope": {"metadata": {"binding_id": foreign_bid}},
+                        "complete": True,
+                        "events": [],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_tenant_not_found",
+                    {
+                        "policy_envelope": {"tenant_id": "other"},
+                        "complete": True,
+                        "events": [],
+                    },
+                    "dry_run_blocked",
+                ),
+                (
+                    "foreign_only_pe_meta_tenant_not_found",
+                    {
+                        "policy_envelope": {"metadata": {"tenant_id": "other"}},
+                        "complete": True,
+                        "events": [],
+                    },
+                    "dry_run_blocked",
+                ),
+            ]
+            for label, pf_obj, expected_dry_status in bad_proof_files:
+                with self.subTest(section="proof_file_initial", case=label):
+                    pf = self._write_json(meta / f"{label}.json", pf_obj)
+                    rcpt = meta / "archive" / f"{label}.receipt.json"
+                    common = [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                    dry_rc, dry_out = _run_cli(common)
+                    self.assertEqual(dry_rc, 0, label)
+                    self.assertEqual(dry_out["status"], expected_dry_status, label)
+                    app_rc, app_out = _run_cli(
+                        common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(rcpt)]
+                    )
+                    self.assertEqual(app_rc, 1, label)
+                    self.assertEqual(app_out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+            # Matching proof file positive control passes dry-run.
+            good_proof_obj = {
+                "binding_id": bid,
+                "tenant_id": "default",
+                "state_filename": sf,
+                "policy_envelope": {
+                    "binding_id": bid,
+                    "tenant_id": "default",
+                    "state_filename": sf,
+                    "metadata": {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "state_filename": sf,
+                        "deployment_mode": "paper",
+                    },
+                },
+                "events": [{"event_id": ev2_id, "applied": True}],
+            }
+            good_pf = self._write_json(meta / "good_applied.json", good_proof_obj)
+            good_dry_rc, good_dry_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--desired-state-file", str(desired_file),
+                "--fleet-state-file", str(fleet_file),
+                "--applied-events-file", str(good_pf),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(good_dry_rc, 0)
+            self.assertEqual(good_dry_out["status"], "dry_run_eligible")
+            self.assertEqual(good_dry_out["results"][0]["action"], "unlink_only_all_accounted")
+
+            # Interrupt valid proof apply at _before_unlink_hook, then swap proof file on resume.
+            resume_rcpt = meta / "archive" / "proof_resume.receipt.json"
+            resume_pf = self._write_json(meta / "resume_proof.json", good_proof_obj)
+            good_checker, ch_err = cli._build_file_applied_checker(str(resume_pf))
+            self.assertIsNone(ch_err)
+            with self.assertRaisesRegex(RuntimeError, "pause-r22-proof"):
+                cli.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=resume_rcpt,
+                    operator_authorization=OP_AUTH,
+                    now_ns=FIXED_NOW_NS,
+                    desired_state=ok_desired,
+                    fleet_state=ok_fleet,
+                    applied_event_checker=good_checker,
+                    _before_unlink_hook=lambda: (_ for _ in ()).throw(RuntimeError("pause-r22-proof")),
+                )
+            saved_rcpt_bytes = resume_rcpt.read_bytes()
+            for label, bad_resume_obj in (
+                (
+                    "resume_conflicting_policy_envelope",
+                    {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "policy_envelope": {"binding_id": foreign_bid, "tenant_id": "other"},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+                (
+                    "resume_conflicting_state_filename",
+                    {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "state_filename": foreign_sf,
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+                (
+                    "resume_pe_meta_live",
+                    {
+                        "binding_id": bid,
+                        "tenant_id": "default",
+                        "policy_envelope": {"metadata": {"deployment_mode": "live"}},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+                (
+                    "resume_foreign_only_state_filename",
+                    {
+                        "state_filename": foreign_sf,
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+            ):
+                with self.subTest(section="proof_file_resume", case=label):
+                    _atomic_write_json(resume_pf, bad_resume_obj)
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(resume_pf),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(resume_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(resume_rcpt.read_bytes(), saved_rcpt_bytes, label)
+
+            # Positive resume control with matching proof file succeeds and unlinks temp.
+            _atomic_write_json(resume_pf, good_proof_obj)
+            res_ok_rc, res_ok_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--desired-state-file", str(desired_file),
+                "--fleet-state-file", str(fleet_file),
+                "--applied-events-file", str(resume_pf),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(resume_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(res_ok_rc, 0)
+            self.assertEqual(res_ok_out["status"], "reconciled")
+            self.assertEqual(res_ok_out["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target)
+
+            # Positive control: matching not_found proof file merges and unlinks cleanly.
+            nf_root = Path(state_d) / "nf_ctrl"
+            nf_root.mkdir()
+            nf_temp, nf_target, _nf_tgt_st, _nf_tmp_st = self._build_binding_files(
+                nf_root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            nf_pf = self._write_json(
+                meta / "good_nf.json",
+                {
+                    "binding_id": bid,
+                    "tenant_id": "default",
+                    "state_filename": sf,
+                    "policy_envelope": {"binding_id": bid, "tenant_id": "default", "state_filename": sf},
+                    "complete": True,
+                    "events": [],
+                },
+            )
+            nf_rcpt = meta / "archive" / "good_nf.receipt.json"
+            nf_rc, nf_out = _run_cli([
+                "--state-root", str(nf_root),
+                "--temp-path", str(nf_temp),
+                "--desired-state-file", str(desired_file),
+                "--fleet-state-file", str(fleet_file),
+                "--applied-events-file", str(nf_pf),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(nf_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(nf_rc, 0)
+            self.assertEqual(nf_out["results"][0]["action"], "merge_and_unlink")
+            self.assertFalse(nf_temp.exists())
+            self.assertEqual(len(json.loads(nf_target.read_text(encoding="utf-8"))["pending"]), 2)
+
+        # 2. Retired excluded entry nested scope (initial, pre-replace refresh, resume, control).
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            fleet_file = self._write_json(meta / "ok.fleet.json", ok_fleet)
+            bad_excluded_variants = [
+                ("pe_tenant_other", {"policy_envelope": {"tenant_id": "other"}}),
+                (
+                    "pe_meta_live_and_foreign_bid",
+                    {"policy_envelope": {"metadata": {"deployment_mode": "live", "binding_id": foreign_bid}}},
+                ),
+                ("pe_meta_live", {"policy_envelope": {"metadata": {"deployment_mode": "live"}}}),
+                ("pe_meta_foreign_bid", {"policy_envelope": {"metadata": {"binding_id": foreign_bid}}}),
+                ("pe_meta_tenant_other", {"policy_envelope": {"metadata": {"tenant_id": "other"}}}),
+            ]
+            for label, extra in bad_excluded_variants:
+                with self.subTest(section="excluded_initial", case=label):
+                    des_file = self._write_json(
+                        meta / f"excl_{label}.json",
+                        {"bindings": [], "excluded": [_retired_entry(bid, **extra)]},
+                    )
+                    rcpt = meta / "archive" / f"excl_{label}.receipt.json"
+                    common = [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                    dry_rc, dry_out = _run_cli(common)
+                    self.assertEqual(dry_rc, 0, label)
+                    self.assertEqual(dry_out["status"], "dry_run_blocked", label)
+                    app_rc, app_out = _run_cli(
+                        common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(rcpt)]
+                    )
+                    self.assertEqual(app_rc, 1, label)
+                    self.assertEqual(app_out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+            # Refresh rejection when retired excluded entry mutates policy_envelope.metadata.
+            ref_calls = {"n": 0}
+            bad_des_refresh = {
+                "bindings": [],
+                "excluded": [
+                    _retired_entry(
+                        bid,
+                        policy_envelope={"metadata": {"deployment_mode": "live", "binding_id": foreign_bid}},
+                    )
+                ],
+            }
+
+            def _refresh_bad() -> Dict[str, Any]:
+                ref_calls["n"] += 1
+                return {
+                    "desired_state": bad_des_refresh if ref_calls["n"] >= 2 else ok_desired,
+                    "fleet_state": ok_fleet,
+                }
+
+            ref_rcpt = meta / "archive" / "excl_refresh.receipt.json"
+            ref_res = cli.apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=ref_rcpt,
+                operator_authorization=OP_AUTH,
+                now_ns=FIXED_NOW_NS,
+                desired_state=ok_desired,
+                fleet_state=ok_fleet,
+                protection_state_provider=_refresh_bad,
+            )
+            self.assertEqual(ref_res["status"], "blocked")
+            self.assertEqual(target.read_bytes(), raw_target)
+            self.assertEqual(temp.read_bytes(), raw_temp)
+            self.assertFalse(ref_rcpt.exists())
+
+            # Pause valid merge at _before_unlink_hook, then verify resume rejects nested excluded & receipt tampers.
+            res_rcpt = meta / "archive" / "excl_and_rcpt_resume.receipt.json"
+            with self.assertRaisesRegex(RuntimeError, "pause-r22-excl"):
+                cli.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=res_rcpt,
+                    operator_authorization=OP_AUTH,
+                    now_ns=FIXED_NOW_NS,
+                    desired_state=ok_desired,
+                    fleet_state=ok_fleet,
+                    _before_unlink_hook=lambda: (_ for _ in ()).throw(RuntimeError("pause-r22-excl")),
+                )
+            merged_target = target.read_bytes()
+            saved_pending_bytes = res_rcpt.read_bytes()
+            saved_pending_obj = json.loads(saved_pending_bytes.decode("utf-8"))
+
+            for label, extra in bad_excluded_variants:
+                with self.subTest(section="excluded_resume", case=label):
+                    des_file = self._write_json(
+                        meta / f"excl_res_{label}.json",
+                        {"bindings": [], "excluded": [_retired_entry(bid, **extra)]},
+                    )
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(res_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), merged_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(res_rcpt.read_bytes(), saved_pending_bytes, label)
+
+            # 4. Pending receipt nested binding_id / state_filename / deployment_mode tampering.
+            def _tamper_copy(mutator: Any) -> Dict[str, Any]:
+                c = deepcopy(saved_pending_obj)
+                mutator(c)
+                return c
+
+            tampered_receipt_cases = [
+                (
+                    "bp_pe_binding_foreign",
+                    _tamper_copy(lambda r: r["binding_protection"].__setitem__("policy_envelope", {"binding_id": foreign_bid})),
+                ),
+                (
+                    "receipt_meta_binding_foreign",
+                    _tamper_copy(lambda r: r.__setitem__("metadata", {"binding_id": foreign_bid})),
+                ),
+                (
+                    "receipt_pe_binding_foreign",
+                    _tamper_copy(lambda r: r.__setitem__("policy_envelope", {"binding_id": foreign_bid})),
+                ),
+                (
+                    "bp_pe_meta_binding_foreign",
+                    _tamper_copy(
+                        lambda r: r["binding_protection"].__setitem__(
+                            "policy_envelope",
+                            {"metadata": {"binding_id": foreign_bid}},
+                        )
+                    ),
+                ),
+                (
+                    "receipt_meta_state_filename_foreign",
+                    _tamper_copy(lambda r: r.__setitem__("metadata", {"state_filename": foreign_sf})),
+                ),
+                (
+                    "bp_pe_meta_live",
+                    _tamper_copy(
+                        lambda r: r["binding_protection"].__setitem__(
+                            "policy_envelope",
+                            {"metadata": {"deployment_mode": "live"}},
+                        )
+                    ),
+                ),
+            ]
+            ok_des_file = self._write_json(meta / "ok_excl.json", ok_desired)
+            for label, tampered_obj in tampered_receipt_cases:
+                with self.subTest(section="receipt_resume_tamper", case=label):
+                    _atomic_write_json(res_rcpt, tampered_obj)
+                    expected_bytes = res_rcpt.read_bytes()
+                    rc, out = _run_cli([
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(ok_des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(res_rcpt),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ])
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(out["status"], "blocked", label)
+                    self.assertIn("receipt_path_conflict", out["results"][0]["blocking_reasons"], label)
+                    self.assertEqual(target.read_bytes(), merged_target, label)
+                    self.assertEqual(temp.read_bytes(), raw_temp, label)
+                    self.assertEqual(res_rcpt.read_bytes(), expected_bytes, label)
+
+            # Positive control: agreeing excluded policy_envelope + receipt metadata resumes to unlinked.
+            agreeing_rcpt = _tamper_copy(
+                lambda r: (
+                    r.__setitem__("metadata", {"binding_id": bid, "state_filename": sf}),
+                    r["binding_protection"].__setitem__(
+                        "policy_envelope",
+                        {"binding_id": bid, "metadata": {"binding_id": bid, "deployment_mode": "paper"}},
+                    ),
+                )
+            )
+            _atomic_write_json(res_rcpt, agreeing_rcpt)
+            agreeing_des_file = self._write_json(
+                meta / "agreeing_excl.json",
+                {
+                    "bindings": [],
+                    "excluded": [
+                        _retired_entry(
+                            bid,
+                            policy_envelope={
+                                "binding_id": bid,
+                                "tenant_id": "default",
+                                "metadata": {"binding_id": bid, "tenant_id": "default", "deployment_mode": "paper"},
+                            },
+                        )
+                    ],
+                },
+            )
+            ok_res_rc, ok_res_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--desired-state-file", str(agreeing_des_file),
+                "--fleet-state-file", str(fleet_file),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(res_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(ok_res_rc, 0)
+            self.assertEqual(ok_res_out["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), merged_target)
+
+        # 3. Pending wrapper tenant/scope/state_filename checks (fresh, resume, positive control).
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            base_temp, target, _tgt_st, base_tmp_st = self._build_binding_files(root, bid)
+            des_file = self._write_json(meta / "ok.desired.json", ok_desired)
+            fleet_file = self._write_json(meta / "ok.fleet.json", ok_fleet)
+            raw_target = target.read_bytes()
+
+            bad_wrapper_cases = [
+                ("pending_tenant_other", {"tenant_id": "other"}),
+                ("pending_meta_tenant_other", {"metadata": {"tenant_id": "other"}}),
+                ("pending_pe_tenant_other", {"policy_envelope": {"tenant_id": "other"}}),
+                ("pending_pe_meta_tenant_other", {"policy_envelope": {"metadata": {"tenant_id": "other"}}}),
+                ("pending_pe_meta_live", {"policy_envelope": {"metadata": {"deployment_mode": "live"}}}),
+                ("pending_state_filename_foreign", {"state_filename": foreign_sf}),
+            ]
+            for label, wrap_extra in bad_wrapper_cases:
+                with self.subTest(section="pending_wrapper_fresh", case=label):
+                    mut_state = deepcopy(base_tmp_st)
+                    mut_state["pending"][1].update(wrap_extra)
+                    base_temp.write_text(json.dumps(mut_state, sort_keys=True), encoding="utf-8")
+                    os.utime(base_temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+                    raw_mut = base_temp.read_bytes()
+                    rcpt = meta / "archive" / f"pw_{label}.receipt.json"
+                    common = [
+                        "--state-root", str(root),
+                        "--temp-path", str(base_temp),
+                        "--desired-state-file", str(des_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                    dry_rc, dry_out = _run_cli(common)
+                    self.assertEqual(dry_rc, 0, label)
+                    self.assertEqual(dry_out["status"], "dry_run_blocked", label)
+                    app_rc, app_out = _run_cli(
+                        common + ["--apply", "--operator-authorization", OP_AUTH, "--receipt-path", str(rcpt)]
+                    )
+                    self.assertEqual(app_rc, 1, label)
+                    self.assertEqual(app_out["status"], "blocked", label)
+                    self.assertEqual(target.read_bytes(), raw_target, label)
+                    self.assertEqual(base_temp.read_bytes(), raw_mut, label)
+                    self.assertFalse(rcpt.exists(), label)
+
+            # Agreeing pending wrapper positive control merges and unlinks cleanly.
+            good_wrap_state = deepcopy(base_tmp_st)
+            good_wrap_state["pending"][1].update(
+                {
+                    "tenant_id": "default",
+                    "state_filename": sf,
+                    "metadata": {"tenant_id": "default"},
+                    "policy_envelope": {"tenant_id": "default", "metadata": {"deployment_mode": "paper"}},
+                }
+            )
+            base_temp.write_text(json.dumps(good_wrap_state, sort_keys=True), encoding="utf-8")
+            os.utime(base_temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            good_pw_rcpt = meta / "archive" / "pw_good.receipt.json"
+            pw_ok_rc, pw_ok_out = _run_cli([
+                "--state-root", str(root),
+                "--temp-path", str(base_temp),
+                "--desired-state-file", str(des_file),
+                "--fleet-state-file", str(fleet_file),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(good_pw_rcpt),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ])
+            self.assertEqual(pw_ok_rc, 0)
+            self.assertEqual(pw_ok_out["results"][0]["action"], "merge_and_unlink")
+            self.assertFalse(base_temp.exists())
+            self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 2)
+
 
 def _unit_leader_store():
     from services.paper_fleet_reconciler.paper_fleet_reconciler import InMemoryFencedLeaderStore
@@ -19622,6 +20265,290 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertEqual(target.read_bytes(), merged_target)
             self.assertEqual(temp.read_bytes(), raw_temp)
             self.assertEqual(res_rcpt.read_bytes(), saved_rcpt)
+
+    def test_pr9532_r22_direct_service_nested_scope_and_pending_wrapper_checks(self) -> None:
+        import inspect
+        import scripts.reconcile_paper_outbox_temp as cli_mod
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        # Type hints must resolve cleanly across both modules.
+        for mod in (pfr, cli_mod):
+            for name, obj in inspect.getmembers(mod, inspect.isfunction):
+                if obj.__module__ == mod.__name__:
+                    with self.subTest(type_hints=f"{mod.__name__}.{name}"):
+                        typing.get_type_hints(obj)
+
+        bid = "rb-9517-r22"
+        sf = pfr._binding_state_filename(bid)
+        foreign_bid = "rb-foreign"
+        foreign_sf = pfr._binding_state_filename(foreign_bid)
+
+        # _iter_scope_containers rejects non-mapping, cycles, and excessive nesting depth.
+        self.assertIsNotNone(pfr._iter_scope_containers({"metadata": "bad"}, label="x")[1])
+        self.assertIsNotNone(pfr._iter_scope_containers({"policy_envelope": []}, label="x")[1])
+        self.assertIsNotNone(
+            pfr._iter_scope_containers({"correlation_envelope": "bad"}, label="x", include_correlation=True)[1]
+        )
+        cyclic: Dict[str, Any] = {}
+        cyclic["metadata"] = cyclic
+        self.assertIsNotNone(pfr._iter_scope_containers(cyclic, label="x")[1])
+        deep: Dict[str, Any] = {}
+        cur = deep
+        for _ in range(pfr._MAX_SCOPE_CONTAINER_DEPTH + 1):
+            nxt: Dict[str, Any] = {}
+            cur["policy_envelope"] = nxt
+            cur = nxt
+        self.assertIsNotNone(pfr._iter_scope_containers(deep, label="x")[1])
+
+        # _validate_optional_binding_aliases, _validate_paper_scope_fields, _extract_optional_tenant_ids.
+        self.assertIsNotNone(
+            pfr._validate_optional_binding_aliases(
+                {"policy_envelope": {"metadata": {"binding_id": foreign_bid}}},
+                expected_binding_id=bid,
+                field_label="test",
+            )
+        )
+        self.assertIsNotNone(
+            pfr._validate_optional_binding_aliases(
+                {"policy_envelope": {"metadata": {"state_filename": foreign_sf}}},
+                expected_binding_id=bid,
+                field_label="test",
+            )
+        )
+        self.assertIsNotNone(
+            pfr._validate_optional_binding_aliases(
+                {"policy_envelope": {"binding_id": None}},
+                expected_binding_id=bid,
+                field_label="receipt",
+                allow_null_values=False,
+            )
+        )
+        self.assertIsNone(
+            pfr._validate_optional_binding_aliases(
+                {"policy_envelope": {"binding_id": bid, "metadata": {"state_filename": sf}}},
+                expected_binding_id=bid,
+                field_label="receipt",
+                allow_null_values=False,
+            )
+        )
+        self.assertIsNotNone(
+            pfr._validate_paper_scope_fields(
+                {"policy_envelope": {"metadata": {"deployment_mode": "live"}}},
+                label="test",
+            )
+        )
+        self.assertIsNone(
+            pfr._validate_paper_scope_fields(
+                {"policy_envelope": {"metadata": {"deployment_mode": "paper"}}},
+                label="test",
+            )
+        )
+        self.assertIsNotNone(
+            pfr._extract_optional_tenant_ids(
+                {"tenant_id": "default", "policy_envelope": {"metadata": {"tenant_id": "other"}}},
+                label="test",
+            )[1]
+        )
+        self.assertEqual(
+            pfr._extract_optional_tenant_ids(
+                {"tenant_id": "default", "policy_envelope": {"metadata": {"tenant_id": "default"}}},
+                label="test",
+            ),
+            ("default", None),
+        )
+
+        # _extract_receipt_tenant_id rejects conflicts across receipt/binding_protection nested containers.
+        self.assertIsNotNone(
+            pfr._extract_receipt_tenant_id(
+                {
+                    "tenant_id": "default",
+                    "binding_protection": {"policy_envelope": {"metadata": {"tenant_id": "other"}}},
+                }
+            )[1]
+        )
+
+        # _verify_applied_event_result rejects foreign state_filename & pending wrapper tenant mismatch.
+        ev_payload, ev_jid, _ev_cp = self._make_event_record(note="r22")
+        ev_rec: Dict[str, Any] = {
+            "event_id": ev_payload["event_id"],
+            "journey_id": ev_jid,
+            "sequence_no": ev_payload["sequence_no"],
+            "payload": ev_payload,
+        }
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                ev_rec,
+                {"status": "not_found", "state_filename": foreign_sf},
+                expected_state_filename=sf,
+                expected_binding_id=bid,
+            )[0],
+            "error",
+        )
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                ev_rec,
+                {"status": "not_found", "state_filename": sf},
+                expected_state_filename=sf,
+                expected_binding_id=bid,
+            )[0],
+            "not_found",
+        )
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                ev_rec,
+                {
+                    "status": "applied",
+                    "source": "applied_events_file",
+                    "state_filename": foreign_sf,
+                    "event": {"event_id": ev_rec["event_id"], "applied": True},
+                },
+                expected_state_filename=sf,
+                expected_binding_id=bid,
+            )[0],
+            "mismatch",
+        )
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                {**ev_rec, "metadata": {"tenant_id": "other"}},
+                {"status": "not_found"},
+                expected_state_filename=sf,
+                expected_binding_id=bid,
+            )[0],
+            "error",
+        )
+
+        # _collect_plausible_affected_keys discovers binding_id/state_filename inside policy_envelope.metadata.
+        with tempfile.TemporaryDirectory() as sr_d:
+            sr = Path(sr_d)
+            ptemps, ptgts, needs_all = pfr._collect_plausible_affected_keys(
+                {"binding_protection": {"policy_envelope": {"metadata": {"binding_id": bid}}}},
+                "bad.receipt.json",
+                sr,
+                temp_cls="missing",
+                temp_canon=None,
+                raw_temp_path=None,
+                target_cls="missing",
+                target_canon=None,
+                raw_target_path=None,
+            )
+            self.assertFalse(needs_all)
+            self.assertIn(sr / f"{sf}.lifecycle-outbox.json", ptgts)
+            self.assertEqual(ptemps, set())
+
+        # Direct apply_paper_outbox_temp_reconciliation: pending wrapper mismatch + resume control.
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            target = root / f"{sf}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.abcdef02.tmp"
+            ev1 = self._make_event_record(note="base")
+            t_state = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note="extra", prior=t_state["pending"][0])
+            tmp_state = self._seed_outbox(temp, [ev1, ev2])
+            tmp_state["pending"][1]["metadata"] = {"tenant_id": "other"}
+            temp.write_text(json.dumps(tmp_state, sort_keys=True), encoding="utf-8")
+            os.utime(temp, ns=(old_ns, old_ns))
+            raw_t = target.read_bytes()
+            raw_tmp = temp.read_bytes()
+            ok_desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            ok_fleet = {"workers": []}
+            rcpt = Path(rd) / "pw_direct.receipt.json"
+            res = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_path=temp,
+                target_path=target,
+                receipt_path=rcpt,
+                operator_authorization="op-auth-r22",
+                now_ns=now_ns,
+                desired_state=ok_desired,
+                fleet_state=ok_fleet,
+            )
+            self.assertEqual(res["status"], "blocked")
+            self.assertIn("event_tenant_mismatch", res["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), raw_t)
+            self.assertEqual(temp.read_bytes(), raw_tmp)
+            self.assertFalse(rcpt.exists())
+
+            # _validate_outbox_payload_tenants catches nested pending wrapper tenant_id.
+            _tset, tm = pfr._validate_outbox_payload_tenants(tmp_state, source_label="temp")
+            self.assertTrue(tm)
+
+            # _validate_reconciliation_receipt rejects receipt.metadata.binding_id conflict.
+            good_state = deepcopy(tmp_state)
+            good_state["pending"][1]["metadata"] = {"tenant_id": "default"}
+            temp.write_text(json.dumps(good_state, sort_keys=True), encoding="utf-8")
+            os.utime(temp, ns=(old_ns, old_ns))
+            res_rcpt = Path(rd) / "rcpt_direct.receipt.json"
+            with self.assertRaisesRegex(RuntimeError, "pause-r22-direct"):
+                pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_path=temp,
+                    target_path=target,
+                    receipt_path=res_rcpt,
+                    operator_authorization="op-auth-r22",
+                    now_ns=now_ns,
+                    desired_state=ok_desired,
+                    fleet_state=ok_fleet,
+                    _before_unlink_hook=lambda **_kw: (_ for _ in ()).throw(RuntimeError("pause-r22-direct")),
+                )
+            good_rec = json.loads(res_rcpt.read_text(encoding="utf-8"))
+            self.assertTrue(
+                pfr._validate_reconciliation_receipt(
+                    good_rec,
+                    temp_path=temp,
+                    target_path=target,
+                    allowed_unlink_statuses={"pending_unlink"},
+                )[0]
+            )
+            bad_rec = deepcopy(good_rec)
+            bad_rec["binding_protection"]["policy_envelope"] = {"binding_id": foreign_bid}
+            self.assertFalse(
+                pfr._validate_reconciliation_receipt(
+                    bad_rec,
+                    temp_path=temp,
+                    target_path=target,
+                    allowed_unlink_statuses={"pending_unlink"},
+                )[0]
+            )
+
+            # pending_unlink resume blocks when pending[1] wrapper metadata.tenant_id disagrees,
+            # preserving merged target, temp, and receipt bytes.
+            merged_t_bytes = target.read_bytes()
+            saved_res_rcpt_bytes = res_rcpt.read_bytes()
+            bad_wrap_res_state = deepcopy(good_state)
+            bad_wrap_res_state["pending"][1]["metadata"] = {"tenant_id": "other"}
+            temp.write_text(json.dumps(bad_wrap_res_state, sort_keys=True), encoding="utf-8")
+            os.utime(temp, ns=(old_ns, old_ns))
+            raw_bad_tmp = temp.read_bytes()
+            pw_res = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_path=temp,
+                target_path=target,
+                receipt_path=res_rcpt,
+                operator_authorization="op-auth-r22",
+                now_ns=now_ns,
+                desired_state=ok_desired,
+                fleet_state=ok_fleet,
+            )
+            self.assertEqual(pw_res["status"], "blocked")
+            self.assertIn("receipt_path_conflict", pw_res["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), merged_t_bytes)
+            self.assertEqual(temp.read_bytes(), raw_bad_tmp)
+            self.assertEqual(res_rcpt.read_bytes(), saved_res_rcpt_bytes)
+
+            # Positive resume control with agreeing pending[1] wrapper metadata completes unlink.
+            temp.write_text(json.dumps(good_state, sort_keys=True), encoding="utf-8")
+            os.utime(temp, ns=(old_ns, old_ns))
+            pw_ok_res = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_path=temp,
+                target_path=target,
+                receipt_path=res_rcpt,
+                operator_authorization="op-auth-r22",
+                now_ns=now_ns,
+                desired_state=ok_desired,
+                fleet_state=ok_fleet,
+            )
+            self.assertEqual(pw_ok_res["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), merged_t_bytes)
 
 
 if __name__ == "__main__":
