@@ -1374,6 +1374,9 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.declared_paths = ["scoped_service.py", "docs/evidence/evidence.json"]
         self.owner = "Antigravity2"
         self.task_generation = 1
+        # The real repository ignores materialized worker context.
+        with (self.repo / ".git" / "info" / "exclude").open("a", encoding="utf-8") as handle:
+            handle.write(".orchestrator/worker-runtime/\n")
         self.lease = {
             "task_id": self.task_id,
             "owner": self.owner,
@@ -2262,6 +2265,12 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         (self.worktree / "docs" / "evidence" / "raw.bin").write_bytes(b"\xff\r\n\x00")
         return config, task, state
 
+    def _worker(self, run="run-0", event="evt-0", **extra):
+        return {
+            "run_id": run, "queue_event_id": event, "task_id": self.task_id,
+            "logical_agent_id": "Claude2", "status": "failed", **extra,
+        }
+
     def _full_snapshot(self):
         return {**self._snapshot(), "index": self._git(self.worktree, "ls-files", "--stage")}
 
@@ -2305,10 +2314,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         state["queue"]["events"]["evt-0"] = {
             **state["queue"]["events"]["evt-0"], "status": "queued", "lease_released_at": None,
         }
-        state["workers"]["run-0"] = {
-            "task_id": self.task_id, "queue_event_id": "evt-0",
-            "status": "retry_queued", "pid": None,
-        }
+        state["workers"]["run-0"] = self._worker(status="retry_queued", pid=None)
         (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
         self.assertTrue(ok, error)
 
@@ -2379,9 +2385,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         state["queue"]["events"]["evt-1"].update(status="pending", lease_owner="run-9")
         self._assert_exit_resume_refused(config, task, state)
         # An exited record of some other run does not prove that run-9 exited.
-        state["workers"]["run-0"] = {
-            "task_id": self.task_id, "queue_event_id": "evt-1", "status": "failed",
-        }
+        state["workers"]["run-0"] = self._worker(event="evt-1")
         self._assert_exit_resume_refused(config, task, state)
 
     def _gitdir(self):
@@ -2533,9 +2537,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             "status": "queued", "run_id": "run-9",
             "intent": state["queue"]["events"]["evt-0"]["intent"],
         }
-        state["workers"]["run-0"] = {
-            "task_id": self.task_id, "queue_event_id": "evt-0", "status": "failed",
-        }
+        state["workers"]["run-0"] = self._worker()
         self._assert_exit_resume_refused(config, task, state)
 
     def test_backslash_name_cannot_alias_an_artifact_path(self) -> None:
@@ -2585,6 +2587,99 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         with mock.patch.object(worker_workspace, "_owner_archive_matches", return_value=False):
             self._assert_exit_resume_refused(config, task, state)
             self._assert_exit_resume_refused(config, task, state)
+
+    def test_unreadable_holder_of_a_wip_file_is_not_an_exited_writer(self) -> None:
+        config, task, state = self._exited_fixture()
+        with (self.worktree / "scoped_service.py").open("r+b") as held:
+            with ReviewIndexLockTests.nondumpable(self, held.fileno()):
+                held.close()
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_unreadable_bystander_does_not_block_resume(self) -> None:
+        config, task, state = self._exited_fixture()
+        with ReviewIndexLockTests.nondumpable(self):
+            launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+
+    def test_clean_tree_with_live_old_worker_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.root)
+        try:
+            state["workers"]["run-0"] = self._worker(
+                pid=holder.pid, workspace_path=str(self.worktree),
+            )
+            self._assert_no_launch_untouched(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_contradicting_worker_record_is_not_exit_evidence(self) -> None:
+        config, task, state = self._exited_fixture()
+        events = state["queue"]["events"]
+        finalized = dict(events["evt-0"])
+        unreleased = {**finalized, "status": "queued", "lease_released_at": None}
+        for record in (unreleased, finalized):
+            events["evt-0"] = record
+            for conflict in (
+                {"task_id": "OTHER"}, {"logical_agent_id": "Codex"}, {"run_id": "run-9"},
+                {"queue_event_id": "evt-9"},
+            ):
+                state["workers"] = {"run-0": self._worker(
+                    workspace_path=str(self.worktree), **conflict,
+                )}
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_every_unreleased_event_needs_its_own_exit_proof(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["workers"]["run-0"] = self._worker()
+        for runs in ({"lease_owner": "run-0", "run_id": "run-9"}, {"lease_owner": "run-0"}):
+            state["queue"]["events"]["evt-1"] = {
+                "status": "pending", "intent": state["queue"]["events"]["evt-0"]["intent"], **runs,
+            }
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_archive_damaged_before_lease_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        real = worker_workspace._preserve_owner_wip
+
+        def preserve_then_damage(*args):
+            preserved = real(*args)
+            (Path(preserved["archive"]) / "diff-staged.patch").unlink()
+            return preserved
+
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_damage):
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_change_during_context_handling_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+
+        def materialize(*args):
+            (self.worktree / "unrelated.py").write_text("late\n", encoding="utf-8")
+            return []
+
+        with mock.patch.object(worker_workspace, "materialize_worker_context_files", materialize):
+            launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [], record)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def test_fast_forward_that_would_restate_wip_is_skipped(self) -> None:
+        config, task, state = self._exited_fixture()
+        upstream = self.root / "upstream"
+        self._git(self.repo, "worktree", "add", "--detach", str(upstream), self.source_head)
+        (upstream / "scoped_service.py").write_text(
+            self._git(self.worktree, "show", ":scoped_service.py") + "\n", encoding="utf-8")
+        self._git(upstream, "commit", "-qam", "upstream takes the staged content")
+        base = self._git(upstream, "rev-parse", "HEAD")
+        self._git(self.repo, "worktree", "remove", "--force", str(upstream))
+        for ref in ("refs/heads/dev", "refs/remotes/origin/dev"):
+            self._git(self.repo, "update-ref", ref, base)
+        before = self._full_snapshot()
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+        self.assertEqual(self._full_snapshot(), before)
 
     # -- real planner -> reservation -> process_queue reopen regression ------
 

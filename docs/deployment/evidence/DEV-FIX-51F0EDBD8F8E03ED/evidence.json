@@ -45,10 +45,11 @@
   },
   "limits": [
     "Source-level proof only. The running Supervisor is unchanged until the governed runtime promotion.",
-    "The process check covers cwd, argv and open files of processes visible to the Supervisor user.",
+    "The process check covers cwd, argv and open files of same-user processes; kernel file leases cover open files of unreadable ones.",
     "Test runs before the fixture pinned its archive root left a few small test archives in /tmp/pantheon-worker-worktree-archive; they fall under the existing sweep.",
     "The snapshot is re-verified just before the lease is written; a writer starting after that instant is not detectable here.",
-    "core.fsmonitor results are trusted as git reports them."
+    "core.fsmonitor results are trusted as git reports them.",
+    "A non-dumpable, non-git process whose cwd is inside the checkout but which holds no file open cannot be seen without privileges; it is treated as a bystander, as in the review index-lock path."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -73,6 +74,22 @@
     "validation": {
       "test_worker_workspace": "134 passed, 42 subtests passed, exit 0",
       "recovery_group": "test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_4": {
+    "reviewed_head": "6cd6d949d7",
+    "fixes": [
+      "Index-lock and checkout checks share one process scan. A vanished process is absent; an unreadable non-dumpable bystander is tolerated only if every non-ignored and private git file accepts a kernel write lease; anything else refuses. Clean trees also refuse a live worker record.",
+      "Exit proof is checked per delivery event: the named run's own record must match run id, event, task and target agent and be exited. Conflicting run names or a contradicting record refuse, including for released events.",
+      "The final snapshot and archive verification runs after context materialization, immediately before the lease is written.",
+      "Owner-WIP resume skips a fast-forward whose incoming changes touch a dirty path, ignore/attribute rules or a submodule pointer."
+    ],
+    "new_regressions": "9 tests in RecoveryCurrentbaseDeliveryTests; 7 fail on the reviewed implementation",
+    "validation": {
+      "test_worker_workspace": "142 passed, 42 subtests passed, exit 0",
+      "recovery_group": "67 passed, 139 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
       "not_rerun": "shared_quota and dev_plan"
     }

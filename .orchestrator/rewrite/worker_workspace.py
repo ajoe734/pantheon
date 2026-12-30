@@ -830,31 +830,37 @@ def _index_identity(path: Path) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
 
-def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[int]:
-    """Scan visible users and exclude hidden open files with kernel leases."""
-    roots = (str(worktree), str(index.parent))
+def _scan_process_users(
+    roots: tuple[str, ...], *, prefix: str, lock_stat: os.stat_result | None = None,
+) -> bool:
+    """Refuse visible users of roots; return True if some process is unreadable.
+
+    A vanished process is absent. One that cannot be inspected is unknown: it
+    is returned as hidden only when it is a non-dumpable bystander candidate,
+    and the caller must then exclude its open files with kernel leases.
+    """
 
     def refers(value: str) -> bool:
         return any(value == root or value.startswith(root + "/") for root in roots)
 
     proc = Path("/proc")
-    lock = index.with_name("index.lock")
-    lock_stat = lock.lstat()
     hidden = False
-    leases = []
     try:
         if (proc / "self").resolve(strict=True).name != str(os.getpid()):
-            raise RuntimeError("index_lock_process_view_unknown")
+            raise RuntimeError(f"{prefix}_process_view_unknown")
         for process in proc.iterdir():
             if not process.name.isdigit():
+                continue
+            own = process.name == str(os.getpid())
+            if own and lock_stat is None:
                 continue
             try:
                 if process.stat().st_uid != os.geteuid():
                     continue
-                if process.name != str(os.getpid()):
+                if not own:
                     args = (process / "cmdline").read_bytes().split(b"\0")
                     if any(refers(os.fsdecode(arg)) for arg in args):
-                        raise RuntimeError(f"index_lock_in_use: pid {process.name}")
+                        raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     try:
                         cwd = os.readlink(process / "cwd")
                     except PermissionError:
@@ -871,34 +877,52 @@ def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[i
                         hidden = True
                         continue
                     if refers(cwd):
-                        raise RuntimeError(f"index_lock_in_use: pid {process.name}")
+                        raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                 for fd in (process / "fd").iterdir():
                     try:
-                        if refers(os.readlink(fd)) or os.path.samestat(fd.stat(), lock_stat):
-                            raise RuntimeError(f"index_lock_in_use: pid {process.name}")
+                        if refers(os.readlink(fd)) or (
+                            lock_stat is not None and os.path.samestat(fd.stat(), lock_stat)
+                        ):
+                            raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     except FileNotFoundError:
                         continue  # descriptor closed
             except (ProcessLookupError, FileNotFoundError):
                 continue  # exited
-        if hidden:
-            # A Linux write lease excludes even read-only opens by another
-            # process. Use read-only, nonblocking descriptors and keep both
-            # leases until publication. SIGURG is ignored by default, unlike
-            # SIGIO. Check for break requests synchronously with F_GETLEASE.
-            for path in (lock, index):
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                guards.callback(os.close, fd)
-                if not os.path.samestat(os.fstat(fd), path.lstat()):
-                    raise RuntimeError("index_lock_identity_changed")
-                fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
-                try:
-                    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-                except BlockingIOError as exc:
-                    raise RuntimeError(f"index_lock_in_use: {path.name}") from exc
-                leases.append(fd)
-        return leases
     except OSError as exc:
-        raise RuntimeError(f"index_lock_process_view_unknown: {exc}") from exc
+        raise RuntimeError(f"{prefix}_process_view_unknown: {exc}") from exc
+    return hidden
+
+
+def _take_write_lease(path: Path, guards: ExitStack, *, prefix: str) -> int:
+    """A Linux write lease excludes even read-only opens by another process.
+
+    SIGURG is ignored by default, unlike SIGIO. Check for break requests
+    synchronously with F_GETLEASE.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        guards.callback(os.close, fd)
+        if not os.path.samestat(os.fstat(fd), path.lstat()):
+            raise RuntimeError(f"{prefix}_identity_changed")
+        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    except BlockingIOError as exc:
+        raise RuntimeError(f"{prefix}_in_use: {path.name}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{prefix}_process_view_unknown: {exc}") from exc
+    return fd
+
+
+def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[int]:
+    """Scan visible users and exclude hidden open files with kernel leases."""
+    lock = index.with_name("index.lock")
+    lock_stat = lock.lstat()
+    if not _scan_process_users(
+        (str(worktree), str(index.parent)), prefix="index_lock", lock_stat=lock_stat,
+    ):
+        return []
+    # Keep both leases until publication.
+    return [_take_write_lease(path, guards, prefix="index_lock") for path in (lock, index)]
 
 
 def _review_index_authority(
@@ -1661,7 +1685,7 @@ def _exited_owner_resume_refusal(
         for worker in workers
     ):
         return "active_worker"
-    if _unreleased_delivery(state, task_id):
+    if _unreleased_delivery(config, state, task_id):
         return "queue.unreleased_lease"
     # Exit evidence must belong to the run that held this delivery. A requeue
     # erases that identity, so an older retry/approval parent cannot stand in.
@@ -1673,73 +1697,75 @@ def _exited_owner_resume_refusal(
         run = str(
             record.get("retry_parent_run_id") or record.get("approval_parent_run_id") or ""
         )
+    proven = bool(run) and _run_exit_proven(config, state, event_id, intent, run)
+    if run and run in (state.get("workers") or {}) and not proven:
+        return "writer_identity_conflict"
     released = bool(
         run and record.get("status") in {"completed", "failed"}
         and record.get("lease_released_at")
-    )
-    exited = bool(run) and any(
-        worker.get("queue_event_id") == event_id
-        and (state.get("workers") or {}).get(run) is worker
-        for worker in workers
     )
     # Empty run fields prove nothing once a delivery was started and cleared.
     never_launched = (
         not any(record.get(key) for key in _LAUNCH_TRACES)
         and (lease.get("wip_resume") or {}).get("event_id") == event_id
     )
-    if not (released or exited or never_launched):
+    if not (released or proven or never_launched):
         return "writer_exit_unproven"
     return None
 
 
-def _unreleased_delivery(state: Mapping[str, Any], task_id: str) -> bool:
+def _run_exit_proven(
+    config: dict[str, Any], state: Mapping[str, Any], event_id: str,
+    intent: Mapping[str, Any], run: str,
+) -> bool:
+    """True if run's own record matches this delivery and shows it exited."""
+    worker = (state.get("workers") or {}).get(run)
+    if not isinstance(worker, Mapping):
+        return False
+    canonical = _supervisor_module().canonical_agent_name
+    agent = str(worker.get("logical_agent_id") or worker.get("agent_id") or "")
+    return bool(
+        str(worker.get("run_id") or "") == run
+        and worker.get("queue_event_id") == event_id
+        and worker.get("task_id") == intent.get("task_id")
+        and agent
+        and canonical(config, agent) == canonical(config, str(intent.get("target_agent") or ""))
+        and str(worker.get("status") or "") in _EXITED_WORKER_STATUSES
+        and not pid_is_alive(worker.get("pid"))
+    )
+
+
+def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_id: str) -> bool:
     """True if a delivery of this task still leases a run not shown to have exited."""
-    workers = state.get("workers") or {}
-    for record in ((state.get("queue") or {}).get("events") or {}).values():
-        run = record.get("lease_owner") or record.get("run_id")
-        if (
-            (record.get("intent") or {}).get("task_id") != task_id
-            or not run or record.get("lease_released_at")
-        ):
+    for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
+        intent = record.get("intent") or {}
+        named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
+        if intent.get("task_id") != task_id or not named or record.get("lease_released_at"):
             continue
-        worker = workers.get(run)
-        if (
-            not worker or str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
-            or pid_is_alive(worker.get("pid"))
-        ):
+        if len(named) > 1 or not _run_exit_proven(config, state, event_id, intent, *named):
             return True
     return False
 
 
 def _worktree_has_live_process(worktree_path: Path) -> bool:
-    """True if a visible process uses this checkout or its private git directory."""
+    """False only if no process can be shown or suspected to use this checkout."""
     try:
-        roots = (
-            str(worktree_path.resolve()),
-            str(Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()),
-        )
-        processes = list(Path("/proc").iterdir())
+        root = worktree_path.resolve()
+        gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
+        if not _scan_process_users((str(root), str(gitdir)), prefix="checkout"):
+            return False
+        names = _bounded_git_bytes(
+            worktree_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], None,
+        ).split(b"\0")
+        paths = {root / os.fsdecode(name) for name in names if name}
+        paths.update(path for path in gitdir.rglob("*"))
+        for path in paths:
+            if os.path.lexists(path) and stat.S_ISREG(path.lstat().st_mode):
+                with ExitStack() as guards:
+                    _take_write_lease(path, guards, prefix="checkout")
+        return False
     except (OSError, RuntimeError):
         return True
-
-    def inside(value: str) -> bool:
-        return any(value == root or value.startswith(root + "/") for root in roots)
-
-    for process in processes:
-        if not process.name.isdigit() or int(process.name) == os.getpid():
-            continue
-        try:
-            if inside(os.readlink(process / "cwd")) or any(
-                inside(os.fsdecode(arg))
-                for arg in (process / "cmdline").read_bytes().split(b"\0")
-            ):
-                return True
-            for descriptor in (process / "fd").iterdir():
-                if inside(os.readlink(descriptor)):
-                    return True
-        except OSError:
-            continue  # exited, or another user's process
-    return False
 
 
 _GIT_REDIRECT_ENV = (
@@ -1780,16 +1806,21 @@ def _owner_dispatch_safety_refusal(
     """
     try:
         _check_visible_index(worktree_path)
+        if any(
+            pid_is_alive(worker.get("pid"))
+            for worker in (state.get("workers") or {}).values()
+            if worker.get("task_id") == task_id
+            or worker.get("workspace_path") == str(worktree_path)
+        ) or any(
+            _paths_overlap(worktree_path, active)
+            for active in active_worker_workspace_roots(config, state)
+        ):
+            return "active_worker"
         if _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all"):
             lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
             if lease and lease.get("branch") and lease["branch"] != branch:
                 return "lease.branch"
-            if any(
-                _paths_overlap(worktree_path, active)
-                for active in active_worker_workspace_roots(config, state)
-            ):
-                return "active_worker"
-            if _unreleased_delivery(state, task_id):
+            if _unreleased_delivery(config, state, task_id):
                 return "queue.unreleased_lease"
         _check_quiet_checkout(worktree_path)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -2123,6 +2154,27 @@ def _same_owner_reopen_wip_may_resume(
     return verify, snapshot
 
 
+def _fast_forward_would_alter_wip(worktree_path: Path, base_sha: str, dirty: list[str]) -> bool:
+    """True if moving HEAD to base could change the status of owner WIP.
+
+    Incoming changes to a dirty path, to ignore or attribute rules, or to a
+    submodule pointer all can, even when git itself accepts the fast-forward.
+    """
+    fields = os.fsdecode(_bounded_git_bytes(
+        worktree_path, ["diff", "--raw", "--no-renames", "-z", "HEAD", base_sha, "--"], None,
+    )).split("\0")[:-1]
+    for meta, path in zip(fields[::2], fields[1::2]):
+        modes = meta.lstrip(":").split()[:2]
+        if "160000" in modes or Path(path).name in {".gitignore", ".gitattributes"}:
+            return True
+        if any(
+            path == name or path.startswith(name + "/") or name.startswith(path + "/")
+            for name in dirty
+        ):
+            return True
+    return False
+
+
 def _resume_owner_wip_worktree(worktree_path: Path, base_sha: str) -> tuple[bool, str]:
     """Reuse owner WIP untouched; only a non-overwriting fast-forward is tried.
 
@@ -2142,6 +2194,8 @@ def _resume_owner_wip_worktree(worktree_path: Path, base_sha: str) -> tuple[bool
         return entries, git("stash", "list", "--format=%H").stdout
 
     before, stashes = snapshot()
+    if _fast_forward_would_alter_wip(worktree_path, base_sha, [path for _, path in before]):
+        return True, "owner_wip_resumed"
     merged = git(
         "-c", "merge.autoStash=false", "-c", "rebase.autoStash=false",
         "merge", "--ff-only", "--no-autostash", base_sha,
@@ -2820,17 +2874,6 @@ def prepare_worker_workspace(
             f"worktree {worktree_path} base_relation_failed."
         )
 
-    if wip_verify is not None and wip_expected is not None:
-        try:
-            unchanged = wip_verify() == wip_expected
-        except (OSError, RuntimeError, ValueError):
-            unchanged = False
-        if not unchanged:
-            request.metadata.pop("owner_wip_resume_admitted", None)
-            return False, (
-                f"Cannot lease isolated worker worktree for {workspace_task_id}: "
-                f"worktree {worktree_path} owner_wip_changed_before_lease."
-            )
     request.metadata.pop("owner_wip_resume_applies", None)
     request.metadata.update(
         {
@@ -2854,6 +2897,21 @@ def prepare_worker_workspace(
         materialized_context_files = bind_external_worker_context(
             config, request, repository_id
         )
+    if wip_verify is not None and wip_expected is not None:
+        preserved = request.metadata.get("owner_wip_preserved")
+        try:
+            unchanged = wip_verify() == wip_expected and (
+                not preserved
+                or _owner_archive_matches(config, Path(preserved["archive"]), worktree_path)
+            )
+        except (OSError, RuntimeError, ValueError):
+            unchanged = False
+        if not unchanged:
+            request.metadata.pop("owner_wip_resume_admitted", None)
+            return False, (
+                f"Cannot lease isolated worker worktree for {workspace_task_id}: "
+                f"worktree {worktree_path} owner_wip_changed_before_lease."
+            )
     leases[workspace_task_id] = {
         "task_id": request.task_id,
         "workspace_task_id": workspace_task_id,
