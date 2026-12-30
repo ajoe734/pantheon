@@ -213,7 +213,7 @@ def test_readers_and_utc_probe(pair, tmp_path, monkeypatch):
     module.store.put_run({"run_id": "test", "parameters": params, "status": "queued"})
     with pytest.raises(module._RetrainFinished):
         module._execute_template_search("test", params)
-    run = module.get_run("test")
+    run = module.store.get_run("test")
     assert run["template_search"]["templates_attempted"] == 0
     assert module.list_alpha_replication_entries("tenant-a") == []
     row, = search.store.list("tenant-a", "other")

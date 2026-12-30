@@ -1607,14 +1607,33 @@ def probe_p2c_research_workflow(
     base_url: str,
     *,
     timeout_seconds: float = 5.0,
+    authorization: str | None = None,
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Executable read-only acceptance probe for Research Authority P2-C readiness (mutates zero state)."""
     root = str(base_url or "").rstrip("/")
     if not root:
         raise ValueError("base_url is required")
+    auth_token = (
+        str(authorization or "").strip()
+        or os.getenv("PANTHEON_RESEARCH_PROBE_TOKEN", "").strip()
+        or os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN", "").strip()
+        or "p2c-research-probe:viewer"
+    )
+    resolved_tenant = (
+        str(tenant_id or "").strip()
+        or os.getenv("PANTHEON_RESEARCH_PROBE_TENANT", "").strip()
+        or os.getenv("PANTHEON_TENANT_ID", "").strip()
+        or "tenant-dev"
+    )
 
     def _get(path: str) -> Any:
-        req = urllib.request.Request(f"{root}{path}", headers={"Accept": "application/json"}, method="GET")
+        req_headers = {
+            "Accept": "application/json",
+            "Authorization": auth_token if auth_token.startswith("Bearer ") else f"Bearer {auth_token}",
+            "X-Tenant-Id": resolved_tenant,
+        }
+        req = urllib.request.Request(f"{root}{path}", headers=req_headers, method="GET")
         with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
             return json.loads(resp.read().decode("utf-8"))
 

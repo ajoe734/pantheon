@@ -1351,6 +1351,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, pre_runs = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs",
+                        token="evolution-program-simulation:operator",
                         tenant_id=tenant_id,
                     )
                     pre_outbox_records = pre_outbox.get("records") or []
@@ -1578,6 +1579,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, mid_runs = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs",
+                        token="evolution-program-simulation:operator",
                         tenant_id=tenant_id,
                     )
                     mid_outbox_records = mid_outbox.get("records") or []
@@ -1720,6 +1722,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, research_run = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs/{run_id}",
+                        token="evolution-program-simulation:operator",
                         tenant_id=tenant_id,
                     )
                     task_id = research_run["task_id"]
@@ -1799,6 +1802,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, all_runs = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs",
+                        token="evolution-program-simulation:operator",
                         tenant_id=tenant_id,
                     )
                     # Check the family after replay even if Research returned no child ID.

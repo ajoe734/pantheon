@@ -667,6 +667,7 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
             [sys.executable, str(WORKFLOW_CLI_PATH), "--probe", "--url", base_url],
             env={
                 **os.environ,
+                "PANTHEON_RESEARCH_PROBE_TENANT": "tenant-alpha",
                 "PYTHONPATH": os.pathsep.join(
                     [str(REPO_ROOT)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
                 ),

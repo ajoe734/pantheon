@@ -167,8 +167,8 @@ class FastApiTransport:
     def __init__(self, client: TestClient) -> None:
         self.client = client
 
-    def __call__(self, method: str, path: str, body: dict | None):
-        response = self.client.request(method, path, json=body)
+    def __call__(self, method: str, path: str, body: dict | None, *, headers: dict | None = None):
+        response = self.client.request(method, path, json=body, headers=headers)
         if response.status_code >= 400:
             raise RuntimeError(f"HTTP {response.status_code}: {response.text}")
         return response.json()

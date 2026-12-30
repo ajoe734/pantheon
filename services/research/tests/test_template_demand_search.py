@@ -578,7 +578,7 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
         release.set()
     worker.join(100)
     assert not worker.is_alive(), 'real gate worker failed to terminate'
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == 'failed', run
     assert run['adapter'] == 'template_demand_gate'
     assert module.store.get_task(run['task_id'])['status'] == 'failed'
@@ -647,7 +647,7 @@ def test_weekend_search_receipts_and_latest_run(tmp_path, monkeypatch, configure
             if worker.name == 'retrain-executor-' + latest['run_id']:
                 worker.join(30)
                 assert not worker.is_alive()
-        run = service.get_run(latest['run_id'])
+        run = service.store.get_run(latest['run_id'])
         row, = store.list('tenant-a')
         result = row['discovery']['template_search']
         # The run record holds only its own receipts; the demand row keeps them all.
@@ -711,7 +711,7 @@ def test_template_runs_use_existing_resume_retry_capacity_and_cancel(tmp_path, m
     assert len(module.store.list_runs()) == 1
     module.resume_retrain_runs()
     assert {args[0] for args in launches} == {run['run_id']}
-    assert module.get_run(run['run_id'])['status'] == 'queued'
+    assert module.store.get_run(run['run_id'])['status'] == 'queued'
     # The existing terminal and retry paths retain the demand identity.
     module._finish_run(run['run_id'], 'failed', 'recorded owner unavailable', 'research-orchestrator')
     verified_actor = module._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
@@ -777,7 +777,7 @@ def test_real_worker_records_owner_failure_and_respects_cancel(tmp_path, monkeyp
         release.set()
     worker.join(5)
     assert not worker.is_alive()
-    run = module.get_run(run['run_id'])
+    run = module.store.get_run(run['run_id'])
     assert run['status'] == ('canceled' if cancel else 'failed')
     assert module.store.get_task(run['task_id'])['status'] == run['status']
     if not cancel:
@@ -848,7 +848,7 @@ def test_missing_or_stale_store_fails_closed_with_reason_recorded_on_demand(
             t.join(15)
             assert not t.is_alive()
 
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == 'failed'
     updated_demand = module.research_demand_store.list('tenant-a')[0]
     ts = updated_demand['discovery']['template_search']
@@ -885,7 +885,7 @@ def test_search_loads_the_governed_market_from_an_empty_authority_directory(tmp_
         if t.name == 'retrain-executor-' + run_id:
             t.join(150)
             assert not t.is_alive()
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == 'failed'
     ts = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']
     assert ts['attempts'] == {} and ts['templates_attempted'] == 0
@@ -1217,7 +1217,7 @@ def test_real_worker_marks_hosted_integrity_failure_on_run_and_task(tmp_path, mo
         release.set()
     worker.join(10)
     assert not worker.is_alive()
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'failed'
     assert run['failed_step'] == 'template_search'
     assert run['rejection']['detail'] == 'template_search_unavailable:template_integrity_mismatch:171'
@@ -1317,7 +1317,7 @@ def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
         if worker.name == 'retrain-executor-' + run_id:
             worker.join(15)
             assert not worker.is_alive(), 'hosted-shape refusal did not terminate'
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'failed', run
     if attested:
         assert run['rejection']['detail'] == 'template_search_unavailable:' + reason
@@ -1373,7 +1373,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
         if worker.name == 'retrain-executor-' + run_id:
             worker.join(10)
             assert not worker.is_alive()
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'completed'
     assert run['outcome_reason'] == expected
     assert run['template_search']['templates_attempted'] == 1
@@ -1630,7 +1630,7 @@ def test_template_search_records_the_end_day_next_to_the_survivorship_window(tmp
     trimmed = [d for d in days if d <= '2026-12-01']
     assert attested_sessions == [trimmed] and '2026-12-02' not in attested_sessions[0]
     demand_surv = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']['survivorship']
-    run_surv = module.get_run(run_id)['template_search']['survivorship']
+    run_surv = module.store.get_run(run_id)['template_search']['survivorship']
     for surv in (demand_surv, run_surv):
         assert surv['end_day'] == '2026-12-01'
         assert surv['window'] == {'first': trimmed[0], 'last': '2026-12-01', 'sessions': len(trimmed)}
@@ -1724,7 +1724,7 @@ def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_o
             if t.name == 'retrain-executor-' + run_id:
                 t.join(30)
                 assert not t.is_alive()
-        run_record = mod.get_run(run_id)
+        run_record = mod.store.get_run(run_id)
         observed['attested_sessions'] = attested_sessions
         observed['run_survivorship'] = run_record['template_search']['survivorship']
         observed['demand_survivorship'] = mod.research_demand_store.list('tenant-a')[0]['discovery']['template_search']['survivorship']
@@ -1779,7 +1779,7 @@ def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_o
             t.join(30)
             assert not t.is_alive()
     assert retry_attested == [days]
-    assert restarted_mod.get_run(retry_run['run_id'])['template_search']['survivorship']['end_day'] == '2026-12-03'
+    assert restarted_mod.store.get_run(retry_run['run_id'])['template_search']['survivorship']['end_day'] == '2026-12-03'
 
 
 def _established_tw_sessions(first: str = '2024-11-11', last: str = '2026-12-02', target_count: int = 501) -> list[str]:
@@ -2011,7 +2011,7 @@ def test_template_search_refuses_late_available_time_without_extra_reads_or_tria
             t.join(30)
             assert not t.is_alive()
 
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run['status'] == 'failed'
     ts = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']
     assert ts['templates_attempted'] == 0 and ts['attempts'] == {}
@@ -3053,7 +3053,7 @@ def test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_sam
         "    try:\n"
         "        m._execute_template_search(rid, params)\n"
         "    except (m._RetrainFinished, m._RetrainFailure) as exc:\n"
-        "        return m.get_run(rid)['template_search']['reason'], type(exc).__name__\n"
+        "        return m.store.get_run(rid)['template_search']['reason'], type(exc).__name__\n"
         "    raise AssertionError('search did not terminate')\n"
         "s1_reason, s1_exc = run_search(1, 'qlib_alpha158:KMID')\n"
         f"rss_log = Path({str(rss_log)!r})\n"
@@ -3065,7 +3065,7 @@ def test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_sam
         "                 'parameters': {'action_type': 'regime_classifier_fit', 'tenant_id': 'tenant-a', 'market': 'TW'},\n"
         "                 'events': []})\n"
         "try:\n"
-        "    m._execute_regime_fit('rrun-fit', m.get_run('rrun-fit')['parameters'])\n"
+        "    m._execute_regime_fit('rrun-fit', m.store.get_run('rrun-fit')['parameters'])\n"
         "except m._RetrainFinished as done:\n"
         "    fit_outcome = (done.outcome, done.reason)\n"
         "s2_reason, s2_exc = run_search(2, 'qlib_alpha158:KLEN')\n"
@@ -3078,7 +3078,7 @@ def test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_sam
         "    'services.research.regime.validation',\n"
         "}\n"
         "found = sorted(mod for mod in sys.modules if mod in forbidden or mod.split('.')[0] in forbidden)\n"
-        "fit_run = m.get_run('rrun-fit')\n"
+        "fit_run = m.store.get_run('rrun-fit')\n"
         "print(json.dumps({\n"
         "    's1': [s1_reason, s1_exc],\n"
         "    's2': [s2_reason, s2_exc],\n"

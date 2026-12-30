@@ -31,7 +31,8 @@ def test_unfiltered_read_cannot_drop_a_non_record_from_the_source_map(owner, sec
     module, client = owner
     path = getattr(module.store, section + "_path")
     path.write_text(json.dumps({**json.loads(path.read_text()), "lost": None}))
-    response = client.get(BASE + section)
+    headers = {"Authorization": "Bearer owner-totals:viewer", "X-Tenant-Id": "t1"} if section == "runs" else {}
+    response = client.get(BASE + section, headers=headers)
     assert response.status_code == 503
     assert response.json() == {"detail": "Incomplete research source read"}
 
@@ -44,18 +45,23 @@ def test_missing_collector_projection_fails_even_with_valid_ordinary_tasks(owner
     assert response.json() == {"detail": "Incomplete research source read"}
 
 
-def test_unfiltered_arrays_retain_unscoped_tasks_and_unstamped_runs_without_counts(owner):
+def test_unfiltered_arrays_retain_unscoped_tasks_and_scope_authenticated_runs(owner):
     module, client = owner
     headers = {"X-Tenant-Id": "t1"}
     tasks = client.get(BASE + "tasks", headers=headers)
     assert [r["task_id"] for r in tasks.json()] == [
         "mine", "other", "unknown", module.query_plan_store.list_tasks()[0]["task_id"]]
+    assert "x-total-count" not in tasks.headers and "x-export-total" not in tasks.headers
+    # Unauthenticated runs read is denied (fail closed).
+    assert client.get(BASE + "runs", headers=headers).status_code in (401, 403)
+    auth_headers = {"Authorization": "Bearer owner-totals:viewer", "X-Tenant-Id": "t1"}
     with patch.object(module.store, "list_tasks", side_effect=AssertionError("additional read")):
-        runs = client.get(BASE + "runs", headers=headers)
+        runs = client.get(BASE + "runs", headers=auth_headers)
+    assert runs.status_code == 200
     assert {r["run_id"]: r.get("tenant_id") for r in runs.json()} == {
-        "legacy": None, "foreign": None, "stamped": "t1"}
-    for response in (tasks, runs):
-        assert "x-total-count" not in response.headers and "x-export-total" not in response.headers
+        "legacy": "t1", "stamped": "t1"}
+    assert runs.headers["X-Total-Count"] == "2"
+    assert runs.headers["X-Export-Total-Count"] == "3"
 
 
 @pytest.mark.parametrize("change", ["omit", "replace", "reparent", "stamp"])
@@ -74,7 +80,7 @@ def test_legacy_run_projection_cannot_lose_or_reassign_a_source_record(owner, ch
         return [dict(rows[0], tenant_id="t1"), *rows[1:]]
 
     with patch.object(module, "_source_rows", altered):
-        response = client.get(BASE + "runs")
+        response = client.get(BASE + "runs", headers={"Authorization": "Bearer owner-totals:viewer", "X-Tenant-Id": "t1"})
     assert response.status_code == 503
     assert response.json() == {"detail": "Incomplete research source read"}
 
@@ -98,11 +104,12 @@ def test_concurrent_replacement_only_changes_next_read(owner, section):
         replacement.replace(path)
         return project(records)
 
+    headers = {"Authorization": "Bearer owner-totals:viewer", "X-Tenant-Id": "t1"} if section == "runs" else {}
     with patch.object(module, "_source_rows", after_read), patch.object(
         module.store, "_load_map", wraps=module.store._load_map
     ) as load:
-        response = client.get(BASE + section)
-        load.assert_called_once_with(path)
+        response = client.get(BASE + section, headers=headers)
     assert response.status_code == 200
-    assert len(response.json()) == (4 if section == "tasks" else 3)
-    assert len(client.get(BASE + section).json()) == (1 if section == "tasks" else 0)
+    assert [c.args[0] for c in load.call_args_list].count(path) == 1
+    assert len(response.json()) == (4 if section == "tasks" else 2)
+    assert len(client.get(BASE + section, headers=headers).json()) == (1 if section == "tasks" else 0)

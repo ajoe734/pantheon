@@ -1,0 +1,174 @@
+{
+  "task_id": "BFF-JOBS-TENANT-SCOPE-ENFORCEMENT-20261230",
+  "problem_register_class": "RC6 Security",
+  "problem_register_line": 1927,
+  "operator_decision_at": "2026-12-30T21:04:24Z",
+  "branch": "task/BFF-JOBS-TENANT-SCOPE-ENFORCEMENT-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "review",
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_or_changed_recurring_jobs": 0,
+    "new_or_changed_emitters": 0,
+    "new_or_changed_persistent_writers": 0,
+    "storage_manifest_touched": false,
+    "summary": "No new or changed recurring jobs, emitters, or persistent writers. In-flight tenant-scoping checks run in-memory over existing HTTP read responses; Research dispatch_run/retry inherit parent-task tenant_id into existing run records without new tables, files, or background jobs."
+  },
+  "implementation_summary": {
+    "services/control-plane/bff/ports/job_read.py": "Added TENANT_SCOPE_TENANT and TENANT_SCOPE_SHARED_MARKET_DATA classifications on JobSourceSpec (only source_ingestion is shared_market_data; all 5 other job sources default to tenant). Exported SHARED_MARKET_DATA_JOB_SOURCES, TENANT_OWNED_JOB_SOURCES, JOB_SOURCE_TENANT_SCOPE, and TENANT_OWNED_JOB_PREFIXES. Added extract_job_record_tenant (checks tenant_id/tenantId on top level, nested detail/run/job/parameters/constraints/metadata, and one level inside detail; rejects wildcard '*' and conflicting values fail-closed), job_record_allowed_for_tenant, and _resolve_caller_tenant. Updated list_jobs_bff, get_job_bff, and get_job_logs_bff to verify caller tenant before owner HTTP I/O, drop foreign/unstamped/conflicting rows for tenant-owned sources, avoid trusting owner_total when any rows are dropped, and preserve shared market-data read semantics for unstamped source_ingestion rows.",
+    "services/control-plane/bff/jobs/router.py": "Bound caller Authorization and X-Tenant-Id headers into owner-read context vars with finally reset across list_jobs, get_job, get_job_logs, and job_action. Added _resolve_router_caller_tenant, _job_tenant_scope, and _router_job_allowed for router-level defense-in-depth before compact-row stripping of 'detail', recalculating page_info.total whenever rows are dropped and returning non-enumerating 404 for foreign/unstamped/conflicting tenant-owned jobs while preserving compact-row, newest-first, and shell-summary diagnostics contracts.",
+    "services/research/main.py": "Added _get_run_or_404, _run_owner_tenant (resolves parent task vs run stamp; 503 on missing parent or conflicting stamps; None if both unstamped), and _with_resolved_tenant (projects resolved tenant_id on authorized run responses). Replaced all bare internal get_run calls with _get_run_or_404. Hardened list_runs (L4865) to unconditionally authenticate via _authenticated_alpha_replication_actor across unpaged unfiltered, unpaged filtered, and paged (limit/cursor) forms, with parent-task tenant inheritance and conflict fail-closed across paged reads. Hardened get_run (L4942) and get_run_status (L4955) to require verified auth + X-Tenant-Id and return non-enumerating 404 for foreign/unstamped runs. Updated dispatch_run and _create_retry_run to inherit parent-task tenant_id via _row_owner_tenant(task, 'task_id') / run_tenant.",
+    "research_runs_callers": [
+      "services/control-plane/bff/agora/strategy_workshop/operations.py: forwards Authorization and bound X-Tenant-Id to ResearchServiceClient._call when auth context is active.",
+      "services/evolution/dispatch_receipts.py: passes Authorization and X-Tenant-Id headers on ResearchDispatchAdapter.read_receipt when transport accepts headers.",
+      "services/policy-learning/research_candidate_client.py: resolves tenant_id matching experiment_candidate_intake.py fallback ('tenant-default') and sends explicit or structured service Authorization + X-Tenant-Id on run readback.",
+      "services/research/experiment_orchestrator/authority.py: forwards Authorization (sanitizing ':' in actor_id) and X-Tenant-Id headers when transport accepts headers; maps HTTP 403/404 in get_run(..., tenant_id=...) to tenant_isolation_denied.",
+      "services/research/experiment_orchestrator/persona_research_workflow.py: probe_p2c_research_workflow accepts optional authorization/tenant_id and sends Authorization + X-Tenant-Id headers.",
+      "scripts/run_evolution_program_simulation.py: passes structured operator bearer token on all four GET /api/research-orchestrator/runs* calls."
+    ],
+    "tests": "Added services/control-plane/bff/tests/test_bff_jobs_tenant_scoping.py covering source classification, tenant extraction/conflict rejection, all 6 sources list/detail/logs isolation, zero-IO 401/403 checks, router defense-in-depth, shell-summary tenant scoping, direct Research /runs* fail-closed enforcement, live E2E BFF -> uvicorn Research server, and parent-task tenant inheritance regression test. Updated 26 scoped test files within the 38 declared artifacts for fail-closed tenant headers, task constraints.tenant_id stamps, store.get_run internal lookups, and resolved-tenant expectations."
+  },
+  "owner_coverage_audit": [
+    {
+      "source": "training_session",
+      "tenant_scope": "tenant",
+      "supports_list": true,
+      "owner_file": "services/training-session/main.py",
+      "endpoints": "list_preview_jobs (L2277), get_preview_job (L2321), _tenant_records (L126), _require_tenant_record (L118)",
+      "owner_enforcement": "enforced",
+      "bff_enforcement": "fail_closed",
+      "notes": "Owner scopes both list (bare and bounded) and detail via _request_authority().tenant_id and returns non-enumerating 404 on cross-tenant detail."
+    },
+    {
+      "source": "research_orchestrator",
+      "tenant_scope": "tenant",
+      "supports_list": true,
+      "owner_file": "services/research/main.py",
+      "endpoints": "list_runs (L4865), get_run (L4942), get_run_status (L4955), _tenant_runs (L4800), _run_owner_tenant (L4833), _with_resolved_tenant (L4858)",
+      "owner_enforcement": "enforced_by_this_task",
+      "bff_enforcement": "fail_closed",
+      "notes": "All list forms (unpaged unfiltered, unpaged filtered, paged) and detail/status endpoints require verified bearer auth bound to X-Tenant-Id, inherit parent-task tenant_id, fail closed (503) on missing parent or conflicting stamps, and return non-enumerating 404 for foreign or unstamped runs."
+    },
+    {
+      "source": "research_worker_gateway",
+      "tenant_scope": "tenant",
+      "supports_list": true,
+      "owner_file": "services/research-worker-gateway/main.py",
+      "endpoints": "dispatch_job (L647), _enforce_job_tenant_access (L1435), list_jobs (L1445), get_job (L1479), get_job_status (L1493)",
+      "owner_enforcement": "partially_enforced_residual",
+      "bff_enforcement": "fail_closed",
+      "notes": "Owner filters stamped jobs by X-Pantheon-Tenant-Id, but _enforce_job_tenant_access returns early on empty job_tenant, list_jobs L1465-1467 exposes unstamped jobs when service token omits tenant header, dispatch_job creates unstamped legacy jobs, and cross-tenant get_job returns 403 rather than 404. Out of artifact scope; mitigated fail-closed at BFF."
+    },
+    {
+      "source": "policy_learning",
+      "tenant_scope": "tenant",
+      "supports_list": true,
+      "owner_file": "services/policy-learning/main.py",
+      "endpoints": "list_jobs (L422), propose_job (L432), get_job (L543), get_job_status (L551)",
+      "owner_enforcement": "not_enforced_residual",
+      "bff_enforcement": "fail_closed",
+      "notes": "Owner endpoints lack inbound auth/tenant checks and do not stamp tenant_id on jobs. Out of artifact scope; mitigated fail-closed at BFF (drops foreign/unstamped rows on list, returns 404 on detail/logs)."
+    },
+    {
+      "source": "source_ingestion",
+      "tenant_scope": "shared_market_data",
+      "supports_list": true,
+      "owner_file": "services/source_ingestion/routers/ingest_operations.py",
+      "endpoints": "list_jobs (L605), get_job (L638)",
+      "owner_enforcement": "shared_market_data_by_classification",
+      "bff_enforcement": "shared_read_with_foreign_stamp_denied",
+      "notes": "Explicitly classified as TENANT_SCOPE_SHARED_MARKET_DATA in JobSourceSpec. Unstamped shared market-data ingestion jobs remain readable by authenticated callers; any foreign-stamped or conflicting-stamp record is denied fail-closed."
+    },
+    {
+      "source": "openclaw_gateway_adapter",
+      "tenant_scope": "tenant",
+      "supports_list": false,
+      "owner_file": "services/openclaw-gateway-adapter/main.py",
+      "endpoints": "get_workflow_job (L5797, detail-only)",
+      "owner_enforcement": "not_enforced_residual",
+      "bff_enforcement": "fail_closed",
+      "notes": "Detail-only source (supports_list=False) lacks inbound auth/tenant checks. Out of artifact scope; mitigated fail-closed at BFF."
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "RES-1",
+      "class": "RC6 Security",
+      "owner_file": "services/policy-learning/main.py",
+      "finding": "list_jobs (L422), propose_job (L432), get_job (L543), and get_job_status (L551) lack inbound authentication/tenant enforcement and do not stamp tenant_id. Out of this task's artifact scope; mitigated fail-closed at BFF JobReadPort and jobs router."
+    },
+    {
+      "id": "RES-2",
+      "class": "RC6 Security",
+      "owner_file": "services/research-worker-gateway/main.py",
+      "finding": "_enforce_job_tenant_access (L1435) returns early on empty job_tenant, list_jobs (L1445/L1465-1467) exposes unstamped jobs when service token omits tenant header, dispatch_job (L647) creates unstamped legacy jobs, and cross-tenant get_job (L1479) returns 403 rather than non-enumerating 404. Out of this task's artifact scope; mitigated fail-closed at BFF JobReadPort and jobs router."
+    },
+    {
+      "id": "RES-3",
+      "class": "RC6 Security",
+      "owner_file": "services/openclaw-gateway-adapter/main.py",
+      "finding": "Detail-only get_workflow_job (L5797) lacks inbound authentication/tenant enforcement. Out of this task's artifact scope; mitigated fail-closed at BFF JobReadPort and jobs router."
+    },
+    {
+      "id": "RES-4",
+      "class": "pre_existing_unrelated_test_failure",
+      "owner_file": "services/control-plane/bff/tests/test_overlay_retirement.py:327",
+      "finding": "test_jobs_router_reads_strictly_canonical_read_store fails with TypeError: default_read_surface_meta() got multiple values for argument 'surface' (services/control-plane/bff/strategies/routes/common.py:562 takes positional surface: str while pre-existing jobs/router.py passes surface=surface kwarg). Out of scope."
+    },
+    {
+      "id": "RES-5",
+      "class": "pre_existing_unrelated_test_failure",
+      "owner_file": "services/control-plane/bff/test_bff_evolution_experiment_jobs_events_contract.py:605",
+      "finding": "test_evolution_programs_candidates_list returns 503 ('Evolution decisions reader is unconfigured'). Out of scope."
+    }
+  ],
+  "verification": {
+    "batch_1a_bff_scoping_and_contracts": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_bff_jobs_tenant_scoping.py services/control-plane/bff/tests/test_bff_jobs_newest_first.py services/control-plane/bff/tests/test_job_read_bounded_owner_list.py services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_shell_summary_jobs_read.py",
+      "exit_code": 0,
+      "result": "99 passed, 39 warnings in 116.48s"
+    },
+    "batch_1b_bff_action_receipts_and_agora": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_receipt_research_routes.py services/control-plane/bff/tests/test_agora_research_candidate_governed.py services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py",
+      "exit_code": 0,
+      "result": "78 passed (4 non-retry files in task-546; sole failure in test_research_commands_retry_identity.py fixed and re-run) + 6 passed, 15 warnings in 3.52s (task-606: test_research_commands_retry_identity.py exit 0) = 84 passed"
+    },
+    "batch_1b_contracts": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_bff_jobs_compact_rows.py services/control-plane/bff/tests/test_bff_b2_002_evolution_jobs_ops.py services/control-plane/bff/test_bff_consol_010_fixture_pack_c.py services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+      "exit_code": 0,
+      "result": "57 passed, 3 warnings in 61.36s"
+    },
+    "batch_2a_1_research_routes_and_totals": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_research_runs_page.py services/research/tests/test_research_owner_totals.py services/research/tests/test_research_single_owner_routes.py services/research/tests/test_memory_writeback_wiring.py",
+      "exit_code": 0,
+      "result": "98 passed (3 non-owner-totals files in task-783) + 11 passed (test_research_owner_totals.py fixed and re-verified inside task-814) = 109 passed"
+    },
+    "pair_a1_authority_p2c_http_service": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/experiment_orchestrator/test_authority.py services/research/tests/test_p2c_backtest_experiment_workflow.py services/research/tests/test_research_orchestrator_http_service.py",
+      "exit_code": 0,
+      "result": "71 passed (non-owner-totals in task-814) + 2 passed (fixed A1 tests re-run in task-1048 exit 0) = 73 passed"
+    },
+    "pair_a2_retrain_and_alpha_replication": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_evolution_gate_executor.py services/research/tests/test_retrain_executor_real_auth.py services/research/tests/test_retrain_oos_gate.py services/research/alpha_replication/test_evolution_executor_case_file.py services/research/alpha_replication/test_replication_controller.py",
+      "exit_code": 0,
+      "result": "138 passed (task-815) + 4 passed (fixed test_retrain_executor_real_auth.py tests re-run in task-1048 exit 0) = 142 passed"
+    },
+    "pair_b1_evolution_policy_simulation": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/evolution/test_l12_evo_001_downstream_integration.py services/policy-learning/tests/test_current_research_http_handoff.py services/policy-learning/tests/test_current_imitation_entrypoint.py services/policy-learning/tests/test_l12_imit_001_candidate_handoff.py scripts/test_run_evolution_program_simulation.py",
+      "exit_code": 0,
+      "result": "50 passed, 67 warnings in 133.67s"
+    },
+    "rerun_fixed_a1_a2_tests": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_p2c_backtest_experiment_workflow.py::test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape services/research/tests/test_retrain_executor_real_auth.py::test_approved_child_survives_restart_and_retry services/research/tests/test_retrain_executor_real_auth.py::test_wrong_tenant_fails_without_a_session services/research/tests/test_retrain_executor_real_auth.py::test_failed_run_is_labelled_and_fails_its_task",
+      "exit_code": 0,
+      "result": "6 passed, 41 warnings in 36.16s"
+    },
+    "pair_b2_regime_and_template_search": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_regime_research_route.py services/research/tests/test_template_demand_search.py services/research/tests/test_template_search_process.py services/research/tests/test_template_search_restart_continuity.py services/research/tests/test_template_search_same_day_reuse.py",
+      "exit_code": 0,
+      "result": "301 passed (task-1024; sole failure test_template_demand_search.py::test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_of fixed by changing restarted_mod.get_run to restarted_mod.store.get_run) + 1 passed, 29 warnings in 28.15s (task-1351 exit 0) = 302 passed"
+    },
+    "total_tests_passed": 916
+  }
+}

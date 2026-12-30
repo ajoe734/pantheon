@@ -398,7 +398,12 @@ def test_controller_evidence_refs_dereference_real_fastapi_authority(
         )
         route_prefix, identity_field = ref_routes[prefix]
         authority_id = evidence_ref.removeprefix(prefix)
-        response = service_client.get(f"{route_prefix}{authority_id}")
+        req_headers = (
+            {"Authorization": "Bearer repl-reader:viewer", "X-Tenant-Id": "tenant-a"}
+            if route_prefix == "/api/research-orchestrator/runs/"
+            else {}
+        )
+        response = service_client.get(f"{route_prefix}{authority_id}", headers=req_headers)
         assert response.status_code == 200
         assert response.json()[identity_field] == authority_id
 

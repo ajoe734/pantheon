@@ -82,10 +82,15 @@ def post_imitation_candidate_intake_http(
         except ImportError:
             pass
 
-    # Attach tenant identity header if present on candidate and not explicitly provided
-    tenant_id = candidate.get("tenant_id") or (candidate.get("dataset_lineage") or {}).get("tenant_id")
+    # Attach tenant identity header matching experiment_candidate_intake.py fallback
+    tenant_id = str(
+        (candidate.get("dataset_lineage") or {}).get("tenant_id")
+        or candidate.get("tenant_id")
+        or (candidate.get("dataset_ref") if isinstance(candidate.get("dataset_ref"), dict) else {}).get("tenant_id")
+        or "tenant-default"
+    ).strip()
     if tenant_id and "X-Tenant-Id" not in headers and "x-tenant-id" not in {k.lower() for k in headers}:
-        headers["X-Tenant-Id"] = str(tenant_id)
+        headers["X-Tenant-Id"] = tenant_id
 
     req = urllib.request.Request(
         intake_url,
@@ -128,10 +133,29 @@ def post_imitation_candidate_intake_http(
     # Perform exact readback verification via GET /api/research-orchestrator/runs/{run_id}
     readback_url = f"{base_url}/api/research-orchestrator/runs/{run_id}"
     readback_headers = {"Accept": "application/json"}
-    if "Authorization" in headers:
-        readback_headers["Authorization"] = headers["Authorization"]
-    if "X-Tenant-Id" in headers:
-        readback_headers["X-Tenant-Id"] = headers["X-Tenant-Id"]
+    explicit_auth = next(
+        (v for k, v in (auth_headers or {}).items() if k.lower() == "authorization" and str(v).strip()),
+        None,
+    )
+    if explicit_auth:
+        readback_headers["Authorization"] = str(explicit_auth)
+    else:
+        research_token = (
+            os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN")
+            or os.getenv("RESEARCH_SERVICE_TOKEN")
+            or ""
+        ).strip()
+        readback_headers["Authorization"] = (
+            f"Bearer {research_token}" if research_token else "Bearer policy-learning-client:service"
+        )
+    explicit_tenant = next(
+        (v for k, v in headers.items() if k.lower() == "x-tenant-id" and str(v).strip()),
+        None,
+    )
+    if explicit_tenant:
+        readback_headers["X-Tenant-Id"] = str(explicit_tenant)
+    elif tenant_id:
+        readback_headers["X-Tenant-Id"] = tenant_id
 
     readback_req = urllib.request.Request(
         readback_url,

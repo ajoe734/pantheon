@@ -2012,13 +2012,14 @@ def dispatch_run(task_id: str, body: DispatchRunBody) -> Dict[str, Any]:
             elif isinstance(ref, dict):
                 initial_artifact_refs.append(dict(ref))
 
+    task_owner = _row_owner_tenant(task, "task_id")
     run: Dict[str, Any] = {
         "id": run_id, "run_id": run_id, "task_id": task_id, "stage_id": stage_id_val,
         "attempt_number": 1, "parent_run_id": None, "root_run_id": run_id,
         "adapter": adapter, "requested_mode": requested_mode, "dispatch_mode": dispatch_mode,
         "status": status, "production_activation": "disabled",
         "input_refs": body.input_refs, "parameters": body.parameters, "created_by": body.actor_id,
-        "tenant_id": body.parameters.get("tenant_id") or getattr(body, "tenant_id", None) or task.get("tenant_id"),
+        "tenant_id": body.parameters.get("tenant_id") or getattr(body, "tenant_id", None) or task_owner,
         "user_id": body.parameters.get("user_id") or body.actor_id or getattr(body, "user_id", None) or task.get("user_id"),
         "created_at": timestamp, "updated_at": timestamp, "idempotency_key": body.idempotency_key,
         "rejection": rejection, "events": events, "artifact_refs": initial_artifact_refs,
@@ -4854,6 +4855,12 @@ def _run_owner_tenant(run: Dict[str, Any]) -> Optional[str]:
     return stamp
 
 
+def _with_resolved_tenant(run: Dict[str, Any], tenant_id: str) -> Dict[str, Any]:
+    if str(run.get("tenant_id") or "").strip():
+        return run
+    return {**run, "tenant_id": tenant_id}
+
+
 @app.get("/api/research-orchestrator/runs")
 def list_runs(
     response: Response,
@@ -4885,7 +4892,7 @@ def list_runs(
         _check_source_rows(expected, rows, "run_id")
         mine = _tenant_runs(rows, tenant_id)
         _export_total_headers(response, len(mine), len(rows))
-        return mine
+        return [_with_resolved_tenant(r, tenant_id) for r in mine]
     every = store.list_runs()  # one snapshot: totals, ownership and matches describe the same rows
     matches = (
         r for r in every
@@ -4897,16 +4904,30 @@ def list_runs(
         mine = _tenant_runs(every, tenant_id)
         _export_total_headers(response, len(mine), len(every))
         wanted = {r.get("run_id") for r in matches}
-        return [r for r in mine if r.get("run_id") in wanted]
+        return [_with_resolved_tenant(r, tenant_id) for r in mine if r.get("run_id") in wanted]
+    try:
+        tasks = list(store.task_snapshot().items()) + list(query_plan_store.task_snapshot().items())
+    except ValueError as exc:
+        raise _incomplete_source() from exc
+    task_owner = {tid: _row_owner_tenant(task, "task_id") for tid, task in tasks if isinstance(task, dict)}
+
+    def _paged_owner(run: Dict[str, Any]) -> Optional[str]:
+        stamp = _row_owner_tenant(run, "run_id")
+        tid = run.get("task_id")
+        parent_owner = task_owner.get(tid) if tid is not None else None
+        if parent_owner is not None and stamp is not None and stamp != parent_owner:
+            raise _incomplete_source()
+        return parent_owner or stamp
+
     page_size = limit or 50
     after = _decode_run_cursor(cursor) if cursor else None
     mine = (
         r for r in matches
-        if _row_owner_tenant(r, "run_id") == tenant_id
+        if _paged_owner(r) == tenant_id
         and (after is None or _run_page_key(r) < after)
     )
     window = heapq.nlargest(page_size + 1, mine, key=_run_page_key)
-    items = window[:page_size]
+    items = [_with_resolved_tenant(r, tenant_id) for r in window[:page_size]]
     return {
         "tenant_id": tenant_id,
         "items": items,
@@ -4927,7 +4948,7 @@ def get_run(
     run = _get_run_or_404(run_id)
     if _run_owner_tenant(run) != tenant_id:
         raise HTTPException(status_code=404, detail="research run not found")
-    return run
+    return _with_resolved_tenant(run, tenant_id)
 
 
 @app.get("/api/research-orchestrator/runs/{run_id}/status")
@@ -5286,7 +5307,7 @@ def _create_retry_run(
         "dispatch_mode": run.get("dispatch_mode", "stub"), "status": "queued",
         "production_activation": "disabled", "input_refs": run.get("input_refs", []),
         "parameters": run.get("parameters", {}), "created_by": verified_actor_id,
-        "tenant_id": run.get("tenant_id") or task.get("tenant_id"), "user_id": run.get("user_id") or task.get("user_id"),
+        "tenant_id": run_tenant or run.get("tenant_id") or task.get("tenant_id"), "user_id": run.get("user_id") or task.get("user_id"),
         "created_at": timestamp, "updated_at": timestamp, "idempotency_key": b.idempotency_key,
         "retry": retry_record,
         "events": events, "artifact_refs": [], "proposal_refs": [], "registry_writebacks": [],

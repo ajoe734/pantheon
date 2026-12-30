@@ -85,9 +85,10 @@ def integrated_state(tmp_path, monkeypatch, execution_approvals):
         *,
         payload: dict[str, Any] | None = None,
         timeout: float,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, Any]:
         del timeout
-        response = research_client.request(method, _path(url), json=payload)
+        response = research_client.request(method, _path(url), json=payload, headers=headers)
         if response.status_code >= 400:
             raise _http_error(url, response.status_code)
         return response.status_code, response.json()

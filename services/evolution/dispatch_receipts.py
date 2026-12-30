@@ -24,6 +24,7 @@ that the refusal is now explicit and recorded instead of implied.
 from __future__ import annotations
 
 import http.client
+import inspect
 import json
 import os
 import urllib.error
@@ -121,12 +122,15 @@ def _http_json(
     *,
     payload: Mapping[str, Any] | None = None,
     timeout: float,
+    headers: Mapping[str, str] | None = None,
 ) -> tuple[int, Any]:
     data = json.dumps(dict(payload)).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
     if data is not None:
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req_headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         status = response.status
         body = response.read().decode("utf-8")
@@ -269,6 +273,21 @@ class ResearchPlaneAdapter:
             raise ValueError("run-create response carried no run_id")
         return str(run_id)
 
+    @staticmethod
+    def _research_auth_headers(tenant_id: str) -> dict[str, str]:
+        if not tenant_id:
+            return {}
+        token = (
+            os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN")
+            or os.getenv("EVOLUTION_RESEARCH_SERVICE_TOKEN")
+            or os.getenv("RESEARCH_SERVICE_TOKEN")
+            or "evolution-dispatch-worker:service"
+        ).strip()
+        return {
+            "Authorization": token if token.startswith("Bearer ") else f"Bearer {token}",
+            "X-Tenant-Id": tenant_id,
+        }
+
     # -- readback -----------------------------------------------------------
 
     def read_receipt(
@@ -278,11 +297,20 @@ class ResearchPlaneAdapter:
         expected_intent: Mapping[str, Any] | None = None,
     ) -> DispatchReceipt:
         """Read the full run record back, validate its tenant/decision, classify it."""
+        tenant_id = str((expected_intent or {}).get("tenant_id") or "").strip()
+        req_headers = self._research_auth_headers(tenant_id)
         try:
+            call_kwargs: dict[str, Any] = {"timeout": self.timeout}
+            if req_headers:
+                accepted = inspect.signature(self._http_json).parameters
+                if "headers" in accepted or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted.values()
+                ):
+                    call_kwargs["headers"] = req_headers
             status, body = self._http_json(
                 "GET",
                 f"{self.api_url}/api/research-orchestrator/runs/{downstream_ref_id}",
-                timeout=self.timeout,
+                **call_kwargs,
             )
         except urllib.error.HTTPError as exc:
             outcome = _classify_http_error(exc)

@@ -78,7 +78,7 @@ def test_experiment_admission_changes_owner_once(tmp_path, monkeypatch):
 def test_job_admission_executes_real_orchestrator(research_client, tmp_path, monkeypatch):
     for key, value in _JWT_ENV.items():
         monkeypatch.setenv(key, value)
-    task = research_client.post("/api/research-orchestrator/tasks", json={"title": "bounded run", "objective": "test", "actor_id": "tenant-a"}).json()
+    task = research_client.post("/api/research-orchestrator/tasks", json={"title": "bounded run", "objective": "test", "actor_id": "tenant-a", "constraints": {"tenant_id": "tenant-a"}}).json()
     run = research_client.post(f"/api/research-orchestrator/tasks/{task['task_id']}/runs", json={"adapter": "stub", "requested_mode": "stub", "dispatch_mode": "stub"}).json()
     job_id = "job-orchestrator-" + run["run_id"]
 
@@ -90,8 +90,11 @@ def test_job_admission_executes_real_orchestrator(research_client, tmp_path, mon
     monkeypatch.setattr(registry, "_DEFAULT_ADAPTERS", [adapter])
 
     class Reads:
-        def get_job_bff(self, jid):
-            result = research_client.get("/api/research-orchestrator/runs/" + jid.removeprefix("job-orchestrator-"))
+        def get_job_bff(self, jid: str):
+            result = research_client.get(
+                "/api/research-orchestrator/runs/" + jid.removeprefix("job-orchestrator-"),
+                headers={"Authorization": _tok("tenant-a"), "X-Tenant-Id": "tenant-a"},
+            )
             return {"job_id": jid, **result.json()} if result.status_code == 200 else None
 
     reads = Reads()

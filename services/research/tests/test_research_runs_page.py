@@ -17,11 +17,15 @@ def research(tmp_path, monkeypatch):
                        "JWT_AUDIENCE": AUDIENCE, "MFA_REQUIRED": "false"}.items():
         monkeypatch.setenv("PANTHEON_RESEARCH_" + key, value)
     module = _load_service_module(data_dir=str(tmp_path))
+    module.store.put_task({"task_id": "task-mine", "constraints": {"tenant_id": TENANT}})
+    module.store.put_task({"task_id": "task-other", "constraints": {"tenant_id": "tenant-other"}})
+    module.store.put_task({"task_id": "task-unstamped", "constraints": {}})
     for i in range(260):
         tenant = TENANT if i % 3 else "tenant-other"
-        module.store.put_run({"run_id": f"r{i:03d}", "tenant_id": tenant, "status": "completed",
+        task_id = "task-mine" if tenant == TENANT else "task-other"
+        module.store.put_run({"run_id": f"r{i:03d}", "task_id": task_id, "tenant_id": tenant, "status": "completed",
                               "created_at": f"2026-11-{1 + i % 28:02d}T00:00:{i % 60:02d}Z"})
-    module.store.put_run({"run_id": "r-unstamped", "status": "completed", "created_at": "2026-12-31T00:00:00Z"})
+    module.store.put_run({"run_id": "r-unstamped", "task_id": "task-unstamped", "status": "completed", "created_at": "2026-12-31T00:00:00Z"})
     return module, TestClient(module.app)
 
 
@@ -61,9 +65,17 @@ def test_page_requires_auth_and_rejects_cross_tenant(research):
     assert client.get(PAGE, params={"limit": 5}, headers=other).status_code == 403
 
 
-def test_old_unscoped_list_is_unchanged(research):
+def test_unscoped_list_requires_auth_and_scopes_to_caller_tenant(research):
     _, client = research
-    rows = client.get(PAGE).json()  # no limit/cursor: the unscoped list, no auth change
-    assert isinstance(rows, list) and len(rows) == 261
-    filtered = client.get(PAGE, params={"status": "completed", "task_id": "none"}).json()
+    # Unauthenticated list is now rejected (fail closed).
+    assert client.get(PAGE).status_code in (401, 403)
+    assert client.get(PAGE, params={"status": "completed", "task_id": "none"}).status_code in (401, 403)
+    # Authenticated unpaged list scopes strictly to the caller tenant; unstamped rows excluded.
+    resp = client.get(PAGE, headers=_headers())
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()
+    assert isinstance(rows, list) and len(rows) == 173
+    assert all(r["tenant_id"] == TENANT for r in rows)
+    assert "r-unstamped" not in {r["run_id"] for r in rows}
+    filtered = client.get(PAGE, params={"status": "completed", "task_id": "none"}, headers=_headers()).json()
     assert filtered == []

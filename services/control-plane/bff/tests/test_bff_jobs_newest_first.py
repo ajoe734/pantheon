@@ -129,6 +129,7 @@ def _real_worker_gateway_row(
     return {
         "id": job_id,
         "job_id": job_id,
+        "tenant_id": "tenant-dev",
         "worker": "factor-backtest-worker",
         "task_id": "rtask-20261101-01",
         "run_id": f"rrun-for-{job_id}",
@@ -226,6 +227,7 @@ def _real_policy_learning_row(
     return {
         "id": job_id,
         "job_id": job_id,
+        "tenant_id": "tenant-dev",
         "policy_id": "pol-alloc-v1",
         "objective": "offline bandit policy evaluation",
         "adapter": "contextual_bandit",
@@ -376,6 +378,7 @@ def test_jobs_list_orders_newest_first_by_started_at_then_created_at_tie_break_i
             "items": [
                 {
                     "job_id": "pvjob-20261105-001",
+                    "tenant_id": "tenant-dev",
                     "status": "running",
                     "created_at": "2026-11-01T01:00:00Z",
                     "started_at": "2026-11-05T16:30:00Z",
@@ -494,7 +497,7 @@ def test_jobs_list_pagination_walks_every_page_once_with_unchanged_total(
     )
     serve(
         "training_session",
-        {"items": [{"job_id": "pvjob-20261105-a", "status": "completed", "started_at": "2026-11-05T09:00:00Z"}]},
+        {"items": [{"job_id": "pvjob-20261105-a", "tenant_id": "tenant-dev", "status": "completed", "started_at": "2026-11-05T09:00:00Z"}]},
     )
     serve(
         "source_ingestion",

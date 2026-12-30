@@ -80,12 +80,13 @@ def _client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     def fake_request_json(self, authority: str, method: str, base_url: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Any:
         if authority == "research_orchestrator":
+            req_headers = {"Authorization": "Bearer owner-reader:operator", "X-Tenant-Id": _TENANT_A}
             if method.upper() == "GET":
-                resp = test_backend_client.get(path)
+                resp = test_backend_client.get(path, headers=req_headers)
             elif method.upper() == "POST":
-                resp = test_backend_client.post(path, json=payload)
+                resp = test_backend_client.post(path, json=payload, headers=req_headers)
             else:
-                resp = test_backend_client.request(method, path, json=payload)
+                resp = test_backend_client.request(method, path, json=payload, headers=req_headers)
             if resp.status_code >= 400:
                 detail = "canonical request was rejected"
                 try:
@@ -109,9 +110,10 @@ def _client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 def _wait_owner_plan_runs(test_backend_client: TestClient, plan_id: str, expected: int) -> list[Dict[str, Any]]:
+    owner_headers = {"Authorization": "Bearer owner-reader:viewer", "X-Tenant-Id": _TENANT_A}
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        response = test_backend_client.get("/api/research-orchestrator/runs")
+        response = test_backend_client.get("/api/research-orchestrator/runs", headers=owner_headers)
         assert response.status_code == 200, response.text
         runs = [
             run for run in response.json()
@@ -125,9 +127,10 @@ def _wait_owner_plan_runs(test_backend_client: TestClient, plan_id: str, expecte
 
 
 def _wait_owner_terminal(test_backend_client: TestClient, run_id: str) -> Dict[str, Any]:
+    owner_headers = {"Authorization": "Bearer owner-reader:viewer", "X-Tenant-Id": _TENANT_A}
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        response = test_backend_client.get(f"/api/research-orchestrator/runs/{run_id}")
+        response = test_backend_client.get(f"/api/research-orchestrator/runs/{run_id}", headers=owner_headers)
         assert response.status_code == 200, response.text
         run = response.json()
         if run.get("status") in {"completed", "failed", "rejected", "canceled"}:
@@ -640,7 +643,10 @@ def test_end_to_end_outbox_consumer_dispatch(monkeypatch: pytest.MonkeyPatch) ->
     assert worker.drain_research_outbox() == 0
 
     # 6. Prove repeated dispatch against authoritative research owner has 1 owner effect
-    run_owner = test_backend_client.get(f"/api/research-orchestrator/runs/{run_id}").json()
+    run_owner = test_backend_client.get(
+        f"/api/research-orchestrator/runs/{run_id}",
+        headers={"Authorization": "Bearer owner-reader:viewer", "X-Tenant-Id": _TENANT_A},
+    ).json()
     task_id_for_dup = run_owner["task_id"]
     dup_dispatch = test_backend_client.post(
         f"/api/research-orchestrator/tasks/{task_id_for_dup}/runs",
@@ -1052,7 +1058,10 @@ def test_mounted_cancel_running_plan_reaches_owner_and_fences(monkeypatch: pytes
     assert res_cancel.status_code == 200
     assert res_cancel.json()["data"]["status"] == "cancelled"
 
-    owner_run = owner_client.get(f"/api/research-orchestrator/runs/{run_id}").json()
+    owner_run = owner_client.get(
+        f"/api/research-orchestrator/runs/{run_id}",
+        headers={"Authorization": "Bearer owner-reader:viewer", "X-Tenant-Id": _TENANT_A},
+    ).json()
     assert owner_run["status"] in {"canceled", "completed"}
     if owner_run["status"] == "canceled":
         assert owner_run.get("cancellation_fence") is not None
