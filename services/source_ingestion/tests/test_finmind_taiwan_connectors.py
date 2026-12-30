@@ -809,3 +809,25 @@ def test_r23_broker_agreeing_or_single_request_date_fetches_once(
         records = _broker_job(request_dates, job)
     assert opened.call_count == 1
     assert records and {r.source_id.split(":")[2] for r in records} == {"2026-12-24"}
+
+
+_R24_ROW = {"date": "2026-12-24", "stock_id": "2330", "securities_trader": "A", "securities_trader_id": "1001",
+            "buy": 1, "sell": 0}
+
+
+@pytest.mark.parametrize("payload", [
+    {"date": "2026-12-23", "data": [_R24_ROW]},
+    {"trade_date": "2026-12-23", "data": [_R24_ROW]},
+    {"data": {"date": "2026-12-23", "data": [_R24_ROW]}},
+    {"data": [_R24_ROW], "items": [{**_R24_ROW, "date": "2026-12-23"}]},
+    {"stock_id": "2317", "data": [_R24_ROW]},
+])
+def test_r24_branch_detail_judges_the_whole_envelope(payload) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanBrokerDailyReportAdapter
+
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    with pytest.raises(SourceEvidenceError):
+        adapter.branch_detail_records_from_payload(payload)
+    agreeing = {"date": "2026-12-24", "stock_id": "2330", "data": [_R24_ROW]}
+    assert len(adapter.branch_detail_records_from_payload(agreeing)) == 1

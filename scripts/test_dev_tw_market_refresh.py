@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import io
 import os
@@ -1421,6 +1423,13 @@ def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
             for family in sorted(stated("snapshot_contracts"), key=lambda f: f != own_family)}
     nr.setdefault("date", day)
     meta.setdefault("date", day)
+    # The keys the keyed writer files the row under.
+    if nr.get("tombstone") or meta.get("tombstone"):
+        if scope:
+            nr.setdefault("snapshot_scope", list(scope))
+            nr.setdefault("symbol", "ssf-empty:" + hashlib.sha256(",".join(nr["snapshot_scope"]).encode()).hexdigest()[:16])
+    elif cid:
+        nr.setdefault("contract_id", cid)
     meta["normalized_row"] = nr
 
     refs = _storage_refs("taifex_ssf_contracts", run_id, count, day)
@@ -1473,6 +1482,12 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
                     "matched_count": 1, "mismatched_count": 0}}
             freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
             stored = meta.get("normalized_row") or {}
+            named = str(record.get("source_id") or "").split(":")
+            if meta.get("dataset") == "taifex_tx_daily" and len(named) == 6:
+                meta["normalized_row"] = stored = {"contract_id": f"taifex:{':'.join(named[2:5])}", **stored}
+            # A chain that matched a row compared that row's previous balance.
+            if (stored.get("session_chain") or {}).get("status") == "chain_verified" and not stored.get("raw_row"):
+                meta["normalized_row"] = stored = {"margin_previous_balance": 1, "margin_balance": 1, **stored}
             if day and (stored.get("session_chain") or meta.get("session_chain")) and not (stored.get("raw_row") or meta.get("raw_row")):
                 # A stored row without a provider date states when it was acquired: the morning after its session.
                 after = datetime.fromisoformat(f"{day}T00:00:00+00:00") + timedelta(days=1)
@@ -4209,9 +4224,12 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
             if cid not in ('tw-official-twse-margin-balances', 'tw-taifex-futures-options-chip'):
                 latest['metadata'] = {**latest['metadata'],
                                       'normalized_row': {'raw_row': {'Date': day.replace('-', '')}}}
+                if dataset == 'taifex_tx_daily':
+                    latest['metadata']['normalized_row']['contract_id'] = f'taifex:{identity}'
             elif cid == 'tw-official-twse-margin-balances':
                 # A dateless TWSE margin row is stored with the balance chain that dated it.
-                latest['metadata'] = {**latest['metadata'], 'normalized_row': {'session_chain': _r10_chain(cid, day)}}
+                latest['metadata'] = {**latest['metadata'], 'normalized_row': {'session_chain': _r10_chain(cid, day),
+                                                                              'margin_previous_balance': 1}}
             readback['connectors'][0]['freshness']['latest_run'] = {
                 'ingest_run_id': 'chip-run', 'normalized_count': 1000, 'status': 'completed'}
             receipts['receipts'][0]['storage_refs'] = _storage_refs(dataset, 'chip-run', 1000, day)
@@ -11226,3 +11244,57 @@ def test_r23_preflight_and_prepare_pick_one_session_from_two_clocks(monkeypatch,
         profile=(cid, ds), readback=None)
     expected = "2026-12-24" if second >= "06:50" else "2026-12-23"
     assert pinned["session_date"] == expected, pinned
+
+
+@pytest.mark.parametrize("cid,change", [
+    ("tw-taifex-tx-daily", lambda m, r: m["normalized_row"].update(contract_id="taifex:MTX:202701:regular")),
+    ("tw-official-tpex-institutional-flow", lambda m, r: m["normalized_row"].update(symbol_canonical="9999.TPEX")),
+    ("tw-official-twse-margin-balances", lambda m, r: r.update(connector_id="tw-official-tpex-margin-balances")),
+    ("tw-official-twse-margin-balances", lambda m, r: r.update(trade_date="2026-12-23")),
+])
+def test_r24_keyed_and_outer_identity_of_the_record(tmp_path: Path, monkeypatch, cid: str, change) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def tamper(connector: dict, receipts: list) -> None:
+        record = connector["latest_source_record"]
+        change(record["metadata"], record)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper_state=tamper)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("matched,refused", [(1, True), (2, False)])
+def test_r24_readback_judges_the_whole_stored_margin_batch(tmp_path: Path, monkeypatch, matched, refused) -> None:
+    cid = "tw-official-twse-margin-balances"
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "run_files")
+    payload = _r8_plain_payload(cid)
+    payload.append({**payload[0], "Code": "2317"})
+    if refused:
+        payload[1].update(MarginPurchaseBalancePreviousDay="", ShortSaleBalancePreviousDay="")
+    chain = {**_r10_chain(cid), "matched_count": matched, "mismatched_count": 0}
+
+    def change(meta: dict, stored: dict) -> None:
+        meta["normalized_row"]["session_chain"] = chain
+        for path in (tmp_path / "store" / "normalized").rglob("*.jsonl*"):
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            for row in rows:
+                row["metadata"]["normalized_row"]["session_chain"] = chain
+            with opener(path, "wt", encoding="utf-8") as handle:
+                handle.write("".join(json.dumps(row) + "\n" for row in rows))
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, payload), record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols="2330.TW", tamper=change)
+    if refused:
+        assert proc.returncode != 0 and "stored batch" in proc.stderr, (proc.stderr, proc.stdout)
+        assert pf["status"] == "proceed", pf
+    else:
+        assert proc.returncode == 0, proc.stderr
+        assert pf["status"] == "skipped", pf

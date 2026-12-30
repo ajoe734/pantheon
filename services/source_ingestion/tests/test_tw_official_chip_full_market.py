@@ -1293,3 +1293,36 @@ def test_r23_a_chain_claim_must_be_possible_for_its_batch(rows, without_previous
 
     chain = {"matched_count": min(rows, 9), "mismatched_count": 0}
     assert bool(margin_chain_claim_error(chain, rows, without_previous, without_current)) is refused
+
+
+@pytest.mark.parametrize("matched,blank,refused", [(1, 9, True), (10, 2, True), (9, 1, False), (10, 0, False)])
+def test_r24_lookups_refuse_a_chain_the_write_gate_could_not_produce(tmp_path, matched, blank, refused) -> None:
+    import json
+    from services.source_ingestion.chip_publication_schedule import (
+        ChipSessionUndecidable, stored_margin_earlier_sessions_lookup, stored_margin_session_lookup,
+    )
+
+    records, write, fetch = _stored_1223(tmp_path, _r11_margin(10, 20))
+    metadata = json.loads(json.dumps([dict(r.metadata) for r in records]))
+    chain = {"connector_id": TWSE_MARGIN, "session": "2026-12-23", "status": "chain_verified",
+             "matched_count": matched - (blank if matched == 10 else 0), "mismatched_count": 0}
+    for index, meta in enumerate(metadata):
+        for holder in (meta, meta["normalized_row"]):
+            holder.pop("session_chain", None)
+        meta["normalized_row"]["session_chain"] = chain
+        if index < blank:
+            row = meta["normalized_row"]
+            row["margin_previous_balance"] = row["short_previous_balance"] = None
+            for raw in (meta.get("raw_row"), row.get("raw_row")):
+                if raw:
+                    raw["融資前日餘額"] = raw["融券前日餘額"] = ""
+    write("2026-12-23", metadata)
+    lookups = (stored_margin_session_lookup(tmp_path), stored_margin_earlier_sessions_lookup(tmp_path))
+    if not refused:
+        assert len(lookups[0](TWSE_MARGIN, date(2026, 12, 23))) == 10 and lookups[1](TWSE_MARGIN, date(2026, 12, 23))
+        return
+    for lookup in lookups:
+        with pytest.raises(ChipSessionUndecidable, match="write gate"):
+            lookup(TWSE_MARGIN, date(2026, 12, 23))
+    with pytest.raises(SourceEvidenceError):
+        fetch(_r11_margin(20, 30))

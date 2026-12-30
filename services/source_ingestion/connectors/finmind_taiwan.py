@@ -321,7 +321,8 @@ def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
 def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | None:
     """Why a stored ``finmind-broker-top:symbol:date:side:x`` record contradicts its own id or declared dates.
 
-    ``x`` is the rank in the compact keyed form and a row hash in the adapter form."""
+    ``x`` is the rank in the compact keyed form and a 16-digit row hash in the adapter form. Every alias the keyed
+    writer may build its key from has to name what the id names."""
     meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
     row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
     holders = (record, meta, row)
@@ -329,12 +330,18 @@ def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | N
     parts = source_id.split(":")
     if len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or not parts[4]:
         return f"source_id {source_id!r} does not name a broker row of {day}"
-    for key, named in (("symbol", parts[1]), ("side", parts[3]), ("rank", parts[4])):
-        if key == "rank" and len(named) > 3:
-            continue
-        stated = {str(h[key]).strip() for h in (meta, row) if h.get(key) not in (None, "")}
-        if stated - {named}:
-            return f"source_id {source_id!r} contradicts {key} {sorted(stated)!r}"
+    layers = [record, *_broker_holders(meta), *_broker_holders(row)]
+    checks = [(("symbol_canonical", *_BROKER_SYMBOL_KEYS, "code"), parts[1], _broker_symbol),
+              (("side", "direction"), parts[3], str)]
+    if parts[4].isdigit() and len(parts[4]) != 16:  # compact form; the adapter's row hash has 16 characters
+        # Without its rank the writer would key this row by broker instead.
+        if _broker_absent(row.get("rank")) and not _broker_absent(row.get("broker_id")):
+            return f"source_id {source_id!r} names a rank the stored row no longer has"
+        checks.append((("rank", "broker_rank"), parts[4], str))
+    for keys, named, canonical in checks:
+        stated = [h[key] for h in layers for key in keys if not _broker_absent(h.get(key))]
+        if any(canonical(value) != (_broker_symbol(named) if canonical is _broker_symbol else named) for value in stated):
+            return f"source_id {source_id!r} contradicts {keys[0]} {stated!r}"
     connector = "tw-finmind-broker-daily-report"
     stated = [h["connector_id"] for h in holders if h.get("connector_id") not in (None, "")]
     if any(value != connector for value in stated):
@@ -972,7 +979,10 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
     ) -> tuple[SourceRecord, ...]:
         """Emit one governed ``tw_broker_branch_detail`` record per branch/symbol/date."""
         grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        for row in _rows_from_payload(payload):
+        rows = broker_payload_rows(payload) if isinstance(payload, Mapping) else _rows_from_payload(payload)
+        if rows is None or broker_envelope_conflicts(payload):
+            raise SourceEvidenceError("FinMind broker branch envelope is unreadable or contradicts its own rows")
+        for row in rows:
             symbol = _text(_first(row, "stock_id", "data_id", "symbol", "stock_code")).upper()
             date = _text(_first(row, "date", "mdate"))
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
@@ -983,6 +993,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             conflicts = broker_stated_date_conflicts((row,), day) if day else []
             if conflicts:
                 raise SourceEvidenceError(f"FinMind broker branch row of {date} also states dates {conflicts}")
+            if validate_broker_row_identity(row) is None:
+                raise SourceEvidenceError(f"FinMind broker branch row does not prove one stock and date: {dict(row)!r}")
             bucket = grouped.setdefault(
                 (date, symbol, broker_id, broker),
                 {"date": date, "symbol": symbol, "broker": broker, "broker_id": broker_id or None,

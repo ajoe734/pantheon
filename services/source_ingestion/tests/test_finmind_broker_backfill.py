@@ -773,3 +773,49 @@ def test_r23_failed_requests_that_were_sent_count_against_max_requests(tmp_path,
                           fetcher=fetcher, sleep=lambda s: None, max_requests=1)
     assert (len(fetcher.calls), result.requests_made) == (1, 1)
     assert result.stopped_reason == "max_requests_reached"
+
+
+def _backfill_day(root, fetcher):
+    day = date(2026, 6, 8)
+    return run_backfill(output_dir=root, start=day, end=day, fetcher=fetcher, sleep=lambda s: None)
+
+
+@pytest.mark.parametrize("damage", ["removed", "truncated"])
+def test_r24_backfill_refetches_a_day_whose_partition_no_longer_reads(tmp_path, damage) -> None:
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    assert _backfill_day(tmp_path, FakeFetcher()).completed == ["2026-06-08"]
+    part, = (tmp_path / "keyed" / "tw_broker_top" / "date=2026-06-08").iterdir()
+    if damage == "removed":
+        part.rename(tmp_path / "isolated.gz")
+    else:
+        part.write_bytes(part.read_bytes()[:20])
+    again = FakeFetcher()
+    result = _backfill_day(tmp_path, again)
+    assert again.calls == result.completed == ["2026-06-08"] and result.status == "ok", result
+    assert keyed_dataset_store(tmp_path, "tw_broker_top").verify_partition("2026-06-08")["verified"]
+    last = FakeFetcher()
+    assert _backfill_day(tmp_path, last).skipped_completed == ["2026-06-08"] and not last.calls
+
+
+def test_r24_backfill_day_with_a_conflicting_row_is_not_complete(tmp_path, monkeypatch) -> None:
+    owner = ft.FinMindTaiwanBrokerDailyReportAdapter
+    real = owner.compact_keyed_records
+
+    def misdated(self, *args, **kwargs):
+        records = real(self, *args, **kwargs)
+        for record in records:
+            record["source_id"] = record["source_id"].replace("2026-06-08", "2026-06-05")
+        return records
+
+    monkeypatch.setattr(owner, "compact_keyed_records", misdated)
+    result = _backfill_day(tmp_path, FakeFetcher())
+    assert result.status == "partial" and not result.completed and result.remaining_dates_count == 1, result
+    probe = fbb.verify_two_year_backfill_coverage(tmp_path, min_sessions=1, min_symbols_per_session=1)
+    assert not probe["passed"] and probe["deficient_sessions"][0]["reason"] == "record_identity_conflict", probe
+    monkeypatch.setattr(owner, "compact_keyed_records", real)
+    again = FakeFetcher()
+    assert _backfill_day(tmp_path, again).completed == again.calls == ["2026-06-08"]
+    assert fbb.verify_two_year_backfill_coverage(tmp_path, min_sessions=1, min_symbols_per_session=1)["passed"]
+    last = FakeFetcher()
+    assert _backfill_day(tmp_path, last).skipped_completed == ["2026-06-08"] and not last.calls

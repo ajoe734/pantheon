@@ -315,7 +315,7 @@ def run_backfill(
     market_open_guard: Callable[[], str | None] | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> BackfillResult:
-    from .daily_bars_store import DailyBudgetError, KeyedDatasetError, keyed_dataset_store
+    from .daily_bars_store import DailyBudgetError, KeyedDatasetError
 
     target_root = Path(market_data_root if market_data_root is not None else (output_dir or "."))
     result = BackfillResult(
@@ -382,7 +382,7 @@ def run_backfill(
         return result
 
     target_root.mkdir(parents=True, exist_ok=True)
-    store = keyed_dataset_store(target_root, "tw_broker_top")
+    store = _broker_top_store(target_root)
     if store is None:
         result.status = "failed"
         result.reason = "keyed tw_broker_top declaration missing"
@@ -414,10 +414,9 @@ def run_backfill(
         day_s = day.isoformat()
         if broker_trade_date_error(day_s, now()):
             continue  # not yet published: no request, no record, stays remaining
-        if day_s in completed and (day_s in empty_set or day_s in partition_stats or not partition_stats):
-            # If the date was marked complete in state and its keyed partition exists (or it was an empty holiday),
-            # skip without refetching.
-            if day_s in empty_set or day_s in partition_stats:
+        if day_s in completed:
+            # Skipped without refetching only for an empty holiday or a partition that still proves the day.
+            if day_s in empty_set or (day_s in partition_stats and _partition_proven(store, day_s)):
                 result.skipped_completed.append(day_s)
                 if day_s in sessions_state:
                     result.session_symbol_counts[day_s] = int(
@@ -607,6 +606,13 @@ def run_backfill(
                 result.reason = f"total_bytes_cap_exceeded on {day_s}: {projected_bytes} > {max_total_bytes}"
             result.stopped_reason = result.reason
             break
+
+        if not _partition_proven(store, day_s):
+            result.failed[day_s] = "stored partition does not verify against its own identity and dates"
+            result.status = "partial"
+            completed.discard(day_s)
+            _save_state(state_path, completed, empty_set, sessions_state)
+            continue
 
         partition_stats[day_s] = (part_rows, part_bytes)
         running_total_rows = projected_rows
@@ -856,15 +862,74 @@ def _emit_safe_traceback(day_s: str, token: str | None) -> None:
     print(f"[finmind_broker_backfill] session {day_s} failed:\n{tb.rstrip()}", file=sys.stderr, flush=True)
 
 
+def _broker_record_broken(record: Mapping[str, Any], trade_date: str) -> bool:
+    return (record.get("dataset") not in (None, "tw_broker_top")
+            or broker_record_identity_error(record, trade_date) is not None)
+
+
+def _record_symbols(store: Any, record: Mapping[str, Any]) -> set[str]:
+    """The symbol a record is keyed under and the one its id names; they differ when either was altered."""
+    keyed = store.key_of(record)
+    named = str(record.get("source_id") or "").split(":")
+    return ({keyed[0][0]} if keyed is not None else set()) | set(named[1:2])
+
+
 def _identity_conflicts(store: Any, trade_date: str) -> set[str]:
     """Symbols whose persisted rows contradict their own id, connector or dates; they are fetched again."""
     out: set[str] = set()
     for record in store.records(trade_date):
-        keyed = store.key_of(record)
-        if keyed is not None and (record.get("dataset") not in (None, "tw_broker_top")
-                                  or broker_record_identity_error(record, trade_date)):
-            out.add(keyed[0][0])
+        if _broker_record_broken(record, trade_date):
+            out |= _record_symbols(store, record)
     return out
+
+
+def _broker_top_store(root: str | Path) -> Any:
+    """The keyed ``tw_broker_top`` store of every writer here.
+
+    The keyed writer keeps a stored row whose ``normalized_row`` is unchanged, so a broken id, connector or
+    date would survive every refetch. While writing, this store drops the broken rows of the symbols being
+    written, and an unreadable partition, and publishes a new generation in the usual atomic step."""
+    from .daily_bars_store import KeyedDatasetError, keyed_dataset_store
+
+    store = keyed_dataset_store(root, "tw_broker_top")
+    if store is None:
+        return None
+
+    class _ReplacingStore(type(store)):
+        incoming: set[str] | None = None
+
+        def _write_partition(self, partition, incoming):
+            self.incoming = set().union(*(_record_symbols(self, item) for item in incoming.values()))
+            try:
+                return super()._write_partition(partition, incoming)
+            finally:
+                self.incoming = None
+
+        def _read_partition(self, manifest):
+            if self.incoming is None:
+                return super()._read_partition(manifest)
+            try:
+                held = super()._read_partition(manifest)
+            except (KeyedDatasetError, FileNotFoundError, gzip.BadGzipFile, EOFError, ValueError):
+                manifest["content_digest"] = None
+                return {}
+            bad = [key for key, item in held.items()
+                   if _broker_record_broken(item, str(manifest.get("partition")))
+                   and _record_symbols(self, item) & self.incoming]
+            for key in bad:
+                del held[key]
+            if bad:
+                manifest["content_digest"] = None  # the key set and hashes may end up as before
+            return held
+
+    store.__class__ = _ReplacingStore
+    return store
+
+
+def _partition_proven(store: Any, trade_date: str) -> bool:
+    """A stored day is complete only while its non-empty partition reads back and agrees with its own dates."""
+    check = store.verify_partition(trade_date)
+    return bool(check.get("verified") and check.get("row_count") and not _identity_conflicts(store, trade_date))
 
 
 def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | None) -> dict[str, Any]:
@@ -927,7 +992,7 @@ def _run_whole_market_storage_objects(
 
     Idempotent: a session whose receipt says complete and whose keyed partition still verifies is
     not refetched (0 requests). Never prints or stores the token. Returns the receipt."""
-    from .daily_bars_store import DailyBudgetError, KeyedDatasetError, keyed_dataset_store
+    from .daily_bars_store import DailyBudgetError, KeyedDatasetError
 
     root = Path(market_data_root)
     started = now()
@@ -940,7 +1005,7 @@ def _run_whole_market_storage_objects(
         "branch_detail_written": False, "status": "failed", "reason": None, "fresh": False,
         "fallback_required": False,
     }
-    store = keyed_dataset_store(root, "tw_broker_top")
+    store = _broker_top_store(root)
     expected = expected_symbols if expected_symbols is not None else traded_share_symbols(root, trade_date)
     prior = read_whole_market_receipt(root, trade_date)
     if prior and prior.get("status") in ("complete", "already_complete") and store is not None:
@@ -1158,8 +1223,6 @@ def run_whole_market_session(
     fsynced. On restart, persisted two-sided symbols win over the cursor, including after a crash between
     partition and cursor commits. Empty/one-sided symbols rotate to the next window for publication retry.
     """
-    from .daily_bars_store import keyed_dataset_store
-
     # Before the per-symbol and whole-market routes split: a date with no report costs no request and writes nothing.
     refused = broker_trade_date_error(trade_date, now(), is_session_day)
     if refused:
@@ -1198,7 +1261,7 @@ def run_whole_market_session(
         cursor = {"schema": "finmind_broker_per_symbol_cursor.v1", "trade_date": trade_date,
                   "attempted_symbols": [], "first_observed_at": None, "last_empty_at": None}
     expected: set[str] = set()
-    store = keyed_dataset_store(root, "tw_broker_top")
+    store = _broker_top_store(root)
 
     def finish(status: str, reason: str | None = None) -> dict[str, Any]:
         if store is not None:
@@ -1501,6 +1564,9 @@ def verify_two_year_backfill_coverage(
                         keyed = store.key_of(rec)
                         if keyed is None:
                             corrupt_reason = "record_missing_key"
+                            break
+                        if _broker_record_broken(rec, day_s):
+                            corrupt_reason = "record_identity_conflict"
                             break
                         sym, part_day, side, _rank = keyed[0]
                         if part_day != day_s or side not in side_totals:

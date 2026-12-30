@@ -996,4 +996,46 @@ def test_r23_stored_identity_conflict_is_not_complete_and_is_fetched_again(tmp_p
     check = fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols={"1101", "2330"}, now=NOW)
     assert not check["passed"] and check["coverage"]["identity_conflict_count"] == 1, check
     again = Fetcher()
-    assert run(tmp_path, again, {"1101", "2330"})["status"] != "already_complete" and again.calls
+    repaired = run(tmp_path, again, {"1101", "2330"})
+    assert repaired["status"] == "complete" and len(again.calls) == 1, repaired
+    check = fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols={"1101", "2330"}, now=NOW)
+    assert check["passed"] and check["coverage"]["identity_conflict_count"] == 0, check
+    last = Fetcher()
+    assert run(tmp_path, last, {"1101", "2330"})["status"] == "already_complete" and not last.calls
+
+
+def _swap_symbols(records):
+    for record in records:
+        row = record["metadata"]["normalized_row"]
+        row["symbol_canonical"] = {"1101": "2330", "2330": "1101"}[row["symbol"]]
+
+
+def _extra_alias(records):
+    for record in records:
+        if record["metadata"]["normalized_row"]["symbol"] == "1101":
+            record["metadata"]["normalized_row"]["stock_id"] = "2330"
+
+
+def _wrong_rank(records):
+    record = next(r for r in records if ":buy:" in r["source_id"])
+    record["source_id"] = record["source_id"].rsplit(":", 1)[0] + ":9999"
+
+
+@pytest.mark.parametrize("tamper", [_swap_symbols, _extra_alias, _wrong_rank])
+def test_r24_stored_key_must_be_the_one_the_id_names(tmp_path, tamper):
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    symbols = {"1101", "2330"}
+    assert run(tmp_path, Fetcher(), symbols)["status"] == "complete"
+    store = keyed_dataset_store(tmp_path, "tw_broker_top")
+    records = store.records(DAY)
+    tamper(records)
+    store.delete_partition(DAY)
+    store.write_records(records, ingest_run_id="tampered")
+    check = fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols=symbols, now=NOW)
+    assert not check["passed"] and check["coverage"]["identity_conflict_count"], check
+    again = Fetcher()
+    assert run(tmp_path, again, symbols)["status"] == "complete" and again.calls
+    assert fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols=symbols, now=NOW)["passed"]
+    last = Fetcher()
+    assert run(tmp_path, last, symbols)["status"] == "already_complete" and not last.calls

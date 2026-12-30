@@ -684,3 +684,39 @@ def test_r21_ssf_partial_source_id_is_a_contradiction(source_id, refused: bool) 
         {"ingest_run_id": "r", "normalized_count": meta["normalized_row"]["snapshot_record_count"]},
         {"source_ingest_run_id": "r"}, "2026-12-24", source_id or record.source_id)
     assert bool(error) is refused, error
+
+
+def _other_group(meta):
+    for holder in (meta, meta["normalized_row"]):
+        for key in ("snapshot_scope", "snapshot_underlyings", "snapshot_empty_underlyings"):
+            if key in holder:
+                holder[key] = ["3000"]
+        if "underlying_code" in holder:
+            holder["underlying_code"] = "3000"
+    meta["ingest_job"]["symbols"] = ["3000"]
+    meta["symbol"] = "3000"
+
+
+@pytest.mark.parametrize("tamper,active", [
+    (lambda m: m["normalized_row"].pop("symbol"), "2000"),
+    (lambda m: m["normalized_row"].update(symbol="ssf-empty:0000000000000000"), "2000"),
+    (lambda m: m["normalized_row"].update(symbol_canonical="2000"), "2000"),
+    (_other_group, "3000"),
+])
+def test_r24_ssf_empty_set_must_keep_the_key_of_its_scope(tamper, active):
+    call = ssf_call(1, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["SingleStockFuturesMargining"] = [{"Contract": "ABF", "UnderlyingSecurityCode": "9999", "Date": DELAYED}]
+    payload["stockLists"]["AB"] = {"unit": 2000, "underlying_code": "9999"}
+    payload["DailyMarketReportFut"] = [{**payload["DailyMarketReportFut"][0], "Contract": "ABF"}]
+    record, = execute_provider_owned_adapter(**call)
+    meta = json.loads(json.dumps(dict(record.metadata)))
+    receipt = {"ingest_run_id": "r", "status": "completed", "normalized_count": 1}
+
+    def error(symbols):
+        return chip_ssf_scope_error(meta, [symbols], receipt, {"source_ingest_run_id": "r"}, meta["date"],
+                                    record.source_id)
+
+    assert error("2000") is None
+    tamper(meta)
+    assert "tombstone key" in error(active)

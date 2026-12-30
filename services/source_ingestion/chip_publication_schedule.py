@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+import hashlib
 import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -1141,6 +1142,13 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     if tb is True or kd=="stock_future_tombstone":
         raw=any(_ssf_raw_rows(m,row,f"raw_{side}_row",side) for side in("market","margin")) or any(set(s["raw_row"])-{"market","margin"} for s in(m,row) if isinstance(s.get("raw_row"),dict))
         if hc or raw or any(str(s.get(k) or "").strip() for s in(m,row) for k in("contract","contract_family","contract_month","contract_id")):return e("tombstone has contract evidence")
+        # The keyed writer files an empty set under this name, derived from the scope it covers.
+        listed=row.get("snapshot_scope")
+        marker="ssf-empty:"+hashlib.sha256(",".join(map(str,listed)).encode()).hexdigest()[:16] if isinstance(listed,(list,tuple)) else ""
+        # The record's outer layer names the one underlying of a single-stock scope; the row's own symbol is the key.
+        allowed=(None,"",marker,*(sc if len(sc)==1 else ()))
+        if row.get("symbol")!=marker or m.get("symbol") not in allowed or any(s.get("symbol_canonical") not in(None,"") for s in(m,row)):
+            return e(f"tombstone key {row.get('symbol')!r} does not name scope {listed!r}")
         for s in(m,row):
             if("snapshot_contracts" in s and not(isinstance(s["snapshot_contracts"],(list,tuple)) and not s["snapshot_contracts"])) or("snapshot_contract_underlyings" in s and not(isinstance(s["snapshot_contract_underlyings"],dict) and not s["snapshot_contract_underlyings"])):return e("tombstone non-empty contracts")
         return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
@@ -1154,6 +1162,9 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     id_evs.add("ssf:"+":".join(named_ct))
     if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"cid={sorted(id_evs)}")
     tc=next(iter(id_evs)).split(":")[1]
+    # ``contract_id`` is the keyed store's key; no other alias may name something else.
+    if row.get("contract_id")!=next(iter(id_evs)) or any(s.get(k) not in(None,"",tc,c,row["contract_id"]) for s in(m,row) for k in("symbol","symbol_canonical")):
+        return e(f"keyed identity of {sorted(id_evs)} is missing or contradicted")
     sct,er=gl("snapshot_contracts",sl)
     if er or sct!=c_cts or tc not in sct:return er or e("snapshot_contracts mismatch")
     # Coverage is what the run's contracts are written on, not what the scope claims.
@@ -1327,11 +1338,29 @@ def _chip_source_id_error(source_id: Any, connector_id: str, dataset: str, meta:
         symbols = {str(x["symbol"]).strip().upper() for x in (meta, row) if x.get("symbol")}
         if parts[2].upper() not in venues or stated - {parts[2].upper()} or symbols - {parts[3].upper()}:
             return bad
+        for holder in (meta, row):
+            for key in ("symbol", "symbol_canonical", "stock_id", "code"):
+                if holder.get(key) not in (None, ""):
+                    code, _, suffix = str(holder[key]).strip().upper().partition(".")
+                    if code != parts[3].upper() or (
+                            suffix and {"TW": "TWSE", "TWO": "TPEX"}.get(suffix, suffix) != parts[2].upper()):
+                        return f"{bad}: {key} names {holder[key]!r}"
+            # The official writer states no investor class; one would move the row to another keyed row.
+            if any(holder.get(key) not in (None, "") for key in ("investor_class", "institution", "investor_type")):
+                return f"{bad}: states an investor class"
         return _raw_identity_error(meta, row, {"symbol": parts[3].upper()}, bad)
     if size == 6:
         named = {"contract": parts[2], "contract_month": parts[3], "trading_session": parts[4]}
+        keys = {"contract_id": {f"taifex:{parts[2]}:{parts[3]}:{parts[4]}"}}
+        keys["symbol"] = keys["symbol_canonical"] = {parts[2], *keys["contract_id"]}
+        if not row.get("contract_id"):
+            return f"{bad}: the stored row has no contract_id"
     else:
         named = {"contract": parts[2], "participant_group": parts[3]}
+        keys = {key: {parts[2]} for key in ("contract_id", "symbol", "symbol_canonical")}
+    for key, allowed in keys.items():
+        if any(str(x[key]).strip() not in allowed for x in (meta, row) if x.get(key) not in (None, "")):
+            return f"{bad}: {key} disagrees"
     for key, value in named.items():
         stated = {str(x[key]).strip() for x in (meta, row) if x.get(key)}
         # Put/call rows have no participant group; their writer names them ``ALL``.
@@ -1389,6 +1418,11 @@ def margin_chain_claim_error(chain: Mapping[str, Any], rows: int, without_previo
     if compared > rows - without_previous:
         return (f"session_chain compares {compared} rows but only {rows - without_previous} of {rows} "
                 "carry a previous balance")
+    # The write gate counts every row without a previous balance as uncomparable, against the match ratio.
+    if (chain.get("status") != "first_load_accepted"
+            and chain.get("matched_count", 0) < MARGIN_CHAIN_MIN_MATCH_RATIO * (compared + without_previous)):
+        return (f"session_chain matched {chain.get('matched_count')} of {compared} compared and {without_previous} "
+                "uncomparable rows, below the write gate")
     if rows - without_current < MARGIN_CHAIN_MIN_MATCH_RATIO * rows:
         return f"session_chain batch has current balances on only {rows - without_current} of {rows} rows"
     return None
@@ -1481,6 +1515,14 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             return e(problem)
     if record is not None and record.get("status") not in (None, "", "normalized", "valid"):
         return e(f"latest_source_record status={record.get('status')!r}")
+    if record is not None:
+        for key, wanted in (("connector_id", connector_id), ("dataset", dataset)):
+            if record.get(key) not in (None, "", wanted):
+                return e(f"latest_source_record {key}={record.get(key)!r} is not {wanted!r}")
+        bad = stated_row_date_conflicts(
+            ({k: v for k, v in record.items() if k != "metadata"},), date.fromisoformat(str(session)[:10]))
+        if bad:
+            return e(f"latest_source_record dates {bad} are not session {str(session)[:10]}")
     if freshness is not None:
         state = freshness if isinstance(freshness, dict) else {}
         latest = state.get("latest_receipt") if isinstance(state.get("latest_receipt"), dict) else {}
@@ -1589,6 +1631,14 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
                 _lacks_balances(row, "margin_balance", "short_balance"))
             if problem:
                 return e(problem)
+            # One record cannot show what its batch lacks; where the rows are readable, judge all of them.
+            from .daily_bars_store import DailyBarsError
+
+            try:
+                if _stored_margin_rows(None, date.fromisoformat(day)):
+                    stored_margin_session_lookup()(connector_id, date.fromisoformat(day))
+            except (ChipSessionUndecidable, DailyBarsError, OSError, ValueError) as exc:
+                return e(f"stored batch of session {day} is refused: {exc}")
     if record is not None and not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
         problem = _chip_source_id_error(record.get("source_id"), connector_id, dataset, meta, row)
         if problem:
