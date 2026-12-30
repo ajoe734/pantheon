@@ -353,6 +353,13 @@ def _finite_number(value: Any) -> int | float | None:
     return 0.0 if isinstance(value, float) and value == 0.0 else value
 
 
+def _reject_reason(source: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    for reason in (source.get("reject_reason"), metadata.get("reject_reason")):
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+    return None
+
+
 def _explicit_noop_reason(source: Mapping[str, Any], metadata: Mapping[str, Any]) -> Any:
     noop = _first(source.get("noop_reason"), metadata.get("noop_reason"))
     filtered = _first(source.get("filter_reason"), metadata.get("filter_reason"))
@@ -1222,15 +1229,7 @@ class RelationalLifecycleProjector:
                 and nonzero_generic_qty is None
                 and is_noop_order(source, metadata)
             )
-            reject_reason = next(
-                (
-                    reason.strip()
-                    for reason in (source.get("reject_reason"), metadata.get("reject_reason"))
-                    if isinstance(reason, str) and reason.strip()
-                ),
-                None,
-            )
-            explicit_noop_reason = _explicit_noop_reason(source, metadata)
+            explicit_noop_reason = _explicit_noop_reason(source, metadata) if is_noop else None
             is_futures_terminal_nonfill = (
                 not has_contradictory_fill_or_broker
                 and nonzero_generic_qty is None
@@ -1410,7 +1409,7 @@ class RelationalLifecycleProjector:
                     event["missing_evidence"] = missing_evidence
             elif is_explicit_no_trade:
                 event["reason_code"] = str(
-                    reject_reason
+                    _reject_reason(source, metadata)
                     or explicit_noop_reason
                     or _first(
                         source.get("reason"),
@@ -1448,7 +1447,7 @@ class RelationalLifecycleProjector:
             ):
                 event["decision_status"] = "no_order"
                 decision_reason = _first(
-                    reject_reason,
+                    _reject_reason(source, metadata),
                     source.get("reason_code"),
                     metadata.get("reason_code"),
                     source.get("noop_reason"),
