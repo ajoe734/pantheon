@@ -31,6 +31,7 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _RETIRED_BINDING_STORE_RE,
     _strict_json_loads,
     apply_paper_outbox_temp_reconciliation,
+    classify_outbox_binding_protection,
     plan_paper_outbox_temp_reconciliation,
     validate_positive_applied_event_proof,
 )
@@ -133,6 +134,18 @@ def _load_retirement_proof(args: argparse.Namespace) -> tuple[Optional[Mapping[s
     if not isinstance(data, Mapping):
         return (None, "--retirement-proof-file root must be a JSON object")
     return (data, None)
+
+
+def _load_protection_inputs(args: argparse.Namespace) -> Dict[str, Any]:
+    desired_state, desired_err = _load_desired_state(args)
+    fleet_state, fleet_err = _load_fleet_state(args)
+    retirement_proof, proof_err = _load_retirement_proof(args)
+    return {
+        "desired_state": desired_state,
+        "fleet_state": fleet_state,
+        "retirement_proof": retirement_proof,
+        "errors": [e for e in (desired_err, fleet_err, proof_err) if e],
+    }
 
 
 def _build_file_applied_checker(
@@ -267,6 +280,7 @@ def _build_http_applied_checker(
             "source": "telemetry_http",
             "proof_ref": f"telemetry:{eid}",
             "event": data,
+            **({"payload_sha256": data["payload_sha256"]} if "payload_sha256" in data else {}),
         }
 
     return _check
@@ -500,12 +514,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         candidates = _discover_outbox_temp_candidates(state_root)
 
-    desired_state, desired_err = _load_desired_state(args)
-    fleet_state, fleet_err = _load_fleet_state(args)
-    retirement_proof, proof_err = _load_retirement_proof(args)
+    initial_protection = _load_protection_inputs(args)
     applied_checker, checker_err = _build_applied_event_checker(args)
 
-    load_errors = [e for e in (desired_err, fleet_err, proof_err, checker_err) if e]
+    load_errors = [*initial_protection["errors"], *([checker_err] if checker_err else [])]
     if load_errors and (args.apply or candidates):
         print(
             json.dumps(
@@ -538,18 +550,57 @@ def main(argv: Optional[List[str]] = None) -> int:
     results: List[Dict[str, Any]] = []
     any_blocked = False
 
-    for temp_path, target_path in candidates:
+    def _refresh_protection() -> Dict[str, Any]:
+        return _load_protection_inputs(args)
+
+    for idx, (temp_path, target_path) in enumerate(candidates):
+        prot = initial_protection if idx == 0 else _refresh_protection()
+        if prot["errors"]:
+            results.append(
+                {
+                    "status": "blocked",
+                    "action": "blocked",
+                    "eligible_for_apply": False,
+                    "temp_path": str(temp_path),
+                    "target_path": str(target_path),
+                    "blocking_reasons": ["protection_refresh_failed"],
+                    "details": {"protection_refresh_failed": "; ".join(prot["errors"])},
+                }
+            )
+            any_blocked = True
+            continue
         if not args.apply:
             plan = plan_paper_outbox_temp_reconciliation(
                 temp_path,
                 target_path,
                 min_age_seconds=args.min_age_seconds,
                 now_ns=now_ns,
-                desired_state=desired_state,
-                fleet_state=fleet_state,
-                retirement_proof=retirement_proof,
+                desired_state=prot["desired_state"],
+                fleet_state=prot["fleet_state"],
+                retirement_proof=prot["retirement_proof"],
                 applied_event_checker=applied_checker,
             )
+            if applied_checker is not None and plan["eligible_for_apply"]:
+                refreshed = _refresh_protection()
+                if refreshed["errors"]:
+                    plan["eligible_for_apply"] = False
+                    plan["action"] = "blocked"
+                    plan["blocking_reasons"].append("protection_refresh_failed")
+                    plan["details"]["protection_refresh_failed"] = "; ".join(refreshed["errors"])
+                else:
+                    fresh_binding = classify_outbox_binding_protection(
+                        target_path.name,
+                        desired_state=refreshed["desired_state"],
+                        fleet_state=refreshed["fleet_state"],
+                        retirement_proof=refreshed["retirement_proof"],
+                    )
+                    plan["binding_protection"] = fresh_binding
+                    if not fresh_binding["eligible"]:
+                        plan["eligible_for_apply"] = False
+                        plan["action"] = "blocked"
+                        plan["blocking_reasons"].append(fresh_binding["status"])
+                        if fresh_binding.get("reason"):
+                            plan["details"][fresh_binding["status"]] = fresh_binding["reason"]
             results.append(plan)
             if not plan["eligible_for_apply"]:
                 any_blocked = True
@@ -566,10 +617,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 operator_authorization=args.operator_authorization,
                 min_age_seconds=args.min_age_seconds,
                 now_ns=now_ns,
-                desired_state=desired_state,
-                fleet_state=fleet_state,
-                retirement_proof=retirement_proof,
+                desired_state=prot["desired_state"],
+                fleet_state=prot["fleet_state"],
+                retirement_proof=prot["retirement_proof"],
                 applied_event_checker=applied_checker,
+                protection_state_provider=_refresh_protection,
             )
             results.append(res)
             if res.get("status") not in ("reconciled", "already_reconciled"):

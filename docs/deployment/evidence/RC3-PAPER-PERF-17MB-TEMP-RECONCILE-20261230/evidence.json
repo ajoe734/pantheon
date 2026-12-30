@@ -44,7 +44,7 @@
         "growth_per_day": "0 B/day steady-state (on-demand only; idempotent reruns update only pending_unlink -> unlinked or report already_reconciled without creating new files)",
         "cap": "1 receipt file per candidate path; fails closed with receipt_path_inside_state_root if inside --state-root and receipt_path_conflict if a non-matching file already exists",
         "retention": "retained outside /data/runtime/paper-performance under operator-selected archive path until operator archival/pruning",
-        "cleanup": "not auto-deleted by PaperFleetReconciler; operator owns archive retention/pruning outside the runtime state volume; internal atomic_write_text cleans its own receipt staging temp in finally"
+        "cleanup": "not auto-deleted by PaperFleetReconciler; operator owns archive retention/pruning outside the runtime state volume; _publish_receipt_no_clobber and _finalize_receipt_conditional clean only their own O_EXCL staging inode in finally via _unlink_owned_staging_file"
       },
       {
         "name": "outbox_reconciliation_merge_staging_temp",
@@ -55,7 +55,7 @@
         "growth_per_day": "0 B/day retained on normal completion (unlinking stale temp yields net ~-17.4 MB at #9517 scale)",
         "cap": "at most 1 in-flight staging file per locked target under atomic_write_guard and existing target .lock files; opened with O_CREAT|O_EXCL|O_NOFOLLOW",
         "retention": "transient only (milliseconds during fsync + os.replace); hard-kill orphan retains until age > 86400 s sweep",
-        "cleanup": "os.replace atomically consumes staging temp on success; finally block unlinks staging temp on error; hard-kill residual strictly matches extract_stale_temp_target/_is_stale_temp_candidate (.<target>.<pid>.<32hex>.tmp) so existing stale-temp sweeps discover it after 86400 s"
+        "cleanup": "os.replace atomically consumes staging temp on success; finally block unlinks only the owned (st_dev, st_ino) staging inode created by this invocation via _unlink_owned_staging_file; hard-kill residual strictly matches extract_stale_temp_target/_is_stale_temp_candidate (.<target>.<pid>.<32hex>.tmp) so existing stale-temp sweeps discover it after 86400 s"
       }
     ]
   },
@@ -71,7 +71,7 @@
         "pattern": "<receipt_dir>/<temp_name>.<sha12>.receipt.json (outside /data/runtime/paper-performance)",
         "owner": "paper fleet and Human/Ops (scripts/reconcile_paper_outbox_temp.py)",
         "bound_status": "bounded",
-        "writer": "_write_receipt_durable -> atomic_write_text on explicit --apply only; dry-run writes 0 bytes",
+        "writer": "_publish_receipt_no_clobber (O_EXCL + os.link) and _finalize_receipt_conditional (atomic_write_guard + O_EXCL + os.replace) on explicit --apply only; dry-run writes 0 bytes",
         "cadence": "On-demand operator CLI only (--apply with --operator-authorization); 0 scheduled runs/day",
         "count_at_hosted_scale": "1 receipt per reconciled candidate (1 expected for #9517 residual)",
         "size": "2,067 B measured offline at #9517 scale (17,416,364 B temp vs 17,405,853 B target); typical ~1.8-2.5 KiB",
@@ -79,7 +79,7 @@
         "growth_per_day": "0 B/day steady-state",
         "cap": "1 receipt per candidate path; refuses --receipt-path/--receipt-dir inside --state-root (receipt_path_inside_state_root) and refuses non-resumable overwrite (receipt_path_conflict)",
         "retention": "Operator-managed archive retention outside /data/runtime/paper-performance",
-        "cleanup": "Operator archives or prunes receipts outside runtime state volume; atomic_write_text cleans transient receipt temp in finally",
+        "cleanup": "Operator archives or prunes receipts outside runtime state volume; _unlink_owned_staging_file cleans only the owned receipt staging inode in finally",
         "readers": [
           "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
           "scripts/reconcile_paper_outbox_temp.py"
@@ -105,7 +105,7 @@
         "growth_per_day": "0 B/day retained on normal exit (net ~-17.4 MB after unlinking #9517 stale temp)",
         "cap": "At most 1 in-flight sibling per locked target; O_CREAT|O_EXCL|O_NOFOLLOW prevents symlink/collision overwrite",
         "retention": "Transient milliseconds during fsync + os.replace; hard-kill orphan retained until > 86400 s sweep",
-        "cleanup": "Consumed by os.replace or unlinked in finally; hard-kill residual matches extract_stale_temp_target/_is_stale_temp_candidate for existing stale-temp sweeps after 86400 s",
+        "cleanup": "Consumed by os.replace or unlinked in finally only when matching the owned (st_dev, st_ino) inode; hard-kill residual matches extract_stale_temp_target/_is_stale_temp_candidate for existing stale-temp sweeps after 86400 s",
         "readers": [
           "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
           "services/foundation/reliable_delivery.py"
@@ -118,10 +118,10 @@
     ]
   },
   "changes": [
-    "services/paper_fleet_reconciler/paper_fleet_reconciler.py: added OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA, parse_strict_paper_outbox_file, classify_outbox_binding_protection, plan_paper_outbox_temp_reconciliation, apply_paper_outbox_temp_reconciliation, _json_exact_equal (type-exact JSON equality rejecting bool/int and int/float coercion for payloads and correlation envelopes), validate_positive_applied_event_proof (shared strict positive persistence validator rejecting negative, contradictory, unknown, error, and bare entries), and _verify_target_before_unlink (verifies actual target identity and target_after SHA-256 inside locks right before os.unlink on both initial apply and resume_pending_unlink; resume also fails closed immediately on resume_target_mismatch). Changed merge staging temp naming to .<target>.<pid>.<32hex>.tmp so any hard-kill residual matches extract_stale_temp_target/_is_stale_temp_candidate.",
-    "scripts/reconcile_paper_outbox_temp.py: added standalone dry-run-by-default CLI requiring explicit --apply, non-empty --operator-authorization, and --receipt-path/--receipt-dir outside --state-root. Updated _http_get_json and _load_json_file to decode via _strict_json_loads (rejecting duplicate JSON keys, NaN/Inf, and lone surrogates for all HTTP and file inputs). Enforced validate_positive_applied_event_proof, boolean complete check, duplicate normalized key rejection, and payload_sha256 type validation in both file and HTTP applied-event checkers.",
-    "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py: added TestPaperOutboxTempReconciliation including regressions for _before_unlink_hook target revert on both initial apply and resume_pending_unlink, resume_target_mismatch, type-exact JSON payload and correlation_envelope comparison (True vs 1, False vs 0, 1 vs 1.0, nested), and sweep-compatible staging temp naming.",
-    "scripts/test_reconcile_paper_outbox_temp.py: added unit and CLI integration tests covering exact #9517 scale (17416364 B temp aged 6523020 s vs 17405853 B target), unapplied merge, already-applied HTTP/file proofs, hybrid/subset cases, conflicts, malformed files, crash recovery, idempotency, directory scan mode, and explicit PR #9532 regressions (before-unlink target revert on apply and resume, negative/contradictory/unknown/non-bool/bare applied proofs over file and HTTP, duplicate JSON keys across desired/fleet/retirement-proof/applied-events files and HTTP endpoints, and payload True vs 1 conflict).",
+    "services/paper_fleet_reconciler/paper_fleet_reconciler.py: added OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA, parse_strict_paper_outbox_file, classify_outbox_binding_protection, plan_paper_outbox_temp_reconciliation, apply_paper_outbox_temp_reconciliation, _json_exact_equal, validate_positive_applied_event_proof (now validating payload_sha256 type/format), _verify_applied_event_result (validates outer and nested payload_sha256 and rejects contradictions), _inspect_receipt, _publish_receipt_no_clobber (O_EXCL + os.link), _finalize_receipt_conditional (atomic_write_guard + O_EXCL + os.replace), _verify_pending_receipt_before_unlink, _verify_pre_unlink_state (rechecks locks, target, receipt, and temp identity immediately after full target and receipt rereads on both apply and resume), _check_target_locks_intact, _refresh_binding_protection (under-guard refresh for apply and resume), and _unlink_owned_staging_file (unlinks only owned (st_dev, st_ino) staging inode). Preserves temp admitted_batches whenever merging events, including tied or lower next_admission_no. Uses sweep-compatible staging temp naming .<target>.<pid>.<32hex>.tmp.",
+    "scripts/reconcile_paper_outbox_temp.py: added standalone dry-run-by-default CLI requiring explicit --apply, non-empty --operator-authorization, and --receipt-path/--receipt-dir outside --state-root. Decodes all HTTP and file JSON via _strict_json_loads, enforces strict positive applied-event proofs, forwards HTTP payload_sha256 for exact verification, refreshes protection inputs per candidate and after telemetry in dry-run, and passes protection_state_provider into apply_paper_outbox_temp_reconciliation so apply and resume refresh protection under the guard.",
+    "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py: added TestPaperOutboxTempReconciliation with regressions for PR #9532 target revert, type-exact JSON comparisons, sweep-compatible staging naming, and all 6 PR #9532 reopen findings (temp/lock swap during target reread on apply and resume, nested/outer/contradictory/invalid-type payload_sha256, under-guard protection refresh on apply and resume, admitted_batches preservation on tied/lower next_admission_no, no-clobber receipt publication and conditional finalize races, and O_EXCL staging collision preserving pre-existing sibling plus fsync-failure owned cleanup).",
+    "scripts/test_reconcile_paper_outbox_temp.py: added unit and CLI integration tests covering exact #9517 scale (17416364 B temp aged 6523020 s vs 17405853 B target), unapplied merge, already-applied HTTP/file proofs, hybrid/subset cases, conflicts, malformed files, crash recovery, idempotency, directory scan mode, PR #9532 round-1 regressions, and PR #9532 reopen findings 1-5 (temp swap during target reread, HTTP payload_sha256 zero/invalid/matching digests, telemetry-time desired/fleet mutation and multi-candidate refresh on apply and resume, tied admission_no batch_id preservation, and _before_lock_hook foreign receipt non-clobber).",
     "docs/deployment/evidence/RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230/evidence.json: set manifest_sync_required=true (leaving docs/operations/storage-manifest.json untouched per scope preflight), documented complete runtime budget and exact offline measurements (2,067 B receipt, 17,416,364 B target_after) for both receipt and staging writers, added proposed_manifest_entries targeting runtime_budgets, and recorded residual findings."
   ],
   "validation": {
@@ -130,7 +130,7 @@
       {
         "command": "python3 scripts/dev/provision_python_distribution.py --check-only && .venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/paper_fleet_reconciler/test_paper_fleet_reconciler_state_read.py scripts/test_reconcile_paper_outbox_temp.py --tb=short -rs",
         "exit_code": 0,
-        "result": "provision_python_distribution.py --check-only ok; 147 passed, 2 skipped, 17 subtests passed in 51.27s; 2 skipped tests require redis package for real Redis proof."
+        "result": "provision_python_distribution.py --check-only ok; 158 passed, 2 skipped, 17 subtests passed in 119.38s (0:01:59); 2 skipped tests require redis package for real Redis proof."
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && git diff --check",
@@ -140,7 +140,7 @@
       {
         "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_component_boundary",
         "exit_code": 0,
-        "result": "Ran 46 tests in 23.960s; OK."
+        "result": "Ran 46 tests in 28.133s; OK."
       },
       {
         "command": "Offline #9517-scale receipt measurement and CLI empty-dir/flag guardrail checks",
