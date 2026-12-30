@@ -1,4 +1,44 @@
 {
+  "r49": {
+   "scope": "Codex2 reopen of #9452 @f704fc8d61: a verified rebuild erased dated policy evidence held outside the rows, and one quarantine path dropped the row's original claim.",
+   "reproduced_at_f704fc8d61": [
+    "First ladder read missing from database and inventory: first_ladder_day moved 12/08 -> 12/16 with history_complete=true.",
+    "Later limit removal missing: startup wrote the older 0.05 back and it was carried (both acceptance checks passed exit 0; full replay failed exit 1).",
+    "Rows quarantined by a live write after a refusal kept no claim: every later complete inventory was still contradicted."
+   ],
+   "fixes": [
+    "stored_policy_contradicted first checks POLICY_KEY, its history, pool ladder evidence (first ladder/error days, pre-ladder refs) and the older writer's last POLICY_KEY against the listed reads; a miss keeps the evidence, stays incomplete and retries later.",
+    "The older writer's POLICY_KEY claim is kept in the pool ladder evidence (legacy_policy) before any overwrite or quarantine.",
+    "Every row quarantine keeps _pre_quarantine_policy first, and row merges carry it over."
+   ],
+   "persisted_state": "No new writer, table or schedule. legacy_policy: written once per pool evidence entry, never grows, at most 582 B (indent=2) x 8 pool entries = 4,656 B per summary, 13,968 B for three summaries; 0 B/day; removed when a verified rebuild replaces the entry. The pre-quarantine claim now also lands on rows quarantined by live writes, within the recorded 747 B per legacy row.",
+   "proposed_manifest_entry": "Unchanged writer: the existing runtime summary projection store; register the ceilings above with the earlier entries.",
+   "limits": [
+    "An older-writer claim whose facts were read on an earlier day counts as explained when its own day has a listed read (the older writer let a late read replace a later day's facts).",
+    "An undated older-writer error is explained by any listed policy error.",
+    "A database and inventory that stop short of the stored policy are refused until they reach it (fail closed)."
+   ],
+   "verification": [
+    {
+     "command": "pytest -q -k round49 test_pool_risk_snapshot.py with f704fc8d61 pool_risk_snapshot.py (first version of the 24 tests)",
+     "result": "23 failed, 1 passed (red before the fix)"
+    },
+    {
+     "command": "pytest -q -n 8 services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_pool_risk_ladder_event_reader.py",
+     "result": "1273 passed, 4 skipped, exit 0"
+    },
+    {
+     "command": "pytest -q -n 8 <all other services/telemetry/test_*.py>",
+     "result": "789 passed, 3 skipped, 320 subtests, exit 0"
+    },
+    {
+     "command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+     "result": "50 passed, exit 0"
+    }
+   ],
+   "ci_runtime_risk": "The telemetry runtime job bound stays 480s and branch-ci.yml is unchanged; the local runs above used xdist and do not show the serial CI duration.",
+   "manifest_sync_required": true
+  },
   "r48": {
    "scope": "Codex reopen of #9452 @5c81827cb6: a flat row and the row it replaced were spelled from any listed amount and policy of the whole history.",
    "fixes": [

@@ -8864,3 +8864,204 @@ def test_r34_proven_account_reads_restore_the_replay_of_every_r32_case(tmp_path,
 def test_r34_proven_account_reads_restore_the_replay_of_any_arrival_order(tmp_path, seed, first):
     rt, _, seq = _r30_random_history(seed)
     _r34_assert_equals_fresh(tmp_path, seq, rt, first)
+
+
+# R49: dated policy evidence kept outside the rows is checked before any rebuild.
+
+
+def _r49_read(mode, rt, day, hour="06", *, ver="3.0", off=0.05, warn=0.025, binding="rtb-paper-001",
+              account=True, effective_at=None):
+    ev = _ladder_event(
+        mode, rt, 0, day, tenant="tenant-dev", created=f"{day}T{hour}:00:00Z", binding=binding,
+        event_id=f"{rt}-{day}-{hour}", version=ver, digest=ver[0] * 64, risk_off=off, warn=warn,
+        effective_at=effective_at,
+    )
+    if not account:
+        ev["metadata"].pop("account_facts", None)
+    return ev
+
+
+def _r49_start(path, rt, listed, through):
+    """A startup against a database and inventory holding exactly ``listed``; ``None`` = no inventory."""
+    from services.telemetry.main import _LadderEventBindings
+
+    store = RuntimeSummaryProjectionStore(path=str(path))
+
+    def inventory(**_):
+        mapping = _LadderEventBindings({e["event_id"]: e["binding_id"] for e in listed})
+        mapping.account_reads_covered_through = through or None
+        return mapping
+
+    stats = store.backfill_pool_risk_ladder_history(
+        _r8_reader(_r8_reader_events(listed)), binding_store=_r8_catalog(rt, listed),
+        expected_event_inventory=None if through is None else inventory,
+    )
+    return store, stats
+
+
+def _r49_served(store, rt):
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+def _r49_verdicts(monkeypatch, served, last_day):
+    pool_policy = _pool_health_module()
+    health = pool_policy.pool_health([], {}, served["pool_observations"], pool_policy.load_policy())
+    verdicts = []
+    for check in (_load_daily_check(), _load_parent_acceptance_check()):
+        if check is not None:
+            report, code = _run_daily_main(monkeypatch, check, served, health, last_day)
+            verdicts.append((report["verdict"], code))
+    return verdicts
+
+
+def _r49_assert_failed(monkeypatch, served, last_day):
+    assert set(_r49_verdicts(monkeypatch, served, last_day)) == {("failed", 1)}
+
+
+def _r49_history(served):
+    hist = served["pool_drawdown_ladder_history"]
+    return hist and {k: hist[k] for k in ("first_ladder_day", "pre_ladder_policy_refs",
+                                          "pre_ladder_policy_errors", "history_complete")}
+
+
+@pytest.mark.parametrize("through", ["", "covered"])
+@pytest.mark.parametrize("order", ["04z_first", "06z_first"])
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_round49_inventory_missing_the_first_ladder_read_keeps_it(tmp_path, monkeypatch, mode, order, through):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r49f1-{mode}"
+    early = _r49_read(mode, rt, days[0], "04")
+    late = _r49_read(mode, rt, days[0], off=None, warn=None)
+    first, second = (early, late) if order == "04z_first" else (late, early)
+    rest = [_r49_read(mode, rt, d, off=None, warn=None) for d in days[1:6]]
+    rest += [_r49_read(mode, rt, d, ver="4.0") for d in days[6:]]
+    path = tmp_path / "s.json"
+    _write_real_b9495a9d_summary(path, [first])
+    store, _ = _r49_start(path, rt, [first], None)
+    for event in (second, *rest):
+        store.project_event(copy.deepcopy(event))
+    store.close()
+
+    listed = [late, *rest]
+    through = through and f"{days[-1]}T06:00:00Z"
+    for _ in range(2):
+        store, stats = _r49_start(path, rt, listed, through)
+        served = _r49_served(store, rt)
+        assert stats["verified"] == 0
+        assert _r49_history(served)["first_ladder_day"] == days[0].isoformat()
+        assert _r49_history(served)["history_complete"] is False
+        _r49_assert_failed(monkeypatch, served, days[-1])
+
+    store, stats = _r49_start(path, rt, [early, *listed], through)
+    served = _r49_served(store, rt)
+    assert stats["verified"] == 1
+    assert _r49_history(served)["first_ladder_day"] == days[0].isoformat()
+    assert _r49_history(served)["history_complete"] is True
+    _r49_assert_failed(monkeypatch, served, days[-1])
+
+
+@pytest.mark.parametrize("lost", ["ladder", "lookup_error", "pre_ladder_ref"])
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_round49_inventory_missing_a_retired_binding_read_keeps_it(tmp_path, mode, lost):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r49f1b-{mode}-{lost}"
+    old_day = date(2026, 12, 7)
+    switch = f"{days[6]}T01:00:00Z"
+    early = _r49_read(mode, rt, old_day, "04", ver="3.0" if lost == "ladder" else "2.0",
+                      off=0.05 if lost == "ladder" else None, warn=0.025 if lost == "ladder" else None)
+    if lost == "lookup_error":
+        early["metadata"]["risk_policy_facts"] = {"unavailable_reason": "LookupError"}
+    listed = [_r49_read(mode, rt, d, off=None, warn=None) for d in days[:6]]
+    listed += [_r49_read(mode, rt, d, ver="4.0", binding="rtb-paper-002",
+                         effective_at=switch if d == days[6] else None) for d in days[6:]]
+    path = tmp_path / "s.json"
+    _write_real_b9495a9d_summary(path, [early])
+    store, _ = _r49_start(path, rt, [early], None)
+    for event in listed:
+        store.project_event(copy.deepcopy(event))
+    store.close()
+    before = json.loads(path.read_text(encoding="utf-8"))
+
+    store, stats = _r49_start(path, rt, listed, f"{days[-1]}T06:00:00Z")
+    served = _r49_served(store, rt)
+    assert stats["verified"] == 0
+    assert _r49_history(served)["history_complete"] is False
+    (held,), (kept,) = ([s[prs.LADDER_EVIDENCE_KEY][POOL] for s in doc.values()]
+                        for doc in (before, json.loads(path.read_text(encoding="utf-8"))))
+    assert kept == held
+
+    store, stats = _r49_start(path, rt, [early, *listed], f"{days[-1]}T06:00:00Z")
+    served = _r49_served(store, rt)
+    assert stats["verified"] == 1
+    assert _r49_history(served)["history_complete"] is True
+
+
+def _r49_twenty_days(mode, rt):
+    days = _trading_days_from(date(2026, 11, 26), 21)
+    return days, [_r49_read(mode, rt, d) for d in days[:20]]
+
+
+@pytest.mark.parametrize("live_write", [True, False])
+@pytest.mark.parametrize("through", ["", "covered"])
+@pytest.mark.parametrize("account", [False, True])
+def test_round49_later_limit_removal_is_never_overwritten_by_an_older_one(
+    tmp_path, monkeypatch, account, through, live_write
+):
+    rt = "rt-r49f2"
+    days, listed = _r49_twenty_days("idle", rt)
+    removed = _r49_read("idle", rt, days[20], "04", off=None, warn=None, account=account)
+    carry = _r49_read("idle", rt, days[20])
+    carry["metadata"].pop("risk_policy_facts")
+    path = tmp_path / "s.json"
+    _write_real_b9495a9d_summary(path, [*listed, removed])
+
+    store, stats = _r49_start(path, rt, listed, through and f"{days[20]}T04:00:00Z")
+    assert stats["verified"] == 0
+    if live_write:
+        store.project_event(copy.deepcopy(carry))
+    served = _r49_served(store, rt)
+    assert served["pool_observations"][-1]["drawdown_limit"] is None
+    _r49_assert_failed(monkeypatch, served, days[20])
+
+    full = [*listed, removed, *([carry] if live_write else [])]
+    fresh_store = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for event in full:
+        fresh_store.project_event(copy.deepcopy(event))
+    fresh = _r49_served(fresh_store, rt)
+    store, stats = _r49_start(path, rt, full, through and f"{days[20]}T06:00:00Z")
+    served = _r49_served(store, rt)
+    assert stats["verified"] == 1
+    if live_write:
+        assert fresh["pool_observations"][-1]["drawdown_limit"] is None
+        _r49_assert_failed(monkeypatch, fresh, days[20])
+    if through:
+        assert [o["drawdown_limit"] for o in served["pool_observations"]] == [
+            o["drawdown_limit"] for o in fresh["pool_observations"]]
+        assert _r49_verdicts(monkeypatch, served, days[20]) == _r49_verdicts(monkeypatch, fresh, days[20])
+    else:  # without declared account coverage the older writer's amounts stay refused
+        _r49_assert_failed(monkeypatch, served, days[20])
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_round49_quarantine_after_a_refusal_keeps_the_original_claim(tmp_path, monkeypatch, mode):
+    rt = f"rt-r49f3-{mode}"
+    days, listed = _r49_twenty_days(mode, rt)
+    early, late = _r49_read(mode, rt, days[20], "04"), _r49_read(mode, rt, days[20])
+    path = tmp_path / "s.json"
+    _write_real_b9495a9d_summary(path, [*listed, early])
+    store, _ = _r49_start(path, rt, listed, f"{days[20]}T04:00:00Z")
+    store.project_event(copy.deepcopy(late))
+    store.close()
+
+    full = [*listed, early, late]
+    fresh_store = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for event in full:
+        fresh_store.project_event(copy.deepcopy(event))
+    fresh = _r49_served(fresh_store, rt)
+    for _ in range(2):
+        store, _ = _r49_start(path, rt, full, f"{days[20]}T06:00:00Z")
+        served = _r49_served(store, rt)
+        assert _r49_history(served) == _r49_history(fresh)
+        assert _r49_verdicts(monkeypatch, served, days[20]) == _r49_verdicts(monkeypatch, fresh, days[20])
