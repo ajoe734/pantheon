@@ -3137,3 +3137,99 @@ def test_formal_witness_holds_carried_subtotal_to_absolute_precision(served, cod
     world[served]["summary"]["pnl_groups"][0]["value"] += 0.000015
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert code in report["failed"], report
+
+
+_FOREIGN_PERIOD = "2099-01-01T00:00:00Z"
+CONTRADICTING_PERIODS = {
+    "structured": {"pnl_period": {"start_at": _FOREIGN_PERIOD, "as_of": "2099-01-02T00:00:00Z"}},
+    "structured_start": {"pnl_period": {"start_at": _FOREIGN_PERIOD}},
+    "structured_as_of": {"pnl_period": {"as_of": _FOREIGN_PERIOD}},
+    "structured_end": {"pnl_period": {"end_at": _FOREIGN_PERIOD}},
+    "structured_malformed": {"pnl_period": {"start_at": "2026Q4"}},
+    "flat_end": {"pnl_period_end_at": _FOREIGN_PERIOD},
+    "timestamp_period": {"pnl_period": _FOREIGN_PERIOD},
+    "timestamp_label": {"pnl_period_label": _FOREIGN_PERIOD},
+    "date_label": {"pnl_period_label": "2099-01-01"},
+}
+AGREEING_PERIODS = ["structured", "quarter_only", "text_label", "label_field", "start_label"]
+
+
+def agreeing_period(case, obs):
+    start, end = obs["period_start_at"], obs["as_of"]
+    return {
+        "structured": {"pnl_period": {"start_at": start, "as_of": end, "end_at": end, "quarter": "2026Q4"}},
+        "quarter_only": {"pnl_period": {"quarter": "2026Q4"}},
+        "text_label": {"pnl_period": "2026Q4"},
+        "label_field": {"pnl_period_label": "2026Q4"},
+        "start_label": {"pnl_period": start},
+    }[case]
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("case", sorted(CONTRADICTING_PERIODS))
+def test_formal_witness_rejects_book_under_a_contradicting_period_claim(case, scalar):
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    _, raw, _ = _qinghe(world["bindings"], world["raw"])
+    raw.update(CONTRADICTING_PERIODS[case])
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert "pnl_group_value_mismatch" in report["failed"], report
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("case", AGREEING_PERIODS)
+def test_formal_witness_keeps_book_with_an_agreeing_period_or_display_label(case, scalar):
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    _, raw, obs = _qinghe(bindings, raws)
+    raw.update(agreeing_period(case, obs))
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("zero", [False, True])
+@pytest.mark.parametrize("missing", [("pnl_period_start_at",), ("pnl_at",), ("pnl_definition",),
+                                     ("pnl_period_start_at", "pnl_at", "pnl_definition")])
+def test_stale_paper_book_supplies_only_the_missing_period_facts(missing, zero):
+    people, bindings, raws = paused_three_row_world()
+    publish_qinghe_scalar(raws)
+    binding, raw, obs = _qinghe(bindings, raws)
+    if zero:
+        obs.update(pnl=0.0, equity=obs["initial_cash"], cash=obs["initial_cash"])
+        raw.update(pnl=0.0, portfolio_value=obs["initial_cash"])
+        facts = raw["ledger_book"]["account_facts"]
+        facts.update(cash=obs["initial_cash"], realized_pnl=0.0, total_costs=0.0)
+        for record in (raw, raw.get("account_facts"), raw.get("metrics")):
+            for key in ("cash", "ledger_cash"):
+                if isinstance(record, dict) and record.get(key) is not None:
+                    record[key] = obs["initial_cash"]
+    for key in missing:
+        del raw[key]
+    original = copy.deepcopy(raw)
+    out = ledger_pnl_facts(raw, raw["binding_id"], binding=binding)
+    assert raw == original
+    assert (out["pnl_period_start_at"], out["pnl_at"], out["pnl_definition"]) == (
+        obs["period_start_at"], obs["as_of"], obs["valuation_method"])
+    assert {k: v for k, v in out.items() if k not in missing} == original
+
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("key", ["pnl_period_start_at", "pnl_at"])
+def test_unproven_stale_book_supplies_no_missing_period_fact(key):
+    _, bindings, raws = paused_three_row_world()
+    publish_qinghe_scalar(raws)
+    binding, raw, _ = _qinghe(bindings, raws)
+    del raw[key]
+    raw["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    assert ledger_pnl_facts(raw, raw["binding_id"], binding=binding) is raw

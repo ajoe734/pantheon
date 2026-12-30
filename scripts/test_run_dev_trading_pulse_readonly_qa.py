@@ -1456,6 +1456,64 @@ def test_browser_witness_recomputes_two_member_cohort_on_mutated_source(tmp_path
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
 
 
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("case", ["structured", "flat_end", "timestamp_label"])
+def test_browser_witness_rejects_book_under_a_contradicting_period_claim(tmp_path, case, scalar):
+    from acceptance import test_trading_pulse_operator as formal
+
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    formal._qinghe(bindings, raws)[1].update(formal.CONTRADICTING_PERIODS[case])
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == 2
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+
+
+@pytest.mark.parametrize("case", ["structured", "text_label", "label_field"])
+def test_browser_witness_keeps_book_with_an_agreeing_period_or_display_label(tmp_path, case):
+    from acceptance import test_trading_pulse_operator as formal
+
+    people, bindings, raws = paused_three_row_world()
+    publish_qinghe_scalar(raws)
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    _, raw, obs = formal._qinghe(bindings, raws)
+    raw.update(formal.agreeing_period(case, obs))
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == 3
+    assert group["value"] == pytest.approx(17978.110563, abs=1e-6)
+
+
+@pytest.mark.parametrize("missing", ["pnl_period_start_at", "pnl_at"])
+def test_browser_witness_completes_a_scalar_stale_row_from_its_proven_book(tmp_path, missing):
+    from acceptance import test_trading_pulse_operator as formal
+
+    people, bindings, raws = paused_three_row_world()
+    publish_qinghe_scalar(raws)
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    _, raw, obs = formal._qinghe(bindings, raws)
+    del raw[missing]
+    original = json.loads(json.dumps(raw))
+    originals = json.loads(json.dumps(raws))
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    row = {r["runtime_id"]: r for r in src["rows"]}[raw["runtime_id"]]
+    assert (row["pnl_period_start_at"], row["pnl_period_end_at"], row["source_status"]) == (
+        obs["period_start_at"], obs["as_of"], "stale")
+    assert row["pnl"] == original["pnl"] and row["return_on_capital"] is None
+    assert raw == original
+    ledger_digest = next(p["sha256"] for p in src["provenance"] if p["source"].startswith("ledger:"))
+    assert ledger_digest == qa._digest(originals)
+
+
 @pytest.mark.parametrize("evidence", ["earlier_sample", "held_mark", "quote_ref"])
 def test_browser_witness_takes_currency_from_authorized_evidence(tmp_path, evidence):
     from acceptance import test_trading_pulse_operator as formal

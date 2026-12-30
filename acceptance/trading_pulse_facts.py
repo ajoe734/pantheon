@@ -434,6 +434,28 @@ def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids, end):
     return scoped
 
 
+def _period_claims_agree(raw, start, end):
+    """Every time a summary states for its PnL period is the observation's.
+
+    The browser witness reads pnl_period and pnl_period_label before
+    pnl_period_start_at. A label naming no time (2026Q4) claims nothing here.
+    """
+    period = raw.get("pnl_period")
+    claims = [(raw.get("pnl_at"), end), (raw.get("pnl_period_end_at"), end), (raw.get("pnl_period_start_at"), start)]
+    if isinstance(period, dict):
+        claims += [(period.get("start_at"), start), (period.get("as_of"), end), (period.get("end_at"), end)]
+    if any(value is not None and _time(value) != moment for value, moment in claims):
+        return False
+    for label in (period, raw.get("pnl_period_label")):
+        try:
+            named = datetime.fromisoformat(label.replace("Z", "+00:00"))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if named != start if named.tzinfo else named.date() != start.date():
+            return False
+    return True
+
+
 def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     """Independently prove a flat paper cash book from raw ledger evidence.
 
@@ -663,8 +685,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 return None
         if not _claims_equal(obs, ("portfolio_value",), equity):
             return None
-        if any(raw.get(k) is not None and _time(raw[k]) != t
-               for k, t in (("pnl_at", end), ("pnl_period_start_at", start))):
+        if not _period_claims_agree(raw, start, end):
             return None
         if raw.get("pnl_definition") not in (None, method):
             return None
@@ -729,7 +750,8 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
     A carried paper account can retain valuations under a predecessor binding.
     Only the owner's explicit lineage authorizes that identity; numeric agreement
     and ledger-book lineage alone do not. Keep the input intact for provenance.
-    Existing top-level PnL (including zero) retains its existing interpretation.
+    Existing top-level PnL (including zero) retains its existing interpretation;
+    a proven stale paper book only adds the period and definition it lacks.
     This narrow fallback requires an unambiguous latest reconciled valuation,
     with no later unknown/invalid observation or explicit valuation failure.
     Collection time is never the economic end, nor an age limit on that end.
@@ -738,7 +760,7 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
     flat paper binding whose published ledger_book independently reconciles may
     recover the historical scalar; staleness metadata stays intact.
     """
-    if raw.get("pnl") is not None or raw.get("_valuation_failure"):
+    if raw.get("_valuation_failure"):
         return raw
     if _heartbeat_stale(raw) or (_telemetry_degraded(raw) and _is_market_input_stale_paper_pause(
             binding, raw=raw, binding_id=binding_id, allow_pending=True)):
@@ -748,9 +770,15 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
         if proven is None:
             return raw
         obs, capital, _, pnl, currency = proven
-        return {**raw, "pnl": round(pnl, 6) + 0.0, "initial_cash": capital,
-                "pnl_currency": currency, "pnl_definition": _LEDGER_DEFINITION,
-                "pnl_period_start_at": obs["period_start_at"], "pnl_at": obs["as_of"]}
+        period = {"pnl_definition": _LEDGER_DEFINITION,
+                  "pnl_period_start_at": obs["period_start_at"], "pnl_at": obs["as_of"]}
+        if raw.get("pnl") is None:
+            return {**raw, "pnl": round(pnl, 6) + 0.0, "initial_cash": capital,
+                    "pnl_currency": currency, **period}
+        missing = {key: value for key, value in period.items() if raw.get(key) is None}
+        return {**raw, **missing} if missing else raw
+    if raw.get("pnl") is not None:
+        return raw
     runtime = raw.get("runtime_id")
     if not runtime or not raw.get("tenant_id") or not raw_binding_matches(raw, binding_id):
         return raw
