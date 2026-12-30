@@ -2686,7 +2686,7 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
         return result
 
 
-def _pulse_row_valuation_marks(
+def _pulse_row_valuation_samples(
     raw: Dict[str, Any], row: Dict[str, Any], lineage: List[str], book_fills: Any
 ) -> Optional[List[Any]]:
     """One retained owner valuation must back the row's amount, time, currency, method and binding.
@@ -2699,7 +2699,7 @@ def _pulse_row_valuation_marks(
     The runtime's valuation names no currency: only then does the single one
     this ledger's own summary records stand for it. A named one must match.
     Failed valuation attempts are not samples; ``_valuation_failure`` covers them.
-    Returns each latest sample's ``mark_refs``, or None when the row is not backed.
+    Returns every latest sample, or None when the row is not backed.
     """
     ctx, unknown = row["performance_context"], _parse_time(None)
     samples = [
@@ -2711,7 +2711,7 @@ def _pulse_row_valuation_marks(
         return None
     newest = max(at for at, _ in samples)
     shown = _trading_pulse_metric_map(row)
-    marks: List[Any] = []
+    latest: List[Dict[str, Any]] = []
 
     def _is(value: Any, expected: float) -> bool:
         number = _pulse_number(value)
@@ -2737,14 +2737,16 @@ def _pulse_row_valuation_marks(
                 and _parse_time(ctx.get("pnl_at")) == at == _parse_time(row.get("as_of"))
                 and _parse_time(ctx.get("pnl_period_start_at")) == start):
             return None
+        if sample.get("portfolio_value") is not None and not _is(sample["portfolio_value"], equity):
+            return None
         # A published scalar may be absent, but never from another sample.
         if (any(raw.get(k) is not None and not _is(raw[k], v) for k, v in
                 (("pnl", pnl), ("portfolio_value", equity), ("initial_cash", capital)))
                 or raw.get("pnl_at") and _parse_time(raw["pnl_at"]) != at
                 or raw.get("pnl_currency") and _normalize_iso_currency(raw["pnl_currency"]) != currency):
             return None
-        marks.append(sample.get("mark_refs"))
-    return marks
+        latest.append(sample)
+    return latest
 
 
 def _pulse_paused_book_is_proven(
@@ -2776,13 +2778,8 @@ def _pulse_paused_book_is_proven(
     account = book.get("paper_account")
     if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
         return False
-    if str(binding.get("deployment_mode") or "paper").strip().lower() != "paper":
-        return False
-    # The currency resolver takes the first field it finds; the others must agree.
-    metrics, top_facts = (raw.get(k) if isinstance(raw.get(k), dict) else {} for k in ("metrics", "account_facts"))
-    named = (raw.get("pnl_currency"), metrics.get("pnl_currency"), raw.get("currency"),
-             raw.get("ledger_currency"), top_facts.get("currency"))
-    if len({c for c in map(_normalize_iso_currency, named) if c}) > 1:
+    if any(str(source.get(k) or "paper").strip().lower() != "paper"
+           for source in (binding, raw) for k in ("deployment_mode", "deployment_stage")):
         return False
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
@@ -2797,8 +2794,16 @@ def _pulse_paused_book_is_proven(
         return False
     if lineage is not None and (not isinstance(lineage, list) or bid not in lineage or booked_by not in lineage):
         return False
-    valued_marks = _pulse_row_valuation_marks(raw, row, lineage or [booked_by], facts.get("fill_count"))
-    if valued_marks is None:
+    samples = _pulse_row_valuation_samples(raw, row, lineage or [booked_by], facts.get("fill_count"))
+    if samples is None:
+        return False
+    valued_marks = [sample.get("mark_refs") for sample in samples]
+    # Readers take the first field or sample they find; every other one must agree.
+    metrics, top_facts = (raw.get(k) if isinstance(raw.get(k), dict) else {} for k in ("metrics", "account_facts"))
+    claims = (raw, metrics, top_facts, book, facts, *samples)
+    named = {_normalize_iso_currency(source.get(k)) for source in claims
+             for k in ("pnl_currency", "currency", "ledger_currency")}
+    if len((named | {ctx.get("pnl_currency")}) - {None}) > 1:
         return False
     positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
     if (not isinstance(positions, list) or not isinstance(open_count, int)
@@ -2826,18 +2831,24 @@ def _pulse_paused_book_is_proven(
         return False
     # Telemetry publishes cash and its count together, copied from this book.
     ledger_cash, cash_fills = raw.get("ledger_cash"), raw.get("ledger_cash_fill_count")
-    if (ledger_cash, cash_fills) != (None, None) and (ledger_cash is None or cash_fills != covered):
+    if (ledger_cash, cash_fills) != (None, None) and (
+            ledger_cash is None or type(cash_fills) is not int or cash_fills != covered):
         return False
     unknown = _parse_time(None)
     booked_at = _parse_time(book.get("event_time"))
     collected_at = _parse_time(raw.get("collected_at") or raw.get("last_event_at"))
     if booked_at == unknown or booked_at > max(_parse_time(ctx.get("snapshot_at")), collected_at):
         return False
+    # Cash keeps the time it was first seen, so it may be older than the book, never newer.
+    if raw.get("ledger_cash_as_of") is not None:
+        seen_at = _parse_time(raw["ledger_cash_as_of"])
+        if seen_at == unknown or seen_at > booked_at or (collected_at != unknown and seen_at > collected_at):
+            return False
     if raw.get("last_fill") is not None:
         if not isinstance(raw["last_fill"], dict):
             return False
         filled_at = _parse_time(raw["last_fill"].get("at"))
-        if filled_at == unknown or filled_at >= booked_at:
+        if filled_at == unknown or filled_at >= booked_at or filled_at > _parse_time(ctx.get("pnl_at")):
             return False
     pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
     book_cash, book_initial, cash, value, initial = (
@@ -2847,6 +2858,9 @@ def _pulse_paused_book_is_proven(
     if any(v is None for v in (pnl, book_cash, book_initial, cash, value, initial)):
         return False
     if max(abs(book_cash - cash), abs(book_initial - initial), abs(value - initial - pnl)) > 1e-5:
+        return False
+    given = (source[k] for source in claims for k in ("cash", "ledger_cash") if source.get(k) is not None)
+    if any(number is None or abs(number - book_cash) > 1e-5 for number in map(_pulse_number, given)):
         return False
     if not positions:
         # A quote in the valuation means it still priced a holding.
