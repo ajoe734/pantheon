@@ -395,5 +395,26 @@
       "other test files matching ranking, pulse, cockpit or pause terms (scripts/ only partly run)": "run per file; every failing BFF, service and e2e file was rerun on an export of origin/dev and showed no failure name absent there, except one test_cockpit_fanout_cpu.py case under parallel load, which passed twice alone"
     },
     "hosted": "not checked"
+  },
+  "review_round_22": {
+    "reviewed_head": "e7fad543b4",
+    "findings": [
+      "A carried sum proved only market_input_stale books. close-a on another market_input_* reason, or active, with a previous-close quote or a fill after its book was added to the carried books as current, giving 3/3 17978.114634 TWD instead of a null total."
+    ],
+    "change": "In a sum that holds a carried flat book (same stage, currency and definition) every other available row must pass the existing book proof, else pnl_comparison=ledger_book_unverified. A market-input-paused row also has its valuation marked stale. Sums without a carried book, ranking, and carry scope are unchanged.",
+    "superseded": "Earlier rounds said active rows are never affected; they are now proven when beside a carried book. A wholly active sum is unchanged.",
+    "controls": "Two unproven shapes times stale_refresh, non_official_lineage, invalid, session_closed and active give B/C 1316.522438 TWD and total_pnl null. Proven flat and today-quote books on stale_refresh or active still total 3/3. A sum with no carried book keeps its total and marks nothing.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "314 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_bff_b3_persona_fleet.py": "207 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed",
+      "test_probe_management_cross_page_invariants.py": "100 passed",
+      "test_runtime_summary_ledger_book.py": "22 passed, 4 subtests passed",
+      "test_bff_management_cockpit.py": "37 passed"
+    },
+    "hosted": "not checked"
   }
 }
