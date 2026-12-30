@@ -12261,5 +12261,1555 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         self.assertEqual(repush_runner.branch_ci_dispatches, [])
 
 
+class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
+    """Offline regressions for RC1 shared-REST-403 workflow lookup resilience."""
+
+    REPO = "ajoe734/pantheon"
+    PR_NUMBER = 9522
+    HEAD_SHA = "718410ebe7569129f5f6429e42c3d48f9ecaf54c"
+    HEAD_BRANCH = "task/SOURCE-RETENTION-ENABLE-ENFORCE-20261226"
+    TASK_ID = "SOURCE-RETENTION-ENABLE-ENFORCE-20261226"
+    RUN_ID = 52683358928
+    SUITE_ID = "CS_kwDOR5tTNs8AAAAhLl4_9Q"
+    BRANCH_CI_WF_ID = 278205246
+    CANONICAL_WF_ID = 123
+    REQUIRED = (
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Smoke acceptance",
+        "Service suites",
+        "Pantheon canonical review gate",
+    )
+
+    def _fixture(
+        self,
+    ) -> tuple[
+        auto_integrator.TaskCandidate,
+        dict[str, Any],
+        auto_integrator.ReviewGate,
+        dict[str, Any],
+    ]:
+        candidate = auto_integrator.TaskCandidate(
+            task_id=self.TASK_ID,
+            title="Enable source retention enforcement",
+            owner="Claude",
+            reviewer="Codex",
+            branch=self.HEAD_BRANCH,
+            repository_slug=self.REPO,
+            raw_task={
+                "status": "review_approved",
+                "generation": 1,
+                "owner": "Claude",
+                "reviewer": "Codex",
+                "delivery_binding": {
+                    "pr": self.PR_NUMBER,
+                    "head_sha": self.HEAD_SHA,
+                },
+                "review_binding": {
+                    "pr": self.PR_NUMBER,
+                    "head_sha": self.HEAD_SHA,
+                },
+            },
+        )
+        pr = {
+            "number": self.PR_NUMBER,
+            "title": "Enable source retention enforcement",
+            "url": f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}",
+            "headRefName": self.HEAD_BRANCH,
+            "headRefOid": self.HEAD_SHA,
+            "baseRefName": "dev",
+            "isDraft": False,
+            "autoMergeRequest": None,
+            "state": "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "commits": [
+                {"oid": self.HEAD_SHA, "committedDate": "2026-12-30T04:20:00Z"}
+            ],
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "Commit trailers",
+                    "workflowName": "PR Fast CI",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "isRequired": True,
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Runtime mirror guard",
+                    "workflowName": "PR Fast CI",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "isRequired": True,
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "Smoke acceptance",
+                    "state": "SUCCESS",
+                    "isRequired": True,
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "Service suites",
+                    "state": "SUCCESS",
+                    "isRequired": True,
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "Pantheon canonical review gate",
+                    "state": "SUCCESS",
+                    "isRequired": True,
+                },
+            ],
+        }
+        gate = auto_integrator.ReviewGate(
+            state={
+                "tasks": [
+                    {
+                        "id": self.TASK_ID,
+                        "title": "Enable source retention enforcement",
+                        "status": "review_approved",
+                        "owner": "Claude",
+                        "reviewer": "Codex",
+                    }
+                ]
+            },
+            events=[
+                {
+                    "ts": "2026-12-30T04:45:00Z",
+                    "agent": "Codex",
+                    "type": "review_approved",
+                    "task_id": self.TASK_ID,
+                    "message": "Independent review approved.",
+                    "review_binding": {
+                        "pr": self.PR_NUMBER,
+                        "head_sha": self.HEAD_SHA,
+                        "head_branch": self.HEAD_BRANCH,
+                        "base": "dev",
+                    },
+                }
+            ],
+        )
+        cfg = {
+            "review_gate": {
+                "github_review_bridge_required": True,
+                "github_review_identity": "shared",
+            },
+            "branch_workflow": {
+                "task_pr": {"required_status_checks": list(self.REQUIRED)}
+            },
+        }
+        return candidate, pr, gate, cfg
+
+    def _binding(self) -> auto_integrator.github_review_bridge.ReviewBinding:
+        return auto_integrator.github_review_bridge.ReviewBinding(
+            pr=self.PR_NUMBER,
+            head_sha=self.HEAD_SHA,
+            head_branch=self.HEAD_BRANCH,
+            base="dev",
+        )
+
+    def _rest_branch_ci_run(
+        self,
+        *,
+        path: str = ".github/workflows/branch-ci.yml",
+        status: str = "completed",
+        conclusion: str | None = "success",
+        attempt: int = 1,
+        started_at: str = "2026-12-30T05:01:10Z",
+        updated_at: str = "2026-12-30T05:49:56Z",
+        workflow_id: int | None = None,
+        run_id: int | None = None,
+    ) -> dict[str, Any]:
+        repo = {"full_name": self.REPO}
+        return {
+            "id": self.RUN_ID if run_id is None else run_id,
+            "workflow_id": self.BRANCH_CI_WF_ID if workflow_id is None else workflow_id,
+            "run_attempt": attempt,
+            "run_started_at": started_at,
+            "created_at": started_at,
+            "updated_at": updated_at,
+            "path": path,
+            "repository": repo,
+            "head_repository": repo,
+            "pull_requests": [
+                {
+                    "number": self.PR_NUMBER,
+                    "head": {"sha": self.HEAD_SHA, "ref": self.HEAD_BRANCH},
+                    "base": {"ref": "dev"},
+                }
+            ],
+            "event": "workflow_dispatch",
+            "head_sha": self.HEAD_SHA,
+            "head_branch": self.HEAD_BRANCH,
+            "display_title": f"Branch CI Gate PR#{self.PR_NUMBER} {self.HEAD_SHA}",
+            "status": status,
+            "conclusion": conclusion,
+        }
+
+    def _rest_green_jobs(self, *, run_id: int | None = None, attempt: int = 1) -> list[dict[str, Any]]:
+        rid = self.RUN_ID if run_id is None else run_id
+        steps = {
+            "Pin dispatch merge base": "Validate PR and pin merge base",
+            "Smoke acceptance": "Prepare merged PR tree",
+            "Test sweep (shard 1)": "Prepare merged PR tree",
+            "Service suites": "Require every leg to succeed",
+        }
+        return [
+            {
+                "id": rid * 10 + idx,
+                "name": name,
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": self.HEAD_SHA,
+                "run_id": rid,
+                "run_attempt": attempt,
+                "steps": [
+                    {"name": step, "status": "completed", "conclusion": "success"}
+                ],
+            }
+            for idx, (name, step) in enumerate(steps.items())
+        ]
+
+    def _gql_suite(
+        self,
+        *,
+        suite_id: str | None = None,
+        status: str = "COMPLETED",
+        conclusion: str | None = "SUCCESS",
+        event: str = "workflow_dispatch",
+        wf_id: int | None = None,
+        wf_name: str = "Branch CI Gate",
+        wf_state: str = "ACTIVE",
+        wf_path: str = ".github/workflows/branch-ci.yml",
+        suite_repo: str | None = None,
+        head_repo: str | None = None,
+        pr_number: int | None = None,
+        pr_head_sha: str | None = None,
+        pr_head_ref: str | None = None,
+        pr_base_ref: str = "dev",
+        branch_name: str | None = None,
+        run_id: int | None = None,
+        attempt: int = 1,
+        created_at: str = "2026-12-30T05:01:10Z",
+        updated_at: str = "2026-12-30T05:49:56Z",
+        display_title: str | None = None,
+        matching_prs: list[dict[str, Any]] | None = None,
+        matching_prs_has_next: bool = False,
+        matching_prs_total: int | None = None,
+    ) -> dict[str, Any]:
+        repo_name = self.REPO if suite_repo is None else suite_repo
+        head_repo_name = self.REPO if head_repo is None else head_repo
+        num = self.PR_NUMBER if pr_number is None else pr_number
+        rid = self.RUN_ID if run_id is None else run_id
+        title = (
+            f"Branch CI Gate PR#{num} {self.HEAD_SHA}"
+            if display_title is None
+            else display_title
+        )
+        pr_nodes = (
+            [
+                {
+                    "number": num,
+                    "headRefName": self.HEAD_BRANCH if pr_head_ref is None else pr_head_ref,
+                    "headRefOid": self.HEAD_SHA if pr_head_sha is None else pr_head_sha,
+                    "baseRefName": pr_base_ref,
+                    "repository": {"nameWithOwner": repo_name},
+                    "headRepository": {"nameWithOwner": head_repo_name},
+                }
+            ]
+            if matching_prs is None
+            else matching_prs
+        )
+        return {
+            "id": self.SUITE_ID if suite_id is None else suite_id,
+            "databaseId": 142479662525,
+            "status": status,
+            "conclusion": conclusion,
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "branch": {"name": self.HEAD_BRANCH if branch_name is None else branch_name},
+            "repository": {"nameWithOwner": repo_name},
+            "matchingPullRequests": {
+                "totalCount": len(pr_nodes) if matching_prs_total is None else matching_prs_total,
+                "pageInfo": {"hasNextPage": matching_prs_has_next},
+                "nodes": pr_nodes,
+            },
+            "workflowRun": {
+                "databaseId": rid,
+                "event": event,
+                "displayTitle": title,
+                "runAttempt": attempt,
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+                "workflow": {
+                    "databaseId": self.BRANCH_CI_WF_ID if wf_id is None else wf_id,
+                    "name": wf_name,
+                    "state": wf_state,
+                },
+                "file": {"path": wf_path},
+            },
+        }
+
+    def _gql_suites_payload(
+        self,
+        suites: Sequence[Mapping[str, Any]],
+        *,
+        repo_name: str | None = None,
+        commit_oid: str | None = None,
+        has_next_page: bool = False,
+        total_count: int | None = None,
+        errors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if errors is not None:
+            return {"errors": errors}
+        return {
+            "data": {
+                "repository": {
+                    "nameWithOwner": self.REPO if repo_name is None else repo_name,
+                    "object": {
+                        "oid": self.HEAD_SHA if commit_oid is None else commit_oid,
+                        "checkSuites": {
+                            "totalCount": len(suites) if total_count is None else total_count,
+                            "pageInfo": {"hasNextPage": has_next_page},
+                            "nodes": list(suites),
+                        },
+                    },
+                }
+            }
+        }
+
+    def _gql_job_node(
+        self,
+        job_id: int,
+        name: str,
+        steps: Sequence[tuple[str, str, str | None]],
+        *,
+        status: str = "COMPLETED",
+        conclusion: str | None = "SUCCESS",
+        run_id: int | None = None,
+        repo: str | None = None,
+        details_url: str | None = None,
+        steps_has_next: bool = False,
+        steps_total: int | None = None,
+    ) -> dict[str, Any]:
+        rid = self.RUN_ID if run_id is None else run_id
+        rslug = self.REPO if repo is None else repo
+        url = (
+            f"https://github.com/{rslug}/actions/runs/{rid}/job/{job_id}"
+            if details_url is None
+            else details_url
+        )
+        return {
+            "databaseId": job_id,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "detailsUrl": url,
+            "steps": {
+                "totalCount": len(steps) if steps_total is None else steps_total,
+                "pageInfo": {"hasNextPage": steps_has_next},
+                "nodes": [
+                    {"name": s_name, "status": s_status, "conclusion": s_conc}
+                    for s_name, s_status, s_conc in steps
+                ],
+            },
+        }
+
+    def _gql_jobs_payload(
+        self,
+        job_nodes: Sequence[Mapping[str, Any]],
+        *,
+        suite_id: str | None = None,
+        commit_oid: str | None = None,
+        run_id: int | None = None,
+        attempt: int = 1,
+        status: str = "COMPLETED",
+        conclusion: str | None = "SUCCESS",
+        has_next_page: bool = False,
+        total_count: int | None = None,
+        errors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if errors is not None:
+            return {"errors": errors}
+        return {
+            "data": {
+                "node": {
+                    "id": self.SUITE_ID if suite_id is None else suite_id,
+                    "databaseId": 142479662525,
+                    "status": status,
+                    "conclusion": conclusion,
+                    "commit": {"oid": self.HEAD_SHA if commit_oid is None else commit_oid},
+                    "workflowRun": {
+                        "databaseId": self.RUN_ID if run_id is None else run_id,
+                        "runAttempt": attempt,
+                    },
+                    "checkRuns": {
+                        "totalCount": len(job_nodes) if total_count is None else total_count,
+                        "pageInfo": {"hasNextPage": has_next_page},
+                        "nodes": list(job_nodes),
+                    },
+                }
+            }
+        }
+
+    def _gql_green_jobs(self, *, run_id: int | None = None) -> list[dict[str, Any]]:
+        rid = self.RUN_ID if run_id is None else run_id
+        return [
+            self._gql_job_node(
+                163042556689,
+                "Pin dispatch merge base",
+                [("Validate PR and pin merge base", "COMPLETED", "SUCCESS")],
+                run_id=rid,
+            ),
+            self._gql_job_node(
+                163043102587,
+                "Smoke acceptance",
+                [("Prepare merged PR tree", "COMPLETED", "SUCCESS")],
+                run_id=rid,
+            ),
+            self._gql_job_node(
+                163043100614,
+                "Test sweep (shard 1)",
+                [("Prepare merged PR tree", "COMPLETED", "SUCCESS")],
+                run_id=rid,
+            ),
+            self._gql_job_node(
+                163051275418,
+                "Service suites",
+                [("Require every leg to succeed", "COMPLETED", "SUCCESS")],
+                run_id=rid,
+            ),
+        ]
+
+    def _make_runner(
+        self,
+        pr: Mapping[str, Any],
+        *,
+        workflows_error: str = "",
+        workflows_payload: Mapping[str, Any] | None = None,
+        runs_error: str = "",
+        runs_by_wf: Mapping[str, list[dict[str, Any]]] | None = None,
+        branch_ci_runs: list[dict[str, Any]] | None = None,
+        jobs_error: str = "",
+        jobs_list: list[dict[str, Any]] | None = None,
+        gql_suites_payload: Any = None,
+        gql_suites_payloads: Sequence[Any] | None = None,
+        gql_jobs_payload: Any = None,
+        gql_error: str = "",
+        dispatch_error: str = "",
+    ) -> FakeRunner:
+        outer = self
+        suites_call_index = [0]
+
+        class QuotaRunner(FakeRunner):
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                cmd = [str(arg) for arg in args]
+                joined = " ".join(cmd)
+                check = bool(kwargs.get("check", True))
+                if (
+                    cmd[:2] == ["gh", "api"]
+                    and len(cmd) == 3
+                    and cmd[2].endswith("/actions/workflows?per_page=100")
+                ):
+                    self.commands.append(cmd)
+                    if workflows_error:
+                        if check:
+                            raise auto_integrator.CommandFailure(cmd, 1, workflows_error)
+                        return completed(cmd, stderr=workflows_error, returncode=1)
+                    body = (
+                        workflows_payload
+                        if workflows_payload is not None
+                        else {
+                            "workflows": [
+                                {"id": outer.CANONICAL_WF_ID, "name": "Canonical Review Gate", "state": "active"},
+                                {"id": outer.BRANCH_CI_WF_ID, "name": "Branch CI Gate", "state": "active"},
+                            ]
+                        }
+                    )
+                    return completed(cmd, stdout=json.dumps(body))
+                if (
+                    cmd[:2] == ["gh", "api"]
+                    and "/actions/workflows/" in joined
+                    and "/runs?" in joined
+                    and "POST" not in cmd
+                ):
+                    self.commands.append(cmd)
+                    if runs_error:
+                        if check:
+                            raise auto_integrator.CommandFailure(cmd, 1, runs_error)
+                        return completed(cmd, stderr=runs_error, returncode=1)
+                    wf_match = auto_integrator.re.search(r"/actions/workflows/(\d+)/runs\?", cmd[2])
+                    wf_key = wf_match.group(1) if wf_match else ""
+                    if runs_by_wf is not None and wf_key in runs_by_wf:
+                        rows = runs_by_wf[wf_key]
+                        return completed(cmd, stdout=json.dumps({"total_count": len(rows), "workflow_runs": rows}))
+                    if runs_by_wf is not None:
+                        return completed(cmd, stdout=json.dumps({"total_count": 0, "workflow_runs": []}))
+                    rows = self._effective_branch_ci_runs()
+                    return completed(cmd, stdout=json.dumps({"total_count": len(rows), "workflow_runs": rows}))
+                if cmd[:2] == ["gh", "api"] and "/attempts/" in cmd[-1] and "/jobs?" in cmd[-1]:
+                    self.commands.append(cmd)
+                    if jobs_error:
+                        if check:
+                            raise auto_integrator.CommandFailure(cmd, 1, jobs_error)
+                        return completed(cmd, stderr=jobs_error, returncode=1)
+                    rows = jobs_list if jobs_list is not None else outer._rest_green_jobs()
+                    return completed(cmd, stdout=json.dumps({"total_count": len(rows), "jobs": rows}))
+                if cmd[:2] == ["gh", "api"] and "/dispatches" in joined and "POST" in cmd:
+                    self.commands.append(cmd)
+                    self.branch_ci_dispatches.append({"cmd": cmd})
+                    if dispatch_error:
+                        raise auto_integrator.CommandFailure(cmd, 1, dispatch_error)
+                    return completed(cmd)
+                if cmd[:3] == ["gh", "api", "graphql"]:
+                    query_arg = next((c for c in cmd if "query=" in c), "")
+                    if "checkSuites(" in query_arg:
+                        self.commands.append(cmd)
+                        if gql_error:
+                            raise auto_integrator.CommandFailure(cmd, 1, gql_error)
+                        if gql_suites_payloads is not None:
+                            idx = min(suites_call_index[0], len(gql_suites_payloads) - 1)
+                            suites_call_index[0] += 1
+                            body = gql_suites_payloads[idx]
+                        else:
+                            body = gql_suites_payload if gql_suites_payload is not None else outer._gql_suites_payload([outer._gql_suite()])
+                        return completed(cmd, stdout=json.dumps(body))
+                    if "node(id:" in query_arg and "checkRuns(" in query_arg:
+                        self.commands.append(cmd)
+                        if gql_error:
+                            raise auto_integrator.CommandFailure(cmd, 1, gql_error)
+                        body = gql_jobs_payload if gql_jobs_payload is not None else outer._gql_jobs_payload(outer._gql_green_jobs())
+                        return completed(cmd, stdout=json.dumps(body))
+                return super().run(args, **kwargs)
+
+        return QuotaRunner(
+            pr=pr,
+            branch_ci_runs=(
+                branch_ci_runs
+                if branch_ci_runs is not None
+                else [self._rest_branch_ci_run()]
+            ),
+            branch_ci_jobs=self._rest_green_jobs(),
+        )
+
+    def _merge_commands(self, runner: FakeRunner) -> list[list[str]]:
+        return [
+            cmd for cmd in runner.commands
+            if cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd)
+        ]
+
+    def _workflow_list_commands(self, runner: FakeRunner) -> list[list[str]]:
+        return [
+            cmd for cmd in runner.commands
+            if cmd[:2] == ["gh", "api"] and len(cmd) == 3 and cmd[2].endswith("/actions/workflows?per_page=100")
+        ]
+
+    def test_cross_process_workflow_cache_hit_recovers_rest_403_and_merges(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / auto_integrator.DEFAULT_PR_CACHE_FILE
+            clock = [1000.0]
+
+            # Process 1: cold cache learns Branch CI Gate workflow_id from REST and persists to disk.
+            cache1 = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            r1 = self._make_runner(pr)
+            st1 = auto_integrator.inspect_full_ci_dispatch_state(
+                auto_integrator.GitHubJsonCommandRunner(r1, root=REPO_ROOT),
+                repository=self.REPO,
+                binding=self._binding(),
+                observation_cache=cache1,
+            )
+            self.assertTrue(st1.is_succeeded)
+            self.assertEqual(len(self._workflow_list_commands(r1)), 1)
+            cache1.save()
+
+            # Process 2: fresh cache instance hits persisted ID on pre-check while
+            # workflows inventory returns HTTP 403 and GraphQL is unavailable.
+            clock[0] += 300.0
+            cache2 = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            self.assertEqual(
+                cache2.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI),
+                str(self.BRANCH_CI_WF_ID),
+            )
+            self.assertIsNone(cache2.get_workflow_id(self.REPO))
+            r2_precheck = self._make_runner(
+                pr,
+                workflows_error="gh: API rate limit exceeded (HTTP 403)",
+                gql_error="gh: GraphQL unavailable",
+            )
+            st2 = auto_integrator.inspect_full_ci_dispatch_state(
+                auto_integrator.GitHubJsonCommandRunner(r2_precheck, root=REPO_ROOT),
+                repository=self.REPO,
+                binding=self._binding(),
+                observation_cache=cache2,
+            )
+            self.assertTrue(st2.is_succeeded)
+            self.assertEqual(len(self._workflow_list_commands(r2_precheck)), 0)
+
+            # Full integration reuses the cached ID on pass 1, then forces one live
+            # inventory read at final revalidation and recovers via verified GraphQL.
+            r2 = self._make_runner(
+                pr,
+                workflows_error="gh: API rate limit exceeded (HTTP 403)",
+            )
+            res = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                r2,
+                execute=True,
+                gate=gate,
+                config=cfg,
+                observation_cache=cache2,
+            )
+            self.assertEqual(res.action, "merged")
+            self.assertEqual(len(self._workflow_list_commands(r2)), 1)
+            self.assertEqual(len(self._merge_commands(r2)), 1)
+            self.assertEqual(r2.branch_ci_dispatches, [])
+            self.assertTrue(any(cmd[:3] == ["gh", "api", "graphql"] for cmd in r2.commands))
+
+    def test_workflow_cache_expiry_and_idle_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache.json"
+            clock = [10_000.0]
+            cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            cache.set_workflow_id(
+                self.REPO,
+                str(self.BRANCH_CI_WF_ID),
+                workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+            )
+            cache.save()
+
+            clock[0] += auto_integrator.PR_CACHE_WORKFLOW_ID_TTL_SECONDS + 1.0
+            reloaded = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            self.assertIsNone(
+                reloaded.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI)
+            )
+            self.assertFalse(reloaded._dirty)
+            reloaded.save()
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["workflow_ids"], {})
+
+    def test_workflow_cache_isolates_repo_and_workflow_and_rejects_canonical_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache.json"
+            clock = [5000.0]
+            cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            cache.set_workflow_id(self.REPO, str(self.CANONICAL_WF_ID))
+            cache.set_workflow_id(
+                "ajoe734/execute-plans",
+                "999888",
+                workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+            )
+            # Canonical gate ID and other repo's Branch CI ID must NEVER leak.
+            self.assertIsNone(
+                cache.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI)
+            )
+            # Refuses to record canonical gate ID under Branch CI key.
+            cache.set_workflow_id(
+                self.REPO,
+                str(self.CANONICAL_WF_ID),
+                workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+            )
+            self.assertIsNone(
+                cache.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI)
+            )
+            # Rejects non-digit malformed workflow ID.
+            cache.set_workflow_id(
+                self.REPO,
+                "not-a-digit",
+                workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+            )
+            self.assertIsNone(
+                cache.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI)
+            )
+            cache.save()
+
+            # Tampered on-disk JSON aliasing canonical gate ID into branch-ci.yml key is rejected.
+            tampered = json.loads(cache_path.read_text(encoding="utf-8"))
+            tampered["workflow_ids"][f"{self.REPO}::{auto_integrator.WORKFLOW_KEY_BRANCH_CI}"] = {
+                "workflow_id": str(self.CANONICAL_WF_ID),
+                "cached_at": clock[0],
+            }
+            cache_path.write_text(json.dumps(tampered), encoding="utf-8")
+            loaded = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            self.assertIsNone(
+                loaded.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI)
+            )
+            # Setting canonical gate ID evicts any colliding Branch CI entry.
+            loaded.set_workflow_id(self.REPO, str(self.CANONICAL_WF_ID))
+            self.assertNotIn(
+                f"{self.REPO}::{auto_integrator.WORKFLOW_KEY_BRANCH_CI}",
+                loaded.workflow_ids,
+            )
+
+    def test_wrong_cached_workflow_id_evicts_and_revalidates_before_dispatch(self) -> None:
+        _candidate, pr, _gate, _cfg = self._fixture()
+        real_run = self._rest_branch_ci_run()
+        wrong_run = self._rest_branch_ci_run(path=".github/workflows/pr-fast-ci.yml")
+
+        for case, runs_by_wf, runs_error in (
+            ("wrong_workflow_path", {"999": [wrong_run], str(self.BRANCH_CI_WF_ID): [real_run]}, ""),
+            ("cached_id_404", {"999": [], str(self.BRANCH_CI_WF_ID): [real_run]}, "Not Found (HTTP 404)"),
+            ("cached_id_empty_not_dispatched", {"999": [], str(self.BRANCH_CI_WF_ID): [real_run]}, ""),
+        ):
+            with self.subTest(case=case):
+                cache = auto_integrator.PrObservationCache()
+                cache.set_workflow_id(
+                    self.REPO, "999", workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI
+                )
+
+                class CaseRunner(FakeRunner):
+                    def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                        cmd = [str(arg) for arg in args]
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and "/actions/workflows/999/runs?" in cmd[2]
+                            and runs_error
+                        ):
+                            self.commands.append(cmd)
+                            raise auto_integrator.CommandFailure(cmd, 1, runs_error)
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and len(cmd) == 3
+                            and cmd[2].endswith("/actions/workflows?per_page=100")
+                        ):
+                            self.commands.append(cmd)
+                            return completed(
+                                cmd,
+                                stdout=json.dumps(
+                                    {
+                                        "workflows": [
+                                            {"id": 123, "name": "Canonical Review Gate", "state": "active"},
+                                            {"id": 278205246, "name": "Branch CI Gate", "state": "active"},
+                                        ]
+                                    }
+                                ),
+                            )
+                        if cmd[:2] == ["gh", "api"] and "/actions/workflows/" in cmd[2] and "/runs?" in cmd[2]:
+                            self.commands.append(cmd)
+                            m = auto_integrator.re.search(r"/actions/workflows/(\d+)/runs\?", cmd[2])
+                            rows = runs_by_wf.get(m.group(1) if m else "", [])
+                            return completed(
+                                cmd,
+                                stdout=json.dumps({"total_count": len(rows), "workflow_runs": rows}),
+                            )
+                        return super().run(args, **kwargs)
+
+                runner = CaseRunner(pr=pr)
+                state = auto_integrator.inspect_full_ci_dispatch_state(
+                    auto_integrator.GitHubJsonCommandRunner(runner, root=REPO_ROOT),
+                    repository=self.REPO,
+                    binding=self._binding(),
+                    observation_cache=cache,
+                )
+                self.assertTrue(state.is_succeeded)
+                self.assertEqual(state.workflow_id, str(self.BRANCH_CI_WF_ID))
+                self.assertEqual(
+                    cache.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI),
+                    str(self.BRANCH_CI_WF_ID),
+                )
+                self.assertGreaterEqual(len(self._workflow_list_commands(runner)), 1)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_cold_cache_rest_403_falls_back_to_graphql_and_merges_pr_9522(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        cache = auto_integrator.PrObservationCache()
+        runner = self._make_runner(
+            pr,
+            workflows_error="gh: API rate limit exceeded (HTTP 403)",
+            runs_error="gh: API rate limit exceeded (HTTP 403)",
+            jobs_error="gh: API rate limit exceeded (HTTP 403)",
+        )
+        res = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            runner,
+            execute=True,
+            gate=gate,
+            config=cfg,
+            observation_cache=cache,
+        )
+        self.assertEqual(res.action, "merged")
+        self.assertEqual(len(self._merge_commands(runner)), 1)
+        self.assertEqual(runner.branch_ci_dispatches, [])
+        self.assertEqual(
+            cache.get_workflow_id(self.REPO, workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI),
+            str(self.BRANCH_CI_WF_ID),
+        )
+        self.assertTrue(any(cmd[:3] == ["gh", "api", "graphql"] for cmd in runner.commands))
+
+    def test_rest_runs_ok_but_rest_jobs_403_falls_back_to_graphql_jobs(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        cache = auto_integrator.PrObservationCache()
+        runner = self._make_runner(
+            pr,
+            jobs_error="gh: API rate limit exceeded (HTTP 403)",
+        )
+        res = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            runner,
+            execute=True,
+            gate=gate,
+            config=cfg,
+            observation_cache=cache,
+        )
+        self.assertEqual(res.action, "merged")
+        self.assertEqual(len(self._merge_commands(runner)), 1)
+        self.assertTrue(any(cmd[:3] == ["gh", "api", "graphql"] for cmd in runner.commands))
+
+    def test_graphql_fallback_fails_closed_for_pending_failed_mismatch_and_truncation(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        failed_jobs = [
+            self._gql_job_node(
+                163042556689,
+                "Pin dispatch merge base",
+                [("Validate PR and pin merge base", "COMPLETED", "SUCCESS")],
+                conclusion="SUCCESS",
+            ),
+            self._gql_job_node(
+                163043102587,
+                "Smoke acceptance",
+                [("Prepare merged PR tree", "COMPLETED", "SUCCESS")],
+                conclusion="FAILURE",
+            ),
+            self._gql_job_node(
+                163043100614,
+                "Test sweep (shard 1)",
+                [("Prepare merged PR tree", "COMPLETED", "SUCCESS")],
+                conclusion="SUCCESS",
+            ),
+            self._gql_job_node(
+                163051275418,
+                "Service suites",
+                [("Require every leg to succeed", "COMPLETED", "SUCCESS")],
+                conclusion="SUCCESS",
+            ),
+        ]
+        incomplete_job = [
+            *self._gql_green_jobs()[:-1],
+            self._gql_job_node(
+                163051275418,
+                "Service suites",
+                [("Require every leg to succeed", "IN_PROGRESS", None)],
+                status="IN_PROGRESS",
+                conclusion=None,
+            ),
+        ]
+        missing_pin_jobs = self._gql_green_jobs()[1:]
+        missing_merge_tree_jobs = [
+            self._gql_green_jobs()[0],
+            self._gql_job_node(
+                163043102587,
+                "Smoke acceptance",
+                [("Run tests", "COMPLETED", "SUCCESS")],
+            ),
+            self._gql_green_jobs()[2],
+            self._gql_green_jobs()[3],
+        ]
+
+        cases: list[tuple[str, Any, Any, str, str]] = [
+            (
+                "pending_in_progress",
+                self._gql_suites_payload([self._gql_suite(status="IN_PROGRESS", conclusion=None)]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "pending_queued",
+                self._gql_suites_payload([self._gql_suite(status="QUEUED", conclusion=None)]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "completed_suite_incomplete_job",
+                self._gql_suites_payload([self._gql_suite()]),
+                self._gql_jobs_payload(incomplete_job),
+                "",
+                "waiting",
+            ),
+            (
+                "failed_required_job_blocks_ci_red",
+                self._gql_suites_payload([self._gql_suite(conclusion="FAILURE")]),
+                self._gql_jobs_payload(failed_jobs, conclusion="FAILURE"),
+                "",
+                "blocked",
+            ),
+            (
+                "missing_pin_job_waits",
+                self._gql_suites_payload([self._gql_suite()]),
+                self._gql_jobs_payload(missing_pin_jobs),
+                "",
+                "waiting",
+            ),
+            (
+                "missing_merge_tree_step_waits",
+                self._gql_suites_payload([self._gql_suite()]),
+                self._gql_jobs_payload(missing_merge_tree_jobs),
+                "",
+                "waiting",
+            ),
+            (
+                "different_head_sha",
+                self._gql_suites_payload([self._gql_suite(pr_head_sha="b" * 40)]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "different_pr_number",
+                self._gql_suites_payload([self._gql_suite(pr_number=9999)]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "wrong_base_branch",
+                self._gql_suites_payload([self._gql_suite(pr_base_ref="master")]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "fork_head_repository",
+                self._gql_suites_payload([self._gql_suite(head_repo="fork/pantheon")]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "wrong_workflow_only",
+                self._gql_suites_payload(
+                    [
+                        self._gql_suite(
+                            wf_name="PR Fast CI",
+                            wf_path=".github/workflows/pr-fast-ci.yml",
+                            wf_id=469556395,
+                        )
+                    ]
+                ),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "mismatched_workflow_name_and_path",
+                self._gql_suites_payload(
+                    [self._gql_suite(wf_path=".github/workflows/pr-fast-ci.yml")]
+                ),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "inactive_workflow",
+                self._gql_suites_payload([self._gql_suite(wf_state="DISABLED_MANUALLY")]),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "truncated_check_suites",
+                self._gql_suites_payload([self._gql_suite()], has_next_page=True),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "truncated_check_runs",
+                self._gql_suites_payload([self._gql_suite()]),
+                self._gql_jobs_payload(self._gql_green_jobs(), has_next_page=True),
+                "",
+                "waiting",
+            ),
+            (
+                "truncated_steps",
+                self._gql_suites_payload([self._gql_suite()]),
+                self._gql_jobs_payload(
+                    [
+                        self._gql_job_node(
+                            163042556689,
+                            "Pin dispatch merge base",
+                            [("Validate PR and pin merge base", "COMPLETED", "SUCCESS")],
+                            steps_has_next=True,
+                        ),
+                        *self._gql_green_jobs()[1:],
+                    ]
+                ),
+                "",
+                "waiting",
+            ),
+            (
+                "attempt_mismatch_between_queries",
+                self._gql_suites_payload([self._gql_suite(attempt=1)]),
+                self._gql_jobs_payload(self._gql_green_jobs(), attempt=2),
+                "",
+                "waiting",
+            ),
+            (
+                "ambiguous_rerun_attempt_order",
+                self._gql_suites_payload(
+                    [
+                        self._gql_suite(
+                            suite_id="CS_RERUN",
+                            run_id=52683358900,
+                            attempt=2,
+                            status="COMPLETED",
+                            conclusion="FAILURE",
+                            created_at="2026-12-30T04:50:00Z",
+                            updated_at="2026-12-30T05:15:00Z",
+                        ),
+                        self._gql_suite(
+                            suite_id="CS_NEWER",
+                            run_id=52683358928,
+                            attempt=1,
+                            status="COMPLETED",
+                            conclusion="SUCCESS",
+                            created_at="2026-12-30T05:01:00Z",
+                            updated_at="2026-12-30T05:10:00Z",
+                        ),
+                    ]
+                ),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "newer_active_run_beats_older_success",
+                self._gql_suites_payload(
+                    [
+                        self._gql_suite(
+                            suite_id="CS_OLD",
+                            run_id=52683358900,
+                            created_at="2026-12-30T04:50:00Z",
+                            updated_at="2026-12-30T04:59:00Z",
+                        ),
+                        self._gql_suite(
+                            suite_id="CS_NEW",
+                            run_id=52683358928,
+                            status="IN_PROGRESS",
+                            conclusion=None,
+                            created_at="2026-12-30T05:01:10Z",
+                            updated_at="2026-12-30T05:10:00Z",
+                        ),
+                    ]
+                ),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "no_matching_run_never_dispatches",
+                self._gql_suites_payload(
+                    [self._gql_suite(event="pull_request")]
+                ),
+                None,
+                "",
+                "waiting",
+            ),
+            (
+                "graphql_also_fails",
+                None,
+                None,
+                "gh: GraphQL unavailable",
+                "waiting",
+            ),
+            (
+                "graphql_errors_payload",
+                self._gql_suites_payload([], errors=[{"message": "rate limited"}]),
+                None,
+                "",
+                "waiting",
+            ),
+        ]
+
+        for label, suites_payload, jobs_payload, gql_error, expected_action in cases:
+            with self.subTest(case=label):
+                runner = self._make_runner(
+                    pr,
+                    workflows_error=err_403,
+                    runs_error=err_403,
+                    jobs_error=err_403,
+                    gql_suites_payload=suites_payload,
+                    gql_jobs_payload=jobs_payload,
+                    gql_error=gql_error,
+                )
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-GQL"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=auto_integrator.PrObservationCache(),
+                    )
+                self.assertEqual(res.action, expected_action)
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                if expected_action == "blocked":
+                    open_unblock.assert_called_once()
+                    self.assertEqual(open_unblock.call_args.args[1], "ci-red")
+                else:
+                    open_unblock.assert_not_called()
+
+    def test_rest_403_no_run_does_not_return_not_dispatched(self) -> None:
+        runner = self._make_runner(
+            self._fixture()[1],
+            workflows_error="gh: API rate limit exceeded (HTTP 403)",
+            gql_suites_payload=self._gql_suites_payload(
+                [self._gql_suite(event="pull_request")]
+            ),
+        )
+        state = auto_integrator.inspect_full_ci_dispatch_state(
+            auto_integrator.GitHubJsonCommandRunner(runner, root=REPO_ROOT),
+            repository=self.REPO,
+            binding=self._binding(),
+            observation_cache=auto_integrator.PrObservationCache(),
+        )
+        self.assertEqual(
+            state.status, auto_integrator.github_review_bridge.FULL_CI_STATUS_UNKNOWN
+        )
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_rest_jobs_403_final_revalidation_newer_run_fails_closed(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        green_suite = self._gql_suite()
+        first_suites = self._gql_suites_payload([green_suite])
+        for label, extra_suite in (
+            (
+                "newer_queued_run_on_final_revalidation",
+                self._gql_suite(
+                    suite_id="CS_NEWER_QUEUED",
+                    run_id=52683358929,
+                    status="QUEUED",
+                    conclusion=None,
+                    created_at="2026-12-30T06:05:00Z",
+                    updated_at="2026-12-30T06:05:05Z",
+                ),
+            ),
+            (
+                "newer_failed_run_on_final_revalidation",
+                self._gql_suite(
+                    suite_id="CS_NEWER_FAILED",
+                    run_id=52683358929,
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    created_at="2026-12-30T06:05:00Z",
+                    updated_at="2026-12-30T06:20:00Z",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                final_suites = self._gql_suites_payload([green_suite, extra_suite])
+                runner = self._make_runner(
+                    pr,
+                    jobs_error="gh: API rate limit exceeded (HTTP 403)",
+                    gql_suites_payloads=[first_suites, final_suites],
+                )
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-GQL"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=auto_integrator.PrObservationCache(),
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                suite_queries = [
+                    cmd
+                    for cmd in runner.commands
+                    if cmd[:3] == ["gh", "api", "graphql"]
+                    and any("checkSuites(" in part for part in cmd)
+                ]
+                self.assertGreaterEqual(len(suite_queries), 2)
+
+    def test_graphql_rerun_attempt_without_per_job_attempt_proof_waits(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        attempt2_suites = self._gql_suites_payload([self._gql_suite(attempt=2)])
+        attempt2_jobs = self._gql_jobs_payload(self._gql_green_jobs(), attempt=2)
+        for label, kwargs in (
+            (
+                "cold_cache_all_rest_403_attempt_2_waits",
+                {
+                    "workflows_error": err_403,
+                    "runs_error": err_403,
+                    "jobs_error": err_403,
+                },
+            ),
+            (
+                "rest_runs_ok_jobs_403_attempt_2_waits",
+                {
+                    "branch_ci_runs": [self._rest_branch_ci_run(attempt=2)],
+                    "jobs_error": err_403,
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                runner = self._make_runner(
+                    pr,
+                    gql_suites_payload=attempt2_suites,
+                    gql_jobs_payload=attempt2_jobs,
+                    **kwargs,
+                )
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-GQL"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=auto_integrator.PrObservationCache(),
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+
+    def test_final_revalidation_rejects_workflow_disabled_after_first_pass(self) -> None:
+        outer = self
+        candidate, pr, gate, cfg = self._fixture()
+        for label, use_cache in (
+            ("cache_disabled", False),
+            ("initially_empty_cache", True),
+        ):
+            with self.subTest(case=label):
+                workflows_state = ["active"]
+                jobs_seen = [0]
+
+                class DisableAfterFirstJobsRunner(FakeRunner):
+                    def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                        cmd = [str(arg) for arg in args]
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and len(cmd) == 3
+                            and cmd[2].endswith("/actions/workflows?per_page=100")
+                        ):
+                            self.commands.append(cmd)
+                            body = {
+                                "workflows": [
+                                    {
+                                        "id": outer.CANONICAL_WF_ID,
+                                        "name": "Canonical Review Gate",
+                                        "state": "active",
+                                    },
+                                    {
+                                        "id": outer.BRANCH_CI_WF_ID,
+                                        "name": "Branch CI Gate",
+                                        "state": workflows_state[0],
+                                    },
+                                ]
+                            }
+                            return completed(cmd, stdout=json.dumps(body))
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and "/actions/workflows/" in cmd[2]
+                            and "/runs?" in cmd[2]
+                        ):
+                            self.commands.append(cmd)
+                            rows = self._effective_branch_ci_runs()
+                            return completed(
+                                cmd,
+                                stdout=json.dumps({"total_count": len(rows), "workflow_runs": rows}),
+                            )
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and "/attempts/" in cmd[-1]
+                            and "/jobs?" in cmd[-1]
+                        ):
+                            self.commands.append(cmd)
+                            jobs_seen[0] += 1
+                            if jobs_seen[0] == 1:
+                                workflows_state[0] = "disabled_manually"
+                            rows = outer._rest_green_jobs()
+                            return completed(
+                                cmd,
+                                stdout=json.dumps({"total_count": len(rows), "jobs": rows}),
+                            )
+                        return super().run(args, **kwargs)
+
+                runner = DisableAfterFirstJobsRunner(
+                    pr=pr,
+                    branch_ci_runs=[self._rest_branch_ci_run()],
+                    branch_ci_jobs=self._rest_green_jobs(),
+                )
+                cache = auto_integrator.PrObservationCache() if use_cache else None
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-WF"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=cache,
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(len(self._workflow_list_commands(runner)), 2)
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                if cache is not None:
+                    self.assertIsNone(
+                        cache.get_workflow_id(
+                            self.REPO,
+                            workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                        )
+                    )
+
+    def test_warm_cache_historical_success_does_not_merge_when_replacement_workflow_is_active_and_queued(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        replacement_wf_id = 278205247
+        replacement_run_id = 52683358999
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        old_run = self._rest_branch_ci_run(
+            workflow_id=self.BRANCH_CI_WF_ID,
+            run_id=self.RUN_ID,
+        )
+        queued_replacement_run = self._rest_branch_ci_run(
+            workflow_id=replacement_wf_id,
+            run_id=replacement_run_id,
+            status="queued",
+            conclusion=None,
+            started_at="2026-12-30T06:10:00Z",
+            updated_at="2026-12-30T06:10:05Z",
+        )
+        cases = (
+            (
+                "rest_shows_old_disabled_replacement_active_queued",
+                {
+                    "workflows_payload": {
+                        "workflows": [
+                            {"id": self.CANONICAL_WF_ID, "name": "Canonical Review Gate", "state": "active"},
+                            {"id": self.BRANCH_CI_WF_ID, "name": "Branch CI Gate", "state": "disabled_manually"},
+                            {"id": replacement_wf_id, "name": "Branch CI Gate", "state": "active"},
+                        ]
+                    },
+                    "runs_by_wf": {
+                        str(self.BRANCH_CI_WF_ID): [old_run],
+                        str(replacement_wf_id): [queued_replacement_run],
+                    },
+                },
+                1,
+                str(replacement_wf_id),
+            ),
+            (
+                "rest_403_graphql_old_disabled_replacement_active_queued",
+                {
+                    "workflows_error": err_403,
+                    "runs_by_wf": {str(self.BRANCH_CI_WF_ID): [old_run]},
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [
+                            self._gql_suite(
+                                suite_id="CS_OLD_DISABLED",
+                                wf_id=self.BRANCH_CI_WF_ID,
+                                wf_state="DISABLED_MANUALLY",
+                                run_id=self.RUN_ID,
+                            ),
+                            self._gql_suite(
+                                suite_id="CS_NEW_QUEUED",
+                                wf_id=replacement_wf_id,
+                                wf_state="ACTIVE",
+                                run_id=replacement_run_id,
+                                status="QUEUED",
+                                conclusion=None,
+                                created_at="2026-12-30T06:10:00Z",
+                                updated_at="2026-12-30T06:10:05Z",
+                            ),
+                        ]
+                    ),
+                },
+                1,
+                str(self.BRANCH_CI_WF_ID),
+            ),
+            (
+                "rest_403_graphql_only_replacement_active_queued",
+                {
+                    "workflows_error": err_403,
+                    "runs_by_wf": {str(self.BRANCH_CI_WF_ID): [old_run]},
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [
+                            self._gql_suite(
+                                suite_id="CS_NEW_QUEUED",
+                                wf_id=replacement_wf_id,
+                                wf_state="ACTIVE",
+                                run_id=replacement_run_id,
+                                status="QUEUED",
+                                conclusion=None,
+                                created_at="2026-12-30T06:10:00Z",
+                                updated_at="2026-12-30T06:10:05Z",
+                            ),
+                        ]
+                    ),
+                },
+                1,
+                str(replacement_wf_id),
+            ),
+            (
+                "rest_403_and_graphql_unavailable_never_merges_from_cache",
+                {
+                    "workflows_error": err_403,
+                    "runs_by_wf": {str(self.BRANCH_CI_WF_ID): [old_run]},
+                    "gql_error": "gh: GraphQL unavailable",
+                },
+                1,
+                str(self.BRANCH_CI_WF_ID),
+            ),
+        )
+        for label, runner_kwargs, expected_wf_reads, expected_cached_id in cases:
+            with self.subTest(case=label):
+                cache = auto_integrator.PrObservationCache()
+                cache.set_workflow_id(
+                    self.REPO,
+                    str(self.BRANCH_CI_WF_ID),
+                    workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                )
+                runner = self._make_runner(pr, **runner_kwargs)
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-WF"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=cache,
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(len(self._workflow_list_commands(runner)), expected_wf_reads)
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                self.assertEqual(
+                    cache.get_workflow_id(
+                        self.REPO,
+                        workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                    ),
+                    expected_cached_id,
+                )
+
+    def test_conflicting_live_rest_and_graphql_workflow_ids_fail_closed_without_overwriting_cache(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        live_wf_id = 278205247
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        live_workflows = {
+            "workflows": [
+                {"id": self.CANONICAL_WF_ID, "name": "Canonical Review Gate", "state": "active"},
+                {"id": live_wf_id, "name": "Branch CI Gate", "state": "active"},
+            ]
+        }
+        run_without_wf_id = self._rest_branch_ci_run(workflow_id=live_wf_id)
+        run_without_wf_id.pop("workflow_id", None)
+        cases = (
+            (
+                "rest_runs_403_graphql_conflicting_wf_id_waits",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=self.BRANCH_CI_WF_ID)]
+                    ),
+                },
+                "waiting",
+                0,
+            ),
+            (
+                "rest_jobs_403_run_with_wf_id_graphql_conflicting_wf_id_waits",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_by_wf": {
+                        str(live_wf_id): [self._rest_branch_ci_run(workflow_id=live_wf_id)]
+                    },
+                    "jobs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=self.BRANCH_CI_WF_ID)]
+                    ),
+                },
+                "waiting",
+                0,
+            ),
+            (
+                "rest_jobs_403_run_omitting_wf_id_graphql_conflicting_wf_id_waits",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_by_wf": {str(live_wf_id): [run_without_wf_id]},
+                    "jobs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=self.BRANCH_CI_WF_ID)]
+                    ),
+                },
+                "waiting",
+                0,
+            ),
+            (
+                "valid_403_recovery_matching_wf_id_merges",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=live_wf_id)]
+                    ),
+                },
+                "merged",
+                1,
+            ),
+        )
+        for label, runner_kwargs, expected_action, expected_merges in cases:
+            with self.subTest(case=label):
+                cache = auto_integrator.PrObservationCache()
+                runner = self._make_runner(pr, **runner_kwargs)
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-WF"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=cache,
+                    )
+                self.assertEqual(res.action, expected_action)
+                self.assertEqual(len(self._merge_commands(runner)), expected_merges)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                self.assertEqual(
+                    cache.get_workflow_id(
+                        self.REPO,
+                        workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                    ),
+                    str(live_wf_id),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
