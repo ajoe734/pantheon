@@ -1036,6 +1036,71 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertTrue(ok, error)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_unlocked_review_clean_and_scratch_refuse_live_process(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        # Clean tree with live holder cwd in workspace.
+        with subprocess.Popen(["sleep", "30"], cwd=self.workspace) as holder:
+            try:
+                self.refused("index_lock_in_use", locked=False)
+            finally:
+                holder.kill()
+                holder.wait()
+        # Scratch-only tree with live holder cwd in workspace must keep inflight.md untouched.
+        scratch = self.workspace / ".orchestrator" / "reviews" / "inflight.md"
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        scratch.write_text("in-flight review note\n", encoding="utf-8")
+        with subprocess.Popen(["sleep", "30"], cwd=self.workspace) as holder:
+            try:
+                self.refused("index_lock_in_use", locked=False)
+                self.assertTrue(scratch.exists())
+                self.assertEqual(scratch.read_text(encoding="utf-8"), "in-flight review note\n")
+            finally:
+                holder.kill()
+                holder.wait()
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertFalse(scratch.exists())
+
+    def test_review_split_refuses_foreign_expired_unreleased_pending_event(self):
+        foreign_event = {
+            "status": "pending",
+            "run_id": "other-run",
+            "lease_owner": "other-run",
+            "lease_acquired_at": "2020-01-01T00:00:00Z",
+            "lease_expires_at": "2020-01-01T00:05:00Z",
+            "intent": {
+                "task_id": "OTHER",
+                "reason": self.module.REASON_OWNED_IN_PROGRESS,
+                "target_agent": "codex",
+                "metadata": {"workspace_path": str(self.workspace)},
+            },
+        }
+        self.assertTrue(
+            self.module._unreleased_delivery(
+                self.config,
+                {**self.state, "queue": {"events": {**self.state["queue"]["events"], "evt-foreign": foreign_event}}},
+                self.task["id"],
+                self.workspace,
+            )
+        )
+        for locked in (True, False):
+            with self.subTest(locked=locked):
+                if locked and not self.lock.exists():
+                    self.lock.touch()
+                if not locked and self.lock.exists():
+                    self.lock.unlink()
+                self.state["queue"]["events"]["evt-foreign"] = dict(foreign_event)
+                try:
+                    self.refused("index_lock_active_lease", locked=locked)
+                finally:
+                    self.state["queue"]["events"].pop("evt-foreign", None)
+        # Positive control after removing the unreleased foreign event.
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
     def test_process_outside_worktree_holding_lock_or_inside_checkout(self):
         for cwd, hold_lock in (
             (self.root, True),
@@ -4451,6 +4516,519 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                             "skipped_dirty_worktree",
                             str(state["queue"]["events"][new_id].get("last_wait_reason") or ""),
                         )
+
+    def test_consecutive_prelaunch_failures_and_pending_waits_launch_once(self) -> None:
+        import contextlib
+
+        def run_sequence(*, requeue: bool, sequence: tuple[str, ...]):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["paths"]["evidence_dir"] = str(self.root / "evidence")
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            if not requeue:
+                del task["review_requeue_intent"]
+            self._write_status(config, task)
+            state = ts.with_healthy_delivery_health(config, state)
+            before, launches, step_idx = self._full_snapshot(), [], [0]
+
+            def start_stub(*args, **kwargs):
+                idx = step_idx[0]
+                step_idx[0] += 1
+                if idx < len(sequence):
+                    mode = sequence[idx]
+                    if mode == "transient":
+                        return False, "temporarily unavailable", {}
+                    if mode == "auth_retry_after":
+                        return False, "auth rate limit", {
+                            "metadata": {"auth_probe": {
+                                "source": "live", "ready": False,
+                                "status": "auth_retry_after",
+                                "retry_at": "2020-01-01T00:00:00Z",
+                                "error": "rate limited",
+                            }},
+                        }
+                    if mode == "real_start":
+                        return True, "run-started", {}
+                launches.append(1)
+                return True, f"run-ok-{len(launches)}", {}
+
+            with contextlib.ExitStack() as stack:
+                for patcher in self._flow_patches(sup, launches):
+                    stack.enter_context(patcher)
+                stack.enter_context(
+                    mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                )
+                plan = sup.build_dispatch_plan(
+                    config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                )
+                self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                for mode in sequence:
+                    sup.process_queue(config, state)
+                    rec = state["queue"]["events"][new_id]
+                    if mode == "transient":
+                        self.assertEqual(rec["status"], "retry_backoff")
+                        rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    elif mode == "auth_retry_after":
+                        self.assertEqual(rec["status"], "pending")
+                        state.pop("delivery_health", None)
+                        state = ts.with_healthy_delivery_health(config, state)
+                    elif mode == "pending_wait_before_prepare":
+                        # Not reached via start_stub; handled outside if requested.
+                        pass
+                    elif mode == "real_start":
+                        for field in ("run_id", "lease_owner", "lease_acquired_at", "lease_expires_at"):
+                            rec.pop(field, None)
+                        rec["status"] = "pending"
+                sup.process_queue(config, state)
+                if launches:
+                    # A subsequent pass must not launch a second time.
+                    sup.process_queue(config, state)
+                return launches, before, state, new_id
+
+        for requeue in (False, True):
+            with self.subTest("transient then auth_retry_after", requeue=requeue):
+                launches, before, state, new_id = run_sequence(
+                    requeue=requeue, sequence=("transient", "auth_retry_after"),
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(len(list(self.root.rglob("manifest.json"))), 0 if requeue else 1)
+
+            with self.subTest("transient then transient", requeue=requeue):
+                launches, before, state, new_id = run_sequence(
+                    requeue=requeue, sequence=("transient", "transient"),
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(len(list(self.root.rglob("manifest.json"))), 0 if requeue else 1)
+
+            with self.subTest("transient then health_refresh_required pending", requeue=requeue):
+                self.doCleanups()
+                self.setUp()
+                sup, ts, config, task = self._real_flow_fixture()
+                config["paths"]["evidence_dir"] = str(self.root / "evidence")
+                config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+                _, _, state = self._exited_fixture()
+                del state["queue"]["events"]["evt-1"]
+                if not requeue:
+                    del task["review_requeue_intent"]
+                self._write_status(config, task)
+                state = ts.with_healthy_delivery_health(config, state)
+                before, launches, calls = self._full_snapshot(), [], [0]
+
+                def start_stub(*args, **kwargs):
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return False, "temporarily unavailable", {}
+                    launches.append(1)
+                    return True, "run-ok-1", {}
+
+                with contextlib.ExitStack() as stack:
+                    for patcher in self._flow_patches(sup, launches):
+                        stack.enter_context(patcher)
+                    stack.enter_context(
+                        mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                    )
+                    plan = sup.build_dispatch_plan(
+                        config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                    )
+                    self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                    new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                    sup.process_queue(config, state)
+                    rec = state["queue"]["events"][new_id]
+                    self.assertEqual(rec["status"], "retry_backoff")
+                    rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    # Simulate _set_pending_wait_reason before prepare updates prelaunch_admission.
+                    sup._set_pending_wait_reason(rec, "health_refresh_required")
+                    sup.process_queue(config, state)
+                    sup.process_queue(config, state)
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+
+            with self.subTest("transient then real_start cleared is refused", requeue=requeue):
+                launches, before, state, new_id = run_sequence(
+                    requeue=requeue, sequence=("transient", "real_start"),
+                )
+                self.assertEqual(launches, [], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+
+    def test_cleanup_protects_resumable_holders_and_vanished_versioned_lease(self) -> None:
+        import contextlib
+        import copy
+        import shutil
+
+        def move_to_managed_worktree(config, state):
+            target = worker_workspace.worker_task_worktree_path(config, self.task_id)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._git(self.repo, "worktree", "move", str(self.worktree), str(target))
+            self.worktree = target
+            state["worker_worktrees"]["leases"][self.task_id]["path"] = str(target)
+            return target
+
+        for requeue in (False, True):
+            for mode in ("retry_backoff", "pending_auth"):
+                with self.subTest("cleanup during prelaunch retry", requeue=requeue, mode=mode):
+                    self.doCleanups()
+                    self.setUp()
+                    sup, ts, config, task = self._real_flow_fixture()
+                    config["paths"]["evidence_dir"] = str(self.root / "evidence")
+                    config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+                    config["worker_worktree_cleanup"] = {
+                        "enabled": True,
+                        "cleanup_inactive_leases": True,
+                        "archive_dirty_worktrees": True,
+                        "force_remove_archived_dirty": True,
+                        "archive_root": str(self.root / "disposal-archive"),
+                    }
+                    _, _, state = self._exited_fixture()
+                    del state["queue"]["events"]["evt-1"]
+                    if not requeue:
+                        del task["review_requeue_intent"]
+                    self._write_status(config, task)
+                    target = move_to_managed_worktree(config, state)
+                    state = ts.with_healthy_delivery_health(config, state)
+                    before, launches, calls = self._full_snapshot(), [], [0]
+
+                    def start_stub(*args, **kwargs):
+                        calls[0] += 1
+                        if calls[0] == 1:
+                            if mode == "retry_backoff":
+                                return False, "temporarily unavailable", {}
+                            return False, "auth rate limit", {
+                                "metadata": {"auth_probe": {
+                                    "source": "live", "ready": False,
+                                    "status": "auth_retry_after",
+                                    "retry_at": "2020-01-01T00:00:00Z",
+                                    "error": "rate limited",
+                                }},
+                            }
+                        launches.append(1)
+                        return True, "run-ok", {}
+
+                    with contextlib.ExitStack() as stack:
+                        for patcher in self._flow_patches(sup, launches):
+                            stack.enter_context(patcher)
+                        stack.enter_context(
+                            mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                        )
+                        plan = sup.build_dispatch_plan(
+                            config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                        )
+                        self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                        new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                        sup.process_queue(config, state)
+                        rec = state["queue"]["events"][new_id]
+                        worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+                        last_run = state["worker_worktree_cleanup"]["last_run"]
+                        self.assertEqual(last_run["removed"], 0, last_run)
+                        self.assertEqual(last_run["archived"], 0, last_run)
+                        self.assertTrue(target.exists())
+                        self.assertTrue((target / "docs/evidence/raw.bin").exists())
+                        self.assertIn(self.task_id, state["worker_worktrees"]["leases"])
+                        self.assertEqual(self._full_snapshot(), before)
+                        if mode == "retry_backoff":
+                            rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                        else:
+                            state.pop("delivery_health", None)
+                            state = ts.with_healthy_delivery_health(config, state)
+                        sup.process_queue(config, state)
+                    self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertTrue((target / "docs/evidence/raw.bin").exists())
+                    archive_manifests = [
+                        json.loads(p.read_text(encoding="utf-8"))
+                        for p in (self.root / "disposal-archive").glob("*/manifest.json")
+                    ] if (self.root / "disposal-archive").exists() else []
+                    self.assertEqual(
+                        [m["reason"] for m in archive_manifests],
+                        [] if requeue else ["owner_wip_resume_preserve"],
+                    )
+
+        # Subprocess with cwd outside worktree holding scoped_service.py r+b via stdin.
+        with self.subTest("cleanup refuses external stdin file holder"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            self._write_status(config, task)
+            target = move_to_managed_worktree(config, state)
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys; p = sys.stdin.readline().strip(); "
+                 "f = open(p, 'r+b'); print('ready', flush=True); sys.stdin.read()"],
+                cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                holder.stdin.write(str(target / "scoped_service.py") + "\n")
+                holder.stdin.flush()
+                self.assertEqual(holder.stdout.readline().strip(), "ready")
+                self.assertTrue(worker_workspace._worktree_has_live_process(target))
+                worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertGreaterEqual(last_run["active"], 1, last_run)
+                self.assertEqual(last_run["archived"], 0, last_run)
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertTrue(target.exists())
+                self.assertIn(self.task_id, state["worker_worktrees"]["leases"])
+            finally:
+                holder.communicate(timeout=5)
+
+        # Failed worker carrying only live child_pid protects checkout during cleanup.
+        with self.subTest("cleanup refuses failed worker with live child_pid"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            self._write_status(config, task)
+            target = move_to_managed_worktree(config, state)
+            state["workers"]["run-0"] = self._worker(
+                status="failed", pid=None, child_pid=os.getpid(),
+                workspace_path=str(target),
+            )
+            worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertGreaterEqual(last_run["active"], 1, last_run)
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertTrue(target.exists())
+            self.assertIn(self.task_id, state["worker_worktrees"]["leases"])
+
+        # Vanished leased -v2 checkout keeps its lease across cleanup and rebuilds -v2.
+        with self.subTest("cleanup preserves vanished v2 lease"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            self._write_status(config, task)
+            target = move_to_managed_worktree(config, state)
+            v2_branch = f"{self.source_branch}-v2"
+            self._git(target, "add", "-A")
+            self._git(target, "commit", "-qm", "base commit")
+            self._git(target, "checkout", "-q", "-b", v2_branch)
+            (target / "scoped_service.py").write_text("v2 commit\n", encoding="utf-8")
+            self._git(target, "add", "scoped_service.py")
+            self._git(target, "commit", "-qm", "v2 progress")
+            v2_head = self._git(target, "rev-parse", "HEAD")
+            state["worker_worktrees"]["leases"][self.task_id]["branch"] = v2_branch
+            self._git(self.repo, "worktree", "remove", str(target))
+            self.assertFalse(target.exists())
+            lease_before = copy.deepcopy(state["worker_worktrees"]["leases"][self.task_id])
+            worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+            self.assertEqual(state["worker_worktrees"]["leases"].get(self.task_id), lease_before)
+            state = ts.with_healthy_delivery_health(config, state)
+            launches = []
+            with contextlib.ExitStack() as stack:
+                for patcher in self._flow_patches(sup, launches):
+                    stack.enter_context(patcher)
+                plan = sup.build_dispatch_plan(
+                    config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                )
+                self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                sup.process_queue(config, state)
+            self.assertEqual(launches, [1])
+            rebuilt = Path(state["worker_worktrees"]["leases"][self.task_id]["path"])
+            self.assertEqual(self._git(rebuilt, "branch", "--show-current"), v2_branch)
+            self.assertEqual(self._git(rebuilt, "rev-list", "--count", f"HEAD..{v2_head}"), "0")
+
+        # Positive control: terminal (done) task with no live holder or pending event IS cleaned.
+        with self.subTest("terminal done task still cleaned"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            task["status"] = "done"
+            self._write_status(config, task)
+            target = move_to_managed_worktree(config, state)
+            shutil.rmtree(self.root / "disposal-archive", ignore_errors=True)
+            changed = worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+            self.assertTrue(changed)
+            self.assertFalse(target.exists())
+            self.assertNotIn(self.task_id, state["worker_worktrees"]["leases"])
+
+    def test_in_scope_rename_resumes_and_restores_with_default_git_config(self) -> None:
+        import copy
+
+        for requeue in (False, True):
+            for modify_after_mv in (False, True):
+                with self.subTest("in_scope_mv", requeue=requeue, modify_after_mv=modify_after_mv):
+                    holder: dict = {}
+
+                    def corrupt(_state, mod=modify_after_mv):
+                        self._git(self.worktree, "mv", "docs/evidence/evidence.json", "docs/evidence/moved.json")
+                        if mod:
+                            (self.worktree / "docs/evidence/moved.json").write_text("edited after mv\n", encoding="utf-8")
+                        holder["snap"] = self._full_snapshot()
+
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [1])
+                    self.assertEqual(self._full_snapshot(), holder["snap"])
+                    if not requeue:
+                        manifests = list(self.root.rglob("manifest.json"))
+                        self.assertEqual(len(manifests), 1)
+                        archive_dir = manifests[0].parent
+                        manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+                        self.assertIn("docs/evidence/moved.json", manifest["file_checksums"])
+                        self.assertIn("docs/evidence/evidence.json", manifest["deleted_files"])
+                        # Restore staged & unstaged patches onto a clean HEAD checkout.
+                        restore_dir = self.root / f"restore-{requeue}-{modify_after_mv}"
+                        self._git(self.repo, "worktree", "add", "-q", "--detach", str(restore_dir), self.source_head)
+                        staged_patch = archive_dir / "diff-staged.patch"
+                        if staged_patch.read_bytes():
+                            self._git(restore_dir, "apply", "--cached", "--whitespace=nowarn", str(staged_patch))
+                        self.assertEqual(
+                            self._git(restore_dir, "ls-files", "--stage", "-z"),
+                            self._git(self.worktree, "ls-files", "--stage", "-z"),
+                        )
+                        if modify_after_mv:
+                            self._git(restore_dir, "checkout-index", "-af")
+                            work_patch = archive_dir / "diff.patch"
+                            if work_patch.read_bytes():
+                                self._git(restore_dir, "apply", "--whitespace=nowarn", str(work_patch))
+                            self.assertEqual(
+                                (restore_dir / "docs/evidence/moved.json").read_bytes(),
+                                (self.worktree / "docs/evidence/moved.json").read_bytes(),
+                            )
+
+        # Out-of-scope source or destination renames must be refused untouched.
+        for requeue in (False, True):
+            for name, src, dst in (
+                ("out_of_scope_source", "unrelated.py", "docs/evidence/moved.py"),
+                ("out_of_scope_dest", "docs/evidence/evidence.json", "unrelated_moved.json"),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    holder = {}
+
+                    def corrupt(state, s=src, d=dst):
+                        self._git(self.worktree, "mv", s, d)
+                        holder["snap"] = self._full_snapshot()
+                        holder["leases"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(self._full_snapshot(), holder["snap"])
+                    self.assertEqual(state["worker_worktrees"]["leases"], holder["leases"])
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+    def test_worker_intent_lease_metadata_and_nested_live_worker_refuse(self) -> None:
+        import copy
+
+        seen: dict = {}
+
+        def capture(corrupt):
+            def wrapped(state):
+                corrupt(state)
+                seen["leases"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        negatives = (
+            (
+                "worker intent task_id conflict",
+                lambda st: st["workers"].update({
+                    "run-0": self._worker(intent={"task_id": "OTHER", "target_agent": "Codex"}),
+                }),
+            ),
+            (
+                "lease metadata workspace_task_id conflict",
+                lambda st: st["worker_worktrees"]["leases"][self.task_id].update(
+                    metadata={"workspace_task_id": "OTHER"},
+                ),
+            ),
+            (
+                "running worker nested queue_event_id live pid",
+                lambda st: st["workers"].update({
+                    "run-nested": {
+                        "run_id": "run-nested",
+                        "status": "running",
+                        "pid": os.getpid(),
+                        "request_snapshot": {"metadata": {"queue_event_id": "evt-0"}},
+                    },
+                }),
+            ),
+            (
+                "running worker nested queue_event_id live child_pid",
+                lambda st: st["workers"].update({
+                    "run-nested": {
+                        "run_id": "run-nested",
+                        "status": "running",
+                        "child_pid": os.getpid(),
+                        "request_snapshot": {"metadata": {"queue_event_id": "evt-0"}},
+                    },
+                }),
+            ),
+        )
+        for requeue in (False, True):
+            for name, corrupt in negatives:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(corrupt), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen["leases"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+            # Legitimate control with matching worker.intent and lease.metadata launches once.
+            with self.subTest("matching worker intent and lease metadata", requeue=requeue):
+                def matching(st):
+                    st["workers"]["run-0"] = self._worker(
+                        intent={"task_id": self.task_id, "target_agent": "Claude2"},
+                    )
+                    st["worker_worktrees"]["leases"][self.task_id]["metadata"] = {
+                        "workspace_task_id": self.task_id,
+                    }
+
+                launches, before, _ = self._planned_exit_resume(matching, requeue=requeue)
+                self.assertEqual(launches, [1])
+                self.assertEqual(self._full_snapshot(), before)
 
     def test_prior_event_live_pid_without_worker_row_refuses_resume(self) -> None:
         import copy
