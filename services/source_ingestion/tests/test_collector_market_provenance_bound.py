@@ -27,7 +27,7 @@ from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
 from services.source_ingestion.pipeline import persist_source_evidence_refs
 from services.source_ingestion.scheduler import ScheduledIngestResult
 from services.source_ingestion.tests.test_collector_bundle_connector import FakeTransport, _intake_bundle
-from services.source_ingestion.tests.test_scheduled_connector import client, admission_stack  # noqa: F401
+from services.source_ingestion.tests.test_scheduled_connector import client, admission_stack, steady_stack  # noqa: F401
 
 SPECS = [("collector-tw-twse-price-history", 1375, "tw_price_daily", "TWSE"),
          ("collector-tw-tpex-price-history", 6000, "tw_price_daily", "TPEX"),
@@ -541,3 +541,76 @@ def test_real_pg_30_day_controller_backfill(admission_stack, monkeypatch, pg_rep
         "new_embedding_calls": 0, "distillation_jobs": 0,
         "snapshot_harness": "valid two-close projection window; lossless latest-envelope journal compaction between ticks; all normalized history retained"}
     print("PROVENANCE_SCALE " + json.dumps(report, sort_keys=True))
+
+
+def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.tests.test_collector_index_row_event_time import SOURCE, make
+    from services.source_ingestion.tests.test_scheduled_connector import _intake_config, _read_headers
+
+    http, module, _ = steady_stack
+    runtime = module.runtime
+    dataset = "tw_index_daily"
+    fetched = "2026-12-30T07:00:00Z"
+    rows = [(f"index-{d}", f"2026-12-{d}", fetched) for d in (28, 29)]
+    files = {"status.json": json.dumps({"sources": {SOURCE: {
+        "status": "ok", "last_run_at": fetched, "cadence_seconds": 86400}}}).encode()}
+    entries = []
+    monkeypatch.setattr(cb.CollectorBundleAdapter, "_transport", lambda self: FakeTransport(files))
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(SOURCE)).status_code == 201
+    assert http.put(f"/api/source-ingest/connectors/{SOURCE}/schedule",
+                    json={"enabled": True, "interval_seconds": 86400}).status_code == 200
+
+    def tick():
+        return cw.run_schedule_tick(api_url="http://source-ingest.test:8097", max_concurrency=1,
+                                    exclusive_connector_ids=[SOURCE], force_connector_ids=[SOURCE],
+                                    controller_token=runtime.controller_token)
+
+    def deliver(batch, new, reused):
+        run = f"run-{len(entries) + 1}"
+        added, entry = make(dataset, batch, run=run)
+        files.update(added)
+        entries.append(entry)
+        files["bundles/index.json"] = json.dumps({"bundles": entries}).encode()
+        outcome = tick()
+        assert outcome["summary"]["total_failed"] == 0, outcome["failed"]
+        receipt = outcome["ran"][0]["receipt"]
+        summary = receipt["storage_refs"]["summary"]
+        assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (new, reused)
+        assert runtime.store.get_watermark(SOURCE).value == f"{fetched}#{run}"
+        return receipt
+
+    first = deliver(rows[:1], 1, 0)
+    same = deliver(rows[:1], 0, 1)
+    mixed = deliver(rows, 1, 1)
+    assert first["evidence_refs"]["evidence_bundle_ids"] == same["evidence_refs"]["evidence_bundle_ids"]
+    assert len(mixed["evidence_refs"]["evidence_bundle_ids"]) == 2
+    root = runtime.market_data_storage_writer.root
+
+    def partitions():
+        return {p: p.read_bytes() for kind in ("raw", "normalized")
+                for p in (root / kind).rglob("*.jsonl") if p.parent.name.startswith("date=")}
+
+    before = partitions()
+    for _ in range(3):
+        assert deliver(rows, 0, 2)["evidence_refs"]["evidence_bundle_ids"] == mixed["evidence_refs"]["evidence_bundle_ids"]
+        assert partitions() == before
+    assert len(before) == 4
+    summaries = {r.metadata["trade_date"]: r.metadata for r in runtime.evidence_repository.list_source_records()}
+    assert len(summaries) == 2
+    for path in (root / "normalized").rglob("*.jsonl"):
+        row = json.loads(path.read_bytes())
+        meta = row["metadata"]
+        day = meta["trade_date"]
+        assert meta["available_time"] == meta["event_time"] == day + "T06:30:00Z"
+        assert meta["collector_capture_time"] == fetched
+        assert meta["collector"]["run_id"] == ("run-1" if day == rows[0][1] else "run-3")
+        summary = summaries[day]
+        assert summary["collector"]["bundle_sha256"] == meta["collector"]["bundle_sha256"]
+        assert summary["collector_market_bundle"]["row_count"] == 1
+        assert summary["collector_market_bundle"]["rows_sha256"] == hashlib.sha256(
+            f"{row['source_id']}:{meta['content_hash']}".encode()).hexdigest()
+        read = http.get(f"/api/source-ingest/source-records/{row['source_id']}", headers=_read_headers("tenant-a"))
+        assert read.status_code == 200
+        assert read.json()["source_record"]["metadata"]["collector"] == meta["collector"]
