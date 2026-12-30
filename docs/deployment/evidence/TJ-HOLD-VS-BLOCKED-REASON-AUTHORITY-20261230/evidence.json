@@ -3,18 +3,18 @@
   "owner": "Codex2",
   "reviewer": "Claude",
   "scope": "Local deterministic replay and tests. No hosted writes or historical backfill.",
-  "baseline": "dd8942ca4fb77b575e4322de8d8ea11c646e8d1b",
-  "implementation": "dd9cc49f68d4fd4d97a4241cc2edebabb7d1ca4a",
+  "baseline": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
+  "implementation": "61877bd1e136c8a55b03088b043031aefdf08ab2",
   "verification": [
     {
-      "command": "python -m pytest -q -rs services/trade_journey/test_lifecycle_projector.py services/execution/lean_runtime/test_executor.py",
+      "command": "python -m pytest -p no:cacheprovider -q -rs services/trade_journey/test_lifecycle_projector.py services/execution/lean_runtime/test_executor.py",
       "exit_code": 0,
       "passed": 237,
       "subtests_passed": 7,
       "skipped": 0
     },
     {
-      "command": "python -m pytest -q -rs services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_materializer.py",
+      "command": "python -m pytest -p no:cacheprovider -q -rs services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_materializer.py",
       "exit_code": 0,
       "passed": 22,
       "skipped": 0
@@ -23,6 +23,8 @@
   "replay": {
     "method": "LifecycleProjector._journey_events with test IDENTITY, journey_id tj-hold, source_mode live and sequence_no 3. Merge listed fields into the defaults. Symbol cases instead use execute with PaperExecutionAlgorithm(event_sink=events.append), then project the recorded OrderEvent.to_dict().",
     "event_defaults": {
+      "event_id": "00000000-0000-0000-0000-000000000003",
+      "created_at": "2026-07-15T00:00:00Z",
       "event_type": "paper_order_simulated",
       "submitted_to_broker": false,
       "metadata": {
@@ -78,6 +80,40 @@
         },
         "after": {
           "reason_code": "single_name_limit"
+        }
+      },
+      {
+        "case": "conflicting_rejections",
+        "fields": {
+          "reject_reason": " single_name_limit ",
+          "metadata": {
+            "reject_reason": "insufficient_cash"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "single_name_limit"
+        }
+      },
+      {
+        "case": "2330.TW",
+        "fields": {
+          "reject_reason": " ",
+          "metadata": {
+            "reject_reason": " turnover_limit "
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal",
+          "executor_noop_reason": "hold_signal"
+        },
+        "after": {
+          "reason_code": "turnover_limit",
+          "executor_noop_reason": "turnover_limit"
         }
       },
       {
@@ -224,6 +260,7 @@
     ]
   },
   "residual_findings": [
+    "Source-data wall-clock class (#8714). PR #9547 at 61877bd1e136 failed only Run source ingestion tests in Smoke acceptance (https://github.com/ajoe734/pantheon/actions/runs/52785229657/job/163385033397). test_late_attempt_is_clamped_to_the_remaining_budget observed two attempts and waited_s=1.5137683910000987 against a 1.35 s upper bound. This includes database and scheduling time and does not establish the lock_timeout issued for each attempt. No source_ingestion changes relative to the baseline.",
     "The retired binding acceptance probe in paper_signal_producer.py (_hold_noop) requires hold_signal for any pending HOLD. A rejected HOLD can fail that probe. No probe or historical row changes here."
   ]
 }
