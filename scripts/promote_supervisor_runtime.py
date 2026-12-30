@@ -66,6 +66,18 @@ TASK_STATE_MODE = "authoritative"
 # before publishing fresh canonical projection health. This is independent of
 # the much shorter deadline for stopping one exact process generation.
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 600.0
+DEFAULT_VERIFIED_DRAIN_CLEANUP_TIMEOUT_SECONDS = 120.0
+VERIFIED_DRAIN_CLEANUP_POLL_INTERVAL_SECONDS = 0.25
+_REVOCATION_MARKER_KEYS = (
+    "dispatch_binding_revoked",
+    "dispatch_binding_revocation",
+    "revocation_reason",
+    "dispatch_binding_revocation_reason",
+    "revocation_exception_type",
+)
+_NON_DRAIN_TERMINAL_STATUSES = frozenset(
+    {"admission_wait", "starting", "running", "completed", "failed"}
+)
 SUPERVISOR_PUBLIC_AUTHORITY_ENV_NAMES = (
     "BRIDGE_SIGNING_PUBLIC_KEYS_JSON",
 )
@@ -873,24 +885,194 @@ def _worker_published_terminal_marker(
     return marker.get("run_id") == run_id and marker.get("pid") == pid and bool(marker.get("finished_at"))
 
 
+def _worker_same_process_alive(pid: int, expected_ticks: int | None) -> bool:
+    """True only while the same worker process generation remains alive."""
+    if not _pid_alive(pid):
+        return False
+    if expected_ticks is None:
+        return True
+    current_ticks = _worker_pid_start_ticks(pid)
+    if current_ticks is None:
+        # Handle the /proc exit race without falsely claiming exit if still alive.
+        return _pid_alive(pid)
+    return current_ticks == expected_ticks
+
+
+def _marker_has_revocation(marker: Mapping[str, Any]) -> bool:
+    return any(bool(marker.get(key)) for key in _REVOCATION_MARKER_KEYS)
+
+
+def _terminal_payload_from_marker(
+    marker: Mapping[str, Any],
+    *,
+    worker: Mapping[str, Any],
+    require_promotion_drained_status: bool,
+) -> dict[str, Any] | None:
+    if not isinstance(marker, Mapping) or _marker_has_revocation(marker):
+        return None
+    status = marker.get("status")
+    if require_promotion_drained_status:
+        if status != "promotion_drained":
+            return None
+    elif status in _NON_DRAIN_TERMINAL_STATUSES:
+        return None
+    if "task_id" in marker and marker.get("task_id") != worker.get("task_id"):
+        return None
+    if (
+        type(marker.get("pid")) is not int
+        or type(marker.get("signal")) is not int
+        or type(marker.get("exit_code")) is not int
+    ):
+        return None
+    finished_at = marker.get("finished_at")
+    if not isinstance(finished_at, str) or not finished_at.strip():
+        return None
+    return {
+        key: marker.get(key)
+        for key in (
+            "run_id",
+            "pid",
+            "signal",
+            "exit_code",
+            "finished_at",
+            "status_command_runtime",
+            "promotion_drain_digest",
+        )
+    }
+
+
+def _regular_file_stat_token(path: Path) -> tuple[int, int, int, int, int] | None:
+    """Cheap change-detection token for a regular non-symlink file."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _validated_prepared_drain_binding(
+    state: Mapping[str, Any],
+    *,
+    run_id: str,
+    worker: Mapping[str, Any],
+    expected_receipt: Mapping[str, Any],
+    conflict_statuses: set[str] | frozenset[str],
+    require_process_identity: bool = False,
+) -> tuple[Mapping[str, Any], Mapping[str, Any], dict[str, Any]] | None:
+    """Validate fence, worker lease binding, and prepared receipt in one place."""
+    fence = state.get("promotion")
+    if (
+        not isinstance(fence, Mapping)
+        or fence.get("phase") != "draining"
+        or fence.get("epoch") != expected_receipt.get("epoch")
+    ):
+        return None
+    workers = state.get("workers")
+    current_worker = workers.get(str(run_id)) if isinstance(workers, Mapping) else None
+    if (
+        not isinstance(current_worker, Mapping)
+        or str(current_worker.get("status") or "").strip() not in conflict_statuses
+        or runtime_state.promotion_worker_binding(current_worker)
+        != runtime_state.promotion_worker_binding(worker)
+        or (
+            require_process_identity
+            and _worker_process_identity(current_worker, run_id=str(run_id)) is None
+        )
+    ):
+        return None
+    receipts = fence.get("receipts")
+    current = receipts.get(str(run_id)) if isinstance(receipts, Mapping) else None
+    if (
+        not isinstance(current, dict)
+        or current.get("status") != "prepared"
+        or current.get("digest") != expected_receipt.get("digest")
+    ):
+        return None
+    if runtime_state.valid_promotion_drain(state, current_worker, terminal=False) is None:
+        return None
+    return fence, current_worker, current
+
+
+def _marker_matches_prepared_receipt(
+    marker_path: Path,
+    *,
+    run_id: str,
+    fence: Mapping[str, Any],
+    worker: Mapping[str, Any],
+    prepared: Mapping[str, Any],
+    require_promotion_drained_status: bool,
+) -> dict[str, Any] | None:
+    """Validate marker file against a cached/live prepared drain without mutating state."""
+    if marker_path.is_symlink() or not marker_path.is_file():
+        return None
+    try:
+        marker = _load_json(marker_path, label="planned drain terminal marker")
+    except (OSError, ValueError):
+        return None
+    terminal = _terminal_payload_from_marker(
+        marker,
+        worker=worker,
+        require_promotion_drained_status=require_promotion_drained_status,
+    )
+    if terminal is None:
+        return None
+    probe_receipt = dict(prepared)
+    probe_receipt["status"] = "drained"
+    probe_receipt["terminal"] = terminal
+    probe_state = {
+        "promotion": {
+            **fence,
+            "receipts": {str(run_id): probe_receipt},
+        }
+    }
+    if runtime_state.valid_promotion_drain(probe_state, worker, terminal=True) is None:
+        return None
+    return terminal
+
+
 def qualify_and_drain_incumbent_writers(
     incumbent: Mapping[str, Any] | None,
     *,
     timeout_seconds: float = 15.0,
+    cleanup_timeout_seconds: float = DEFAULT_VERIFIED_DRAIN_CLEANUP_TIMEOUT_SECONDS,
     recover_stopped_reservations: bool = False,
 ) -> dict[str, Any]:
     """Qualify incumbent runtime state and drain active worker processes before cutover."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("termination timeout must be finite and positive")
+    if not math.isfinite(cleanup_timeout_seconds) or cleanup_timeout_seconds < 0:
+        raise ValueError("verified drain cleanup timeout must be finite and non-negative")
     if not incumbent:
-        return {"drained": True, "workers_drained": [], "reservations": []}
+        return {
+            "drained": True,
+            "workers_drained": [],
+            "cleanup_grace_run_ids": [],
+            "cleanup_grace_waited_seconds": {},
+            "reservations": [],
+        }
 
     old_paths = incumbent.get("paths") if isinstance(incumbent.get("paths"), Mapping) else {}
     old_state_val = str(old_paths.get("state_file") or "").strip()
     if not old_state_val:
-        return {"drained": True, "workers_drained": [], "reservations": []}
+        return {
+            "drained": True,
+            "workers_drained": [],
+            "cleanup_grace_run_ids": [],
+            "cleanup_grace_waited_seconds": {},
+            "reservations": [],
+        }
 
     state_path = Path(old_state_val).expanduser()
     if not state_path.exists() or not state_path.is_file() or state_path.is_symlink():
-        return {"drained": True, "workers_drained": [], "reservations": []}
+        return {
+            "drained": True,
+            "workers_drained": [],
+            "cleanup_grace_run_ids": [],
+            "cleanup_grace_waited_seconds": {},
+            "reservations": [],
+        }
 
     try:
         raw_state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -898,7 +1080,13 @@ def qualify_and_drain_incumbent_writers(
         raise RuntimeError(f"cannot inspect incumbent runtime state: {exc}") from exc
 
     if not isinstance(raw_state, Mapping):
-        return {"drained": True, "workers_drained": [], "reservations": []}
+        return {
+            "drained": True,
+            "workers_drained": [],
+            "cleanup_grace_run_ids": [],
+            "cleanup_grace_waited_seconds": {},
+            "reservations": [],
+        }
 
     # 1. Check reservations
     supervisor_info = raw_state.get("supervisor") if isinstance(raw_state.get("supervisor"), Mapping) else {}
@@ -940,6 +1128,8 @@ def qualify_and_drain_incumbent_writers(
     workers_drained: list[int] = []
     drained_run_ids: set[str] = set()
     exited_run_ids: set[str] = set()
+    cleanup_grace_run_ids: set[str] = set()
+    cleanup_grace_waited_seconds: dict[str, float] = {}
     conflict_statuses = {
         "queued",
         "started",
@@ -970,9 +1160,10 @@ def qualify_and_drain_incumbent_writers(
             marker_path = worker.get("runner_status_path") or (worker.get("metadata") or {}).get("runner_status_path")
             if not marker_path:
                 raise RuntimeError(f"worker {run_id} has no runner readiness marker")
+            marker_file = Path(marker_path)
             readiness_deadline = time.monotonic() + timeout_seconds
             while True:
-                marker = _load_json(Path(marker_path), label="runner readiness marker") if Path(marker_path).exists() else {}
+                marker = _load_json(marker_file, label="runner readiness marker") if marker_file.exists() else {}
                 if (marker.get("run_id") == run_id and marker.get("pid") == pid
                         and marker.get("status_command_runtime") == worker.get("status_command_runtime")
                         and marker.get("status") in {"admission_wait", "starting", "running"}
@@ -989,26 +1180,170 @@ def qualify_and_drain_incumbent_writers(
             os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + timeout_seconds
             expected_ticks = identity.get("pid_start_ticks")
-            while (
-                _pid_alive(pid)
-                and (expected_ticks is None or _worker_pid_start_ticks(pid) == expected_ticks)
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.05)
-            if _pid_alive(pid) and (expected_ticks is None or _worker_pid_start_ticks(pid) == expected_ticks):
-                raise RuntimeError(
-                    f"worker process {pid} ({run_id}) did not stop within {timeout_seconds:g}s"
+            exited_within_initial_deadline = False
+            while True:
+                if time.monotonic() > deadline:
+                    break
+                if not _worker_same_process_alive(pid, expected_ticks):
+                    if time.monotonic() <= deadline:
+                        exited_within_initial_deadline = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+            used_cleanup_grace = False
+            if not exited_within_initial_deadline:
+                state_token = _regular_file_stat_token(state_path)
+                marker_token = _regular_file_stat_token(marker_file)
+                binding: tuple[Mapping[str, Any], Mapping[str, Any], dict[str, Any]] | None = None
+                if (
+                    cleanup_timeout_seconds > 0
+                    and state_token is not None
+                    and marker_token is not None
+                ):
+                    try:
+                        live_state = runtime_state.load_runtime_state(dict(incumbent))
+                    except Exception:
+                        live_state = None
+                    if live_state is not None:
+                        binding = _validated_prepared_drain_binding(
+                            live_state,
+                            run_id=str(run_id),
+                            worker=worker,
+                            expected_receipt=receipt,
+                            conflict_statuses=conflict_statuses,
+                            require_process_identity=True,
+                        )
+                if binding is None or (
+                    _marker_matches_prepared_receipt(
+                        marker_file,
+                        run_id=str(run_id),
+                        fence=binding[0],
+                        worker=binding[1],
+                        prepared=binding[2],
+                        require_promotion_drained_status=True,
+                    )
+                    is None
+                ):
+                    raise RuntimeError(
+                        f"worker process {pid} ({run_id}) did not stop within {timeout_seconds:g}s"
+                    )
+                cached_fence, cached_worker, cached_prepared = binding
+                used_cleanup_grace = True
+                cleanup_started = deadline
+                cleanup_deadline = deadline + cleanup_timeout_seconds
+                cleanup_exited_at: float | None = None
+                while True:
+                    if time.monotonic() > cleanup_deadline:
+                        break
+                    alive = _worker_same_process_alive(pid, expected_ticks)
+                    observed_at = time.monotonic()
+                    if not alive:
+                        if observed_at <= cleanup_deadline:
+                            cleanup_exited_at = observed_at
+                        break
+                    if observed_at >= cleanup_deadline:
+                        break
+                    next_state_token = _regular_file_stat_token(state_path)
+                    next_marker_token = _regular_file_stat_token(marker_file)
+                    if next_state_token is None or next_marker_token is None:
+                        raise RuntimeError(
+                            f"worker process {pid} ({run_id}) lost verified planned drain binding during cleanup"
+                        )
+                    if next_state_token != state_token:
+                        try:
+                            live_state = runtime_state.load_runtime_state(dict(incumbent))
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"worker process {pid} ({run_id}) lost verified planned drain binding during cleanup"
+                            ) from exc
+                        refreshed = _validated_prepared_drain_binding(
+                            live_state,
+                            run_id=str(run_id),
+                            worker=worker,
+                            expected_receipt=receipt,
+                            conflict_statuses=conflict_statuses,
+                            require_process_identity=True,
+                        )
+                        if refreshed is None or (
+                            _marker_matches_prepared_receipt(
+                                marker_file,
+                                run_id=str(run_id),
+                                fence=refreshed[0],
+                                worker=refreshed[1],
+                                prepared=refreshed[2],
+                                require_promotion_drained_status=True,
+                            )
+                            is None
+                        ):
+                            raise RuntimeError(
+                                f"worker process {pid} ({run_id}) lost verified planned drain binding during cleanup"
+                            )
+                        cached_fence, cached_worker, cached_prepared = refreshed
+                        state_token = next_state_token
+                        marker_token = next_marker_token
+                    elif next_marker_token != marker_token:
+                        if (
+                            _marker_matches_prepared_receipt(
+                                marker_file,
+                                run_id=str(run_id),
+                                fence=cached_fence,
+                                worker=cached_worker,
+                                prepared=cached_prepared,
+                                require_promotion_drained_status=True,
+                            )
+                            is None
+                        ):
+                            raise RuntimeError(
+                                f"worker process {pid} ({run_id}) lost verified planned drain binding during cleanup"
+                            )
+                        marker_token = next_marker_token
+                    remaining = cleanup_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(
+                        min(
+                            VERIFIED_DRAIN_CLEANUP_POLL_INTERVAL_SECONDS,
+                            remaining,
+                        )
+                    )
+                if cleanup_exited_at is None:
+                    raise RuntimeError(
+                        f"worker process {pid} ({run_id}) did not finish verified drain cleanup "
+                        f"within {cleanup_timeout_seconds:g}s (after {timeout_seconds:g}s termination timeout)"
+                    )
+                cleanup_grace_run_ids.add(str(run_id))
+                cleanup_grace_waited_seconds[str(run_id)] = round(
+                    max(0.0, cleanup_exited_at - cleanup_started), 3
                 )
-            marker = _load_json(Path(marker_path), label="planned drain terminal marker") if marker_path else {}
+            try:
+                marker = _load_json(marker_file, label="planned drain terminal marker")
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(
+                    f"worker {run_id} lacks matching planned SIGTERM terminal receipt"
+                ) from exc
+            terminal_payload = _terminal_payload_from_marker(
+                marker,
+                worker=worker,
+                require_promotion_drained_status=used_cleanup_grace,
+            )
+            if terminal_payload is None:
+                raise RuntimeError(f"worker {run_id} lacks matching planned SIGTERM terminal receipt")
             with runtime_state.runtime_state_update(dict(incumbent)) as drain_state:
-                current = drain_state["promotion"]["receipts"].get(str(run_id), {})
-                if current.get("digest") != receipt["digest"]:
+                binding = _validated_prepared_drain_binding(
+                    drain_state,
+                    run_id=str(run_id),
+                    worker=worker,
+                    expected_receipt=receipt,
+                    conflict_statuses=conflict_statuses,
+                )
+                if binding is None:
                     raise RuntimeError("stale promotion drain receipt CAS")
+                _fence, current_worker, current = binding
                 current["status"] = "drained"
-                current["terminal"] = {key: marker.get(key) for key in (
-                    "run_id", "pid", "signal", "exit_code", "finished_at", "status_command_runtime", "promotion_drain_digest",
-                )}
-                if not runtime_state.valid_promotion_drain(drain_state, worker):
+                current["terminal"] = terminal_payload
+                if not runtime_state.valid_promotion_drain(drain_state, current_worker):
                     raise RuntimeError(f"worker {run_id} lacks matching planned SIGTERM terminal receipt")
             workers_drained.append(pid)
             drained_run_ids.add(str(run_id))
@@ -1078,6 +1413,8 @@ def qualify_and_drain_incumbent_writers(
         "workers_drained": workers_drained,
         "drained_run_ids": sorted(drained_run_ids),
         "exited_run_ids": sorted(exited_run_ids),
+        "cleanup_grace_run_ids": sorted(cleanup_grace_run_ids),
+        "cleanup_grace_waited_seconds": cleanup_grace_waited_seconds,
         "reservations": recovered_reservations,
     }
 
@@ -1322,6 +1659,7 @@ def _replace_supervisor_locked(
     python_executable: Path,
     termination_timeout: float,
     health_timeout: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    cleanup_timeout: float = DEFAULT_VERIFIED_DRAIN_CLEANUP_TIMEOUT_SECONDS,
     evidence_path: Path | None = None,
     authority_env_file: Path | None = None,
     repository_source_roots: Mapping[str, Path | str] | None = None,
@@ -1335,6 +1673,8 @@ def _replace_supervisor_locked(
         raise ValueError("termination timeout must be finite and positive")
     if not math.isfinite(health_timeout) or health_timeout <= 0:
         raise ValueError("health timeout must be finite and positive")
+    if not math.isfinite(cleanup_timeout) or cleanup_timeout < 0:
+        raise ValueError("verified drain cleanup timeout must be finite and non-negative")
     rendered, identity = render_v2_config(
         repo_root,
         status_root=status_root,
@@ -1385,6 +1725,7 @@ def _replace_supervisor_locked(
         "stopped_pid": None,
         "launched_pid": None,
         "termination_timeout_seconds": termination_timeout,
+        "verified_drain_cleanup_timeout_seconds": cleanup_timeout,
         "health_timeout_seconds": health_timeout,
         "outcome": "failed",
     }
@@ -1449,6 +1790,7 @@ def _replace_supervisor_locked(
                     result["writer_drain"] = qualify_and_drain_incumbent_writers(
                         incumbent,
                         timeout_seconds=termination_timeout,
+                        cleanup_timeout_seconds=cleanup_timeout,
                         recover_stopped_reservations=True,
                     )
             except Exception as drain_exc:
@@ -1673,6 +2015,7 @@ def replace_supervisor(
     python_executable: Path,
     termination_timeout: float,
     health_timeout: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    cleanup_timeout: float = DEFAULT_VERIFIED_DRAIN_CLEANUP_TIMEOUT_SECONDS,
     evidence_path: Path | None = None,
     authority_env_file: Path | None = None,
     repository_source_roots: Mapping[str, Path | str] | None = None,
@@ -1690,6 +2033,7 @@ def replace_supervisor(
             python_executable=python_executable,
             termination_timeout=termination_timeout,
             health_timeout=health_timeout,
+            cleanup_timeout=cleanup_timeout,
             evidence_path=evidence_path,
             authority_env_file=authority_env_file,
             repository_source_roots=repository_source_roots,
