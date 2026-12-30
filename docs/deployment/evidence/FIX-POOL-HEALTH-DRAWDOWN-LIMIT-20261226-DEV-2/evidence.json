@@ -1,10 +1,15 @@
 {
+  "r66": {
+    "scope": "Codex2 review of #9452 @c2b80964f0: (1) unnamed reads the older writer would have kept (retirement, counted fill, grading row sorting into a full list) showed a binding time; (2) a same-instant account-only read stood in for the source of the latest valuation attempt; (3) the quarter replay ignored the older binding's latest time.",
+    "fixes": "(1) An unnamed read is refused if it would have left a retirement, counted fill, grading row, higher fill count, later attempt or first trace id that the older file lacks. (2) The stored attempt instant needs its own readable source. (3) The quarter floor and lineage filter use the older binding's saved latest time and lineage.",
+    "residual": "With the first-day-first shape, a same-instant account-only read ingested first yields the same older file as the real read and cannot be told apart. Position labels, quote marks, member books, the ledger book and corporate-action memory are not replayed as proof against an unnamed read.",
+    "verification": "test_r66: 21 cases; the 14 reader cases cover the review's counterexamples. Local, serial batches, all exit 0: ladder reader 745 passed 4 skipped; pool risk snapshot 979 passed 4 skipped; other telemetry 826 passed 3 skipped; pool_policy and CI suite bounds 34 passed. Hosted was not operated.",
+    "runtime_budget": {"writers": "No new writer, table or schedule.", "trigger": "Unchanged startup backfill and live projection.", "hosted_count_and_bytes": "One more element in each older paper summary's saved binding times: attempt time, fill count, trace flag and at most 64 lineage binding ids, each under the existing per-string caps.", "growth_per_day": "0 B.", "cap": "Written once per summary; 64 binding ids.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
+    "manifest_sync_required": true
+  },
   "r65": {
-    "scope": "Codex2 review of #9452 @3d27394f84: (1) an older file that only named events was taken for a new one; (2) reads whose receipt or observation the older file lacks showed a binding time; (3) a derived valuation the older writer had read could not show its time; (4) the two reader cursors were capped at 5000 each.",
-    "fixes": "(1) A loaded paper summary that names events and lacks this writer's mark is pre-upgrade; the first live fold keeps it unverified. (2,3) An unnamed event counts only if nothing it would have left is missing (lifecycle receipt, counterfactual, metric, order or quarter row, under the writer's own list bound, quarter floor and lineage filter); kinds other than a full-list lifecycle identity and state snapshots must be ingested by the last arrival. (4) Named plus history event ids share one 5000 budget.",
-    "residual": "The r64 residual on late state snapshots stands, narrowed: one that would have left a quarter row or metric the file lacks now shows no end. Older files that named events stay incomplete until an independent inventory proves them.",
-    "verification": "test_r65: 30 cases, 28 of which fail on 3d27394f84's sources. Local, serial batches, all exit 0: ladder reader 724 passed 4 skipped; pool risk snapshot (includes the day acceptance probe) 979 passed 4 skipped; main routes 74 passed; other telemetry 752 passed 3 skipped; pool_policy 20 passed; CI suite bounds 14 passed. Hosted was not operated.",
-    "runtime_budget": {"writers": "No new writer, table, stored key or schedule.", "trigger": "Unchanged startup backfill and live projection.", "hosted_count_and_bytes": "An older paper summary that only named events now also gets the existing ladder evidence entry and named-event copy, under their existing caps.", "growth_per_day": "0 B.", "cap": "_MAX_NAMED_EVENTS, _MAX_NAMED_EVIDENCE_BYTES, _MAX_LADDER_EVIDENCE_POOLS; reader 5000 events and 32 MiB.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
+    "note": "Verbatim under r65 in this blob (git cat-file -p <blob>); its runtime_budget still applies.",
+    "blob": "467d74b175147ff89b5e892683b1f555e14ad330",
     "manifest_sync_required": true
   },
   "rounds_62_64": {

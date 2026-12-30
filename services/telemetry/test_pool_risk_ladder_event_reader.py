@@ -3252,3 +3252,23 @@ def test_r66_the_older_binding_latest_time_sets_the_quarter_floor(
         assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
         assert served["pool_drawdown_ladder_history"]["history_complete"] is True
         assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("event_type, extra, marks, unread", [
+    ("heartbeat", {"metadata": {"account_facts": {"fill_count": 3}}}, {"fills": 2}, True),
+    ("heartbeat", {"metadata": {"account_facts": {"fill_count": 2}}}, {"fills": 2}, False),
+    ("pnl_snapshot", {"metrics": {"fill_count": 0}}, {"fills": None}, True),
+    ("heartbeat", {"metadata": {"performance_telemetry": {"status": "unchanged"}}},
+     {"attempt": "2026-12-08T03:00:00Z"}, True),
+    ("heartbeat", {"metadata": {"performance_telemetry": {"status": "unchanged"}}},
+     {"attempt": "2026-12-08T04:00:00Z"}, False),
+    ("heartbeat", {"trace_id": "trace-a"}, {"traced": False}, True),
+    ("heartbeat", {"trace_id": "trace-a"}, {"traced": True}, False),
+])
+def test_r66_a_running_maximum_the_older_file_lacks_shows_it_was_not_read(event_type, extra, marks, unread):
+    """Fill count, valuation attempt and trace id only move forward within a binding."""
+    event = dict(event_id="other", event_type=event_type, created_at="2026-12-08T04:00:00Z",
+                 binding_id="b", metrics={}, metadata={})
+    event.update(extra)
+    stored = {prs.HEARTBEAT_SEEN_KEY: "", prs.NAMED_BOUNDS_KEY: ["b", None, None, None, marks]}
+    assert prs._left_trace_missing(stored, [], event, ["b", None, None]) is unread
