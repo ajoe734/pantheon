@@ -1847,7 +1847,7 @@ def _activity_touching(
         for record in found.values()
     ))
     return found, [
-        worker for run, worker in workers.items()
+        _layer(worker) for run, worker in workers.items()
         if run in runs or str(_layer(worker).get("queue_event_id") or "") in found
     ]
 
@@ -2949,10 +2949,12 @@ def _present_lease_path(lease: Any, repository_id: str) -> Path | None:
     if str(lease.get("repository_id") or repository_id) != repository_id:
         return None
     path = Path(str(lease["path"])).expanduser()
-    if not os.path.lexists(path) or (
-        path.is_dir() and not path.is_symlink() and not any(path.iterdir())
-    ):
+    if not os.path.lexists(path):
         return None
+    # An unreadable directory stays leased, so that verification refuses it.
+    with suppress(OSError):
+        if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+            return None
     return path
 
 
