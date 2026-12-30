@@ -1,0 +1,108 @@
+{
+  "task_id": "SOURCE-INGEST-RECEIPT-NOOP-REWRITE-AND-OVERAGE-20261230",
+  "problem_register_class": "RC3 WP3.1",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "Offline scheduler change. No hosted access, deployment or live data mutations.",
+  "input_from_task_brief": {
+    "source": "MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117-52608877896-overage-20261229T214819Z.json",
+    "reported_sha256": "3ab02fbd89567879ee9e5153e63517bb7f7f57503556f15e2f194df144955274",
+    "reported_hosted_shape": "311508 lines, 394030487 bytes rewritten unchanged. 99 distinct oversized v2 receipts, 58 with 500 raw and 500 normalized records, 65 within 30 days. Removing inline refs alone left 14 over budget and removing bundle IDs alone left 20."
+  },
+  "offline_reproduction": {
+    "baseline": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+    "implementation": "6cd52464c1069215ebf109d2e61a36159fb50065",
+    "pre_fix": "Six expected failures on the unmodified scheduler with the tests from eed3f68a92. Both scan paths entered keep_journal_backup for an irreducible receipt. Four already-v2 lines remained at 19963, 32251, 33991 and 46279 bytes.",
+    "simulation": "Generated locally, without hosted payloads. For scheduler._slim_journal_unlocked at 2026-12-30T00:00:00Z with 30-day retention, generate 99 distinct run-000 through run-098 using _mixed_receipt(18,4) x70, (50,4) x15, (18,32) x9 and (50,32) x5. All use 500 raw and 500 normalized refs, 64 inline exceptions and 500 bundle IDs. Keep 65 fresh and pin the other 34 dated 2026-10-01. Fill the rest with repeated fresh small receipts padded via trace_id to match the reported line count and bytes. Compare the baseline loaded via _previous_scheduler_module and the candidate on independent files.",
+    "baseline_result": {
+      "rewritten": true,
+      "rows": 311508,
+      "slimmed_rows": 0,
+      "expired_rows": 0,
+      "bytes_before": 394030487,
+      "bytes_after": 394030487
+    },
+    "first_sweep": {
+      "rewritten": true,
+      "rows": 311508,
+      "slimmed_rows": 99,
+      "expired_rows": 0,
+      "bytes_before": 394030487,
+      "bytes_after": 392648659,
+      "oversize_min_max_before": [
+        19941,
+        46257
+      ],
+      "compacted_min_max_after": [
+        1084,
+        11182
+      ],
+      "all_99_ids_in_order": true,
+      "backup_sha256_matches_input": true
+    },
+    "second_sweep": {
+      "rewritten": false,
+      "rows_written": 0,
+      "bytes_before": 392648659,
+      "bytes_after": 392648659,
+      "inode_and_mtime_unchanged": true
+    }
+  },
+  "acceptance": [
+    "Both scan paths estimate real savings with rewrite_journal_line for over-budget receipts only. No smaller line and no expiry means no backup gate, temporary copy or replacement. Existing stale temporary file and expired backup cleanup still runs.",
+    "Append, restart recovery, replay and migration use the entire ASCII-escaped JSONL envelope including newline. Preserve exact fits. Try summarizing the bundle ID list first, then omitting inline exceptions alone, then both. Keep the singular bundle ID, ordered list count and SHA-256 when summarized. Retain storage digest, ref_counts, groups and summary, adding every omitted inline ref to unlisted_ref_count. Never truncate individual IDs or mutate caller input.",
+    "The existing alarm still reports unrelated oversized fields such as operator notes. If those fields alone exceed the budget the writer preserves them. Missing pin evidence disables expiry. A low-space rewrite leaves disk unchanged and replay compacts in memory."
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_files_per_day": 0,
+    "additional_rows_per_day": 0,
+    "registration": "Serialized manifest owner to update the existing ingest_schedule.jsonl entry. The shared manifest is outside the initial artifact contract.",
+    "proposed_manifest_entry": {
+      "name": "ingest_schedule.jsonl",
+      "pattern": "/data/source-ingest/ingest_schedule.jsonl",
+      "kind": "jsonl",
+      "owner": "source_ingestion",
+      "writer": "services/source_ingestion/scheduler.py::JsonlIngestScheduleStore",
+      "task": "SOURCE-INGEST-RECEIPT-NOOP-REWRITE-AND-OVERAGE-20261230",
+      "cadence": "Existing receipt appends and recovery. Sweep on load, explicit enforcement and at most daily on receipt writes when retention is enabled.",
+      "size_and_count": "One hosted journal reported at 311508 rows and 394030487 bytes. One existing backup slot and at most one transient .slim.tmp per journal. No-op writes 0 bytes. A real rewrite stages at most the source file size and requires that much free plus 256 MiB by default.",
+      "growth_per_day": "0 incremental bytes/day from new writers. Historical manifest estimate about 0.8 MB/day across the journal on 2026-11-18, not remeasured. For N combined-ref receipts/day, at most 16384*N bytes before expiry when fixed fields fit. One or two such rows per normal run cost at most 32768 bytes. No new rows. Offline sample saved 1381828 bytes on the first rewrite.",
+      "cap": "16384 bytes including LF for the combined inline_refs and evidence_bundle_ids overage. Other irreducible fields retain the existing alarm. No aggregate byte cap on pinned receipts or other journal record types.",
+      "cleanup": "Expire only eligible unpinned receipts strictly older than 30 days by default. Keep one original .pre-migrate.bak hard link for seven days by default, never refresh it early. Remove .slim.tmp on failure or next sweep and atomically replace only for real changes.",
+      "bound_proof": {
+        "file": "services/source_ingestion/scheduler.py",
+        "contains": "def _receipt_row"
+      }
+    }
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q --tb=short services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k 'v2 or irreducible_oversize'",
+      "result": "9 passed, 42 deselected"
+    },
+    {
+      "command": "python -m pytest -q --tb=short services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py services/source_ingestion/tests/test_ingest_schedule_slim_backup.py services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py services/source_ingestion/tests/test_schedule_store_load_bound.py services/source_ingestion/tests/test_receipt_tie_order.py services/source_ingestion/tests/test_registry_receipt_summary.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_scheduler.py scripts/test_migrate_ingest_receipts.py",
+      "result": "Initial combined batch timed out at 420 s (exit 124). Excluded from passing counts. Split across the following two bounded batches."
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py services/source_ingestion/tests/test_ingest_schedule_slim_backup.py services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py services/source_ingestion/tests/test_schedule_store_load_bound.py services/source_ingestion/tests/test_receipt_tie_order.py services/source_ingestion/tests/test_registry_receipt_summary.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_scheduler.py scripts/test_migrate_ingest_receipts.py -k 'not test_bundle_receipt_holds_refs_not_bodies_and_is_bounded and not test_new_receipts_resolve_bodies_by_identifier_and_fail_closed_when_superseded and not test_runtime_metrics_expose_schedule_journal_size_and_receipt_count'",
+      "result": "160 passed, 3 skipped (SOURCE_INGEST_TEST_POSTGRES_DSN unavailable for optional collector provenance PostgreSQL tests), 3 deselected, exit 0"
+    },
+    {
+      "command": "python -m pytest -q --tb=short -p no:cacheprovider services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py -k 'bundle_receipt_holds_refs or new_receipts_resolve_bodies or runtime_metrics_expose_schedule'",
+      "result": "3 passed, 21 deselected, exit 0"
+    },
+    {
+      "command": "python scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-report.json",
+      "result": "passed, 406 entries, 0 failures"
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "result": "passed on implementation head"
+    }
+  ],
+  "residual_findings": []
+}
