@@ -25,6 +25,14 @@
       "timing_under_parallel_load_passed_when_rerun": [
         "test_bff_management_cockpit.py::test_cockpit_reload_parallel_owner_reads_prevent_serial_waterfall_timeout"
       ]
+    },
+    "rerun_after_merging_origin_dev_5084c45818": {
+      "code_change_since_previous_candidate": "none; merge of origin/dev plus the register row and this file",
+      "coordinator_test_after_inbox_and_reply_shared": "8 passed",
+      "coordinator_pg_reply_and_next_cycle": "2 passed on a throwaway postgres:16-alpine",
+      "original_inbox_files": "255 passed, 3 skipped",
+      "research_and_persona_action_pg": "272 passed",
+      "related_bff_suites": "126 test files matching human inbox, research tickets or snapshots, one pytest process per file; 113 passed in the parallel run. The other 13 were rerun on this tree and on a git-archive export of origin/dev 5084c45818: no failing test name appears only on this tree (10 files fail identically on both, 2 timeouts passed, 1 passed here and failed 12 on the export)."
     }
   },
   "test_double_change": "research_stack provide_input now increments revision instead of hardcoding 4, so a returned v5 can be answered.",
@@ -43,10 +51,11 @@
     "More than 64 distinct replies while one pre-write read is still in flight would evict its mark.",
     "A healthy read that began before the write can still return the old row in its own response; it is not retained."
   ],
-  "pending_registration": {
+  "registration": {
     "file": "docs/operations/problem-register.md",
     "row": "WP6.1 and WP6.4, 2026-12-29 (meeting waiting for evidence)",
-    "waiting_for": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2 to release the file (PR #9453)",
-    "proposed_text": "`BFF-MEETING-ACTION-INBOX-AFTER-REPLY-20261230`: a successful reply followed by a Research list timeout showed the answered v3 row again (local reproduction); the BFF now retires older revisions of that ticket from its failure snapshots."
+    "status": "registered",
+    "text": "`BFF-MEETING-ACTION-INBOX-AFTER-REPLY-20261230`: a successful reply followed by a Research list timeout showed the answered v3 row again (local reproduction); the BFF now retires older revisions of that ticket from its failure snapshots.",
+    "note": "Appended to that row only. PR #9453 was open in review (not being written) at registration and edits other rows."
   }
 }
