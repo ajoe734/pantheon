@@ -277,6 +277,12 @@ def _collector_run_file(ref: Mapping[str, Any]) -> tuple[str, str, str]:
     return (ref.get("source_dataset") or ref["dataset"], ref["date"], Path(ref["uri"]).name.removesuffix(".gz"))
 
 
+def _collector_written_proof(run_id: str, count: int, last: str, digest: str, written: set[str]) -> str:
+    """Bind the producer's groups to the complete receipt even if reused refs are omitted."""
+    payload = json.dumps([run_id, count, last, digest, sorted(written)], separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
+
+
 def _collector_receipt_ids(receipt: IngestReceipt, records: Sequence[SourceRecord]) -> set[str]:
     """Prove membership even when the journal retained only the ordered list digest."""
     proof = receipt.evidence_refs
@@ -284,12 +290,17 @@ def _collector_receipt_ids(receipt: IngestReceipt, records: Sequence[SourceRecor
     if isinstance(ids, (list, tuple)):
         return set(ids)
 
+    count = proof.get("evidence_bundle_id_count")
+    last = proof.get("evidence_bundle_id")
+    digest = proof.get("evidence_bundle_ids_sha256")
+    if not isinstance(count, int) or not isinstance(last, str) or not isinstance(digest, str):
+        raise SourceEvidenceError("Collector missing completed bundle receipt proof")
+
     def verified(candidate: list[str]) -> bool:
-        if (not candidate or len(candidate) != proof.get("evidence_bundle_id_count")
-                or candidate[-1] != proof.get("evidence_bundle_id")):
+        if not candidate or len(candidate) != count or candidate[-1] != last:
             return False
         encoded = json.dumps(candidate, separators=(",", ":")).encode()
-        return sha256(encoded).hexdigest() == proof.get("evidence_bundle_ids_sha256")
+        return sha256(encoded).hexdigest() == digest
 
     # Historical lists followed delivery order. A full replay can supply that
     # order, but the paired files must still prove each individual row below.
@@ -300,12 +311,23 @@ def _collector_receipt_ids(receipt: IngestReceipt, records: Sequence[SourceRecor
     # A partial replay needs the complete receipt, including unrequested dates.
     # New summaries have a deterministic order. Older history bundles also
     # arrived in descending date order before the journal discarded that order.
-    groups = {_collector_market_group(row)
-              for ref in receipt.storage_refs.get("normalized_refs", ())
-              for row in _collector_partition_rows(Path(ref["uri"]))}
+    groups = set()
+    written = set()
+    for ref in receipt.storage_refs.get("normalized_refs", ()):
+        path = Path(ref["uri"])
+        for row in _collector_partition_rows(path):
+            group = _collector_market_group(row)
+            groups.add(group)
+            if path.stem == receipt.ingest_run_id:
+                written.add(_collector_evidence_id(group))
     ordered = [_collector_evidence_id(group) for group in sorted(groups)]
     if verified(ordered) or verified(ordered[::-1]):
         return set(ordered)
+    # Compaction can also drop the reused file list. Only the producing
+    # run's own groups are covered by this fixed-size secondary proof.
+    if written and proof.get("collector_written_ids_sha256") == _collector_written_proof(
+            receipt.ingest_run_id, count, last, digest, written):
+        return written
     raise SourceEvidenceError("Collector cannot verify completed bundle receipt digest")
 
 
@@ -314,6 +336,7 @@ class _CollectorMarketRefs(dict):
 
     def __init__(self) -> None:
         super().__init__()
+        self.written_ids: set[str] = set()
         self.origins: dict[tuple[str, ...], tuple[tuple[str, ...], str]] = {}
         self.pages: dict[tuple[str, ...], set[str]] = {}
 
@@ -1139,6 +1162,14 @@ def persist_ingest_receipt(
 ) -> IngestReceipt:
     run = result.run.to_dict()
     storage_refs = evidence_refs.get("storage_refs")
+    ids = evidence_refs.get("evidence_bundle_ids")
+    if (isinstance(storage_refs, _CollectorMarketRefs) and storage_refs.origins
+            and storage_refs.written_ids and ids):
+        if not storage_refs.written_ids.issubset(ids):
+            raise SourceEvidenceError("Collector written groups missing from bundle evidence")
+        digest = sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+        evidence_refs = {**evidence_refs, "collector_written_ids_sha256": _collector_written_proof(
+            result.run.ingest_run_id, len(ids), ids[-1], digest, storage_refs.written_ids)}
     source_timestamp, source_timestamp_status = source_timestamp_state_for_result(
         result,
         future_tolerance_seconds=future_tolerance_seconds,
@@ -2008,6 +2039,7 @@ class IngestPipelineService:
             group = _collector_market_group(record)
             if not record.is_rejected and group[-2:] in new_paths:
                 refs.pages.setdefault(group, set()).add(new_paths[group[-2:]])
+                refs.written_ids.add(_collector_evidence_id(group))
         new_count = refs["summary"]["normalized_row_count"]
         for key in ("raw_refs", "normalized_refs", "feature_refs"):
             by_uri = {r["uri"]: r for r in refs[key]}

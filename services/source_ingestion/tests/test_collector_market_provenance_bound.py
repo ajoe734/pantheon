@@ -821,6 +821,26 @@ def test_taiex_digest_receipt_replay(tmp_path, days):
         store.reload()
     assert len(repo.list_source_records()) == days
     assert before == {p: p.stat().st_size for p in (tmp_path / "store").rglob("*.jsonl")}
+    if days == 200:
+        # One extra date. The scheduler can omit all reused file refs as
+        # well as the list of IDs. The new date must remain verifiable.
+        extended = rows + [("index-new", "2026-12-30", "2026-12-30T07:00:00Z")]
+        mixed = replace(adapter(tmp_path / "mixed", dataset, [make(dataset, extended)]), max_records=500)
+        batch = mixed.pull().records
+        added = save(batch)
+        assert added.storage_refs["summary"]["new_normalized_row_count"] == 1
+        assert added.storage_refs["unlisted_ref_count"] > 0
+        assert added.evidence_refs["evidence_bundle_id_count"] == days + 1
+        store.reload()
+        for page in (batch, batch[-1:]):
+            summary = save(page).storage_refs["summary"]
+            assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (0, len(page))
+        assert len(repo.list_source_records()) == days + 1
+        for key in ("evidence_bundle_ids_sha256", "collector_written_ids_sha256"):
+            store.upsert_receipt(replace(added, evidence_refs={**added.evidence_refs, key: "0" * 64}))
+            with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+                save(batch[-1:])
+        store.upsert_receipt(added)
     for bad in ({"evidence_bundle_id_count": days - 1}, {"evidence_bundle_ids_sha256": "0" * 64}):
         store.upsert_receipt(replace(receipt, evidence_refs={**proof, **bad}))
         store.reload()
