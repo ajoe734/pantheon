@@ -3609,17 +3609,20 @@ def evaluate_tool_experience_decisions(
                 if is_confounded
                 else "Experience was not cited by any proposal in this cycle."
             )
-        elif reread_required and not reread_snapshot_performed and explicit_disposition == "adopted":
-            disposition = "stale_unverified_ignored"
-            reason = "Drift required P0 capability snapshot re-read before adopting prior experience."
         else:
             if explicit_disposition:
-                disposition = explicit_disposition
+                candidate_disposition = explicit_disposition
             elif is_confounded:
-                disposition = "ignored"
+                candidate_disposition = "ignored"
             else:
-                disposition = "adopted"
-            reason = chosen_reason or f"Persona {disposition} experience {match_cref}."
+                candidate_disposition = "adopted"
+
+            if reread_required and not reread_snapshot_performed and candidate_disposition == "adopted":
+                disposition = "stale_unverified_ignored"
+                reason = "Drift required P0 capability snapshot re-read before adopting prior experience."
+            else:
+                disposition = candidate_disposition
+                reason = chosen_reason or f"Persona {disposition} experience {match_cref}."
 
         snapshot_drift_respected = (
             (not reread_required)

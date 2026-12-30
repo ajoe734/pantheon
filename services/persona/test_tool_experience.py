@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import pytest
 import uvicorn
@@ -7369,12 +7369,117 @@ def test_evaluate_tool_experience_decisions_mixed_experiences_proposals_drift_an
     assert d_conf_canon["cited_in_proposals"] is True
     assert d_conf_canon["disposition"] == "ignored"
 
+    # 7. Implicit default adoption of a drifted experience (no explicit disposition) must still enforce reread.
+    d_implicit_stale = evaluate_tool_experience_decisions(
+        [exp_drift],
+        SimpleNamespace(
+            proposals=[
+                _make_proposal(
+                    evidence_refs=["persona_memory:pmem-drift"],
+                    reason="Implicitly adopting drifted ref.",
+                    parameters={},
+                )
+            ]
+        ),
+        {"capability_snapshot_ids": []},
+    )[0]
+    assert d_implicit_stale["cited_in_proposals"] is True
+    assert d_implicit_stale["disposition"] == "stale_unverified_ignored"
+    assert d_implicit_stale["reread_snapshot_required"] is True
+    assert d_implicit_stale["reread_snapshot_performed"] is False
+    assert d_implicit_stale["snapshot_drift_respected"] is False
+    assert "re-read" in d_implicit_stale["reason"]
+
+    # 8. Mixed A (non-drifted, explicit target) + B (drifted, cited in evidence_refs) with & without reread.
+    exp_target_a = _make_citation_exp(memory_id="pmem-mix-a", source_event_id="evt-mix-a", reread_required=False)
+    exp_drift_b = _make_citation_exp(memory_id="pmem-mix-b", source_event_id="evt-mix-b", reread_required=True)
+    for a_disp, a_reason in (("adopted", "Target A"), ("retested", "Retest A")):
+        mixed_out = SimpleNamespace(
+            proposals=[
+                _make_proposal(
+                    evidence_refs=["persona_memory:pmem-mix-b"],
+                    reason="Proposal referencing both A and B.",
+                    parameters={
+                        "tool_experience_ref": "persona_memory:pmem-mix-a",
+                        "tool_experience_disposition": a_disp,
+                        "tool_experience_reason": a_reason,
+                    },
+                )
+            ]
+        )
+        by_no_reread = {
+            d["memory_id"]: d
+            for d in evaluate_tool_experience_decisions(
+                [exp_target_a, exp_drift_b], mixed_out, {"capability_snapshot_ids": []}
+            )
+        }
+        assert by_no_reread["pmem-mix-a"]["disposition"] == a_disp
+        assert by_no_reread["pmem-mix-a"]["reason"] == a_reason
+        assert by_no_reread["pmem-mix-a"]["snapshot_drift_respected"] is True
+        assert by_no_reread["pmem-mix-b"]["cited_in_proposals"] is True
+        assert by_no_reread["pmem-mix-b"]["disposition"] == "stale_unverified_ignored"
+        assert by_no_reread["pmem-mix-b"]["reread_snapshot_required"] is True
+        assert by_no_reread["pmem-mix-b"]["reread_snapshot_performed"] is False
+        assert by_no_reread["pmem-mix-b"]["snapshot_drift_respected"] is False
+        assert by_no_reread["pmem-mix-b"]["reason"] != a_reason
+
+        by_reread = {
+            d["memory_id"]: d
+            for d in evaluate_tool_experience_decisions(
+                [exp_target_a, exp_drift_b],
+                mixed_out,
+                {"capability_snapshot_ids": ["capability_snapshot:snap-reread-1"]},
+            )
+        }
+        assert by_reread["pmem-mix-a"]["disposition"] == a_disp
+        assert by_reread["pmem-mix-a"]["reason"] == a_reason
+        assert by_reread["pmem-mix-a"]["snapshot_drift_respected"] is True
+        assert by_reread["pmem-mix-b"]["cited_in_proposals"] is True
+        assert by_reread["pmem-mix-b"]["disposition"] == "adopted"
+        assert by_reread["pmem-mix-b"]["reread_snapshot_performed"] is True
+        assert by_reread["pmem-mix-b"]["snapshot_drift_respected"] is True
+        assert by_reread["pmem-mix-b"]["reason"] == "Proposal referencing both A and B."
+
+    # 9. Mixed A + B where B is both drifted AND confounded without snapshot reread -> B ignored, respected=True.
+    exp_drift_conf_b = _make_citation_exp(
+        memory_id="pmem-mix-bc",
+        source_event_id="evt-mix-bc",
+        outcome="confounded",
+        reread_required=True,
+        confounders=[{"kind": "same_data_provider_outage"}],
+    )
+    mixed_conf_out = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-mix-bc"],
+                reason="Proposal citing confounded drifted B.",
+                parameters={
+                    "tool_experience_ref": "persona_memory:pmem-mix-a",
+                    "tool_experience_disposition": "adopted",
+                    "tool_experience_reason": "Target A",
+                },
+            )
+        ]
+    )
+    by_conf = {
+        d["memory_id"]: d
+        for d in evaluate_tool_experience_decisions(
+            [exp_target_a, exp_drift_conf_b], mixed_conf_out, {"capability_snapshot_ids": []}
+        )
+    }
+    assert by_conf["pmem-mix-a"]["disposition"] == "adopted"
+    assert by_conf["pmem-mix-a"]["reason"] == "Target A"
+    assert by_conf["pmem-mix-bc"]["cited_in_proposals"] is True
+    assert by_conf["pmem-mix-bc"]["disposition"] == "ignored"
+    assert by_conf["pmem-mix-bc"]["snapshot_drift_respected"] is True
+
 
 def _run_isolated_consume_run_citation_case(
     tmp_path: Path,
     *,
     experiences: list[dict[str, Any]],
     build_proposals: Any,
+    extra_calls: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Run a self-contained PersonaCycleController.consume_run with 0 memory hits and synthetic proposals."""
     persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
@@ -7463,6 +7568,7 @@ def _run_isolated_consume_run_citation_case(
         rec = broker._records["ptr-cit-iso-1"]
         rec["calls"] = [
             {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": []},
+            *[dict(c) for c in extra_calls],
             *[
                 {"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []}
                 for _ in proposals
@@ -7664,3 +7770,66 @@ def test_consume_run_multi_experience_and_advisory_cut_unshown_not_counted(tmp_p
     assert pkt_cut_bad["status"] == "observing"
     assert pkt_cut_bad["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
     assert not pkt_cut_bad["persona_cycle"].get("tool_experience_decisions")
+
+
+@pytest.mark.parametrize("a_disp,a_reason", [("adopted", "Adopt A"), ("retested", "Retest A")])
+@pytest.mark.parametrize("with_reread", [False, True])
+def test_consume_run_mixed_citation_drift_reread_with_and_without_snapshot(
+    tmp_path: Path,
+    a_disp: str,
+    a_reason: str,
+    with_reread: bool,
+) -> None:
+    exp_a = _make_citation_exp(memory_id="pmem-mix-a", source_event_id="evt-mix-a", reread_required=False)
+    exp_b = _make_citation_exp(memory_id="pmem-mix-b", source_event_id="evt-mix-b", reread_required=True)
+    extra_calls = (
+        [
+            {
+                "tool": "persona_capability_snapshot",
+                "outcome": "ok",
+                "canonical_ids": ["capability_snapshot:snap-reread-1"],
+            }
+        ]
+        if with_reread
+        else []
+    )
+    pkt = _run_isolated_consume_run_citation_case(
+        tmp_path,
+        experiences=[exp_a, exp_b],
+        extra_calls=extra_calls,
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": "Mixed proposal citing valid pool fact and B.",
+                "evidence_refs": [exp_b["canonical_ref"]],
+                "case_file_item_ids": [real_id],
+                "parameters": {
+                    "tool_experience_ref": exp_a["canonical_ref"],
+                    "tool_experience_disposition": a_disp,
+                    "tool_experience_reason": a_reason,
+                },
+            }
+        ],
+    )
+    cycle = pkt["persona_cycle"]
+    assert pkt["status"] == "closed"
+    assert cycle.get("failure_reason") is None
+    by_id = {d["memory_id"]: d for d in cycle["tool_experience_decisions"]}
+    assert by_id["pmem-mix-a"]["cited_in_proposals"] is True
+    assert by_id["pmem-mix-a"]["disposition"] == a_disp
+    assert by_id["pmem-mix-a"]["reason"] == a_reason
+    assert by_id["pmem-mix-a"]["reread_snapshot_performed"] is with_reread
+    assert by_id["pmem-mix-a"]["snapshot_drift_respected"] is True
+
+    assert by_id["pmem-mix-b"]["cited_in_proposals"] is True
+    assert by_id["pmem-mix-b"]["reread_snapshot_required"] is True
+    assert by_id["pmem-mix-b"]["reread_snapshot_performed"] is with_reread
+    if with_reread:
+        assert by_id["pmem-mix-b"]["disposition"] == "adopted"
+        assert by_id["pmem-mix-b"]["snapshot_drift_respected"] is True
+        assert by_id["pmem-mix-b"]["reason"] == "Mixed proposal citing valid pool fact and B."
+    else:
+        assert by_id["pmem-mix-b"]["disposition"] == "stale_unverified_ignored"
+        assert by_id["pmem-mix-b"]["snapshot_drift_respected"] is False
+        assert by_id["pmem-mix-b"]["reason"] != a_reason
+        assert "re-read" in by_id["pmem-mix-b"]["reason"]
