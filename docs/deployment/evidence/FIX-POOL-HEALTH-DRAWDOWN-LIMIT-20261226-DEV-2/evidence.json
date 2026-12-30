@@ -20,8 +20,8 @@
     "manifest_sync_required": true
   },
   "r62": {
-    "note": "Kept verbatim under r62 in this blob (git cat-file -p <blob>); its runtime_budget still applies.",
-    "blob": "323814561126594d511af590360e4ccd12b49c52",
+    "note": "r62 is verbatim under r62 in this blob (git cat-file -p <blob>); r62.runtime_budget stands.",
+    "blob": "a1dd8674a369f7563ac6532e908b8973e8e17596",
     "manifest_sync_required": true
   },
   "r61": {
