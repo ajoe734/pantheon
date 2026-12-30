@@ -6136,10 +6136,25 @@ def test_runnable_meeting_excerpts_survive_search_and_old_results(widths, revisi
     prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts)
     assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET == 65536
     assert (obs, case) == before
-    instructions, sent, cycle = _prompt_parts(prompt)
+    requests = []
+
+    def capture(url, body, headers, timeout):
+        requests.append((url, json.loads(body)["input"]))
+        return b'{"status":"cancelled"}'  # Only inspect transport, never supply a decision.
+
+    c.run_persona_ooda_turn(persona["persona_id"], prompt, post=capture, whole_turn_timeout=True,
+                            gateway_url="http://fixture.invalid", token="fixture")
+    assert requests == [("http://fixture.invalid/v1/responses", prompt)]
+    instructions, sent, cycle = _prompt_parts(requests[0][1])
     assert "discovery.recheck" in instructions and "never yield via tool_call" in instructions
+    assert "blind check of existing excerpts" in instructions and "Never share private memory" in instructions
     assert sent["retrieved_memory"] == obs["retrieved_memory"]
     assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
+    for row in sent["meeting_actions"]["verified_results"]:
+        assert row["source_excerpts_omitted"] is True
+        assert all("excerpt" not in ref for ref in row["evidence_refs"])
+    assert any(item.get("excerpt") for item in cycle["groups"]["evidence"]["items"]
+               if item["kind"] == "search_excerpt")
     assert ("ProposalCaseFiles: " in prompt) == revision
     for row, original in zip(sent["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"], strict=True):
         assert "source_excerpts_omitted" not in row
