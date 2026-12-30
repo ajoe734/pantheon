@@ -957,7 +957,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         )
         return 2
-    state_root, state_root_err = _resolve_dir_path_filesystem_order(args.state_root)
+    state_root, state_root_err = _resolve_dir_path_filesystem_order(
+        args.state_root,
+        allow_missing_tail=False,
+    )
     if state_root_err is not None or state_root is None:
         print(
             json.dumps(
@@ -986,13 +989,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
 
     excluded_input_paths: Set[Path] = set()
-    for flag_name, flag_val in (
-        ("--desired-state-file", args.desired_state_file),
-        ("--fleet-state-file", args.fleet_state_file),
-        ("--retirement-proof-file", args.retirement_proof_file),
-        ("--applied-events-file", args.applied_events_file),
-        ("--runtime-manager-token-file", args.runtime_manager_token_file),
-        ("--telemetry-token-file", args.telemetry_token_file),
+    for flag_name, flag_val, should_exclude in (
+        ("--desired-state-file", args.desired_state_file, True),
+        ("--fleet-state-file", args.fleet_state_file, True),
+        ("--retirement-proof-file", args.retirement_proof_file, True),
+        ("--applied-events-file", args.applied_events_file, True),
+        ("--runtime-manager-token-file", args.runtime_manager_token_file, False),
+        ("--telemetry-token-file", args.telemetry_token_file, False),
     ):
         if flag_val is not None:
             if _raw_path_has_final_dot_or_sep(flag_val):
@@ -1007,7 +1010,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 )
                 return 2
-            canon_input, input_err = _canonicalize_leaf_path_strict(flag_val)
+            canon_input, input_err = _canonicalize_leaf_path_strict(
+                flag_val,
+                allow_missing_parent=False,
+            )
             if input_err is not None or canon_input is None:
                 print(
                     json.dumps(
@@ -1020,7 +1026,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 )
                 return 2
-            excluded_input_paths.add(canon_input)
+            if should_exclude:
+                excluded_input_paths.add(canon_input)
 
     if args.receipt_path is not None and args.receipt_dir is not None:
         print(
@@ -1064,7 +1071,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
             return 2
-        explicit_receipt_path, receipt_path_err = _canonicalize_leaf_path_strict(raw_receipt_arg)
+        explicit_receipt_path, receipt_path_err = _canonicalize_leaf_path_strict(
+            raw_receipt_arg,
+            allow_missing_parent=True,
+        )
         if receipt_path_err is not None or explicit_receipt_path is None:
             print(
                 json.dumps(
@@ -1129,7 +1139,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 )
                 return 2
-        resolved_receipt_dir, receipt_dir_err = _resolve_dir_path_filesystem_order(args.receipt_dir)
+        resolved_receipt_dir, receipt_dir_err = _resolve_dir_path_filesystem_order(
+            args.receipt_dir,
+            allow_missing_tail=True,
+        )
         if receipt_dir_err is not None or resolved_receipt_dir is None:
             print(
                 json.dumps(
@@ -1181,71 +1194,71 @@ def main(argv: Optional[List[str]] = None) -> int:
     raw_state_root_for_lstat = args.state_root.rstrip(os.sep) or os.sep
     if os.altsep:
         raw_state_root_for_lstat = raw_state_root_for_lstat.rstrip(os.altsep) or os.sep
-    if is_single_temp:
-        try:
-            root_info = os.lstat(raw_state_root_for_lstat)
-        except FileNotFoundError:
-            root_info = None
-        except OSError as exc:
-            print(
-                json.dumps(
-                    {
-                        "mode": "apply" if args.apply else "dry_run",
-                        "status": "error",
-                        "blocking_reasons": ["invalid_state_root"],
-                        "error": f"cannot stat --state-root {args.state_root}: {exc}",
-                    }
-                )
+    try:
+        root_info = os.lstat(raw_state_root_for_lstat)
+    except OSError as exc:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["invalid_state_root"],
+                    "error": f"cannot stat --state-root {args.state_root}: {exc}",
+                }
             )
-            return 2
-        if root_info is not None:
-            if not stat.S_ISDIR(root_info.st_mode):
-                print(
-                    json.dumps(
-                        {
-                            "mode": "apply" if args.apply else "dry_run",
-                            "status": "error",
-                            "blocking_reasons": ["invalid_state_root"],
-                            "error": f"--state-root is not a directory: {args.state_root}",
-                        }
-                    )
-                )
-                return 2
-            try:
-                resolved_root_info = os.lstat(state_root)
-            except OSError as exc:
-                print(
-                    json.dumps(
-                        {
-                            "mode": "apply" if args.apply else "dry_run",
-                            "status": "error",
-                            "blocking_reasons": ["invalid_state_root"],
-                            "error": f"cannot verify resolved --state-root {state_root}: {exc}",
-                        }
-                    )
-                )
-                return 2
-            if (root_info.st_dev, root_info.st_ino) != (
-                resolved_root_info.st_dev,
-                resolved_root_info.st_ino,
-            ):
-                print(
-                    json.dumps(
-                        {
-                            "mode": "apply" if args.apply else "dry_run",
-                            "status": "error",
-                            "blocking_reasons": ["invalid_state_root"],
-                            "error": f"--state-root resolution mismatch: {args.state_root}",
-                        }
-                    )
-                )
-                return 2
+        )
+        return 2
+    if not stat.S_ISDIR(root_info.st_mode):
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["invalid_state_root"],
+                    "error": f"--state-root is not a directory: {args.state_root}",
+                }
+            )
+        )
+        return 2
+    try:
+        resolved_root_info = os.lstat(state_root)
+    except OSError as exc:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["invalid_state_root"],
+                    "error": f"cannot verify resolved --state-root {state_root}: {exc}",
+                }
+            )
+        )
+        return 2
+    if (root_info.st_dev, root_info.st_ino) != (
+        resolved_root_info.st_dev,
+        resolved_root_info.st_ino,
+    ):
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["invalid_state_root"],
+                    "error": f"--state-root resolution mismatch: {args.state_root}",
+                }
+            )
+        )
+        return 2
+    if is_single_temp:
         raw_temp_arg = args.temp_path
         has_sep = os.sep in raw_temp_arg or (bool(os.altsep) and os.altsep in raw_temp_arg)
         if not has_sep:
             temp_path = state_root / raw_temp_arg
         else:
-            temp_path, temp_path_err = _canonicalize_leaf_path_strict(raw_temp_arg)
+            temp_path, temp_path_err = _canonicalize_leaf_path_strict(
+                raw_temp_arg,
+                allow_missing_parent=False,
+            )
             if temp_path_err is not None or temp_path is None:
                 print(
                     json.dumps(
@@ -1290,61 +1303,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         candidates = [(temp_path, state_root / target_name)]
     else:
-        try:
-            root_info = os.lstat(raw_state_root_for_lstat)
-        except OSError as exc:
-            print(
-                json.dumps(
-                    {
-                        "mode": "apply" if args.apply else "dry_run",
-                        "status": "error",
-                        "blocking_reasons": ["invalid_state_root"],
-                        "error": f"cannot stat --state-root {args.state_root}: {exc}",
-                    }
-                )
-            )
-            return 2
-        if not stat.S_ISDIR(root_info.st_mode):
-            print(
-                json.dumps(
-                    {
-                        "mode": "apply" if args.apply else "dry_run",
-                        "status": "error",
-                        "blocking_reasons": ["invalid_state_root"],
-                        "error": f"--state-root is not a directory: {args.state_root}",
-                    }
-                )
-            )
-            return 2
-        try:
-            resolved_root_info = os.lstat(state_root)
-        except OSError as exc:
-            print(
-                json.dumps(
-                    {
-                        "mode": "apply" if args.apply else "dry_run",
-                        "status": "error",
-                        "blocking_reasons": ["invalid_state_root"],
-                        "error": f"cannot verify resolved --state-root {state_root}: {exc}",
-                    }
-                )
-            )
-            return 2
-        if (root_info.st_dev, root_info.st_ino) != (
-            resolved_root_info.st_dev,
-            resolved_root_info.st_ino,
-        ):
-            print(
-                json.dumps(
-                    {
-                        "mode": "apply" if args.apply else "dry_run",
-                        "status": "error",
-                        "blocking_reasons": ["invalid_state_root"],
-                        "error": f"--state-root resolution mismatch: {args.state_root}",
-                    }
-                )
-            )
-            return 2
         candidates = _discover_outbox_temp_candidates(state_root)
 
     pending_receipt_candidates: List[tuple[Path, Path, Path, bool]] = []

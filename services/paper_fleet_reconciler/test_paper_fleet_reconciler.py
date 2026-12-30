@@ -11540,6 +11540,209 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertEqual(temp_a.read_bytes(), raw_temp_a)
             self.assertEqual(target_a.read_bytes(), raw_target_a)
 
+    def test_pr9532_r16_direct_service_symlink_traversal_and_receipt_discoverability(self) -> None:
+        from copy import deepcopy
+        from unittest.mock import patch
+        import paper_fleet_reconciler as pfr
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+
+        with tempfile.TemporaryDirectory() as base_d, tempfile.TemporaryDirectory() as other_d:
+            base = Path(base_d)
+            other_root = Path(other_d)
+            state = base / "state"
+            archive = base / "archive"
+            state.mkdir(parents=True, exist_ok=True)
+            archive.mkdir(parents=True, exist_ok=True)
+            old_state = base / "old_state"
+            os.symlink("missing/../state", str(old_state))
+            old_arch = base / "old_arch"
+            os.symlink("missing/../archive", str(old_arch))
+
+            bid_a = "retired-r16-a"
+            bid_c = "retired-r16-c"
+            target_a = state / f"{pfr._binding_state_filename(bid_a)}.lifecycle-outbox.json"
+            temp_a = state / f"{target_a.name}.11111111.tmp"
+            temp_b = state / f"{target_a.name}.22222222.tmp"
+            target_c = state / f"{pfr._binding_state_filename(bid_c)}.lifecycle-outbox.json"
+            temp_c = state / f"{target_c.name}.33333333.tmp"
+            ev1 = self._make_event_record(note="r16-1")
+            st1 = self._seed_outbox(target_a, [ev1])
+            ev2 = self._make_event_record(note="r16-2", prior=st1["pending"][0])
+            st2 = self._seed_outbox(temp_a, [ev1, ev2])
+            ev3 = self._make_event_record(note="r16-3", prior=st2["pending"][1])
+            self._seed_outbox(temp_b, [ev1, ev2, ev3])
+            evc = self._make_event_record(note="r16-c1")
+            self._seed_outbox(target_c, [evc])
+            self._seed_outbox(temp_c, [evc])
+            for tp in (temp_a, temp_b, temp_c):
+                os.utime(tp, ns=(old_ns, old_ns))
+            desired = {
+                "bindings": [],
+                "excluded": [
+                    _make_binding(bid_a, status="retired"),
+                    _make_binding(bid_c, status="retired"),
+                ],
+            }
+            fleet = {"workers": []}
+
+            # 1. Direct plan/apply reject broken symlink.. traversals and non-.json receipt.
+            plan_bad = pfr.plan_paper_outbox_temp_reconciliation(
+                f"{old_state}/{temp_a.name}",
+                target_a,
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertFalse(plan_bad["eligible_for_apply"])
+            self.assertIn("invalid_temp_path", plan_bad["blocking_reasons"])
+
+            for bad_kwargs, expected_reason in (
+                ({"temp_path": f"{old_state}/{temp_a.name}", "target_path": target_a, "receipt_path": archive / "a.json"}, "invalid_temp_path"),
+                ({"temp_path": temp_a, "target_path": f"{old_state}/{target_a.name}", "receipt_path": archive / "a.json"}, "invalid_target_path"),
+                ({"temp_path": temp_a, "target_path": target_a, "receipt_path": f"{old_arch}/a.json"}, "invalid_receipt_path"),
+                ({"temp_path": temp_a, "target_path": target_a, "receipt_path": archive / "new_sub" / ".." / "other" / "a.json"}, "invalid_receipt_path"),
+                ({"temp_path": temp_a, "target_path": target_a, "receipt_path": archive / "receipt.audit"}, "invalid_receipt_filename"),
+                ({"temp_path": temp_a, "target_path": target_a, "receipt_path": state / "new_sub" / "a.json"}, "receipt_path_inside_state_root"),
+            ):
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    bad_kwargs["temp_path"],
+                    bad_kwargs["target_path"],
+                    receipt_path=bad_kwargs["receipt_path"],
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+                self.assertEqual(res["status"], "blocked", expected_reason)
+                self.assertIn(expected_reason, res["blocking_reasons"], bad_kwargs)
+                self.assertTrue(temp_a.exists())
+                self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 1)
+                self.assertEqual(list(archive.iterdir()), [])
+
+            # 2. Interrupt unlink(A) leaving archive/receipt.json; archive_excluded_paths cannot hide it.
+            pending_rp = archive / "receipt.json"
+            with patch.object(pfr.os, "unlink", side_effect=OSError("simulated crash")):
+                res_int = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_a,
+                    target_a,
+                    receipt_path=pending_rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_int["status"], "blocked")
+            self.assertTrue(pending_rp.exists())
+            res_b_excl = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_b,
+                target_a,
+                receipt_path=archive / "b.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+                archive_excluded_paths={pending_rp},
+            )
+            self.assertEqual(res_b_excl["status"], "blocked")
+            self.assertIn("deferred_pending_target_receipt", res_b_excl["blocking_reasons"])
+            self.assertTrue(temp_b.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 2)
+
+            # 3. Malformed /. receipt and contradictory target_path block B while allowing C and exact resume of A.
+            bad_dot_rp = archive / "bad-dot.json"
+            bad_dot_rp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": pfr.OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                        "temp_path": f"{temp_a}/.",
+                        "target_path": f"{target_a}/.",
+                        "unlink_status": "pending_unlink",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_b_dot = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_b,
+                target_a,
+                receipt_path=archive / "b-dot.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_b_dot["status"], "blocked")
+            self.assertIn("deferred_pending_target_receipt", res_b_dot["blocking_reasons"])
+
+            # Genuine new receipt subdir works for unrelated target C.
+            new_c_rp = archive / "new_sub" / "c.json"
+            res_c = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_c,
+                target_c,
+                receipt_path=new_c_rp,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_c["status"], "reconciled")
+            self.assertTrue(new_c_rp.is_file())
+            self.assertFalse(temp_c.exists())
+            bad_dot_rp.unlink()
+
+            # Contradictory receipt pointing temp_a -> foreign target still blocks B.
+            bad_conf = archive / "contradictory.json"
+            bad_conf.write_text(
+                json.dumps(
+                    {
+                        "schema_version": pfr.OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                        "temp_path": str(temp_a),
+                        "target_path": str(other_root / "foreign.lifecycle-outbox.json"),
+                        "unlink_status": "pending_unlink",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_b_conf = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_b,
+                target_a,
+                receipt_path=archive / "b-conf.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_b_conf["status"], "blocked")
+            self.assertIn("deferred_pending_target_receipt", res_b_conf["blocking_reasons"])
+            bad_conf.unlink()
+
+            # Exact resume of A succeeds, then B succeeds (2 -> 3 events).
+            res_a = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_a,
+                target_a,
+                receipt_path=pending_rp,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_a["status"], "reconciled")
+            self.assertFalse(temp_a.exists())
+
+            res_b = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_b,
+                target_a,
+                receipt_path=archive / "b-ok.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_b["status"], "reconciled")
+            self.assertFalse(temp_b.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 3)
+
 
 if __name__ == "__main__":
     import sys

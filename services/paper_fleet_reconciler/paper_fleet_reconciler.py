@@ -3557,7 +3557,75 @@ def _raw_dir_has_final_dot_component(raw_path: Any) -> bool:
     return len(raw_parts) > 1 and raw_parts[-1] == "."
 
 
-def _resolve_dir_path_filesystem_order(raw_path: Union[str, Path]) -> tuple[Optional[Path], Optional[str]]:
+_MAX_DIR_SYMLINK_EXPANSIONS = 40
+
+
+def _step_existing_dir_component(
+    cur: Path,
+    part: str,
+    remaining_symlinks: List[int],
+) -> tuple[Optional[Path], str, Optional[str]]:
+    if part in ("", "."):
+        return (cur, "ok", None)
+    if part == "..":
+        nxt = cur.parent
+        try:
+            st = os.stat(nxt)
+        except OSError as exc:
+            return (None, "error", f"cannot stat parent directory {nxt!r}: {exc}")
+        if not stat.S_ISDIR(st.st_mode):
+            return (None, "error", f"parent path is not a directory: {nxt!r}")
+        return (nxt, "ok", None)
+    cand = cur / part
+    try:
+        lst = os.lstat(cand)
+    except FileNotFoundError as exc:
+        return (None, "missing", f"directory component does not exist: {cand!r}: {exc}")
+    except OSError as exc:
+        return (None, "error", f"cannot lstat directory component {cand!r}: {exc}")
+    if stat.S_ISLNK(lst.st_mode):
+        remaining_symlinks[0] -= 1
+        if remaining_symlinks[0] < 0:
+            return (None, "error", f"too many levels of symbolic links resolving {cand!r}")
+        try:
+            link_target = os.readlink(cand)
+        except OSError as exc:
+            return (None, "error", f"cannot read symlink {cand!r}: {exc}")
+        if not link_target or "\x00" in link_target:
+            return (None, "error", f"invalid symlink target at {cand!r}: {link_target!r}")
+        norm_target = link_target.replace(os.altsep, os.sep) if os.altsep else link_target
+        sub_cur = Path(os.sep) if norm_target.startswith(os.sep) else cur
+        for sub_part in norm_target.split(os.sep):
+            if sub_part in ("", "."):
+                continue
+            sub_cur, sub_status, sub_err = _step_existing_dir_component(
+                sub_cur,
+                sub_part,
+                remaining_symlinks,
+            )
+            if sub_status != "ok" or sub_cur is None:
+                return (
+                    None,
+                    "error",
+                    f"broken symlink expansion for {cand!r} -> {link_target!r}: {sub_err}",
+                )
+        try:
+            target_st = os.stat(sub_cur)
+        except OSError as exc:
+            return (None, "error", f"cannot stat symlink target {sub_cur!r}: {exc}")
+        if not stat.S_ISDIR(target_st.st_mode):
+            return (None, "error", f"symlink target is not a directory: {sub_cur!r}")
+        return (sub_cur, "ok", None)
+    if stat.S_ISDIR(lst.st_mode):
+        return (cand, "ok", None)
+    return (None, "error", f"path component is not a directory: {cand}")
+
+
+def _resolve_dir_path_filesystem_order(
+    raw_path: Union[str, Path],
+    *,
+    allow_missing_tail: bool = False,
+) -> tuple[Optional[Path], Optional[str]]:
     try:
         raw_str = os.fspath(raw_path)
     except TypeError as exc:
@@ -3565,40 +3633,105 @@ def _resolve_dir_path_filesystem_order(raw_path: Union[str, Path]) -> tuple[Opti
     if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
         return (None, f"directory path must be non-empty without NUL bytes: {raw_str!r}")
     s = raw_str.replace(os.altsep, os.sep) if os.altsep else raw_str
-    raw_parts = s.split(os.sep)
-    last_dotdot = max((i for i, part in enumerate(raw_parts) if part == ".."), default=-1)
-    if last_dotdot >= 0:
-        prefix_parts = raw_parts[: last_dotdot + 1]
-        if s.startswith(os.sep):
-            prefix_str = os.sep + os.sep.join(p for p in prefix_parts if p != "")
-        else:
-            prefix_str = os.sep.join(prefix_parts)
+    is_abs = s.startswith(os.sep)
+    if is_abs:
+        cur = Path(os.sep)
+    else:
         try:
-            kernel_st = os.stat(prefix_str)
-            if not stat.S_ISDIR(kernel_st.st_mode):
-                return (None, f"path traversal prefix is not a directory: {prefix_str!r}")
-            resolved_prefix = os.path.realpath(prefix_str, strict=True)
-            resolved_st = os.stat(resolved_prefix)
-            if (
-                not stat.S_ISDIR(resolved_st.st_mode)
-                or (kernel_st.st_dev, kernel_st.st_ino) != (resolved_st.st_dev, resolved_st.st_ino)
-            ):
-                return (None, f"path traversal prefix resolution mismatch: {prefix_str!r}")
+            cwd = os.getcwd()
+            cwd_st = os.stat(cwd)
+            real_cwd = os.path.realpath(cwd, strict=True)
+            real_cwd_st = os.stat(real_cwd)
         except OSError as exc:
-            return (None, f"cannot resolve directory traversal {raw_str!r}: {exc}")
-        suffix_parts = [p for p in raw_parts[last_dotdot + 1 :] if p not in ("", ".")]
-        candidate = os.path.join(resolved_prefix, *suffix_parts) if suffix_parts else resolved_prefix
-        try:
-            return (Path(os.path.realpath(candidate, strict=False)), None)
-        except OSError as exc:
-            return (None, f"cannot resolve directory path {raw_str!r}: {exc}")
+            return (None, f"cannot resolve current working directory: {exc}")
+        if (
+            not stat.S_ISDIR(cwd_st.st_mode)
+            or not stat.S_ISDIR(real_cwd_st.st_mode)
+            or (cwd_st.st_dev, cwd_st.st_ino) != (real_cwd_st.st_dev, real_cwd_st.st_ino)
+        ):
+            return (None, f"current working directory resolution mismatch: {cwd!r}")
+        cur = Path(real_cwd)
+
+    raw_tokens = [p for p in s.split(os.sep) if p != ""]
+    raw_consumed: List[str] = []
+    missing_tail: List[str] = []
+    remaining_symlinks = [_MAX_DIR_SYMLINK_EXPANSIONS]
+
+    for idx, part in enumerate(raw_tokens):
+        nxt, status, err = _step_existing_dir_component(cur, part, remaining_symlinks)
+        if status == "ok" and nxt is not None:
+            cur = nxt
+            raw_consumed.append(part)
+            continue
+        if status == "error":
+            return (None, err or f"cannot resolve directory path {raw_str!r}")
+        if not allow_missing_tail:
+            return (None, err or f"directory path does not exist: {raw_str!r}")
+        tail = raw_tokens[idx:]
+        if any(tp in ("", ".", "..") for tp in tail):
+            return (
+                None,
+                f"cannot resolve traversal past missing directory in {raw_str!r}",
+            )
+        missing_tail = tail
+        break
+
+    if is_abs:
+        existing_raw_prefix = (os.sep + os.sep.join(raw_consumed)) if raw_consumed else os.sep
+    else:
+        existing_raw_prefix = os.sep.join(raw_consumed) if raw_consumed else "."
+
     try:
-        return (Path(os.path.realpath(raw_str, strict=False)), None)
+        kernel_st = os.stat(existing_raw_prefix)
+        resolved_st = os.stat(cur)
+        strict_real = os.path.realpath(existing_raw_prefix, strict=True)
+        strict_real_st = os.stat(strict_real)
     except OSError as exc:
-        return (None, f"cannot resolve directory path {raw_str!r}: {exc}")
+        return (None, f"cannot verify directory identity for {existing_raw_prefix!r}: {exc}")
+
+    if (
+        not stat.S_ISDIR(kernel_st.st_mode)
+        or not stat.S_ISDIR(resolved_st.st_mode)
+        or not stat.S_ISDIR(strict_real_st.st_mode)
+        or (kernel_st.st_dev, kernel_st.st_ino) != (resolved_st.st_dev, resolved_st.st_ino)
+        or (kernel_st.st_dev, kernel_st.st_ino) != (strict_real_st.st_dev, strict_real_st.st_ino)
+    ):
+        return (None, f"directory resolution identity mismatch: {existing_raw_prefix!r}")
+
+    resolved_existing = Path(strict_real)
+    if missing_tail:
+        first_new = missing_tail[0]
+        raw_first_new = os.path.join(existing_raw_prefix, first_new)
+        resolved_first_new = resolved_existing / first_new
+        try:
+            os.lstat(resolved_first_new)
+            return (
+                None,
+                f"missing directory component unexpectedly exists at {resolved_first_new!r}",
+            )
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return (None, f"cannot verify absence of {resolved_first_new!r}: {exc}")
+        try:
+            os.lstat(raw_first_new)
+            return (
+                None,
+                f"missing directory component unexpectedly exists at {raw_first_new!r}",
+            )
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return (None, f"cannot verify absence of {raw_first_new!r}: {exc}")
+        return (resolved_existing.joinpath(*missing_tail), None)
+    return (resolved_existing, None)
 
 
-def _canonicalize_leaf_path_strict(raw_path: Union[str, Path]) -> tuple[Optional[Path], Optional[str]]:
+def _canonicalize_leaf_path_strict(
+    raw_path: Union[str, Path],
+    *,
+    allow_missing_parent: bool = False,
+) -> tuple[Optional[Path], Optional[str]]:
     try:
         raw_str = os.fspath(raw_path)
     except TypeError as exc:
@@ -3616,37 +3749,60 @@ def _canonicalize_leaf_path_strict(raw_path: Union[str, Path]) -> tuple[Optional
             cwd = os.getcwd()
         except OSError as exc:
             return (None, f"cannot determine current working directory: {exc}")
-        resolved_parent, err = _resolve_dir_path_filesystem_order(cwd)
+        resolved_parent, err = _resolve_dir_path_filesystem_order(
+            cwd,
+            allow_missing_tail=False,
+        )
     else:
         raw_parent = s[:idx] if idx > 0 else os.sep
         leaf = s[idx + 1 :]
-        resolved_parent, err = _resolve_dir_path_filesystem_order(raw_parent)
+        resolved_parent, err = _resolve_dir_path_filesystem_order(
+            raw_parent,
+            allow_missing_tail=allow_missing_parent,
+        )
     if err is not None or resolved_parent is None:
         return (None, err or f"cannot resolve parent directory for {raw_str!r}")
     return (resolved_parent / leaf, None)
 
 
 def _is_path_within(path: Union[str, Path], parent: Union[str, Path]) -> bool:
-    resolved_parent, parent_err = _resolve_dir_path_filesystem_order(parent)
+    resolved_parent, parent_err = _resolve_dir_path_filesystem_order(
+        parent,
+        allow_missing_tail=False,
+    )
     if parent_err is not None or resolved_parent is None:
         return True
     parent_str = os.path.normpath(str(resolved_parent))
-    try:
-        real_path = os.path.normpath(os.path.realpath(os.fspath(path), strict=False))
-        if os.path.commonpath([real_path, parent_str]) == parent_str:
-            return True
-    except (OSError, ValueError, TypeError):
-        return True
-    canon_path, path_err = _canonicalize_leaf_path_strict(path)
+    canon_path, path_err = _canonicalize_leaf_path_strict(
+        path,
+        allow_missing_parent=True,
+    )
     if path_err is not None or canon_path is None:
-        canon_path, path_err = _resolve_dir_path_filesystem_order(path)
+        canon_path, path_err = _resolve_dir_path_filesystem_order(
+            path,
+            allow_missing_tail=True,
+        )
     if path_err is not None or canon_path is None:
         return True
     try:
         canon_str = os.path.normpath(str(canon_path))
-        return os.path.commonpath([canon_str, parent_str]) == parent_str
+        if os.path.commonpath([canon_str, parent_str]) == parent_str:
+            return True
     except ValueError:
         return True
+    try:
+        lst = os.lstat(canon_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            real_path = os.path.normpath(os.path.realpath(os.fspath(canon_path), strict=False))
+            return os.path.commonpath([real_path, parent_str]) == parent_str
+        except (OSError, ValueError, TypeError):
+            return True
+    return False
 
 
 def _canonicalize_leaf_path(path: Union[str, Path]) -> Path:
@@ -7088,17 +7244,148 @@ def _is_accepted_receipt_filename(name: str) -> bool:
     return name.endswith(".json") and name != ".json"
 
 
-def _path_parent_matches_root(path: Union[str, Path], state_root: Path, resolved_state_root: Path) -> bool:
-    raw_str = os.fspath(path)
-    if not isinstance(raw_str, str) or not Path(raw_str).is_absolute():
-        return False
-    canon_path, err = _canonicalize_leaf_path_strict(raw_str)
+def _classify_receipt_path_root(
+    raw_path: Any,
+    state_root: Path,
+    resolved_state_root: Path,
+    state_root_dev_ino: tuple[int, int],
+) -> tuple[str, Optional[Path], Optional[str]]:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return ("missing", None, "path is missing or empty")
+    if "\x00" in raw_path:
+        return ("unresolvable", None, f"path contains NUL byte: {raw_path!r}")
+    if not Path(raw_path).is_absolute():
+        return ("relative", None, f"path is relative: {raw_path!r}")
+    canon_path, err = _canonicalize_leaf_path_strict(raw_path, allow_missing_parent=False)
     if err is not None or canon_path is None:
+        return ("unresolvable", None, err or f"cannot resolve path: {raw_path!r}")
+    if canon_path.parent in (state_root, resolved_state_root):
+        return ("in_root", canon_path, None)
+    try:
+        parent_st = os.stat(canon_path.parent)
+    except OSError as exc:
+        return ("unresolvable", None, f"cannot stat parent directory {canon_path.parent!r}: {exc}")
+    if not stat.S_ISDIR(parent_st.st_mode):
+        return ("unresolvable", None, f"parent path is not a directory: {canon_path.parent!r}")
+    if (parent_st.st_dev, parent_st.st_ino) == state_root_dev_ino:
+        return ("in_root", canon_path, None)
+    return ("verified_foreign", canon_path, None)
+
+
+def _path_parent_matches_root(path: Union[str, Path], state_root: Path, resolved_state_root: Path) -> bool:
+    try:
+        raw_str = os.fspath(path)
+    except TypeError:
         return False
-    return (
-        canon_path.parent == state_root
-        or canon_path.parent == resolved_state_root
+    try:
+        sr_st = os.stat(resolved_state_root)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(sr_st.st_mode):
+        return False
+    cls, _canon, _err = _classify_receipt_path_root(
+        raw_str,
+        state_root,
+        resolved_state_root,
+        (sr_st.st_dev, sr_st.st_ino),
     )
+    return cls == "in_root"
+
+
+def _extract_leaf_for_attribution(raw_path: Any) -> Optional[str]:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        return None
+    s = raw_path.replace(os.altsep, os.sep) if os.altsep else raw_path
+    parts = s.split(os.sep)
+    while parts and parts[-1] in ("", "."):
+        parts.pop()
+    if not parts:
+        return None
+    leaf = parts[-1]
+    if leaf in ("", ".", ".."):
+        return None
+    return leaf
+
+
+def _collect_plausible_affected_keys(
+    payload: Mapping[str, Any],
+    entry_name: str,
+    resolved_state_root: Path,
+    *,
+    temp_cls: str,
+    temp_canon: Optional[Path],
+    raw_temp_path: Any,
+    target_cls: str,
+    target_canon: Optional[Path],
+    raw_target_path: Any,
+) -> tuple[Set[Path], Set[Path], bool]:
+    plausible_temps: Set[Path] = set()
+    plausible_targets: Set[Path] = set()
+
+    temp_leaf = temp_canon.name if temp_canon is not None else _extract_leaf_for_attribution(raw_temp_path)
+    if temp_leaf is not None:
+        if temp_cls in ("in_root", "relative", "unresolvable"):
+            plausible_temps.add(resolved_state_root / temp_leaf)
+        if temp_cls == "in_root" and temp_canon is not None:
+            plausible_temps.add(temp_canon)
+        inferred_from_temp = extract_stale_temp_target(temp_leaf, _RETIRED_BINDING_STORE_RE)
+        if inferred_from_temp and inferred_from_temp.endswith(".lifecycle-outbox.json"):
+            plausible_targets.add(resolved_state_root / inferred_from_temp)
+
+    target_leaf = (
+        target_canon.name if target_canon is not None else _extract_leaf_for_attribution(raw_target_path)
+    )
+    if target_leaf is not None and target_leaf.endswith(".lifecycle-outbox.json"):
+        plausible_targets.add(resolved_state_root / target_leaf)
+        if target_cls == "in_root" and target_canon is not None:
+            plausible_targets.add(target_canon)
+
+    bp = payload.get("binding_protection")
+    if isinstance(bp, Mapping):
+        bp_bid = bp.get("binding_id")
+        if (
+            isinstance(bp_bid, str)
+            and bp_bid.strip()
+            and bp_bid == bp_bid.strip()
+            and os.sep not in bp_bid
+            and not (os.altsep and os.altsep in bp_bid)
+        ):
+            plausible_targets.add(
+                resolved_state_root / f"{_binding_state_filename(bp_bid)}.lifecycle-outbox.json"
+            )
+        bp_sf = bp.get("state_filename")
+        if (
+            isinstance(bp_sf, str)
+            and bp_sf.strip()
+            and bp_sf == bp_sf.strip()
+            and bp_sf not in (".", "..")
+            and os.sep not in bp_sf
+            and not (os.altsep and os.altsep in bp_sf)
+        ):
+            plausible_targets.add(resolved_state_root / f"{bp_sf}.lifecycle-outbox.json")
+
+    if entry_name.endswith(".receipt.json"):
+        stem = entry_name[: -len(".receipt.json")]
+        dot_idx = stem.rfind(".")
+        if (
+            dot_idx > 0
+            and len(stem) - dot_idx - 1 == 12
+            and all(ch in "0123456789abcdef" for ch in stem[dot_idx + 1 :])
+        ):
+            stem = stem[:dot_idx]
+        extracted_from_name = extract_stale_temp_target(stem, _RETIRED_BINDING_STORE_RE)
+        if extracted_from_name and extracted_from_name.endswith(".lifecycle-outbox.json"):
+            plausible_targets.add(resolved_state_root / extracted_from_name)
+
+    plausible_outbox_targets = {
+        p for p in plausible_targets if p.name.endswith(".lifecycle-outbox.json")
+    }
+    needs_block_all = (
+        (not plausible_outbox_targets)
+        or (temp_cls == "unresolvable" and _extract_leaf_for_attribution(raw_temp_path) is None)
+        or (target_cls == "unresolvable" and _extract_leaf_for_attribution(raw_target_path) is None)
+    )
+    return (plausible_temps, plausible_targets, needs_block_all)
 
 
 def _deterministic_receipt_path(receipt_dir: Path, temp_path: Union[str, Path]) -> Path:
@@ -7169,7 +7456,10 @@ def _discover_pending_receipt_candidates(
         )
         return _result()
 
-    resolved_state_root, state_root_err = _resolve_dir_path_filesystem_order(state_root)
+    resolved_state_root, state_root_err = _resolve_dir_path_filesystem_order(
+        state_root,
+        allow_missing_tail=False,
+    )
     if state_root_err is not None or resolved_state_root is None:
         msg = state_root_err or f"invalid state_root path: {state_root!r}"
         _record_block_all("invalid_state_root", msg)
@@ -7184,6 +7474,37 @@ def _discover_pending_receipt_candidates(
             }
         )
         return _result()
+    try:
+        state_root_st = os.stat(resolved_state_root)
+    except OSError as exc:
+        msg = f"cannot stat resolved state_root {resolved_state_root!r}: {exc}"
+        _record_block_all("invalid_state_root", msg)
+        unresolved_results.append(
+            {
+                "status": "blocked",
+                "action": "blocked",
+                "eligible_for_apply": False,
+                "receipt_path": str(receipt_dir),
+                "blocking_reasons": ["invalid_state_root"],
+                "details": {"invalid_state_root": msg},
+            }
+        )
+        return _result()
+    if not stat.S_ISDIR(state_root_st.st_mode):
+        msg = f"resolved state_root is not a directory: {resolved_state_root!r}"
+        _record_block_all("invalid_state_root", msg)
+        unresolved_results.append(
+            {
+                "status": "blocked",
+                "action": "blocked",
+                "eligible_for_apply": False,
+                "receipt_path": str(receipt_dir),
+                "blocking_reasons": ["invalid_state_root"],
+                "details": {"invalid_state_root": msg},
+            }
+        )
+        return _result()
+    state_root_dev_ino = (state_root_st.st_dev, state_root_st.st_ino)
 
     if _raw_dir_has_final_dot_component(os.fspath(receipt_dir)):
         msg = f"--receipt-dir must not end with a dot component: {receipt_dir!r}"
@@ -7200,7 +7521,10 @@ def _discover_pending_receipt_candidates(
         )
         return _result()
 
-    resolved_receipt_dir, receipt_dir_err = _resolve_dir_path_filesystem_order(receipt_dir)
+    resolved_receipt_dir, receipt_dir_err = _resolve_dir_path_filesystem_order(
+        receipt_dir,
+        allow_missing_tail=True,
+    )
     if receipt_dir_err is not None or resolved_receipt_dir is None:
         msg = receipt_dir_err or f"--receipt-dir is invalid: {receipt_dir!r}"
         _record_block_all("receipt_dir_invalid", msg)
@@ -7296,7 +7620,10 @@ def _discover_pending_receipt_candidates(
             discovered_resolved.add(cp)
     explicit_resolved: Optional[Path] = None
     if explicit_receipt_path is not None:
-        cp, c_err = _canonicalize_leaf_path_strict(explicit_receipt_path)
+        cp, c_err = _canonicalize_leaf_path_strict(
+            explicit_receipt_path,
+            allow_missing_parent=True,
+        )
         if c_err is not None or cp is None:
             msg = c_err or f"invalid explicit receipt_path: {explicit_receipt_path!r}"
             _record_block_all("receipt_path_conflict", msg)
@@ -7308,6 +7635,20 @@ def _discover_pending_receipt_candidates(
                     "receipt_path": str(explicit_receipt_path),
                     "blocking_reasons": ["receipt_path_conflict"],
                     "details": {"receipt_path_conflict": msg},
+                }
+            )
+            return _result()
+        if not _is_accepted_receipt_filename(cp.name):
+            msg = f"receipt_path must use a discoverable receipt filename ending in .json: {explicit_receipt_path!r}"
+            _record_block_all("invalid_receipt_filename", msg)
+            unresolved_results.append(
+                {
+                    "status": "blocked",
+                    "action": "blocked",
+                    "eligible_for_apply": False,
+                    "receipt_path": str(explicit_receipt_path),
+                    "blocking_reasons": ["invalid_receipt_filename"],
+                    "details": {"invalid_receipt_filename": msg},
                 }
             )
             return _result()
@@ -7345,12 +7686,16 @@ def _discover_pending_receipt_candidates(
         if explicit_resolved is not None and receipt_resolved == explicit_resolved:
             explicit_receipt_info = _inspect_receipt(receipt_path)
             continue
-        if receipt_resolved in excluded:
-            continue
 
+        has_receipt_filename = (
+            entry.name.endswith(".receipt.json") or ".lifecycle-outbox.json." in entry.name
+        )
+        is_excluded_input = receipt_resolved in excluded
         inspected = _inspect_receipt(receipt_path)
         payload = inspected.get("payload")
         if inspected.get("status") != "ok" or not isinstance(payload, Mapping):
+            if is_excluded_input and not has_receipt_filename:
+                continue
             msg = inspected.get("error") or f"invalid receipt file at {receipt_path}"
             _record_block_all(
                 "unresolved_pending_receipt",
@@ -7370,30 +7715,22 @@ def _discover_pending_receipt_candidates(
 
         raw_temp_path = payload.get("temp_path")
         raw_target_path = payload.get("target_path")
-        has_temp_str = isinstance(raw_temp_path, str) and bool(raw_temp_path.strip())
-        has_target_str = isinstance(raw_target_path, str) and bool(raw_target_path.strip())
-        cand_temp = Path(raw_temp_path) if has_temp_str else None
-        cand_target = Path(raw_target_path) if has_target_str else None
-        temp_is_abs = cand_temp is not None and cand_temp.is_absolute()
-        target_is_abs = cand_target is not None and cand_target.is_absolute()
-        temp_in_root = temp_is_abs and _path_parent_matches_root(
-            raw_temp_path, state_root, resolved_state_root
+        temp_cls, temp_canon, temp_cls_err = _classify_receipt_path_root(
+            raw_temp_path,
+            state_root,
+            resolved_state_root,
+            state_root_dev_ino,
         )
-        target_in_root = target_is_abs and _path_parent_matches_root(
-            raw_target_path, state_root, resolved_state_root
+        target_cls, target_canon, target_cls_err = _classify_receipt_path_root(
+            raw_target_path,
+            state_root,
+            resolved_state_root,
+            state_root_dev_ino,
         )
-        inferred_target: Optional[Path] = None
-        if temp_in_root and cand_temp is not None and not target_in_root:
-            canon_t_inf, c_inf_err = _canonicalize_leaf_path_strict(raw_temp_path)
-            if c_inf_err is None and canon_t_inf is not None:
-                inferred_name = extract_stale_temp_target(canon_t_inf.name, _RETIRED_BINDING_STORE_RE)
-                if inferred_name and inferred_name.endswith(".lifecycle-outbox.json"):
-                    inferred_target = canon_t_inf.parent / inferred_name
+        temp_in_root = temp_cls == "in_root"
+        target_in_root = target_cls == "in_root"
 
         has_receipt_schema = payload.get("schema_version") == OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA
-        has_receipt_filename = (
-            entry.name.endswith(".receipt.json") or ".lifecycle-outbox.json." in entry.name
-        )
         has_receipt_keys = bool(set(payload.keys()) & _RECEIPT_SIGNATURE_KEYS)
         is_receipt_like = (
             has_receipt_schema
@@ -7405,182 +7742,105 @@ def _discover_pending_receipt_candidates(
         if not is_receipt_like:
             continue
 
-        unambiguously_foreign = (
-            has_temp_str
-            and has_target_str
-            and temp_is_abs
-            and target_is_abs
-            and not temp_in_root
-            and not target_in_root
-        )
-        if unambiguously_foreign:
-            continue
-
-        if (has_temp_str and not temp_is_abs) or (has_target_str and not target_is_abs):
-            msg = (
-                f"ambiguous relative-path receipt {receipt_path} "
-                f"(temp_path={raw_temp_path!r}, target_path={raw_target_path!r}) "
-                "cannot be safely attributed across working directories"
+        def _record_unresolved(msg: str, *, include_raw_paths: bool = False) -> None:
+            plausible_temps, plausible_targets, needs_block_all = _collect_plausible_affected_keys(
+                payload,
+                entry.name,
+                resolved_state_root,
+                temp_cls=temp_cls,
+                temp_canon=temp_canon,
+                raw_temp_path=raw_temp_path,
+                target_cls=target_cls,
+                target_canon=target_canon,
+                raw_target_path=raw_target_path,
             )
-            inferred_from_temp = (
-                extract_stale_temp_target(cand_temp.name, _RETIRED_BINDING_STORE_RE)
-                if cand_temp is not None and cand_temp.name
-                else None
-            )
-            if inferred_from_temp and not inferred_from_temp.endswith(".lifecycle-outbox.json"):
-                inferred_from_temp = None
-            target_name_from_field = (
-                cand_target.name
-                if cand_target is not None and cand_target.name.endswith(".lifecycle-outbox.json")
-                else None
-            )
-            eff_target_name: Optional[str] = None
-            if inferred_from_temp and target_name_from_field:
-                if inferred_from_temp == target_name_from_field:
-                    eff_target_name = target_name_from_field
-                else:
-                    unresolved_target_keys.setdefault(resolved_state_root / inferred_from_temp, msg)
-                    unresolved_target_keys.setdefault(resolved_state_root / target_name_from_field, msg)
-                    _record_block_all("unresolved_pending_receipt", msg)
-            else:
-                eff_target_name = target_name_from_field or inferred_from_temp
-                if eff_target_name is None:
-                    _record_block_all("unresolved_pending_receipt", msg)
-            if eff_target_name is not None:
-                unresolved_target_keys.setdefault(resolved_state_root / eff_target_name, msg)
-                if cand_temp is not None and cand_temp.name not in ("", ".", ".."):
-                    unresolved_temp_keys.setdefault(resolved_state_root / cand_temp.name, msg)
-            diag_rel: Dict[str, Any] = {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_path),
-                "unlink_status": payload.get("unlink_status"),
-                "blocking_reasons": ["unresolved_pending_receipt"],
-                "details": {"unresolved_pending_receipt": msg},
-            }
-            if has_temp_str:
-                diag_rel["temp_path"] = raw_temp_path
-            if eff_target_name is not None:
-                diag_rel["target_path"] = str(resolved_state_root / eff_target_name)
-            elif has_target_str:
-                diag_rel["target_path"] = raw_target_path
-            unresolved_results.append(diag_rel)
-            continue
-
-        if not has_receipt_schema:
-            msg = (
-                f"malformed receipt {receipt_path} with unexpected or missing "
-                f"schema_version {payload.get('schema_version')!r}"
-            )
-            eff_target = cand_target if target_in_root else inferred_target
-            temp_key = (
-                _canonicalize_leaf_path_strict(raw_temp_path)[0]
-                if temp_in_root and has_temp_str
-                else None
-            )
-            target_key = (
-                _canonicalize_leaf_path_strict(eff_target)[0]
-                if eff_target is not None
-                else None
-            )
-            if temp_key is not None:
-                unresolved_temp_keys.setdefault(temp_key, msg)
-            if target_key is not None:
-                unresolved_target_keys.setdefault(target_key, msg)
-            else:
-                _record_block_all(
-                    "unresolved_pending_receipt",
-                    f"unattributable receipt {receipt_path}: {msg}",
-                )
+            for pt in plausible_temps:
+                unresolved_temp_keys.setdefault(pt, msg)
+            for ptgt in plausible_targets:
+                unresolved_target_keys.setdefault(ptgt, msg)
+            if needs_block_all:
+                _record_block_all("unresolved_pending_receipt", msg)
             diag: Dict[str, Any] = {
                 "status": "blocked",
                 "action": "blocked",
                 "eligible_for_apply": False,
                 "receipt_path": str(receipt_path),
-                "blocking_reasons": ["unresolved_pending_receipt"],
-                "details": {"unresolved_pending_receipt": msg},
-            }
-            if temp_in_root and cand_temp is not None:
-                diag["temp_path"] = str(cand_temp)
-            if eff_target is not None:
-                diag["target_path"] = str(eff_target)
-            unresolved_results.append(diag)
-            continue
-
-        if not (has_temp_str and has_target_str) or not (temp_in_root or target_in_root):
-            msg = f"receipt {receipt_path} missing valid string temp_path/target_path for state root {state_root}"
-            eff_target = cand_target if target_in_root else inferred_target
-            temp_key = (
-                _canonicalize_leaf_path_strict(raw_temp_path)[0]
-                if temp_in_root and has_temp_str
-                else None
-            )
-            target_key = (
-                _canonicalize_leaf_path_strict(eff_target)[0]
-                if eff_target is not None
-                else None
-            )
-            if temp_key is not None:
-                unresolved_temp_keys.setdefault(temp_key, msg)
-            if target_key is not None:
-                unresolved_target_keys.setdefault(target_key, msg)
-            else:
-                _record_block_all(
-                    "unresolved_pending_receipt",
-                    f"unattributable pending receipt {receipt_path}: {msg}",
-                )
-            diag = {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "receipt_path": str(receipt_path),
                 "unlink_status": payload.get("unlink_status"),
                 "blocking_reasons": ["unresolved_pending_receipt"],
                 "details": {"unresolved_pending_receipt": msg},
             }
-            if temp_in_root and cand_temp is not None:
-                diag["temp_path"] = str(cand_temp)
-            if eff_target is not None:
-                diag["target_path"] = str(eff_target)
+            if include_raw_paths or temp_cls in ("in_root", "relative", "unresolvable"):
+                if isinstance(raw_temp_path, str) and raw_temp_path.strip():
+                    diag["temp_path"] = str(temp_canon) if temp_canon is not None else raw_temp_path
+            if include_raw_paths or target_cls in ("in_root", "relative", "unresolvable"):
+                if isinstance(raw_target_path, str) and raw_target_path.strip():
+                    diag["target_path"] = (
+                        str(target_canon) if target_canon is not None else raw_target_path
+                    )
             unresolved_results.append(diag)
+
+        unambiguously_foreign = (
+            temp_cls == "verified_foreign"
+            and target_cls == "verified_foreign"
+            and temp_canon is not None
+            and target_canon is not None
+            and temp_canon.parent == target_canon.parent
+        )
+        if unambiguously_foreign:
             continue
 
-        assert cand_temp is not None and cand_target is not None
-        temp_key, temp_key_err = _canonicalize_leaf_path_strict(raw_temp_path)
-        target_key, target_key_err = _canonicalize_leaf_path_strict(raw_target_path)
-        if temp_key_err is not None or temp_key is None or target_key_err is not None or target_key is None:
-            msg = (
-                f"malformed receipt {receipt_path} with non-canonical temp_path/target_path: "
-                f"{temp_key_err or target_key_err}"
-            )
-            eff_target_key = target_key if target_key is not None else (
-                _canonicalize_leaf_path_strict(inferred_target)[0] if inferred_target is not None else None
-            )
-            if temp_key is not None and temp_in_root:
-                unresolved_temp_keys.setdefault(temp_key, msg)
-            if eff_target_key is not None and (target_in_root or inferred_target is not None):
-                unresolved_target_keys.setdefault(eff_target_key, msg)
-            else:
-                _record_block_all("unresolved_pending_receipt", msg)
-            unresolved_results.append(
-                {
-                    "status": "blocked",
-                    "action": "blocked",
-                    "eligible_for_apply": False,
-                    "temp_path": str(raw_temp_path),
-                    "target_path": str(raw_target_path),
-                    "receipt_path": str(receipt_path),
-                    "unlink_status": payload.get("unlink_status"),
-                    "blocking_reasons": ["unresolved_pending_receipt"],
-                    "details": {"unresolved_pending_receipt": msg},
-                }
+        if temp_cls == "relative" or target_cls == "relative":
+            _record_unresolved(
+                f"ambiguous relative-path receipt {receipt_path} "
+                f"(temp_path={raw_temp_path!r}, target_path={raw_target_path!r}) "
+                "cannot be safely attributed across working directories"
             )
             continue
+
+        if temp_cls == "unresolvable" or target_cls == "unresolvable":
+            _record_unresolved(
+                f"malformed receipt {receipt_path} with unresolvable temp_path/target_path: "
+                f"{temp_cls_err if temp_cls == 'unresolvable' else target_cls_err}",
+                include_raw_paths=True,
+            )
+            continue
+
+        if not has_receipt_schema:
+            _record_unresolved(
+                f"malformed receipt {receipt_path} with unexpected or missing "
+                f"schema_version {payload.get('schema_version')!r}"
+            )
+            continue
+
+        if temp_cls != "in_root" or target_cls != "in_root":
+            _record_unresolved(
+                f"receipt {receipt_path} has missing or contradictory temp_path/target_path "
+                f"for state root {state_root} (temp_cls={temp_cls}, target_cls={target_cls})"
+            )
+            continue
+
+        assert temp_canon is not None and target_canon is not None
+        temp_key = temp_canon
+        target_key = target_canon
+        raw_temp_pair_target = extract_stale_temp_target(temp_key.name, _RETIRED_BINDING_STORE_RE)
+        has_valid_pair = (
+            raw_temp_pair_target == target_key.name
+            and target_key.name.endswith(".lifecycle-outbox.json")
+            and temp_key.parent == resolved_state_root
+            and target_key.parent == resolved_state_root
+        )
+        if not has_valid_pair:
+            _record_unresolved(
+                f"contradictory receipt {receipt_path}: temp_path {temp_key} does not match "
+                f"target_path {target_key}",
+                include_raw_paths=True,
+            )
+            continue
+
         temp_disk_kind, _temp_disk_sig = PaperFleetReconciler._lstat_file_state(temp_key)
         temp_exists_on_disk = temp_disk_kind != "absent"
         is_live_temp = (
-            cand_temp in discovered_temp_paths
+            temp_key in discovered_temp_paths
             or temp_key in discovered_resolved
             or temp_exists_on_disk
         )
@@ -7597,70 +7857,36 @@ def _discover_pending_receipt_candidates(
                 continue
             if not ok_unlinked:
                 msg = (
-                    f"malformed unlinked receipt {receipt_path} for {cand_temp}: "
+                    f"malformed unlinked receipt {receipt_path} for {temp_key}: "
                     f"{unlinked_err}"
                 )
             else:
                 msg = (
                     f"contradictory receipt {receipt_path}: unlink_status='unlinked' "
-                    f"while temp file {cand_temp} still exists on disk"
+                    f"while temp file {temp_key} still exists on disk"
                 )
-            unresolved_temp_keys.setdefault(temp_key, msg)
-            unresolved_target_keys.setdefault(target_key, msg)
-            unresolved_results.append(
-                {
-                    "status": "blocked",
-                    "action": "blocked",
-                    "eligible_for_apply": False,
-                    "temp_path": str(cand_temp),
-                    "target_path": str(cand_target),
-                    "receipt_path": str(receipt_path),
-                    "unlink_status": unlink_status,
-                    "blocking_reasons": ["unresolved_pending_receipt"],
-                    "details": {"unresolved_pending_receipt": msg},
-                }
-            )
+            _record_unresolved(msg, include_raw_paths=True)
             continue
 
         is_deterministic_valid = (
             unlink_status == "pending_unlink"
-            and temp_is_abs
-            and target_is_abs
-            and temp_key.parent == resolved_state_root
-            and target_key.parent == resolved_state_root
-            and extract_stale_temp_target(temp_key.name, _RETIRED_BINDING_STORE_RE) == target_key.name
-            and target_key.name.endswith(".lifecycle-outbox.json")
             and _canonicalize_leaf_path(_deterministic_receipt_path(receipt_dir, temp_key)) == receipt_resolved
         )
 
         if is_deterministic_valid:
             pending_candidates.append((temp_key, target_key, receipt_path, is_live_temp))
             pending_msg = (
-                f"pending deterministic receipt {receipt_path} for {cand_temp} "
-                f"must be finalized before mutating {cand_target}"
+                f"pending deterministic receipt {receipt_path} for {temp_key} "
+                f"must be finalized before mutating {target_key}"
             )
             pending_temp_keys.setdefault(temp_key, pending_msg)
             pending_target_keys.setdefault(target_key, pending_msg)
             continue
 
-        msg = (
+        _record_unresolved(
             f"unresolved pending receipt {receipt_path} (unlink_status={unlink_status!r}) "
-            f"for {cand_temp}; reconcile explicitly with --temp-path and --receipt-path"
-        )
-        unresolved_temp_keys.setdefault(temp_key, msg)
-        unresolved_target_keys.setdefault(target_key, msg)
-        unresolved_results.append(
-            {
-                "status": "blocked",
-                "action": "blocked",
-                "eligible_for_apply": False,
-                "temp_path": str(cand_temp),
-                "target_path": str(cand_target),
-                "receipt_path": str(receipt_path),
-                "unlink_status": unlink_status,
-                "blocking_reasons": ["unresolved_pending_receipt"],
-                "details": {"unresolved_pending_receipt": msg},
-            }
+            f"for {temp_key}; reconcile explicitly with --temp-path and --receipt-path",
+            include_raw_paths=True,
         )
 
     return _result()
@@ -7746,9 +7972,17 @@ def apply_paper_outbox_temp_reconciliation(
     canon_target, target_path_err = _canonicalize_leaf_path_strict(raw_target_input)
     if target_path_err is not None or canon_target is None:
         return _blocked_raw("invalid_target_path", target_path_err or f"invalid target_path: {raw_target_input!r}")
-    canon_receipt, receipt_path_err = _canonicalize_leaf_path_strict(raw_receipt_input)
+    canon_receipt, receipt_path_err = _canonicalize_leaf_path_strict(
+        raw_receipt_input,
+        allow_missing_parent=True,
+    )
     if receipt_path_err is not None or canon_receipt is None:
         return _blocked_raw("invalid_receipt_path", receipt_path_err or f"invalid receipt_path: {raw_receipt_input!r}")
+    if not _is_accepted_receipt_filename(canon_receipt.name):
+        return _blocked_raw(
+            "invalid_receipt_filename",
+            f"receipt_path must use a discoverable receipt filename ending in .json: {raw_receipt_input!r}",
+        )
 
     temp_path = canon_temp
     target_path = canon_target

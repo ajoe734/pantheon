@@ -8898,6 +8898,625 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(out_ok["results"][0]["status"], "already_reconciled")
             self.assertEqual(json.loads(manual_json.read_text(encoding="utf-8"))["unlink_status"], "unlinked")
 
+    def test_pr9532_r16_symlink_dotdot_broken_chain_and_receipt_dir_creation_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as base_d, tempfile.TemporaryDirectory() as meta_d:
+            base = Path(base_d)
+            meta = Path(meta_d)
+            state = base / "state"
+            archive = base / "archive"
+            state.mkdir(parents=True, exist_ok=True)
+            archive.mkdir(parents=True, exist_ok=True)
+
+            # Symlinks whose expansions traverse through missing directories:
+            # old -> missing/../state, old2 -> missing/.., old_arch -> missing/../archive
+            old_state = base / "old"
+            os.symlink("missing/../state", str(old_state))
+            old2 = base / "old2"
+            os.symlink("missing/..", str(old2))
+            old_arch = base / "old_arch"
+            os.symlink("missing/../archive", str(old_arch))
+            # Symlink loop: loop_a <-> loop_b
+            loop_a = base / "loop_a"
+            loop_b = base / "loop_b"
+            os.symlink(str(loop_b), str(loop_a))
+            os.symlink(str(loop_a), str(loop_b))
+            # Valid symlink to archive
+            arch_link = base / "arch_link"
+            os.symlink(str(archive), str(arch_link))
+
+            bid = "rb-pr9532-r16-symdot-17mb"
+            temp, target, _ts, _tms = self._build_binding_files(
+                state,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_temp_sig = os.lstat(temp)
+            raw_target_bytes = target.read_bytes()
+            self.assertEqual(raw_temp_sig.st_size, 17_416_364)
+            self.assertEqual(len(raw_target_bytes), 17_405_853)
+            self.assertEqual(len(json.loads(raw_target_bytes)["pending"]), 1)
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            # 1. old -> missing/../state via --temp-path old/<temp-name>
+            rc1, out1 = _run_cli(
+                [
+                    "--state-root", str(state),
+                    "--temp-path", f"{old_state}/{temp.name}",
+                    "--receipt-path", str(archive / "a.json"),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc1, 2)
+            self.assertIn("invalid_temp_path", out1["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 1)
+            self.assertEqual(target.read_bytes(), raw_target_bytes)
+            self.assertFalse((archive / "a.json").exists())
+
+            # 2. old2 -> missing/.. via --state-root old2/state + bare temp name
+            rc2, out2 = _run_cli(
+                [
+                    "--state-root", f"{old2}/state",
+                    "--temp-path", temp.name,
+                    "--receipt-path", str(archive / "a.json"),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc2, 2)
+            self.assertIn("invalid_state_root", out2["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target_bytes)
+            self.assertFalse((archive / "a.json").exists())
+
+            # 3. old_arch -> missing/../archive via --receipt-path old_arch/a.json and variants
+            for bad_rp, label in (
+                (f"{old_arch}/a.json", "old_arch_direct"),
+                (f"{old_arch}/new_sub/a.json", "old_arch_new_sub"),
+                (f"{archive}/new_sub/../other/a.json", "missing_dir_dotdot"),
+                (f"{loop_a}/a.json", "symlink_loop"),
+            ):
+                rc_r, out_r = _run_cli(
+                    [
+                        "--state-root", str(state),
+                        "--temp-path", temp.name,
+                        "--receipt-path", bad_rp,
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_r, 2, label)
+                self.assertIn("invalid_receipt_filename", out_r["blocking_reasons"], label)
+                self.assertTrue(temp.exists(), label)
+                self.assertEqual(target.read_bytes(), raw_target_bytes, label)
+                self.assertEqual(list(archive.iterdir()), [], label)
+
+            for bad_rd, label in (
+                (str(old_arch), "old_arch_dir"),
+                (f"{old_arch}/new_sub", "old_arch_new_sub_dir"),
+                (str(loop_a), "loop_dir"),
+            ):
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(state),
+                        "--receipt-dir", bad_rd,
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 2, label)
+                self.assertIn("invalid_receipt_dir", out_d["blocking_reasons"], label)
+                self.assertTrue(temp.exists(), label)
+                self.assertEqual(list(archive.iterdir()), [], label)
+
+            # 4. Leaf symlink under valid symlinked parent still returns temp_not_regular.
+            parent_dir = base / "parent_dir"
+            parent_nested = base / "nested"
+            parent_dir.mkdir(parents=True, exist_ok=True)
+            parent_nested.mkdir(parents=True, exist_ok=True)
+            parent_link = parent_dir / "link"
+            os.symlink(str(parent_nested), str(parent_link))
+            sym_leaf = state / f"{target.name}.sym99999.tmp"
+            sym_leaf.symlink_to(temp)
+            rc_sym, out_sym = _run_cli(
+                [
+                    "--state-root", str(parent_link / ".." / "state"),
+                    "--temp-path", f"{parent_link}/../state/{sym_leaf.name}",
+                    "--receipt-path", str(archive / "sym.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_sym, 0)
+            self.assertIn("temp_not_regular", out_sym["results"][0]["blocking_reasons"])
+            self.assertTrue(sym_leaf.is_symlink())
+            sym_leaf.unlink()
+
+            # 5. Genuine new receipt subdirectories are permitted and reachable via supplied name.
+            new_rp = archive / "new_sub" / "nested" / "a.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(state),
+                    "--temp-path", temp.name,
+                    "--receipt-path", str(new_rp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertTrue(new_rp.is_file())
+            self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 2)
+
+            # Also verify genuine new subdir via valid symlinked archive parent (single) and batch.
+            bid2 = "rb-pr9532-r16-symdot-2"
+            temp2, target2, _ts2, _tms2 = self._build_binding_files(state, bid2)
+            bid3 = "rb-pr9532-r16-symdot-3"
+            temp3, target3, _ts3, _tms3 = self._build_binding_files(state, bid3)
+            des23 = self._write_json(
+                meta / "desired23.json",
+                {
+                    "bindings": [],
+                    "excluded": [
+                        {"binding_id": bid2, "status": "retired"},
+                        {"binding_id": bid3, "status": "retired"},
+                    ],
+                },
+            )
+            supplied_link_rp = f"{arch_link}/new_sub2/b.json"
+            rc_l, out_l = _run_cli(
+                [
+                    "--state-root", str(state),
+                    "--temp-path", temp2.name,
+                    "--receipt-path", supplied_link_rp,
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--desired-state-file", str(des23),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_l, 0)
+            self.assertEqual(out_l["status"], "reconciled")
+            self.assertTrue(Path(supplied_link_rp).is_file())
+            self.assertEqual(
+                Path(supplied_link_rp).stat().st_ino,
+                (archive / "new_sub2" / "b.json").stat().st_ino,
+            )
+
+            new_batch_dir = archive / "new_batch_dir"
+            rc_b, out_b = _run_cli(
+                [
+                    "--state-root", str(state),
+                    "--receipt-dir", str(new_batch_dir),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--desired-state-file", str(des23),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertEqual(out_b["status"], "reconciled")
+            self.assertFalse(temp3.exists())
+            self.assertEqual(len(list(new_batch_dir.iterdir())), 1)
+
+    def test_pr9532_r16_archive_receipt_visibility_exclusions_unresolvable_and_contradictory_17mb(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+        import services.paper_fleet_reconciler.paper_fleet_reconciler as pfr
+
+        def _append_event(base_state: Dict[str, Any], note: str) -> Dict[str, Any]:
+            ev = _make_event(note=note, prior=base_state["pending"][-1])
+            st = deepcopy(base_state)
+            st["pending"].append(
+                {
+                    "admission_no": st["next_admission_no"],
+                    "journey_id": ev[1],
+                    "event_id": ev[0]["event_id"],
+                    "sequence_no": ev[2]["sequence_no"],
+                    "payload": ev[0],
+                }
+            )
+            st["next_admission_no"] += 1
+            st["chains"][ev[1]] = ev[2]
+            return st
+
+        with (
+            tempfile.TemporaryDirectory() as state_d,
+            tempfile.TemporaryDirectory() as other_d,
+            tempfile.TemporaryDirectory() as meta_d,
+        ):
+            root = Path(state_d)
+            other_root = Path(other_d)
+            meta = Path(meta_d)
+            archive = meta / "archive"
+            archive.mkdir(parents=True, exist_ok=True)
+
+            bid_a = "rb-pr9532-r16-pair-a"
+            bid_c = "rb-pr9532-r16-indep-c"
+            bid_x = "rb-pr9532-r16-conflict-x"
+            temp_a, target_a, t_state_a, temp_a_state = self._build_binding_files(
+                root,
+                bid_a,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            temp_b_state = _append_event(temp_a_state, "b-unique-ev3")
+            temp_b = root / f"{target_a.name}.22222222.tmp"
+            temp_b.write_bytes(json.dumps(temp_b_state, sort_keys=True, allow_nan=False).encode("utf-8"))
+            os.utime(temp_b, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+
+            temp_c, target_c, _tc_s, _tc_m = self._build_binding_files(root, bid_c)
+            temp_x, target_x, _tx_s, _tx_m = self._build_binding_files(root, bid_x)
+            other_temp = other_root / f"{_binding_state_filename('rb-r16-other')}.lifecycle-outbox.json.999999.tmp"
+            other_target = other_root / f"{_binding_state_filename('rb-r16-other')}.lifecycle-outbox.json"
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {
+                    "bindings": [],
+                    "excluded": [
+                        {"binding_id": bid_a, "status": "retired"},
+                        {"binding_id": bid_c, "status": "retired"},
+                        {"binding_id": bid_x, "status": "retired"},
+                    ],
+                },
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            desired_obj = json.loads(desired_file.read_text(encoding="utf-8"))
+            fleet_obj = json.loads(fleet_file.read_text(encoding="utf-8"))
+
+            # 1. Direct service rejects non-discoverable receipt filename before mutation.
+            bad_audit_rp = archive / "receipt.audit"
+            res_audit = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_a,
+                target_a,
+                receipt_path=bad_audit_rp,
+                operator_authorization=OP_AUTH,
+                now_ns=int(FIXED_NOW_EPOCH * 10**9),
+                desired_state=desired_obj,
+                fleet_state=fleet_obj,
+            )
+            self.assertEqual(res_audit["status"], "blocked")
+            self.assertIn("invalid_receipt_filename", res_audit["blocking_reasons"])
+            self.assertFalse(bad_audit_rp.exists())
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 1)
+
+            # 2. Interrupt unlink(A) leaving normal pending archive/receipt.json (target_a at 2 events).
+            pending_json = archive / "receipt.json"
+            with patch.object(pfr.os, "unlink", side_effect=OSError("simulated unlink crash")):
+                res_int = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_a,
+                    target_a,
+                    receipt_path=pending_json,
+                    operator_authorization=OP_AUTH,
+                    now_ns=int(FIXED_NOW_EPOCH * 10**9),
+                    desired_state=desired_obj,
+                    fleet_state=fleet_obj,
+                )
+            self.assertEqual(res_int["status"], "blocked")
+            self.assertTrue(pending_json.exists())
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 2)
+            pending_raw = pending_json.read_text(encoding="utf-8")
+
+            # Unused --telemetry-token-file and --runtime-manager-token-file MUST NOT hide pending receipt.json.
+            for token_flag in ("--telemetry-token-file", "--runtime-manager-token-file"):
+                rc_tok, out_tok = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp_b),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(archive / "b-tok.json"),
+                        token_flag, str(pending_json),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_tok, 1, token_flag)
+                self.assertIn(
+                    "deferred_pending_target_receipt",
+                    out_tok["results"][0]["blocking_reasons"],
+                    token_flag,
+                )
+                self.assertTrue(temp_b.exists(), token_flag)
+                self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 2)
+
+            # Batch mode with unused token-file blocks B while reconciling unrelated C.
+            # Also add a verified-foreign-root receipt to prove it does NOT block C.
+            foreign_rp = archive / "verified-foreign.receipt.json"
+            self._write_json(
+                foreign_rp,
+                {
+                    "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                    "temp_path": str(other_temp),
+                    "target_path": str(other_target),
+                    "unlink_status": "pending_unlink",
+                },
+            )
+            rc_batch_tok, out_batch_tok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--receipt-dir", str(archive),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--telemetry-token-file", str(pending_json),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_batch_tok, 1)
+            by_temp = {
+                Path(r["temp_path"]).name: r
+                for r in out_batch_tok["results"]
+                if r.get("temp_path")
+            }
+            self.assertEqual(by_temp[temp_c.name]["status"], "reconciled")
+            self.assertFalse(temp_c.exists())
+            self.assertIn("deferred_pending_target_receipt", by_temp[temp_b.name]["blocking_reasons"])
+            self.assertTrue(temp_b.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 2)
+
+            # Active --telemetry-token-file pointing to pending_json WITH --telemetry-url
+            # (mocked HTTP returning 404 TELEMETRY_EVENT_NOT_FOUND) MUST ALSO NOT hide pending_json.
+            with patch.object(
+                cli,
+                "_http_get_json",
+                side_effect=lambda url, **kw: (
+                    404,
+                    {
+                        "error": {
+                            "code": "TELEMETRY_EVENT_NOT_FOUND",
+                            "message": f"No accepted telemetry event for {urllib.parse.unquote(url.rsplit('/', 1)[-1])}",
+                        }
+                    },
+                    "HTTP 404: Not Found",
+                ),
+            ):
+                rc_active_tok, out_active_tok = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp_b),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(archive / "b-active-tok.json"),
+                        "--telemetry-url", "http://127.0.0.1:19999",
+                        "--telemetry-token-file", str(pending_json),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc_active_tok, 1)
+            self.assertIn(
+                "deferred_pending_target_receipt",
+                out_active_tok["results"][0]["blocking_reasons"],
+            )
+            self.assertTrue(temp_b.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 2)
+
+            # Direct scanner with excluded_input_paths={pending_json} MUST ALSO NOT hide pending_json.
+            disc_excl = pfr._discover_pending_receipt_candidates(
+                archive,
+                root,
+                discovered_temp_paths={temp_b},
+                explicit_receipt_path=archive / "b-excl.json",
+                excluded_input_paths={pending_json},
+            )
+            self.assertIn(target_a.resolve(strict=False), disc_excl["unresolved_target_keys"])
+            self.assertIsNone(disc_excl["block_all_reason"])
+
+            # 3. Malformed unresolvable receipt ending in /. is NOT misclassified as foreign.
+            sub_arch = meta / "sub_arch"
+            sub_arch.mkdir(parents=True, exist_ok=True)
+            self._write_json(
+                sub_arch / "verified-foreign.receipt.json",
+                json.loads(foreign_rp.read_text(encoding="utf-8")),
+            )
+            # Confirm verified-foreign receipt alone yields zero unresolved results and no block_all_reason.
+            disc_foreign_only = pfr._discover_pending_receipt_candidates(
+                sub_arch,
+                root,
+                discovered_temp_paths={temp_b},
+                explicit_receipt_path=sub_arch / "b-foreign-check.json",
+            )
+            self.assertEqual(disc_foreign_only["unresolved_results"], [])
+            self.assertIsNone(disc_foreign_only["block_all_reason"])
+            dot_rp = sub_arch / "dot-malformed.json"
+            self._write_json(
+                dot_rp,
+                {
+                    "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                    "temp_path": f"{temp_a}/.",
+                    "target_path": f"{target_a}/.",
+                    "unlink_status": "pending_unlink",
+                },
+            )
+            temp_c2, target_c2, _tc2s, _tc2m = self._build_binding_files(root, "rb-pr9532-r16-indep-c2")
+            desired_obj["excluded"].append({"binding_id": "rb-pr9532-r16-indep-c2", "status": "retired"})
+            desired_file.write_text(json.dumps(desired_obj), encoding="utf-8")
+            rc_dot, out_dot = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp_b),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(sub_arch / "b-dot.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_dot, 1)
+            self.assertIn("deferred_pending_target_receipt", out_dot["results"][0]["blocking_reasons"])
+            rc_dot_c, out_dot_c = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp_c2),
+                    "--receipt-path", str(sub_arch / "c2-check.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_dot_c, 0)
+            self.assertEqual(out_dot_c["status"], "dry_run_eligible")
+
+            # Unattributable unresolvable .. receipt blocks ALL (including C2).
+            dot_rp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                        "temp_path": f"{root}/nonexistent/..",
+                        "target_path": f"{other_root}/nonexistent/..",
+                        "unlink_status": "pending_unlink",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_unattr, out_unattr = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp_c2),
+                    "--receipt-path", str(sub_arch / "c2-unattr.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_unattr, 0)
+            self.assertEqual(out_unattr["status"], "dry_run_blocked")
+            self.assertIn("unresolved_pending_receipt", out_unattr["results"][0]["blocking_reasons"])
+            dot_rp.unlink()
+
+            # 4. Contradictory receipt: temp_path names A (target_a) while target_path names target_x (and foreign).
+            for label, bad_target, unlink_st in (
+                ("same_root_conflict", str(target_x), "pending_unlink"),
+                ("same_root_conflict_unlinked", str(target_x), "unlinked"),
+                ("foreign_root_conflict", str(other_target), "pending_unlink"),
+            ):
+                conf_arch = meta / f"conf-{label}"
+                conf_arch.mkdir(parents=True, exist_ok=True)
+                self._write_json(
+                    conf_arch / "contradictory.json",
+                    {
+                        "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                        "temp_path": str(temp_a),
+                        "target_path": bad_target,
+                        "unlink_status": unlink_st,
+                        "unlinked_at": None if unlink_st == "pending_unlink" else "2026-12-30T06:23:00Z",
+                    },
+                )
+                rc_cb, out_cb = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp_b),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(conf_arch / "try-b.json"),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_cb, 1, label)
+                self.assertIn("deferred_pending_target_receipt", out_cb["results"][0]["blocking_reasons"], label)
+
+                if "same_root" in label:
+                    rc_cx, out_cx = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp_x),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(conf_arch / "try-x.json"),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_cx, 1, label)
+                    self.assertIn("deferred_pending_target_receipt", out_cx["results"][0]["blocking_reasons"], label)
+
+                rc_cc, out_cc = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp_c2),
+                        "--receipt-path", str(conf_arch / "check-c2.json"),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_cc, 0, label)
+                self.assertEqual(out_cc["status"], "dry_run_eligible", label)
+
+            # 5. Control: exact resume of A succeeds, then B succeeds advancing target_a from 2 -> 3 events.
+            foreign_rp.unlink()
+            rc_res_a, out_res_a = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp_a),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(pending_json),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_res_a, 0)
+            self.assertEqual(out_res_a["status"], "reconciled")
+            self.assertFalse(temp_a.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 2)
+
+            rc_b_ok, out_b_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp_b),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(archive / "b-ok.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_b_ok, 0)
+            self.assertEqual(out_b_ok["status"], "reconciled")
+            self.assertFalse(temp_b.exists())
+            self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
