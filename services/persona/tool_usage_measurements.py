@@ -176,6 +176,8 @@ _UNVERIFIED_COST_SOURCES = frozenset({
 })
 _SELF_ASSESSOR_PREFIXES = ("persona:", "model:", "llm:", "agent:", "self")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Identity fields also refuse tabs and line breaks, which trimming would silently remove.
+_IDENTITY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def measurement_projection_enabled() -> bool:
@@ -209,6 +211,55 @@ def _utc_now(now_fn: Callable[[], datetime] | None = None) -> str:
 def _sanitize_text(raw: Any, *, max_chars: int = MAX_REASON_CHARS) -> str:
     text = _CONTROL_CHARS_RE.sub(" ", str(raw or "")).strip()
     return text[:max_chars]
+
+
+def _exact_identity(
+    raw: Mapping[str, Any], key: str, max_chars: int, reason: str = "invalid_replay_identity"
+) -> str | None:
+    """Read an identity field, rejecting values that coercion, truncation or substitution would alias."""
+    value = raw.get(key)
+    if value is None:
+        return None
+    if isinstance(value, str) and not _IDENTITY_CONTROL_RE.search(value):
+        text = value.strip(" ")
+        # Padding other than ASCII spaces is refused: it renders like the value without it.
+        if len(text) <= max_chars and text == text.strip():
+            return text
+    raise ToolMeasurementError(
+        reason,
+        422,
+        f"{key} must be a string of at most {max_chars} characters without control characters "
+        "or surrounding non-ASCII whitespace",
+    )
+
+
+def _require_exact_class_markers(raw: Mapping[str, Any], reason: str) -> None:
+    """Refuse simulation markers whose type would silently classify the evidence as real."""
+    for key in ("is_simulation", "simulated"):
+        if raw.get(key) is not None and not isinstance(raw[key], bool):
+            raise ToolMeasurementError(reason, 422, f"{key} must be a boolean")
+    _exact_identity(raw, "source_kind", 64, reason)
+
+
+def _require_exact_replay_values(raw: Mapping[str, Any]) -> None:
+    """Refuse tolerance and artifact_refs values that normalization would drop or shorten."""
+    tolerance = raw.get("tolerance")
+    refs = raw.get("artifact_refs")
+    valid = tolerance is None or isinstance(tolerance, Mapping) and all(
+        v is None or isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        for v in (tolerance.get("abs_tol"), tolerance.get("rel_tol"))
+    )
+    if refs is not None:
+        valid = valid and isinstance(refs, (list, tuple)) and len(refs) <= MAX_EVIDENCE_REFS_PER_RECEIPT
+        valid = valid and all(isinstance(item, str) for item in refs)
+    if not valid:
+        raise ToolMeasurementError(
+            "invalid_replay_identity",
+            422,
+            f"tolerance values must be finite numbers; artifact_refs at most {MAX_EVIDENCE_REFS_PER_RECEIPT} strings",
+        )
+    for item in refs or ():
+        _exact_identity({"artifact_refs": item}, "artifact_refs", MAX_REF_CHARS)
 
 
 def _canonical_digest(payload: Any) -> str:
@@ -661,6 +712,11 @@ def validate_and_normalize_receipt(
             extra={"forbidden_fields": violations[:10]},
         )
 
+    _require_exact_class_markers(raw, "invalid_receipt_identity")
+    raw_cost = raw.get("cost") if isinstance(raw.get("cost"), Mapping) else {}
+    for key in ("source", "cost_source"):
+        _exact_identity(raw_cost, key, 120, "invalid_receipt_identity")
+
     source_kind = _sanitize_text(raw.get("source_kind") or "", max_chars=64).lower()
     if source_kind in FORBIDDEN_RECEIPT_SOURCE_KINDS:
         raise ToolMeasurementError(
@@ -675,19 +731,19 @@ def validate_and_normalize_receipt(
             f"receipt source_kind must be a verified owner receipt kind, got {source_kind!r}",
         )
 
-    tenant_id = _sanitize_text(raw.get("tenant_id") or "", max_chars=120)
-    persona_id = _sanitize_text(raw.get("persona_id") or "", max_chars=120)
+    tenant_id = _exact_identity(raw, "tenant_id", 120, "invalid_receipt_identity")
+    persona_id = _exact_identity(raw, "persona_id", 120, "invalid_receipt_identity")
     if not tenant_id or tenant_id != str(expected_tenant_id or "").strip():
         raise ToolMeasurementError("tenant_mismatch", 403, "receipt tenant_id does not match authenticated tenant scope")
     if not persona_id or persona_id != str(expected_persona_id or "").strip():
         raise ToolMeasurementError("persona_mismatch", 403, "receipt persona_id does not match target persona")
 
-    source_event_id = _sanitize_text(raw.get("source_event_id") or "", max_chars=160)
-    attempt_id = _sanitize_text(raw.get("attempt_id") or "", max_chars=160)
-    work_ref = _sanitize_text(raw.get("work_ref") or "", max_chars=200)
+    source_event_id = _exact_identity(raw, "source_event_id", 160, "invalid_receipt_identity") or ""
+    attempt_id = _exact_identity(raw, "attempt_id", 160, "invalid_receipt_identity") or ""
+    work_ref = _exact_identity(raw, "work_ref", 200, "invalid_receipt_identity") or ""
     run_ref = _sanitize_text(raw.get("run_ref") or "", max_chars=160)
-    producer = _sanitize_text(raw.get("producer") or "", max_chars=120)
-    producer_revision = _sanitize_text(raw.get("producer_revision") or "", max_chars=120) or "unknown"
+    producer = _exact_identity(raw, "producer", 120, "invalid_receipt_identity") or ""
+    producer_revision = _exact_identity(raw, "producer_revision", 120, "invalid_receipt_identity") or "unknown"
     effective_tool = _sanitize_text(raw.get("effective_tool") or raw.get("tool") or "", max_chars=120)
     tool_version = _sanitize_text(raw.get("tool_version") or "unknown", max_chars=80) or "unknown"
     profile_revision = _sanitize_text(raw.get("profile_revision") or "unknown", max_chars=120) or "unknown"
@@ -770,6 +826,7 @@ def validate_and_normalize_receipt(
         "artifact_refs": _clean_evidence_refs(raw.get("artifact_refs")),
         "recorded_at": _utc_now(now_fn),
     }
+    _keep_simulation_class(raw, normalized)
     # Deterministic content digest over the immutable receipt identity + metrics (excluding recorded_at).
     digest_body = {k: v for k, v in normalized.items() if k != "recorded_at"}
     normalized["receipt_digest"] = _canonical_digest(digest_body)
@@ -793,19 +850,35 @@ def validate_and_normalize_replay_receipt(
             403,
             f"replay receipt contains forbidden field(s): {', '.join(violations[:5])}",
         )
-    tenant_id = _sanitize_text(raw.get("tenant_id") or "", max_chars=120)
-    persona_id = _sanitize_text(raw.get("persona_id") or "", max_chars=120)
+    _require_exact_class_markers(raw, "invalid_replay_identity")
+    _require_exact_replay_values(raw)
+    tenant_id = _exact_identity(raw, "tenant_id", 120)
+    persona_id = _exact_identity(raw, "persona_id", 120)
     if not tenant_id or tenant_id != str(expected_tenant_id or "").strip():
         raise ToolMeasurementError("tenant_mismatch", 403, "replay receipt tenant_id mismatch")
     if not persona_id or persona_id != str(expected_persona_id or "").strip():
         raise ToolMeasurementError("persona_mismatch", 403, "replay receipt persona_id mismatch")
 
-    replay_receipt_id = _sanitize_text(raw.get("replay_receipt_id") or "", max_chars=160)
-    original_attempt_id = _sanitize_text(raw.get("original_attempt_id") or "", max_chars=160)
-    original_source_event_id = _sanitize_text(raw.get("original_source_event_id") or "", max_chars=160) or None
-    work_ref = _sanitize_text(raw.get("work_ref") or "", max_chars=200)
-    verifier = _sanitize_text(raw.get("verifier") or "", max_chars=120)
-    status_val = _sanitize_text(raw.get("status") or "", max_chars=32).lower()
+    replay_receipt_id = _exact_identity(raw, "replay_receipt_id", 160)
+    original_attempt_id = _exact_identity(raw, "original_attempt_id", 160)
+    original_source_event_id = _exact_identity(raw, "original_source_event_id", 160)
+    # Only an absent or null source means omitted; a blank one is not a request to resolve it.
+    if original_source_event_id == "":
+        raise ToolMeasurementError("invalid_replay_identity", 422, "original_source_event_id must not be blank")
+    work_ref = _exact_identity(raw, "work_ref", 200)
+    verifier = _exact_identity(raw, "verifier", 120)
+    status_val = (_exact_identity(raw, "status", 32) or "").lower()
+    replayed_at = _exact_identity(raw, "replayed_at", 64)
+    # A blank time would be server-stamped yet compared as supplied, so a retry would conflict.
+    if replayed_at == "":
+        raise ToolMeasurementError("invalid_replay_identity", 422, "replayed_at must not be blank")
+    digests = {
+        key: _exact_identity(raw, key, 128) or "unknown"
+        for key in ("input_digest", "result_digest", "code_digest", "env_digest")
+    }
+    replay_receipt_ref = _exact_identity(raw, "replay_receipt_ref", MAX_REF_CHARS)
+    if replay_receipt_ref == "" and raw["replay_receipt_ref"]:
+        raise ToolMeasurementError("invalid_replay_identity", 422, "replay_receipt_ref must not be blank")
     if not replay_receipt_id or not original_attempt_id or not work_ref or not verifier:
         raise ToolMeasurementError(
             "replay_receipt_identity_incomplete",
@@ -827,7 +900,7 @@ def validate_and_normalize_replay_receipt(
     raw_tol = raw.get("tolerance") if isinstance(raw.get("tolerance"), Mapping) else {}
     abs_tol = raw_tol.get("abs_tol")
     rel_tol = raw_tol.get("rel_tol")
-    return {
+    normalized = {
         "schema_version": REPLAY_RECEIPT_SCHEMA_VERSION,
         "replay_receipt_id": replay_receipt_id,
         "original_attempt_id": original_attempt_id,
@@ -837,22 +910,18 @@ def validate_and_normalize_replay_receipt(
         "persona_id": persona_id,
         "verifier": verifier,
         "status": status_val,
-        "replayed_at": _sanitize_text(raw.get("replayed_at") or _utc_now(now_fn), max_chars=64),
-        "input_digest": _sanitize_text(raw.get("input_digest") or "unknown", max_chars=128) or "unknown",
-        "result_digest": _sanitize_text(raw.get("result_digest") or "unknown", max_chars=128) or "unknown",
-        "code_digest": _sanitize_text(raw.get("code_digest") or "unknown", max_chars=128) or "unknown",
-        "env_digest": _sanitize_text(raw.get("env_digest") or "unknown", max_chars=128) or "unknown",
+        "replayed_at": replayed_at or _utc_now(now_fn),
+        **digests,
         "tolerance": {
             "abs_tol": float(abs_tol) if isinstance(abs_tol, (int, float)) and not isinstance(abs_tol, bool) else None,
             "rel_tol": float(rel_tol) if isinstance(rel_tol, (int, float)) and not isinstance(rel_tol, bool) else None,
         },
-        "replay_receipt_ref": _sanitize_text(
-            raw.get("replay_receipt_ref") or f"replay_receipt:{replay_receipt_id}",
-            max_chars=MAX_REF_CHARS,
-        ),
+        "replay_receipt_ref": replay_receipt_ref or f"replay_receipt:{replay_receipt_id}"[:MAX_REF_CHARS],
         "artifact_refs": _clean_evidence_refs(raw.get("artifact_refs")),
         "recorded_at": _utc_now(now_fn),
     }
+    _keep_simulation_class(raw, normalized)
+    return normalized
 
 
 def _receipt_dedup_key(receipt: Mapping[str, Any]) -> str:
@@ -862,6 +931,56 @@ def _receipt_dedup_key(receipt: Mapping[str, Any]) -> str:
         str(receipt.get("producer") or ""),
         str(receipt.get("producer_revision") or "unknown"),
     ))
+
+
+def _is_simulated_evidence(evidence: Mapping[str, Any]) -> bool:
+    """Classify a receipt or replay as simulated, using the P03 consumer's definition."""
+    # Imported lazily: tool_experience imports this module.
+    from services.persona.tool_experience import _SIMULATION_PRODUCER_TOKENS, _is_simulated_receipt
+
+    verifier_tokens = re.split(r"[-_:/.\s]+", str(evidence.get("verifier") or "").strip().lower())
+    cost = evidence.get("cost") if isinstance(evidence.get("cost"), Mapping) else {}
+    # ``cost.cost_source`` is an accepted alias, and incomplete billing clears it on normalization.
+    return (
+        _is_simulated_receipt(evidence)
+        or _is_simulated_receipt({"cost": {"source": cost.get("cost_source")}})
+        or any(t in _SIMULATION_PRODUCER_TOKENS for t in verifier_tokens)
+    )
+
+
+def _keep_simulation_class(raw: Mapping[str, Any], normalized: dict[str, Any]) -> None:
+    """Persist ``is_simulation`` when normalization would otherwise turn simulated evidence into real."""
+    if _is_simulated_evidence(raw) and not _is_simulated_evidence(normalized):
+        normalized["is_simulation"] = True
+
+
+def _replay_identifies_receipt(replay: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
+    """True when the replay names this receipt: tenant, persona, work, attempt and source event."""
+    for replay_key, receipt_key in (
+        ("tenant_id", "tenant_id"),
+        ("persona_id", "persona_id"),
+        ("work_ref", "work_ref"),
+        ("original_attempt_id", "attempt_id"),
+        ("original_source_event_id", "source_event_id"),
+    ):
+        value = str(replay.get(replay_key) or "")
+        if not value or value != str(receipt.get(receipt_key) or ""):
+            return False
+    return True
+
+
+def _has_unattributed_backfill(receipt: Mapping[str, Any]) -> bool:
+    """True for a replay verdict written onto a receipt without binding it to that source event.
+
+    Ingested evidence still matches the receipt digest, and the replay writer records the event it
+    bound. Anything else came from the older attempt-wide backfill and proves nothing on its own.
+    """
+    repro = receipt.get("reproducibility") or {}
+    written_by_replay = repro.get("replay_receipt_ref") or repro.get("original_attempt_id")
+    if not written_by_replay or repro.get("bound_source_event_id") == receipt.get("source_event_id"):
+        return False
+    body = {k: v for k, v in receipt.items() if k not in ("recorded_at", "receipt_digest")}
+    return _canonical_digest(body) != receipt.get("receipt_digest")
 
 
 def _default_measurement_state() -> dict[str, Any]:
@@ -964,14 +1083,21 @@ def _recompute_work_summary(
             alpha_statuses.append(ast)
 
     # Link independent replay receipts for this work without adding attempts or cost.
+    # Only replays of the same class as the receipt deciding this work may speak for it.
+    decided_simulated = _is_simulated_evidence(best_attempt)
+    same_class = [r for r in sorted_receipts if _is_simulated_evidence(r) == decided_simulated]
     linked_replays = [
         dict(rp)
         for rp in replays
-        if str(rp.get("work_ref") or "") == work_ref
-        or str(rp.get("original_attempt_id") or "") in distinct_attempts
+        if _is_simulated_evidence(rp) == decided_simulated
+        and any(_replay_identifies_receipt(rp, rec) for rec in same_class)
     ]
     repro_status = str((best_attempt.get("reproducibility") or {}).get("status") or "unavailable")
     latest_replay_ref: str | None = None
+    if not linked_replays and _has_unattributed_backfill(best_attempt):
+        repro = best_attempt["reproducibility"]
+        digests = [repro.get(f"{k}_digest") for k in ("input", "result", "code", "env")]
+        repro_status = "pending" if any(d not in (None, "", "unknown") for d in digests) else "unavailable"
     if linked_replays:
         # Diverged overrides verified if any independent replay diverged; verified overrides pending/unavailable.
         statuses = {str(rp.get("status") or "pending") for rp in linked_replays}
@@ -1283,14 +1409,21 @@ class PersistentToolMeasurementOwner:
         raw = meta.get(TOOL_MEASUREMENTS_METADATA_KEY)
         if not isinstance(raw, Mapping):
             return _default_measurement_state()
+        receipts = [dict(r) for r in (raw.get("receipts") or []) if isinstance(r, Mapping)]
+        replays = [dict(r) for r in (raw.get("replay_receipts") or []) if isinstance(r, Mapping)]
+        by_work: dict[str, list[dict[str, Any]]] = {}
+        for rec in receipts:
+            by_work.setdefault(str(rec.get("work_ref") or ""), []).append(rec)
         return {
             "schema_version": str(raw.get("schema_version") or TOOL_MEASUREMENTS_SCHEMA_VERSION),
-            "receipts": [dict(r) for r in (raw.get("receipts") or []) if isinstance(r, Mapping)],
-            "replay_receipts": [dict(r) for r in (raw.get("replay_receipts") or []) if isinstance(r, Mapping)],
+            "receipts": receipts,
+            "replay_receipts": replays,
+            # Stored summaries may carry replay links made by older matching rules, so only their
+            # keys (the capped work set) are trusted; content comes from the retained evidence.
             "work_summaries": {
-                str(k): dict(v)
-                for k, v in (raw.get("work_summaries") or {}).items()
-                if isinstance(v, Mapping)
+                str(k): _recompute_work_summary(str(k), by_work[str(k)], replays)
+                for k in (raw.get("work_summaries") or {})
+                if str(k) in by_work
             },
             "updated_at": raw.get("updated_at"),
         }
@@ -1364,6 +1497,17 @@ class PersistentToolMeasurementOwner:
                         "receipt_conflict",
                         409,
                         f"source_event_id={ev_id!r} already recorded with different attempt or producer identity",
+                    )
+                # A retained replay outlives an evicted receipt: only that exact content may take it back.
+                if any(
+                    rp.get("original_receipt_digest") not in (None, norm["receipt_digest"])
+                    and _replay_identifies_receipt(rp, norm)
+                    for rp in state["replay_receipts"]
+                ):
+                    raise ToolMeasurementError(
+                        "receipt_conflict",
+                        409,
+                        f"source_event_id={ev_id!r} differs from the receipt a retained replay verified",
                     )
                 existing_receipts.append(norm)
                 existing_by_key[key] = norm
@@ -1451,6 +1595,10 @@ class PersistentToolMeasurementOwner:
             expected_persona_id=persona_id,
             now_fn=self._now_fn,
         )
+        replay_simulated = _is_simulated_evidence(norm_replay)
+        supplied_source = norm_replay["original_source_event_id"]
+        # A retry must repeat every supplied field; server-stamped times are not compared.
+        unstable_keys = {"recorded_at"} | (set() if replay_receipt.get("replayed_at") else {"replayed_at"})
 
         for _attempt in range(self._max_cas_retries):
             persona = self._load_persona(persona_id, tenant_id)
@@ -1464,6 +1612,20 @@ class PersistentToolMeasurementOwner:
                 None,
             )
             if prior is not None:
+                # A resolved source was not part of a request that omitted it.
+                requested = (
+                    {**prior, "original_source_event_id": None}
+                    if prior.get("original_source_event_id_omitted")
+                    else prior
+                )
+                if _is_simulated_evidence(prior) != replay_simulated or any(
+                    requested.get(k) != v for k, v in norm_replay.items() if k not in unstable_keys
+                ):
+                    raise ToolMeasurementError(
+                        "replay_receipt_conflict",
+                        409,
+                        f"replay_receipt_id={norm_replay['replay_receipt_id']!r} already recorded with different content",
+                    )
                 return {
                     "schema_version": REPLAY_RECEIPT_SCHEMA_VERSION,
                     "persona_id": persona_id,
@@ -1473,23 +1635,47 @@ class PersistentToolMeasurementOwner:
                     "work_summary": state["work_summaries"].get(norm_replay["work_ref"]),
                 }
 
-            # Ensure the original attempt exists for this persona+tenant.
-            matched_orig = next(
-                (r for r in state["receipts"] if str(r.get("attempt_id") or "") == norm_replay["original_attempt_id"]),
-                None,
-            )
-            if matched_orig is None:
+            # The replay must identify exactly one original receipt of the same provenance.
+            # An omitted source may resolve only to a match that is unique right now.
+            targets = [
+                r
+                for r in state["receipts"]
+                if _replay_identifies_receipt(
+                    {**norm_replay, "original_source_event_id": supplied_source or r.get("source_event_id")}, r
+                )
+            ]
+            if not targets:
                 raise ToolMeasurementError(
                     "original_attempt_not_found",
                     404,
-                    f"original_attempt_id={norm_replay['original_attempt_id']!r} not found for persona {persona_id!r}",
+                    f"no receipt matches work_ref, original_attempt_id={norm_replay['original_attempt_id']!r} "
+                    f"and source event for persona {persona_id!r}",
                 )
+            if len(targets) > 1:
+                raise ToolMeasurementError(
+                    "original_attempt_ambiguous",
+                    409,
+                    "several receipts share this work_ref and attempt; original_source_event_id must select one",
+                )
+            if _is_simulated_evidence(targets[0]) != replay_simulated:
+                raise ToolMeasurementError(
+                    "replay_provenance_mismatch",
+                    409,
+                    "simulated and real evidence cannot verify each other",
+                )
+
+            # Bind the replay to its resolved receipt so later or surviving events cannot inherit it.
+            stored_replay = dict(norm_replay)
+            stored_replay["original_receipt_digest"] = targets[0].get("receipt_digest")
+            if not supplied_source:
+                stored_replay["original_source_event_id"] = targets[0]["source_event_id"]
+                stored_replay["original_source_event_id_omitted"] = True
 
             # Update the original receipt's reproducibility block in place (never adding a new attempt!).
             updated_receipts: list[dict[str, Any]] = []
             for rec in state["receipts"]:
                 r_copy = dict(rec)
-                if str(r_copy.get("attempt_id") or "") == norm_replay["original_attempt_id"]:
+                if rec is targets[0]:
                     repro = dict(r_copy.get("reproducibility") or {})
                     repro.update({
                         "status": norm_replay["status"],
@@ -1498,12 +1684,13 @@ class PersistentToolMeasurementOwner:
                         "tolerance": norm_replay["tolerance"],
                         "replay_receipt_ref": norm_replay["replay_receipt_ref"],
                         "original_attempt_id": norm_replay["original_attempt_id"],
+                        "bound_source_event_id": targets[0]["source_event_id"],
                     })
                     r_copy["reproducibility"] = repro
                 updated_receipts.append(r_copy)
 
             expected_state = copy.deepcopy(state)
-            existing_replays.append(norm_replay)
+            existing_replays.append(stored_replay)
             state["receipts"] = updated_receipts
             state["replay_receipts"] = existing_replays
             state["updated_at"] = _utc_now(self._now_fn)
@@ -1526,7 +1713,7 @@ class PersistentToolMeasurementOwner:
                     "persona_id": persona_id,
                     "tenant_id": tenant_id,
                     "deduplicated": False,
-                    "replay_receipt": norm_replay,
+                    "replay_receipt": stored_replay,
                     "work_summary": bounded["work_summaries"].get(norm_replay["work_ref"]),
                 }
 
@@ -1549,7 +1736,7 @@ class PersistentToolMeasurementOwner:
         receipts = list(state["receipts"])
         replays = list(state["replay_receipts"])
 
-        clean_work = str(work_ref or "").strip() or None
+        clean_work = str(work_ref or "").strip(" ") or None
         clean_tool = str(effective_tool or "").strip() or None
         clean_run = str(run_ref or "").strip() or None
 
@@ -1590,7 +1777,7 @@ class PersistentToolMeasurementOwner:
         work_ref: str,
     ) -> dict[str, Any]:
         """Authorized tenant-scoped single-work reconciliation readback."""
-        clean_work = str(work_ref or "").strip()
+        clean_work = str(work_ref or "").strip(" ")
         if not clean_work:
             raise ToolMeasurementError("work_ref_required", 422, "work_ref is required")
         view = self.get_measurements(persona_id=persona_id, tenant_id=tenant_id, work_ref=clean_work)

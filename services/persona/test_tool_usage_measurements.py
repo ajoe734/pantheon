@@ -39,10 +39,14 @@ from fastapi.testclient import TestClient
 
 from services.foundation.reliable_delivery import AtomicJsonRecordStore
 from services.persona.harness import HarnessSurface, PersistentHarnessOwner
+from services.persona.tool_experience import consolidate_tool_measurements_for_experience
 from services.persona.tool_usage_measurements import (
     MAX_RECEIPT_RECORDS_PER_PERSONA,
     MAX_WORK_SUMMARIES_PER_PERSONA,
     PersistentToolMeasurementOwner,
+    validate_and_normalize_replay_receipt,
+    TOOL_MEASUREMENTS_METADATA_KEY,
+    _recompute_work_summary,
     ToolMeasurementError,
     classify_tool_outcome,
     normalize_cost_measurement,
@@ -1167,6 +1171,7 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
         bt_broker_receipt = next(r for r in broker_receipts if r["effective_tool"] == PERSONA_RESEARCH_BACKTEST_TOOL)
         replay_receipt["original_attempt_id"] = bt_broker_receipt["attempt_id"]
         replay_receipt["work_ref"] = bt_broker_receipt["work_ref"]
+        replay_receipt["original_source_event_id"] = bt_broker_receipt["source_event_id"]
         st_rep, body_rep = _http_post(
             "/api/personas/persona-e2e/tool-measurements/replays",
             {"replay_receipt": replay_receipt},
@@ -1254,3 +1259,773 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
         p_server.should_exit = True
         r_thread.join(timeout=5)
         p_thread.join(timeout=5)
+
+
+def _replay_body(replay_id: str, *, work_ref: str = "w1", event: str | None = "e1", **overrides: Any) -> dict[str, Any]:
+    body = {
+        "replay_receipt_id": replay_id,
+        "original_attempt_id": "attempt-shared",
+        "work_ref": work_ref,
+        "tenant_id": "tenant-alpha",
+        "persona_id": "persona-alpha",
+        "verifier": "verifier:independent-replay",
+        "status": "verified",
+        **overrides,
+    }
+    if event is not None:
+        body["original_source_event_id"] = event
+    return body
+
+
+def _attribution_owner(tmp_path: Path, receipts: list[dict[str, Any]]):
+    persona_owner, store_path = _make_persona_owner(tmp_path)
+    owner = PersistentToolMeasurementOwner(persona_owner)
+    owner.record_receipts(persona_id="persona-alpha", tenant_id="tenant-alpha", receipts=receipts, actor_id="test")
+
+    def record(body: dict[str, Any]) -> dict[str, Any]:
+        return owner.record_replay_receipt(
+            persona_id="persona-alpha", tenant_id="tenant-alpha", replay_receipt=body, actor_id="test"
+        )
+
+    def reload() -> dict[str, Any]:
+        fresh = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+        return fresh.get_measurements(persona_id="persona-alpha", tenant_id="tenant-alpha")
+
+    return record, reload, store_path
+
+
+def _shared_attempt_receipts() -> list[dict[str, Any]]:
+    """Two works on one attempt id; w1 has two source events, one pending and one failed."""
+    return [
+        _make_receipt(source_event_id=event, attempt_id="attempt-shared", work_ref=work, outcome_category=outcome)
+        for event, work, outcome in (
+            ("e1", "w1", "success"),
+            ("e1-pending", "w1", "pending"),
+            ("e2", "w2", "timeout"),
+        )
+    ]
+
+
+def test_replay_verifies_only_the_named_receipt_across_reload(tmp_path):
+    record, reload, store_path = _attribution_owner(tmp_path, _shared_attempt_receipts())
+    before = reload()
+
+    body = _replay_body("rp-1")
+    assert record(body)["work_summary"]["reproducibility_status"] == "verified"
+
+    view = reload()
+    statuses = {r["source_event_id"]: r["reproducibility"]["status"] for r in view["receipts"]}
+    assert statuses == {"e1": "verified", "e1-pending": "pending", "e2": "pending"}
+    assert view["works"]["w1"]["replay_count"] == 1
+    assert view["works"]["w2"] == before["works"]["w2"]
+    assert view["aggregates"]["reproducibility_counts"]["verified"] == 1
+    assert view["aggregates"]["reproducibility_counts"]["pending"] == 1
+    for key in ("attempt_denominator", "owner_metered_cost_by_currency", "attempt_outcome_counts", "work_outcome_counts"):
+        assert view["aggregates"][key] == before["aggregates"][key]
+
+    # A second event within w1 is verified on its own; an omitted source is fine when unique.
+    record(_replay_body("rp-2", event="e1-pending", status="diverged"))
+    record(_replay_body("rp-3", work_ref="w2", event=None))
+    view = reload()
+    statuses = {r["source_event_id"]: r["reproducibility"]["status"] for r in view["receipts"]}
+    assert statuses == {"e1": "verified", "e1-pending": "diverged", "e2": "verified"}
+    assert (view["works"]["w1"]["replay_count"], view["works"]["w2"]["replay_count"]) == (2, 1)
+
+    # Exact retry: deduplicated, no write. Reusing the id for anything else is a conflict.
+    stored = store_path.read_bytes()
+    retry = record(body)
+    assert retry["deduplicated"] is True
+    assert retry["work_summary"] == view["works"]["w1"]
+    for changed in (
+        _replay_body("rp-1", work_ref="w2", event="e2"),
+        _replay_body("rp-1", event="e1-pending"),
+        _replay_body("rp-1", event=None),
+        _replay_body("rp-1", status="diverged"),
+        _replay_body("rp-1", replayed_at="2026-01-01T00:00:00Z"),
+    ):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record(changed)
+        assert (exc.value.status_code, exc.value.reason) == (409, "replay_receipt_conflict")
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({"work_ref": "w-unrelated"}, "original_attempt_not_found"),
+        ({"original_source_event_id": "e2"}, "original_attempt_not_found"),
+        ({"original_source_event_id": "e-missing"}, "original_attempt_not_found"),
+        ({"original_attempt_id": "attempt-other"}, "original_attempt_not_found"),
+        ({"original_source_event_id": None}, "original_attempt_ambiguous"),
+        ({"verifier": "sim-harness"}, "replay_provenance_mismatch"),
+        ({"is_simulation": True}, "replay_provenance_mismatch"),
+        ({"source_kind": "mock"}, "replay_provenance_mismatch"),
+        ({"original_source_event_id": "e-sim", "work_ref": "w3"}, "replay_provenance_mismatch"),
+        ({"tenant_id": "tenant-other"}, "tenant_mismatch"),
+        ({"persona_id": "persona-other"}, "persona_mismatch"),
+    ],
+)
+def test_replay_rejection_writes_nothing(tmp_path, overrides, reason):
+    simulated = _make_receipt(
+        source_event_id="e-sim", attempt_id="attempt-shared", work_ref="w3", producer="sim-harness"
+    )
+    record, reload, store_path = _attribution_owner(tmp_path, [*_shared_attempt_receipts(), simulated])
+    stored = store_path.read_bytes()
+
+    with pytest.raises(ToolMeasurementError) as exc:
+        record({**_replay_body("rp-rejected"), **overrides})
+
+    assert exc.value.reason == reason
+    assert store_path.read_bytes() == stored
+    assert reload()["replay_receipts"] == []
+
+
+def test_simulated_replay_still_attaches_to_its_simulated_receipt(tmp_path):
+    simulated = _make_receipt(
+        source_event_id="e-sim", attempt_id="attempt-shared", work_ref="w3", producer="sim-harness"
+    )
+    record, reload, _ = _attribution_owner(tmp_path, [*_shared_attempt_receipts(), simulated])
+
+    record(_replay_body("rp-sim", work_ref="w3", event="e-sim", verifier="sim-harness", status="diverged"))
+
+    view = reload()
+    assert view["works"]["w3"]["reproducibility_status"] == "diverged"
+    assert {view["works"][w]["replay_count"] for w in ("w1", "w2")} == {0}
+
+
+@pytest.mark.parametrize(
+    "attempts, replay_overrides, verified",
+    [
+        (("attempt-shared", "attempt-shared"), {}, 1),
+        (("attempt-shared", "attempt-w2"), {}, 1),
+        (("attempt-shared", "attempt-w2"), {"work_ref": "w2"}, 0),
+        (("attempt-shared", "attempt-w2"), {"original_attempt_id": "attempt-w2"}, 0),
+    ],
+)
+def test_experience_consolidation_counts_a_replay_for_its_own_work_only(attempts, replay_overrides, verified):
+    """Receipts stay pending (no backfill), so only the work summary link can confer verification."""
+    receipts = [
+        _make_receipt(source_event_id=f"e{i}", attempt_id=attempt, work_ref=f"w{i}")
+        for i, attempt in enumerate(attempts, start=1)
+    ]
+    result = consolidate_tool_measurements_for_experience(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        hypothesis_class="replay_attribution",
+        target_tool="research_run_backtest",
+        receipts=receipts,
+        replay_receipts=[{**_replay_body("rp-1"), **replay_overrides}],
+    )
+
+    distribution = result["tool_experience"]["replay_distribution"]
+    assert (distribution["verified"], distribution["pending"]) == (verified, 2 - verified)
+
+
+def _actual_receipt(**overrides: Any) -> dict[str, Any]:
+    markers = {k: overrides.pop(k) for k in ("is_simulation", "simulated") if k in overrides}
+    fields = {"source_event_id": "e1", "attempt_id": "attempt-shared", "work_ref": "w1", "producer": "actual-owner"}
+    return {**_make_receipt(**{**fields, **overrides}), **markers}
+
+
+def _ingest(store_path: Path, receipts: list[dict[str, Any]]) -> dict[str, Any]:
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    return owner.record_receipts(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", receipts=receipts, actor_id="test"
+    )
+
+
+def _assert_conflict(store_path: Path, write, reason: str) -> None:
+    stored = store_path.read_bytes()
+    with pytest.raises(ToolMeasurementError) as exc:
+        write()
+    assert (exc.value.status_code, exc.value.reason) == (409, reason)
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("marker", ["is_simulation", "simulated"])
+def test_simulated_original_receipt_keeps_its_class_across_reload(tmp_path, marker):
+    flagged = _actual_receipt(**{marker: True})
+    record, reload, store_path = _attribution_owner(tmp_path, [flagged])
+
+    assert reload()["receipts"][0]["is_simulation"] is True
+    _assert_conflict(store_path, lambda: record(_replay_body("rp-real")), "replay_provenance_mismatch")
+    stored = store_path.read_bytes()
+    assert _ingest(store_path, [flagged])["deduplicated"] == 1
+    assert store_path.read_bytes() == stored
+    _assert_conflict(store_path, lambda: _ingest(store_path, [_actual_receipt()]), "receipt_conflict")
+
+
+@pytest.mark.parametrize("marker", ["is_simulation", "simulated"])
+def test_receipt_id_reuse_cannot_turn_real_evidence_simulated(tmp_path, marker):
+    _, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    _assert_conflict(store_path, lambda: _ingest(store_path, [_actual_receipt(**{marker: True})]), "receipt_conflict")
+
+
+@pytest.mark.parametrize("marker", [{"is_simulation": True}, {"simulated": True}, {"source_kind": "mock"}])
+@pytest.mark.parametrize("producer", ["actual-owner", "sim-harness"])
+def test_replay_id_reuse_cannot_change_simulation_class(tmp_path, producer, marker):
+    record, reload, store_path = _attribution_owner(tmp_path, [_actual_receipt(producer=producer)])
+    plain = _replay_body("rp")
+    flagged = {**plain, **marker}
+    first, changed = (plain, flagged) if producer == "actual-owner" else (flagged, plain)
+
+    record(first)
+    view = reload()
+    assert view["works"]["w1"]["replay_count"] == 1
+    assert view["works"]["w1"]["reproducibility_status"] == "verified"
+    assert view["replay_receipts"][0].get("is_simulation", False) is (producer == "sim-harness")
+    stored = store_path.read_bytes()
+    assert record(first)["deduplicated"] is True
+    assert store_path.read_bytes() == stored
+    _assert_conflict(store_path, lambda: record(changed), "replay_receipt_conflict")
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_omitted_source_is_bound_to_the_receipt_it_resolved_to(tmp_path, evict):
+    record, reload, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    omitted = _replay_body("rp", event=None)
+    assert record(omitted)["replay_receipt"]["original_source_event_id"] == "e1"
+
+    later = [_actual_receipt(source_event_id="e2", effective_tool="other_tool", outcome_category="pending")]
+    if evict:
+        # 199 other-work receipts plus e2 push e1 past the 200-record cap.
+        for start in range(0, 199, 50):
+            _ingest(store_path, [
+                _actual_receipt(source_event_id=f"x{i}", attempt_id=f"x{i}", work_ref="w2")
+                for i in range(start, min(start + 50, 199))
+            ])
+    _ingest(store_path, later)
+
+    stored = store_path.read_bytes()
+    assert record(omitted)["deduplicated"] is True
+    assert store_path.read_bytes() == stored
+    _assert_conflict(store_path, lambda: record(_replay_body("rp")), "replay_receipt_conflict")
+
+    view = reload()
+    by_event = {r["source_event_id"]: r for r in view["receipts"]}
+    assert ("e1" in by_event) is (not evict)
+    assert by_event["e2"]["reproducibility"]["status"] == "pending"
+    assert view["works"]["w1"]["replay_count"] == (0 if evict else 1)
+    assert view["works"]["w1"]["attempt_count"] == 1
+    assert view["works"]["w1"]["cost_summary"]["zero_with_source_attempts"] == 1
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    other = owner.get_measurements(**scope, effective_tool="other_tool")["works"]["w1"]
+    assert (other["reproducibility_status"], other["replay_count"]) == ("pending", 0)
+    experience = consolidate_tool_measurements_for_experience(
+        **scope,
+        hypothesis_class="replay_attribution",
+        target_tool="other_tool",
+        receipts=view["receipts"],
+        replay_receipts=view["replay_receipts"],
+        min_real_works=1,
+    )["tool_experience"]["replay_distribution"]
+    assert (experience["verified"], experience["pending"]) == (0, 1)
+
+
+@pytest.mark.parametrize("source", ["e1", None])
+def test_retained_replay_is_not_inherited_by_a_different_receipt(tmp_path, source):
+    record, reload, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    replay = _replay_body("rp", event=source)
+    record(replay)
+    different = _actual_receipt(
+        producer="other-owner",
+        effective_tool="other_tool",
+        outcome_category="pending",
+        reproducibility={"input_digest": "sha256:other-input", "result_digest": "sha256:other-result"},
+    )
+
+    _assert_conflict(store_path, lambda: _ingest(store_path, [different]), "receipt_conflict")
+    for start in range(0, 200, 50):
+        _ingest(store_path, [
+            _actual_receipt(source_event_id=f"x{i}", attempt_id=f"x{i}", work_ref="w2")
+            for i in range(start, start + 50)
+        ])
+    assert "e1" not in {r["source_event_id"] for r in reload()["receipts"]}
+    # A batch carrying the conflict writes none of its other receipts either.
+    fresh = _actual_receipt(source_event_id="e-new", attempt_id="e-new", work_ref="w3")
+    _assert_conflict(store_path, lambda: _ingest(store_path, [fresh, different]), "receipt_conflict")
+    assert record(replay)["deduplicated"] is True
+
+    assert _ingest(store_path, [_actual_receipt()])["added"] == 1
+    view = reload()
+    assert view["works"]["w1"]["reproducibility_status"] == "verified"
+    assert view["works"]["w1"]["replay_count"] == 1
+    assert view["works"]["w1"]["attempt_count"] == 1
+    _assert_conflict(store_path, lambda: _ingest(store_path, [different]), "receipt_conflict")
+
+
+def test_stored_replay_without_a_source_confers_nothing(tmp_path):
+    """Records written before source binding are not migrated and cannot be attributed."""
+    _, reload, _ = _attribution_owner(tmp_path, [_actual_receipt()])
+    legacy = _replay_body("rp-legacy", event=None)
+    result = consolidate_tool_measurements_for_experience(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        hypothesis_class="replay_attribution",
+        target_tool="research_run_backtest",
+        receipts=reload()["receipts"],
+        replay_receipts=[legacy],
+        min_real_works=1,
+    )["tool_experience"]["replay_distribution"]
+    assert (result["verified"], result["pending"]) == (0, 1)
+
+
+def _persist_old_writer_state(store_path: Path, replays: list[dict[str, Any]]) -> None:
+    """Store replays with summaries linked the way the pre-fix writer linked them: work or attempt."""
+    persona_owner = PersistentPersonaOwner.from_json_path(store_path)
+    persona = persona_owner.get("persona-alpha").model_dump(mode="json")
+    state = persona["metadata"][TOOL_MEASUREMENTS_METADATA_KEY]
+    state["replay_receipts"] = replays
+    for work_ref, summary in state["work_summaries"].items():
+        attempts = set(summary["attempt_ids"])
+        linked = [r for r in replays if r["work_ref"] == work_ref or r["original_attempt_id"] in attempts]
+        if linked:
+            summary.update(reproducibility_status="verified", replay_count=len(linked))
+    committed, _ = persona_owner.try_metadata_cas(
+        "persona-alpha",
+        guard=lambda snap: True,
+        metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: state},
+        actor_id="legacy-writer-fixture",
+    )
+    assert committed
+
+
+@pytest.mark.parametrize("source", ["e1", None])
+@pytest.mark.parametrize("evicted", [False, True])
+def test_historical_summaries_are_reconciled_with_retained_evidence(tmp_path, source, evicted):
+    _, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    body = _replay_body("rp", event=source)
+    replay = validate_and_normalize_replay_receipt(
+        body, expected_tenant_id="tenant-alpha", expected_persona_id="persona-alpha"
+    )
+    if evicted:
+        # 199 w2 receipts plus a later pending w1 event push e1 past the 200-record cap.
+        for start in range(0, 199, 50):
+            _ingest(store_path, [
+                _actual_receipt(source_event_id=f"x{i}", attempt_id=f"x{i}", work_ref="w2")
+                for i in range(start, min(start + 50, 199))
+            ])
+        later = _actual_receipt(source_event_id="e2", outcome_category="pending")
+    else:
+        later = _actual_receipt(source_event_id="e2", work_ref="w2", outcome_category="timeout")
+    _ingest(store_path, [later])
+    _persist_old_writer_state(store_path, [replay])
+    stored = store_path.read_bytes()
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    view = owner.get_measurements(**scope)
+    # A retained, explicitly named receipt keeps its replay; nothing else inherits it.
+    expected = 1 if source and not evicted else 0
+    works = view["works"]
+    assert sum(w["replay_count"] for w in works.values()) == expected
+    assert view["aggregates"]["reproducibility_counts"]["verified"] == expected
+    later_work = later["work_ref"]
+    assert (works[later_work]["reproducibility_status"] == "verified") is False
+    assert owner.get_work_summary(**scope, work_ref=later_work)["work"] == works[later_work]
+
+    resent = _ingest(store_path, [later])
+    assert (resent["deduplicated"], resent["affected_works"]) == (1, {later_work: works[later_work]})
+    retry = owner.record_replay_receipt(**scope, replay_receipt=body, actor_id="test")
+    assert (retry["deduplicated"], retry["work_summary"]) == (True, works.get("w1"))
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("original_source_event_id", "e" * 160 + "X"),
+        ("original_source_event_id", False),
+        ("original_source_event_id", []),
+        ("original_source_event_id", ""),
+        ("original_attempt_id", "a" * 160 + "X"),
+        ("original_attempt_id", 7),
+        ("work_ref", "w" * 200 + "X"),
+        ("work_ref", ["w"]),
+        ("replay_receipt_id", "r" * 160 + "X"),
+    ],
+)
+def test_replay_identity_cannot_be_truncated_or_coerced(tmp_path, field, value):
+    receipt = _actual_receipt(source_event_id="e" * 160, attempt_id="a" * 160, work_ref="w" * 200)
+    record, reload, store_path = _attribution_owner(tmp_path, [receipt])
+    body = {
+        **_replay_body("r" * 160, work_ref="w" * 200, event="e" * 160),
+        "original_attempt_id": "a" * 160,
+    }
+    stored = store_path.read_bytes()
+
+    with pytest.raises(ToolMeasurementError) as exc:
+        record({**body, field: value})
+    assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+    assert store_path.read_bytes() == stored
+
+    # Values at the limit, and a null source, still resolve to the unique receipt.
+    assert record({**body, "original_source_event_id": None})["replay_receipt"]["original_source_event_id"] == "e" * 160
+    assert reload()["aggregates"]["reproducibility_counts"]["verified"] == 1
+
+
+@pytest.mark.parametrize("field, limit", [("source_event_id", 160), ("attempt_id", 160), ("work_ref", 200)])
+def test_receipt_identity_cannot_alias_another_identity(tmp_path, field, limit):
+    receipt = _actual_receipt(**{field: "x" * limit})
+    _, _, store_path = _attribution_owner(tmp_path, [receipt])
+    stored = store_path.read_bytes()
+
+    for value in ("x" * limit + "X", 7, ["x"], "a\u0000b", "x\u001f"):
+        with pytest.raises(ToolMeasurementError) as exc:
+            _ingest(store_path, [{**receipt, field: value}])
+        assert (exc.value.status_code, exc.value.reason) == (422, "invalid_receipt_identity")
+        assert store_path.read_bytes() == stored
+    assert _ingest(store_path, [receipt])["deduplicated"] == 1
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "persona_id"])
+def test_scope_identity_cannot_be_truncated_into_a_match(field):
+    scope = {"tenant_id": "t" * 120, "persona_id": "p" * 120}
+    expected = {f"expected_{k}": v for k, v in scope.items()}
+    for validate, body, reason in (
+        (validate_and_normalize_receipt, _actual_receipt(**scope), "invalid_receipt_identity"),
+        (validate_and_normalize_replay_receipt, _replay_body("rp", **scope), "invalid_replay_identity"),
+    ):
+        assert validate(body, **expected)[field] == scope[field]
+        with pytest.raises(ToolMeasurementError) as exc:
+            validate({**body, field: scope[field] + "X"}, **expected)
+        assert (exc.value.status_code, exc.value.reason) == (422, reason)
+
+
+def test_replay_control_characters_cannot_stand_in_for_spaces(tmp_path):
+    record, _, store_path = _attribution_owner(tmp_path, [_actual_receipt(work_ref="a b")])
+    stored = store_path.read_bytes()
+    with pytest.raises(ToolMeasurementError) as exc:
+        record(_replay_body("rp", work_ref="a\u0000b"))
+    assert exc.value.reason == "invalid_replay_identity"
+    assert store_path.read_bytes() == stored
+
+
+def _persist_attempt_wide_backfill(store_path: Path, replay_body: dict[str, Any]) -> None:
+    """Store what the pre-fix writer stored: the replay, its verdict on every receipt of the attempt."""
+    persona_owner = PersistentPersonaOwner.from_json_path(store_path)
+    state = persona_owner.get("persona-alpha").model_dump(mode="json")["metadata"][TOOL_MEASUREMENTS_METADATA_KEY]
+    replay = validate_and_normalize_replay_receipt(
+        replay_body, expected_tenant_id="tenant-alpha", expected_persona_id="persona-alpha"
+    )
+    for rec in state["receipts"]:
+        rec["reproducibility"].update({
+            key: replay[key]
+            for key in ("status", "verifier", "replayed_at", "tolerance", "replay_receipt_ref", "original_attempt_id")
+        })
+    state["replay_receipts"].append(replay)
+    committed, _ = persona_owner.try_metadata_cas(
+        "persona-alpha",
+        guard=lambda snap: True,
+        metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: state},
+        actor_id="legacy-writer-fixture",
+    )
+    assert committed
+
+
+@pytest.mark.parametrize("status", ["verified", "diverged"])
+@pytest.mark.parametrize(
+    "other_work, verifier, named",
+    [
+        ("w2", "verifier:independent-replay", "e1"),
+        ("w2", "verifier:independent-replay", "e2"),
+        ("w1", "verifier:independent-replay", "e1"),
+        ("w2", "sim-harness", "e1"),
+    ],
+)
+def test_unattributed_historical_backfill_confers_nothing(tmp_path, other_work, verifier, named, status):
+    works = {"e1": "w1", "e2": other_work}
+    tools = {"e1": "tool_a", "e2": "tool_b"}
+    receipts = [
+        _actual_receipt(source_event_id=e, work_ref=works[e], effective_tool=tools[e])
+        for e in works
+    ]
+    _, _, store_path = _attribution_owner(tmp_path, receipts)
+    body = _replay_body("rp", work_ref=works[named], event=named, verifier=verifier, status=status)
+    _persist_attempt_wide_backfill(store_path, body)
+    stored = store_path.read_bytes()
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    view = owner.get_measurements(**scope)
+    # Only the receipt the real replay names keeps the verdict; a simulated replay names none.
+    proven = None if verifier == "sim-harness" else named
+    for event, tool in tools.items():
+        expected = status if event == proven else "pending"
+        filtered = owner.get_measurements(**scope, effective_tool=tool)["works"][works[event]]
+        assert filtered["reproducibility_status"] == expected
+        if works["e1"] != works["e2"]:
+            assert view["works"][works[event]]["reproducibility_status"] == expected
+            assert owner.get_work_summary(**scope, work_ref=works[event])["work"] == view["works"][works[event]]
+        experience = consolidate_tool_measurements_for_experience(
+            **scope,
+            hypothesis_class="replay_attribution",
+            target_tool=tool,
+            receipts=view["receipts"],
+            replay_receipts=view["replay_receipts"],
+            min_real_works=1,
+        )["tool_experience"]["replay_distribution"]
+        assert experience[expected] == 1
+    assert _ingest(store_path, [receipts[1]])["affected_works"] == {other_work: view["works"][other_work]}
+    assert store_path.read_bytes() == stored
+
+
+def test_bound_and_ingested_verdicts_survive_without_a_retained_replay(tmp_path):
+    ingested = _actual_receipt(
+        source_event_id="e2",
+        attempt_id="a2",
+        work_ref="w2",
+        reproducibility={"status": "diverged", "replay_receipt_ref": "replay_receipt:producer"},
+    )
+    record, reload, _ = _attribution_owner(tmp_path, [_actual_receipt(), ingested])
+    record(_replay_body("rp"))
+
+    for receipt, expected in zip(reload()["receipts"], ("verified", "diverged")):
+        summary = _recompute_work_summary(receipt["work_ref"], [receipt], [])
+        assert summary["reproducibility_status"] == expected
+
+
+@pytest.mark.parametrize("replay_order", [("e1", "e2"), ("e2", "e1")])
+def test_simulated_replay_cannot_speak_for_a_work_decided_by_real_evidence(tmp_path, replay_order):
+    real = _actual_receipt(effective_tool="tool_a")
+    simulated = _actual_receipt(
+        source_event_id="e2", producer="sim-harness", effective_tool="tool_b", outcome_category="pending"
+    )
+    record, reload, store_path = _attribution_owner(tmp_path, [real, simulated])
+    bodies = {
+        "e1": _replay_body("rp-real"),
+        "e2": _replay_body("rp-sim", event="e2", verifier="sim-harness", status="diverged"),
+    }
+    record(bodies[replay_order[0]])
+    record(bodies[replay_order[1]])
+
+    view = reload()
+    work = view["works"]["w1"]
+    assert (work["effective_tool"], work["reproducibility_status"], work["replay_count"]) == ("tool_a", "verified", 1)
+    assert work["attempt_count"] == 1
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    filtered = owner.get_measurements(**scope, effective_tool="tool_a")["works"]["w1"]
+    assert (filtered["reproducibility_status"], filtered["replay_count"]) == ("verified", 1)
+    # The simulated work keeps its own failure evidence.
+    own = owner.get_measurements(**scope, effective_tool="tool_b")["works"]["w1"]
+    assert (own["reproducibility_status"], own["replay_count"]) == ("diverged", 1)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"verifier": ["sim-harness"]},
+        {"verifier": "v" * 121},
+        {"verifier": "verifier:x\n"},
+        {"original_source_event_id": "e1\n"},
+        {"work_ref": "w1\r"},
+        {"original_attempt_id": "\tattempt-shared"},
+        {"status": "verified\n"},
+        {"source_kind": ["mock"]},
+        {"is_simulation": "true"},
+        {"simulated": 1},
+        {"replayed_at": "t" * 65},
+        {"result_digest": "d" * 129},
+        {"input_digest": 7},
+        {"replay_receipt_ref": "r" * 201},
+        {"replay_receipt_ref": "   "},
+        {"tolerance": {"abs_tol": "0.1"}},
+        {"tolerance": {"rel_tol": float("nan")}},
+        {"tolerance": [0.1]},
+        {"artifact_refs": "ref"},
+        {"artifact_refs": ["r" * 201]},
+        {"artifact_refs": [str(i) for i in range(17)]},
+    ],
+)
+def test_replay_values_that_would_alias_are_rejected_without_a_write(tmp_path, overrides):
+    record, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    stored = store_path.read_bytes()
+    with pytest.raises(ToolMeasurementError) as exc:
+        record({**_replay_body("rp"), **overrides})
+    assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+    assert store_path.read_bytes() == stored
+
+
+def test_replay_values_at_their_limits_are_kept_and_retried_exactly(tmp_path):
+    record, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    body = _replay_body(
+        "rp",
+        verifier="v" * 120,
+        replay_receipt_ref="r" * 200,
+        result_digest="d" * 128,
+        tolerance={"abs_tol": 0.0, "rel_tol": 1},
+        artifact_refs=["a" * 200] + [str(i) for i in range(15)],
+    )
+    stored_replay = record(body)["replay_receipt"]
+    for key in ("verifier", "replay_receipt_ref", "result_digest", "artifact_refs"):
+        assert stored_replay[key] == body[key]
+    stored = store_path.read_bytes()
+    assert record(body)["deduplicated"] is True
+    for key in ("verifier", "replay_receipt_ref", "result_digest"):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record({**body, key: body[key] + "X"})
+        assert exc.value.reason == "invalid_replay_identity"
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source_event_id": "e1\n"},
+        {"source_event_id": "\te1"},
+        {"work_ref": "w1\r"},
+        {"is_simulation": "true"},
+        {"simulated": 1},
+        {"cost": {"source": ["mock"]}},
+    ],
+)
+def test_receipt_values_that_would_alias_are_rejected_without_a_write(tmp_path, overrides):
+    _, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    stored = store_path.read_bytes()
+    with pytest.raises(ToolMeasurementError) as exc:
+        _ingest(store_path, [{**_actual_receipt(), **overrides}])
+    assert (exc.value.status_code, exc.value.reason) == (422, "invalid_receipt_identity")
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("verifier", ["verifier:independent-replay", "sim-harness"])
+def test_historical_backfill_with_an_empty_ref_confers_nothing(tmp_path, verifier):
+    """The old writer stored a blank replay_receipt_ref as an empty string."""
+    receipts = [
+        _actual_receipt(effective_tool="tool_1"),
+        _actual_receipt(source_event_id="e2", work_ref="w2", effective_tool="tool_2"),
+    ]
+    _, _, store_path = _attribution_owner(tmp_path, receipts)
+    persona_owner = PersistentPersonaOwner.from_json_path(store_path)
+    state = persona_owner.get("persona-alpha").model_dump(mode="json")["metadata"][TOOL_MEASUREMENTS_METADATA_KEY]
+    replay = validate_and_normalize_replay_receipt(
+        _replay_body("rp", verifier=verifier), expected_tenant_id="tenant-alpha", expected_persona_id="persona-alpha"
+    )
+    replay["replay_receipt_ref"] = ""
+    for rec in state["receipts"]:
+        rec["reproducibility"].update({
+            key: replay[key]
+            for key in ("status", "verifier", "replayed_at", "tolerance", "replay_receipt_ref", "original_attempt_id")
+        })
+    state["replay_receipts"].append(replay)
+    committed, _ = persona_owner.try_metadata_cas(
+        "persona-alpha",
+        guard=lambda snap: True,
+        metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: state},
+        actor_id="legacy-writer-fixture",
+    )
+    assert committed
+    stored = store_path.read_bytes()
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    work = owner.get_work_summary(**scope, work_ref="w2")["work"]
+    assert (work["reproducibility_status"], work["replay_count"]) == ("pending", 0)
+    assert owner.get_measurements(**scope, effective_tool="tool_2")["works"]["w2"] == work
+    assert _ingest(store_path, [receipts[1]])["affected_works"] == {"w2": work}
+    proven = 0 if verifier == "sim-harness" else 1
+    assert owner.get_measurements(**scope)["aggregates"]["reproducibility_counts"]["verified"] == proven
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("space", ["\u3000", "\u00a0"])
+def test_unicode_padded_identity_is_refused_and_never_reads_another_work(tmp_path, space):
+    record, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    record(_replay_body("rp"))
+    stored = store_path.read_bytes()
+
+    for field in ("source_event_id", "attempt_id", "work_ref", "producer", "producer_revision"):
+        for value in (f"w1{space}", f"{space}w1", space):
+            with pytest.raises(ToolMeasurementError) as exc:
+                _ingest(store_path, [_actual_receipt(**{"source_event_id": "e2", field: value})])
+            assert (exc.value.status_code, exc.value.reason) == (422, "invalid_receipt_identity")
+    for overrides in (
+        {"verifier": space},
+        {"work_ref": f"w1{space}"},
+        {"original_source_event_id": space},
+        {"original_attempt_id": f"attempt-shared{space}"},
+        {"replay_receipt_id": f"rp{space}"},
+    ):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record({**_replay_body("rp2"), **overrides})
+        assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    padded = f"w1{space}"
+    view = owner.get_measurements(**scope, work_ref=padded)
+    assert (view["works"], view["receipts"], view["replay_receipts"]) == ({}, [], [])
+    with pytest.raises(ToolMeasurementError) as exc:
+        owner.get_work_summary(**scope, work_ref=padded)
+    assert (exc.value.status_code, exc.value.reason) == (404, "work_not_found")
+    # ASCII padding is trimmed the same way on write and read.
+    assert owner.get_work_summary(**scope, work_ref=" w1 ")["work"]["reproducibility_status"] == "verified"
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("supplied", [None, "2026-12-07T10:00:03Z"])
+def test_replay_time_retries_across_time_and_rejects_blank_or_changed_values(tmp_path, supplied):
+    persona_owner, store_path = _make_persona_owner(tmp_path)
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    PersistentToolMeasurementOwner(persona_owner).record_receipts(**scope, receipts=[_actual_receipt()], actor_id="test")
+
+    def record(second: int, **overrides: Any) -> dict[str, Any]:
+        owner = PersistentToolMeasurementOwner(
+            PersistentPersonaOwner.from_json_path(store_path),
+            now_fn=lambda: datetime(2026, 12, 7, 11, 0, second, tzinfo=timezone.utc),
+        )
+        return owner.record_replay_receipt(
+            **scope, replay_receipt={**_replay_body("rp"), **overrides}, actor_id="test"
+        )
+
+    stored = store_path.read_bytes()
+    for blank in ("", "   ", "\u3000"):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record(0, replayed_at=blank)
+        assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+    assert store_path.read_bytes() == stored
+
+    body = {"replayed_at": supplied} if supplied else {}
+    assert record(1, **body)["deduplicated"] is False
+    stored = store_path.read_bytes()
+    assert record(2, **body)["deduplicated"] is True
+    with pytest.raises(ToolMeasurementError) as exc:
+        record(3, replayed_at="2026-12-07T10:00:04Z")
+    assert (exc.value.status_code, exc.value.reason) == (409, "replay_receipt_conflict")
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("event", ["e1", None])
+@pytest.mark.parametrize("cost", [
+    {"cost_source": "simulation", "amount": 0},
+    {"cost_source": "mock", "amount": 1},
+    {"source": "actual-owner", "cost_source": "fixture", "amount": 0},
+])
+def test_cost_source_simulation_marker_survives_incomplete_billing(tmp_path, cost, event):
+    record, reload, store_path = _attribution_owner(tmp_path, [_actual_receipt(cost=cost)])
+    assert reload()["receipts"][0]["is_simulation"] is True
+
+    stored = store_path.read_bytes()
+    assert _ingest(store_path, [_actual_receipt(cost=cost)])["deduplicated"] == 1
+    assert store_path.read_bytes() == stored
+    real = {**cost, "cost_source": "actual-owner"}
+    _assert_conflict(store_path, lambda: _ingest(store_path, [_actual_receipt(cost=real)]), "receipt_conflict")
+    _assert_conflict(store_path, lambda: record(_replay_body("rp", event=event)), "replay_provenance_mismatch")
+
+    view = reload()
+    work = view["works"]["w1"]
+    assert (work["reproducibility_status"] == "verified", work["replay_count"]) == (False, 0)
+    assert work["cost_summary"]["zero_with_source_attempts"] == 0
+    experience = consolidate_tool_measurements_for_experience(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        hypothesis_class="replay_attribution",
+        target_tool=view["receipts"][0]["effective_tool"],
+        receipts=view["receipts"],
+        replay_receipts=view["replay_receipts"],
+        min_real_works=1,
+    )
+    assert (experience.get("tool_experience") or {}).get("replay_distribution", {}).get("verified", 0) == 0

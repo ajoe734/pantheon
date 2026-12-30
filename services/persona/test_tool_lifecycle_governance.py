@@ -49,7 +49,12 @@ from services.persona.tool_lifecycle_governance import (
     validate_deprioritise_harness_preference,
 )
 from services.persona.tool_profile_revisions import PersistentToolProfileRevisionOwner
-from services.persona.tool_usage_measurements import PersistentToolMeasurementOwner
+from services.persona.tool_usage_measurements import (
+    TOOL_MEASUREMENTS_METADATA_KEY,
+    PersistentToolMeasurementOwner,
+    _prune_bounded_measurement_state,
+    validate_and_normalize_replay_receipt,
+)
 from services.persona.write_owner import (
     CreatePersonaRequest,
     PersistentCapabilitySnapshotOwner,
@@ -4224,6 +4229,51 @@ def test_p03_reconcile_isolates_missing_request_id_and_handles_rejected_pending_
     assert "research_run_backtest" not in prof["active_grants"]
 
 
+def _inject_legacy_replay(stack: dict[str, Any], replay_body: dict[str, Any]) -> None:
+    """Persist the contaminated state the pre-fix P3-A writer produced (RES-P03-003).
+
+    Records stored before the fix keep this shape, so consumers must still defend against it.
+    The old writer matched on attempt_id alone and backfilled every receipt sharing it.
+    """
+    pid, tid = replay_body["persona_id"], replay_body["tenant_id"]
+    persona_owner = stack["measurement_owner"]._persona_owner
+    replay = validate_and_normalize_replay_receipt(replay_body, expected_tenant_id=tid, expected_persona_id=pid)
+    persona = persona_owner.get(pid).model_dump(mode="json")
+    state = copy.deepcopy(persona["metadata"][TOOL_MEASUREMENTS_METADATA_KEY])
+    for rec in state["receipts"]:
+        if rec["attempt_id"] == replay["original_attempt_id"]:
+            rec["reproducibility"].update(
+                {k: replay[k] for k in ("status", "verifier", "replayed_at", "tolerance", "replay_receipt_ref", "original_attempt_id")}
+            )
+    state["replay_receipts"].append(replay)
+    committed, _ = persona_owner.try_metadata_cas(
+        pid,
+        guard=lambda snap: True,
+        metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: _prune_bounded_measurement_state(state)},
+        actor_id="legacy-writer-fixture",
+    )
+    assert committed
+
+
+def _assert_replay_write_rejected(
+    stack: dict[str, Any],
+    headers: dict[str, str],
+    idempotency_key: str,
+    replay_body: dict[str, Any],
+    reason: str,
+) -> None:
+    pid, tid = replay_body["persona_id"], replay_body["tenant_id"]
+    before = stack["measurement_owner"].get_measurements(persona_id=pid, tenant_id=tid)
+    resp = stack["persona_client"].post(
+        f"/api/personas/{pid}/tool-measurements/replays",
+        headers={**headers, "Idempotency-Key": idempotency_key},
+        json={"replay_receipt": replay_body},
+    )
+    assert resp.status_code == (404 if reason == "original_attempt_not_found" else 409), resp.text
+    assert resp.json()["detail"]["reason"] == reason, resp.text
+    assert stack["measurement_owner"].get_measurements(persona_id=pid, tenant_id=tid) == before
+
+
 def test_p03_simulated_replay_backfill_excluded_while_real_replay_preserved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4276,27 +4326,23 @@ def test_p03_simulated_replay_backfill_excluded_while_real_replay_preserved(
     )
     assert meas_r.status_code == 201, meas_r.text
 
-    # Simulated diverged replays backfill receipt.reproducibility in P3-A.
+    # Simulated replays can no longer verify real receipts; historical records that already
+    # carry their backfill must still be ignored by the consumer.
     for idx in (1, 2):
-        sim_rp = stack["persona_client"].post(
-            "/api/personas/persona-p03-f2b/tool-measurements/replays",
-            headers={**mut_hdr, "Idempotency-Key": f"p03-f2b-sim-rp-{idx}"},
-            json={
-                "replay_receipt": {
-                    "replay_receipt_id": f"rp-sim-f2b-{idx}",
-                    "original_attempt_id": f"att-f2b-{idx}",
-                    "original_source_event_id": f"ev-f2b-{idx}",
-                    "work_ref": f"wk-f2b-{idx}",
-                    "tenant_id": "tenant-alpha",
-                    "persona_id": "persona-p03-f2b",
-                    "verifier": "sim-harness",
-                    "status": "diverged",
-                }
-            },
-        )
-        assert sim_rp.status_code == 201, sim_rp.text
+        sim_body = {
+            "replay_receipt_id": f"rp-sim-f2b-{idx}",
+            "original_attempt_id": f"att-f2b-{idx}",
+            "original_source_event_id": f"ev-f2b-{idx}",
+            "work_ref": f"wk-f2b-{idx}",
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-p03-f2b",
+            "verifier": "sim-harness",
+            "status": "diverged",
+        }
+        _assert_replay_write_rejected(stack, mut_hdr, f"p03-f2b-sim-rp-{idx}", sim_body, "replay_provenance_mismatch")
+        _inject_legacy_replay(stack, sim_body)
 
-    # Confirm P3-A actually backfilled the embedded reproducibility field on stored receipts.
+    # Confirm the historical backfill is present on the stored receipts.
     meas_view = stack["measurement_owner"].get_measurements(
         persona_id="persona-p03-f2b", tenant_id="tenant-alpha"
     )
@@ -12860,12 +12906,10 @@ def test_p03_round18_mixed_tool_replay_targeting_new_and_dedup_retry(
         }
     }
     calls_e.clear()
-    sim_rp_new = stack_e["persona_client"].post(
-        f"/api/personas/{pid_e}/tool-measurements/replays",
-        headers={**mut_e, "Idempotency-Key": "r18-e-sim-new"},
-        json=sim_rp_payload,
+    _assert_replay_write_rejected(
+        stack_e, mut_e, "r18-e-sim-new", sim_rp_payload["replay_receipt"], "replay_provenance_mismatch"
     )
-    assert sim_rp_new.status_code == 201, sim_rp_new.text
+    _inject_legacy_replay(stack_e, sim_rp_payload["replay_receipt"])
     sim_rp_retry = stack_e["persona_client"].post(
         f"/api/personas/{pid_e}/tool-measurements/replays",
         headers={**mut_e, "Idempotency-Key": "r18-e-sim-retry"},
@@ -12950,15 +12994,24 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
         replay_body: dict[str, Any],
         *,
         expected_calls: list[list[str] | None],
+        legacy_reason: str | None = None,
     ) -> None:
+        """Write a replay, or with ``legacy_reason`` prove it is rejected and seed it as historical data."""
         ctx["produce_calls"].clear()
-        r_new = ctx["stack"]["persona_client"].post(
-            f"/api/personas/{ctx['pid']}/tool-measurements/replays",
-            headers={**ctx["mut_hdr"], "Idempotency-Key": f"{idem_prefix}-new"},
-            json={"replay_receipt": replay_body},
-        )
-        assert r_new.status_code == 201, r_new.text
-        assert r_new.json()["deduplicated"] is False
+        if legacy_reason is None:
+            r_new = ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-measurements/replays",
+                headers={**ctx["mut_hdr"], "Idempotency-Key": f"{idem_prefix}-new"},
+                json={"replay_receipt": replay_body},
+            )
+            assert r_new.status_code == 201, r_new.text
+            assert r_new.json()["deduplicated"] is False
+        else:
+            _assert_replay_write_rejected(
+                ctx["stack"], ctx["mut_hdr"], f"{idem_prefix}-new", replay_body, legacy_reason
+            )
+            assert ctx["produce_calls"] == [], (idem_prefix, "rejected", ctx["produce_calls"])
+            _inject_legacy_replay(ctx["stack"], replay_body)
         assert ctx["produce_calls"] == expected_calls, (idem_prefix, "new", ctx["produce_calls"])
 
         ctx["produce_calls"].clear()
@@ -13022,6 +13075,7 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
             "status": "diverged",
         },
         expected_calls=[],
+        legacy_reason="replay_provenance_mismatch",
     )
     ctx_a["produce_calls"].clear()
     _post_receipts(ctx_a, "r19-a-real-new", real_w12_a, 201)
@@ -13067,6 +13121,7 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
             "status": "diverged",
         },
         expected_calls=[],
+        legacy_reason="replay_provenance_mismatch",
     )
     meas_b = ctx_b["stack"]["measurement_owner"].get_measurements(
         persona_id=ctx_b["pid"], tenant_id="tenant-alpha"
@@ -13086,47 +13141,61 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
     assert [r["action"] for r in _get_recs(ctx_b)] == ["retain"]
 
     # Subcase C: Single real w1/ev1 replay with shared attempt-1 vs distinct-attempt control -> deprioritise 1/2.
-    ctx_c = _new_ctx("single_real_shared_attempt")
-    real_w12_c = [
-        {**r, "persona_id": ctx_c["pid"], "profile_revision": ctx_c["rev_id"]}
-        for r in real_w12_a
-    ]
-    _post_receipts(ctx_c, "r19-c-real", real_w12_c, 201)
-    _post_replay_pair(
-        ctx_c,
-        "r19-c-rp-w1",
-        {
-            "replay_receipt_id": "rp-r19-c-w1",
-            "original_attempt_id": "attempt-1",
-            "original_source_event_id": "ev1",
-            "work_ref": "w1",
-            "tenant_id": "tenant-alpha",
-            "persona_id": ctx_c["pid"],
-            "verifier": "independent-replay-verifier",
-            "status": "diverged",
-        },
-        expected_calls=[["market_data_get_snapshot"]],
-    )
-    meas_c = ctx_c["stack"]["measurement_owner"].get_measurements(
-        persona_id=ctx_c["pid"], tenant_id="tenant-alpha"
-    )
-    assert len(meas_c["receipts"]) == 2
-    assert all(r["reproducibility"]["status"] == "diverged" for r in meas_c["receipts"])
-    recs_c = _get_recs(ctx_c)
-    assert [r["action"] for r in recs_c] == ["retain", "deprioritise"], recs_c
-    dep_c = recs_c[1]
-    assert dep_c["observed_work_count"] == 2
-    assert sorted(dep_c["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
-    assert dep_c["grant_mutated"] is False
-    assert "1/2" in dep_c["expected_effect"]
-    _assert_md_grant_unchanged(ctx_c["stack"], ctx_c["pid"], ctx_c["decision_id"])
-    direct_c = ctx_c["orig_produce"](
-        persona_id=ctx_c["pid"],
-        tenant_id="tenant-alpha",
-        actor_id="persona-admin-1",
-    )
-    assert direct_c["produced_count"] == 0 and direct_c["replayed_count"] == 1
-    assert [r["action"] for r in _get_recs(ctx_c)] == ["retain", "deprioritise"]
+    for sub_c, legacy, statuses_c in (
+        ("single_real_shared_attempt", False, {"w1": "diverged", "w2": "unavailable"}),
+        ("legacy_backfilled_shared_attempt", True, {"w1": "diverged", "w2": "diverged"}),
+    ):
+        ctx_c = _new_ctx(sub_c)
+        real_w12_c = [
+            {**r, "persona_id": ctx_c["pid"], "profile_revision": ctx_c["rev_id"]}
+            for r in real_w12_a
+        ]
+        _post_receipts(ctx_c, f"r19-c-real-{sub_c}", real_w12_c, 201)
+        _post_replay_pair(
+            ctx_c,
+            f"r19-c-rp-w1-{sub_c}",
+            {
+                "replay_receipt_id": f"rp-r19-c-w1-{sub_c}",
+                "original_attempt_id": "attempt-1",
+                "original_source_event_id": "ev1",
+                "work_ref": "w1",
+                "tenant_id": "tenant-alpha",
+                "persona_id": ctx_c["pid"],
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+            },
+            expected_calls=[["market_data_get_snapshot"]],
+        )
+        if legacy:
+            # The old writer also backfilled w2; the consumer must still count only w1.
+            meas_legacy = ctx_c["stack"]["measurement_owner"].get_measurements(
+                persona_id=ctx_c["pid"], tenant_id="tenant-alpha"
+            )
+            _inject_legacy_replay(
+                ctx_c["stack"],
+                {**meas_legacy["replay_receipts"][0], "replay_receipt_id": "rp-r19-c-legacy",
+                 "replay_receipt_ref": "replay_receipt:rp-r19-c-legacy"},
+            )
+        meas_c = ctx_c["stack"]["measurement_owner"].get_measurements(
+            persona_id=ctx_c["pid"], tenant_id="tenant-alpha"
+        )
+        assert len(meas_c["receipts"]) == 2
+        assert {r["work_ref"]: r["reproducibility"]["status"] for r in meas_c["receipts"]} == statuses_c
+        recs_c = _get_recs(ctx_c)
+        assert [r["action"] for r in recs_c] == ["retain", "deprioritise"], recs_c
+        dep_c = recs_c[1]
+        assert dep_c["observed_work_count"] == 2
+        assert sorted(dep_c["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
+        assert dep_c["grant_mutated"] is False
+        assert "1/2" in dep_c["expected_effect"]
+        _assert_md_grant_unchanged(ctx_c["stack"], ctx_c["pid"], ctx_c["decision_id"])
+        direct_c = ctx_c["orig_produce"](
+            persona_id=ctx_c["pid"],
+            tenant_id="tenant-alpha",
+            actor_id="persona-admin-1",
+        )
+        assert direct_c["produced_count"] == 0 and direct_c["replayed_count"] == 1
+        assert [r["action"] for r in _get_recs(ctx_c)] == ["retain", "deprioritise"]
 
     ctx_ctrl = _new_ctx("distinct_attempt_control")
     real_ctrl = [
@@ -13228,6 +13297,7 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
                 "status": "diverged",
             },
             expected_calls=[],
+            legacy_reason="replay_provenance_mismatch",
         )
         assert [r["action"] for r in _get_recs(ctx_d)] == ["retain"]
 
@@ -13245,6 +13315,7 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
                 "status": "diverged",
             },
             expected_calls=[],
+            legacy_reason="original_attempt_ambiguous",
         )
         assert [r["action"] for r in _get_recs(ctx_d)] == ["retain"]
 
@@ -13263,6 +13334,7 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
                 "status": "diverged",
             },
             expected_calls=[],
+            legacy_reason="original_attempt_not_found",
         )
         assert [r["action"] for r in _get_recs(ctx_d)] == ["retain"]
 
@@ -13466,15 +13538,24 @@ def test_p03_round20_replay_tool_and_version_attribution_matches_deciding_receip
         replay_body: dict[str, Any],
         *,
         expected_calls: list[list[str] | None],
+        legacy_reason: str | None = None,
     ) -> None:
+        """Write a replay, or with ``legacy_reason`` prove it is rejected and seed it as historical data."""
         ctx["produce_calls"].clear()
-        r_new = ctx["stack"]["persona_client"].post(
-            f"/api/personas/{ctx['pid']}/tool-measurements/replays",
-            headers={**ctx["mut_hdr"], "Idempotency-Key": f"{idem_prefix}-new"},
-            json={"replay_receipt": replay_body},
-        )
-        assert r_new.status_code == 201, r_new.text
-        assert r_new.json()["deduplicated"] is False
+        if legacy_reason is None:
+            r_new = ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-measurements/replays",
+                headers={**ctx["mut_hdr"], "Idempotency-Key": f"{idem_prefix}-new"},
+                json={"replay_receipt": replay_body},
+            )
+            assert r_new.status_code == 201, r_new.text
+            assert r_new.json()["deduplicated"] is False
+        else:
+            _assert_replay_write_rejected(
+                ctx["stack"], ctx["mut_hdr"], f"{idem_prefix}-new", replay_body, legacy_reason
+            )
+            assert ctx["produce_calls"] == [], (idem_prefix, "rejected", ctx["produce_calls"])
+            _inject_legacy_replay(ctx["stack"], replay_body)
         assert ctx["produce_calls"] == expected_calls, (idem_prefix, "new", ctx["produce_calls"])
 
         ctx["produce_calls"].clear()
@@ -13678,11 +13759,12 @@ def test_p03_round20_replay_tool_and_version_attribution_matches_deciding_receip
                     "status": "diverged",
                 },
                 expected_calls=[],
+                legacy_reason="original_attempt_ambiguous",
             )
         meas_amb = ctx["stack"]["measurement_owner"].get_measurements(
             persona_id=ctx["pid"], tenant_id="tenant-alpha"
         )
-        # Confirm P3-A backfilled embedded diverged onto both receipts for each shared attempt.
+        # Confirm the historical backfill put embedded diverged onto both receipts for each shared attempt.
         assert len(meas_amb["receipts"]) == 4
         assert all(r["reproducibility"]["status"] == "diverged" for r in meas_amb["receipts"])
         assert [r["action"] for r in _get_recs(ctx)] == ["retain"]
