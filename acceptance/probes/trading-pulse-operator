@@ -28,7 +28,7 @@ from runpy import run_path
 from acceptance.trading_pulse_facts import (
     number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
     ledger_pnl_facts, carried_stale_cohorts, carried_stale_book,
-    pnl_definition, raw_binding_matches,
+    pnl_definition, raw_binding_matches, market_input_pause_withholds_rank,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -431,12 +431,13 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             value = ((by_key.get(key, {}).get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
             stale_source = source_stale(raw, binding_id=key[1], binding=expected[key],
                                         degraded_is_stale=degraded_is_stale)
+            withheld = market_input_pause_withholds_rank(expected[key])
             comparable = pnl_scope(raw, stage, key[1], binding=expected[key],
                                    degraded_is_stale=degraded_is_stale) is not None if metric == "pnl" else bool(raw.get(metric + "_at") and (raw.get("window") or raw.get(metric + "_period_start_at") or (raw.get("pnl_period_start_at") if metric == "drawdown" else None)))
             if metric == "fill_rate":
                 window = (raw.get("fill_rate_details") or {}).get("window") or {}
                 comparable = comparable or bool(window.get("start_at") and window.get("end_exclusive_at"))
-            if number(value) is not None and comparable and not stale_source:
+            if number(value) is not None and comparable and not stale_source and not withheld:
                 eligible_keys.add(key)
         if metric == "pnl":
             pnl_eligible = eligible_keys
@@ -469,8 +470,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 ctx = item.get("performance_context") or {}
                 if ctx.get("pnl_at") != raw.get("pnl_at"):
                     raise Unverifiable("ranking_sample_changed_during_read")
-                if source_stale(raw, binding_id=key[1], binding=expected[key],
-                                degraded_is_stale=degraded_is_stale):
+                if (market_input_pause_withholds_rank(expected[key])
+                        or source_stale(raw, binding_id=key[1], binding=expected[key],
+                                        degraded_is_stale=degraded_is_stale)):
                     failures.append("ranked_comparison_scope_mismatch")
                     continue
                 ratio = capital_return(raw, stage, key[1], binding=expected[key],
@@ -501,9 +503,24 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 failures.append("ranked_identity_or_navigation_mismatch")
     # The inline list carries every row: historical ones stay listed but unranked,
     # ranked ones agree with the separately served P&L block.
+    inline_keys = set()
     for entry in pulse.get("rankings") or []:
         key = (entry.get("runtime_id"), entry.get("runtime_binding_id"))
-        if key in carried_books:
+        if key not in raw_by_key or key in inline_keys:
+            failures.append("inline_ranking_identity_mismatch")
+            if key not in raw_by_key:
+                continue
+        inline_keys.add(key)
+        book = carried_books.get(key)
+        # Unranked history still states the independently read amount and currency.
+        amount = book["pnl"] if book is not None else raw_by_key[key].get("pnl")
+        if (book is not None or "pnl" in entry) and not same(entry.get("pnl"), amount):
+            failures.append("inline_pnl_mismatch")
+        exp_curr = book["currency"] if book is not None else currency[key]
+        for container in (entry, entry.get("performance_context") or {}, entry.get("telemetry_summary") or {}):
+            if any(field in container and container[field] != exp_curr for field in ("pnl_currency", "currency")):
+                failures.append("inline_currency_mismatch")
+        if book is not None:
             failures.extend(carried_entry_failures(entry, carried_books[key], tenant, expected[key]))
         if key in pnl_eligible:
             ranked = pnl_ranked.get(key) or {}
@@ -512,6 +529,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         elif (entry.get("ranking_eligible") not in (None, False)
                 or any(entry.get(field) is not None for field in RANK_CLAIMS if field != "ranking_eligible")):
             failures.append("inline_ranking_unproven_claim")
+    if set(carried_books) - inline_keys:
+        failures.append("inline_ranking_identity_mismatch")
     if source(fetch, "/api/v1/personas") != people or source(fetch, "/api/v1/runtime-bindings") != bindings:
         raise Unverifiable("roster_changed_during_read")
     return {"passed": not failures, "failed": sorted(set(failures)), "runtime_count": len(expected), "persona_count": persona_count}

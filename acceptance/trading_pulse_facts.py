@@ -267,6 +267,23 @@ def _is_market_input_stale_paper_pause(binding, *, raw=None, binding_id=None, al
     return True
 
 
+def market_input_pause_withholds_rank(binding):
+    """Unresumed market-input pause, other than the after-close one, per the registry.
+
+    Mirrors the product ranking rule: a fresh heartbeat is not a resume. It does
+    not affect source staleness or ledger subtotal comparability.
+    """
+    if not isinstance(binding, dict):
+        return False
+    meta = binding.get("metadata")
+    admission = meta.get("session_admission") if isinstance(meta, dict) else None
+    if not isinstance(admission, dict) or admission.get("resumed_at"):
+        return False
+    reason = str(admission.get("reason_code") or "").strip()
+    return (str(binding.get("status") or "").strip().lower() in {"paused", "pending_pause"}
+            and reason.startswith("market_input_") and reason != "market_input_session_closed")
+
+
 def _known_valued_sample_at_pnl_at(raw, binding_id=None):
     """True when raw holds a reconciled known quarter_equity sample at raw['pnl_at']."""
     pnl = number(raw.get("pnl"))
@@ -455,6 +472,11 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     booked_at = _time(book.get("event_time"))
     if booked_at is None:
         return None
+    if raw.get("ledger_cash_as_of") is not None:
+        # When this cash was first seen: legitimately earlier than the book, never later.
+        cash_seen_at = _time(raw["ledger_cash_as_of"])
+        if cash_seen_at is None or cash_seen_at > booked_at:
+            return None
     collected = _time(raw.get("collected_at"))
     last_event = _time(raw.get("last_event_at"))
     if raw.get("collected_at") is not None and collected is None:
@@ -596,13 +618,15 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
     This narrow fallback requires an unambiguous latest reconciled valuation,
     with no later unknown/invalid observation or explicit valuation failure.
     Collection time is never the economic end, nor an age limit on that end.
-    When the heartbeat is stale, only an unresumed market_input_stale paused
+    When the heartbeat is stale, or an unresumed market_input_stale paper
+    pause reports degraded telemetry, only a paused
     flat paper binding whose published ledger_book independently reconciles may
     recover the historical scalar; staleness metadata stays intact.
     """
     if raw.get("pnl") is not None or raw.get("_valuation_failure"):
         return raw
-    if _heartbeat_stale(raw):
+    if _heartbeat_stale(raw) or (_telemetry_degraded(raw) and _is_market_input_stale_paper_pause(
+            binding, raw=raw, binding_id=binding_id, allow_pending=True)):
         if not _is_market_input_stale_paper_pause(binding, raw=raw, binding_id=binding_id, allow_pending=False):
             return raw
         proven = _proven_flat_paper_book(raw, binding_id, binding=binding)

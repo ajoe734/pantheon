@@ -2563,3 +2563,99 @@ def test_formal_witness_keeps_unranked_history_and_consistent_fresh_ranking():
     world = _build_bff_pulse_world(people, bindings, raws)
     assert [e["ranking_eligible"] for e in world["pulse"]["rankings"]] == [False] * 3
     assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+
+@pytest.mark.parametrize("attack,code", [
+    ({"runtime_binding_id": "foreign"}, "inline_ranking_identity_mismatch"),
+    ("duplicate", "inline_ranking_identity_mismatch"),
+    ("removed", "inline_ranking_identity_mismatch"),
+    ({"pnl": 1}, "inline_pnl_mismatch"),
+    ({"pnl": None}, "inline_pnl_mismatch"),
+    ({"currency": "USD"}, "inline_currency_mismatch"),
+    ({"pnl_currency": "USD"}, "inline_currency_mismatch"),
+])
+def test_formal_witness_checks_inline_history_identity_amount_and_currency(attack, code):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    inline = world["pulse"]["rankings"]
+    if attack == "duplicate":
+        inline.append(dict(inline[1]))
+    elif attack == "removed":
+        del inline[1]
+    else:
+        inline[1].update(attack)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and code in report["failed"], report
+
+
+def _fresh_paused_qinghe(*, status="paused"):
+    """Qinghe's heartbeat is fresh again, but the market-input pause is unresumed."""
+    people, bindings, raws = paused_three_row_world()
+    bindings[1]["status"] = status
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    raw.pop("staleness")
+    raw.pop("health_summary")
+    return people, bindings, raws
+
+
+def test_formal_witness_withholds_rank_for_fresh_unresumed_market_input_pause():
+    people, bindings, raws = _fresh_paused_qinghe()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    assert world["pulse"]["rankings"][1]["ranking_eligible"] is False
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+    active = copy.deepcopy(bindings)
+    active[1]["status"] = "active"
+    forged = _build_bff_pulse_world(people, active, copy.deepcopy(raws))
+    world["rankings"] = forged["rankings"]
+    for field in probe.RANK_CLAIMS:
+        world["pulse"]["rankings"][1][field] = forged["pulse"]["rankings"][1].get(field)
+    assert world["pulse"]["rankings"][1]["rank"] == 1
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"], report
+    assert {"inline_ranking_unproven_claim", "ranked_comparison_scope_mismatch"} <= set(report["failed"])
+
+
+@pytest.mark.parametrize("status,reason", [("active", "market_input_stale"), ("paused", "market_input_session_closed")])
+def test_market_input_rank_withholding_keeps_active_and_session_closed(status, reason):
+    from acceptance.trading_pulse_facts import market_input_pause_withholds_rank
+    from services.control_plane.bff.management_read_models import service as bff
+
+    binding = paused_flat_paper_binding("p", "r", "b", status=status, reason=reason)
+    assert market_input_pause_withholds_rank(binding) is False
+    assert bff._market_input_pause_withholds_rank(binding) is False
+
+
+@pytest.mark.parametrize("cash_as_of", ["2099-01-01T00:00:00Z", "invalid", ""])
+def test_formal_witness_rejects_impossible_ledger_cash_time(cash_as_of):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    world["raw"][_PAUSED_ROOT_ROWS[1][2]]["ledger_cash_as_of"] = cash_as_of
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and "pnl_group_value_mismatch" in report["failed"], report
+
+
+def test_formal_witness_accepts_earlier_first_seen_cash_time():
+    people, bindings, raws = paused_three_row_world()
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    raw["ledger_cash_as_of"] = "2026-12-01T00:00:00Z"
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+
+@pytest.mark.parametrize("status", ["paused", "pending_pause"])
+def test_degraded_paused_book_without_heartbeat_block_needs_full_proof(status):
+    people, bindings, raws = paused_three_row_world()
+    bindings[1]["status"] = status
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    raw.pop("staleness")
+    raw["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    bid = bindings[1]["binding_id"]
+    assert ledger_pnl_facts(raw, bid, binding=bindings[1]) is raw
+    world = _build_bff_pulse_world(people, bindings, raws)
+    world["pulse"]["runtime_rows"][1]["telemetry_summary"]["metrics"]["pnl"] = _PAUSED_ROOT_ROWS[1][6]
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and "metric_mismatch:pnl" in report["failed"], report

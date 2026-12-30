@@ -1449,3 +1449,21 @@ def test_browser_witness_recomputes_two_member_cohort_on_mutated_source(tmp_path
     assert group["eligible_persona_count"] == sum(r["stage"] == "paper" for r in src["rows"])
     assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+
+
+@pytest.mark.parametrize("case", ["future_cash_time", "invalid_cash_time", "degraded_refusal"])
+def test_browser_witness_excludes_unproven_cash_time_and_degraded_book(tmp_path, case):
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    if case == "degraded_refusal":
+        raw.pop("staleness")
+        raw["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    else:
+        raw["ledger_cash_as_of"] = "2099-01-01T00:00:00Z" if case == "future_cash_time" else "invalid"
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == 2
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
