@@ -12622,6 +12622,215 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertFalse(huge_plan["eligible_for_apply"])
             self.assertIn("invalid_min_age_seconds", huge_plan["blocking_reasons"])
 
+    def test_pr9532_r20_direct_service_parent_symlink_and_applied_proof_drift(self) -> None:
+        from unittest.mock import patch
+        import paper_fleet_reconciler as pfr
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+
+        def _make_pair(pair_root: Path, bid: str) -> tuple[Path, Path, bytes, bytes, str]:
+            target = pair_root / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = pair_root / f"{target.name}.11223344.tmp"
+            ev1 = self._make_event_record(note=f"{bid}-1")
+            st1 = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note=f"{bid}-2", prior=st1["pending"][0])
+            st2 = self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            return (temp, target, target.read_bytes(), temp.read_bytes(), st2["pending"][1]["event_id"])
+
+        def _swap_dir_symlink(link_path: Path, target_dir: Path) -> None:
+            tmp_link = link_path.with_name(f".{link_path.name}.{os.getpid()}.lnk")
+            tmp_link.symlink_to(target_dir)
+            os.replace(tmp_link, link_path)
+
+        with tempfile.TemporaryDirectory() as meta_d:
+            meta = Path(meta_d)
+            bid = "rb-r20-direct"
+            desired_ok = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet_ok = {"workers": []}
+
+            # 1. Parent symlink swap detected even when leaf file is hardlinked across both directories.
+            dir_a = meta / "dir-a"
+            dir_b = meta / "dir-b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            leaf_a = dir_a / "desired.json"
+            leaf_a.write_text(json.dumps(desired_ok), encoding="utf-8")
+            leaf_b = dir_b / "desired.json"
+            os.link(leaf_a, leaf_b)
+            sym_dir = meta / "current"
+            sym_dir.symlink_to(dir_a)
+            sym_path = str(sym_dir / "desired.json")
+
+            parsed, ident, err = pfr._read_json_file_checked(sym_path)
+            self.assertIsNone(err)
+            self.assertEqual(parsed, desired_ok)
+            self.assertIsNotNone(ident)
+            assert ident is not None
+            self.assertEqual(len(ident), 3)
+            self.assertEqual(
+                pfr._verify_protection_source_file_identities({"desired_state": (sym_path, ident)}),
+                (True, None),
+            )
+            _swap_dir_symlink(sym_dir, dir_b)
+            ok_after_swap, swap_err = pfr._verify_protection_source_file_identities(
+                {"desired_state": (sym_path, ident)}
+            )
+            self.assertFalse(ok_after_swap)
+            self.assertIn("changed", swap_err or "")
+
+            # 2. _verify_applied_event_checker_sources detects drifted proof file identity.
+            proof_dir_a = meta / "proof-a"
+            proof_dir_b = meta / "proof-b"
+            proof_dir_a.mkdir()
+            proof_dir_b.mkdir()
+            proof_a = proof_dir_a / "applied.json"
+            proof_a.write_text(json.dumps({"complete": True, "events": []}), encoding="utf-8")
+            proof_b = proof_dir_b / "applied.json"
+            os.link(proof_a, proof_b)
+            proof_link = meta / "proof-current"
+            proof_link.symlink_to(proof_dir_a)
+            proof_str = str(proof_link / "applied.json")
+            _p_data, proof_id, proof_err = pfr._read_json_file_checked(proof_str)
+            self.assertIsNone(proof_err)
+
+            def _dummy_checker(_rec):
+                return {"status": "not_found"}
+
+            _dummy_checker.source_file_identities = {"applied_events": (proof_str, proof_id)}
+            self.assertEqual(pfr._verify_applied_event_checker_sources(_dummy_checker), (True, None))
+            _swap_dir_symlink(proof_link, proof_dir_b)
+            ok_chk, chk_err = pfr._verify_applied_event_checker_sources(_dummy_checker)
+            self.assertFalse(ok_chk)
+            self.assertIn("changed", chk_err or "")
+
+            # 3. plan_paper_outbox_temp_reconciliation catches proof drift even when not_found.
+            plan_root = meta / "state-plan"
+            plan_root.mkdir()
+            p_temp, p_target, _p_raw_t, _p_raw_tmp, _p_ev2 = _make_pair(plan_root, bid)
+            plan_proof = meta / "plan-proof.json"
+            plan_proof.write_text(json.dumps({"complete": True, "events": []}), encoding="utf-8")
+            _, plan_proof_id, _ = pfr._read_json_file_checked(plan_proof)
+
+            def _drifting_plan_checker(_rec):
+                tmp_p = plan_proof.with_name(".plan-proof.new")
+                tmp_p.write_text(json.dumps({"complete": True, "events": [{"x": 1}]}), encoding="utf-8")
+                os.replace(tmp_p, plan_proof)
+                return {"status": "not_found"}
+
+            _drifting_plan_checker.source_file_identities = {"applied_events": (str(plan_proof), plan_proof_id)}
+            drift_plan = pfr.plan_paper_outbox_temp_reconciliation(
+                p_temp,
+                p_target,
+                now_ns=now_ns,
+                desired_state=desired_ok,
+                fleet_state=fleet_ok,
+                applied_event_checker=_drifting_plan_checker,
+            )
+            self.assertFalse(drift_plan["eligible_for_apply"])
+            self.assertIn("applied_events_source_drifted", drift_plan["blocking_reasons"])
+
+            # 4. Direct apply with protection_state_provider=None catches applied_events_source_drifted
+            #    at pre_receipt, pre_replace, pre_unlink, and resume_pre_unlink.
+            for mode in ("pre_receipt", "pre_replace", "pre_unlink", "resume_pre_unlink"):
+                with self.subTest(f"direct_apply_proof_drift_{mode}"):
+                    c_root = meta / f"state-{mode}"
+                    c_root.mkdir()
+                    c_arch = meta / f"arch-{mode}"
+                    c_temp, c_target, c_raw_target, c_raw_temp, c_ev2 = _make_pair(c_root, bid)
+                    c_rcpt = c_arch / f"{mode}.receipt.json"
+                    c_proof = meta / f"proof-{mode}.json"
+                    c_proof.write_text(
+                        json.dumps({"complete": True, "events": [{"event_id": c_ev2, "applied": True}]}),
+                        encoding="utf-8",
+                    )
+                    _, c_proof_id, _ = pfr._read_json_file_checked(c_proof)
+                    fired = {"done": False}
+
+                    def _mutate_proof() -> None:
+                        if not fired["done"]:
+                            fired["done"] = True
+                            tmp_m = c_proof.with_name(f".{c_proof.name}.new")
+                            tmp_m.write_text(json.dumps({"complete": True, "events": []}), encoding="utf-8")
+                            os.replace(tmp_m, c_proof)
+
+                    def _make_checker(action_applied: bool):
+                        def _chk(rec):
+                            if action_applied:
+                                return {
+                                    "status": "applied",
+                                    "source": "applied_events_file",
+                                    "proof_ref": f"applied_events_file:{rec['event_id']}",
+                                    "event": {"event_id": rec["event_id"], "applied": True},
+                                }
+                            return {"status": "not_found"}
+
+                        _chk.source_file_identities = {"applied_events": (str(c_proof), c_proof_id)}
+                        return _chk
+
+                    if mode == "resume_pre_unlink":
+                        with patch.object(
+                            pfr,
+                            "_verify_pre_unlink_state",
+                            side_effect=RuntimeError("pause_for_resume"),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "pause_for_resume"):
+                                pfr.apply_paper_outbox_temp_reconciliation(
+                                    c_temp,
+                                    c_target,
+                                    receipt_path=c_rcpt,
+                                    operator_authorization="op-auth-r20",
+                                    now_ns=now_ns,
+                                    desired_state=desired_ok,
+                                    fleet_state=fleet_ok,
+                                    applied_event_checker=_make_checker(True),
+                                )
+                        self.assertTrue(c_rcpt.exists())
+
+                    real_stat_arch = pfr._stat_archive_dir_bounded
+
+                    def _hook_pre_unlink() -> None:
+                        if mode in ("pre_unlink", "resume_pre_unlink"):
+                            _mutate_proof()
+
+                    def _hook_stat_arch(arch_dir: Path, **kwargs: Any):
+                        if mode == "pre_receipt" and not fired["done"]:
+                            _mutate_proof()
+                        elif mode == "pre_replace" and not fired["done"]:
+                            if any(
+                                p.name.startswith(f".{c_target.name}.") and p.name.endswith(".tmp")
+                                for p in c_root.iterdir()
+                            ):
+                                _mutate_proof()
+                        return real_stat_arch(arch_dir, **kwargs)
+
+                    with patch.object(pfr, "_stat_archive_dir_bounded", side_effect=_hook_stat_arch):
+                        res = pfr.apply_paper_outbox_temp_reconciliation(
+                            c_temp,
+                            c_target,
+                            receipt_path=c_rcpt,
+                            operator_authorization="op-auth-r20",
+                            now_ns=now_ns,
+                            desired_state=desired_ok,
+                            fleet_state=fleet_ok,
+                            applied_event_checker=_make_checker(mode != "pre_replace"),
+                            _before_unlink_hook=_hook_pre_unlink if mode in ("pre_unlink", "resume_pre_unlink") else None,
+                        )
+                    self.assertTrue(fired["done"], mode)
+                    self.assertEqual(res["status"], "blocked", mode)
+                    self.assertIn("applied_events_source_drifted", res["blocking_reasons"], mode)
+                    self.assertEqual(c_temp.read_bytes(), c_raw_temp, mode)
+                    if mode in ("pre_receipt", "pre_replace"):
+                        self.assertEqual(c_target.read_bytes(), c_raw_target, mode)
+                        self.assertFalse(c_rcpt.exists(), mode)
+                    else:
+                        self.assertEqual(
+                            json.loads(c_rcpt.read_text(encoding="utf-8"))["unlink_status"],
+                            "pending_unlink",
+                            mode,
+                        )
+
 
 if __name__ == "__main__":
     import sys

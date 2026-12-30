@@ -13,11 +13,12 @@ import math
 import os
 import stat
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -53,6 +54,7 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _validate_reconciliation_receipt,
     _validate_refreshed_protection_binding,
     _validate_strict_tenant_id_value,
+    _verify_applied_event_checker_sources,
     _verify_protection_source_file_identities,
     apply_paper_outbox_temp_reconciliation,
     classify_outbox_binding_protection,
@@ -118,10 +120,17 @@ def _http_get_json(
         return (0, None, f"{type(exc).__name__}: {exc}")
 
 
+_READ_IDENTITY_CAPTURE = threading.local()
+
+
 def _load_json_file(path: str) -> Any:
-    data, _ident, err = _read_json_file_checked(path)
+    raw_path = os.fspath(path)
+    data, ident, err = _read_json_file_checked(raw_path)
     if err is not None:
         raise ValueError(err)
+    capture = getattr(_READ_IDENTITY_CAPTURE, "identities", None)
+    if isinstance(capture, dict):
+        capture.setdefault(raw_path, []).append(ident)
     return data
 
 
@@ -203,7 +212,7 @@ def _load_retirement_proof(args: argparse.Namespace) -> tuple[Optional[Mapping[s
 def _load_protection_inputs(
     args: argparse.Namespace,
     *,
-    source_paths: Optional[Mapping[str, Path]] = None,
+    source_paths: Optional[Mapping[str, Union[str, Path]]] = None,
 ) -> Dict[str, Any]:
     dual_desired = args.desired_state_file is not None and args.runtime_manager_url is not None
     dual_fleet = args.fleet_state_file is not None and args.reconciler_url is not None
@@ -220,15 +229,25 @@ def _load_protection_inputs(
             "source_file_identities": {},
         }
 
-    file_sources: Dict[str, Path] = {}
+    file_sources: Dict[str, str] = {}
     sp = source_paths or {}
     if args.desired_state_file is not None and args.desired_state_file.strip():
-        file_sources["desired_state"] = sp.get("desired_state") or Path(args.desired_state_file)
+        file_sources["desired_state"] = (
+            os.fspath(sp["desired_state"])
+            if "desired_state" in sp
+            else os.fspath(args.desired_state_file)
+        )
     if args.fleet_state_file is not None and args.fleet_state_file.strip():
-        file_sources["fleet_state"] = sp.get("fleet_state") or Path(args.fleet_state_file)
+        file_sources["fleet_state"] = (
+            os.fspath(sp["fleet_state"])
+            if "fleet_state" in sp
+            else os.fspath(args.fleet_state_file)
+        )
     if args.retirement_proof_file is not None and args.retirement_proof_file.strip():
         file_sources["retirement_proof"] = (
-            sp.get("retirement_proof") or Path(args.retirement_proof_file)
+            os.fspath(sp["retirement_proof"])
+            if "retirement_proof" in sp
+            else os.fspath(args.retirement_proof_file)
         )
 
     pre_identities = {
@@ -248,51 +267,77 @@ def _load_protection_inputs(
     error_code: Optional[str] = None
     drift_errors: List[str] = []
 
-    if desired_is_http and not fleet_is_http:
-        # Read file-backed fleet/proof first, then fetch authoritative desired-state HTTP last.
-        fleet_state, fleet_err = _load_fleet_state(args)
-        retirement_proof, proof_err = _load_retirement_proof(args)
-        desired_state, desired_err = _load_desired_state(args)
-    elif desired_is_http and fleet_is_http:
-        # Revalidate authoritative desired-state HTTP after slow fleet/proof lookups.
-        desired_state, desired_err = _load_desired_state(args)
-        fleet_state, fleet_err = _load_fleet_state(args)
-        retirement_proof, proof_err = _load_retirement_proof(args)
-        if desired_err is None and fleet_err is None and proof_err is None:
-            desired_reval, desired_reval_err = _load_desired_state(args)
-            if desired_reval_err is not None or desired_reval is None:
-                desired_err = (
-                    desired_reval_err
-                    or "desired-state HTTP revalidation returned empty response"
-                )
-            elif not _json_exact_equal(desired_state, desired_reval):
-                error_code = "protection_source_drifted"
-                drift_errors.append(
-                    "desired-state HTTP response changed during protection snapshot load"
-                )
-    else:
-        desired_state, desired_err = _load_desired_state(args)
-        fleet_state, fleet_err = _load_fleet_state(args)
-        retirement_proof, proof_err = _load_retirement_proof(args)
+    prev_capture = getattr(_READ_IDENTITY_CAPTURE, "identities", None)
+    capture: Dict[str, List[Any]] = {}
+    _READ_IDENTITY_CAPTURE.identities = capture
+    try:
+        if desired_is_http and not fleet_is_http:
+            # Read file-backed fleet/proof first, then fetch authoritative desired-state HTTP last.
+            fleet_state, fleet_err = _load_fleet_state(args)
+            retirement_proof, proof_err = _load_retirement_proof(args)
+            desired_state, desired_err = _load_desired_state(args)
+        elif desired_is_http and fleet_is_http:
+            # Revalidate authoritative desired-state HTTP after slow fleet/proof lookups.
+            desired_state, desired_err = _load_desired_state(args)
+            fleet_state, fleet_err = _load_fleet_state(args)
+            retirement_proof, proof_err = _load_retirement_proof(args)
+            if desired_err is None and fleet_err is None and proof_err is None:
+                desired_reval, desired_reval_err = _load_desired_state(args)
+                if desired_reval_err is not None or desired_reval is None:
+                    desired_err = (
+                        desired_reval_err
+                        or "desired-state HTTP revalidation returned empty response"
+                    )
+                elif not _json_exact_equal(desired_state, desired_reval):
+                    error_code = "protection_source_drifted"
+                    drift_errors.append(
+                        "desired-state HTTP response changed during protection snapshot load"
+                    )
+        else:
+            desired_state, desired_err = _load_desired_state(args)
+            fleet_state, fleet_err = _load_fleet_state(args)
+            retirement_proof, proof_err = _load_retirement_proof(args)
+    finally:
+        _READ_IDENTITY_CAPTURE.identities = prev_capture
 
     load_errs_by_label = {
         "desired_state": desired_err,
         "fleet_state": fleet_err,
         "retirement_proof": proof_err,
     }
-    verified_identities: Dict[str, tuple[Path, tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]]] = {}
+    verified_identities: Dict[str, tuple[str, Any]] = {}
     for label, src_path in file_sources.items():
-        if load_errs_by_label.get(label) is not None:
-            continue
         pre_id = pre_identities.get(label)
         post_id = _stat_protection_source_file_identity(src_path)
-        if pre_id is None or post_id is None or post_id != pre_id:
+        load_err = load_errs_by_label.get(label)
+        if load_err is not None:
+            err_text = str(load_err)
+            if pre_id is not None and (
+                post_id is None
+                or post_id != pre_id
+                or "changed during" in err_text
+                or "changed after" in err_text
+            ):
+                error_code = "protection_source_drifted"
+            continue
+        read_ids = capture.get(src_path)
+        if read_ids:
+            ok_ident = (
+                pre_id is not None
+                and post_id is not None
+                and all(rid is not None and rid == pre_id and rid == post_id for rid in read_ids)
+            )
+            bound_id = read_ids[-1]
+        else:
+            ok_ident = pre_id is not None and post_id is not None and post_id == pre_id
+            bound_id = post_id
+        if not ok_ident:
             error_code = "protection_source_drifted"
             drift_errors.append(
                 f"protection source {label} ({src_path}) changed during protection snapshot load"
             )
         else:
-            verified_identities[label] = (src_path, post_id)
+            verified_identities[label] = (src_path, bound_id)
 
     errors = [e for e in (desired_err, fleet_err, proof_err, *drift_errors) if e]
     return {
@@ -300,7 +345,7 @@ def _load_protection_inputs(
         "fleet_state": fleet_state,
         "retirement_proof": retirement_proof,
         "errors": errors,
-        "error_code": error_code if drift_errors else None,
+        "error_code": error_code if (drift_errors or error_code == "protection_source_drifted") else None,
         "source_file_identities": {} if errors else verified_identities,
     }
 
@@ -552,10 +597,13 @@ def _build_file_applied_checker(
         not isinstance(tenant_id, str) or not tenant_id.strip() or tenant_id != tenant_id.strip()
     ):
         return (None, "--telemetry-tenant-id must be a non-empty trimmed string")
-    try:
-        raw = _load_json_file(applied_events_file)
-    except Exception as exc:  # noqa: BLE001
-        return (None, f"failed to load --applied-events-file: {type(exc).__name__}: {exc}")
+    proof_path = os.fspath(applied_events_file)
+    raw, proof_ident, read_err = _read_json_file_checked(proof_path)
+    if read_err is not None or proof_ident is None:
+        return (
+            None,
+            f"failed to load --applied-events-file: {read_err or 'unable to verify file identity'}",
+        )
 
     complete = False
     file_tenant_id: Optional[str] = None
@@ -668,6 +716,13 @@ def _build_file_applied_checker(
         return (None, "--applied-events-file root must be a JSON object or list")
 
     def _check(record: Mapping[str, Any]) -> Mapping[str, Any]:
+        current_ident = _stat_protection_source_file_identity(proof_path)
+        if current_ident is None or current_ident != proof_ident:
+            return {
+                "status": "error",
+                "error_code": "applied_events_source_drifted",
+                "reason": f"--applied-events-file ({proof_path}) changed since load",
+            }
         eid = str(record["event_id"])
         payload = record["payload"]
         record_tenant, tid_err = extract_strict_event_tenant_id(payload)
@@ -741,6 +796,7 @@ def _build_file_applied_checker(
             "reason": "event_id absent from incomplete --applied-events-file",
         }
 
+    _check.source_file_identities = {"applied_events": (proof_path, proof_ident)}  # type: ignore[attr-defined]
     return (_check, None)
 
 
@@ -1091,15 +1147,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 2
 
+    startup_cwd = os.getcwd()
     excluded_input_paths: Set[Path] = set()
-    canonical_protection_paths: Dict[str, Path] = {}
-    for flag_name, flag_val, should_exclude, prot_key in (
-        ("--desired-state-file", args.desired_state_file, True, "desired_state"),
-        ("--fleet-state-file", args.fleet_state_file, True, "fleet_state"),
-        ("--retirement-proof-file", args.retirement_proof_file, True, "retirement_proof"),
-        ("--applied-events-file", args.applied_events_file, True, None),
-        ("--runtime-manager-token-file", args.runtime_manager_token_file, False, None),
-        ("--telemetry-token-file", args.telemetry_token_file, False, None),
+    operator_source_paths: Dict[str, str] = {}
+    for flag_name, flag_val, should_exclude, src_key, attr_name in (
+        ("--desired-state-file", args.desired_state_file, True, "desired_state", "desired_state_file"),
+        ("--fleet-state-file", args.fleet_state_file, True, "fleet_state", "fleet_state_file"),
+        ("--retirement-proof-file", args.retirement_proof_file, True, "retirement_proof", "retirement_proof_file"),
+        ("--applied-events-file", args.applied_events_file, True, "applied_events", "applied_events_file"),
+        ("--runtime-manager-token-file", args.runtime_manager_token_file, False, None, None),
+        ("--telemetry-token-file", args.telemetry_token_file, False, None, None),
     ):
         if flag_val is not None:
             if _raw_path_has_final_dot_or_sep(flag_val):
@@ -1132,8 +1189,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             if should_exclude:
                 excluded_input_paths.add(canon_input)
-            if prot_key is not None:
-                canonical_protection_paths[prot_key] = canon_input
+            if src_key is not None and attr_name is not None:
+                anchored_path = (
+                    flag_val if os.path.isabs(flag_val) else os.path.join(startup_cwd, flag_val)
+                )
+                operator_source_paths[src_key] = anchored_path
+                setattr(args, attr_name, anchored_path)
 
     if args.receipt_path is not None and args.receipt_dir is not None:
         print(
@@ -1468,7 +1529,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     initial_protection = _load_protection_inputs(
         args,
-        source_paths=canonical_protection_paths,
+        source_paths=operator_source_paths,
     )
     applied_checker, checker_err = _build_applied_event_checker(args)
 
@@ -1536,7 +1597,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     def _refresh_protection() -> Dict[str, Any]:
-        return _load_protection_inputs(args, source_paths=canonical_protection_paths)
+        return _load_protection_inputs(args, source_paths=operator_source_paths)
 
     # Phase 1: Recover deterministic pending_unlink receipts BEFORE any fresh candidate
     # mutation so shared targets never advance ahead of receipt finalization.
@@ -1964,6 +2025,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 plan["details"]["protection_source_drifted"] = (
                                     src_err or "protection source drifted during dry-run refresh"
                                 )
+                            else:
+                                ok_proof, proof_err = _verify_applied_event_checker_sources(
+                                    applied_checker
+                                )
+                                if not ok_proof:
+                                    plan["eligible_for_apply"] = False
+                                    plan["action"] = "blocked"
+                                    if "applied_events_source_drifted" not in plan["blocking_reasons"]:
+                                        plan["blocking_reasons"].append("applied_events_source_drifted")
+                                    plan["details"]["applied_events_source_drifted"] = (
+                                        proof_err or "applied-events proof source drifted during dry-run refresh"
+                                    )
             elif plan["eligible_for_apply"]:
                 ok_src, src_err = _verify_protection_source_file_identities(
                     prot.get("source_file_identities")

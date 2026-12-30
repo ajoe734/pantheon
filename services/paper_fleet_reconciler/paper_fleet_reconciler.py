@@ -3526,18 +3526,38 @@ def _format_invalid_age_value(value: Any) -> str:
 
 def _stat_protection_source_file_identity(
     path: Union[str, Path],
-) -> Optional[tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]]:
-    """Capture O(1) (lstat_sig, stat_sig) for a regular or symlink-to-regular file."""
+) -> Optional[
+    tuple[
+        tuple[int, int, int, int, int, int],
+        tuple[int, int, int, int, int, int],
+        tuple[int, int],
+    ]
+]:
+    """Capture O(1) (lstat_sig, stat_sig, parent_dev_ino) via current parent traversal."""
     try:
-        linfo = os.lstat(path)
+        raw_path = os.fspath(path)
+    except TypeError:
+        return None
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        return None
+    parent_path = os.path.dirname(raw_path) or "."
+    try:
+        pinfo = os.stat(parent_path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(pinfo.st_mode):
+        return None
+    parent_dev_ino = (pinfo.st_dev, pinfo.st_ino)
+    try:
+        linfo = os.lstat(raw_path)
     except OSError:
         return None
     if stat.S_ISREG(linfo.st_mode):
         sig = PaperFleetReconciler._stat_identity_sig(linfo)
-        return (sig, sig)
+        return (sig, sig, parent_dev_ino)
     if stat.S_ISLNK(linfo.st_mode):
         try:
-            sinfo = os.stat(path)
+            sinfo = os.stat(raw_path)
         except OSError:
             return None
         if not stat.S_ISREG(sinfo.st_mode):
@@ -3545,6 +3565,7 @@ def _stat_protection_source_file_identity(
         return (
             PaperFleetReconciler._stat_identity_sig(linfo),
             PaperFleetReconciler._stat_identity_sig(sinfo),
+            parent_dev_ino,
         )
     return None
 
@@ -3553,38 +3574,50 @@ def _read_json_file_checked(
     path: Union[str, Path],
 ) -> tuple[
     Any,
-    Optional[tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]],
+    Optional[
+        tuple[
+            tuple[int, int, int, int, int, int],
+            tuple[int, int, int, int, int, int],
+            tuple[int, int],
+        ]
+    ],
     Optional[str],
 ]:
     """Read strict JSON from a regular/symlink-to-regular file, failing closed on mid-read drift."""
-    id_before = _stat_protection_source_file_identity(path)
+    try:
+        raw_path = os.fspath(path)
+    except TypeError:
+        return (None, None, f"invalid protection source file path: {path!r}")
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        return (None, None, f"invalid protection source file path: {path!r}")
+    id_before = _stat_protection_source_file_identity(raw_path)
     if id_before is None:
-        return (None, None, f"protection source file is missing or not a regular file: {path}")
+        return (None, None, f"protection source file is missing or not a regular file: {raw_path}")
     open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     fd = -1
     try:
-        fd = os.open(path, open_flags)
+        fd = os.open(raw_path, open_flags)
         finfo = os.fstat(fd)
         if (
             not stat.S_ISREG(finfo.st_mode)
             or PaperFleetReconciler._stat_identity_sig(finfo) != id_before[1]
         ):
-            return (None, None, f"protection source file changed during open: {path}")
+            return (None, None, f"protection source file changed during open: {raw_path}")
         st, raw = _read_exact(fd, finfo.st_size)
         if st != "ok":
-            return (None, None, f"short read on protection source file: {path}")
+            return (None, None, f"short read on protection source file: {raw_path}")
         extra = os.read(fd, 1)
         if extra != b"" or not _fd_stat_unchanged(fd, finfo):
-            return (None, None, f"protection source file changed during read: {path}")
+            return (None, None, f"protection source file changed during read: {raw_path}")
     except OSError as exc:
         return (None, None, f"{type(exc).__name__}: {exc}")
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
-    id_after = _stat_protection_source_file_identity(path)
+    id_after = _stat_protection_source_file_identity(raw_path)
     if id_after != id_before:
-        return (None, None, f"protection source file changed after read: {path}")
+        return (None, None, f"protection source file changed after read: {raw_path}")
     try:
         parsed = _strict_json_loads(raw)
     except (UnicodeDecodeError, ValueError, TypeError) as exc:
@@ -3612,6 +3645,25 @@ def _verify_protection_source_file_identities(
                 False,
                 f"protection source {label} ({src_path}) changed or became unreadable",
             )
+    return (True, None)
+
+
+def _verify_applied_event_checker_sources(
+    applied_event_checker: Any,
+) -> tuple[bool, Optional[str]]:
+    """Verify O(1) identities of any file-backed applied-events proof source."""
+    if applied_event_checker is None:
+        return (True, None)
+    source_ids = getattr(applied_event_checker, "source_file_identities", None)
+    if source_ids is not None:
+        ok_src, src_err = _verify_protection_source_file_identities(source_ids)
+        if not ok_src:
+            return (False, src_err or "applied-events proof source changed or became unreadable")
+    src_checker = getattr(applied_event_checker, "source_identity_checker", None)
+    if callable(src_checker):
+        ok_chk, chk_err = src_checker()
+        if not ok_chk:
+            return (False, chk_err or "applied-events proof source changed or became unreadable")
     return (True, None)
 
 
@@ -6285,9 +6337,17 @@ def _plan_paper_outbox_temp_reconciliation_internal(
                 details.setdefault("telemetry_mismatches", []).append(f"{eid}: {info}")
             else:
                 event_summary["blocked_count"] += 1
-                if "telemetry_verification_error" not in blocking_reasons:
-                    blocking_reasons.append("telemetry_verification_error")
-                details.setdefault("telemetry_errors", []).append(f"{eid}: {info}")
+                if (
+                    isinstance(raw_check, Mapping)
+                    and raw_check.get("error_code") == "applied_events_source_drifted"
+                ):
+                    if "applied_events_source_drifted" not in blocking_reasons:
+                        blocking_reasons.append("applied_events_source_drifted")
+                    details["applied_events_source_drifted"] = info
+                else:
+                    if "telemetry_verification_error" not in blocking_reasons:
+                        blocking_reasons.append("telemetry_verification_error")
+                    details.setdefault("telemetry_errors", []).append(f"{eid}: {info}")
             continue
 
         t_chain = target_payload["chains"].get(jid)
@@ -6480,6 +6540,17 @@ def _plan_paper_outbox_temp_reconciliation_internal(
     ):
         if "stat_changed_during_plan" not in blocking_reasons:
             blocking_reasons.append("stat_changed_during_plan")
+
+    if applied_event_checker is not None:
+        ok_proof_src, proof_src_err = _verify_applied_event_checker_sources(
+            applied_event_checker
+        )
+        if not ok_proof_src:
+            if "applied_events_source_drifted" not in blocking_reasons:
+                blocking_reasons.append("applied_events_source_drifted")
+            details["applied_events_source_drifted"] = (
+                proof_src_err or "applied-events proof source drifted during planning"
+            )
 
     if blocking_reasons:
         plan["action"] = "blocked"
@@ -8541,6 +8612,19 @@ def apply_paper_outbox_temp_reconciliation(
                             **extra,
                         ),
                     )
+            if applied_event_checker is not None:
+                ok_proof_g, proof_g_err = _verify_applied_event_checker_sources(
+                    applied_event_checker
+                )
+                if not ok_proof_g:
+                    return (
+                        None,
+                        _blocked(
+                            "applied_events_source_drifted",
+                            proof_g_err or "applied-events proof source drifted before mutation",
+                            **extra,
+                        ),
+                    )
             return (local_prot, None)
 
         snap_before = _stat_archive_dir_bounded(
@@ -8610,6 +8694,20 @@ def apply_paper_outbox_temp_reconciliation(
                     _blocked(
                         "protection_source_drifted",
                         src_final_err or "protection source drifted immediately before mutation",
+                        **extra,
+                    ),
+                )
+        if applied_event_checker is not None:
+            ok_proof_f, proof_f_err = _verify_applied_event_checker_sources(
+                applied_event_checker
+            )
+            if not ok_proof_f:
+                return (
+                    None,
+                    _blocked(
+                        "applied_events_source_drifted",
+                        proof_f_err
+                        or "applied-events proof source drifted immediately before mutation",
                         **extra,
                     ),
                 )
@@ -9215,6 +9313,18 @@ def apply_paper_outbox_temp_reconciliation(
                             receipt_path=str(receipt_path),
                             unlink_status="pending_unlink",
                         )
+                if applied_event_checker is not None:
+                    ok_proof_r, proof_r_err = _verify_applied_event_checker_sources(
+                        applied_event_checker
+                    )
+                    if not ok_proof_r:
+                        return _blocked(
+                            "applied_events_source_drifted",
+                            proof_r_err
+                            or "applied-events proof source drifted before resume unlink",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                        )
                 if _before_unlink_hook is not None:
                     _before_unlink_hook()
                 ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
@@ -9618,6 +9728,25 @@ def apply_paper_outbox_temp_reconciliation(
                         "merged target failed strict post-write verification",
                     )
                 expected_target_sig = post_target["stat_sig"]
+
+            if plan["action"] != "merge_and_unlink":
+                if protection_state_provider is not None:
+                    ok_src_pub, src_pub_err = _verify_latest_protection_sources()
+                    if not ok_src_pub:
+                        return _blocked(
+                            "protection_source_drifted",
+                            src_pub_err or "protection source drifted before receipt creation",
+                        )
+                if applied_event_checker is not None:
+                    ok_proof_pub, proof_pub_err = _verify_applied_event_checker_sources(
+                        applied_event_checker
+                    )
+                    if not ok_proof_pub:
+                        return _blocked(
+                            "applied_events_source_drifted",
+                            proof_pub_err
+                            or "applied-events proof source drifted before receipt creation",
+                        )
 
             pending_receipt = _build_pending_receipt()
             ok_pend, pend_err = _validate_reconciliation_receipt(
