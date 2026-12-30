@@ -1,0 +1,266 @@
+{
+  "task_id": "TJ-HOLD-VS-BLOCKED-REASON-AUTHORITY-20261230",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "scope": "Local deterministic replay and tests. No hosted writes or historical backfill.",
+  "baseline": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
+  "implementation": "61877bd1e136c8a55b03088b043031aefdf08ab2",
+  "verification": [
+    {
+      "command": "python -m pytest -p no:cacheprovider -q -rs services/trade_journey/test_lifecycle_projector.py services/execution/lean_runtime/test_executor.py",
+      "exit_code": 0,
+      "passed": 237,
+      "subtests_passed": 7,
+      "skipped": 0
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -q -rs services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_materializer.py",
+      "exit_code": 0,
+      "passed": 22,
+      "skipped": 0
+    }
+  ],
+  "replay": {
+    "method": "LifecycleProjector._journey_events with test IDENTITY, journey_id tj-hold, source_mode live and sequence_no 3. Merge listed fields into the defaults. Symbol cases instead use execute with PaperExecutionAlgorithm(event_sink=events.append), then project the recorded OrderEvent.to_dict().",
+    "event_defaults": {
+      "event_id": "00000000-0000-0000-0000-000000000003",
+      "created_at": "2026-07-15T00:00:00Z",
+      "event_type": "paper_order_simulated",
+      "submitted_to_broker": false,
+      "metadata": {
+        "noop_reason": "hold_signal",
+        "decision_status": "no_order",
+        "order_status": "not_submitted"
+      }
+    },
+    "signal_defaults": {
+      "signal_id": "sig-1",
+      "action": "HOLD",
+      "direction": "LONG",
+      "quantity": 0,
+      "quantity_type": "SHARES"
+    },
+    "unchanged_output": {
+      "stage_status": "skipped",
+      "decision_status": "no_order",
+      "submitted_to_broker": false
+    },
+    "unchanged_order_submission_output": {
+      "order_status": "not_submitted",
+      "quantity": 0.0
+    },
+    "cases": [
+      {
+        "case": "metadata_reject",
+        "fields": {
+          "metadata": {
+            "reject_reason": "insufficient_cash",
+            "reason_code": "long_cash"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "insufficient_cash"
+        }
+      },
+      {
+        "case": "top_level_reject",
+        "fields": {
+          "reject_reason": "single_name_limit",
+          "metadata": {
+            "reason_code": "hold_signal"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "single_name_limit"
+        }
+      },
+      {
+        "case": "conflicting_rejections",
+        "fields": {
+          "reject_reason": " single_name_limit ",
+          "metadata": {
+            "reject_reason": "insufficient_cash"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "single_name_limit"
+        }
+      },
+      {
+        "case": "2330.TW",
+        "fields": {
+          "reject_reason": " ",
+          "metadata": {
+            "reject_reason": " turnover_limit "
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal",
+          "executor_noop_reason": "hold_signal"
+        },
+        "after": {
+          "reason_code": "turnover_limit",
+          "executor_noop_reason": "turnover_limit"
+        }
+      },
+      {
+        "case": "missing_inputs",
+        "fields": {
+          "metadata": {
+            "reason_code": "candidates_unavailable"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "candidates_unavailable"
+        }
+      },
+      {
+        "case": "at_target",
+        "fields": {
+          "metadata": {
+            "reason_code": "already_at_target"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "already_at_target"
+        }
+      },
+      {
+        "case": "genuine_hold",
+        "fields": {},
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "hold_signal"
+        }
+      },
+      {
+        "case": "decision_reject",
+        "fields": {
+          "event_type": "trade_decision",
+          "metadata": {
+            "reject_reason": "turnover_limit",
+            "reason_code": "hold_signal"
+          }
+        },
+        "stage": "trade_decision",
+        "before": {
+          "reason_code": "hold_signal"
+        },
+        "after": {
+          "reason_code": "turnover_limit"
+        }
+      },
+      {
+        "case": "AAPL.US",
+        "fields": {
+          "reject_reason": "single_name_limit"
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal",
+          "executor_noop_reason": "hold_signal"
+        },
+        "after": {
+          "reason_code": "single_name_limit",
+          "executor_noop_reason": "single_name_limit"
+        }
+      },
+      {
+        "case": "0050.TW",
+        "fields": {
+          "metadata": {
+            "reject_reason": "insufficient_cash"
+          }
+        },
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal",
+          "executor_noop_reason": "hold_signal"
+        },
+        "after": {
+          "reason_code": "insufficient_cash",
+          "executor_noop_reason": "insufficient_cash"
+        }
+      },
+      {
+        "case": "2317.TW",
+        "fields": {},
+        "stage": "order_submission",
+        "before": {
+          "reason_code": "hold_signal",
+          "executor_noop_reason": "hold_signal"
+        },
+        "after": {
+          "reason_code": "hold_signal",
+          "executor_noop_reason": "hold_signal"
+        }
+      }
+    ]
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "basis": "Estimates from storage-manifest.json for three hosted paper personas and 50 to 200 journeys per day. Byte counts are compact JSON deltas per copy, excluding indexes and storage overhead. No new jobs, rows or event types.",
+    "proposed_manifest_entries": [
+      {
+        "owner": "execution.paper_runtime / telemetry",
+        "kind": "event payload",
+        "pattern": "paper_order_simulated in lifecycle outbox and telemetry_events",
+        "cadence": "Once per existing HOLD with a nonblank reject_reason. Genuine HOLD adds zero bytes.",
+        "count_at_hosted_scale": "3 events per trading day assuming one blocked signal per persona. Stress estimate 200 per day.",
+        "size": "A 17-byte ASCII rejection adds 36 bytes for metadata.reject_reason and 6 each for metadata.noop_reason and metrics.action, totaling 48 bytes.",
+        "growth_per_day": "144 bytes per copy at 3 events, 9600 bytes at 200 events using that code.",
+        "cap": "One additional scalar per affected event, two existing strings replaced. Length follows the input reason, with no separate byte cap. Recent in-memory orders retain 20 events.",
+        "retention": "Pending until acknowledged. Telemetry keeps eligible unreferenced non-permanent events 14 days, subject to protections.",
+        "cleanup": "LifecycleTelemetryOutbox drops acknowledged payloads. HeartbeatRetentionJob prunes eligible events in bounded batches every 300 seconds.",
+        "bound_proof": {
+          "file": "services/execution/lean_runtime/executor.py",
+          "contains": "context[\"reject_reason\"] = reason.strip()"
+        }
+      },
+      {
+        "owner": "trade_journey",
+        "kind": "PostgreSQL JSONB",
+        "pattern": "trade_journey_projection.journey_stages.contract_fields.reason_code",
+        "cadence": "Existing skipped decision and submission stages during projection or replay, keyed by journey, source event and stage.",
+        "count_at_hosted_scale": "50 to 200 journeys/day. Model two affected stages per journey for 100 to 400 replacements/day.",
+        "size": "Replacing hold_signal with insufficient_cash adds 6 bytes per stage. instrument_not_in_candidates adds 17 bytes.",
+        "growth_per_day": "600 to 2400 bytes/day at +6 bytes per stage, or 1700 to 6800 at +17. No additional rows.",
+        "cap": "One reason_code per stage. No independent string length or historical table cap verified.",
+        "retention": "Existing historical retention, tracked by RC3 WP3.1.",
+        "cleanup": "Existing keyed upsert on replay. No table-level cleanup verified in the storage manifest.",
+        "bound_proof": {
+          "file": "services/trade_journey/lifecycle_projector.py",
+          "contains": "_reject_reason(source, metadata)"
+        }
+      }
+    ]
+  },
+  "residual_findings": [
+    "Source-data wall-clock class (#8714). PR #9547 at 61877bd1e136 failed only Run source ingestion tests in Smoke acceptance (https://github.com/ajoe734/pantheon/actions/runs/52785229657/job/163385033397). test_late_attempt_is_clamped_to_the_remaining_budget observed two attempts and waited_s=1.5137683910000987 against a 1.35 s upper bound. This includes database and scheduling time and does not establish the lock_timeout issued for each attempt. No source_ingestion changes relative to the baseline.",
+    "The retired binding acceptance probe in paper_signal_producer.py (_hold_noop) requires hold_signal for any pending HOLD. A rejected HOLD can fail that probe. No probe or historical row changes here."
+  ]
+}

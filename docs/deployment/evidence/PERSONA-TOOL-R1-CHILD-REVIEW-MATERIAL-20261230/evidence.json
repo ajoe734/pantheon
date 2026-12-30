@@ -1,0 +1,165 @@
+{
+  "task_id": "PERSONA-TOOL-R1-CHILD-REVIEW-MATERIAL-20261230",
+  "register_class": "RC2 WP2.3 Persona tool R1 (#9484, #9524), daily prompt budget (#9207), problem-register.md lines 1536–1537 and 1818",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "source_base": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
+  "source_under_test": "5599b7c9f33ef4090fe190b56f055c048b18415a",
+  "incident": {
+    "source": "Coordinator brief, 2026-12-30 10:00 UTC daily_cycle on dev BE 588dac6d6f. No hosted access by this worker.",
+    "observation": "All three received discovery.recheck. tool_describe covered persona_capability_snapshot only. The two snapshot lookups covered memory and proposals. No sessions_spawn availability check or verified refusal. Missing historical originals and unverified delegation accompanied no_action.",
+    "kind": "meeting_case_item",
+    "runnable_excerpt_bytes_by_ticket": {
+      "青禾": [
+        [
+          340,
+          148,
+          148
+        ]
+      ],
+      "澄川": [
+        [
+          375,
+          402,
+          402,
+          340,
+          148,
+          148,
+          148
+        ],
+        [
+          340,
+          148
+        ],
+        [
+          370
+        ]
+      ],
+      "衡岳": [
+        [
+          340,
+          148
+        ]
+      ]
+    },
+    "impact": "All 13 nonempty excerpts for 青禾 and 澄川 disappeared from runnable, leaving identities and omission flags. The return had two snapshots. The two 衡岳 excerpts survived. Delegation is discretionary. Similar current CaseFile text cannot substitute for original snapshots, which have no segment reader.",
+    "brief_reconstruction": "Zero search with intact runnable material took 64730 B for 青禾 and 65211 B for 澄川 after the latter exhausted advisory cuts."
+  },
+  "reproduction": {
+    "method": "Local UTF-8 width fixtures only. At 879371d4ed the pre-fix fitter failed all four runnable_meeting_excerpts cases. Reran _review_material_turn through _build_budgeted_case_prompt and measured encoded prompt, nonempty runnable count and search text bytes across cycle and proposal. Final tests also intercept the serialized /v1/responses input with an injected transport and no decision.",
+    "columns": [
+      "tickets",
+      "stage",
+      "before_bytes",
+      "before_nonempty",
+      "before_search_bytes",
+      "after_bytes",
+      "after_nonempty",
+      "after_search_bytes"
+    ],
+    "rows": [
+      [
+        1,
+        "draft",
+        65532,
+        0,
+        1505,
+        65533,
+        3,
+        960
+      ],
+      [
+        1,
+        "revision",
+        65536,
+        0,
+        1507,
+        65529,
+        3,
+        954
+      ],
+      [
+        3,
+        "draft",
+        65535,
+        0,
+        960,
+        65534,
+        10,
+        430
+      ],
+      [
+        3,
+        "revision",
+        65531,
+        0,
+        954,
+        65535,
+        10,
+        429
+      ]
+    ],
+    "limits": "One ticket kept all tool experiences. Three tickets needed all three advisory sections removed in the existing order. Both kept memory and exact source identities after per-ticket expansion. No cross-version substitutions.",
+    "tight_floor": "At 365 spare bytes the intermediate implementation kept three fragments of only a few characters. The regression failed before 5599b7c9f3. The shared cap now aims for 64 bytes (about 20 Han characters) before trying complete short excerpts or one bounded prefix. At 2200 extra bytes of pressure the three-ticket draft retained five full excerpts instead of ten 2-byte fragments. At the floor only identities and omission flags remain. Existing runnable segment hints resume at the first unseen byte."
+  },
+  "guidance": "Only prompt for independent review on runnable work where a dispute or return could change the answer. A blind check can challenge dates or definitions without inventing missing originals. Check actual native availability before claiming a gap. Require approved child, schema and budget. Share only minimal approved excerpts and refs, never private memory. Allow solo work or waiting. Await native announce without duplicate, polling or wrapped yield. Child text cannot replace original-ticket owner readback.",
+  "validation_environment": "Local checkout-scoped Python via scripts/dev/provision_python_distribution.py --venv-dir under mktemp. No hosted, live model, business or capital actions.",
+  "validation": [
+    {
+      "command": "timeout 120 $PY -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'native_spawn_snapshot or wrapped_spawn or read_action_evidence_segment or tool_outside_the_profile' --tb=short",
+      "result": "44 passed, 104 deselected",
+      "exit_code": 0,
+      "scope": "Unchanged broker. Same-run identity, schema, approved child, stale or revoked authority, wrong tenant, budget, wrapped spawn and segment boundaries."
+    },
+    {
+      "command": "timeout 150 $PY -m pytest -q $replay/services/openclaw-gateway-adapter/tests/test_persona_tool_r1_native_call_and_child_return.py --tb=short --disable-warnings -rs",
+      "setup": "Exported tracked plugin and replay test under mktemp with git archive. Compiled the plugin with its local tsc and @types. PYTHONPATH includes the checkout and services/openclaw-gateway-adapter.",
+      "result": "1 passed",
+      "exit_code": 0,
+      "scope": "Scripted compiled-plugin and localhost FastAPI replay. Checks correlated native child return, untrusted announce and once-only handling. No autonomous model behavior inferred."
+    },
+    {
+      "command": "timeout 320 $PY -m pytest -q services/persona/test_meeting_action_execution.py -k 'budget or returned or citation or long_research_note or return_source' --tb=short --disable-warnings -rs",
+      "result": "17 passed, 128 deselected",
+      "exit_code": 0,
+      "scope": "Ticket, review source, citation and long-note handling."
+    },
+    {
+      "command": "timeout 300 $PY -m pytest -q services/persona/test_persona_cycle_controller.py integrations/openclaw/test_persona_ooda_runtime.py -k 'test_persona_ooda_runtime or runnable or advisory or neutral_turn or child_discovery or returned or return_feedback or headroom or segment or updated_guidance or decision_view or budget or citation or tool_experience' --tb=short --disable-warnings -rs",
+      "result": "128 passed, 188 deselected",
+      "exit_code": 0,
+      "scope": "Final source. All OODA runtime cases plus affected controller cases, including four tight-floor budgets, Chinese text, short turns, mixed segment and meeting sources, citations and visible tool experience."
+    }
+  ],
+  "runtime_budget": {
+    "prompt_limit_utf8_bytes": 65536,
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "additional_scheduled_calls_per_day": 0,
+    "additional_retained_rows_or_files_per_day": 0,
+    "additional_persistent_bytes_per_day": 0,
+    "retention_and_cleanup": "In-memory prompt projection only. Existing owner stores, lifecycle, quotas, retention and cleanup unchanged."
+  },
+  "manifest_sync_required": false,
+  "hosted_follow_up": "Coordinator read-only after independent review, CI, merge and deployment. Verify exact served release and steady services. Use existing persona_tool_runtime_schema_probe.py --mode hosted-readonly with trusted same-run inputs. Check persona_day.py for child_spawn, child_announce, child_completion and child_artifact_readback_ok separately. Future natural delegation is non-blocking observation. No hosted acceptance or autonomous spawn claimed.",
+  "residual_findings": [],
+  "related_work": "Gateway profile revision drift remains with FIX-PERSONA-TOOL-GATEWAY-REVISION-DRIFT-20261230. No permission changes.",
+  "source_blobs": {
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/03_PROMPT_SPECIFICATIONS.md": "257fab0f09c34aaca9e7ce6ac40f6a24a070b21c",
+    "integrations/openclaw/persona_ooda_runtime.py": "3a1beb81ab1fc5125d1068c6c9bed75e20aced86",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "e2f69b2f6d700277ca0a6f541ca713a0834c71f8",
+    "services/persona/persona_cycle_controller.py": "8322ef3789e828a720453f8479ba4d3d4f67dd8d",
+    "services/persona/test_persona_cycle_controller.py": "f2bb243ad925f90c39f51606f72f08595e7dbcb0"
+  },
+  "earlier_runs": [
+    {
+      "command": "timeout 180 $PY -m pytest -q services/persona/test_persona_cycle_controller.py integrations/openclaw/test_persona_ooda_runtime.py --tb=short",
+      "exit_code": 124,
+      "result": "Timed out. Excluded from passing results."
+    },
+    {
+      "command": "timeout 720 $PY -m pytest -q services/persona/test_persona_cycle_controller.py integrations/openclaw/test_persona_ooda_runtime.py --tb=short --disable-warnings -rs",
+      "exit_code": 0,
+      "result": "315 passed in 318.62s. Collected at b3d25c2f5d before the shared-cap readability adjustment and 365-byte regression. Overlaps the final selection."
+    }
+  ]
+}
