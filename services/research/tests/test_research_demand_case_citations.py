@@ -56,7 +56,7 @@ def open_demand(demand_route, monkeypatch):
             if path != SEARCH:
                 return original(endpoint, path, **kwargs)
             requests.append(kwargs["body"])
-            assert kwargs["timeout"] == 8
+            assert 7 < kwargs["timeout"] <= 8  # a retry only gets what is left of the demand budget
             if isinstance(response, str):
                 raise cf.OwnerUnavailable(response)
             return response(kwargs["body"]["request_id"]) if callable(response) else response
@@ -65,7 +65,9 @@ def open_demand(demand_route, monkeypatch):
         if not instruments:
             owners.routes["/api/personas/p1/instruments"]["instruments"] = []
         demand = post(client)
-        assert len(requests) == int(instruments)
+        attempts = 2 if response == "owner_timeout:8s" else 1  # only a timeout is sent again, once
+        assert len(requests) == attempts * int(instruments)
+        assert all(sent == requests[0] for sent in requests)
         if requests:
             request = requests[0]
             assert request["request_id"] == "case-file-" + demand["demand_id"]

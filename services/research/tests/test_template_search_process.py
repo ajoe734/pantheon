@@ -181,7 +181,7 @@ def test_five_simultaneous_runs_are_serial_and_reuse_one_real_gate(service, chil
     def check_protocol(argv, **kwargs):
         assert argv == [sys.executable, "-B", "-m", "services.research.template_search_process"]
         assert set(json.loads(kwargs["input"])) == {
-            "run_id", "search_id", "as_of", "tenant_id", "persona_id", "demand_id"}
+            "run_id", "search_id", "as_of", "tenant_id", "persona_id", "demand_id", "checkpoint"}
         assert b"local-fixture" not in kwargs["input"]
         assert kwargs["timeout"] == 1200
         return real_run(argv, **kwargs)
