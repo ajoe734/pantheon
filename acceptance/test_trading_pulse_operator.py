@@ -2929,3 +2929,61 @@ def test_flat_book_with_no_fills_and_no_pnl_stays_proven():
     assert facts["pnl"] == 0.0
     assert carried_stale_book({"stage": "paper", "binding": binding, "binding_id": binding["binding_id"],
                                "raw": facts})["pnl"] == 0.0
+
+
+@pytest.mark.parametrize("field", ["capital_pool_id", "paper_account_id"])
+@pytest.mark.parametrize("pad", ["{} ", " {}"])
+def test_padded_account_claim_is_not_proof(field, pad):
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    binding, raw, _ = _qinghe(world["bindings"], world["raw"])
+    account = raw["ledger_book"]["paper_account"]
+    if field == "paper_account_id":
+        raw[field] = raw["capital_pool_id"]
+    account[field] = pad.format(raw[field])
+    assert ledger_pnl_facts(raw, binding["binding_id"], binding=binding) is raw
+    facts = [{"persona_id": b["persona_id"], "runtime_id": b["runtime_id"], "stage": "paper",
+              "binding_id": b["binding_id"], "binding": b,
+              "raw": ledger_pnl_facts(world["raw"][b["runtime_id"]], b["binding_id"], binding=b)}
+             for b in world["bindings"]]
+    group, = pnl_groups(facts)
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert "pnl_group_value_mismatch" in report["failed"], report
+
+
+def _mixed_qinghe(raws):
+    raws[_PAUSED_ROOT_ROWS[1][2]]["_currency_by_symbol"]["AAPL"] = "USD"
+
+
+def _unlabelled_qinghe(raws):
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    publish_qinghe_scalar(raws)
+    raw.pop("_currency_by_symbol")
+    raw.pop("last_fill")
+
+
+@pytest.mark.parametrize("change,status,reason", [
+    (_mixed_qinghe, "mixed", "mixed_currency_without_fx"),
+    (_unlabelled_qinghe, "unknown", "no_currency_fact"),
+])
+@pytest.mark.parametrize("served", ["pulse", "rankings", "card"])
+def test_formal_witness_keeps_unresolved_row_currency_in_portfolio(served, change, status, reason):
+    people, bindings, raws = paused_three_row_world()
+    change(raws)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+
+    def serve(claim):
+        changed = copy.deepcopy(world)
+        if served == "card":
+            changed["pulse"]["cards"] = [{"card_id": "pnl", "value": None, "details": claim}]
+        else:
+            changed[served]["summary"].update(claim)
+        return probe.check(after_close_fetcher(changed), "tenant-dev")
+
+    honest = serve({"pnl_currency": None, "pnl_currency_status": status, "pnl_currency_reason": reason})
+    assert honest["passed"], honest
+    narrowed = serve({"pnl_currency": "TWD", "pnl_currency_status": "single_currency", "pnl_currency_reason": None})
+    assert "portfolio_pnl_currency_mismatch" in narrowed["failed"], narrowed

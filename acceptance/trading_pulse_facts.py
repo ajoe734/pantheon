@@ -48,6 +48,15 @@ def ledger_currency(raw, binding_id):
     exactly where #7872 keeps pnl_currency null. raw_claim_conflicts is True
     when raw pnl_currency is present but the ledger facts disagree with it.
     """
+    return _ledger_currency_facts(raw, binding_id)[:2]
+
+
+def ledger_currency_mixed(raw, binding_id):
+    """True when the runtime's own facts name more than one currency, not merely none."""
+    return _ledger_currency_facts(raw, binding_id)[2]
+
+
+def _ledger_currency_facts(raw, binding_id):
     def codes(record, *keys):
         if not isinstance(record, dict):
             return []
@@ -116,11 +125,10 @@ def ledger_currency(raw, binding_id):
     facts.update(declared)
     conflict = bool(claims and (mixed or len(claims) > 1 or facts - claims))
     every = facts | claims
-    if mixed or len(every) != 1 or str(raw.get("pnl_currency_status") or "").strip().lower() == "mixed":
-        return None, conflict
-    if unlabelled_position and not (claims or declared):
-        return None, conflict
-    return next(iter(every)), conflict
+    mixed = mixed or len(every) > 1 or str(raw.get("pnl_currency_status") or "").strip().lower() == "mixed"
+    if mixed or not every or (unlabelled_position and not (claims or declared)):
+        return None, conflict, mixed
+    return next(iter(every)), conflict, False
 
 
 def raw_binding_matches(raw, binding_id):
@@ -422,7 +430,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 continue
             if not isinstance(val, str) or not val.strip():
                 return None
-            account_ids.add(val.strip())
+            account_ids.add(val)
     if len(account_ids) > 1:
         return None
     if "revision" in book or "ledger_revision" in facts:
@@ -548,7 +556,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 continue
             if not isinstance(val, str) or not val.strip():
                 return None
-            account_ids.add(val.strip())
+            account_ids.add(val)
         if len(account_ids) > 1:
             return None
         capital = number(obs.get("initial_cash"))

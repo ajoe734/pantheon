@@ -1526,3 +1526,19 @@ def test_browser_witness_drops_self_contradictory_book_from_subtotal(tmp_path, c
     group, = src["pnl_groups"]
     assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+
+
+@pytest.mark.parametrize("field", ["capital_pool_id", "paper_account_id"])
+def test_browser_witness_excludes_padded_account_claim(tmp_path, field):
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    if field == "paper_account_id":
+        raw[field] = raw["capital_pool_id"]
+    raw["ledger_book"]["paper_account"][field] = raw[field] + " "
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    qinghe = next(r for r in src["rows"] if r["runtime_id"] == _PAUSED_ROOT_ROWS[1][2])
+    assert qinghe["pnl"] is None and qinghe["source_status"] == "stale"
+    group, = src["pnl_groups"]
+    assert group["value"] == pytest.approx(16072.833438, abs=1e-6)

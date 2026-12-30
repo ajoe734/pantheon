@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from runpy import run_path
 from acceptance.trading_pulse_facts import (
-    number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
+    number, ledger_currency, ledger_currency_mixed, pnl_scope, source_stale, pnl_groups, capital_return,
     ledger_pnl_facts, carried_stale_cohorts, carried_stale_book,
     pnl_definition, raw_binding_matches, market_input_pause_withholds_rank,
     ambiguous_registry_identity,
@@ -458,21 +458,26 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
     # The rankings response repeats the subtotals, so it gets the same check.
     failures.extend("rankings_" + code for code in pnl_group_failures(
         (rankings.get("summary") or {}).get("pnl_groups") or [], wanted, facts))
-    # A named portfolio currency is the one every independently read ledger uses.
-    named = {code for key, code in currency.items() if key not in carried_books}
-    named |= {book["currency"] for book in carried_books.values()} | {g["currency"] for g in wanted}
-    named.discard(None)
+    # Portfolio currency follows every independently read ledger: a mixed row, or
+    # PnL without a currency, cannot be dropped in favour of the other rows.
+    named = {code for code in currency.values() if code} | {g["currency"] for g in wanted}
+    if len(named) > 1 or any(ledger_currency_mixed(raw, key[1]) for key, raw in raw_by_key.items()):
+        portfolio = None, "mixed", "mixed_currency_without_fx"
+    elif any(currency[key] is None and number(raw.get("pnl")) is not None for key, raw in raw_by_key.items()):
+        portfolio = None, "unknown", "no_currency_fact"
+    elif named:
+        portfolio = next(iter(named)), "single_currency", None
+    else:
+        portfolio = None, "unknown", None
+    expected_currency, expected_status, expected_reason = portfolio
     records = [summary, rankings_summary]
     records += [c.get("details") or {} for c in pulse.get("cards") or [] if c.get("card_id") == "pnl"]
-    # With every ledger proven in one currency, nothing is mixed or unknown.
-    proven_single = len(named) == 1 and all(
-        code is not None for key, code in currency.items() if key not in carried_books)
     for record in records:
-        claimed = record.get("pnl_currency")
-        if ((claimed is not None and named != {claimed})
-                or (proven_single and (record.get("pnl_currency_status") not in (None, "single_currency")
-                                       or record.get("pnl_currency_reason")))
-                or (record.get("pnl_currency_status") == "single_currency" and len(named) != 1)):
+        claimed, status, reason = (record.get(k) for k in (
+            "pnl_currency", "pnl_currency_status", "pnl_currency_reason"))
+        if ((claimed is not None and claimed != expected_currency)
+                or (status is not None and status != expected_status)
+                or (reason and expected_status != "unknown" and reason != expected_reason)):
             failures.append("portfolio_pnl_currency_mismatch")
     # A carried fleet total exists only when one subtotal covers every runtime.
     if any(g.get("source_status") == "stale" for g in wanted):
