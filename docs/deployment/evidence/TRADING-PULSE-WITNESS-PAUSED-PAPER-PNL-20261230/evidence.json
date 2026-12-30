@@ -1,11 +1,11 @@
 {
   "task_id": "TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230",
-  "owner": "Antigravity2",
+  "owner": "Claude2",
   "reviewer": "Codex",
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
-  "base_commit": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
-  "code_commit": "d543a4f212b4126e3ef50030d085887e742840ea",
+  "base_commit": "23f049577415c5fd0420fbd4aab4beb1b28101a0",
+  "code_commit": "0718546954a6a41f7e505c190762aba69e84e2e8",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -49,30 +49,31 @@
     "acceptance/probes/trading-pulse-operator: validate all supplied raw binding claims with raw_binding_matches; pass binding to ledger_pnl_facts, source_stale, pnl_scope, and capital_return; validate supplied row tenant_id, persona_id, deployment_stage/deployment_mode, and status against independent registry; use carried_stale_book to verify carried row identity, paper pause, all supplied currency fields (ctx/row/telemetry_summary), scope/timestamps (including ctx.as_of), stale/paused provenance, pnl_carry_basis membership, and flat cash/equity/portfolio_value/initial_cash/fill_count claims; call pnl_groups(include_members=True, include_runtime_counts=True) and enforce exact int persona/runtime/stale counts plus exact sorted unique member_runtime_ids whenever supplied; propagate degraded_is_stale for degraded peers beside a carried cohort.",
     "scripts/run_dev_trading_pulse_readonly_qa.py: validate all supplied raw binding claims with raw_binding_matches before telemetry acceptance; keep raw unmodified telemetry digest in provenance; pass binding to ledger_pnl_facts, capital_return, source_stale, and fill_rate_facts; compute carried_stale_cohorts and propagate stale provenance (source_status='stale', return_on_capital=None, fill_rate_state='stale') to degraded peers beside carried cohorts without extra HTTP calls.",
     "acceptance/test_trading_pulse_operator.py: faithful Root 52685981233 paused flat-paper three-row fixture, two-row mismatch reproduction, heartbeat truncation test, real BFF PR #9491 carried stale cohort & mixed-fleet tests, known-zero test, fail-closed mutation tests (including raw.deployment_stage=live, binding.deployment_mode=live, raw.capital_pool_id conflict, ledger_cash_fill_count=9/missing, raw.currency vs ledger_currency, obs.currency vs pnl_currency, obs.as_of=2099 without collected_at, and no independent source time), multi-row 2-member 16072.833438 recomputation and probe rejections (including matching 2099 row/group dates), non-stale regression tests, and probe attack tests covering carried row identity, stage, status, currency, ctx.as_of=2099, cash/portfolio_value/initial_cash/fill_count, provenance, runtime counts, and member_runtime_ids.",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py: browser witness tests reproducing the two-row mismatch when bindings are active, reconciling Root 52685981233 paused paper PnL and carried stale cohort matching real BFF _pulse_pnl_groups with unmodified raw digest and 3 telemetry GETs, degraded peer beside carried cohort, negative cases, known zero, conflicting raw runtime_binding_id unproven refusal, and 2-member 16072.833438 recomputation on foreign/tied obs, late fill, contradictory stage/pool/currency claims, ledger_cash_fill_count=9, and obs.as_of=2099 without collected_at."
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py: browser witness tests reproducing the two-row mismatch when bindings are active, reconciling Root 52685981233 paused paper PnL and carried stale cohort matching real BFF _pulse_pnl_groups with unmodified raw digest and 3 telemetry GETs, degraded peer beside carried cohort, negative cases, known zero, conflicting raw runtime_binding_id unproven refusal, and 2-member 16072.833438 recomputation on foreign/tied obs, late fill, contradictory stage/pool/currency claims, ledger_cash_fill_count=9, and obs.as_of=2099 without collected_at.",
+    "Rework after review of 37ff9b8563 (supersedes the portfolio_value fallback and runtime-ID-only inline check described above): latest and same-instant samples require their own equity; a supplied observation portfolio_value must equal it; every supplied cash/ledger_cash claim on the summary, account_facts, metrics or latest samples must equal the flat book cash; the last-valued-sample and flat/open sample matching no longer substitute an observation portfolio_value (raw summary portfolio_value/equity still classify fresh groups that have no sample). The probe checks each carried runtime row and inline pulse.rankings entry for the whole cash book in both entry and performance_context, single-currency provenance and no pnl reason, and rejects any ranking claim on an ineligible inline entry or disagreement with the /rankings P&L block. Tests add one shared Qinghe-only source mutation matrix run by both witnesses with and without summary scalars (replacing two narrower browser parametrizations whose cases it contains) plus probe response attacks and unranked-history positives."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "54c75b6fd4adf306746d4d82a3df655b69e29b36b56cd98f33e6f11d0ca3d0a3",
-    "acceptance/probes/trading-pulse-operator": "e6f14a6bae5f6a9898f0903efa26ae031922f019d6a8f7a4e2c25932f2c5acb8",
-    "acceptance/test_trading_pulse_operator.py": "19fa5b49fe05d896403484872ea47fbac7b6d076b204a843c44f446772e91551",
+    "acceptance/trading_pulse_facts.py": "d6ab870c67307d23f2f84eb590632cfa8bddcc4f6a90618bc6efbd36678d74e0",
+    "acceptance/probes/trading-pulse-operator": "2386a21658fb345041d8057794e017735443a3e3f024b57ee8d0ce27e1db55fb",
+    "acceptance/test_trading_pulse_operator.py": "0126e4acf900e2a355a9e4783317b8973a0004faa4cc07ffbe6ac2625eba53a0",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "27fd101714083f07b0e21ee4529526d8d233d422e40da158f0e5fccfb8191b66",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "2da301952e460249f23c71ec53512aab21fdfb5c7e76fea0f04cdcf2e712c943"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "ef7e7ef2230be237a9d8ebba19228da4529cd962777f185922e41e1cfe65953c"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "448 passed in 53.99s"
+      "result": "575 passed in 41.95s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k \"trading_pulse\"",
       "exit_code": 0,
-      "result": "6 passed, 521 deselected in 6.63s"
+      "result": "6 passed, 521 deselected in 6.12s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cross_repo_release_controller.py -k \"trading_pulse\"",
       "exit_code": 0,
-      "result": "1 passed, 133 deselected in 0.69s"
+      "result": "1 passed, 133 deselected in 0.59s"
     },
     {
       "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
@@ -80,12 +81,12 @@
       "result": "passed=true, entries=406, waivers=4, failures=[] (bounded=53, unbounded=17, unreviewed=336)"
     },
     {
-      "command": "cd \"$TMPDIR\" && env -u PYTHONPATH /usr/bin/python3 -I -c \"import sys; sys.path.insert(0, '<worktree>'); from acceptance.trading_pulse_facts import ledger_pnl_facts, pnl_groups, source_stale, carried_stale_cohorts, carried_stale_scope, carried_stale_book, raw_binding_matches; print(pnl_groups([], include_members=True, include_runtime_counts=True))\"",
+      "command": "cd \"$TMPDIR\" && env -u PYTHONPATH /usr/bin/python3 -I -c \"import sys; sys.path.insert(0,'<worktree>'); from acceptance.trading_pulse_facts import ledger_pnl_facts,pnl_groups; print(pnl_groups([]))\"",
       "exit_code": 0,
       "result": "[]"
     },
     {
-      "command": "git diff --check",
+      "command": "git diff --check origin/dev...HEAD",
       "exit_code": 0,
       "result": "clean (empty output)"
     },
@@ -93,6 +94,11 @@
       "command": "Read-only node check against ajoe734/execute-plans 067bc7c16783772d182d52ef24048ed932c0fde0:scripts/accept-trading-pulse-hosted-readonly.mjs (prior run, unchanged FE revision)",
       "exit_code": 0,
       "result": "REJECTED: invalid input: group member identity, scope or freshness"
+    },
+    {
+      "command": "Same two-file pytest with the new matrix, run before the fix",
+      "exit_code": 1,
+      "result": "35 failed, 481 passed: reproduced the review findings on both witnesses"
     }
   ],
   "runtime_budget": {
@@ -125,11 +131,23 @@
       "owning_work_package": "Trading Pulse post-merge hosted acceptance",
       "finding": "This task is not yet merged, deployed, or accepted on hosted Dev. Physical pair identity, probe:trading-pulse-operator, and the three-view browser QA receipt must be collected after merge/deploy (and alongside the execute-plans carried-subtotal follow-up when paused books are carried).",
       "disposition": "Pending Codex review, merge, Dev deploy, and post-merge hosted acceptance receipt."
+    },
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
+      "finding": "On Qinghe-only source mutations binding_deployment_mode_live, raw_deployment_stage_live, last_fill_after_valuation_before_book, ledger_cash_fill_count_higher, obs_cash_not_numeric, obs_ledger_cash_one, obs_portfolio_value_conflict, obs_currency_vs_pnl_currency, raw_currency_vs_ledger_currency, raw_cash_one, raw_account_facts_cash_one and raw_metrics_cash_one the in-repo BFF projection still sums three members (17978.110563 TWD); both witnesses refuse and report two (16072.833438 TWD).",
+      "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
+    },
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse stdlib witness",
+      "finding": "When an unproven book has no summary scalar, the product still shows the historical row PnL while the witness does not recover it; the formal probe reports metric_mismatch:pnl even though the two-member subtotal matches.",
+      "disposition": "Intentional fail-closed boundary; independent proof is never borrowed from the product response."
     }
   ],
   "review": {
     "status": "pending",
     "assigned_reviewer": "Codex",
-    "family_independence": "Antigravity2 owner, Codex reviewer; distinct model families."
+    "family_independence": "Claude2 owner (rework), Antigravity2 earlier heads, Codex reviewer; distinct model families."
   }
 }
