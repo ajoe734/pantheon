@@ -2107,3 +2107,253 @@ def test_market_compaction_bounds_and_corrupt_reset_rollback(tmp_path):
     with pytest.raises(storage.DistillationError, match="packed market"):
         queue.reset_to_pending(job.source_id)
     assert queue.get(job.source_id).status == "skipped"
+
+
+def _scale_record(i, length, family):
+    # Distinct long ids and incompressible per-observation material. Calibrate
+    # against the #9517 market codec sample, not zero-filled market rows.
+    token = storage.hashlib.sha256(str(i).encode()).hexdigest()
+    source_id = f"tw-official:prices:TWSE:{i:06}:{token[:48]}"
+    if not length:
+        return source_id, "sha256:" + storage.hashlib.sha256(source_id.encode()).hexdigest(), storage.PRUNED_PAYLOAD_JSON
+    entropy = storage.base64.b64encode(
+        storage.hashlib.shake_256(token.encode()).digest(550)
+        + storage.hashlib.shake_256(b"common feed fields").digest(500)
+    ).decode()
+    source = SourceRecord(
+        source_id=source_id, connector_id="offline", source_type=family,
+        title="market report", content_ref=f"file:///{token}", trace_id=token,
+        created_at="2026-12-28T00:00:00Z",
+        metadata={"tenant_id": "tenant-dev", "data": entropy, "body": ""},
+    )
+    source.metadata["body"] = "price=100 " * ((length - len(storage._canonical_json(source.to_dict()))) // 10 + 1)
+    text = storage._canonical_json(source.to_dict())
+    source.metadata["body"] = source.metadata["body"][:len(source.metadata["body"]) + length - len(text)]
+    text = storage._canonical_json(source.to_dict())
+    assert len(text) == length
+    return source_id, storage.source_version_digest(source), text
+
+
+def test_hosted_identity_floor_and_retained_snapshots(tmp_path):
+    """#9517 counts and logical byte totals. No hosted reads, clocks or fixtures."""
+    now = 1_800_000_000.
+    queue = storage.DistillationJobQueue(tmp_path / "scale", now=lambda: now)
+    populations = (
+        # count, total source bytes, status, family, already pruned
+        (164644, 0, "skipped", "market", True),
+        (8000, 0, "done", "internal_note", True),
+        (24000, 103541928, "skipped", "market", False),
+        (2317, 14600000, "skipped", "internal_note", False),
+        (975, 6192252, "done", "internal_note", False),
+        (583, 1211002, "pending", "internal_note", False),
+        (8, 16800, "retry_wait", "internal_note", False),
+    )
+    sample = []
+    market_codec = 0
+    expected = set()
+    i = 0
+    with queue._connect() as conn:
+        conn.execute("PRAGMA cache_size=-131072")
+        conn.execute("BEGIN IMMEDIATE")
+        for n, total, status, family, pruned in populations:
+            for k in range(n):
+                i += 1
+                sid, digest, text = _scale_record(i, total // n + (k < total % n), family)
+                job = storage._stable_job_id(sid, digest)
+                event = f"source-normalized:{sid}:{digest}"
+                ts = now - (15 if pruned else 7) * 86400 + k * (7 * 86400 / n)
+                terminal = status in ("skipped", "done")
+                reason = storage.MARKET_SOURCE_SKIP_REASON if family == "market" else "l2_irrelevant: outside topic"
+                seed = f"seed-{job[-16:]}" if family == "market" or status == "done" else None
+                if not pruned and family == "market":
+                    market_codec += 85 + len(storage.base64.b64encode(storage.zlib.compress(text.encode(), 1)))
+                conn.execute("INSERT INTO distillation_source_versions VALUES "
+                             "(?,?,'source_record.normalized.v1',?,?)", (sid, digest, text, ts))
+                conn.execute(
+                    """INSERT INTO distillation_outbox
+                       (job_id,event_id,source_id,source_digest,event_version,idempotency_key,status,
+                        enqueued_at,processed_at,available_at,max_attempts,updated_at,tenant_id,
+                        source_type,skip_reason,seed_id,pruned_at,attempts,lease_epoch)
+                       VALUES (?,?,?,?,'source_record.normalized.v1',?,?,?,?,?,3,?,'tenant-dev',?,?,?,?,1,1)""",
+                    (job, event, sid, digest, f"distill:{sid}:{digest}", status, ts, ts if terminal else None,
+                     ts, ts, family, reason if status == "skipped" else None, seed, now-1 if pruned else None),
+                )
+                if terminal and not pruned:
+                    conn.execute(
+                        """INSERT INTO distillation_inbox
+                           (job_id,event_id,payload_digest,status,attempts,result_ref,last_error,applied_at,updated_at)
+                           VALUES (?,?,?,?,1,?,?,?,?)""",
+                        (job, event, digest, "applied" if status == "done" else "skipped", seed,
+                         reason if status == "skipped" else None, ts, ts),
+                    )
+                expected.add(storage.hashlib.sha256(f"{sid}|{digest}|{status}|{text}".encode()).digest())
+                if k in (0, 1, n-1):
+                    sample.append((sid, digest, text))
+    print("market codec", market_codec, flush=True)
+    assert 0.44 < market_codec / 103541928 < 0.47
+    assert i == 200527
+    before = _queue_footprint(queue)
+    metrics = queue.metrics()
+    assert metrics["skipped"] == 190961 and metrics["done"] == 8975
+    assert metrics["pending"] == 583 and metrics["retry_wait"] == 8
+
+    def protected():
+        with queue._connect() as c:
+            return [tuple(r) for r in c.execute(
+                "SELECT o.*,v.* FROM distillation_outbox o JOIN distillation_source_versions v "
+                "USING(source_id,source_digest) WHERE status IN ('pending','retry_wait','done') ORDER BY job_id"
+            )]
+
+    original = protected()
+    # Keep a peer open like the running writer to avoid implicit checkpoint
+    # and WAL deletion on each last close.
+    with queue._connect() as peer:
+        for tick in range(400):
+            if not queue._skip_pack_due(peer, now):
+                break
+            counts = queue.prune()
+            assert counts.get("folded", 0) <= 500
+        else:
+            pytest.fail("bounded fold did not drain")
+    queue.compact()
+    after = _queue_footprint(queue)
+    print("fold passes", tick)
+    with queue._connect() as conn:
+        print("blocks", tuple(conn.execute(
+            "SELECT count(*),sum(n),sum(length(data)) FROM distillation_skip_blocks"
+        ).fetchone()))
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        for sid, digest, status, text in conn.execute(
+            "SELECT source_id,source_digest,status,payload_json FROM distillation_outbox "
+            "JOIN distillation_source_versions USING(source_id,source_digest)"
+        ):
+            expected.remove(storage.hashlib.sha256(
+                f"{sid}|{digest}|{status}|{storage._unpack_snapshot(text)}".encode()
+            ).digest())
+        for block in conn.execute("SELECT data FROM distillation_skip_blocks"):
+            for row in storage._decode_skips(block[0]):
+                expected.remove(storage.hashlib.sha256(
+                    f"{row['source_id']}|{row['source_digest']}|{row['status']}|{row['snapshot']}".encode()
+                ).digest())
+        assert not expected
+    assert before["file_bytes"] > storage.QUEUE_CAP_BYTES
+    assert after["file_bytes"] < 100_000_000 and after["wal_bytes"] == 0
+    assert queue.metrics() == metrics and queue.count() == i
+    assert protected() == original
+    for sid, digest, text in sample:
+        job = queue.get(sid, digest)
+        assert job and job.job_id == storage._stable_job_id(sid, digest)
+        source = queue.source_for_job(job)
+        if text == storage.PRUNED_PAYLOAD_JSON:
+            assert source is None
+        else:
+            assert storage._canonical_json(source.to_dict()) == text
+
+
+def test_skip_block_exact_identity_collision_reset_and_age(tmp_path, monkeypatch):
+    # Force every source into the same directory slot. Both the full source
+    # id and the version must still match, even after removing a block member.
+    monkeypatch.setattr(storage, "_source_slot", lambda _: 7)
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1)
+    clock = [1_000_000.]
+    queue = storage.DistillationJobQueue(tmp_path / "q", now=lambda: clock[0])
+    sources = [storage.dataclasses.replace(_market_snapshot(), source_id=sid)
+               for sid in ('行情"\n', "two", "three")]
+    jobs = []
+    for src in sources:
+        job = queue.enqueue_source_record(src)
+        claim = queue.claim_due(worker_id="test", limit=1)[0]
+        queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON,
+                           seed_id="seed-" + job.job_id, claim_token=claim.lease_token)
+        jobs.append(queue.get(src.source_id))
+    before = queue.external_text_closure_counts()
+    clock[0] += 86400
+    assert not queue.prune().get("folded")
+    clock[0] += 1
+    assert queue.prune()["folded"] == 3
+    queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
+    assert queue.external_text_closure_counts() == before
+    assert queue.list_all() == sorted(jobs, key=lambda j: j.job_id)
+    assert queue.get("foreign", jobs[0].source_digest) is None
+    assert queue.get(sources[1].source_id, jobs[0].source_digest) is None
+    for src, job in zip(sources, jobs):
+        assert queue.enqueue_source_record(storage.dataclasses.replace(src, trace_id="later")) == job
+        assert queue.source_for_job(job).to_dict() == src.to_dict()
+    assert queue.count() == 3 and queue.claim_due(worker_id="later") == []
+    reset = queue.reset_to_pending(sources[0].source_id)
+    assert reset.idempotency_key == jobs[0].idempotency_key
+    assert reset.status == "pending" and queue.metrics()["skipped"] == 2
+    assert queue.external_text_closure_counts()["market"]["market_source"] == 2
+    assert queue.source_for_job(reset).to_dict() == sources[0].to_dict()
+    assert queue.get(sources[2].source_id) == jobs[2]
+    clock[0] = 1_000_000. + 7 * 86400
+    assert queue.prune()["payloads"] == 0
+    clock[0] += 1
+    for _ in range(2):
+        result = queue.prune(batch=1)
+        assert result["payloads"] == result["inbox"] == 1
+    assert queue.source_for_job(jobs[1]) is None
+    assert queue.enqueue_source_record(sources[1]) == jobs[1]
+    assert queue.source_for_job(reset).to_dict() == sources[0].to_dict()
+    assert queue.get(sources[1].source_id) == jobs[1]
+    revised = storage.dataclasses.replace(sources[1], title="revised")
+    next_job = queue.enqueue_source_record(revised)
+    assert next_job.job_id != jobs[1].job_id and queue.version_count(revised.source_id) == 2
+    assert queue.get(revised.source_id) == next_job
+
+
+def test_skip_block_rollback_and_live_fences(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1)
+    clock = [1_000_000.]
+    queue = storage.DistillationJobQueue(tmp_path / "q", now=lambda: clock[0])
+    src = _market_snapshot()
+    old = queue.enqueue_source_record(src)
+    queue.mark_skipped(old.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON)
+    for name, reason in (("replay", "hypothesis_rejected: bad"),
+                         ("registry", storage.MARKET_SOURCE_SKIP_REASON)):
+        job = queue.enqueue_source_record(storage.dataclasses.replace(src, source_id=name))
+        queue.mark_skipped(job.job_id, reason=reason, registry_id="r" if name == "registry" else None)
+    live = queue.enqueue_source_record(_tenant_src("live", "t"))
+    lease = queue.claim_due(worker_id="w", lease_seconds=300000, limit=1)[0]
+    assert lease.job_id == live.job_id
+    waiting = queue.enqueue_source_record(_tenant_src("waiting", "t"))
+    before = queue.list_all()
+    clock[0] += 2 * 86400
+    with queue._connect() as c:
+        c.execute("""CREATE TRIGGER abort_block BEFORE INSERT ON distillation_skip_blocks
+                     BEGIN SELECT RAISE(ABORT, 'simulated block write failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="simulated"):
+        queue.prune()
+    assert queue.list_all() == before
+    with queue._connect() as c:
+        c.execute("DROP TRIGGER abort_block")
+    assert queue.prune()["folded"] == 1
+    queue.compact()
+    assert queue.list_all() == before
+    assert queue.get("waiting") == waiting
+    queue.begin_job(lease, lease_seconds=60)
+    queue.mark_done(lease.job_id, seed_id="s", claim_token=lease.lease_token)
+    assert queue.get("live").status == "done"
+    with queue._connect() as c:
+        assert {r[0] for r in c.execute("SELECT source_id FROM distillation_outbox WHERE status='skipped'")} == {
+            "registry", "replay",
+        }
+        c.execute("UPDATE distillation_skip_blocks SET data=x'0000'")
+    with pytest.raises((storage.zlib.error, storage.DistillationError)):
+        queue.enqueue_source_record(src)
+    assert queue.count() == 5
+
+
+def test_skip_block_backdated_admission_preserves_latest(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1)
+    queue = storage.DistillationJobQueue(tmp_path / "q", now=lambda: 1_000_000.)
+    src = _market_snapshot()
+    job = queue.enqueue_source_record(src)
+    queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON)
+    assert queue.prune(now=1_100_000.)["folded"] == 1
+    older = queue.enqueue_source_record(storage.dataclasses.replace(src, title="backdated"), enqueued_at=900000.)
+    assert queue.get(src.source_id).job_id == job.job_id
+    assert queue.claim_due(worker_id="w") == []
+    assert queue.get(src.source_id, older.source_digest).skip_reason.endswith(job.job_id)
+    assert queue.version_count(src.source_id) == 2

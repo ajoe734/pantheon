@@ -819,33 +819,43 @@ class DistillationRunResult:
         }
 
 
-# Move historical skips off the live queue's nine indexes. Each block is
+# Move historical skips off the live queue's indexes. Each block is
 # independently readable and replaceable. The directory is a routing hint
 # only: equality always uses the entire source id and version digest.
 _SKIP_BLOCK_ROWS = 64
 _SKIP_BLOCK_BYTES = 512 * 1024
 _SKIP_WINDOW = 86400  # discovery_summary reads both 24 h windows directly
-_SKIP_AGE = "max(processed_at, enqueued_at, coalesce(pack_after, 0))"
+_SKIP_AGE = ("CASE WHEN pack_after IS NULL AND source_type='market' THEN 0 "
+             "ELSE max(processed_at, enqueued_at, coalesce(pack_after, 0)) END")
 _SKIP_FILTER = "status = 'skipped' AND event_version = 'source_record.normalized.v1'"
 
 
 def _source_slot(source_id: str) -> int:
-    return int.from_bytes(hashlib.sha256(source_id.encode()).digest()[:8], "big", signed=True)
+    return int.from_bytes(hashlib.sha256(source_id.encode()).digest()[:4], "big", signed=True)
 
 
-def _decode_skips(data: bytes) -> list[dict[str, Any]]:
+def _decode_skips(data: bytes, source_id: str | None = None) -> list[dict[str, Any]]:
     decoder = zlib.decompressobj()
     raw = decoder.decompress(data, _SKIP_BLOCK_BYTES + 1)
     if not decoder.eof or decoder.unused_data or len(raw) > _SKIP_BLOCK_BYTES:
         raise DistillationError("invalid distillation skip block")
-    rows = json.loads(raw)
-    if not 0 < len(rows) <= _SKIP_BLOCK_ROWS:
+    header, *records = raw.splitlines()
+    if not 0 < len(records) <= _SKIP_BLOCK_ROWS:
         raise DistillationError("invalid distillation skip count")
-    for row in rows:
+    columns = json.loads(header)
+    rows = []
+    # One header per block, one JSON array per line. Point reads avoid
+    # materialising up to 63 unrelated snapshots on every catch-up lookup.
+    prefix = b"[" + json.dumps(source_id).encode() + b"," if source_id is not None else None
+    for record in records:
+        if prefix is not None and not record.startswith(prefix):
+            continue
+        row = dict(zip(columns, json.loads(record), strict=True))
         source, digest = row["source_id"], row["source_digest"]
         row["job_id"] = _stable_job_id(source, digest)
         row["event_id"] = f"source-normalized:{source}:{digest}"
         row["idempotency_key"] = f"distill:{source}:{digest}"
+        rows.append(row)
     return rows
 
 
@@ -856,17 +866,23 @@ def _skip_bytes(row: dict[str, Any]) -> bytes:
 
 
 def _write_skips(conn: sqlite3.Connection, rows: list[dict[str, Any]], block: int | None = None) -> None:
-    if block is not None:
-        conn.execute("DELETE FROM distillation_skip_blocks WHERE id=?", (block,))
     if not rows:
+        conn.execute("DELETE FROM distillation_skip_blocks WHERE id=?", (block,))
         return
-    raw = b"[" + b",".join(map(_skip_bytes, rows)) + b"]"
+    derived = {"source_id", "job_id", "event_id", "idempotency_key"}
+    columns = ["source_id", *sorted(rows[0].keys() - derived)]
+    raw = "\n".join(json.dumps(values, separators=(",", ":")) for values in (
+        columns, *([row[k] for k in columns] for row in rows)
+    )).encode()
     if len(raw) > _SKIP_BLOCK_BYTES or len(rows) > _SKIP_BLOCK_ROWS:
         raise DistillationError("oversized distillation skip block")
     oldest = min((r["processed_at"] for r in rows if r["pruned_at"] is None), default=None)
+    values = (oldest, len(rows), zlib.compress(raw, 6))
+    if block is not None:
+        conn.execute("UPDATE distillation_skip_blocks SET oldest=?, n=?, data=? WHERE id=?", (*values, block))
+        return
     block = conn.execute(
-        "INSERT INTO distillation_skip_blocks(id, oldest, n, data) VALUES (?,?,?,?)",
-        (block, oldest, len(rows), zlib.compress(raw, 6)),
+        "INSERT INTO distillation_skip_blocks(oldest, n, data) VALUES (?,?,?)", values,
     ).lastrowid
     conn.executemany(
         "INSERT INTO distillation_skip_lookup(slot, block) VALUES (?,?)",
@@ -880,7 +896,7 @@ def _stored_skips(conn: sqlite3.Connection, source_id: str) -> Iterator[dict[str
              JOIN distillation_skip_blocks b ON b.id=l.block WHERE l.slot=?""",
         (_source_slot(source_id),),
     ):
-        for row in _decode_skips(data):
+        for row in _decode_skips(data, source_id):
             if row["source_id"] == source_id:
                 yield dict(row, block=block)
 
@@ -889,6 +905,9 @@ def _restore_skip(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
     """Return the latest archived version to the live ledger before reset or backdating."""
     data = conn.execute("SELECT data FROM distillation_skip_blocks WHERE id=?", (row["block"],)).fetchone()[0]
     keep = [r for r in _decode_skips(data) if r["job_id"] != row["job_id"]]
+    slot = _source_slot(row["source_id"])
+    if not any(_source_slot(r["source_id"]) == slot for r in keep):
+        conn.execute("DELETE FROM distillation_skip_lookup WHERE slot=? AND block=?", (slot, row["block"]))
     _write_skips(conn, keep, row["block"])
     conn.execute(
         "INSERT INTO distillation_source_versions VALUES (?,?,?,?,?)",
@@ -913,7 +932,7 @@ def _pack_skips(conn: sqlite3.Connection, now: float, limit: int) -> int:
         (now - _SKIP_WINDOW, limit),
     ).fetchall()
     group: list[dict[str, Any]] = []
-    size = 2
+    size = 1024
     moved = 0
     for candidate in candidates:
         row = dict(candidate)
@@ -927,8 +946,14 @@ def _pack_skips(conn: sqlite3.Connection, now: float, limit: int) -> int:
                 or row["idempotency_key"] != f"distill:{source}:{digest}"
                 or row["lease_token"] or row["lease_owner"] or row["lease_expires_at"] is not None
                 or row["registry_id"] or row["deferred_since"] is not None
-                or (row["pruned_at"] is None and (
-                    row["source_type"] != "market" or row["skip_reason"] != MARKET_SOURCE_SKIP_REASON))):
+                or (row["pruned_at"] is None and row["skip_code"] != IRRELEVANT_REASON
+                    and (row["source_type"] != "market" or row["skip_reason"] != MARKET_SOURCE_SKIP_REASON))):
+            continue
+        if row["processed_at"] is None:
+            continue
+        if max(row["enqueued_at"], row["processed_at"]) >= now - _SKIP_WINDOW:
+            if row["pruned_at"] is None and row["skip_reason"] == MARKET_SOURCE_SKIP_REASON:
+                _pack_market_skip(conn, candidate)
             continue
         if conn.execute(
             """SELECT 1 FROM distillation_outbox WHERE source_id=? AND job_id<>?
@@ -949,14 +974,21 @@ def _pack_skips(conn: sqlite3.Connection, now: float, limit: int) -> int:
         if receipt and (receipt["event_id"] != row["event_id"] or receipt["status"] != "skipped"
                         or receipt["lease_token"] or row["pruned_at"] is not None):
             continue
-        row.update(snapshot=_unpack_snapshot(version[0]), committed_at=version[1],
+        text = _unpack_snapshot(version[0])
+        if row["pruned_at"] is None:
+            source_record = SourceRecord.from_dict(json.loads(text))
+            if (source_record.source_id != source or source_record.source_type.value != row["source_type"]
+                    or source_record.status != SourceRecordStatus.NORMALIZED
+                    or not source_version_digest_matches(source_record, digest)):
+                continue
+        row.update(snapshot=text, committed_at=version[1],
                    receipt=dict(receipt) if receipt else None)
         length = len(_skip_bytes(row)) + 1
-        if length + 2 > _SKIP_BLOCK_BYTES:
+        if length + 1024 > _SKIP_BLOCK_BYTES:
             continue
         if size + length > _SKIP_BLOCK_BYTES or len(group) == _SKIP_BLOCK_ROWS:
             _write_skips(conn, group)
-            group, size = [], 2
+            group, size = [], 1024
         group.append(row)
         size += length
         conn.execute(_terminal_count_upsert("o", 1), (job,))
@@ -1177,10 +1209,10 @@ class DistillationJobQueue:
                 ON distillation_skip_blocks(oldest) WHERE oldest IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS distillation_skip_lookup (
                     slot INTEGER NOT NULL,
-                    block INTEGER NOT NULL REFERENCES distillation_skip_blocks(id) ON DELETE CASCADE,
+                    block INTEGER NOT NULL,
                     PRIMARY KEY (slot, block)
                 ) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS distillation_skip_block_idx ON distillation_skip_lookup(block);
+
 
                 CREATE TABLE IF NOT EXISTS distillation_compaction (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -1549,21 +1581,16 @@ class DistillationJobQueue:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 archived = list(_stored_skips(connection, source_id))
-                if versioned:
-                    for old in archived:
-                        if old["source_digest"] == source_digest or (
-                            old["pruned_at"] is None and _same_version_identity(
-                                stored_payload_json=old["snapshot"], incoming_payload_json=payload_json,
-                                versioned=True,
-                            )
-                        ):
-                            if old["pruned_at"] is None and not _same_version_identity(
-                                stored_payload_json=old["snapshot"], incoming_payload_json=payload_json,
-                                versioned=True,
-                            ):
-                                raise DistillationError(f"source version identity collision: {source_id}:{source_digest}")
-                            connection.execute("COMMIT")
-                            return self._job_from_row(old)
+                for old in archived if versioned else ():
+                    exact = old["source_digest"] == source_digest
+                    same = old["pruned_at"] is None and _same_version_identity(
+                        stored_payload_json=old["snapshot"], incoming_payload_json=payload_json, versioned=True,
+                    )
+                    if exact and old["pruned_at"] is None and not same:
+                        raise DistillationError(f"source version identity collision: {source_id}:{source_digest}")
+                    if exact or same:
+                        connection.execute("COMMIT")
+                        return self._job_from_row(old)
                 source_digest = self._resolve_committed_source_digest(
                     connection,
                     source_id=source_id,
@@ -2457,6 +2484,7 @@ class DistillationJobQueue:
                 if (status == DistillationJobStatus.SKIPPED and skip_reason == MARKET_SOURCE_SKIP_REASON
                         and row["source_type"] == "market" and row["pruned_at"] is None):
                     _pack_market_skip(connection, row)
+                    connection.execute("UPDATE distillation_outbox SET pack_after=? WHERE job_id=?", (now, job_id))
                 inbox_status = {
                     DistillationJobStatus.DONE: "applied",
                     DistillationJobStatus.SKIPPED: "skipped",
@@ -4043,10 +4071,10 @@ class DistillationJobQueue:
     ) -> dict[str, int]:
         """Bound queue growth. Idempotency survives; payload bulk does not.
 
-        * terminal outbox rows (done/skipped/failed) older than the retention
-          keep their row (job id, idempotency key, digest, outcome) so
-          ``catch_up`` never re-enqueues them, but their source payload is
-          replaced by a tiny marker and their inbox row is deleted;
+        * terminal jobs retain their identity and outcome after their
+          payload and receipt expire. Eligible skips move to indexed
+          blocks outside the discovery windows, preserving snapshots
+          until the same retention cutoff as live-table rows.
         * resolved dead letters older than their retention are deleted once
           the redriven job no longer needs its retry counter.
 
