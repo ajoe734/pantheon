@@ -1,0 +1,503 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P3B-CANONICAL-CITATION-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2 WP2.3 Persona tool R1 (docs/operations/problem-register.md lines 1536 and 1542; #8196/#8268 P3-B; residual reported from #9557; #9553 integrated)",
+  "base_commit": "d0f985227c93d70a5c704b94f355bab9917ef011",
+  "linked_reference": {
+    "reported_from": "PR #9557",
+    "integrated_prerequisite": "PR #9553 (PERSONA-TOOL-R1-SNAPSHOT-CITATION-20261230)",
+    "design_doc": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/P3_TOOL_USAGE_LEARNING.md",
+    "brief_evidence_sha256": "4cf764baa8907ab06e0d42a728de97f15586f13d386d901f21540b3a55ecd08c"
+  },
+  "source_sha256": {
+    "services/persona/tool_experience.py": {
+      "before": "32d84094e0f63d84aa97f539c809e46e38231e0a8432b0a69966cf2d63e5212a",
+      "after": "a1fd7920de535be44a9b3784d0f81350cf9a9101805916ebcc05c32fb6d654fb"
+    },
+    "services/persona/test_tool_experience.py": {
+      "after": "d2dfd56d30fa44a5c3ffd79147ace4633b53632d2290a6d9f759ab3ef9c5c686"
+    },
+    "services/persona/persona_cycle_controller.py": {
+      "unchanged": "16b7be2064941a2233fb555fd9edca8fe38f9ad3b5a5c4958f52b258b7562e44"
+    },
+    "integrations/openclaw/persona_ooda_runtime.py": {
+      "unchanged": "db11509a1d53da035f47509f01812f6a0e45991e393b042cca3b49eed9bb796b"
+    }
+  },
+  "summary_of_fix": "Updated evaluate_tool_experience_decisions in services/persona/tool_experience.py with minimal helpers (_valid_shown_canonical_ref and _contains_exact_ref_token) reusing the persona_memory:<id> canonical_ref contract of persona_cycle_controller._shown_tool_experience_refs. Removed fallback synthesis of persona_memory:{memory_id}, removed matching against raw memory_id/source_event_id/source_refs/substring, enforced exact string equality on parameters.tool_experience_ref/experience_ref, evidence_refs, and case_file_item_ids, enforced full identifier-token boundaries in reason (rejecting prefix/suffix extensions including hyphen/digit/alpha/underscore/slash/colon/dot/hash while preserving natural-language punctuation and CJK prose), and attributed tool_experience_disposition/tool_experience_reason strictly to the item targeted by parameters.tool_experience_ref/experience_ref.",
+  "isolated_reproduction_before_after": {
+    "method": "Self-contained PersonaCycleController.consume_run harness (0 memory hits, 1 shown tool experience with nested source_refs ['persona_memory:pmem-inner', 'work:w-0'], synthetic no_action citing a valid pool fact, evidence_refs=[], parameters.tool_experience_disposition='retested', 1 ref inserted per row; longer appends '77' to canonical_ref). No external fixture files, temp references, or hosted data used.",
+    "repro_script_sha256": "6d46465a6b415edf57dd14560a17c539068ea6bba254143d60e9f2d1cc490a7c",
+    "before_matrix_sha256": "c9cfa244d01b2bd403bcd803b933e59e6e34892c7a50a4fd74523a4a6b3cbbc5",
+    "after_matrix_sha256": "69411cffb55ee060c4f0d0cb581ef5348f66ae45a3a30475121ac5e15f3093f7",
+    "before_summary": {
+      "wrong_matches": 7,
+      "affected_fields": [
+        "tool_experience_ref raw",
+        "tool_experience_ref event",
+        "experience_ref raw",
+        "evidence_refs raw",
+        "evidence_refs event",
+        "reason event",
+        "reason longer"
+      ],
+      "matched_canonical": 4,
+      "case_rejected": 2,
+      "max_credited_tools": 0,
+      "max_credited_targets": 0
+    },
+    "after_summary": {
+      "wrong_matches": 0,
+      "affected_fields": [],
+      "matched_canonical": 4,
+      "case_rejected": 2,
+      "max_credited_tools": 0,
+      "max_credited_targets": 0
+    },
+    "changed_rows": [
+      {
+        "where": "tool_experience_ref",
+        "form": "raw",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "event",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      },
+      {
+        "where": "experience_ref",
+        "form": "raw",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      },
+      {
+        "where": "evidence_refs",
+        "form": "raw",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      },
+      {
+        "where": "evidence_refs",
+        "form": "event",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      },
+      {
+        "where": "reason",
+        "form": "event",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      },
+      {
+        "where": "reason",
+        "form": "longer",
+        "before_cited": true,
+        "before_disposition": "retested",
+        "after_cited": false,
+        "after_disposition": "not_referenced"
+      }
+    ],
+    "before_rows": [
+      {
+        "where": "tool_experience_ref",
+        "form": "raw",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "event",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "experience_ref",
+        "form": "raw",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "evidence_refs",
+        "form": "raw",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "evidence_refs",
+        "form": "event",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "evidence_refs",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "reason",
+        "form": "event",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "reason",
+        "form": "longer",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "reason",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "case_file_item_ids",
+        "form": "raw",
+        "status": "observing",
+        "error": "case_file_citation_invalid",
+        "cited": null,
+        "disposition": null,
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "case_file_item_ids",
+        "form": "event",
+        "status": "observing",
+        "error": "case_file_citation_invalid",
+        "cited": null,
+        "disposition": null,
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "case_file_item_ids",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "control",
+        "form": "absent",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "nested",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      }
+    ],
+    "after_rows": [
+      {
+        "where": "tool_experience_ref",
+        "form": "raw",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "event",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "experience_ref",
+        "form": "raw",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "evidence_refs",
+        "form": "raw",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "evidence_refs",
+        "form": "event",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "evidence_refs",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "reason",
+        "form": "event",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "reason",
+        "form": "longer",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "reason",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "case_file_item_ids",
+        "form": "raw",
+        "status": "observing",
+        "error": "case_file_citation_invalid",
+        "cited": null,
+        "disposition": null,
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "case_file_item_ids",
+        "form": "event",
+        "status": "observing",
+        "error": "case_file_citation_invalid",
+        "cited": null,
+        "disposition": null,
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "case_file_item_ids",
+        "form": "canonical",
+        "status": "closed",
+        "error": "",
+        "cited": true,
+        "disposition": "retested",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "control",
+        "form": "absent",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      },
+      {
+        "where": "tool_experience_ref",
+        "form": "nested",
+        "status": "closed",
+        "error": "",
+        "cited": false,
+        "disposition": "not_referenced",
+        "credited_tools": 0,
+        "credited_targets": 0
+      }
+    ]
+  },
+  "additional_test_coverage": [
+    "All 5 canonical citation surfaces (parameters.tool_experience_ref, parameters.experience_ref, evidence_refs, case_file_item_ids, reason).",
+    "Natural-language token boundaries in reason including space, trailing period, sentence break, colon/comma/semicolon/question/exclamation, parens/brackets/quotes/backticks, Traditional Chinese prose/punctuation, and valid ref after an ignored longer/prefixed ID.",
+    "27 rejected non-canonical forms across all 5 surfaces (raw, event, nested_mem, nested_work, empty, none, whitespace, padded_left, padded_right, non_str, prefix_x/ns/slash/dot/underscore/hyphen, suffix_digits/alpha/hyphen/underscore/slash/colon/dot/double_colon/hash, truncated, uppercase); padded_left/padded_right skipped on reason only because space padding is a valid natural-language token boundary.",
+    "Missing or invalid canonical_ref on observed experiences (omitted, None, empty, whitespace, bare prefix, padded, NUL, internal whitespace, raw ID, work: ref) never synthesizes persona_memory:{memory_id} for useful or confounded items.",
+    "Prefix-collision pair (pmem-1 vs pmem-10), mixed multi-experience/multi-proposal attribution (no cross-item disposition or tool_experience_reason leakage, invalid raw param ref ignored for disposition), drift-reread enforcement, and confounder deferral/ignore semantics.",
+    "Self-contained 22-case consume_run parametrized matrix plus multi-experience/multi-proposal and advisory-cut unshown-item exclusion checks (unshown item excluded from decisions and rejected with case_file_citation_invalid)."
+  ],
+  "validation": {
+    "environment": "Checkout-scoped .venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON.",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 $TMPDIR/repro_p3b_matrix.py $TMPDIR/before_matrix.json (unmodified HEAD)",
+        "exit_code": 0,
+        "result": "wrong_matches=7, matched_canonical=4, case_rejected=2, max_credited_tools=0, max_credited_targets=0"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 $TMPDIR/repro_p3b_matrix.py $TMPDIR/after_matrix.json (patched)",
+        "exit_code": 0,
+        "result": "wrong_matches=0, matched_canonical=4, case_rejected=2, max_credited_tools=0, max_credited_targets=0"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py",
+        "exit_code": 0,
+        "passed": 221,
+        "skipped": 2,
+        "skip_reason": "test_evaluate_tool_experience_decisions_rejects_non_canonical_forms[reason-padded_left] and [reason-padded_right]: leading/trailing space in natural-language reason is a valid token boundary",
+        "duration_s": 109.2
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'tool_experience or citation or advisory'",
+        "exit_code": 0,
+        "passed": 53,
+        "deselected": 213,
+        "duration_s": 54.91
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k 'p3c'",
+        "exit_code": 0,
+        "passed": 4,
+        "deselected": 38,
+        "duration_s": 13.79
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py",
+        "exit_code": 0,
+        "passed": 53,
+        "duration_s": 11.78
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "ok"
+      },
+      {
+        "command": "git diff --check origin/dev",
+        "exit_code": 0,
+        "result": "clean"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "new_or_changed_services": 0,
+    "new_or_changed_writers": 0,
+    "new_or_changed_jobs": 0,
+    "new_or_changed_schedules": 0,
+    "new_or_changed_tables": 0,
+    "new_or_changed_queues": 0,
+    "extra_persistent_bytes_per_day": 0,
+    "manifest_sync_required": false
+  },
+  "rollback": {
+    "code_rollback": "git revert the merge commit for this task PR; touches only services/persona/tool_experience.py, services/persona/test_tool_experience.py, and this evidence manifest with zero schema, prompt, controller, memory, permission, governance, or historical-log changes.",
+    "runtime_switch": "Existing PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false remains unchanged and stops new tool-experience projection writes and OODA injection while preserving canonical Memory records and readback."
+  },
+  "hosted_boundary": "Zero hosted operations performed and zero historical log backfill. Controlled isolated tests only. Delivery state at handoff is review (awaiting independent Codex review). Deployment verification and passive natural-cycle observation remain with the coordinator.",
+  "residual_findings": []
+}

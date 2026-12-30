@@ -36,6 +36,7 @@ import json
 import logging
 import math
 import os
+import re
 import statistics
 import threading
 import time
@@ -3494,6 +3495,34 @@ def project_relevant_tool_experiences(
         return []
 
 
+_CANONICAL_TOOL_EXPERIENCE_PREFIX = "persona_memory:"
+_REF_LEFT_BOUNDARY_FORBIDDEN = r"[A-Za-z0-9_:\-/.]"
+_REF_RIGHT_BOUNDARY_FORBIDDEN = r"(?:[A-Za-z0-9_\-/#]|[:.][A-Za-z0-9_/\-:.])"
+
+
+def _valid_shown_canonical_ref(raw_ref: Any) -> str:
+    """Return the exact shown ``persona_memory:<id>`` canonical_ref, or ``""`` when absent/malformed."""
+    if not isinstance(raw_ref, str):
+        return ""
+    if (
+        raw_ref != raw_ref.strip()
+        or not raw_ref.startswith(_CANONICAL_TOOL_EXPERIENCE_PREFIX)
+        or not raw_ref[len(_CANONICAL_TOOL_EXPERIENCE_PREFIX):].strip()
+        or "\x00" in raw_ref
+        or any(ch.isspace() for ch in raw_ref)
+    ):
+        return ""
+    return raw_ref
+
+
+def _contains_exact_ref_token(text: str, ref: str) -> bool:
+    """Match ``ref`` in natural text only as a complete token without identifier prefix/suffix extensions."""
+    if not text or not ref:
+        return False
+    pattern = rf"(?<!{_REF_LEFT_BOUNDARY_FORBIDDEN}){re.escape(ref)}(?!{_REF_RIGHT_BOUNDARY_FORBIDDEN})"
+    return re.search(pattern, text) is not None
+
+
 def evaluate_tool_experience_decisions(
     observed_experiences: Sequence[Mapping[str, Any]],
     output: Any,
@@ -3511,7 +3540,9 @@ def evaluate_tool_experience_decisions(
         if not isinstance(exp, Mapping):
             continue
         mem_id = str(exp.get("memory_id") or "")
-        cref = str(exp.get("canonical_ref") or f"persona_memory:{mem_id}")
+        raw_cref = exp.get("canonical_ref")
+        match_cref = _valid_shown_canonical_ref(raw_cref)
+        cref = raw_cref if isinstance(raw_cref, str) else ""
         eid = str(exp.get("source_event_id") or "")
         tool_id = str(exp.get("tool_id") or "")
         reread_required = bool(exp.get("reread_capability_snapshot_required"))
@@ -3521,30 +3552,55 @@ def evaluate_tool_experience_decisions(
         matched_proposals: list[Any] = []
         explicit_disposition = ""
         explicit_reason = ""
-        for prop in proposals:
-            ev_refs = [str(r) for r in (getattr(prop, "evidence_refs", None) or [])]
-            cf_refs = [str(r) for r in (getattr(prop, "case_file_item_ids", None) or [])]
-            params = getattr(prop, "parameters", None) or {}
-            prop_reason = str(getattr(prop, "reason", None) or "")
-            cited = any(x in {cref, mem_id, eid} for x in [*ev_refs, *cf_refs]) or (
-                cref in prop_reason or eid in prop_reason
-            )
-            if not cited and isinstance(params, Mapping):
-                p_exp = params.get("tool_experience_ref") or params.get("experience_ref")
-                if str(p_exp or "").strip() in {cref, mem_id, eid}:
-                    cited = True
-            if cited:
-                matched_proposals.append(prop)
-                if isinstance(params, Mapping):
-                    disp = str(params.get("tool_experience_disposition") or "").strip().lower()
-                    if disp in {"adopted", "ignored", "retested"}:
-                        explicit_disposition = disp
-                    d_reason = str(params.get("tool_experience_reason") or "").strip()
-                    if d_reason:
-                        explicit_reason = d_reason
-                if not explicit_reason and prop_reason:
-                    explicit_reason = prop_reason[:240]
+        fallback_reason = ""
+        if match_cref:
+            for prop in proposals:
+                raw_ev = getattr(prop, "evidence_refs", None)
+                ev_refs = (
+                    [r for r in raw_ev if isinstance(r, str)]
+                    if isinstance(raw_ev, Sequence) and not isinstance(raw_ev, (str, bytes))
+                    else []
+                )
+                raw_cf = getattr(prop, "case_file_item_ids", None)
+                cf_refs = (
+                    [r for r in raw_cf if isinstance(r, str)]
+                    if isinstance(raw_cf, Sequence) and not isinstance(raw_cf, (str, bytes))
+                    else []
+                )
+                params = getattr(prop, "parameters", None)
+                params_map = params if isinstance(params, Mapping) else {}
+                raw_reason = getattr(prop, "reason", None)
+                prop_reason = raw_reason if isinstance(raw_reason, str) else ""
 
+                has_param_ref = False
+                param_ref_raw: Any = None
+                if "tool_experience_ref" in params_map and params_map.get("tool_experience_ref") not in (None, ""):
+                    has_param_ref = True
+                    param_ref_raw = params_map.get("tool_experience_ref")
+                elif "experience_ref" in params_map and params_map.get("experience_ref") not in (None, ""):
+                    has_param_ref = True
+                    param_ref_raw = params_map.get("experience_ref")
+                param_matches = isinstance(param_ref_raw, str) and param_ref_raw == match_cref
+
+                cited = (
+                    param_matches
+                    or match_cref in ev_refs
+                    or match_cref in cf_refs
+                    or _contains_exact_ref_token(prop_reason, match_cref)
+                )
+                if cited:
+                    matched_proposals.append(prop)
+                    if not has_param_ref or param_matches:
+                        disp = str(params_map.get("tool_experience_disposition") or "").strip().lower()
+                        if disp in {"adopted", "ignored", "retested"}:
+                            explicit_disposition = disp
+                        d_reason = str(params_map.get("tool_experience_reason") or "").strip()
+                        if d_reason:
+                            explicit_reason = d_reason
+                    if not fallback_reason and prop_reason:
+                        fallback_reason = prop_reason[:240]
+
+        chosen_reason = explicit_reason or fallback_reason
         cited_in_proposals = bool(matched_proposals)
         if not cited_in_proposals:
             disposition = "deferred_confounded" if is_confounded else "not_referenced"
@@ -3563,7 +3619,7 @@ def evaluate_tool_experience_decisions(
                 disposition = "ignored"
             else:
                 disposition = "adopted"
-            reason = explicit_reason or f"Persona {disposition} experience {cref}."
+            reason = chosen_reason or f"Persona {disposition} experience {match_cref}."
 
         snapshot_drift_respected = (
             (not reread_required)
