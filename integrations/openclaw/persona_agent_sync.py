@@ -603,8 +603,8 @@ def _extract_effective_grants_from_persona_state(
     persona: Mapping[str, Any],
     *,
     now: datetime,
-) -> tuple[bool, Optional[str], Dict[str, Any], bool]:
-    """Return (has_profile_state, active_revision_id, active_grants_map, enable_native_hint)."""
+) -> tuple[bool, Optional[Mapping[str, Any]], Dict[str, Any], bool]:
+    """Return (has_profile_state, effective_revision, live_grants, enable_native_hint)."""
     meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
     state = meta.get("tool_profile_state")
     if not isinstance(state, Mapping):
@@ -612,8 +612,12 @@ def _extract_effective_grants_from_persona_state(
     kill_switch_env = os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {
         "1", "true", "yes", "on",
     }
-    if kill_switch_env or state.get("kill_switch_active") is True:
-        return True, str(state.get("active_revision") or "").strip() or None, {}, False
+    if (
+        kill_switch_env or state.get("kill_switch_active") is True
+        or ("persona_id" in state and state["persona_id"] != _persona_id(persona))
+        or ("tenant_id" in state and state["tenant_id"] != persona.get("tenant_id"))
+    ):
+        return True, None, {}, False
     raw_revoked = state.get("revoked_decisions")
     revoked_decisions = (
         {str(k).strip() for k in raw_revoked.keys() if str(k).strip()}
@@ -630,7 +634,7 @@ def _extract_effective_grants_from_persona_state(
         None,
     )
     if not isinstance(active_rev, Mapping) or str(active_rev.get("state") or "").strip().lower() != "effective":
-        return True, active_rev_id, {}, False
+        return True, None, {}, False
     live_grants: Dict[str, Any] = {}
     raw_grants = active_rev.get("active_grants")
     if isinstance(raw_grants, Mapping):
@@ -657,7 +661,7 @@ def _extract_effective_grants_from_persona_state(
         or baseline_rev_id.startswith(f"{PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
         or (set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) <= (allowed_set - set(live_grants.keys())))
     )
-    return True, active_rev_id, live_grants, has_native
+    return True, active_rev, live_grants, has_native
 
 
 def resolve_persona_ensure_runtime_policy(
@@ -671,8 +675,8 @@ def resolve_persona_ensure_runtime_policy(
 
     - Authoritative P1-B sync/revoke/rollback payloads (carrying explicit ``profile_revision``
       and ``pantheon_tool_grants``) are applied verbatim.
-    - Daily cycle / routine ensure preserves active effective P1-B grants from
-      ``persona.metadata.tool_profile_state`` (or verified synced grants on ``existing_target``
+    - Daily cycle / routine ensure preserves the effective P1-B revision and grants from
+      ``persona.metadata.tool_profile_state`` (or verified sidecar metadata on ``existing_target``
       when ``tool_profile_state`` is absent), activates P0-C v3 for enrolled personas (or
       reverts cleanly to v2 when ``PANTHEON_PERSONA_NATIVE_V3_ENABLED=false``), and keeps
       ``profile_revision``, ``pantheon_tool_grants``, and ``tenant_id`` synchronized.
@@ -687,22 +691,18 @@ def resolve_persona_ensure_runtime_policy(
     if not tenant_id and isinstance(existing_target, Mapping):
         tenant_id = str(existing_target.get("tenant_id") or "").strip()
 
-    has_state, state_active_rev, state_grants, state_has_native = _extract_effective_grants_from_persona_state(
+    has_state, active_rev, preserved_grants, state_has_native = _extract_effective_grants_from_persona_state(
         persona, now=eval_now,
     )
-    preserved_grants: Dict[str, Any] = {}
-    preserved_rev: Optional[str] = None
-    if has_state:
-        preserved_grants = state_grants
-        if state_grants and state_active_rev:
-            preserved_rev = state_active_rev
-    elif isinstance(existing_target, Mapping):
+    sidecar = None
+    if not has_state and isinstance(existing_target, Mapping):
         kill_switch_env = os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {
             "1", "true", "yes", "on",
         }
         if not kill_switch_env:
             raw_existing_grants = existing_target.get("pantheon_tool_grants")
             if isinstance(raw_existing_grants, Mapping):
+                sidecar = existing_target
                 for tool_name, pin in raw_existing_grants.items():
                     clean = str(tool_name or "").strip()
                     if not clean or clean not in GRANTABLE_PERSONA_BROKERED_TOOLS:
@@ -712,10 +712,6 @@ def resolve_persona_ensure_runtime_policy(
                     if exp is not None and exp <= eval_now:
                         continue
                     preserved_grants[clean] = pin_map
-                if preserved_grants:
-                    existing_rev = str(existing_target.get("profile_revision") or "").strip()
-                    if existing_rev:
-                        preserved_rev = existing_rev
 
     base_tools = base_copy.get("tools") if isinstance(base_copy.get("tools"), Mapping) else {}
     base_allow = [str(t).strip() for t in (base_tools.get("allow") or []) if str(t).strip()]
@@ -730,8 +726,24 @@ def resolve_persona_ensure_runtime_policy(
         extra_granted_tools=sorted(preserved_grants.keys()),
         enable_native_search_and_subagent=enable_v3,
     )
-    computed_rev = persona_tool_profile_revision(tool_profile)
-    resolved_rev = preserved_rev if preserved_rev else computed_rev
+    # Revoking the final grant produces a new owner revision even though its
+    # tools equal the baseline. Keep that identity only for the same policy,
+    # never for filtered grants or after a native-profile switch.
+    preserved_rev = None
+    if active_rev and (preserved_grants or (
+        active_rev.get("active_grants") == {}
+        and active_rev.get("config_digest") == persona_tool_profile_config_digest(tool_profile)
+    )):
+        preserved_rev = str(active_rev["revision_id"]).strip()
+    elif sidecar and (preserved_grants or (
+        sidecar["pantheon_tool_grants"] == {}
+        and sidecar.get("id") == pid and sidecar.get("tenant_id") == tenant_id
+        and not sidecar.get("unpublished_mcp")
+        and isinstance(sidecar.get("tools"), Mapping)
+        and persona_tool_profile_config_digest(sidecar["tools"]) == persona_tool_profile_config_digest(tool_profile)
+    )):
+        preserved_rev = str(sidecar.get("profile_revision") or "").strip()
+    resolved_rev = preserved_rev or persona_tool_profile_revision(tool_profile)
 
     out: Dict[str, Any] = {
         k: v
