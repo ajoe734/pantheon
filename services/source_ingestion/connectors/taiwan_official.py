@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -509,6 +510,20 @@ def _assert_twse_tpex_openapi_only_url(url: str) -> None:
             )
 
 
+class _FetchedRows(list):
+    """Rows read from a live official response, with the time the source says it last built that response."""
+
+    last_modified: datetime | None = None
+
+
+def _http_time(value: Any) -> datetime | None:
+    try:
+        parsed = parsedate_to_datetime(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
 def _fetch_official(
     request: urllib.request.Request,
     *,
@@ -516,6 +531,7 @@ def _fetch_official(
     timeout_seconds: float,
     max_bytes: int,
     parse: Any,
+    response_headers: dict[str, Any] | None = None,
 ) -> Any:
     """Fetch and parse one official endpoint, retrying only transient body failures.
 
@@ -530,7 +546,10 @@ def _fetch_official(
             with open_external_url(request, caller=caller, timeout=timeout_seconds) as response:
                 raw_bytes = read_bounded_response(response, max_bytes=max_bytes)
                 status = getattr(response, "status", None) or getattr(response, "code", None)
-                content_type = (getattr(response, "headers", None) or {}).get("Content-Type")
+                headers = getattr(response, "headers", None) or {}
+                content_type = headers.get("Content-Type")
+                if response_headers is not None:
+                    response_headers["Last-Modified"] = headers.get("Last-Modified")
             try:
                 return parse(raw_bytes)
             except OfficialBodyNotParseable as exc:
@@ -1423,7 +1442,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 "data": rows,
                 "bundle_manifest": manifest_info,
             }
-        def _get_json(target: str) -> Any:
+        def _get_json(target: str, response_headers: dict[str, Any] | None = None) -> Any:
             request = urllib.request.Request(
                 target,
                 headers={
@@ -1437,6 +1456,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 timeout_seconds=timeout_seconds,
                 max_bytes=10485760,
                 parse=lambda raw_bytes: _strict_json_loads(raw_bytes.decode("utf-8")),
+                response_headers=response_headers,
             )
 
         if dataset == "tw_financial_statement":
@@ -1449,6 +1469,14 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             _assert_twse_tpex_openapi_only_url(url)
             _assert_twse_tpex_openapi_only_url(balance_url)
             return {"income": _get_json(url), "balance": _get_json(balance_url)}
+        if dataset == "tw_margin_short_balance":
+            headers: dict[str, Any] = {}
+            payload = _get_json(url, headers)
+            if not isinstance(payload, list):
+                return payload
+            rows = _FetchedRows(payload)
+            rows.last_modified = _http_time(headers.get("Last-Modified"))
+            return rows
         return _get_json(url)
 
     def price_history_endpoint(
@@ -1887,6 +1915,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         if tier == "archive_universe" and dataset != "tw_price_daily":
             return tuple()
 
+        fetched = payload if isinstance(payload, _FetchedRows) else None
         payload = _decoded_payload(payload)
         endpoint = dict(_endpoint_for(dataset, venue))
         source_dataset = source_dataset or str(endpoint.get("source_dataset") or dataset)
@@ -1951,6 +1980,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 payload_date=payload_date,
                 payload_raw_dates=payload_raw_dates,
                 received=[payload if isinstance(payload, Mapping) else None, *_rows_from_payload(payload)],
+                fetched=fetched,
             )
             provider_listed_count = len(normalized_rows)
         elif dataset in {*_GOVERNED_DAILY_FLOW_DATASETS, "tw_securities_lending", "tw_day_trading"}:
@@ -2032,6 +2062,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         payload_date: str | None = None,
         payload_raw_dates: Mapping[str, Any] | None = None,
         received: Sequence[Any] = (),
+        fetched: _FetchedRows | None = None,
     ) -> tuple[dict[str, Any], ...]:
         """Every stored row carries its session date; rows are only kept when they are listed shares/ETFs.
 
@@ -2147,6 +2178,15 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 problem = margin_row_value_error(row, row, self.connector_id)
                 if problem:
                     raise SourceEvidenceError(f"{self.connector_id} {dataset} {row.get('symbol')}: {problem}")
+        if inferred_rows and dataset == "tw_margin_short_balance" and fetched is not None and fetched.last_modified:
+            # A response built before the inferred session closed cannot hold that session, whatever the schedule says.
+            inferred = date.fromisoformat(session_cache[""])
+            close = datetime(inferred.year, inferred.month, inferred.day, 13, 30, tzinfo=timezone(timedelta(hours=8)))
+            if fetched.last_modified < close:
+                raise SourceEvidenceError(
+                    f"{self.connector_id} {dataset}: response Last-Modified {fetched.last_modified.isoformat()} is "
+                    f"before the {inferred.isoformat()} session close; refusing to date it to that session"
+                )
         if inferred_rows and dataset == "tw_margin_short_balance" and self.previous_session_lookup is not None:
             from ..chip_publication_schedule import (
                 previous_chip_session, refuse_unbalanced_margin_batch, verify_margin_session_chain,
@@ -2179,6 +2219,12 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                     accept_first_load=self.accept_first_load,
                     earlier_sessions=tuple(item for item in older if item[0] < previous),
                 )
+                # With nothing stored to compare against, only the source's own build time can date a fetch.
+                if evidence["first_load_accepted"] and fetched is not None and fetched.last_modified is None:
+                    raise ChipSessionUndecidable(
+                        f"{self.connector_id}: first load of {inferred.isoformat()} has no provider date and no "
+                        "valid Last-Modified"
+                    )
                 # The write gate: whichever way the session was proven, the next one must be checkable against it.
                 refuse_unbalanced_margin_batch(self.connector_id, inferred, inferred_rows)
             except ChipSessionUndecidable as exc:
@@ -3445,6 +3491,37 @@ def ssf_raw_row_identity(row: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _refuse_cut_off_months(
+    market_rows: Sequence[Mapping[str, Any]], listed_months: Mapping[str, set[str]], contracts: set[str]
+) -> None:
+    """Refuse a contract whose month list may be cut off.
+
+    A contract may legitimately list fewer or other months than its peers. That is taken from the response only
+    when its single-month rows are one block and another contract's row follows it. Otherwise (the response ends
+    inside the block, or the rows are scattered) it must list every month that at least half of its peers list.
+    """
+    positions: dict[str, list[int]] = {}
+    codes = [_text(_first(row, "Contract", "契約代號")) for row in market_rows]
+    for index, (code, row) in enumerate(zip(codes, market_rows)):
+        if "/" not in _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)")):
+            positions.setdefault(code, []).append(index)
+    for code in contracts:
+        own = positions[code]
+        contiguous = own[-1] - own[0] + 1 == len(own)
+        if contiguous and any(other != code for other in codes[own[-1] + 1 :]):
+            continue
+        peers = [months for other, months in listed_months.items() if other != code]
+        missing = sorted(
+            month
+            for month in set().union(*peers) - listed_months[code]
+            if 2 * sum(month in months for months in peers) >= len(peers)
+        )
+        if missing:
+            raise SourceEvidenceError(
+                f"DailyMarketReportFut may be cut off: {code} lacks months {missing} that its peer contracts list"
+            )
+
+
 def taifex_ssf_normalized_rows(
     payload: Mapping[str, Any],
     *,
@@ -3569,6 +3646,7 @@ def taifex_ssf_normalized_rows(
         raise SourceEvidenceError(f"taifex_ssf_contracts max_records must be >= 1, got {max_records!r}")
     limit = TAIFEX_SSF_MAX_RECORDS if max_records is None else int(max_records)
     market_rows = _taifex_text_rows(payload.get("DailyMarketReportFut"))
+    listed_months: dict[str, set[str]] = {}
     parsed_ssf_regular_rows = 0
     seen_ssf_keys: set[tuple[str, str]] = set()
     for row in market_rows:
@@ -3607,6 +3685,7 @@ def taifex_ssf_normalized_rows(
             raise SourceEvidenceError(
                 f"DailyMarketReportFut missing SettlementPrice for SSF {code} {month}"
             )
+        listed_months.setdefault(code, set()).add(month)
         ssf_key = (code, month)
         if ssf_key in seen_ssf_keys:
             raise SourceEvidenceError(
@@ -3700,6 +3779,7 @@ def taifex_ssf_normalized_rows(
             f"do not all match the market date {ssf_market_date}"
         )
     _refuse_response_date_conflict(TAIFEX_SSF_DATASET, dated_rows, ssf_market_date)
+    _refuse_cut_off_months(market_rows, listed_months, {r["contract"] for r in results if r.get("contract")})
     if len(results) > limit:
         raise SourceEvidenceError(
             f"taifex_ssf_contracts rows ({len(results)}) exceed max_records {limit}; refusing to truncate"

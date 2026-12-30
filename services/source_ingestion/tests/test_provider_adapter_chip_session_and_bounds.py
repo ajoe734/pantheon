@@ -720,3 +720,101 @@ def test_r24_ssf_empty_set_must_keep_the_key_of_its_scope(tamper, active):
     assert error("2000") is None
     tamper(meta)
     assert "tombstone key" in error(active)
+
+
+def serve(monkeypatch, bodies, headers=None):
+    """Answer the official adapter's own HTTP requests; ``bodies`` maps a URL suffix to response bytes."""
+
+    class Response(io.BytesIO):
+        status = 200
+
+        def __init__(self, body):
+            super().__init__(body)
+            self.headers = dict(headers or {})
+
+    def open_url(request, **kwargs):
+        body, = [value for key, value in bodies.items() if request.full_url.endswith(key)]
+        return Response(body)
+
+    monkeypatch.setattr(taiwan_official, "open_external_url", open_url)
+
+
+def recorded_ssf(monkeypatch, lines):
+    """The recorded 2026-11-17 market CSV, cut after ``lines`` lines, joined for 2330's CDF and QFF."""
+    pin_clock(monkeypatch, "2026-11-18T08:25:00+08:00")
+    fixture = Path(__file__).parent / "fixtures/taifex_tx_daily/DailyMarketReportFut_csv_recorded.csv"
+    stock = "".join(
+        f"<tr><td>{family}</td>" + "<td></td>" + "<td>2330</td>" + "<td></td>" * 8 + "<td>2000</td><td></td><td></td></tr>"
+        for family in ("CD", "QF")
+    )
+    serve(monkeypatch, {
+        "/DailyMarketReportFut": b"".join(fixture.read_bytes().splitlines(keepends=True)[:lines]),
+        "/SingleStockFuturesMargining": json.dumps([
+            {"Contract": code, "UnderlyingSecurityCode": "2330", "Date": "20261117"} for code in ("CDF", "QFF")
+        ]).encode(),
+        "/SingleStockFuturesETFMargining": b"[]",
+        "/FinalSettlementPriceSSF": b"[]",
+        "/stockLists": stock.encode(),
+    })
+    call = ssf_call(1, 5000)
+    del call["fetch"]["request"]["payload"]
+    call["job_parameters"]["contracts"] = ["2330"]
+    return call
+
+
+def test_ssf_recorded_market_file_is_accepted(monkeypatch):
+    assert len(execute_provider_owned_adapter(**recorded_ssf(monkeypatch, None))) == 10
+
+
+@pytest.mark.parametrize("lines", [1935, 1942])
+def test_ssf_refuses_market_file_cut_inside_a_contract(monkeypatch, lines):
+    with pytest.raises(SourceEvidenceError, match="cut off: CDF"):
+        execute_provider_owned_adapter(**recorded_ssf(monkeypatch, lines))
+
+
+@pytest.mark.parametrize("by_month, kept", [(False, 104), (True, 100)])
+def test_ssf_refuses_cut_month_lists(by_month, kept):
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    rows = payload["DailyMarketReportFut"]
+    if by_month:
+        rows = sorted(rows, key=lambda row: row["ContractMonth(Week)"])
+    payload["DailyMarketReportFut"] = rows[:kept]
+    with pytest.raises(SourceEvidenceError, match="cut off"):
+        execute_provider_owned_adapter(**call)
+
+
+def test_ssf_keeps_a_shorter_month_list_the_response_moved_past():
+    call = ssf_call(3, 5000)
+    del call["fetch"]["request"]["payload"]["DailyMarketReportFut"][4]
+    assert len(execute_provider_owned_adapter(**call)) == 14
+
+
+def margin_fetch(monkeypatch, instant, last_modified):
+    pin_clock(monkeypatch, instant)
+    body = [{
+        "Code": str(2000 + i), "MarginPurchaseBalancePreviousDay": str(90 + i), "MarginPurchaseBalance": str(100 + i),
+        "ShortSaleBalancePreviousDay": str(50 + i), "ShortSaleBalance": str(50 + i),
+    } for i in range(21)]
+    serve(monkeypatch, {"/MI_MARGN": json.dumps(body).encode()},
+          {"Last-Modified": last_modified} if last_modified else None)
+    provider = chip_profile_provider("tw-official-twse-margin-balances")
+    call = scheduled(provider, "tw_margin_short_balance", None, venues=["TWSE"])
+    del call["fetch"]["request"]["payload"]
+    return call
+
+
+@pytest.mark.parametrize("last_modified, reason", [
+    ("Wed, 23 Dec 2026 21:23:16 GMT", "before the 2026-12-24 session close"),
+    (None, "no valid Last-Modified"),
+    ("not a date", "no valid Last-Modified"),
+])
+def test_margin_first_load_needs_a_response_built_after_the_close(monkeypatch, last_modified, reason):
+    with pytest.raises(SourceEvidenceError, match=reason):
+        execute_provider_owned_adapter(**margin_fetch(monkeypatch, "2026-12-25T08:25:00+08:00", last_modified))
+
+
+def test_margin_first_load_with_evidence_is_stored(monkeypatch, tmp_path):
+    call = margin_fetch(monkeypatch, "2026-12-25T08:25:00+08:00", "Thu, 24 Dec 2026 21:23:16 GMT")
+    records = write_and_check(tmp_path, call, TARGET, 21)
+    assert records[0].metadata["normalized_row"]["session_chain"]["first_load_accepted"] is True
