@@ -2710,6 +2710,43 @@ def _merge_delivery_health_targets(
             targets[endpoint_id]["check_capacity"] = True
 
 
+def _revalidate_deferred_health_targets(
+    config: dict[str, Any],
+    targets: list[dict[str, Any]],
+    planned: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Narrow the original plan without refilling slots or reissuing refresh authority."""
+    endpoints = {e.endpoint_id: e for e in _configured_delivery_endpoints(config)}
+    before = runtime_delivery_health(planned)
+    health = runtime_delivery_health(current)
+    endpoint_health = _admission_health_records(health, "endpoints")
+    account_health = _admission_health_records(health, "accounts")
+    now = datetime.now(timezone.utc)
+    result = []
+    for target in targets:
+        endpoint = endpoints.get(target["id"])
+        if endpoint is None:
+            continue
+        # The plan may carry a one-shot startup or Human/Ops refresh, already
+        # consumed by maintenance. It cannot override a *new* cooldown.
+        if (
+            before["endpoints"].get(endpoint.endpoint_id) != health["endpoints"].get(endpoint.endpoint_id)
+            or before["accounts"].get(endpoint.account_id) != health["accounts"].get(endpoint.account_id)
+        ):
+            _, due = rewrite_dispatch_admission.health_gate_for_endpoint(
+                endpoint_id=endpoint.endpoint_id,
+                account_id=endpoint.account_id,
+                endpoint_health=endpoint_health,
+                account_health=account_health,
+                now=now,
+            )
+            if due is None:
+                continue
+        result.append(target)
+    return result
+
+
 def probe_demanded_delivery_health(
     config: dict[str, Any],
     demands: Iterable[Mapping[str, Any]],
@@ -18777,34 +18814,6 @@ def run_once(
             )
         )
         changed = maintenance_changed or changed
-        # Probe any remaining plan-driven targets after slow maintenance so
-        # their evidence TTL starts fresh for the next cycle rather than
-        # expiring during projection prefetch or maintenance.
-        remaining_health_targets = ordered_targets[immediate_count:]
-        if remaining_health_targets:
-            post_maintenance_health_snapshot = _safe_phase(
-                "load_post_maintenance_health_runtime_snapshot",
-                load_runtime_state_snapshot,
-                config,
-                quiet=quiet,
-            )
-            if not isinstance(post_maintenance_health_snapshot, dict):
-                post_maintenance_health_snapshot = {}
-            delivery_health_observations = probe_demanded_delivery_health(
-                config,
-                remaining_health_targets,
-                quiet=quiet,
-                state=post_maintenance_health_snapshot,
-            )
-            health_changed = bool(
-                _safe_phase(
-                    "apply_delivery_health_observations",
-                    commit_delivery_health_observations,
-                    config,
-                    delivery_health_observations,
-                )
-            )
-            changed = health_changed or changed
         prune_changed = bool(
             _safe_phase(
                 "prune_worktrees_reserved",
@@ -18816,6 +18825,32 @@ def run_once(
             )
         )
         changed = prune_changed or changed
+        # Pruning can outlast the entire evidence TTL. Spend only the unused
+        # suffix of the queue-first budget, after cleanup and before finalize.
+        remaining_health_targets = ordered_targets[immediate_count:]
+        if remaining_health_targets:
+            post_prune_snapshot = _safe_phase(
+                "load_post_maintenance_health_runtime_snapshot",
+                load_runtime_state_snapshot,
+                config,
+                quiet=quiet,
+            )
+            if isinstance(post_prune_snapshot, dict):
+                targets = _revalidate_deferred_health_targets(
+                    config, remaining_health_targets, planning_runtime_snapshot, post_prune_snapshot
+                )
+                if targets:
+                    observations = probe_demanded_delivery_health(
+                        config, targets, quiet=quiet, state=post_prune_snapshot
+                    )
+                    changed = bool(
+                        _safe_phase(
+                            "apply_delivery_health_observations",
+                            commit_delivery_health_observations,
+                            config,
+                            observations,
+                        )
+                    ) or changed
         finalized = bool(
             _safe_phase(
                 "finalize_runtime_cycle",

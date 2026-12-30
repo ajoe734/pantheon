@@ -46,7 +46,9 @@ from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
-    capital_return, fill_rate_facts, ledger_currency, ledger_pnl_facts, pnl_definition, pnl_groups, source_stale,
+    capital_return, carried_stale_cohorts, fill_rate_facts, ledger_currency, ledger_pnl_facts,
+    pnl_definition, pnl_groups, raw_binding_matches, source_stale, ambiguous_registry_identity,
+    served_trade_count,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -317,10 +319,14 @@ class Caller:
             scoped.append((b, pid, stage))
         if len(scoped) > MAX_RUNTIMES:
             raise Unproven("runtime_count_cap_exceeded", "too many runtimes for the bounded witness")
+        if ambiguous_registry_identity(list(filter(lambda p: isinstance(p, dict) and p.get("tenant_id") == tenant, people)),
+                                       [b for b, _, _ in scoped]):
+            raise Unproven("identity_ambiguous", "registry repeats or conflicts on a persona, runtime or binding")
         rows: list[dict] = []
         excluded: list[dict] = []
         ledger: dict[str, Any] = {}
         pnl_ledger: dict[str, Any] = {}
+        bindings_by_runtime: dict[str, dict] = {}
         spec_cache: dict[str, Any] = {}
         for b, pid, stage in scoped:
             person = directory[pid]
@@ -331,17 +337,16 @@ class Caller:
                                  "runtime_id": runtime})
                 continue
             raw = self._get(bff, f"/api/v1/telemetry/{quote(runtime, safe='')}/summary")
-            if not isinstance(raw, dict) or raw.get("tenant_id") != tenant or (
-                    raw.get("binding_id") or raw.get("runtime_binding_id")) != bid or (
-                    raw.get("runtime_id") not in (None, "") and raw.get("runtime_id") != runtime) or (
-                    raw.get("pnl_binding_id") not in (None, "") and raw.get("pnl_binding_id") != bid):
+            if not isinstance(raw, dict) or raw.get("tenant_id") != tenant or not raw_binding_matches(raw, bid) or (
+                    raw.get("runtime_id") not in (None, "") and raw.get("runtime_id") != runtime):
                 raise Unproven("telemetry_scope", "ledger telemetry is not scoped to the tested binding")
             ledger[runtime] = raw
-            raw = ledger_pnl_facts(raw, bid)
+            raw = ledger_pnl_facts(raw, bid, binding=b)
             pnl_ledger[runtime] = raw
+            bindings_by_runtime[runtime] = b
             meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
             symbol, missing = self._strategy_symbol(bff, b, meta, spec_cache)
-            fills = raw.get("ledger_fill_count", raw.get("total_trades"))
+            fills = served_trade_count(raw)
             period = _pnl_period(raw)
             currency, conflict = ledger_currency(raw, bid)
             if conflict:
@@ -350,13 +355,13 @@ class Caller:
                 "persona_id": pid, "persona_name": str(person.get("name") or ""), "runtime_id": runtime,
                 "binding_id": bid, "underlying_symbol": str(symbol or ""), "stage": stage,
                 "ledger_fill_count": _number(fills), "pnl": _number(raw.get("pnl")),
-                "return_on_capital": _number(capital_return(raw, stage, bid)),
+                "return_on_capital": _number(capital_return(raw, stage, bid, binding=b)),
                 "pnl_currency": currency,
                 "pnl_period": period,
                 "pnl_period_start_at": raw.get("pnl_period_start_at"),
                 "pnl_period_end_at": raw.get("pnl_at"), "pnl_definition": pnl_definition(raw),
-                "source_status": "stale" if source_stale(raw, binding_id=bid) else "available",
-                **fill_rate_facts(raw, symbol),
+                "source_status": "stale" if source_stale(raw, binding_id=bid, binding=b) else "available",
+                **fill_rate_facts(raw, symbol, binding=b),
             }
             if not row["persona_name"]:
                 raise Unproven("identity_missing", f"persona name is missing for operator row {runtime}")
@@ -369,7 +374,18 @@ class Caller:
         people_after, bindings_after = self._roster(bff)
         if people_after != people or bindings_after != bindings:
             raise Unproven("roster_changed_during_read", "registry roster changed while the witness was read")
-        groups = pnl_groups([{**r, "raw": pnl_ledger[r["runtime_id"]]} for r in rows], include_members=True)
+        facts = [{**r, "raw": pnl_ledger[r["runtime_id"]], "binding": bindings_by_runtime[r["runtime_id"]]}
+                 for r in rows]
+        carried = carried_stale_cohorts(facts)
+        for row in rows:
+            if (row["stage"], row["pnl_currency"], row["pnl_definition"]) in carried and row["source_status"] != "stale":
+                raw = pnl_ledger[row["runtime_id"]]
+                binding = bindings_by_runtime[row["runtime_id"]]
+                if source_stale(raw, binding_id=row["binding_id"], binding=binding, degraded_is_stale=True):
+                    row["source_status"] = "stale"
+                    row["return_on_capital"] = None
+                    row.update(fill_rate_facts(raw, row["underlying_symbol"], binding=binding, degraded_is_stale=True))
+        groups = pnl_groups(facts, include_members=True)
         return {
             "tenant_id": tenant, "captured_at": self.now().isoformat(),
             "provenance": [
