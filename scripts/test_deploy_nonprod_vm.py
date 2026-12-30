@@ -2000,6 +2000,15 @@ def _run_pinned_taiwan_preflight(
             {"connector_id": connector_id, "ingest_run_id": f"run-fm-{index}", "status": "completed",
              "typed_failure": None, "finished_at": now_utc} for index in range(len(source_records))
         ], source_records)
+        # The real readback names the latest batch: its receipt, run and source record.
+        latest = {"ingest_run_id": "run-fm-0", "normalized_count": 1}
+        readback_connectors = [{
+            **item,
+            "freshness": {**item["freshness"], "source_timestamp_status": "valid", "latest_receipt": latest,
+                          "latest_run": {**latest, "status": "completed"}},
+            "latest_source_record": {**item["latest_source_record"], "provenance": {
+                **item["latest_source_record"]["provenance"], "source_ingest_run_id": "run-fm-0"}},
+        } for item in readback_connectors]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -2699,10 +2708,11 @@ def _run_finmind_verifier(covered_batches: list[tuple[list[str], list[str]]], tm
     from scripts.test_dev_tw_market_refresh import _finmind_batch_evidence
 
     receipts = _finmind_batch_evidence(receipts, records)
+    batch = {"ingest_run_id": "run-1", "normalized_count": len(records)}
     (tmp_path / "receipts.json").write_text(json.dumps({"receipts": receipts}))
     (tmp_path / "readback.json").write_text(json.dumps({"connectors": [{
         "connector_id": connector,
-        "freshness": {"latest_receipt": {"ingest_run_id": "run-1"}, "source_timestamp_status": "valid", "status": "fresh"},
+        "freshness": {"latest_receipt": batch, "latest_run": {**batch, "status": "completed"}, "source_timestamp_status": "valid", "status": "fresh"},
         "latest_source_record": {"source_id": "s1", "provenance": {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"},
                                   "metadata": {"dataset": "tw_broker_top"}},
     }]}))
@@ -6651,7 +6661,8 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
                             "source_timestamp": "2026-11-18T23:41:43Z",
                             "source_timestamp_status": "valid",
                             "status": "fresh",
-                            "latest_receipt": {"ingest_run_id": run_id},
+                            "latest_receipt": {"ingest_run_id": run_id, "normalized_count": 4},
+                            "latest_run": {"ingest_run_id": run_id, "normalized_count": 4, "status": "completed"},
                         },
                         "latest_source_record": {
                             "source_id": "finmind-broker-top:0050:2026-11-18:sell:f2fb94ce10285c6c",
@@ -6893,7 +6904,9 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
             "source_timestamp": "2026-11-18T23:41:43Z",
             "source_timestamp_status": "valid",
             "status": "fresh",
+            "latest_run": {"ingest_run_id": fm_run_id, "normalized_count": 3, "status": "completed"},
             "latest_receipt": {
+                "normalized_count": 3,
                 "ingest_run_id": fm_run_id,
                 "finished_at": "2026-11-18T23:41:43Z",
                 "source_timestamp": "2026-11-18T23:41:43Z",

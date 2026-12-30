@@ -14,10 +14,11 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "26b7f3d6e8152d323e205d01a6716c44355172aa",
+  "frozen_review_base_dev_sha": "6c8ce73c9786c6661b3680b70c0284235f563919",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
-  "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test"
+  "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
+  "r15_tests": "the verification entries below ran on this base plus the r15 code"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -134,35 +135,37 @@
  "verification": [
   {
    "command": "pytest scripts/test_dev_tw_market_refresh.py, timeout 599, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
-   "result": "514 passed in 374.55s",
+   "result": "540 passed in 553.54s (shared host, load average about 12)",
    "exit_code": 0,
-   "log_sha256": "a591d91d37f4d90ef9012b0bbd5262d0cc40b99091996fe7c58a486a0aee9cdc"
+   "log_sha256": "0d536a48edd2fae59649eae90dffcacae7ffbc56a1ddb734387b8ab75ad11f48"
   },
   {
-   "command": "pytest the changed files under services/source_ingestion/tests plus test_datasets_keyed_write, test_controller_readback, test_controller_worker_dlq_backlog, test_taiwan_official_fetch_retry, test_taifex_tx_daily_response_forms, test_finmind_broker_readback_provenance, test_finmind_broker_whole_market, test_chip_readback_published_session_freshness, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
-   "result": "1081 passed, 1 skipped in 303.47s",
+   "command": "pytest changed services/source_ingestion/tests files plus keyed write, controller readback, dlq backlog, official fetch retry, taifex tx forms, broker provenance, broker whole market and published session freshness tests, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "1102 passed, 1 skipped in 346.95s",
    "exit_code": 0,
-   "log_sha256": "56215b91c5bd4f092d05e7b0fea74aba0c0ad24bb7a79dfe72f785afa9fbc9e1"
+   "log_sha256": "d2f3c6057967971734dc23dcdcb98fce953a8e78fe3ed317b4a6e8032dc8e842"
   },
   {
    "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
-   "result": "56 passed in 122.89s",
+   "result": "56 passed in 127.49s",
    "exit_code": 0,
-   "log_sha256": "da4cad0534df63ac6f8e2d2ab1e0dbb4cabb02040264308ffc63861bbca67407"
+   "log_sha256": "1d297bc7da7b7f844b9b325f6dd2add8e148cd142107b4ebe6522ef376519246"
   },
   {
-   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'margin or chip or finmind or source_ingest or taiwan or bounded_source or shared_helpers or refresh', PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
-   "result": "115 passed, 250 deselected in 371.08s",
+   "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'margin or chip or finmind or source_ingest or taiwan or bounded_source or shared_helpers or refresh or transport or size', PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "129 passed, 1 skipped, 235 deselected in 487.09s",
    "exit_code": 0,
-   "log_sha256": "c0ecfd8a569540d08f1d0d4db01e6988b68d9dbd9a16323fc0a6292259de588c"
+   "log_sha256": "243f3b2f08fde14c110c22f513c45719f96e9c0b5fbe5cb2999ec95bc54139db"
   },
   {
-   "command": "pytest diagnostics contract and test_dev_tw_market_refresh_workflow.py before the last fixture edit",
-   "result": "164 passed, 2 failed (both diagnostics fixtures without freshness source_timestamp_status, rerun above); all workflow tests passed",
-   "exit_code": 1
+   "command": "pytest scripts/test_dev_tw_market_refresh_workflow.py, PYTHONPATH sitecustomize raising on any non-loopback getaddrinfo",
+   "result": "110 passed in 276.32s",
+   "exit_code": 0,
+   "log_sha256": "66066cfc8c67f5702c37d19f9a89b84563fd0dc86eebed0cac0755573244fdab"
   },
   {
    "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; python3 scripts/git/diff_budget.py --base <frozen base>",
+   "result": "production net +1623, test net +6559, docs/evidence net +267 before this update",
    "exit_code": 0
   },
   {
@@ -176,13 +179,13 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 170
+  "total_def_test_functions": 171
  },
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "26b7f3d6e8152d323e205d01a6716c44355172aa",
+  "base_dev_sha": "6c8ce73c9786c6661b3680b70c0284235f563919",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -194,7 +197,7 @@
   },
   {
    "id": "RESIDUAL-STORED-GAP-BRIDGED-ROWS",
-   "summary": "Rows already stored as gap_bridged now fail readback and cannot be rewritten while the session before is missing; they are still read as anchors.",
+   "summary": "Rows already stored as gap_bridged, or with any other chain the readback refuses, fail readback and cannot anchor the next margin session, with or without a raw date; they cannot be rewritten while the session before is missing.",
    "disposition": "for_coordinator"
   },
   {
@@ -263,5 +266,17 @@
    "workflow": "110 passed in 284.00s",
    "old_source_with_new_tests": "24 new or extended cases fail on 41bc59cc62"
   }
+ },
+ "round_15": {
+  "reviewed_head": "98aab19fce50937e6cc0e931aba9f54c4ce75dd0",
+  "fixes": {
+   "1": "stated rejected rows or a raw_count differing from the stored count make receipt, latest_receipt and latest_run incomplete; every SSF contract id must be one the writer can emit",
+   "2": "a wrong chain refutes a stored row even with a raw date; a dateless row needs an acquisition time of its session, by the rule shared with the readback",
+   "3": "a broker raw_row level may not carry an error or a row container, on envelopes, rows and parquet before aggregation",
+   "4": "the latest broker batch is judged by the real latest_run, freshness and latest_source_record, including its trade date; older batches by their own receipts",
+   "5": "official response envelopes with two filled containers or a raw_row beside a container or table set are refused"
+  },
+  "behaviour_change": "a stored run or response with any of these contradictions is refused and collected again",
+  "changed_existing_tests": "one expectation flipped as the review requires (wrong chain with a raw date is now refused); broker stored-run fixtures gained latest_receipt.normalized_count and latest_run"
  }
 }
