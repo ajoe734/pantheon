@@ -61,6 +61,57 @@ def source(fetch, path):
 
 
 
+RANK_CLAIMS = ("ranking_eligible", "rank", "ranking_metric_value", "ranking_unit", "comparison_scope")
+
+
+def carried_entry_failures(entry, book, tenant, binding):
+    """Check one product claim about a carried book against its independent proof.
+
+    entry is a runtime row or its inline ranking projection. Both must publish
+    the whole cash book in the entry and its performance context.
+    """
+    failures = []
+    ctx = entry.get("performance_context") or {}
+    telemetry = entry.get("telemetry_summary") or {}
+    if entry.get("tenant_id") != tenant or str(entry.get("persona_id") or "") != str(binding["persona_id"]):
+        failures.append("carried_row_identity_mismatch")
+    if (ctx.get("pnl_period_start_at") != book["period_start_at"]
+            or ctx.get("pnl_at") != book["as_of"]
+            or ctx.get("pnl_definition") != book["pnl_definition"]
+            or entry.get("as_of") != book["as_of"] or ctx.get("as_of") != book["as_of"]):
+        failures.append("carried_row_scope_mismatch")
+    if (str(entry.get("deployment_stage") or "").strip().lower() != "paper"
+            or (entry.get("deployment_mode") not in (None, "")
+                and str(entry.get("deployment_mode")).strip().lower() != "paper")
+            or str(entry.get("status") or "").strip().lower() != "paused"
+            or ctx.get("source_status") != "stale"
+            or ctx.get("valuation_status") != "stale"
+            or ctx.get("market_input_paused") is not True):
+        failures.append("carried_row_provenance_mismatch")
+    if (ctx.get("pnl_carry_basis") != "flat_ledger_book_market_input_paused"
+            or {"pnl", "pnl_comparison"} & set(ctx.get("metric_reasons") or {})):
+        failures.append("carried_row_membership_mismatch")
+    # One named currency, stated the same way everywhere it is stated.
+    if (any(record.get("pnl_currency") != book["currency"]
+            or record.get("pnl_currency_status") != "single_currency" for record in (entry, ctx))
+            or telemetry.get("pnl_currency_status", "single_currency") != "single_currency"
+            or any(record.get("pnl_currency_reason") for record in (entry, ctx, telemetry))):
+        failures.append("row_pnl_currency_mismatch")
+    for record in (entry, ctx):
+        claims = [("cash", book["cash"]), ("portfolio_value", book["equity"]),
+                  ("initial_cash", book["initial_cash"])]
+        if "equity" in record:
+            claims.append(("equity", book["equity"]))
+        for field, expected_value in claims:
+            actual = number(record.get(field))
+            if actual is None or not math.isclose(actual, expected_value, rel_tol=1e-9, abs_tol=1e-5):
+                failures.append("carried_row_book_mismatch")
+    if "fill_count" in entry and (type(entry.get("fill_count")) is not int
+                                  or entry.get("fill_count") != book["fill_count"]):
+        failures.append("carried_row_book_mismatch")
+    return failures
+
+
 MAX_READ_ATTEMPTS = 6
 READ_BUDGET_SECONDS = 240  # inside the stage's 300 s check timeout
 
@@ -272,10 +323,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
               "binding_id": key[1], "binding": expected[key], "raw": raw}
              for key, raw in raw_by_key.items()]
     carried = carried_stale_cohorts(facts)
-    def _book_close(actual, expected):
-        val = number(actual)
-        return val is not None and math.isclose(val, expected, rel_tol=1e-9, abs_tol=1e-5)
-
+    carried_books = {}
     for fact in facts:
         key = (fact["runtime_id"], fact["binding_id"])
         row = by_key[key]
@@ -286,6 +334,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         c_book = carried_stale_book(fact)
         exp_curr = c_book["currency"] if c_book is not None else currency[key]
         row_tele = row.get("telemetry_summary") or {}
+        if c_book is not None:
+            carried_books[key] = c_book
         if c_book is not None and ctx.get("pnl_currency") != exp_curr:
             failures.append("row_pnl_currency_mismatch")
         elif "pnl_currency" in ctx and ctx.get("pnl_currency") != exp_curr:
@@ -297,46 +347,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 if field in container and container.get(field) != exp_curr:
                     failures.append("row_pnl_currency_mismatch")
         if c_book is not None:
-            exp_start = c_book["period_start_at"]
-            exp_end = c_book["as_of"]
-            exp_def = c_book["pnl_definition"]
-            if row.get("tenant_id") != tenant or str(row.get("persona_id") or "") != str(binding["persona_id"]):
-                failures.append("carried_row_identity_mismatch")
-            if (ctx.get("pnl_period_start_at") != exp_start
-                    or ctx.get("pnl_at") != exp_end
-                    or ctx.get("pnl_definition") != exp_def
-                    or ("as_of" in row and row.get("as_of") != exp_end)
-                    or ("as_of" in ctx and ctx.get("as_of") != exp_end)):
-                failures.append("carried_row_scope_mismatch")
-            if (str(row.get("deployment_stage") or "").strip().lower() != "paper"
-                    or (row.get("deployment_mode") not in (None, "")
-                        and str(row.get("deployment_mode")).strip().lower() != "paper")
-                    or str(row.get("status") or "").strip().lower() != "paused"
-                    or ctx.get("source_status") != "stale"
-                    or ctx.get("valuation_status") != "stale"
-                    or ctx.get("market_input_paused") is not True):
-                failures.append("carried_row_provenance_mismatch")
-            if (ctx.get("pnl_carry_basis") != "flat_ledger_book_market_input_paused"
-                    or (ctx.get("metric_reasons") or {}).get("pnl_comparison") == "ledger_book_unverified"):
-                failures.append("carried_row_membership_mismatch")
-            book_bad = (
-                not ("cash" in row or "cash" in ctx)
-                or not ("portfolio_value" in row or "portfolio_value" in ctx or "equity" in row or "equity" in ctx)
-            )
-            for container in (row, ctx):
-                for field, exp_val in (
-                    ("cash", c_book["cash"]),
-                    ("portfolio_value", c_book["equity"]),
-                    ("equity", c_book["equity"]),
-                    ("initial_cash", c_book["initial_cash"]),
-                ):
-                    if field in container and not _book_close(container.get(field), exp_val):
-                        book_bad = True
-            if "fill_count" in row and (type(row.get("fill_count")) is not int
-                                        or row.get("fill_count") != c_book["fill_count"]):
-                book_bad = True
-            if book_bad:
-                failures.append("carried_row_book_mismatch")
+            failures.extend(carried_entry_failures(row, c_book, tenant, binding))
         else:
             if ctx.get("pnl_carry_basis"):
                 failures.append("carried_row_membership_mismatch")
@@ -410,6 +421,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 missing.append(key[0])
         if coverage.get("available_count") != len(expected) - len(missing) or coverage.get("missing_count") != len(missing) or sorted(coverage.get("missing_runtime_ids") or []) != sorted(missing):
             failures.append("metric_coverage_denominator_mismatch:" + metric)
+    pnl_eligible, pnl_ranked = set(), {}
     for block in rankings.get("items") or []:
         metric = block.get("metric")
         eligible_keys = set()
@@ -426,6 +438,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 comparable = comparable or bool(window.get("start_at") and window.get("end_exclusive_at"))
             if number(value) is not None and comparable and not stale_source:
                 eligible_keys.add(key)
+        if metric == "pnl":
+            pnl_eligible = eligible_keys
+            pnl_ranked = {(i.get("runtime_id"), i.get("runtime_binding_id")): i for i in block.get("items") or []}
         # Source availability can further restrict eligibility (for example a
         # missing PnL interval); never admit more observations than exist.
         if block.get("eligible_item_count", 0) != len(eligible_keys) or block.get("eligible_item_count", 0) + block.get("missing_metric_count", 0) != len(expected):
@@ -484,6 +499,19 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                     (item.get("links") or {}).get(k) != (row.get("links") or {}).get(k)
                     for k in ("persona", "strategy")):
                 failures.append("ranked_identity_or_navigation_mismatch")
+    # The inline list carries every row: historical ones stay listed but unranked,
+    # ranked ones agree with the separately served P&L block.
+    for entry in pulse.get("rankings") or []:
+        key = (entry.get("runtime_id"), entry.get("runtime_binding_id"))
+        if key in carried_books:
+            failures.extend(carried_entry_failures(entry, carried_books[key], tenant, expected[key]))
+        if key in pnl_eligible:
+            ranked = pnl_ranked.get(key) or {}
+            if any(entry.get(field) != ranked.get(field) for field in RANK_CLAIMS):
+                failures.append("inline_ranking_mismatch")
+        elif (entry.get("ranking_eligible") not in (None, False)
+                or any(entry.get(field) is not None for field in RANK_CLAIMS if field != "ranking_eligible")):
+            failures.append("inline_ranking_unproven_claim")
     if source(fetch, "/api/v1/personas") != people or source(fetch, "/api/v1/runtime-bindings") != bindings:
         raise Unverifiable("roster_changed_during_read")
     return {"passed": not failures, "failed": sorted(set(failures)), "runtime_count": len(expected), "persona_count": persona_count}

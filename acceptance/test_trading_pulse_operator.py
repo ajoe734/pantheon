@@ -1668,6 +1668,21 @@ def _build_bff_pulse_world(people, bindings, raws):
         for r in bff_rows
     ]
     ranking_blocks_out = bff._build_management_trading_pulse_ranking_blocks(ranking_inputs, limit=200)
+    # Inline pulse.rankings, projected as the service composes it.
+    inline = [
+        {**{k: r.get(k) for k in (
+            "persona_id", "persona_name", "tenant_id", "links", "performance_context", "pnl_currency",
+            "pnl_currency_status", "pnl_currency_reason", "initial_cash", "portfolio_value", "cash",
+            "return_on_capital", "fill_count", "currency", "as_of", "runtime_id", "runtime_binding_id",
+            "deployment_stage", "status")},
+         "pnl": r["telemetry_summary"]["metrics"].get("pnl")}
+        for r in bff_rows
+    ]
+    observed = {i["runtime_binding_id"]: i for i in bff._trading_pulse_ranked_items(
+        inline, metric="pnl", descending=True, limit=len(inline), block_id="pnl-leaders")}
+    for item in inline:
+        item.update(rank=None, ranking_eligible=False, ranking_basis="within_comparison_scope")
+        item.update(observed.get(item["runtime_binding_id"]) or {})
     persona_count = len({b["persona_id"] for b in bindings})
     stages = {}
     for b in bindings:
@@ -1684,7 +1699,7 @@ def _build_bff_pulse_world(people, bindings, raws):
         "people": people, "bindings": bindings, "raw": raws,
         "pulse": {"summary": {"operator_scope": scope, "runtime_count": len(bindings),
                               "pnl_groups": pnl_groups_out},
-                  "runtime_rows": bff_rows},
+                  "rankings": inline, "runtime_rows": bff_rows},
         "rankings": {"summary": {"operator_scope": copy.deepcopy(scope)}, "items": ranking_blocks_out},
     }
 
@@ -2394,3 +2409,157 @@ def test_non_stale_ledger_pnl_facts_rejects_currency_conflict_and_unbounded_futu
         raw["last_event_at"] = "2026-12-12T08:02:31Z"
         obs["as_of"] = "2099-01-01T00:00:00Z"
     assert ledger_pnl_facts(raw, "binding_3").get("pnl") is None
+
+
+def _qinghe(bindings, raws):
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    return bindings[1], raw, raw["quarter_equity_observations"][0]
+
+
+def _tie(raw, obs, **patch):
+    raw["quarter_equity_observations"].append({**obs, **patch})
+
+
+def _drop_equity(obs, *, substitute):
+    equity = obs.pop("equity")
+    if substitute:
+        obs["portfolio_value"] = equity
+
+
+def _tie_without_equity(raw, obs):
+    _tie(raw, obs)
+    _drop_equity(raw["quarter_equity_observations"][-1], substitute=True)
+
+
+# One Qinghe-only source mutation each, shared by the formal and browser witnesses.
+PAUSED_SOURCE_MUTATIONS = {
+    "obs_cash_one": lambda b, r, o: o.update(cash=1),
+    "obs_ledger_cash_one": lambda b, r, o: o.update(ledger_cash=1),
+    "obs_cash_not_numeric": lambda b, r, o: o.update(cash="unknown"),
+    "obs_equity_moved_to_portfolio_value": lambda b, r, o: _drop_equity(o, substitute=True),
+    "obs_equity_missing": lambda b, r, o: _drop_equity(o, substitute=False),
+    "obs_portfolio_value_conflict": lambda b, r, o: o.update(portfolio_value=1),
+    "tied_obs_cash_one": lambda b, r, o: _tie(r, o, cash=1),
+    "tied_obs_without_equity": lambda b, r, o: _tie_without_equity(r, o),
+    "tied_obs_amount_conflict": lambda b, r, o: _tie(r, o, pnl=0.0, equity=100000.0),
+    "raw_cash_one": lambda b, r, o: r.update(cash=1),
+    "raw_account_facts_cash_one": lambda b, r, o: r.update(account_facts={"cash": 1}),
+    "raw_metrics_cash_one": lambda b, r, o: r.update(metrics={"cash": 1}),
+    "book_cash_one": lambda b, r, o: r["ledger_book"]["account_facts"].update(cash=1),
+    "book_refusal": lambda b, r, o: r["ledger_book"].update(refusal={"code": "book_unsaved"}),
+    "later_foreign_binding_obs": lambda b, r, o: _tie(r, o, binding_id="foreign", as_of="2026-12-08T00:00:00Z"),
+    "tied_foreign_binding_obs": lambda b, r, o: _tie(r, o, binding_id="foreign"),
+    "conflicting_raw_runtime_binding_id": None,
+    "no_lineage": lambda b, r, o: (r.pop("paper_account_lineage_binding_ids"),
+                                   r["ledger_book"]["account_facts"].pop("binding_lineage")),
+    "operator_paused": lambda b, r, o: b["metadata"]["session_admission"].update(reason_code="operator_paused"),
+    "resumed": lambda b, r, o: b["metadata"]["session_admission"].update(resumed_at=_PAUSED_SNAP),
+    "raw_deployment_stage_live": lambda b, r, o: r.update(deployment_stage="live"),
+    "binding_deployment_mode_live": lambda b, r, o: b.update(deployment_mode="live"),
+    "raw_capital_pool_mismatch": lambda b, r, o: r.update(capital_pool_id="pool-other"),
+    "ledger_cash_fill_count_higher": lambda b, r, o: r.update(ledger_cash_fill_count=9),
+    "raw_currency_vs_ledger_currency": lambda b, r, o: r.update(currency="TWD", ledger_currency="USD"),
+    "obs_currency_vs_pnl_currency": lambda b, r, o: o.update(currency="TWD", pnl_currency="USD"),
+    "obs_as_of_2099_without_collected_at": lambda b, r, o: (r.pop("collected_at"),
+                                                           o.update(as_of="2099-01-01T00:00:00Z")),
+    "last_fill_after_valuation_before_book": lambda b, r, o: r["last_fill"].update(at="2026-12-07T23:36:00Z"),
+    "valuation_failure": lambda b, r, o: r.update(
+        _valuation_failure={"code": "marks_unavailable", "at": "2026-12-08T00:00:00Z"}),
+}
+# A conflicting binding claim is refused as unverifiable before any aggregate check.
+del PAUSED_SOURCE_MUTATIONS["conflicting_raw_runtime_binding_id"]
+TWO_MEMBER_SUBTOTAL = 16072.833438
+
+
+def publish_qinghe_scalar(raws):
+    """Give Qinghe the summary scalars too: the other wire shape of the same book."""
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    obs = raw["quarter_equity_observations"][0]
+    raw.update(pnl=obs["pnl"], initial_cash=obs["initial_cash"], portfolio_value=obs["equity"],
+               pnl_at=obs["as_of"], pnl_period_start_at=obs["period_start_at"],
+               pnl_definition=obs["valuation_method"])
+
+
+def mutate_paused_source(mutation, bindings, raws):
+    PAUSED_SOURCE_MUTATIONS[mutation](*_qinghe(bindings, raws))
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("mutation", sorted(PAUSED_SOURCE_MUTATIONS))
+def test_formal_witness_rejects_three_member_response_over_mutated_source(mutation, scalar):
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    mutate_paused_source(mutation, world["bindings"], world["raw"])
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"], report
+    assert "pnl_group_value_mismatch" in report["failed"] or "pnl_group_scope_mismatch" in report["failed"], report
+
+
+@pytest.mark.parametrize("mutation,scalar", [
+    ("obs_equity_missing", False), ("obs_equity_moved_to_portfolio_value", True), ("obs_cash_one", True),
+    ("tied_obs_cash_one", True), ("tied_obs_amount_conflict", True), ("book_cash_one", True),
+    ("book_refusal", True), ("later_foreign_binding_obs", True),
+])
+def test_formal_witness_accepts_product_two_member_subtotal(mutation, scalar):
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    mutate_paused_source(mutation, bindings, raws)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+def _claim_ranked(entry):
+    entry.update(ranking_eligible=True, rank=1, ranking_metric_value=entry["return_on_capital"])
+
+
+@pytest.mark.parametrize("attack", [
+    "inline_ranked", "inline_eligible_only", "inline_rank_only", "inline_value_only",
+    "inline_current_provenance", "block_ranked", "both_mixed_currency_status",
+    "row_mixed_currency_status", "ctx_mixed_currency_status", "both_initial_cash_missing",
+    "both_cash_missing", "both_portfolio_value_missing", "row_initial_cash_missing",
+    "ctx_initial_cash_missing", "both_as_of_missing", "pnl_metric_reason",
+])
+def test_formal_witness_rejects_ranked_history_and_incomplete_carried_cash_book(attack):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    row = world["pulse"]["runtime_rows"][1]
+    ctx = row["performance_context"]
+    entry = world["pulse"]["rankings"][1]
+    if attack == "inline_ranked":
+        _claim_ranked(entry)
+    elif attack == "inline_eligible_only":
+        entry["ranking_eligible"] = True
+    elif attack == "inline_rank_only":
+        entry["rank"] = 1
+    elif attack == "inline_value_only":
+        entry["ranking_metric_value"] = entry["return_on_capital"]
+    elif attack == "inline_current_provenance":
+        entry["performance_context"] = {**ctx, "source_status": "available", "valuation_status": "current"}
+    elif attack == "block_ranked":
+        world["rankings"]["items"][0]["items"].append(
+            {**entry, "rank": 1, "ranking_metric_value": entry["return_on_capital"]})
+    elif attack.endswith("mixed_currency_status"):
+        for target, name in ((row, "row"), (ctx, "ctx")):
+            if attack.startswith((name, "both")):
+                target["pnl_currency_status"] = "mixed"
+    elif attack == "pnl_metric_reason":
+        ctx["metric_reasons"]["pnl"] = "binding_mismatch"
+    else:
+        field = attack.split("_", 1)[1].removesuffix("_missing")
+        for target, name in ((row, "row"), (ctx, "ctx")):
+            if attack.startswith((name, "both")):
+                target.pop(field)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"], (attack, report)
+
+
+def test_formal_witness_keeps_unranked_history_and_consistent_fresh_ranking():
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    assert [e["ranking_eligible"] for e in world["pulse"]["rankings"]] == [False] * 3
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]

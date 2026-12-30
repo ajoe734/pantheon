@@ -281,6 +281,7 @@ def _known_valued_sample_at_pnl_at(raw, binding_id=None):
     rid = raw.get("runtime_id")
     period_start = _time(raw.get("pnl_period_start_at"))
     raw_def = raw.get("pnl_definition")
+    matched = False
     for obs in raw.get("quarter_equity_observations") or []:
         if not isinstance(obs, dict):
             continue
@@ -296,13 +297,14 @@ def _known_valued_sample_at_pnl_at(raw, binding_id=None):
         if period_start is not None and obs_start is not None and _time(obs_start) != period_start:
             continue
         capital = number(obs.get("initial_cash"))
-        equity = number(obs.get("equity") if obs.get("equity") is not None else obs.get("portfolio_value"))
+        equity = number(obs.get("equity"))
         observed_pnl = number(obs.get("pnl"))
-        if (capital is not None and capital > 0 and equity is not None and observed_pnl is not None
+        if not (capital is not None and capital > 0 and equity is not None and observed_pnl is not None
                 and math.isclose(observed_pnl, pnl, rel_tol=1e-9, abs_tol=1e-6)
                 and math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
-            return True
-    return False
+            return False
+        matched = True
+    return matched
 
 
 def last_valued_sample_after_failure(raw, binding_id=None):
@@ -329,6 +331,15 @@ def source_stale(raw, binding_id=None, *, binding=None, degraded_is_stale=False)
     if not failure:
         return False
     return not last_valued_sample_after_failure(raw, binding_id=effective_bid)
+
+
+def _claims_equal(record, keys, expected):
+    """True when each of these values the record supplies is the expected amount."""
+    if not isinstance(record, dict):
+        return True
+    return all((actual := number(record[key])) is not None
+               and math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-5)
+               for key in keys if record.get(key) is not None)
 
 
 def _proven_flat_paper_book(raw, binding_id, *, binding=None):
@@ -512,7 +523,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         if len(account_ids) > 1:
             return None
         capital = number(obs.get("initial_cash"))
-        equity = number(obs.get("equity") if obs.get("equity") is not None else obs.get("portfolio_value"))
+        equity = number(obs.get("equity"))
         pnl = number(obs.get("pnl"))
         start = _time(obs.get("period_start_at"))
         method = obs.get("valuation_method")
@@ -530,6 +541,8 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
             val = obs.get(key)
             if val not in (None, "") and iso(val) != currency:
                 return None
+        if not _claims_equal(obs, ("portfolio_value",), equity):
+            return None
         if any(raw.get(k) is not None and _time(raw[k]) != t
                for k, t in (("pnl_at", end), ("pnl_period_start_at", start))):
             return None
@@ -563,11 +576,10 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     if realized is not None and costs is not None and not math.isclose(
             realized - costs, pnl, rel_tol=1e-9, abs_tol=1e-5):
         return None
-    for key in ("cash", "ledger_cash"):
-        if raw.get(key) is not None:
-            actual = number(raw[key])
-            if actual is None or not math.isclose(actual, book_cash, rel_tol=1e-9, abs_tol=1e-5):
-                return None
+    # Every supplied cash claim, on the summary or on any latest sample, is this flat book's cash.
+    if not all(_claims_equal(record, ("cash", "ledger_cash"), book_cash)
+               for record in (raw, raw.get("account_facts"), raw.get("metrics"), *latest)):
+        return None
     if raw.get("ledger_cash") is not None or raw.get("ledger_cash_fill_count") is not None:
         if type(raw.get("ledger_cash_fill_count")) is not int or raw.get("ledger_cash_fill_count") != covered:
             return None
@@ -647,6 +659,12 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
                for k, t in (("pnl_at", end), ("pnl_period_start_at", start))):
             return raw
         if raw.get("pnl_definition") not in (None, method):
+            return raw
+        if not _claims_equal(obs, ("portfolio_value",), equity):
+            return raw
+        if raw.get("positions") == [] and raw.get("position_count") == 0 and not all(
+                _claims_equal(record, ("cash", "ledger_cash"), equity)
+                for record in (raw, raw.get("account_facts"), raw.get("metrics"), obs)):
             return raw
         if raw.get("initial_cash") is not None and (
                 number(raw["initial_cash"]) is None
@@ -754,13 +772,13 @@ def _flat_book(raw, binding_id):
                 and sample.get("valuation_method") == _LEDGER_DEFINITION and _time(sample.get("as_of")) == end):
             continue
         capital, observed = number(sample.get("initial_cash")), number(sample.get("pnl"))
-        equity = first(sample.get("equity"), sample.get("portfolio_value"))
+        equity = number(sample.get("equity"))
         if (None not in (pnl, capital, observed, equity) and capital > 0
                 and math.isclose(observed, pnl, rel_tol=1e-9, abs_tol=1e-6)
                 and math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
             obs = sample  # a later sample at the same instant wins, as in the owner read
     initial = first(obs.get("initial_cash"), raw.get("initial_cash"))
-    equity = first(obs.get("equity"), obs.get("portfolio_value"), raw.get("portfolio_value"), raw.get("equity"),
+    equity = first(obs.get("equity"), raw.get("portfolio_value"), raw.get("equity"),
                    initial + pnl if initial is not None and pnl is not None else None)
     cash = number(obs.get("cash"))
     if cash is None and number(raw.get("ledger_cash")) is not None:
