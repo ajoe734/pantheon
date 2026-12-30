@@ -2757,9 +2757,9 @@ def _pulse_paused_book_is_proven(
 
     Heartbeat age proves nothing about the ledger, so fresh and stale rows are
     held to the same facts: a published, unrefused paper book for this binding,
-    dated no later than the snapshot, covering every observed fill, and a
-    valuation, taken from one retained sample, that does not contradict its
-    capital or cash. A fill stamped at the
+    dated, with its valuation, no later than a source event of this binding,
+    covering every observed fill, and a valuation, taken from one retained
+    sample, that does not contradict its capital or cash. A fill stamped at the
     book's own time cannot be ordered against it, so it counts as uncovered.
     Telemetry keeps ``_valuation_failure`` until a later attempt succeeds; until
     then the last valued sample stays visible but is not current proof. A flat
@@ -2805,10 +2805,15 @@ def _pulse_paused_book_is_proven(
            for v in stages):
         return False
     valued_marks = [sample.get("mark_refs") for sample in samples]
-    # Readers take the first field or sample they find; every other one must agree.
+    # Readers take the first field or sample they find; every other one must agree,
+    # as must the currency of this ledger's earlier valuations.
     metrics, top_facts = (raw.get(k) if isinstance(raw.get(k), dict) else {} for k in ("metrics", "account_facts"))
     claims = (raw, metrics, top_facts, book, facts, *samples)
-    named = {_normalize_iso_currency(source.get(k)) for source in claims
+    period = _parse_time(ctx.get("pnl_period_start_at"))
+    earlier = [o for o in raw.get("quarter_equity_observations") or []
+               if isinstance(o, dict) and o.get("status") == "known" and o.get("runtime_id") == row.get("runtime_id")
+               and o.get("binding_id") in (lineage or [booked_by]) and _parse_time(o.get("period_start_at")) == period]
+    named = {_normalize_iso_currency(source.get(k)) for source in (*claims, *earlier)
              for k in ("pnl_currency", "currency", "ledger_currency")}
     named |= {_normalize_iso_currency((account or {}).get(k)) for k in ("currency", "base_currency")}
     if len((named | {ctx.get("pnl_currency")}) - {None}) > 1:
@@ -2852,7 +2857,32 @@ def _pulse_paused_book_is_proven(
     unknown = _parse_time(None)
     booked_at = _parse_time(book.get("event_time"))
     collected_at = _parse_time(raw.get("collected_at") or raw.get("last_event_at"))
-    if booked_at == unknown or booked_at > max(_parse_time(ctx.get("snapshot_at")), collected_at):
+    # The read clock only limits these times; it proves neither. The book and its valuation
+    # must be no later than an event of this binding: a heartbeat delivered late rewinds
+    # collected_at, while the latest event time Telemetry keeps for the binding does not.
+    # That later time counts only beside the collected_at and last_event_at Telemetry writes
+    # together, and only when it is not past the read clock. A summary with neither of
+    # those two can still be dated by its heartbeat, which Telemetry clears on a new
+    # binding, if it falls between the binding start and the read clock and states its UTC
+    # offset. Telemetry repeats a stale heartbeat as staleness.last_known_at, so a summary
+    # carrying staleness, or already read as stale or degraded, has to agree there.
+    clock = max(_parse_time(ctx.get("snapshot_at")), collected_at)
+    latest_at = _parse_time(raw.get("_binding_latest_event_at"))
+    paired = _parse_time(raw.get("collected_at")) == _parse_time(raw.get("last_event_at")) != unknown
+    source_until = max(collected_at, latest_at) if paired and latest_at <= clock else collected_at
+    if not (raw.get("collected_at") or raw.get("last_event_at")):
+        def _zoned(value: Any) -> datetime:
+            has_offset = isinstance(value, str) and re.search(r"(Z|[+-]\d\d:?\d\d)$", value.strip())
+            return _parse_time(value) if has_offset else unknown
+
+        beat_at = _zoned(raw.get("last_heartbeat_at"))
+        stale = raw.get("staleness")
+        fresh = ("staleness" not in raw and ctx.get("source_status") == "available"
+                 and not _pulse_telemetry_degraded(raw))
+        agreed = fresh or (isinstance(stale, dict) and _zoned(stale.get("last_known_at")) == beat_at)
+        if agreed and _parse_time(binding.get("activated_at") or binding.get("created_at")) <= beat_at <= clock:
+            source_until = beat_at
+    if booked_at == unknown or booked_at > clock or max(booked_at, _parse_time(ctx.get("pnl_at"))) > source_until:
         return False
     # Cash keeps the time it was first seen, so it may be older than the book, never newer.
     if raw.get("ledger_cash_as_of") is not None:
