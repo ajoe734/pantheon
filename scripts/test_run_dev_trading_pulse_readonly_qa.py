@@ -1637,3 +1637,20 @@ def test_browser_witness_excludes_padded_account_claim(tmp_path, field):
     assert qinghe["pnl"] is None and qinghe["source_status"] == "stale"
     group, = src["pnl_groups"]
     assert group["value"] == pytest.approx(16072.833438, abs=1e-6)
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("case", ["currencies", "cash_and_capital", "future_last_event"])
+def test_browser_witness_keeps_book_with_agreeing_layer_claims(tmp_path, case, scalar):
+    from acceptance import test_trading_pulse_operator as formal
+
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    _, raw, obs = formal._qinghe(bindings, raws)
+    formal.AGREEING_LAYER_CLAIMS[case](raw, obs)
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == group["stale_runtime_count"] == 3

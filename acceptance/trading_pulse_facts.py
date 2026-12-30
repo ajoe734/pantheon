@@ -185,6 +185,12 @@ def _time(value):
         return None
 
 
+def _source_bound(*values):
+    """The latest of these source times that has happened; a future one raises no bound."""
+    now = datetime.now(timezone.utc)
+    return max((t for v in values if (t := _time(v)) is not None and t <= now), default=None)
+
+
 def _heartbeat_stale(raw):
     if not isinstance(raw, dict):
         return False
@@ -569,10 +575,6 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     since = raw.get("_fills_since_book")
     counts = [raw[k] for k in ("_counted_fill_through", "_counted_fill_total", "executed_trade_count",
                                "ledger_fill_count") if raw.get(k) is not None]
-    if raw.get("ledger_fill_count") is None and raw.get("total_trades") is not None:
-        if not _nonneg_int(raw["total_trades"]):
-            return None
-        counts.append(raw["total_trades"])
     if ahead is not None and (not isinstance(ahead, str) or not re.fullmatch(r"[0-9a-f]+", ahead)):
         return None
     if since is not None and (not isinstance(since, list) or not all(
@@ -583,8 +585,13 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
     if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
         return None
-    # The owner serves this counter as never below the fills its book holds.
-    if raw.get("executed_trade_count") not in (None, covered):
+    # The owner never serves a fill count below the fills its book holds; without
+    # ledger_fill_count, readers show total_trades.
+    served = [raw.get("executed_trade_count"), raw.get("ledger_fill_count")]
+    if raw.get("ledger_fill_count") is None:
+        metrics = raw.get("metrics")
+        served += [raw.get("total_trades"), metrics.get("total_trades") if isinstance(metrics, dict) else None]
+    if any(value is not None and (type(value) is not int or value != covered) for value in served):
         return None
     # The identity list may be absent or truncated, but cannot name more fills than the book.
     counted_ids = raw.get("_counted_fill_ids")
@@ -608,14 +615,11 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     if raw.get("last_event_at") is not None and last_event is None:
         return None
-    ref_times = [t for t in (collected, last_event) if t is not None]
-    if not ref_times and isinstance(raw.get("staleness"), dict) and raw["staleness"].get("last_known_at") is not None:
-        last_known = _time(raw["staleness"].get("last_known_at"))
-        if last_known is not None:
-            ref_times.append(last_known)
-    if not ref_times:
+    source_bound = _source_bound(raw.get("collected_at"), raw.get("last_event_at"))
+    if collected is None and last_event is None and isinstance(raw.get("staleness"), dict):
+        source_bound = _source_bound(raw["staleness"].get("last_known_at"))
+    if source_bound is None:
         return None
-    source_bound = max(ref_times)
     if booked_at > source_bound:
         return None
     filled_at = None
@@ -646,21 +650,19 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
            and (type(o.get("fill_count")) is not int or not 0 <= o["fill_count"] <= covered)
            for o in raw_observations):
         return None
-    for container, keys in (
-        (raw, ("currency", "ledger_currency", "pnl_currency")),
-        (raw.get("metrics"), ("currency", "pnl_currency")),
-        (raw.get("account_facts"), ("currency", "ledger_currency", "pnl_currency")),
-        (book, ("currency",)),
-        (account, ("currency", "base_currency")),
-        (facts, ("currency", "ledger_currency", "pnl_currency")),
-    ):
-        if not isinstance(container, dict):
-            continue
-        for key in keys:
-            val = container.get(key)
-            if val not in (None, "") and iso(val) != currency:
-                return None
     latest = [o for o in raw_observations if _time(o["as_of"]) == end]
+    # Every layer of this book; a currency or cash claim on any of them must agree.
+    layers = [record for record in (raw, raw.get("metrics"), raw.get("account_facts"), book, facts, *latest)
+              if isinstance(record, dict)]
+    if any(record[key] not in (None, "") and iso(record[key]) != currency
+           for record in (*layers, account or {})
+           for key in ("currency", "ledger_currency", "pnl_currency", "base_currency") if key in record):
+        return None
+    # Row currency reads no sample ledger_currency, so an earlier sample's claim is judged here.
+    if any(o.get("runtime_id") == runtime and o.get("binding_id") in obs_allowed
+           and o.get("ledger_currency") not in (None, "") and iso(o["ledger_currency"]) != currency
+           for o in raw_observations):
+        return None
 
     values = []
     for obs in latest:
@@ -696,10 +698,6 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 or capital is None or capital <= 0 or equity is None or pnl is None
                 or not math.isclose(equity, capital + pnl, rel_tol=0, abs_tol=1e-5)):
             return None
-        for key in ("currency", "pnl_currency"):
-            val = obs.get(key)
-            if val not in (None, "") and iso(val) != currency:
-                return None
         if not _claims_equal(obs, ("portfolio_value",), equity):
             return None
         if not _period_claims_agree(raw, start, end):
@@ -717,9 +715,6 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 actual_val = number(raw[key])
                 if actual_val is None or not math.isclose(actual_val, expected_val, rel_tol=0, abs_tol=tol):
                     return None
-        fills = raw.get("ledger_fill_count", raw.get("total_trades"))
-        if fills is not None and (number(fills) is None or number(fills) != covered):
-            return None
         values.append((start, capital, equity, pnl, method))
     if any(value != values[0] for value in values[1:]):
         return None
@@ -751,13 +746,14 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                          or any(not math.isclose(v, 0, abs_tol=1e-5) for v in (pnl, realized, costs)
                                 if v is not None)):
         return None
-    # Every supplied cash claim, on the summary or on any latest sample, is this flat book's cash.
+    # Every supplied cash claim, on any layer, is this flat book's cash and capital.
     if not all(_claims_equal(record, ("cash", "ledger_cash"), book_cash)
-               for record in (raw, raw.get("account_facts"), raw.get("metrics"), *latest)):
+               and _claims_equal(record, ("initial_cash",), capital) for record in layers):
         return None
-    if raw.get("ledger_cash") is not None or raw.get("ledger_cash_fill_count") is not None:
-        if type(raw.get("ledger_cash_fill_count")) is not int or raw.get("ledger_cash_fill_count") != covered:
-            return None
+    # Telemetry publishes cash and its fill count together, copied from this book.
+    cash, cash_fills = raw.get("ledger_cash"), raw.get("ledger_cash_fill_count")
+    if (cash, cash_fills) != (None, None) and (cash is None or type(cash_fills) is not int or cash_fills != covered):
+        return None
     return latest[0], capital, equity, pnl, currency
 
 
@@ -821,9 +817,10 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
         return raw
     if raw.get("last_event_at") is not None and last_event is None:
         return raw
-    ref_times = [t for t in (collected, last_event) if t is not None]
-    if ref_times and end > max(ref_times):
-        return raw
+    if collected is not None or last_event is not None:
+        source_bound = _source_bound(raw.get("collected_at"), raw.get("last_event_at"))
+        if source_bound is None or end > source_bound:
+            return raw
     values = []
     for obs in latest:
         capital, equity, pnl = number(obs.get("initial_cash")), number(obs.get("equity")), number(obs.get("pnl"))

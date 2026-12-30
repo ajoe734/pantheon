@@ -2567,6 +2567,26 @@ PAUSED_SOURCE_MUTATIONS = {
     "account_foreign_binding_id": lambda b, r, o: r["ledger_book"]["paper_account"].update(binding_id="foreign"),
     "raw_metrics_foreign_runtime": lambda b, r, o: r.setdefault("metrics", {}).update(runtime_id="foreign"),
     "last_fill_deployment_stage_live": lambda b, r, o: r["last_fill"].update(deployment_stage="live"),
+    "book_pnl_currency_usd": lambda b, r, o: r["ledger_book"].update(pnl_currency="USD"),
+    "book_ledger_currency_usd": lambda b, r, o: r["ledger_book"].update(ledger_currency="USD"),
+    "metrics_ledger_currency_usd": lambda b, r, o: r.setdefault("metrics", {}).update(ledger_currency="USD"),
+    "obs_ledger_currency_usd": lambda b, r, o: o.update(ledger_currency="USD"),
+    "earlier_obs_ledger_currency_usd": lambda b, r, o: _tie(
+        r, o, as_of="2026-12-07T23:34:59Z", ledger_currency="USD"),
+    "ledger_book_cash_one": lambda b, r, o: r["ledger_book"].update(cash=1),
+    "ledger_book_ledger_cash_one": lambda b, r, o: r["ledger_book"].update(ledger_cash=1),
+    "facts_ledger_cash_one": lambda b, r, o: r["ledger_book"]["account_facts"].update(ledger_cash=1),
+    "ledger_book_initial_cash_one": lambda b, r, o: r["ledger_book"].update(initial_cash=1),
+    "cash_fill_count_without_ledger_cash": lambda b, r, o: r.pop("ledger_cash"),
+    "ledger_cash_without_fill_count": lambda b, r, o: r.pop("ledger_cash_fill_count"),
+    "metrics_total_trades_contradicts_fallback": lambda b, r, o: (
+        r.pop("ledger_fill_count"), r.update(total_trades=o["fill_count"],
+                                             metrics={"total_trades": o["fill_count"] + 1})),
+    "book_2099_under_future_last_event": lambda b, r, o: (
+        r.update(last_event_at="2099-01-02T00:00:00Z"),
+        r["ledger_book"].update(event_time="2099-01-01T00:00:00Z")),
+    "obs_2099_under_future_last_event": lambda b, r, o: (
+        r.update(last_event_at="2099-01-02T00:00:00Z"), o.update(as_of="2099-01-01T00:00:00Z")),
 }
 # A conflicting binding claim is refused as unverifiable before any aggregate check.
 del PAUSED_SOURCE_MUTATIONS["conflicting_raw_runtime_binding_id"]
@@ -2603,7 +2623,10 @@ def test_formal_witness_rejects_three_member_response_over_mutated_source(mutati
     ("obs_equity_missing", False), ("obs_equity_moved_to_portfolio_value", True), ("obs_cash_one", True),
     ("tied_obs_cash_one", True), ("tied_obs_amount_conflict", True), ("book_cash_one", True),
     ("book_refusal", True), ("later_foreign_binding_obs", True),
-])
+] + [(name, True) for name in (
+    "book_pnl_currency_usd", "book_ledger_currency_usd", "metrics_ledger_currency_usd",
+    "obs_ledger_currency_usd", "ledger_book_cash_one", "ledger_book_ledger_cash_one", "facts_ledger_cash_one",
+    "cash_fill_count_without_ledger_cash")])
 def test_formal_witness_accepts_product_two_member_subtotal(mutation, scalar):
     people, bindings, raws = paused_three_row_world()
     if scalar:
@@ -2659,6 +2682,45 @@ def test_formal_witness_keeps_paper_environment_and_summary_after_binding_start(
     assert group["covered_runtime_count"] == 3
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert report["passed"], report
+
+
+# Qinghe claims on other layers that agree with its book, shared by both witnesses.
+AGREEING_LAYER_CLAIMS = {
+    "currencies": lambda r, o: [record.update(currency="TWD", ledger_currency="TWD", pnl_currency="TWD")
+                                for record in (r["ledger_book"], r.setdefault("metrics", {}), o)],
+    "cash_and_capital": lambda r, o: [
+        record.update(cash=o["equity"], ledger_cash=o["equity"], initial_cash=o["initial_cash"])
+        for record in (r["ledger_book"], r["ledger_book"]["account_facts"])],
+    # A future event raises no bound, and leaves a book dated before collection proven.
+    "future_last_event": lambda r, o: r.update(last_event_at="2099-01-02T00:00:00Z"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(AGREEING_LAYER_CLAIMS))
+def test_formal_witness_keeps_book_with_agreeing_layer_claims(case):
+    people, bindings, raws = paused_three_row_world()
+    _, raw, obs = _qinghe(bindings, raws)
+    AGREEING_LAYER_CLAIMS[case](raw, obs)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("patch", [
+    lambda r, o: (r.pop("ledger_cash"), r.pop("ledger_cash_fill_count")),
+    lambda r, o: (r.pop("ledger_fill_count"), r.update(total_trades=o["fill_count"],
+                                                      metrics={"total_trades": o["fill_count"]})),
+    lambda r, o: _tie(r, o, as_of="2026-12-07T23:34:59Z", ledger_currency="TWD"),
+])
+def test_paused_book_proof_keeps_absent_or_agreeing_claims(patch):
+    from acceptance.trading_pulse_facts import _proven_flat_paper_book
+
+    _, bindings, raws = paused_three_row_world()
+    binding, raw, obs = _qinghe(bindings, raws)
+    patch(raw, obs)
+    assert _proven_flat_paper_book(raw, raw["binding_id"], binding=binding) is not None
 
 
 def _claim_ranked(entry):
