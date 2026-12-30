@@ -2428,7 +2428,10 @@ def test_r59_a_lost_lifecycle_policy_is_not_complete(
 
 
 @pytest.mark.parametrize("start", ["upgrade", "no_source"])
-def test_r59_a_lost_binding_switch_heartbeat_is_not_complete(postgres, tmp_path, monkeypatch, start):
+@pytest.mark.parametrize("fault", ["unlisted", "other_kind", "other_binding"])
+def test_r59_a_lost_binding_switch_heartbeat_is_not_complete(
+    postgres, tmp_path, monkeypatch, start, fault,
+):
     """The new binding has no book yet, so only the switch wait still points at its policy heartbeat."""
     days = snap._trading_days_from(date(2026, 12, 8), 20)
     rt = "rt-r59"
@@ -2452,5 +2455,119 @@ def test_r59_a_lost_binding_switch_heartbeat_is_not_complete(postgres, tmp_path,
     snap._write_real_b9495a9d_summary(path, older)
     assert beats[0]["event_id"] in path.read_text()
     listed = [old, first, *rest]
-    _r54_refused_until_complete(
-        postgres, tmp_path, monkeypatch, path, start, listed, older, {beats[1]["event_id"]})
+    unlisted = {beats[1]["event_id"]}
+    if fault == "unlisted":
+        _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, older, unlisted)
+        return
+    altered = dict(copy.deepcopy(beats[0]), metadata={})
+    if fault == "other_kind":
+        altered["event_type"] = "risk_evaluation"
+    else:
+        altered.update(binding_id="rtb-paper-001", runtime_binding_id="rtb-paper-001")
+        altered["metadata"] = {"runtime_binding_id": "rtb-paper-001"}
+    # The database still holds every read; only the first heartbeat changed, and no inventory lists it.
+    start_list = [altered if e["event_id"] == altered["event_id"] else e for e in older]
+    if start == "no_source":
+        _boot_without_inventory(path, start_list)
+    source_db = postgres(start_list)
+    for _ in range(2):
+        served = _upgrade(path, start_list, source_db, listed, _through(start_list))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+    source_db = postgres(older)
+    inventory = [e for e in older if e["event_id"] not in unlisted]
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, inventory, _through(older))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(_fresh(tmp_path, older))
+
+
+# R60: a receipt that keeps an id alone still says which list wrote it.
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("source, listed_as, shared_metric", [
+    ("recent_id", "heartbeat", False),
+    ("counted_fill", "heartbeat", False),
+    ("recent_id", "drawdown_snapshot", False),
+    ("counted_fill", "drawdown_snapshot", False),
+    ("recent_id", "drawdown_snapshot", True),  # the same id also feeds another stored source
+    ("counted_fill", "drawdown_snapshot", True),
+    ("recent_id", "no_trace", False),
+])
+def test_r60_a_same_id_read_of_another_kind_proves_no_receipt(
+    postgres, tmp_path, monkeypatch, start, source, listed_as, shared_metric,
+):
+    older, listed, early, unlisted = _r59_case(source)
+    if shared_metric:
+        early["metrics"]["sharpe_ratio"] = 1
+    altered = copy.deepcopy(early)
+    if listed_as == "no_trace":
+        altered.pop("trace_id")
+    else:
+        altered.update(event_type=listed_as, metadata={},
+                       metrics={"sharpe_ratio": 1} if shared_metric else {})
+        if listed_as == "drawdown_snapshot":
+            altered["metrics"]["drawdown_pct"] = 0.01
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    start_list = [altered, *listed]
+    if start == "no_source":
+        _boot_without_inventory(path, start_list)
+    inventory = [e for e in start_list if e["event_id"] not in unlisted]
+    source_db = postgres(start_list)
+    for _ in range(2):
+        served = _upgrade(path, start_list, source_db, inventory, _through(start_list))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, _fresh(tmp_path, older), older, passes=False)
+    source_db = postgres(older)
+    inventory = [e for e in older if e["event_id"] not in unlisted]
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, inventory, _through(older))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(_fresh(tmp_path, older))
+
+
+@pytest.mark.parametrize("receipt, change, refused", [
+    ("recent_lifecycle", {}, False),
+    ("recent_lifecycle", {"binding_id": ""}, False),
+    ("recent_lifecycle", {"trace_id": "", "correlation_envelope": {"trace_id": "t"}}, False),
+    ("recent_lifecycle", {"trace_id": " "}, True),
+    ("recent_lifecycle", {"event_type": "heartbeat"}, True),
+    ("recent_lifecycle", {"binding_id": "c"}, True),
+    ("counted_fill", {}, False),
+    ("counted_fill", {"binding_id": "c"}, False),  # fills are carried across a rollover
+    ("counted_fill", {"event_type": "order_filled"}, True),
+    ("counted_fill", {"metadata": {"paper_account": {"runtime_id": "other"}}}, True),
+    ("switch_heartbeat", {"event_type": "heartbeat"}, False),
+    ("switch_heartbeat", {}, True),
+    ("switch_heartbeat", {"event_type": "heartbeat", "binding_id": "c"}, True),
+    ("switch_heartbeat", {"event_type": "heartbeat", "binding_id": ""}, True),
+])
+@pytest.mark.parametrize("held", [False, True])
+def test_r60_each_receipt_admits_only_what_its_list_was_written_from(receipt, change, refused, held):
+    if held and receipt == "switch_heartbeat":
+        pytest.skip("the switch wait is on the summary itself")
+    event = dict(event_id="e", event_type="paper_fill_simulated", trace_id="t", binding_id="b",
+                 created_at="2026-12-08T03:00:00Z", metadata={})
+    event.update(change)
+    holder = {"recent_lifecycle": {"recent_lifecycle_event_ids": ["e"]},
+              "counted_fill": {"_counted_fill_ids": ["e"]},
+              "switch_heartbeat": {}}[receipt]
+    switch = {"heartbeat_ids": ["e"] if receipt == "switch_heartbeat" else []}
+    stored = dict(binding_id="b", runtime_id="rt", tenant_id="t", capital_pool_id="p",
+                  deployment_stage="paper", _binding_switch=switch)
+    if held:
+        switch["held"] = {"binding_id": "b", **holder}
+    else:
+        stored.update(holder)
+    assert prs._named_event_unproven(stored, [event], []) is refused
+
+
+def test_r60_a_receipt_of_a_named_id_does_not_use_up_the_cap():
+    rows = [dict(event_id=str(n), as_of="2026-12-08T04:00:00Z", binding_id="b") for n in range(5000)]
+    named = prs._summary_named_events(
+        {"quarter_equity_observations": rows, "_counted_fill_ids": ["0", "1"]})
+    assert len(named) == 5002 and [None] * 4 not in named
+    over = prs._summary_named_events(
+        {"quarter_equity_observations": rows, "_counted_fill_ids": ["0", "new"]})
+    assert over[-1] == [None] * 4 and len(over) == 5001

@@ -1729,9 +1729,10 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
     """Every source event a stored summary names, as ``[id, time, kind, binding, source, facts]``.
 
     Its last one and last heartbeat (no ``source`` or ``facts``), each metric, the retirement, the
-    lifecycle identity (``facts`` is its policy), each counterfactual row and each quarter equity and
-    order observation, held or waiting for a book. A receipt that keeps the id alone (recent
-    lifecycle, counted fill, binding switch heartbeat) is ``source`` ``ref``. ``time`` is the one stored
+    lifecycle identity (``facts`` is its policy and trace), each counterfactual row and each quarter
+    equity and order observation, held or waiting for a book. A receipt that keeps the id alone has
+    its list as ``source`` (``_RECEIPTS``): the list still says what kind of event wrote it, even when
+    another source names the same id. ``time`` is the one stored
     for that source, which for a metric or observation is its as-of and not always the event's.
     ``facts`` fingerprints the value stored from it. A missing, or too long to keep, id, time or
     binding stays ``None``, which nothing can match.
@@ -1756,7 +1757,8 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
     switch = switch if isinstance(switch, Mapping) else {}
     held = switch.get("held")
     holders = (summary, held if isinstance(held, Mapping) else {})
-    refs: list[Any] = list(switch.get("heartbeat_ids") or ())
+    refs: list[tuple[Any, Any, str]] = [
+        (event_id, current, "switch_heartbeat") for event_id in switch.get("heartbeat_ids") or ()]
     for holder in holders:
         bound = current if holder is summary else _current_runtime_binding_id(holder)
         for id_key, at_key, kind in (
@@ -1781,7 +1783,8 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
         if isinstance(identity, Mapping) and identity.get("event_id"):
             meta = identity.get("metadata") if isinstance(identity.get("metadata"), Mapping) else {}
             add(identity["event_id"], identity.get("created_at"), identity.get("event_type"),
-                _event_binding_id(identity, meta), "lifecycle", _facts_digest(meta.get("risk_policy_facts")))
+                _event_binding_id(identity, meta), "lifecycle",
+                _facts_digest([meta.get("risk_policy_facts"), identity.get("trace_id")]))
         for row in holder.get("instrument_counterfactuals") or ():
             if isinstance(row, Mapping):
                 facts = {key: row.get(key) for key in runtime_summary._COUNTERFACTUAL_ROW_FIELDS}
@@ -1793,14 +1796,22 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
                 if isinstance(row, Mapping):
                     add(row.get("event_id"), row.get("as_of"), None, row.get("binding_id"),
                         source, _row_facts(row))
-        for key in ("recent_lifecycle_event_ids", "_counted_fill_ids"):
-            refs.extend(holder.get(key) or ())
-    # An entry above already requires its event, so a bare receipt of it adds nothing.
+        # The lifecycle list restarts with its binding; counted fills are carried across bindings.
+        refs.extend((event_id, bound, "recent_lifecycle")
+                    for event_id in holder.get("recent_lifecycle_event_ids") or ())
+        refs.extend((event_id, None, "counted_fill") for event_id in holder.get("_counted_fill_ids") or ())
+    # The cap is on what must be read: a receipt of an id named above adds a condition, not a read.
     covered = {entry[0] for entry in named}
-    for event_id in refs:
-        if event_id and _bounded_ladder_text(event_id, _MAX_NAMED_EVENT_ID_BYTES) not in covered:
-            add(event_id, None, None, None, "ref", None)
-    if len(named) > _MAX_NAMED_EVENTS:
+    total = len(named)
+    for event_id, bound, receipt in refs:
+        if not event_id:
+            continue
+        name = _bounded_ladder_text(event_id, _MAX_NAMED_EVENT_ID_BYTES)
+        if name not in covered:
+            covered.add(name)
+            total += 1
+        add(event_id, None, None, bound, receipt, None)
+    if total > _MAX_NAMED_EVENTS:
         return [*named[:_MAX_NAMED_EVENTS], [None, None, None, None]]
     return named
 
@@ -1813,7 +1824,8 @@ def _source_facts(ev: Mapping[str, Any], source: str) -> list[tuple[Any, Any]]:
     metrics = ev.get("metrics") if isinstance(ev.get("metrics"), Mapping) else {}
     created, kind = ev.get("created_at"), ev.get("event_type")
     if source == "lifecycle":
-        return [(created, _facts_digest(meta.get("risk_policy_facts")))]
+        trace_id = _lifecycle_trace_id(ev)
+        return [(created, _facts_digest([meta.get("risk_policy_facts"), trace_id]))] if trace_id else []
     if source == "counterfactual":
         if kind != runtime_summary.PERSONA_INSTRUMENT_COUNTERFACTUAL_EVENT_TYPE:
             return []
@@ -1859,6 +1871,35 @@ def _source_matches(ev: Mapping[str, Any], source: str, at: Any, stored: Any) ->
     return False
 
 
+_RECEIPTS = ("recent_lifecycle", "counted_fill", "switch_heartbeat")
+
+
+def _lifecycle_trace_id(ev: Mapping[str, Any]) -> str:
+    """The trace id that makes ``ev`` a lifecycle identity, or ``""`` when it is not one."""
+    from services.telemetry import runtime_summary  # it imports this module
+
+    if ev.get("event_type") not in runtime_summary._LIFECYCLE_IDENTITY_EVENT_TYPES:
+        return ""
+    return runtime_summary._event_trace_identity(ev)[0]
+
+
+def _receipt_written_by(stored: Mapping[str, Any], ev: Mapping[str, Any], receipt: str, binding: Any) -> bool:
+    """Whether the projection could have put ``ev`` on the ``receipt`` list of ``stored``."""
+    from services.telemetry import runtime_summary  # it imports this module
+
+    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+    bound = _event_binding_id(ev, meta)
+    if receipt == "switch_heartbeat":
+        return ev.get("event_type") == "heartbeat" and bound != "" and bound == binding
+    if receipt == "recent_lifecycle":
+        # A read folded before the summary had a binding names none.
+        return bool(_lifecycle_trace_id(ev)) and (not bound or not binding or bound == binding)
+    account = meta.get("paper_account")
+    identity = {key: stored.get(key) for key in ("deployment_stage", "tenant_id", "runtime_id", "capital_pool_id")}
+    return ev.get("event_type") == "paper_fill_simulated" and (
+        account is None or not runtime_summary._fill_paper_account_mismatch(identity, account))
+
+
 def _required_events(stored: Mapping[str, Any]) -> list[Sequence[Any]]:
     """Every event the history must hold: those named now and those the older writer named."""
     return [*(stored.get(NAMED_EVENTS_KEY) or []), *_summary_named_events(stored)]
@@ -1891,8 +1932,11 @@ def _named_event_unproven(
         if event_id not in found:
             return True
         seen_at, seen_kind, seen_binding, ev = found[event_id]
-        if source and source[0] == "ref":
-            continue  # only the id was kept, so only the event itself can be required
+        if source and source[0] in _RECEIPTS:
+            # Only the id and the list were kept, so only what that list admits can be required.
+            if not _receipt_written_by(stored, ev, source[0], binding):
+                return True
+            continue
         # An unreadable as-of is stored as the event gave it, so it matches only itself.
         if at is None:
             return True

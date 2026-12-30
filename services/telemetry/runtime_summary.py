@@ -13,7 +13,7 @@ import uuid
 import weakref
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from services.execution.lean_runtime.performance_telemetry import (
     is_portfolio_mark_fresh,
@@ -1251,6 +1251,25 @@ def _flush_open_summary_stores() -> None:
 atexit.register(_flush_open_summary_stores)
 
 
+def _event_trace_identity(event: Mapping[str, Any]) -> tuple[str, Optional[dict[str, Any]]]:
+    """The trace id the projection gives ``event`` and the correlation envelope it keeps."""
+    raw_trace_id = event.get("trace_id")
+    trace_id = raw_trace_id.strip() if isinstance(raw_trace_id, str) else ""
+    correlation_envelope = _json_safe_object(event.get("correlation_envelope"))
+    if correlation_envelope is not None:
+        raw_envelope_trace_id = correlation_envelope.get("trace_id")
+        envelope_trace_id = (
+            raw_envelope_trace_id.strip()
+            if isinstance(raw_envelope_trace_id, str)
+            else ""
+        )
+        if trace_id and envelope_trace_id and envelope_trace_id != trace_id:
+            correlation_envelope = None
+        elif not trace_id:
+            trace_id = envelope_trace_id
+    return trace_id, correlation_envelope
+
+
 def _append_recent_lifecycle_event_id(
     values: Any,
     event_id: Any,
@@ -1592,20 +1611,7 @@ class RuntimeSummaryProjectionStore:
         metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
         metrics = event.get("metrics") if isinstance(event.get("metrics"), dict) else {}
         binding_id = str(event.get("binding_id") or event.get("runtime_binding_id") or "").strip()
-        raw_trace_id = event.get("trace_id")
-        trace_id = raw_trace_id.strip() if isinstance(raw_trace_id, str) else ""
-        correlation_envelope = _json_safe_object(event.get("correlation_envelope"))
-        if correlation_envelope is not None:
-            raw_envelope_trace_id = correlation_envelope.get("trace_id")
-            envelope_trace_id = (
-                raw_envelope_trace_id.strip()
-                if isinstance(raw_envelope_trace_id, str)
-                else ""
-            )
-            if trace_id and envelope_trace_id and envelope_trace_id != trace_id:
-                correlation_envelope = None
-            elif not trace_id:
-                trace_id = envelope_trace_id
+        trace_id, correlation_envelope = _event_trace_identity(event)
         (
             binding_effective_text,
             binding_effective_at,
