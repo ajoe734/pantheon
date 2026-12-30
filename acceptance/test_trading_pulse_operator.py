@@ -1609,6 +1609,7 @@ def paused_flat_paper_raw(rid, bid, pred, symbol, pnl, realized, costs, start, e
         )
     if stale:
         raw["staleness"] = copy.deepcopy(_PAUSED_STALE_BLOCK)
+        raw["last_heartbeat_at"] = _PAUSED_STALE_BLOCK["last_known_at"]
         raw["health_summary"] = {"telemetry": "degraded"}
     return raw
 
@@ -3508,6 +3509,7 @@ def test_formal_witness_bounds_valuation_time_by_the_report_carrying_it(
 
 # Which time Qinghe's report is attributed to, against the binding start:
 # (collected_at, last_event_at, last_known_at, _binding_latest_event_at, start, members).
+# last_heartbeat_at is last_known_at, as the owner writes it, unless _ATTRIBUTION_BEATS says.
 _KNOWN, _LATER, _AFTER = "05:57:13", "06:00:00", "06:01:00"
 _ATTRIBUTION_TIMES = {
     # Only the heartbeat's last_known_at is left.
@@ -3528,6 +3530,17 @@ _ATTRIBUTION_TIMES = {
     "late_heartbeat_after_start": (_AFTER, _AFTER, _KNOWN, "06:05:00", _LATER, 3),
     "late_heartbeat_before_start": (_KNOWN, _KNOWN, _KNOWN, "06:05:00", _LATER, 2),
 }
+# The heartbeat and the staleness time derived from it disagree, or one is missing.
+_ATTRIBUTION_BEATS = {
+    "beat_missing": None, "beat_later": "05:58:00", "beat_earlier": "05:56:00",
+    "beat_before_binding": "2026-12-06T00:00:00Z", "beat_future": "2099-01-01T00:00:00Z",
+    "beat_unreadable": "bad", "beat_only": _KNOWN,
+}
+_ATTRIBUTION_TIMES.update({case: (None, None, _KNOWN, None, _KNOWN, 2) for case in _ATTRIBUTION_BEATS})
+_ATTRIBUTION_TIMES["beat_only"] = (None, None, None, None, _KNOWN, 2)
+# A primary time needs no heartbeat.
+_ATTRIBUTION_TIMES["collected_without_beat"] = (_AFTER, None, _KNOWN, None, _LATER, 3)
+_ATTRIBUTION_BEATS["collected_without_beat"] = None
 
 
 def attribute_qinghe_report(bindings, raws, case, field, scalar):
@@ -3543,7 +3556,8 @@ def attribute_qinghe_report(bindings, raws, case, field, scalar):
     binding[field] = at(start)
     for record, key, value in ((raw, "collected_at", collected), (raw, "last_event_at", last_event),
                                (raw, "_binding_latest_event_at", latest),
-                               (raw["staleness"], "last_known_at", known)):
+                               (raw["staleness"], "last_known_at", known),
+                               (raw, "last_heartbeat_at", _ATTRIBUTION_BEATS.get(case, known))):
         record.pop(key, None)
         if value is not None:
             record[key] = at(value)

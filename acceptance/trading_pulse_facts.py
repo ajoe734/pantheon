@@ -200,14 +200,18 @@ def _source_bound(value):
 def _report_value(raw):
     """The time this report is attributed to, as supplied.
 
-    collected_at, else last_event_at, else the heartbeat's last_known_at. The
-    owner's event watermark is not one: it can raise a valuation bound but does
-    not say when this report was made.
+    collected_at, else last_event_at, else the heartbeat. The owner writes
+    staleness.last_known_at from last_heartbeat_at and a rebind clears that
+    heartbeat, so without both, equal, there is no report time. The owner's
+    event watermark is not one: it can raise a valuation bound but does not say
+    when this report was made.
     """
+    primary = next((raw[key] for key in ("collected_at", "last_event_at") if raw.get(key) is not None), None)
+    if primary is not None:
+        return primary
     stale = raw.get("staleness")
-    values = (raw.get("collected_at"), raw.get("last_event_at"),
-              stale.get("last_known_at") if isinstance(stale, dict) else None)
-    return next((value for value in values if value is not None), None)
+    known = stale.get("last_known_at") if isinstance(stale, dict) else None
+    return known if known == raw.get("last_heartbeat_at") else None
 
 
 def _valuation_bound(raw):
