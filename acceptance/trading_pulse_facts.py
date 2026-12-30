@@ -48,67 +48,77 @@ def ledger_currency(raw, binding_id):
     exactly where #7872 keeps pnl_currency null. raw_claim_conflicts is True
     when raw pnl_currency is present but the ledger facts disagree with it.
     """
-    def first(*values):
-        return next((v for v in values if v), None)
+    def codes(record, *keys):
+        if not isinstance(record, dict):
+            return []
+        return [c for k in keys if (c := iso(record.get(k)))]
     allowed = _authorized_lineage(raw, binding_id)
     def own(record):
         bid = str(record.get("binding_id") or "").strip()
         return not (binding_id and bid and bid not in allowed)
     metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
     account = raw.get("account_facts") if isinstance(raw.get("account_facts"), dict) else {}
-    claim = iso(first(raw.get("pnl_currency"), metrics.get("pnl_currency")))
-    declared = iso(first(raw.get("currency"), raw.get("ledger_currency"), account.get("currency")))
+    claims = {c for c in (iso(raw.get("pnl_currency")), iso(metrics.get("pnl_currency"))) if c}
+    declared = {c for c in (
+        iso(raw.get("currency")),
+        iso(raw.get("ledger_currency")),
+        iso(account.get("currency")),
+        iso(account.get("ledger_currency")),
+        iso(account.get("pnl_currency")),
+    ) if c}
     facts, by_symbol, mixed, unlabelled_position = set(), {}, False, False
     for symbol, value in (raw.get("_currency_by_symbol") or {}).items():
         if iso(value):
             facts.add(iso(value))
             by_symbol[str(symbol).strip()] = iso(value)
     for symbol, mark in (raw.get("_marks_by_symbol") or {}).items():
-        if isinstance(mark, dict) and own(mark) and iso(first(mark.get("quote_currency"), mark.get("currency"))):
-            facts.add(iso(first(mark.get("quote_currency"), mark.get("currency"))))
-            by_symbol.setdefault(str(symbol).strip(), iso(first(mark.get("quote_currency"), mark.get("currency"))))
+        if isinstance(mark, dict) and own(mark):
+            mark_codes = codes(mark, "quote_currency", "currency")
+            if mark_codes:
+                facts.update(mark_codes)
+                by_symbol.setdefault(str(symbol).strip(), mark_codes[0])
     for position in raw.get("positions") or []:
         if not isinstance(position, dict):
             continue
         quantity = number(position.get("quantity"))
-        code = iso(first(position.get("currency"), position.get("pnl_currency"), position.get("quote_currency"))) or by_symbol.get(
-            str(first(position.get("instrument_id"), position.get("symbol")) or "").strip()) or by_symbol.get(str(position.get("symbol") or "").strip())
-        if code:
-            facts.add(code)
-        elif quantity is None or abs(quantity) > 1e-12:
-            unlabelled_position = True
+        pos_codes = codes(position, "currency", "pnl_currency", "quote_currency")
+        if pos_codes:
+            facts.update(pos_codes)
+        else:
+            mapped = by_symbol.get(
+                str(position.get("instrument_id") or position.get("symbol") or "").strip()
+            ) or by_symbol.get(str(position.get("symbol") or "").strip())
+            if mapped:
+                facts.add(mapped)
+            elif quantity is None or abs(quantity) > 1e-12:
+                unlabelled_position = True
     for group in (raw.get("positions_by_underlying") or {}).values():
         for instrument in (group.get("instruments") or []) if isinstance(group, dict) else []:
-            if isinstance(instrument, dict) and iso(first(instrument.get("currency"), instrument.get("quote_currency"))):
-                facts.add(iso(first(instrument.get("currency"), instrument.get("quote_currency"))))
+            facts.update(codes(instrument, "currency", "quote_currency"))
     for key in ("ledgers", "constituent_ledgers", "member_virtual_books"):
         for ledger in raw.get(key) or []:
             if not isinstance(ledger, dict):
                 continue
             mixed = mixed or str(ledger.get("pnl_currency_status") or "").strip().lower() == "mixed"
-            if iso(first(ledger.get("pnl_currency"), ledger.get("currency"), ledger.get("quote_currency"))):
-                facts.add(iso(first(ledger.get("pnl_currency"), ledger.get("currency"), ledger.get("quote_currency"))))
+            facts.update(codes(ledger, "pnl_currency", "currency", "quote_currency"))
     refs = list(raw.get("mark_refs") or [])
     for observation in raw.get("quarter_equity_observations") or []:
         if not isinstance(observation, dict) or observation.get("status") != "known" or not own(observation):
             continue
         if raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != raw.get("pnl_at"):
             continue
-        if iso(first(observation.get("currency"), observation.get("pnl_currency"))):
-            facts.add(iso(first(observation.get("currency"), observation.get("pnl_currency"))))
+        facts.update(codes(observation, "currency", "pnl_currency"))
         refs += observation.get("mark_refs") or []
     for ref in refs:
-        if isinstance(ref, dict) and iso(first(ref.get("quote_currency"), ref.get("currency"))):
-            facts.add(iso(first(ref.get("quote_currency"), ref.get("currency"))))
+        facts.update(codes(ref, "quote_currency", "currency"))
     if isinstance(raw.get("last_fill"), dict) and iso(raw["last_fill"].get("currency")):
         facts.add(iso(raw["last_fill"].get("currency")))
-    if declared:
-        facts.add(declared)
-    conflict = bool(claim and (mixed or facts - {claim}))
-    every = facts | ({claim} if claim else set())
+    facts.update(declared)
+    conflict = bool(claims and (mixed or len(claims) > 1 or facts - claims))
+    every = facts | claims
     if mixed or len(every) != 1 or str(raw.get("pnl_currency_status") or "").strip().lower() == "mixed":
         return None, conflict
-    if unlabelled_position and not (claim or declared):
+    if unlabelled_position and not (claims or declared):
         return None, conflict
     return next(iter(every)), conflict
 
@@ -185,12 +195,30 @@ def _telemetry_degraded(raw):
     return isinstance(raw, dict) and (raw.get("health_summary") or {}).get("telemetry") == "degraded"
 
 
-def _binding_stage(binding):
+_STAGE_ALIASES = {"paper_running": "paper", "canary_running": "canary", "live_running": "live"}
+
+
+def _stage_claims(record):
+    if not isinstance(record, dict):
+        return set()
+    claims = set()
     for key in ("deployment_stage", "deployment_mode", "deploymentStage"):
-        val = str(binding.get(key) or "").strip().lower()
-        if val and val not in {"none", "unknown"}:
-            return {"paper_running": "paper", "canary_running": "canary", "live_running": "live"}.get(val, val)
-    return ""
+        val = record.get(key)
+        if val in (None, ""):
+            continue
+        if not isinstance(val, str) or not val.strip():
+            return None
+        normalized = val.strip().lower()
+        claims.add(_STAGE_ALIASES.get(normalized, normalized))
+    return claims
+
+
+def _binding_stage(binding):
+    claims = _stage_claims(binding)
+    if claims is None or len(claims) != 1:
+        return ""
+    stage = next(iter(claims))
+    return "" if stage in {"none", "unknown"} else stage
 
 
 def _binding_id(binding):
@@ -325,23 +353,45 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 or _binding_tenant_claims(binding) != {tenant.strip()}
                 or (binding.get("runtime_id") is not None and str(binding["runtime_id"]) != runtime)):
             return None
+    raw_stages = _stage_claims(raw)
+    if raw_stages is None or (raw_stages and raw_stages != {"paper"}):
+        return None
     if raw.get("positions_source") != "ledger_book":
         return None
     book = raw.get("ledger_book")
     if not isinstance(book, dict) or book.get("refusal") is not None:
         return None
+    if book.get("tenant_id") not in (None, "") and str(book.get("tenant_id")).strip() != tenant.strip():
+        return None
+    if book.get("runtime_id") not in (None, "") and str(book.get("runtime_id")).strip() != runtime.strip():
+        return None
     account = book.get("paper_account")
     if account is not None:
         if (not isinstance(account, dict) or account.get("deployment_mode") != "paper"
+                or _stage_claims(account) != {"paper"}
                 or account.get("runtime_id") not in (None, runtime)
                 or account.get("tenant_id") not in (None, tenant)):
             return None
-        if (isinstance(binding, dict) and binding.get("capital_pool_id")
-                and account.get("capital_pool_id")
-                and str(account["capital_pool_id"]) != str(binding["capital_pool_id"])):
-            return None
     facts = book.get("account_facts")
     if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
+        return None
+    if facts.get("tenant_id") not in (None, "") and str(facts.get("tenant_id")).strip() != tenant.strip():
+        return None
+    if facts.get("runtime_id") not in (None, "") and str(facts.get("runtime_id")).strip() != runtime.strip():
+        return None
+    account_ids = set()
+    binding_meta = binding.get("metadata") if isinstance(binding, dict) and isinstance(binding.get("metadata"), dict) else None
+    for container in (binding, binding_meta, raw, book, account, facts):
+        if not isinstance(container, dict):
+            continue
+        for key in ("capital_pool_id", "paper_account_id"):
+            val = container.get(key)
+            if val in (None, ""):
+                continue
+            if not isinstance(val, str) or not val.strip():
+                return None
+            account_ids.add(val.strip())
+    if len(account_ids) > 1:
         return None
     if "revision" in book or "ledger_revision" in facts:
         rev, lrev = book.get("revision"), facts.get("ledger_revision")
@@ -401,7 +451,14 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     if raw.get("last_event_at") is not None and last_event is None:
         return None
     ref_times = [t for t in (collected, last_event) if t is not None]
-    if ref_times and booked_at > max(ref_times):
+    if not ref_times and isinstance(raw.get("staleness"), dict) and raw["staleness"].get("last_known_at") is not None:
+        last_known = _time(raw["staleness"].get("last_known_at"))
+        if last_known is not None:
+            ref_times.append(last_known)
+    if not ref_times:
+        return None
+    source_bound = max(ref_times)
+    if booked_at > source_bound:
         return None
     filled_at = None
     if raw.get("last_fill") is not None:
@@ -417,17 +474,43 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     if any(not isinstance(o, dict) or _time(o.get("as_of")) is None for o in raw_observations):
         return None
     end = max(_time(o["as_of"]) for o in raw_observations)
-    if collected is not None and end > collected:
+    if end > source_bound:
         return None
     if filled_at is not None and filled_at > end:
         return None
-    latest = [o for o in raw_observations if _time(o["as_of"]) == end]
     currency, conflict = ledger_currency(raw, binding_id)
     if currency is None or conflict:
         return None
+    for container, keys in (
+        (raw, ("currency", "ledger_currency", "pnl_currency")),
+        (raw.get("metrics"), ("currency", "pnl_currency")),
+        (raw.get("account_facts"), ("currency", "ledger_currency", "pnl_currency")),
+        (book, ("currency",)),
+        (account, ("currency", "base_currency")),
+        (facts, ("currency", "ledger_currency", "pnl_currency")),
+    ):
+        if not isinstance(container, dict):
+            continue
+        for key in keys:
+            val = container.get(key)
+            if val not in (None, "") and iso(val) != currency:
+                return None
+    latest = [o for o in raw_observations if _time(o["as_of"]) == end]
 
     values = []
     for obs in latest:
+        obs_stages = _stage_claims(obs)
+        if obs_stages is None or (obs_stages and obs_stages != {"paper"}):
+            return None
+        for key in ("capital_pool_id", "paper_account_id"):
+            val = obs.get(key)
+            if val in (None, ""):
+                continue
+            if not isinstance(val, str) or not val.strip():
+                return None
+            account_ids.add(val.strip())
+        if len(account_ids) > 1:
+            return None
         capital = number(obs.get("initial_cash"))
         equity = number(obs.get("equity") if obs.get("equity") is not None else obs.get("portfolio_value"))
         pnl = number(obs.get("pnl"))
@@ -443,9 +526,10 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 or capital is None or capital <= 0 or equity is None or pnl is None
                 or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
             return None
-        claim = obs.get("currency") or obs.get("pnl_currency")
-        if claim is not None and iso(claim) != currency:
-            return None
+        for key in ("currency", "pnl_currency"):
+            val = obs.get(key)
+            if val not in (None, "") and iso(val) != currency:
+                return None
         if any(raw.get(k) is not None and _time(raw[k]) != t
                for k, t in (("pnl_at", end), ("pnl_period_start_at", start))):
             return None
@@ -484,8 +568,8 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
             actual = number(raw[key])
             if actual is None or not math.isclose(actual, book_cash, rel_tol=1e-9, abs_tol=1e-5):
                 return None
-    if raw.get("ledger_cash") is not None and raw.get("ledger_cash_fill_count") is not None:
-        if type(raw["ledger_cash_fill_count"]) is not int or raw["ledger_cash_fill_count"] < covered:
+    if raw.get("ledger_cash") is not None or raw.get("ledger_cash_fill_count") is not None:
+        if type(raw.get("ledger_cash_fill_count")) is not int or raw.get("ledger_cash_fill_count") != covered:
             return None
     return latest[0], capital, equity, pnl, currency
 
@@ -536,7 +620,13 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
     if currency is None or conflict:
         return raw
     collected = _time(raw.get("collected_at"))
-    if raw.get("collected_at") is not None and (collected is None or end > collected):
+    last_event = _time(raw.get("last_event_at"))
+    if raw.get("collected_at") is not None and collected is None:
+        return raw
+    if raw.get("last_event_at") is not None and last_event is None:
+        return raw
+    ref_times = [t for t in (collected, last_event) if t is not None]
+    if ref_times and end > max(ref_times):
         return raw
     values = []
     for obs in latest:
@@ -551,8 +641,7 @@ def ledger_pnl_facts(raw, binding_id, *, binding=None):
                 or capital is None or capital <= 0 or equity is None or pnl is None
                 or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
             return raw
-        claim = obs.get("currency") or obs.get("pnl_currency")
-        if claim is not None and iso(claim) != currency:
+        if any(obs.get(k) not in (None, "") and iso(obs.get(k)) != currency for k in ("currency", "pnl_currency")):
             return raw
         if any(raw.get(k) is not None and _time(raw[k]) != t
                for k, t in (("pnl_at", end), ("pnl_period_start_at", start))):
@@ -631,8 +720,10 @@ def capital_return(raw, stage, binding_id, *, binding=None, degraded_is_stale=Fa
         if (obs.get("status") != "known" or obs.get("binding_id") != binding_id
                 or obs.get("runtime_id", raw.get("runtime_id")) != raw.get("runtime_id")
                 or obs.get("as_of") != scope[3] or obs.get("period_start_at") != scope[2]
-                or obs.get("valuation_method") != scope[4]
-                or iso(obs.get("currency") or obs.get("pnl_currency")) != scope[1]):
+                or obs.get("valuation_method") != scope[4]):
+            continue
+        obs_currencies = [iso(obs.get(k)) for k in ("currency", "pnl_currency") if obs.get(k) not in (None, "")]
+        if not obs_currencies or any(code != scope[1] for code in obs_currencies):
             continue
         capital, equity, observed_pnl = number(obs.get("initial_cash")), number(obs.get("equity")), number(obs.get("pnl"))
         if (capital is not None and capital > 0 and equity is not None and observed_pnl is not None
@@ -689,7 +780,7 @@ def _flat_book(raw, binding_id):
     return equity is not None and cash is not None and abs(equity - cash) < 1e-6
 
 
-def carried_stale_scope(fact):
+def carried_stale_book(fact):
     binding = fact.get("binding")
     raw = fact["raw"]
     bid = fact["binding_id"]
@@ -700,8 +791,26 @@ def carried_stale_scope(fact):
     proven = _proven_flat_paper_book(raw, bid, binding=binding)
     if proven is None:
         return None
-    obs, _, _, _, currency = proven
-    return "paper", currency, obs["period_start_at"], obs["as_of"], _LEDGER_DEFINITION
+    obs, capital, equity, pnl, currency = proven
+    return {
+        "stage": "paper",
+        "currency": currency,
+        "period_start_at": obs["period_start_at"],
+        "as_of": obs["as_of"],
+        "pnl_definition": _LEDGER_DEFINITION,
+        "initial_cash": capital,
+        "equity": equity,
+        "cash": equity,
+        "pnl": round(pnl, 6) + 0.0,
+        "fill_count": obs["fill_count"],
+    }
+
+
+def carried_stale_scope(fact):
+    book = carried_stale_book(fact)
+    if book is None:
+        return None
+    return book["stage"], book["currency"], book["period_start_at"], book["as_of"], book["pnl_definition"]
 
 
 _carried_stale_scope = carried_stale_scope

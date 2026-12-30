@@ -1829,6 +1829,15 @@ def test_paused_flat_paper_known_zero_preserved_top_level_and_reconciled():
     "tied_foreign_binding_obs",
     "later_foreign_runtime_obs",
     "last_fill_after_valuation_before_book",
+    "raw_deployment_stage_live",
+    "binding_deployment_mode_live",
+    "raw_capital_pool_mismatch",
+    "ledger_cash_fill_count_higher",
+    "ledger_cash_fill_count_missing",
+    "raw_currency_vs_ledger_currency",
+    "obs_currency_vs_pnl_currency",
+    "obs_as_of_2099_without_collected_at",
+    "no_independent_source_time",
 ])
 def test_paused_flat_paper_fail_closed_mutations(mutation):
     pid, _, rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
@@ -1949,6 +1958,29 @@ def test_paused_flat_paper_fail_closed_mutations(mutation):
             **obs, "runtime_id": "rt-foreign", "as_of": "2026-12-08T00:00:00Z"})
     elif mutation == "last_fill_after_valuation_before_book":
         raw["last_fill"]["at"] = "2026-12-07T23:36:00Z"
+    elif mutation == "raw_deployment_stage_live":
+        raw["deployment_stage"] = "live"
+    elif mutation == "binding_deployment_mode_live":
+        binding["deployment_mode"] = "live"
+    elif mutation == "raw_capital_pool_mismatch":
+        raw["capital_pool_id"] = "pool-other"
+    elif mutation == "ledger_cash_fill_count_higher":
+        raw["ledger_cash_fill_count"] = fills + 1
+    elif mutation == "ledger_cash_fill_count_missing":
+        raw.pop("ledger_cash_fill_count")
+    elif mutation == "raw_currency_vs_ledger_currency":
+        raw["currency"] = "TWD"
+        raw["ledger_currency"] = "USD"
+    elif mutation == "obs_currency_vs_pnl_currency":
+        obs["currency"] = "TWD"
+        obs["pnl_currency"] = "USD"
+    elif mutation == "obs_as_of_2099_without_collected_at":
+        raw.pop("collected_at")
+        obs["as_of"] = "2099-01-01T00:00:00Z"
+    elif mutation == "no_independent_source_time":
+        raw.pop("collected_at")
+        raw.pop("last_event_at")
+        raw["staleness"].pop("last_known_at")
 
     out = ledger_pnl_facts(raw, bid, binding=binding)
     assert out.get("pnl") is None
@@ -2215,3 +2247,150 @@ def test_probe_accepts_exact_member_runtime_ids_and_rejects_spurious_carry_basis
     )
     report_f = probe.check(fetcher(fresh), "tenant-a")
     assert not report_f["passed"] and "carried_row_membership_mismatch" in report_f["failed"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "raw_deployment_stage_live",
+    "binding_deployment_mode_live",
+    "raw_capital_pool_mismatch",
+    "ledger_cash_fill_count_higher",
+    "ledger_cash_fill_count_missing",
+    "raw_currency_vs_ledger_currency",
+    "obs_currency_vs_pnl_currency",
+    "obs_as_of_2099_without_collected_at",
+    "no_independent_source_time",
+])
+def test_paused_three_row_world_rejects_contradictory_claims_and_unbounded_future_time(mutation):
+    people, bindings, raws = paused_three_row_world()
+    baseline_world = _build_bff_pulse_world(people, bindings, copy.deepcopy(raws))
+    q_rid = _PAUSED_ROOT_ROWS[1][2]
+    q_bid = _PAUSED_ROOT_ROWS[1][3]
+    q_raw = raws[q_rid]
+    q_obs = q_raw["quarter_equity_observations"][0]
+
+    if mutation == "raw_deployment_stage_live":
+        q_raw["deployment_stage"] = "live"
+    elif mutation == "binding_deployment_mode_live":
+        bindings[1]["deployment_mode"] = "live"
+    elif mutation == "raw_capital_pool_mismatch":
+        q_raw["capital_pool_id"] = "pool-other"
+    elif mutation == "ledger_cash_fill_count_higher":
+        q_raw["ledger_cash_fill_count"] = 9
+    elif mutation == "ledger_cash_fill_count_missing":
+        q_raw.pop("ledger_cash_fill_count")
+    elif mutation == "raw_currency_vs_ledger_currency":
+        q_raw["currency"] = "TWD"
+        q_raw["ledger_currency"] = "USD"
+    elif mutation == "obs_currency_vs_pnl_currency":
+        q_obs["currency"] = "TWD"
+        q_obs["pnl_currency"] = "USD"
+    elif mutation == "obs_as_of_2099_without_collected_at":
+        q_raw.pop("collected_at")
+        q_obs["as_of"] = "2099-01-01T00:00:00Z"
+    elif mutation == "no_independent_source_time":
+        q_raw.pop("collected_at")
+        q_raw.pop("last_event_at")
+        q_raw["staleness"].pop("last_known_at")
+
+    assert ledger_pnl_facts(q_raw, q_bid, binding=bindings[1]).get("pnl") is None
+    facts = [
+        {"persona_id": b["persona_id"], "runtime_id": b["runtime_id"],
+         "stage": b.get("deployment_stage") or b.get("deployment_mode"),
+         "binding_id": b["binding_id"], "binding": b,
+         "raw": ledger_pnl_facts(raws[b["runtime_id"]], b["binding_id"], binding=b)}
+        for b in bindings
+    ]
+    group, = pnl_groups(facts, include_members=True, include_runtime_counts=True)
+    assert group["stale_runtime_count"] == 2
+    assert group["covered_runtime_count"] == group["covered_persona_count"] == 2
+    assert group["eligible_runtime_count"] == group["eligible_persona_count"] == 3
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    assert group["value"] == pytest.approx(16072.833438, abs=1e-6)
+
+    stale_pulse_world = copy.deepcopy(baseline_world)
+    stale_pulse_world["raw"] = raws
+    if mutation == "binding_deployment_mode_live":
+        # Probe filters bindings by deployment_stage/mode before reading telemetry.
+        stale_pulse_world["bindings"] = bindings
+    if mutation == "obs_as_of_2099_without_collected_at":
+        q_row = next(r for r in stale_pulse_world["pulse"]["runtime_rows"] if r["runtime_id"] == q_rid)
+        q_row["as_of"] = "2099-01-01T00:00:00Z"
+        q_row["performance_context"]["pnl_at"] = "2099-01-01T00:00:00Z"
+        q_row["performance_context"]["as_of"] = "2099-01-01T00:00:00Z"
+        stale_pulse_world["pulse"]["summary"]["pnl_groups"][0]["period_end_at"] = "2099-01-01T00:00:00Z"
+        stale_pulse_world["pulse"]["summary"]["pnl_groups"][0]["as_of"] = "2099-01-01T00:00:00Z"
+
+    report = probe.check(after_close_fetcher(stale_pulse_world), "tenant-dev")
+    assert not report["passed"], (mutation, report)
+    assert "pnl_group_scope_mismatch" in report["failed"] or "pnl_group_value_mismatch" in report["failed"], (
+        mutation, report
+    )
+
+
+@pytest.mark.parametrize("attack,expected_codes", [
+    ("row_tenant_other", ("row_identity_mismatch", "carried_row_identity_mismatch")),
+    ("row_persona_other", ("row_identity_mismatch", "carried_row_identity_mismatch")),
+    ("row_stage_live", ("row_stage_mismatch", "carried_row_provenance_mismatch")),
+    ("row_status_active", ("row_status_mismatch", "carried_row_provenance_mismatch")),
+    ("row_currency_usd", ("row_pnl_currency_mismatch",)),
+    ("ctx_as_of_2099", ("carried_row_scope_mismatch",)),
+    ("row_cash_zero", ("carried_row_book_mismatch",)),
+    ("ctx_cash_zero", ("carried_row_book_mismatch",)),
+    ("row_portfolio_value_zero", ("carried_row_book_mismatch",)),
+    ("row_initial_cash_mismatch", ("carried_row_book_mismatch",)),
+    ("row_fill_count_mismatch", ("carried_row_book_mismatch",)),
+])
+def test_probe_rejects_corrupted_carried_row_identity_stage_currency_time_and_book(attack, expected_codes):
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    q_row = world["pulse"]["runtime_rows"][1]
+    q_ctx = q_row["performance_context"]
+
+    if attack == "row_tenant_other":
+        q_row["tenant_id"] = "other"
+    elif attack == "row_persona_other":
+        q_row["persona_id"] = "other"
+    elif attack == "row_stage_live":
+        q_row["deployment_stage"] = "live"
+    elif attack == "row_status_active":
+        q_row["status"] = "active"
+    elif attack == "row_currency_usd":
+        q_row["currency"] = "USD"
+    elif attack == "ctx_as_of_2099":
+        q_ctx["as_of"] = "2099-01-01T00:00:00Z"
+    elif attack == "row_cash_zero":
+        q_row["cash"] = 0
+    elif attack == "ctx_cash_zero":
+        q_ctx["cash"] = 0
+    elif attack == "row_portfolio_value_zero":
+        q_row["portfolio_value"] = 0
+    elif attack == "row_initial_cash_mismatch":
+        q_row["initial_cash"] = 200000.0
+    elif attack == "row_fill_count_mismatch":
+        q_row["fill_count"] = 9
+
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"], (attack, report)
+    for code in expected_codes:
+        assert code in report["failed"], (attack, code, report["failed"])
+
+
+@pytest.mark.parametrize("mutation", [
+    "raw_currency_vs_ledger_currency",
+    "obs_currency_vs_pnl_currency",
+    "obs_as_of_2099_without_collected_at",
+])
+def test_non_stale_ledger_pnl_facts_rejects_currency_conflict_and_unbounded_future_time(mutation):
+    raw = lineage_ledger_fixture()
+    obs = raw["quarter_equity_observations"][-1]
+    if mutation == "raw_currency_vs_ledger_currency":
+        raw["currency"] = "TWD"
+        raw["ledger_currency"] = "USD"
+    elif mutation == "obs_currency_vs_pnl_currency":
+        obs["currency"] = "TWD"
+        obs["pnl_currency"] = "USD"
+    elif mutation == "obs_as_of_2099_without_collected_at":
+        raw.pop("collected_at")
+        raw["last_event_at"] = "2026-12-12T08:02:31Z"
+        obs["as_of"] = "2099-01-01T00:00:00Z"
+    assert ledger_pnl_facts(raw, "binding_3").get("pnl") is None

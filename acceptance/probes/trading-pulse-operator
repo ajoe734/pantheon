@@ -27,8 +27,8 @@ from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test
 from runpy import run_path
 from acceptance.trading_pulse_facts import (
     number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
-    ledger_pnl_facts, carried_stale_cohorts, carried_stale_scope, pnl_definition,
-    raw_binding_matches,
+    ledger_pnl_facts, carried_stale_cohorts, carried_stale_book,
+    pnl_definition, raw_binding_matches,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -186,6 +186,18 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         if conflict:
             failures.append("raw_pnl_currency_ledger_mismatch")
         metrics = (row.get("telemetry_summary") or {}).get("metrics") or {}
+        if "tenant_id" in row and row.get("tenant_id") != tenant:
+            failures.append("row_identity_mismatch")
+        if "persona_id" in row and str(row.get("persona_id") or "") != str(binding["persona_id"]):
+            failures.append("row_identity_mismatch")
+        expected_stage = binding.get("deployment_stage") or binding.get("deployment_mode")
+        if "deployment_stage" in row and row.get("deployment_stage") != expected_stage:
+            failures.append("row_stage_mismatch")
+        if "deployment_mode" in row and row.get("deployment_mode") != expected_stage:
+            failures.append("row_stage_mismatch")
+        if ("status" in row and binding.get("status") not in (None, "")
+                and str(row.get("status") or "").strip().lower() != str(binding.get("status") or "").strip().lower()):
+            failures.append("row_status_mismatch")
         if row.get("persona_name") != directory[binding["persona_id"]].get("name"):
             failures.append("persona_name_mismatch")
         expected_trades = raw.get("ledger_fill_count", raw.get("total_trades"))
@@ -260,6 +272,10 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
               "binding_id": key[1], "binding": expected[key], "raw": raw}
              for key, raw in raw_by_key.items()]
     carried = carried_stale_cohorts(facts)
+    def _book_close(actual, expected):
+        val = number(actual)
+        return val is not None and math.isclose(val, expected, rel_tol=1e-9, abs_tol=1e-5)
+
     for fact in facts:
         key = (fact["runtime_id"], fact["binding_id"])
         row = by_key[key]
@@ -267,30 +283,60 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         raw = fact["raw"]
         binding = fact["binding"]
         stage = fact["stage"]
-        c_scope = carried_stale_scope(fact)
-        if c_scope is not None and ctx.get("pnl_currency") != c_scope[1]:
-            failures.append("row_pnl_currency_mismatch")
-        elif "pnl_currency" in ctx and ctx.get("pnl_currency") != currency[key]:
-            failures.append("row_pnl_currency_mismatch")
-        if "pnl_currency" in row and row.get("pnl_currency") != currency[key]:
-            failures.append("row_pnl_currency_mismatch")
+        c_book = carried_stale_book(fact)
+        exp_curr = c_book["currency"] if c_book is not None else currency[key]
         row_tele = row.get("telemetry_summary") or {}
-        if "pnl_currency" in row_tele and row_tele.get("pnl_currency") != currency[key]:
+        if c_book is not None and ctx.get("pnl_currency") != exp_curr:
             failures.append("row_pnl_currency_mismatch")
-        if c_scope is not None:
-            _, exp_curr, exp_start, exp_end, exp_def = c_scope
+        elif "pnl_currency" in ctx and ctx.get("pnl_currency") != exp_curr:
+            failures.append("row_pnl_currency_mismatch")
+        if "currency" in ctx and ctx.get("currency") != exp_curr:
+            failures.append("row_pnl_currency_mismatch")
+        for container in (row, row_tele):
+            for field in ("pnl_currency", "currency"):
+                if field in container and container.get(field) != exp_curr:
+                    failures.append("row_pnl_currency_mismatch")
+        if c_book is not None:
+            exp_start = c_book["period_start_at"]
+            exp_end = c_book["as_of"]
+            exp_def = c_book["pnl_definition"]
+            if row.get("tenant_id") != tenant or str(row.get("persona_id") or "") != str(binding["persona_id"]):
+                failures.append("carried_row_identity_mismatch")
             if (ctx.get("pnl_period_start_at") != exp_start
                     or ctx.get("pnl_at") != exp_end
                     or ctx.get("pnl_definition") != exp_def
-                    or ("as_of" in row and row.get("as_of") != exp_end)):
+                    or ("as_of" in row and row.get("as_of") != exp_end)
+                    or ("as_of" in ctx and ctx.get("as_of") != exp_end)):
                 failures.append("carried_row_scope_mismatch")
-            if (ctx.get("source_status") != "stale"
+            if (str(row.get("deployment_stage") or "").strip().lower() != "paper"
+                    or (row.get("deployment_mode") not in (None, "")
+                        and str(row.get("deployment_mode")).strip().lower() != "paper")
+                    or str(row.get("status") or "").strip().lower() != "paused"
+                    or ctx.get("source_status") != "stale"
                     or ctx.get("valuation_status") != "stale"
                     or ctx.get("market_input_paused") is not True):
                 failures.append("carried_row_provenance_mismatch")
             if (ctx.get("pnl_carry_basis") != "flat_ledger_book_market_input_paused"
                     or (ctx.get("metric_reasons") or {}).get("pnl_comparison") == "ledger_book_unverified"):
                 failures.append("carried_row_membership_mismatch")
+            book_bad = (
+                not ("cash" in row or "cash" in ctx)
+                or not ("portfolio_value" in row or "portfolio_value" in ctx or "equity" in row or "equity" in ctx)
+            )
+            for container in (row, ctx):
+                for field, exp_val in (
+                    ("cash", c_book["cash"]),
+                    ("portfolio_value", c_book["equity"]),
+                    ("equity", c_book["equity"]),
+                    ("initial_cash", c_book["initial_cash"]),
+                ):
+                    if field in container and not _book_close(container.get(field), exp_val):
+                        book_bad = True
+            if "fill_count" in row and (type(row.get("fill_count")) is not int
+                                        or row.get("fill_count") != c_book["fill_count"]):
+                book_bad = True
+            if book_bad:
+                failures.append("carried_row_book_mismatch")
         else:
             if ctx.get("pnl_carry_basis"):
                 failures.append("carried_row_membership_mismatch")

@@ -1466,3 +1466,55 @@ def test_browser_witness_recomputes_two_member_stale_cohort_on_foreign_obs_or_la
         bff_group, = bff_world["pulse"]["summary"]["pnl_groups"]
         assert group["value"] == pytest.approx(bff_group["value"], abs=1e-6)
         assert group["stale_runtime_count"] == bff_group["stale_runtime_count"] == 2
+
+
+@pytest.mark.parametrize("mutation", [
+    "raw_deployment_stage_live",
+    "binding_deployment_mode_live",
+    "raw_capital_pool_mismatch",
+    "ledger_cash_fill_count_higher",
+    "raw_currency_vs_ledger_currency",
+    "obs_currency_vs_pnl_currency",
+    "obs_as_of_2099_without_collected_at",
+])
+def test_browser_witness_recomputes_two_member_cohort_on_contradictory_claims_and_future_time(tmp_path, mutation):
+    from acceptance.test_trading_pulse_operator import paused_three_row_world, _PAUSED_ROOT_ROWS
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    q_rid = _PAUSED_ROOT_ROWS[1][2]
+    q_raw = raws[q_rid]
+    q_obs = q_raw["quarter_equity_observations"][0]
+
+    if mutation == "raw_deployment_stage_live":
+        q_raw["deployment_stage"] = "live"
+    elif mutation == "binding_deployment_mode_live":
+        bindings[1]["deployment_mode"] = "live"
+    elif mutation == "raw_capital_pool_mismatch":
+        q_raw["capital_pool_id"] = "pool-other"
+    elif mutation == "ledger_cash_fill_count_higher":
+        q_raw["ledger_cash_fill_count"] = 9
+    elif mutation == "raw_currency_vs_ledger_currency":
+        q_raw["currency"] = "TWD"
+        q_raw["ledger_currency"] = "USD"
+    elif mutation == "obs_currency_vs_pnl_currency":
+        q_obs["currency"] = "TWD"
+        q_obs["pnl_currency"] = "USD"
+    elif mutation == "obs_as_of_2099_without_collected_at":
+        q_raw.pop("collected_at")
+        q_obs["as_of"] = "2099-01-01T00:00:00Z"
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    by_rid = {r["runtime_id"]: r for r in src["rows"]}
+    q_row = by_rid[q_rid]
+    assert q_row["pnl"] is None and q_row["pnl_period_end_at"] is None
+    assert q_row["source_status"] == "stale" and q_row["return_on_capital"] is None
+
+    group, = src["pnl_groups"]
+    assert group["source_status"] == "stale"
+    assert group["stale_runtime_count"] == 2
+    assert group["covered_persona_count"] == 2
+    assert group["eligible_persona_count"] == 3
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    assert group["value"] == pytest.approx(16072.833438, abs=1e-6)
