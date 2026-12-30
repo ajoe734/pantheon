@@ -18,7 +18,8 @@
     ],
     "services/persona/test_tool_usage_measurements.py": [
       "added: same attempt across works and across two events in one work, reload readback, unchanged attempts and cost, exact retry, id reuse, rejection with byte-identical store",
-      "three-producer E2E now retargets original_source_event_id to the Broker receipt along with work_ref and attempt"
+      "three-producer E2E now retargets original_source_event_id to the Broker receipt along with work_ref and attempt",
+      "added: consolidate_tool_measurements_for_experience counts a pending-receipt replay for its own work only; conflicting work_ref or attempt confers none"
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
       "writes that relied on the old matching now assert rejection and no write, then seed the historical contaminated record explicitly with _inject_legacy_replay",
@@ -30,12 +31,17 @@
     {
       "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_usage_measurements.py services/persona/test_tool_lifecycle_governance.py",
       "exit_code": 0,
-      "summary": "61 passed in 246.65s"
+      "summary": "65 passed in 221.40s (final tree, after merging origin/dev 772958aba0)"
     },
     {
       "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "74 passed in 228.82s"
+      "summary": "74 passed in 228.82s (before the merge and the consolidation tests; these suites' sources are unchanged since)"
+    },
+    {
+      "command": "pytest -k experience_consolidation with origin/dev tool_usage_measurements.py in a scratch copy",
+      "exit_code": 1,
+      "summary": "pre-fix reproduction: 3 of 4 cases fail with verified=2; the distinct-attempt control passes"
     }
   ],
   "residual_findings": [

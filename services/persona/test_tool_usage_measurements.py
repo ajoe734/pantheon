@@ -39,6 +39,7 @@ from fastapi.testclient import TestClient
 
 from services.foundation.reliable_delivery import AtomicJsonRecordStore
 from services.persona.harness import HarnessSurface, PersistentHarnessOwner
+from services.persona.tool_experience import consolidate_tool_measurements_for_experience
 from services.persona.tool_usage_measurements import (
     MAX_RECEIPT_RECORDS_PER_PERSONA,
     MAX_WORK_SUMMARIES_PER_PERSONA,
@@ -1387,3 +1388,31 @@ def test_simulated_replay_still_attaches_to_its_simulated_receipt(tmp_path):
     view = reload()
     assert view["works"]["w3"]["reproducibility_status"] == "diverged"
     assert {view["works"][w]["replay_count"] for w in ("w1", "w2")} == {0}
+
+
+@pytest.mark.parametrize(
+    "attempts, replay_overrides, verified",
+    [
+        (("attempt-shared", "attempt-shared"), {}, 1),
+        (("attempt-shared", "attempt-w2"), {}, 1),
+        (("attempt-shared", "attempt-w2"), {"work_ref": "w2"}, 0),
+        (("attempt-shared", "attempt-w2"), {"original_attempt_id": "attempt-w2"}, 0),
+    ],
+)
+def test_experience_consolidation_counts_a_replay_for_its_own_work_only(attempts, replay_overrides, verified):
+    """Receipts stay pending (no backfill), so only the work summary link can confer verification."""
+    receipts = [
+        _make_receipt(source_event_id=f"e{i}", attempt_id=attempt, work_ref=f"w{i}")
+        for i, attempt in enumerate(attempts, start=1)
+    ]
+    result = consolidate_tool_measurements_for_experience(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        hypothesis_class="replay_attribution",
+        target_tool="research_run_backtest",
+        receipts=receipts,
+        replay_receipts=[{**_replay_body("rp-1"), **replay_overrides}],
+    )
+
+    distribution = result["tool_experience"]["replay_distribution"]
+    assert (distribution["verified"], distribution["pending"]) == (verified, 2 - verified)
