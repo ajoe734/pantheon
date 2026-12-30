@@ -2754,6 +2754,10 @@ def _tie_close_b_sample(store, index, **change):
     samples.insert(len(samples) if index is None else index, {**samples[-1], **change})
 
 
+def _close_b_account(store):
+    return store.summaries["rt-close-b"]["ledger_book"]["paper_account"]
+
+
 def _close_b_stand_in_trades(total, *, nested=False):
     """No ledger_fill_count: the supplied total_trades is the count readers show."""
     def apply(store):
@@ -2813,6 +2817,14 @@ def _close_b_start_after_last_fill(store):
     _close_b_stand_in_trades(2.0, nested=True),
     lambda store: _close_b_book_facts(store).update(total_costs=1),
     lambda store: _close_b_book_facts(store).update(realized_pnl=0),
+    lambda store: _close_b_sample(store).update(deployment_mode="live"),
+    lambda store: _close_b_sample(store).update(deployment_stage="live"),
+    lambda store: _close_b_account(store).update(deployment_stage="live"),
+    lambda store: _tie_close_b_sample(store, 0, deploymentStage="live"),
+    lambda store: _tie_close_b_sample(store, None, deploymentStage="live"),
+    lambda store: _close_b_account(store).update(currency="USD"),
+    lambda store: _close_b_account(store).update(base_currency="USD"),
+    lambda store: store.summaries["rt-close-b"].update(equity=1),
 ], ids=["cash_fill_count", "deployment_mode", "currency", "cash_without_count", "count_without_cash",
         "float_cash_count", "raw_mode", "fill_after_valuation", "ledger_cash", "raw_cash",
         "raw_facts_cash", "raw_metrics_cash", "sample_cash", "sample_ledger_cash", "sample_value",
@@ -2822,7 +2834,9 @@ def _close_b_start_after_last_fill(store):
         "binding_camel_stage", "raw_camel_stage", "binding_mode_false", "raw_mode_false",
         "served_count_below_book", "served_count_zero", "stand_in_trades_above_book",
         "stand_in_trades_below_book", "stand_in_metric_trades_above_book", "stand_in_trades_float",
-        "stand_in_metric_trades_float", "flat_costs_not_in_pnl", "flat_realized_not_in_pnl"])
+        "stand_in_metric_trades_float", "flat_costs_not_in_pnl", "flat_realized_not_in_pnl",
+        "sample_mode_live", "sample_stage_live", "account_stage_live", "tied_stage_first",
+        "tied_stage_last", "account_currency", "account_base_currency", "raw_equity"])
 @pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
 def test_close_pause_excludes_a_self_contradicting_book(contradict, alive_at, tmp_path):
     store = _ClosePauseStore()
@@ -2913,7 +2927,10 @@ def test_close_pause_sums_a_book_whose_supplied_claims_all_agree():
     summary.update(deployment_mode="paper", cash=cash, metrics={"cash": cash, "currency": currency},
                    account_facts={"cash": cash, "currency": currency},
                    ledger_cash_as_of=(seen_at - timedelta(seconds=1)).isoformat())
-    sample.update(cash=cash, ledger_cash=cash, portfolio_value=sample["equity"], pnl_currency=currency)
+    sample.update(cash=cash, ledger_cash=cash, portfolio_value=sample["equity"], pnl_currency=currency,
+                  deployment_mode="paper", deployment_stage="paper_running")
+    _close_b_account(store).update(deployment_stage="paper", currency=currency, base_currency=currency)
+    summary["equity"] = sample["equity"]
     _tie_close_b_sample(store, None)
     assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
 

@@ -19,7 +19,10 @@
       "without ledger_fill_count, a supplied total_trades (summary or metrics) that is not a non-negative int (so 2.0 and True refuse) equal to that fill_count",
       "a supplied realized_pnl or total_costs on the book that is not a number",
       "last_fill.at earlier than the valuation period start",
-      "on a flat book supplying both, realized_pnl minus total_costs differing from the row P&L by more than 1e-5"
+      "on a flat book supplying both, realized_pnl minus total_costs differing from the row P&L by more than 1e-5",
+      "deployment_stage, deployment_mode or deploymentStage on the supplied paper_account or on any latest valuation sample that is not paper (null or \"\" is an omission)",
+      "paper_account currency or base_currency naming a different ISO currency",
+      "a supplied summary equity different from any latest sample's equity"
     ],
     "unchanged": "Absent optional fields keep the existing contract; a single correct currency is accepted. The currency resolver, the probe, the FE and deployment are untouched. Event counters may still be lower than the book's fill_count."
   },
@@ -39,6 +42,14 @@
       "before_fix": "c1c80a4e9a service.py with the new cases: 12 failed (float and bool stand-in total_trades, raw and metrics; flat total_costs and realized_pnl contradictions; expired and fresh), 76 passed.",
       "after_fix": "Each refuses that book (subtotal 16072.837509, total_pnl null, close-b not ranked for the three-row cases). Integer stand-ins, costs netted inside realized_pnl, a 4e-6 difference and either field absent still sum.",
       "witness": "#9530 8dc4df35e1 probe unchanged, Qinghe source changed before the product builds its response, with and without summary scalars: total_trades 8.0 and total_costs 1 give covered_runtime_count 2 (16072.833438); total_trades 8 gives 3."
+    },
+    "review_round_1ecd5f2ad2": {
+      "tested_tree": "working tree on 1ecd5f2ad2 (contains origin/dev 5084c45818); product and test blobs are those committed with this record",
+      "before_fix": "1ecd5f2ad2 service.py: valuation deployment_mode or deployment_stage live, paper_account deployment_stage live, paper_account currency or base_currency USD, and summary equity 1 each summed 3 books (17978.114634), expired and fresh heartbeat.",
+      "after_fix": "Each gives 2 books, subtotal 16072.837509, total_pnl null. The added tests also cover a live deploymentStage on a tied latest sample, before or after, and matching paper claims still summing 3.",
+      "test_bff_pm12_persona_league.py": "604 passed (469 s)",
+      "related_suites": "trading pulse, pnl-today reasons, account lineage, ledger book, monitoring session, snapshot freshness, strategy metrics, telemetry ledger book, dev readonly QA and acceptance/test_trading_pulse_operator.py: 564 passed, 4 subtests passed (176 s). The cockpit, tenant read model and router suites listed above were not re-run in this round.",
+      "witness_matrix": "#9530 8dc4df35e1 acceptance/ with this service.py, same -k selection: 64 passed, the same 4 row-level code failures."
     }
   },
   "limits_and_residuals": [

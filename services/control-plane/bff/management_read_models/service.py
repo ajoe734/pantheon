@@ -2742,7 +2742,7 @@ def _pulse_row_valuation_samples(
             return None
         # A published scalar may be absent, but never from another sample.
         if (any(raw.get(k) is not None and not _is(raw[k], v) for k, v in
-                (("pnl", pnl), ("portfolio_value", equity), ("initial_cash", capital)))
+                (("pnl", pnl), ("portfolio_value", equity), ("equity", equity), ("initial_cash", capital)))
                 or raw.get("pnl_at") and _parse_time(raw["pnl_at"]) != at
                 or raw.get("pnl_currency") and _normalize_iso_currency(raw["pnl_currency"]) != currency):
             return None
@@ -2779,13 +2779,6 @@ def _pulse_paused_book_is_proven(
     account = book.get("paper_account")
     if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
         return False
-    # Every stage the binding or summary claims must be paper; only None or "" is an omission.
-    stages = (source.get(k) for source in (binding, raw)
-              for k in ("deployment_stage", "deployment_mode", "deploymentStage"))
-    if any(v not in (None, "") and (not isinstance(v, str)
-                                    or normalize_trading_stage({"deployment_stage": v}) != "paper")
-           for v in stages):
-        return False
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
         return False
@@ -2804,12 +2797,20 @@ def _pulse_paused_book_is_proven(
     samples = _pulse_row_valuation_samples(raw, row, lineage or [booked_by], facts.get("fill_count"))
     if samples is None:
         return False
+    # Every stage the binding, summary, account or latest sample claims must be paper; only None or "" is an omission.
+    stages = (source.get(k) for source in (binding, raw, account or {}, *samples)
+              for k in ("deployment_stage", "deployment_mode", "deploymentStage"))
+    if any(v not in (None, "") and (not isinstance(v, str)
+                                    or normalize_trading_stage({"deployment_stage": v}) != "paper")
+           for v in stages):
+        return False
     valued_marks = [sample.get("mark_refs") for sample in samples]
     # Readers take the first field or sample they find; every other one must agree.
     metrics, top_facts = (raw.get(k) if isinstance(raw.get(k), dict) else {} for k in ("metrics", "account_facts"))
     claims = (raw, metrics, top_facts, book, facts, *samples)
     named = {_normalize_iso_currency(source.get(k)) for source in claims
              for k in ("pnl_currency", "currency", "ledger_currency")}
+    named |= {_normalize_iso_currency((account or {}).get(k)) for k in ("currency", "base_currency")}
     if len((named | {ctx.get("pnl_currency")}) - {None}) > 1:
         return False
     positions, open_count = facts.get("positions", book.get("positions")), raw.get("position_count")
