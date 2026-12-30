@@ -31,15 +31,20 @@ The only thing it persists is ONE report file, replaced each run (temp file then
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
+import shutil
+import stat
 import threading
 import time
+import zlib
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from .connectors import collector_bundle as components_store
 from .daily_bars_store import KEYED_DATASETS, DailyBarsStore, KeyedDatasetStore
 from .pin_source import PinSource, PinSourceUnavailable
 from .security_listing import ListingState, bare_symbol
@@ -58,7 +63,12 @@ SAMPLE_LIMIT = 10
 DAILY_BARS_RETENTION_DAYS = 2555  # prices (design section 4.3)
 ORDINARY_CODE_RE = re.compile(r"^\d{4}$")
 
-STORES = ("daily_bars", "lineage", "snapshot_current", "keyed")
+STORES = ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")
+
+# Volume components (intraday reconciliation inputs) are kept as long as the 1-minute bars they judge
+# (intraday_store.RETENTION_DAYS). Their layout and caps belong to the connector that writes them.
+VOLUME_COMPONENTS_RETENTION_DAYS = 730
+_COMPONENT_DAY_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
 def _taipei_today() -> str:
@@ -95,6 +105,8 @@ def _is_expired_warrant_candidate(symbol: str, registry: Mapping[str, Any]) -> b
 
 
 class RetentionSweeper:
+    _MINUTE_STORE_SUBDIRS = ("tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled")
+
     def __init__(
         self,
         *,
@@ -109,6 +121,7 @@ class RetentionSweeper:
         today: Callable[[], str] | None = None,
         trading_days_between: Callable[[date, date], int] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        intraday_root: str | Path | None = None,
     ) -> None:
         self.bars = daily_bars_store
         self.report_path = Path(report_path)
@@ -117,6 +130,9 @@ class RetentionSweeper:
         self.pin_source = pin_source
         self.keyed_root = Path(keyed_root) if keyed_root is not None else daily_bars_store.root
         self._environ = environ
+        configured = intraday_root or str((environ if environ is not None else os.environ).get(
+            "INTRADAY_STORE_ROOT", "") or "").strip()
+        self.intraday_root = Path(configured) if configured else None
         self._today = today or _taipei_today
         self._tdb = trading_days_between or _weekday_between
         self._clock = clock
@@ -176,6 +192,8 @@ class RetentionSweeper:
         out["days_since_last_run"] = age
         if age >= ALARM_AFTER_TRADING_DAYS:
             out["alarm"] = f"retention_not_run_for_{age}_trading_days"
+        elif ((report.get("stores") or {}).get("volume_components") or {}).get("capacity_full"):
+            out["alarm"] = "volume_components_capacity_full"
         return out
 
     # ----- one run -------------------------------------------------------------------------------
@@ -248,8 +266,12 @@ class RetentionSweeper:
             report["status"] = "blocked"
             report["reason"] = "pins_unresolved: " + str(report["pins"]["reason"])
             report["warrant_step"] = {"status": "blocked", "reason": report["reason"]}
-            for name in ("daily_bars", "snapshot_current", "keyed"):
+            for name in ("daily_bars", "snapshot_current", "keyed", "volume_components"):
                 stores[name]["blocked"] = report["reason"]
+            lock = components_store.lock_volume_components(self.keyed_root) if real else None
+            if lock is not None:
+                with lock:
+                    self._restore_components()
             return
 
         # 2. listing: unreadable or older than the last trading day -> no bars, no snapshot records
@@ -272,17 +294,35 @@ class RetentionSweeper:
         snap_plan = self._plan_snapshot(expired) if state is not None else None
         keyed_plan = self._plan_keyed(today, pin_dates)
         self._fill_plan_report(stores, bars_plan, snap_plan, keyed_plan)
-
         # 4. apply (real run only), store by store, each store refused alone when over the share limit
         for name in ("daily_bars", "snapshot_current", "keyed"):
             share = stores[name]["delete_share"]
             if real and not override and share > MAX_DELETE_SHARE:
-                stores[name]["refused"] = (f"would delete {share:.1%} of the store in one run, over the stated limit "
-                                           f"{MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
-                if name == "daily_bars":
-                    stores["lineage"]["refused"] = stores[name]["refused"]
-                report["status"] = "partial" if report["status"] == "completed" else report["status"]
-        if not real:
+                self._refuse(report, name)
+        try:
+            self._sweep_components(report, today=today, real=real, override=override, pin_dates=pin_dates,
+                                   pin_runs=pin_runs)
+            if not real:
+                return
+            # The component deletes take time: a pin written meanwhile is not in the plan made above.
+            try:
+                pins = self.pin_source.read()
+            except PinSourceUnavailable as exc:
+                raise _PinsLost(str(exc)) from exc
+            if (pins.trade_dates, pins.run_ids) != (pin_dates, pin_runs):
+                pin_dates, pin_runs = pins.trade_dates, pins.run_ids
+                bars_plan = self._plan_bars(today, pin_dates, pin_runs, expired, keep_delisted) if state is not None else None
+                keyed_plan = self._plan_keyed(today, pin_dates)
+                self._fill_plan_report(stores, bars_plan, snap_plan, keyed_plan)
+                for name in ("daily_bars", "keyed"):
+                    if not override and stores[name]["delete_share"] > MAX_DELETE_SHARE:
+                        self._refuse(report, name)
+        except _PinsLost as exc:
+            reason = f"pins_unresolved: {exc}"[:300]
+            report["status"], report["reason"] = "blocked", reason
+            report["pins"] = {"resolved": False, "reason": str(exc)[:300]}
+            for name in ("daily_bars", "snapshot_current", "keyed", "volume_components"):
+                stores[name]["blocked"] = reason
             return
         if bars_plan is not None and "refused" not in stores["daily_bars"]:
             self._apply_bars(bars_plan, stores, pin_dates, pin_runs, expired, keep_delisted, today)
@@ -290,6 +330,15 @@ class RetentionSweeper:
             self._apply_snapshot(snap_plan, stores)
         if keyed_plan and "refused" not in stores["keyed"]:
             self._apply_keyed(keyed_plan, stores)
+
+    @staticmethod
+    def _refuse(report: dict[str, Any], name: str) -> None:
+        stores = report["stores"]
+        stores[name]["refused"] = (f"would delete {stores[name]['delete_share']:.1%} of the store in one run, over the "
+                                   f"stated limit {MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
+        if name == "daily_bars":
+            stores["lineage"]["refused"] = stores[name]["refused"]
+        report["status"] = "partial" if report["status"] == "completed" else report["status"]
 
     def _read_listing(self, today: str) -> tuple[ListingState | None, str | None]:
         if self.listing_state_path is None:
@@ -451,6 +500,372 @@ class RetentionSweeper:
                     out["deleted_bytes"] += res["bytes_freed"]
                     out["deleted_rows"] += res["rows"]
 
+    # ----- volume components -------------------------------------------------------------------------
+    def _sweep_components(self, report: dict[str, Any], *, today: str, real: bool, override: bool,
+                          pin_dates: frozenset[str], pin_runs: frozenset[str]) -> None:
+        """Plan and delete under the lock the writer holds, so no rows are added in between."""
+        out = report["stores"]["volume_components"]
+        root = self.keyed_root
+        try:
+            stored = ((root / components_store.VOLUME_COMPONENTS_LOCK).exists()
+                      or components_store.volume_component_partitions(root)
+                      or components_store.volume_component_bundles(root)
+                      or components_store.volume_component_leftovers(root))
+        except OSError:
+            stored = True  # the plan below reports why it cannot be listed
+        if not stored:
+            self._plan_components(out, today, pin_dates, pin_runs)  # nothing stored: not even a lock file is written
+            return
+        if not real and not (root / components_store.VOLUME_COMPONENTS_LOCK).exists():
+            # Rows stored before the lock existed: a dry run deletes nothing, so it plans without creating one.
+            try:
+                self._plan_components(out, today, pin_dates, pin_runs)
+            except FileNotFoundError:
+                out["blocked"] = "store_busy: rows are being written"
+            return
+        lock = components_store.lock_volume_components(self.keyed_root)
+        if lock is None:
+            out["blocked"] = "store_busy: rows are being written"
+            return
+        with lock:
+            doomed = self._plan_components(out, today, pin_dates, pin_runs)
+            if not real:
+                return
+            if not out.get("blocked"):
+                if not override and out.get("delete_share", 0.0) > MAX_DELETE_SHARE:
+                    out["refused"] = (f"would delete {out['delete_share']:.1%} of the store in one run, over the stated "
+                                      f"limit {MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
+                    report["status"] = "partial" if report["status"] == "completed" else report["status"]
+                else:
+                    self._apply_components(doomed, out)
+            self._restore_components()
+            if "pins_lost" in out:
+                raise _PinsLost(out.pop("pins_lost"))
+
+    def _minute_store_roots(self) -> tuple[Path, ...] | None:
+        if self.intraday_root is None:
+            return None
+        try:
+            root_st = self.intraday_root.stat()
+            bars_st = (self.intraday_root / "normalized" / "tw_price_1m").stat()
+            if not stat.S_ISDIR(root_st.st_mode) or not stat.S_ISDIR(bars_st.st_mode):
+                return None
+            if self.intraday_root.resolve() == self.keyed_root.resolve():
+                return (self.intraday_root,)
+            return (self.intraday_root, self.keyed_root)
+        except OSError:
+            return None
+
+    def _minute_store_problem(self) -> str | None:
+        roots = self._minute_store_roots()
+        if roots is None:
+            return "the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
+        for base_root in roots:
+            base = base_root / "normalized"
+            try:
+                base_st = base.stat()
+            except FileNotFoundError:
+                if base.is_symlink():
+                    return f"minute store path {base} is a broken symlink"
+                continue
+            except OSError as exc:
+                return f"minute store path {base} cannot be read: {exc}"
+            if not stat.S_ISDIR(base_st.st_mode):
+                return f"minute store path {base} is not a directory"
+            for name in self._MINUTE_STORE_SUBDIRS:
+                store_dir = base / name
+                try:
+                    st = store_dir.stat()
+                except FileNotFoundError:
+                    if store_dir.is_symlink():
+                        return f"minute store path {store_dir} is a broken symlink"
+                    continue
+                except OSError as exc:
+                    return f"minute store path {store_dir} cannot be read: {exc}"
+                if not stat.S_ISDIR(st.st_mode):
+                    return f"minute store path {store_dir} is not a directory"
+                try:
+                    with os.scandir(store_dir):
+                        pass
+                except OSError as exc:
+                    return f"minute store path {store_dir} cannot be read: {exc}"
+        return None
+
+    def _held_by_minute_store(self, day: str) -> bool:
+        """A session whose 1-minute bars, quarantine or verdict still exist may still cite its components."""
+        roots = self._minute_store_roots()
+        if roots is None:
+            return True
+        for base_root in roots:
+            base = base_root / "normalized"
+            try:
+                base_st = base.stat()
+            except FileNotFoundError:
+                if base.is_symlink():
+                    return True
+                continue
+            except OSError:
+                return True
+            if not stat.S_ISDIR(base_st.st_mode):
+                return True
+            for name in self._MINUTE_STORE_SUBDIRS:
+                store_dir = base / name
+                try:
+                    st = store_dir.stat()
+                except FileNotFoundError:
+                    if store_dir.is_symlink():
+                        return True
+                    continue
+                except OSError:
+                    return True
+                if not stat.S_ISDIR(st.st_mode):
+                    return True
+                try:
+                    os.lstat(store_dir / day)
+                    return True
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True
+        return False
+
+    def _cited_caches(self, ignore: Sequence[Path] = ()) -> frozenset[str] | None:
+        """Cache directories (relative to the store) that the ``raw_uri`` of a stored row names.
+
+        Run files under ``ignore`` are about to be deleted and cite nothing. None when a run file
+        cannot be read: then no cache is proven unreferenced.
+        """
+        root = self.keyed_root
+        cited: set[str] = set()
+        try:
+            partitions = components_store.volume_component_partitions(root)
+            partitions += [p for p in components_store.volume_component_leftovers(root)
+                           if p.parent.name == components_store.VOLUME_COMPONENT_DATASET]
+            for partition in set(partitions) - set(ignore):
+                for file in partition.iterdir():
+                    name = file.name
+                    damaged = name.endswith(".damaged")  # set aside: only its complete rows can name a cache
+                    if not (damaged or name.endswith((".jsonl", ".jsonl.gz"))):
+                        continue
+                    data = file.read_bytes()
+                    if data[:2] == b"\x1f\x8b":
+                        try:
+                            data = gzip.decompress(data)
+                        except (OSError, EOFError, zlib.error):
+                            if damaged:
+                                continue
+                            raise
+                    if damaged:
+                        data = data[:data.rfind(b"\n") + 1]
+                    elif not data.endswith(b"\n"):
+                        return None
+                    if not data:
+                        return None
+                    for line in data.splitlines():
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            return None
+                        if not isinstance(rec, Mapping):
+                            return None
+                        meta = rec.get("metadata")
+                        if not isinstance(meta, Mapping) or "raw_uri" not in meta:
+                            return None
+                        resolved = components_store.resolve_component_raw_uri(root, meta["raw_uri"])
+                        if resolved is None:
+                            return None
+                        target, rel = resolved
+                        pruning_target = target.parent.with_name(
+                            components_store.VOLUME_COMPONENTS_PRUNING_PREFIX + target.parent.name
+                        ) / target.name
+                        if not (target.is_file() or pruning_target.is_file()):
+                            return None
+                        cited.add(rel.parent.as_posix())
+        except (OSError, EOFError, ValueError, TypeError, AttributeError, zlib.error):
+            return None
+        return frozenset(cited)
+
+    def _cache_cited(self, path: Path, cited: frozenset[str] | None) -> bool:
+        name = path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX)
+        if not name.startswith("bundle-"):
+            return False
+        if cited is None:
+            return True
+        try:
+            rel = path.with_name(name).resolve().relative_to(self.keyed_root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return True
+        return rel in cited
+
+    def _component_protected(self, path: Path, pin_dates: frozenset[str], pin_runs: frozenset[str],
+                             *, cutoff: str, interrupted: bool = False) -> bool:
+        """True unless this copy is proven unpinned, unreferenced and (before a delete starts) sealed.
+
+        ``interrupted``: a delete that already passed this check was cut off, so the remaining
+        files need not be complete; the pins and references are judged again.
+        """
+        name = path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX)
+        try:
+            if name.startswith("bundle-"):
+                days = _bundle_days(path)
+                if days is None or name.removeprefix("bundle-") in pin_runs:
+                    return True
+                if (not interrupted and not (path / components_store.VOLUME_COMPONENTS_PARTLY_PRUNED).is_file()
+                        and not components_store.sealed_component_cache(path)):
+                    return True
+                days = days or {path.parent.name.removeprefix("date=")}
+            else:
+                days = {name.removeprefix("date=")}
+                for file in path.iterdir():
+                    if file.name.endswith(".damaged"):  # set-aside evidence of a cut-off write
+                        run = file.name.rsplit(".", 2)[0]
+                    elif file.name.endswith(".jsonl.gz"):
+                        run = file.name.removesuffix(".jsonl.gz")
+                    elif file.name.endswith(".jsonl"):
+                        run = file.name.removesuffix(".jsonl")
+                    else:
+                        run = file.name
+                    if run in pin_runs or (not interrupted and not _sealed_run_file(file)):
+                        return True
+            if not days or any(not _COMPONENT_DAY_RE.fullmatch(d) or d >= cutoff for d in days):
+                return True
+            return any(d in pin_dates or self._held_by_minute_store(d) for d in days)
+        except OSError:
+            return True
+
+    def _restore_components(self) -> None:
+        """Return the original name to every renamed copy still needed, also by a killed run."""
+        cited: list[frozenset[str] | None] = []
+
+        def referenced(copy: Path) -> bool:
+            if not cited:
+                cited.append(self._cited_caches())
+            if self._cache_cited(copy, cited[0]):
+                return True
+            days = _bundle_days(copy)
+            if days is not None and not days:
+                days = {copy.parent.name.removeprefix("date=")}
+            # Bars, quarantine or a verdict of one of its sessions; unknown sessions are kept too.
+            if days is None or any(self._held_by_minute_store(d) for d in days):
+                return True
+            try:
+                pins = self.pin_source.read() if self.pin_source is not None else None
+            except PinSourceUnavailable:
+                return False
+            run = copy.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).removeprefix("bundle-")
+            return pins is not None and (run in pins.run_ids or bool(days & pins.trade_dates))
+
+        components_store.restore_component_leftovers(self.keyed_root, referenced)
+
+    def _plan_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
+                         pin_runs: frozenset[str]) -> list[Path]:
+        """What may be deleted; nothing, and no totals, while any part of the store cannot be listed."""
+        try:
+            return self._plan_listed_components(out, today, pin_dates, pin_runs)
+        except FileNotFoundError:
+            raise  # rows moved while being listed
+        except OSError as exc:
+            out.update(blocked=f"protection_unavailable: the store cannot be listed completely: {exc}"[:300],
+                       capacity_full=True, would_delete_partitions=0, would_delete_bytes=0, delete_share=0.0)
+            return []
+
+    def _plan_listed_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
+                                pin_runs: frozenset[str]) -> list[Path]:
+        root = self.keyed_root
+        out.update(components_store.volume_components_usage(root),
+                   max_bytes=components_store.VOLUME_COMPONENTS_MAX_BYTES)
+        cutoff = (date.fromisoformat(today) - timedelta(days=VOLUME_COMPONENTS_RETENTION_DAYS)).isoformat()
+        out["cutoff"] = cutoff
+        partitions = components_store.volume_component_partitions(root)
+        bundles = components_store.volume_component_bundles(root)
+        if not (partitions or bundles or components_store.volume_component_leftovers(root)):
+            return []  # nothing stored, so nothing needs protection information
+        problem = self._minute_store_problem()
+        if problem is not None:
+            out["blocked"] = f"protection_unavailable: {problem}"
+            return []
+        newest = components_store.newest_sealed_component_cache(root, bundles)  # proves the consumer's cursor
+        old = [p for p in partitions if _COMPONENT_DAY_RE.fullmatch(p.name.removeprefix("date="))
+               and p.name.removeprefix("date=") < cutoff]
+        old += [b for b in bundles if _COMPONENT_DAY_RE.fullmatch(b.parent.name.removeprefix("date="))
+                and b.parent.name.removeprefix("date=") < cutoff]
+        leftovers = components_store.volume_component_leftovers(root)
+        doomed = [p for p in leftovers
+                  if not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff, interrupted=True)]
+        old += leftovers
+        doomed += [p for p in old if p != newest and p not in leftovers
+                   and not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff)]
+        # Rows that stay keep their cache, whatever pinned or protected them. Partitions go first,
+        # so that a cache is judged against the rows that are really left.
+        cited = self._cited_caches(ignore=[p for p in doomed if not _is_cache(p)])
+        if cited is None:
+            out["caches_kept"] = "references_unreadable: a stored run file cannot be read"
+        # Raw partitions before normalized ones: a delete stopped between them leaves the readable rows.
+        doomed = sorted((p for p in doomed if not self._cache_cited(p, cited)),
+                        key=lambda p: (_is_cache(p), p.parent.parent.name == "normalized"))
+        items = len(partitions) + len(bundles) + len(leftovers)
+        out.update(kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
+                   would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
+                   delete_share=(len(doomed) / items) if items else 0.0)
+        return doomed
+
+    def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> None:
+        root = self.keyed_root
+        cutoff = str(out["cutoff"])
+        prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
+        cited: list[frozenset[str] | None] = []  # read once, after the last partition; the lock is held
+        for path in doomed:
+            interrupted = path.name.startswith(prefix)
+            target = path if interrupted else path.with_name(prefix + path.name)
+
+            def still_free(copy: Path = target, started: bool = True) -> bool:
+                try:  # a part of the store that can no longer be listed may hold the row that names this copy
+                    components_store.volume_component_partitions(root)
+                    components_store.volume_component_bundles(root)
+                    components_store.volume_component_leftovers(root)
+                except OSError:
+                    return False
+                if _is_cache(copy):
+                    if not cited:
+                        cited.append(self._cited_caches())
+                    if self._cache_cited(copy, cited[0]):
+                        return False
+                pins = self.pin_source.read()  # never a list read earlier: a pin may have just been written
+                return not self._component_protected(
+                    copy, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=started)
+
+            try:
+                size = components_store.tree_size(path)
+            except OSError:
+                out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
+                continue
+            try:  # judged again right before each delete; anything that cannot be confirmed stays
+                removed = still_free(path, interrupted)
+                if removed:
+                    if not interrupted:
+                        path.rename(target)
+                    removed = _remove_copy(target, still_free)
+            except PinSourceUnavailable as exc:
+                out["pins_lost"] = str(exc)[:300]
+                break
+            finally:
+                try:
+                    if target.exists():
+                        out["deleted_bytes"] += max(0, size - components_store.tree_size(target))
+                except OSError:
+                    pass  # what is left cannot be counted, so no bytes are claimed as freed
+            if not removed:
+                out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
+                continue
+            out["deleted_partitions"] += 1
+            out["deleted_bytes"] += size
+            if "bundle-" in target.name and not any(target.parent.iterdir()):
+                target.parent.rmdir()
+        try:
+            out.update(components_store.volume_components_usage(root))
+        except OSError as exc:
+            out["blocked"] = f"protection_unavailable: the store cannot be listed completely: {exc}"[:300]
+
     # ----- report ------------------------------------------------------------------------------------
     def _fill_plan_report(self, stores: dict[str, Any], bars: dict[str, Any] | None, snap: dict[str, Any] | None,
                           keyed: dict[str, Any]) -> None:
@@ -488,6 +903,64 @@ class RetentionSweeper:
                  pinned_dates_kept=len(keyed["pinned_kept"]), pinned_dates_kept_sample=keyed["pinned_kept"][:SAMPLE_LIMIT],
                  datasets={n: {"partitions": len(v["partitions"]), "bytes": v["bytes"]} for n, v in keyed["datasets"].items()},
                  delete_share=(keyed["past"] / keyed["partitions"]) if keyed["partitions"] else 0.0)
+
+
+def _is_cache(path: Path) -> bool:
+    """A cached bundle directory (also while it is being removed), not a run file partition."""
+    return path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).startswith("bundle-")
+
+
+class _PinsLost(Exception):
+    """The pins could not be read again during a run: nothing more may be deleted in any store."""
+
+
+def _sealed_run_file(path: Path) -> bool:
+    """A complete run file: a .jsonl[.gz] of JSON objects whose last line ends, or evidence set aside."""
+    if path.name.endswith(".damaged"):
+        return True
+    try:
+        if path.name.endswith(".jsonl.gz"):
+            with gzip.open(path, "rb") as handle:
+                data = handle.read()
+        elif path.name.endswith(".jsonl"):
+            data = path.read_bytes()
+        else:
+            return False
+        return data.endswith(b"\n") and all(isinstance(json.loads(line), dict) for line in data.splitlines())
+    except (OSError, EOFError, ValueError, zlib.error):
+        return False
+
+
+def _remove_copy(path: Path, still_free: Callable[[], bool] = lambda: True) -> bool:
+    """Remove a renamed copy, its manifest last so an interrupted removal can still be judged.
+
+    ``still_free`` is asked before every file and before the directory itself, so a pin, a reference or
+    lost protection information written after the plan keeps whatever is left, for a later run.
+    """
+    for child in sorted(path.iterdir()):
+        if child.name != "manifest.json" and child.is_file():
+            if not still_free():
+                return False
+            child.unlink()
+    if not still_free():
+        return False
+    shutil.rmtree(path)
+    return True
+
+
+def _bundle_days(bundle: Path) -> set[str] | None:
+    """Trade dates of a cached bundle's rows (empty for an empty receipt); None when they cannot be known."""
+    try:
+        items = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["items"]
+        days = set()
+        for item in items:
+            found = _COMPONENT_DAY_RE.search(str(item["item_id"]))
+            if not found:
+                return None
+            days.add(found.group(1))
+        return days
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _empty_store() -> dict[str, Any]:
