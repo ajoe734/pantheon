@@ -7723,8 +7723,11 @@ def test_tool_experience_elided_over_bound_mutual_exclusion_and_meeting_action_b
     assert pkt_ma["persona_cycle"]["tool_use"]["cited_native_targets"] == []
 
     # 4. meeting_action with valid ticket + shown tool_experiences ref never credits read_action_evidence_segment.
-    sources = {("read_action_evidence_segment", False): {f"{regime_consumer._SEGMENT_DIRECT_SENTINEL}{exp_ref}"}}
-    use = {}
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, {}, [
+        {"tool": "read_action_evidence_segment", "outcome": "ok", "canonical_ids": [exp_ref]}
+    ], sources)
+    assert use["read_action_evidence_segment_ok"] == 1
     regime_consumer._record_tool_citations(
         use,
         regime_consumer.CaseFileTurnOutput(proposals=[CaseFileProposal(
