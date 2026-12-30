@@ -2148,8 +2148,18 @@ def test_hosted_identity_floor_and_retained_snapshots(tmp_path):
         (583, 1211002, "pending", "internal_note", False),
         (8, 16800, "retry_wait", "internal_note", False),
     )
+    # Follow the other disk replays in this suite. CI crosses the real
+    # 100 MB threshold at one fifth scale and checks a proportional ceiling.
+    # The full replay uses the exact #9517 counts and logical byte totals.
+    full = os.environ.get("PANTHEON_RUN_COMPACTION_BENCHMARK") == "1"
+    if not full:
+        populations = tuple((n // 5, round(total * (n // 5) / n), status, family, pruned)
+                            for n, total, status, family, pruned in populations)
     sample = []
     market_codec = 0
+    envelope_bytes = len(storage._canonical_json({
+        storage._PACKED_MARKET: "", "source_type": "market", "metadata": {"tenant_id": "tenant-dev"},
+    }))
     expected = set()
     i = 0
     with queue._connect() as conn:
@@ -2166,7 +2176,7 @@ def test_hosted_identity_floor_and_retained_snapshots(tmp_path):
                 reason = storage.MARKET_SOURCE_SKIP_REASON if family == "market" else "l2_irrelevant: outside topic"
                 seed = f"seed-{job[-16:]}" if family == "market" or status == "done" else None
                 if not pruned and family == "market":
-                    market_codec += 85 + len(storage.base64.b64encode(storage.zlib.compress(text.encode(), 1)))
+                    market_codec += envelope_bytes + len(storage.base64.b64encode(storage.zlib.compress(text.encode(), 1)))
                 conn.execute("INSERT INTO distillation_source_versions VALUES "
                              "(?,?,'source_record.normalized.v1',?,?)", (sid, digest, text, ts))
                 conn.execute(
@@ -2190,12 +2200,12 @@ def test_hosted_identity_floor_and_retained_snapshots(tmp_path):
                 if k in (0, 1, n-1):
                     sample.append((sid, digest, text))
     print("market codec", market_codec, flush=True)
-    assert 0.44 < market_codec / 103541928 < 0.47
-    assert i == 200527
+    assert 0.44 < market_codec / populations[2][1] < 0.47
+    assert i == (200527 if full else 40103)
     before = _queue_footprint(queue)
     metrics = queue.metrics()
-    assert metrics["skipped"] == 190961 and metrics["done"] == 8975
-    assert metrics["pending"] == 583 and metrics["retry_wait"] == 8
+    observed = tuple(metrics[k] for k in ("skipped", "done", "pending", "retry_wait"))
+    assert observed == ((190961, 8975, 583, 8) if full else (38191, 1795, 116, 1))
 
     def protected():
         with queue._connect() as c:
@@ -2238,7 +2248,8 @@ def test_hosted_identity_floor_and_retained_snapshots(tmp_path):
                 ).digest())
         assert not expected
     assert before["file_bytes"] > storage.QUEUE_CAP_BYTES
-    assert after["file_bytes"] < 100_000_000 and after["wal_bytes"] == 0
+    assert after["file_bytes"] < (100_000_000 if full else 20_000_000)
+    assert after["wal_bytes"] == 0
     assert queue.metrics() == metrics and queue.count() == i
     assert protected() == original
     for sid, digest, text in sample:
@@ -2357,3 +2368,22 @@ def test_skip_block_backdated_admission_preserves_latest(tmp_path, monkeypatch):
     assert queue.claim_due(worker_id="w") == []
     assert queue.get(src.source_id, older.source_digest).skip_reason.endswith(job.job_id)
     assert queue.version_count(src.source_id) == 2
+
+
+def test_skip_block_tied_versions_survive_rowid_reuse_and_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1)
+    path = tmp_path / "tied"
+    queue = storage.DistillationJobQueue(path, now=lambda: 1_000_000.)
+    first = _market_snapshot()
+    second = storage.dataclasses.replace(first, title="new observation")
+    for src in (first, second):
+        job = queue.enqueue_source_record(src)
+        queue.mark_skipped(job.job_id, reason=storage.MARKET_SOURCE_SKIP_REASON)
+        assert queue.prune(now=1_100_000.)["folded"] == 1
+        queue.compact()
+        queue = storage.DistillationJobQueue(path, now=lambda: 1_000_000.)
+    assert queue.version_count(first.source_id) == 2
+    assert queue.get(first.source_id).job_id == job.job_id
+    assert queue.reset_to_pending(first.source_id).job_id == job.job_id
+    assert queue.enqueue_source_record(first).status == "skipped"
+    assert queue.count() == 2
