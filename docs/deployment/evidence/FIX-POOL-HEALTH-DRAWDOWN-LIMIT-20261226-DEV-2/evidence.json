@@ -1,18 +1,22 @@
 {
-  "r62": {
-    "scope": "Codex2 review of #9452 @ca976b1f9d: a read fetched by name or listed was not compared with the event times stored for the older writer's binding.",
-    "fixes": "At this writer's first contact, [binding, _binding_first_event_at, _binding_latest_event_at] is kept in _pool_risk_older_writer_binding_bounds, so it outlives the switch wait, a rollover and a restart. A file not yet noted is checked against its own bounds. A source of an older writer's name of that binding must lie within those times, else the history stays incomplete until the source is restored. A read naming no binding only has the upper bound. as_of and the new binding's times are not used.",
-    "trust_limit": "A source altered within the recorded times is not detected by this check. Bindings retired before the older file was written have no recorded times and are not checked by it.",
-    "verification": "r62 with the bounds check disabled: 18 failed, 2 passed (the on-boundary cases); with it: all 20 pass; pytest -n 8 services/telemetry, control-plane/persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py: 2485 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0; Offline and local only; hosted was not operated.",
+  "r63": {
+    "scope": "Codex2 review of #9452 @6844bbabff: once the id of a binding's first or latest event had been overwritten, losing that event from both database and inventory still completed the history, with the ladder start moved later.",
+    "fixes": "Each of the older writer's two binding times (the saved _pool_risk_older_writer_binding_bounds, or the file's own before first noting) must have a source of the same binding at that instant. Both instants are added to the by-name read the reader already serves, so a plain heartbeat can show one. An end without a source keeps the history incomplete and the check failed (exit 1); restoring it completes it and matches a fresh replay.",
+    "trust_limit": "Any same-binding event at the instant shows the time; its content is not compared by this check. A lost event strictly between the two times that no name, row or claim refers to is not detected. r62's limit on bindings retired before the older file was written still applies.",
+    "verification": "test_r63: 18 cases pass; with the new check disabled 12 fail (the scenario cases). pytest -n 4 services/telemetry services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py: 2503 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0. The r62 rollover/restart unit test now gives a source at both recorded times. Offline and local only; hosted was not operated.",
     "runtime_budget": {
-      "writers": "No new writer, table or schedule.",
-      "trigger": "_pool_risk_older_writer_binding_bounds is written once, with _pool_risk_older_writer_named_events, at first contact with a paper summary.",
-      "hosted_count_and_bytes": "3 summaries. One binding id <=64 B and two times <=40 B each: under 300 B per summary on disk (indent=2), under 900 B for three. Entries and caps of r61 are unchanged (r61.runtime_budget, in the r61 blob).",
-      "growth_per_day": "0 B after the first write.",
-      "cap": "One triple per summary with the byte limits above.",
-      "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist.",
-      "startup_read": "Unchanged."
+      "writers": "No new writer, table, stored key or schedule.",
+      "trigger": "Unchanged startup backfill; read-only.",
+      "hosted_count_and_bytes": "0 B added on disk. At most 2 more instants per summary in the existing by-name query, inside its 5000-row and 32 MiB caps.",
+      "growth_per_day": "0 B.",
+      "cap": "Unchanged; r61 and r62 budgets still apply.",
+      "retention_cleanup": "Unchanged."
     },
+    "manifest_sync_required": true
+  },
+  "r62": {
+    "note": "Kept verbatim under r62 in this blob (git cat-file -p <blob>); its runtime_budget still applies.",
+    "blob": "323814561126594d511af590360e4ccd12b49c52",
     "manifest_sync_required": true
   },
   "r61": {

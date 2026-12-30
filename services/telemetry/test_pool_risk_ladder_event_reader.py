@@ -2784,8 +2784,9 @@ def test_r62_a_source_outside_the_binding_times_is_not_complete(
     ("03:59:59", True), ("04:00:00", False), ("06:00:00", False), ("06:00:01", True),
 ])
 def test_r62_the_older_binding_times_outlive_a_rollover_and_restart(stamp, refused):
-    events = [dict(event_id="one", event_type="heartbeat", binding_id="b", metadata={},
-                   created_at=f"2026-12-08T{stamp}Z")]
+    events = [dict(event_id=name, event_type="heartbeat", binding_id="b", metadata={},
+                   created_at=f"2026-12-08T{at}Z")  # "start" and "end" show the two recorded times
+              for name, at in (("one", stamp), ("start", "04:00:00"), ("end", "06:00:00"))]
     stored = dict(binding_id="b", runtime_id="rt", tenant_id="t", capital_pool_id="p",
                   deployment_stage="paper", recent_lifecycle_event_ids=[],
                   _counted_fill_ids=[], _binding_first_event_at="2026-12-08T04:00:00Z",
@@ -2799,3 +2800,95 @@ def test_r62_the_older_binding_times_outlive_a_rollover_and_restart(stamp, refus
     stored = json.loads(json.dumps(stored))
     assert prs._named_event_unproven(stored, events, []) is refused
     assert prs.NAMED_BOUNDS_KEY not in prs.served_view(stored)
+
+
+def _r63_case(shape, stated, rebound=False):
+    """``(older, continued, early)``: the older file keeps one end of its binding's times from ``early``.
+
+    ``first``: the older writer wrote every day, ``early`` first. ``latest``: it stopped after a read
+    stamped before ``early`` and delivered after it, and this writer goes on with the days.
+    ``rebound`` = the days from 12/16 are another binding's, folded by this writer.
+    ``stated`` = ``beat`` states the ladder on a heartbeat, whose id a later plain heartbeat replaces.
+    """
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r63"
+    early = snap._r49_read("idle", rt, days[0], "04")
+    rest = [snap._r49_read("idle", rt, d, **({} if n < 6 else dict(ver="4.0"))) for n, d in enumerate(days)]
+    for event in rest[:6]:
+        _no_limit(event)
+    if rebound:
+        rest[6:] = [snap._r49_read("idle", rt, d, ver="4.0", binding="rtb-paper-002",
+                                   effective_at=f"{days[6]}T01:00:00Z") for d in days[6:]]
+    late = []
+    if shape == "latest":
+        late = [snap._r49_read("idle", rt, days[0], "02")]
+        _no_limit(late[0])
+    tail = []
+    if stated == "beat":
+        early.update(event_type="heartbeat", metrics={})
+        early["metadata"].pop("account_facts", None)
+        last = late[-1] if late else early
+        hour = "03" if late else "05"
+        tail = [dict(copy.deepcopy(last), event_type="heartbeat", metrics={}, metadata={},
+                     event_id=f"{rt}-{days[0]}-{hour}", created_at=f"{days[0]}T{hour}:00:00Z")]
+    older = [early, *late, *tail]
+    if shape == "latest":
+        return older, rest, early
+    kept = 6 if rebound else len(rest)
+    return [*older, *rest[:kept]], rest[kept:], early
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "rebound"])
+@pytest.mark.parametrize("stated", ["read", "beat"])
+@pytest.mark.parametrize("shape", ["first", "latest"])
+def test_r63_each_end_of_the_older_binding_times_needs_its_own_source(
+    postgres, tmp_path, monkeypatch, shape, stated, start,
+):
+    older, continued, early = _r63_case(shape, stated, rebound=start == "rebound")
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    stored = json.loads(path.read_text())
+    summary = next(iter(stored.values())) if "runtime_id" not in stored else stored
+    assert early["created_at"] in json.dumps(summary)  # the older file still states the instant
+    if continued:
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        for event in continued:
+            store.project_event(copy.deepcopy(event))
+        store.close()
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    fresh = _fresh(tmp_path, by_time)
+    listed = [e for e in by_time if e["event_id"] != early["event_id"]]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    plain = {e["event_id"] for e in by_time if e["event_type"] == "heartbeat" and not e["metadata"]}
+    source = postgres([e for e in history if e["event_id"] != early["event_id"]])  # in arrival order
+    for _ in range(2):
+        served = _upgrade(path, listed, source, [e for e in listed if e["event_id"] not in plain],
+                          _through(listed))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
+    source = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, by_time, source, [e for e in by_time if e["event_id"] not in plain],
+                          _through(by_time))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
+
+
+@pytest.mark.parametrize("end, change, unread", [
+    (1, {}, False),
+    (1, {"binding_id": "other"}, True),
+    (1, {"created_at": "2026-12-08T04:00:00.000001Z"}, True),
+    (1, {"created_at": "2026-12-08T12:00:00+08:00"}, False),
+    (2, {}, False),
+    (2, {"binding_id": ""}, True),
+])
+def test_r63_only_the_bindings_own_read_of_that_instant_shows_it(end, change, unread):
+    bounds = ["b", "2026-12-08T04:00:00Z", "2026-12-09T06:00:00Z"]
+    reads = [dict(created_at=bounds[n], binding_id="b") for n in (1, 2)]
+    reads[end - 1].update(change)
+    found = [(r["created_at"], "heartbeat", r["binding_id"]) for r in reads]
+    assert prs._binding_end_unread(bounds, found) is unread

@@ -24,7 +24,7 @@ import logging
 import math
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from services.capital.risk_policy import LADDER_REDUCE_ONLY, drawdown_ladder_step
@@ -1703,7 +1703,8 @@ def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str
     ids = (_older_writer_arrival_id(stored), claim.get("last_arrival_id"),
            *(named[0] for named in _required_events(stored)))
     instants = (stored.get(LAST_ARRIVAL_KEY) or stored.get("last_event_at"), _older_writer_latest(stored),
-                stored.get(LAST_SEEN_KEY), claim.get("last_arrival"), claim.get("latest_read"))
+                stored.get(LAST_SEEN_KEY), claim.get("last_arrival"), claim.get("latest_read"),
+                *(_older_binding_bounds(stored) or ())[1:])
     return (sorted({v for v in ids if isinstance(v, str) and v}),
             sorted({v for v in instants if isinstance(v, str) and _parse(v) is not None}))
 
@@ -1936,6 +1937,25 @@ def _binding_bounds(summary: Mapping[str, Any]) -> Optional[list[Optional[str]]]
     return [binding, first, latest] if binding and (first or latest) else None
 
 
+def _older_binding_bounds(stored: Mapping[str, Any]) -> Optional[Sequence[Any]]:
+    """The older writer's ``_binding_bounds``: saved once this writer noted it, else still on the summary."""
+    noted = stored.get(HEARTBEAT_SEEN_KEY) is not None
+    return stored.get(NAMED_BOUNDS_KEY) if noted else _binding_bounds(stored)
+
+
+def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[Any, ...]]) -> bool:
+    """Whether the first or latest instant the older writer accepted of its binding has no source left.
+
+    Each is the time of an event it folded, whose id a later one may have replaced. Any event of that
+    binding at that instant, a plain heartbeat included, shows the time; ``found`` starts
+    ``(time, kind, binding)``.
+    """
+    if not bounds:
+        return False
+    read = {_parse(seen[0]) for seen in found if seen[2] == bounds[0]}
+    return any(end is not None and _parse(end) not in read for end in bounds[1:])
+
+
 def _outside_binding_bounds(bounds: Optional[Sequence[Any]], binding: Any, seen_binding: str, at: Any) -> bool:
     """Whether a source of the older writer's name lies outside what it had accepted of that binding.
 
@@ -1956,7 +1976,8 @@ def _named_event_unproven(
 ) -> bool:
     """True when a named event is gone, or is no longer of that time, kind and binding.
 
-    One the older writer named must also lie within the event times it recorded for that binding.
+    One the older writer named must also lie within the event times it recorded for that binding,
+    and each of those two times must itself still have a source.
 
     Another read of equal value does not stand in for it. One the list leaves out must be
     fetched by name and shown to be a read the history never holds, such as a plain heartbeat.
@@ -1978,7 +1999,9 @@ def _named_event_unproven(
         required.append([claim["last_arrival_id"], claim.get("last_arrival"), None, claim.get("binding_id")])
     # Only the older writer's names answer to its bounds; this writer's later events extend past them.
     noted = stored.get(HEARTBEAT_SEEN_KEY) is not None
-    bounds = stored.get(NAMED_BOUNDS_KEY) if noted else _binding_bounds(stored)
+    bounds = _older_binding_bounds(stored)
+    if _binding_end_unread(bounds, found.values()):
+        return True
     older_names = len(stored.get(NAMED_EVENTS_KEY) or []) if noted else len(required)
     for index, (event_id, at, kind, binding, *source) in enumerate(required):
         if event_id not in found:
