@@ -583,6 +583,8 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch, first_ti
         summary = receipt["storage_refs"]["summary"]
         assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (new, reused)
         assert runtime.store.get_watermark(SOURCE).value == f"{finished}#{run}"
+        saved = runtime.store.get_receipt(receipt["ingest_run_id"])
+        print("TAIEX_RECEIPT", run, new, reused, len(json.dumps(saved.to_dict(), separators=(",", ":"))))
         return receipt
 
     if first_tick_repeats:
@@ -599,6 +601,9 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch, first_ti
                     for line in path.read_bytes().splitlines()]
 
         initial = stored()
+        raw = [line for path in (root / "raw").rglob("*.jsonl") for line in path.read_bytes().splitlines()]
+        assert len(raw) == len(initial) == 3
+        assert len(runtime.evidence_repository.list_source_records()) == 3
         assert sorted(r["metadata"]["collector"]["run_id"] for r in initial) == ["run-1", "run-1", "run-2"]
         assert all(r.metadata["collector_market_bundle"]["row_count"] == 1
                    for r in runtime.evidence_repository.list_source_records())
@@ -807,13 +812,18 @@ def test_taiex_digest_receipt_replay(tmp_path, days):
     records = source.pull().records
     assert len(records) == days
     original = save(records)
+    if days == 450:
+        # Pre-change journal rows used delivery order, here descending.
+        from services.source_ingestion.pipeline import _collector_evidence_id, _collector_market_group
+        ids = [_collector_evidence_id(_collector_market_group(r)) for r in records]
+        assert set(ids) == {bundle.evidence_bundle_id for bundle in repo.list_bundles()}
+        original = store.upsert_receipt(replace(original, evidence_refs={
+            "evidence_bundle_ids": ids, "evidence_bundle_id": ids[-1]}))
     store.reload()
     receipt = store.get_receipt(original.ingest_run_id)
     proof = receipt.evidence_refs
     assert "evidence_bundle_ids" not in proof and proof["evidence_bundle_id_count"] == days
     assert len(proof["evidence_bundle_ids_sha256"]) == 64
-    assert max(len(line) for line in store.path.read_bytes().splitlines(keepends=True)
-               if json.loads(line)["record_type"] == "ingest_receipt") <= RECEIPT_LINE_BUDGET_BYTES
     before = {p: p.stat().st_size for p in (tmp_path / "store").rglob("*.jsonl")}
     for batch in (records, records[7:9]):
         summary = save(batch).storage_refs["summary"]
@@ -841,14 +851,21 @@ def test_taiex_digest_receipt_replay(tmp_path, days):
             with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
                 save(batch[-1:])
         store.upsert_receipt(added)
-    for bad in ({"evidence_bundle_id_count": days - 1}, {"evidence_bundle_ids_sha256": "0" * 64}):
+    largest = max(len(line) for line in store.path.read_bytes().splitlines(keepends=True)
+                  if json.loads(line)["record_type"] == "ingest_receipt")
+    assert largest <= RECEIPT_LINE_BUDGET_BYTES
+    assert len(before) == 2 * days
+    print("TAIEX_DIGEST", days, len(before), sum(before.values()), largest)
+    for bad in ({"evidence_bundle_id_count": days - 1}, {"evidence_bundle_ids_sha256": "0" * 64},
+                {"evidence_bundle_id": "wrong-bundle"}):
         store.upsert_receipt(replace(receipt, evidence_refs={**proof, **bad}))
         store.reload()
         with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
             save(records[7:9])
 
 
-def test_partial_replay_after_producing_receipt_expires(tmp_path):
+@pytest.mark.parametrize("both_survive", [False, True])
+def test_partial_replay_after_producing_receipt_expires(tmp_path, both_survive):
     from services.source_ingestion.pipeline import SourceEvidenceError
 
     first, _, _ = bundle(tmp_path / "first", SPECS[0], count=1)
@@ -859,6 +876,8 @@ def test_partial_replay_after_producing_receipt_expires(tmp_path):
     assert len(original.storage_refs["normalized_refs"]) == 1
     replay = save(a)
     assert len(replay.evidence_refs["evidence_bundle_ids"]) == 1
+    if both_survive:
+        save(b)
     # Make only the original older than the retention window and unpin it.
     old = datetime.now(timezone.utc) - timedelta(days=32)
     store.upsert_run(replace(store.get_run(original.ingest_run_id), started_at=old))
@@ -867,5 +886,8 @@ def test_partial_replay_after_producing_receipt_expires(tmp_path):
     store.reload()
     assert store.get_receipt(original.ingest_run_id) is None
     assert save(a).storage_refs["summary"]["reused_record_count"] == 1
-    with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
-        save(b)
+    if both_survive:
+        assert save(a + b).storage_refs["summary"]["reused_record_count"] == 2
+    else:
+        with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+            save(b)

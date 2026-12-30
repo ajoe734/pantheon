@@ -1946,7 +1946,8 @@ class IngestPipelineService:
             return persist_market_data_storage_refs(self.manager, self.market_data_storage_writer, result)
         refs = _CollectorMarketRefs()
         fresh = []
-        reused_files = {}
+        reused_files: dict[str, set[tuple[str, str, str]]] = {}
+        reused_receipts: dict[str, IngestReceipt] = {}
         requested = {_collector_market_group(r)[-2:] for r in result.records
                      if not r.is_rejected and r.metadata.get("dataset") not in SURVIVORSHIP_AUX_KEYED_DATASETS}
         owners: dict[tuple[str, str, str], tuple[Path, str, list[IngestReceipt]]] = {}
@@ -1984,18 +1985,16 @@ class IngestPipelineService:
         unverified = set()
         proofs = {}
         for run_file, (raw_path, uri, receipts) in owners.items():
-            attested = {}
             for receipt in receipts:
                 if receipt.ingest_run_id not in proofs:
                     proofs[receipt.ingest_run_id] = _collector_receipt_ids(receipt, result.records)
-                for evidence_id in proofs[receipt.ingest_run_id]:
-                    attested[evidence_id] = receipt
             for stored in _collector_partition_rows(Path(uri), raw_path=raw_path):
                 origin = _collector_market_group(stored)
                 if origin[0] != connector.connector_id or origin[-2:] != run_file[:2]:
                     raise SourceEvidenceError("Collector normalized row does not match completed bundle receipt")
                 identity = _collector_row_identity(stored)
-                owner = attested.get(_collector_evidence_id(origin))
+                evidence_id = _collector_evidence_id(origin)
+                owner = next((r for r in receipts if evidence_id in proofs[r.ingest_run_id]), None)
                 if owner is None:
                     if receipts[0].ingest_run_id == Path(uri).stem:
                         raise SourceEvidenceError("Collector normalized row does not match completed bundle receipt")
@@ -2018,16 +2017,17 @@ class IngestPipelineService:
                 origin, uri, owner = matches.get(group[3]) or next(iter(matches.values()))
                 refs.origins[(*identity, group[3])] = (origin, uri)
                 run_file = (*key, Path(uri).name)
-                reused_files[run_file] = owner.storage_refs
+                reused_receipts[owner.ingest_run_id] = owner
+                reused_files.setdefault(owner.ingest_run_id, set()).add(run_file)
             elif identity in unverified:
                 raise SourceEvidenceError("Collector row lacks a completed bundle receipt")
             else:
                 # Repeated deliveries within one tick share a single new row
                 # only for the same physical bundle, capture and payload.
-                key = (*identity, group[3], record.metadata.get("collector_capture_time"),
-                       json.dumps(record.metadata.get("normalized_row"), sort_keys=True))
-                if key not in pending:
-                    pending.add(key)
+                pending_key = (*identity, group[3], record.metadata.get("collector_capture_time"),
+                               json.dumps(record.metadata.get("normalized_row"), sort_keys=True))
+                if pending_key not in pending:
+                    pending.add(pending_key)
                     fresh.append(record)
         protected = self._pending_corporate_action_protected_paths(connector.connector_id)
         refs.update(persist_market_data_storage_refs(
@@ -2043,9 +2043,9 @@ class IngestPipelineService:
         new_count = refs["summary"]["normalized_row_count"]
         for key in ("raw_refs", "normalized_refs", "feature_refs"):
             by_uri = {r["uri"]: r for r in refs[key]}
-            for run_file, stored in reused_files.items():
-                for ref in stored.get(key, ()):
-                    if _collector_run_file(ref) == run_file:
+            for run_id, files in reused_files.items():
+                for ref in reused_receipts[run_id].storage_refs.get(key, ()):
+                    if _collector_run_file(ref) in files:
                         by_uri.setdefault(ref["uri"], ref)
             refs[key] = list(by_uri.values())
         refs["summary"] = {
