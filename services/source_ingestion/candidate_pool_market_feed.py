@@ -896,7 +896,9 @@ _ROW_SYMBOL = re.compile(rb'"symbol(?:_canonical)?"\s*:\s*"?\s*([0-9A-Za-z]+)')
 # surviving rows, so it cannot certify either run-file coverage or the earliest publication time.
 _FlowSignature = tuple[tuple[Path, int, int, int, int, int], ...]
 _FlowLines = dict[Path, tuple[int, ...]]
-_FLOW_INDEX: dict[tuple[Any, ...], _FlowLines] = {}
+# The 504 slots are shared across requests. A new generation of a day must
+# replace its own slot, or repeated pulls evict unchanged days in scan order.
+_FLOW_INDEX: dict[tuple[Any, ...], tuple[_FlowSignature, _FlowLines]] = {}
 _FLOW_INDEX_MAX_FILES_PER_DAY = 128
 _FLOW_INDEX_MAX_LINES_PER_DAY = 3 * MAX_FLOW_SYMBOLS
 
@@ -1053,9 +1055,10 @@ def _read_flow_series(
         runs = list(group)
         day = directory.name.removeprefix("date=")
         signature = _flow_signature(runs)
-        key = (request, signature)
+        key = (request, directory)
         with _CACHE_LOCK:
-            index = _FLOW_INDEX.get(key) if day in published else None
+            entry = _FLOW_INDEX.get(key) if day in published else None
+        index = entry[1] if entry is not None and entry[0] == signature else None
         try:
             versions, outside_window = _flow_versions(runs, fields, wanted, codes, published, index)
         except (ValueError, OSError, EOFError):
@@ -1081,9 +1084,9 @@ def _read_flow_series(
                 and sum(map(len, selected.values())) <= _FLOW_INDEX_MAX_LINES_PER_DAY
                 and signature == _flow_signature(runs)):
             with _CACHE_LOCK:
-                while len(_FLOW_INDEX) >= MAX_BARS_PER_SYMBOL:
+                _FLOW_INDEX[key] = (signature, selected)
+                while len(_FLOW_INDEX) > MAX_BARS_PER_SYMBOL:
                     _FLOW_INDEX.pop(next(iter(_FLOW_INDEX)))
-                _FLOW_INDEX[key] = selected
     return out
 
 

@@ -1138,3 +1138,31 @@ def test_t86_rechecks_skipped_copy_if_it_changes_during_indexed_seek(tmp_path, m
     result = feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day])
     assert reads == [first, first, other]
     assert result == _all_run_reference(paths, _FLOW_FIELDS, symbols, [day])
+
+
+def test_t86_full_index_rescans_only_latest_day_after_each_new_copy(tmp_path, monkeypatch):
+    days = ("2024-11-11", "2024-11-12", "2024-11-13", "2024-11-14", "2024-11-15")
+    monkeypatch.setattr(feed, "MAX_BARS_PER_SYMBOL", len(days))
+    monkeypatch.setattr(feed, "_FLOW_INDEX", {})
+    symbols = tuple(f"{10000 + i}.TW" for i in range(60))
+    first = [_t86_run(tmp_path, monkeypatch, day, len(symbols)) for day in days]
+    paths = []
+    for path in first:
+        duplicate = path.with_name("run-01.jsonl")
+        duplicate.write_bytes(path.read_bytes())
+        paths.extend([path, duplicate])
+    opened = _track_flow_opens(monkeypatch)
+    feed._read_flow_series(paths, _FLOW_FIELDS, symbols, days)
+    assert opened == paths
+    assert len(feed._FLOW_INDEX) == len(days)
+
+    for number, value in [(2, b"6600000"), (3, b"6500000")]:
+        new = first[-1].with_name(f"run-{number:02}.jsonl")
+        new.write_bytes(first[-1].read_bytes().replace(
+            b'"foreign_net_shares":6500000', b'"foreign_net_shares":' + value))
+        paths.append(new)
+        expected = _all_run_reference(paths, _FLOW_FIELDS, symbols, days)
+        opened.clear()
+        assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, days) == expected
+        assert opened == first[:-1] + [p for p in paths if p.parent == new.parent]
+        assert len(feed._FLOW_INDEX) == len(days)
