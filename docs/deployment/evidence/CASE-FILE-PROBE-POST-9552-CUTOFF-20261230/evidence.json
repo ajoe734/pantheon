@@ -1,0 +1,59 @@
+{
+  "task_id": "CASE-FILE-PROBE-POST-9552-CUTOFF-20261230",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "new_persistent_writer": false,
+  "new_schedule": false,
+  "manifest_sync_required": false,
+  "hosted_writes": 0,
+  "behavior": {
+    "cli_default_cut": "POST_9552_AFTER = 2026-12-30T21:11:02Z",
+    "previous_cut_retained": "FIXED_AFTER = 2026-12-23T01:52:36Z, no longer the CLI default; services/control-plane/bff/tests/test_case_file_views.py (outside this task's scope) still replays it through run()",
+    "judged": "composed_at after the cut, plus missing or unreadable composed_at (unchanged); any search_timeout there exits 1",
+    "history": "everything at or before the cut stays counted by verdict and reason in diagnostics.time_split.at_or_before, now one group covering both earlier windows",
+    "override": "ACCEPTANCE_CASE_FILE_AFTER unchanged",
+    "unchanged": "judging rules, thresholds, reads, output shape; no record is deleted or backfilled"
+  },
+  "hosted_cutoff_alignment": {
+    "source": "GitHub run, job, log and artifact reads of Pantheon Nonprod Deploy 52836377534 and Dev State Probes 52846529711",
+    "served_backend": "d0f985227c93d70a5c704b94f355bab9917ef011 (merge of #9552)",
+    "previous_backend": "35489d829db1e31364a4560eac2bc4a34f44c324 (does not contain #9552)",
+    "run_conclusion": "success",
+    "window_note": "Deploy job 163558656823 log: the research, persona, consultation, evolution, operator-bff and agora-interaction-worker containers were recreated 21:08:16Z-21:09:31Z, before the cut; the last of them started 21:11:55Z. Later times are not used: deploy job end 21:23:41Z, controller accept of the FE/BFF pair 21:31:52.566780Z, switch job 163580565161 end 21:34:31Z. A cut at any of the last two would count a new-code timeout from the minutes before it as history.",
+    "last_recorded_hosted_result": {
+      "run": "Dev State Probes 52846529711, generated 2026-12-30T21:54:12Z, served d0f985227c with the previous probe",
+      "cut_used": "2026-12-23T01:52:36Z",
+      "after": {
+        "case_files": 22,
+        "relevant": 21,
+        "failed": 1,
+        "reasons": {
+          "search_timeout": 1
+        }
+      },
+      "at_or_before": {
+        "case_files": 29,
+        "relevant": 10,
+        "not_relevant": 15,
+        "failed": 4
+      },
+      "unknown": {
+        "case_files": 0
+      },
+      "inference_for_new_cut": "Verdict and reason counts match the pre-#9552 run 52831551821 (20:23:12Z), so no new case file appears to have been composed by then; if so the new cut judges 0 and exits 77 no_case_file_after_cut, not a pass. The public output carries no per-row composed_at to prove it."
+    },
+    "hosted_run_of_this_change": "not_verified: the state probes run the probe from the served revision, so it takes effect only after this change is deployed; a pass also needs case files composed after the cut",
+    "cut": "2026-12-30T21:11:02Z, the release_switched_at recorded in state verdict artifact 18279149476 of run 52846529711",
+    "review_correction": "Head db6cb9c7fa used the switch job end 21:34:31Z; reopened by Antigravity on PR #9566."
+  },
+  "test_replay": {
+    "runner": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider",
+    "results": {
+      "acceptance/test_case_file_research_evidence.py": "70 passed, exit 0",
+      "services/control-plane/bff/tests/test_case_file_views.py + services/knowledge/test_case_file.py + services/knowledge/test_case_file_integration.py": "187 passed, 1 skipped, 45 subtests passed, exit 0",
+      "scripts/test_dev_acceptance_stage.py -k 'case_file or state_probe'": "34 passed, 493 deselected, exit 0"
+    },
+    "residual_replay": "test_pre_9552_meeting_timeout_is_history_and_any_later_timeout_fails: a pre-cut meeting timeout with 1 or 100 later passing case files exits 0; a timeout at 21:11:03Z, 21:32:00Z or 21:34:31Z exits 1; with no later case file it exits 77"
+  },
+  "changed_existing_tests": "Default-cut expectations moved to 2026-12-30T21:11:02Z, and samples meant to be after the cut moved to 2026-12-31. No assertion on verdicts or counts was relaxed."
+}
