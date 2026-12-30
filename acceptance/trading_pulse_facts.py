@@ -201,8 +201,9 @@ def _report_value(raw):
     """The time this report is attributed to, as supplied.
 
     collected_at, else last_event_at, else the heartbeat. The owner writes
-    staleness.last_known_at from last_heartbeat_at and a rebind clears that
-    heartbeat, so without both, equal, there is no report time. The owner's
+    staleness.last_known_at only once last_heartbeat_at expires, and a rebind
+    clears that heartbeat. So an expired or degraded report needs both, naming
+    one instant; a fresh one has only the heartbeat. The owner's
     event watermark is not one: it can raise a valuation bound but does not say
     when this report was made.
     """
@@ -211,7 +212,16 @@ def _report_value(raw):
         return primary
     stale = raw.get("staleness")
     known = stale.get("last_known_at") if isinstance(stale, dict) else None
-    return known if known == raw.get("last_heartbeat_at") else None
+    beat = raw.get("last_heartbeat_at")
+    if known is None:
+        return None if _heartbeat_stale(raw) or _telemetry_degraded(raw) else beat
+    return known if _same_instant(known, beat) else None
+
+
+def _same_instant(left, right):
+    """True when two readable zoned times name one instant, however each is spelled."""
+    at = _time(left)
+    return at is not None and at == _time(right)
 
 
 def _valuation_bound(raw):
@@ -223,7 +233,7 @@ def _valuation_bound(raw):
     """
     collected = raw.get("collected_at")
     bound = _source_bound(raw.get("last_event_at") if collected is None else collected)
-    if bound is None or collected is None or collected != raw.get("last_event_at"):
+    if bound is None or collected is None or not _same_instant(collected, raw.get("last_event_at")):
         return bound
     latest = _source_bound(raw.get("_binding_latest_event_at"))
     return latest if latest is not None and latest > bound else bound

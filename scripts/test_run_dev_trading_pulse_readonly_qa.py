@@ -1229,7 +1229,7 @@ from acceptance.test_trading_pulse_operator import (  # noqa: E402
     PAUSED_SOURCE_MUTATIONS, TWO_MEMBER_SUBTOTAL, _PAUSED_ROOT_ROWS, mutate_paused_source, paused_three_row_world,
     publish_qinghe_scalar, _CASH_REPORT_TIMES, time_qinghe_report,
     _VALUATION_BOUND_TIMES, bound_qinghe_valuation,
-    _ATTRIBUTION_TIMES, attribute_qinghe_report,
+    _ATTRIBUTION_TIMES, attribute_qinghe_report, _ATTRIBUTION_FRESH,
 )
 
 # --- TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230 -------------------------
@@ -1731,6 +1731,7 @@ def test_browser_witness_attributes_a_report_within_its_binding(tmp_path, case, 
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL if members == 2 else 17978.110563, abs=1e-6)
     if members == 2:
         assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
-    if not scalar and members == 2:
+    # A fresh row keeps its own unchanged recovery; only the carried subtotal needs the report time.
+    if not scalar and members == 2 and case not in _ATTRIBUTION_FRESH:
         row = next(r for r in src["rows"] if r["runtime_id"] == "rt-ad81501b")
         assert row["pnl"] is None

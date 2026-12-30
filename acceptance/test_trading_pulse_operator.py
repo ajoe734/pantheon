@@ -3450,7 +3450,7 @@ def time_qinghe_report(raws, collected, last_event, cash):
         if second is None:
             raw.pop(key, None)
         else:
-            raw[key] = f"2026-12-07T23:36:{second}Z"
+            raw[key] = second if isinstance(second, str) else f"2026-12-07T23:36:{second}Z"
 
 
 @pytest.mark.parametrize("scalar", [False, True])
@@ -3479,6 +3479,9 @@ _VALUATION_BOUND_TIMES = [
     # A late heartbeat rewinds both report times below the owner's same-binding event.
     (30, 30, 31, 31, 3), (30, 30, 31, 32, 2), (30, 30, None, 31, 2), (30, 30, 29, 31, 2),
     (30, 31, 31, 31, 2), (30, 30, "2099-01-01T00:00:00Z", 31, 2), (30, 30, "unreadable", 31, 2),
+    # The same instant, however spelled, is one delivery; another instant is not.
+    (30, "2026-12-08T07:36:30+08:00", 31, 31, 3), (30, "2026-12-07T23:36:30+00:00", 31, 31, 3),
+    (30, "2026-12-07T23:36:30+08:00", 31, 31, 2),
 ]
 
 
@@ -3541,6 +3544,28 @@ _ATTRIBUTION_TIMES["beat_only"] = (None, None, None, None, _KNOWN, 2)
 # A primary time needs no heartbeat.
 _ATTRIBUTION_TIMES["collected_without_beat"] = (_AFTER, None, _KNOWN, None, _LATER, 3)
 _ATTRIBUTION_BEATS["collected_without_beat"] = None
+# One instant spelled two ways is still the owner's one heartbeat.
+for _case, _known_at, _beat, _members in (
+        ("known_offset_spelling", "2026-12-30T05:57:13+00:00", _KNOWN, 3),
+        ("beat_offset_spelling", _KNOWN, "2026-12-30T13:57:13+08:00", 3),
+        ("beat_other_instant", _KNOWN, "2026-12-30T05:57:13+08:00", 2),
+        ("unzoned_pair", "2026-12-30T05:57:13", "2026-12-30T05:57:13", 2)):
+    _ATTRIBUTION_TIMES[_case] = (None, None, _known_at, None, _KNOWN, _members)
+    _ATTRIBUTION_BEATS[_case] = _beat
+# No expiry signal: the owner writes no staleness, so the heartbeat stands alone.
+# Each value is the health_summary served with it.
+_ATTRIBUTION_FRESH = {}
+for _case, _beat, _health, _members in (
+        ("fresh_beat", _PAUSED_SNAP, None, 3),
+        ("fresh_beat_telemetry_ok", _PAUSED_SNAP, {"telemetry": "ok"}, 3),
+        ("fresh_beat_before_binding", "05:00:00", None, 2),
+        ("fresh_beat_future", "2099-01-01T00:00:00Z", None, 2),
+        ("fresh_beat_unreadable", "bad", None, 2),
+        ("fresh_no_beat", None, None, 2),
+        ("degraded_beat_without_staleness", _PAUSED_SNAP, {"telemetry": "degraded"}, 2)):
+    _ATTRIBUTION_TIMES[_case] = (None, None, None, None, _KNOWN, _members)
+    _ATTRIBUTION_BEATS[_case] = _beat
+    _ATTRIBUTION_FRESH[_case] = _health
 
 
 def attribute_qinghe_report(bindings, raws, case, field, scalar):
@@ -3561,6 +3586,11 @@ def attribute_qinghe_report(bindings, raws, case, field, scalar):
         record.pop(key, None)
         if value is not None:
             record[key] = at(value)
+    if case in _ATTRIBUTION_FRESH:
+        raw.pop("staleness")
+        raw.pop("health_summary")
+        if _ATTRIBUTION_FRESH[case]:
+            raw["health_summary"] = dict(_ATTRIBUTION_FRESH[case])
     if scalar:
         publish_qinghe_scalar(raws)
     return members
