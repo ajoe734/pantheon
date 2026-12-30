@@ -1172,7 +1172,7 @@ LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only o
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
 LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
 NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding, source?, facts?] it held
-NAMED_BOUNDS_KEY = "_pool_risk_older_writer_binding_bounds"  # [binding, first, latest, its last arrival id]
+NAMED_BOUNDS_KEY = "_pool_risk_older_writer_binding_bounds"  # [binding, first, latest, last arrival id, _older_marks]
 _MAX_NAMED_EVENTS = 5000  # distinct ids, the reader's event bound; more can never be proven
 _MAX_NAMED_EVIDENCE_BYTES = 2_800_000  # their entries as json.dumps text; past it nothing is proven
 _NAMED_METRICS = {  # summary metric -> the event keys that carry it
@@ -1715,6 +1715,7 @@ def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str
            *(named[0] for named in _required_events(stored)))
     instants = (stored.get(LAST_ARRIVAL_KEY) or stored.get("last_event_at"), _older_writer_latest(stored),
                 stored.get(LAST_SEEN_KEY), claim.get("last_arrival"), claim.get("latest_read"),
+                _older_binding_marks(stored).get("attempt"),
                 *(_older_binding_bounds(stored) or ())[1:3])
     return (sorted({v for v in ids if isinstance(v, str) and v}),
             sorted({v for v in instants if isinstance(v, str) and _parse(v) is not None}))
@@ -1954,6 +1955,71 @@ def _older_binding_bounds(stored: Mapping[str, Any]) -> Optional[Sequence[Any]]:
     return stored.get(NAMED_BOUNDS_KEY) if noted else _binding_bounds(stored)
 
 
+def _older_marks(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """What the older writer kept of its binding that this writer later advances or clears."""
+    fills = summary.get("ledger_fill_count")
+    lineage = summary.get("paper_account_lineage_binding_ids")
+    return {
+        "attempt": _bounded_ladder_text(summary.get("_valuation_attempt_at"), _MAX_POLICY_OBSERVED_AT_BYTES),
+        "fills": fills if isinstance(fills, int) else None,
+        "lineage": [b for v in lineage[-64:] if (b := _bounded_ladder_text(v, _MAX_LADDER_BINDING_ID_BYTES))]
+        if isinstance(lineage, list) else None,
+        "traced": bool(summary.get("trace_id")),
+    }
+
+
+def _older_binding_marks(stored: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The older writer's ``_older_marks``, saved with its binding times."""
+    if stored.get(HEARTBEAT_SEEN_KEY) is None:
+        return _older_marks(stored)
+    bounds = stored.get(NAMED_BOUNDS_KEY) or ()
+    return bounds[4] if len(bounds) > 4 else {}
+
+
+def _telemetry_attempt(ev: Mapping[str, Any]) -> Optional[datetime]:
+    """The valuation attempt instant either writer records from a state read's telemetry."""
+    from services.telemetry import runtime_summary  # it imports this module
+
+    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+    perf = meta.get("performance_telemetry")
+    if ev.get("event_type") not in runtime_summary._STATE_CARRIER_EVENT_TYPES or not isinstance(perf, Mapping):
+        return None
+    diag = perf.get("diagnostic") if isinstance(perf.get("diagnostic"), Mapping) else {}
+    at = runtime_summary._strict_rfc3339(ev.get("created_at"))[1]
+    attempted = runtime_summary._strict_rfc3339(perf.get("attempted_at") or diag.get("attempted_at"))[1]
+    return min(attempted, at) if attempted and at else attempted or at
+
+
+def _attempt_unread(marks: Mapping[str, Any], binding: Any, found: Iterable[tuple[Any, ...]]) -> bool:
+    """Whether the older writer's latest valuation attempt instant has no source left.
+
+    A state read's telemetry gives it, or the quotes of a valuation snapshot; ``found`` starts
+    ``(time, kind, binding, event)``.
+    """
+    held = _parse(marks.get("attempt"))
+    return held is not None and not any(
+        seen[2] == binding and (
+            _telemetry_attempt(seen[3]) == held
+            or (seen[1] in ("pnl_snapshot", "drawdown_snapshot") and _parse(seen[0]) == held
+                and isinstance((seen[3].get("metadata") or {}).get("mark_refs"), list)))
+        for seen in found)
+
+
+def _reported_fill_counts(ev: Mapping[str, Any]) -> list[int]:
+    """The ledger fill counts the older writer takes the maximum of from ``ev``."""
+    from services.telemetry import runtime_summary  # it imports this module
+
+    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+    sources: list[Any] = []
+    if ev.get("event_type") in runtime_summary._STATE_CARRIER_EVENT_TYPES:
+        sources = [meta.get("account_facts"), meta.get("performance_telemetry")]
+    elif ev.get("event_type") in ("pnl_snapshot", "drawdown_snapshot") \
+            and meta.get("derived_from_threshold_evaluation") is not True:
+        sources = [ev.get("metrics")]
+    return [count for source in sources if isinstance(source, Mapping)
+            and type(count := source.get("fill_count")) is int and count >= 0]
+
+
 def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[Any, ...]]) -> bool:
     """Whether the first or latest instant the older writer accepted of its binding has no source left.
 
@@ -1969,11 +2035,13 @@ def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[A
 
 def _left_trace_missing(
     stored: Mapping[str, Any], named: Sequence[Sequence[Any]], ev: Mapping[str, Any],
+    bounds: Sequence[Any],
 ) -> bool:
     """Whether reading ``ev`` would have left something ``stored`` does not hold, by the older writer's rules.
 
-    A receipt, observation or metric it would still keep and does not shows it was never read. What
-    a bounded list, the series' quarter floor or its lineage filter can have dropped shows nothing.
+    A receipt, observation, metric or running maximum it would still keep and does not shows it was
+    never read. What a bounded list, the series' quarter floor or its lineage filter can have dropped
+    shows nothing. ``bounds`` are its binding times: only that binding's reads are asked about.
     """
     from services.telemetry import runtime_summary  # it imports this module
 
@@ -1981,6 +2049,21 @@ def _left_trace_missing(
     metrics = ev.get("metrics") if isinstance(ev.get("metrics"), Mapping) else {}
     created, kind = ev.get("created_at"), ev.get("event_type")
     boundary = runtime_summary._strict_rfc3339(created)[1]
+    marks = _older_binding_marks(stored)
+    attempt, held_attempt = _telemetry_attempt(ev), _parse(marks.get("attempt"))
+    if attempt is not None and (held_attempt is None or attempt > held_attempt):
+        return True
+    if any(marks.get("fills") is None or count > marks["fills"] for count in _reported_fill_counts(ev)):
+        return True
+    if str(ev.get("trace_id") or "").strip() and marks.get("traced") is False:
+        return True
+    # A retirement stays for its binding; a later one only replaces its id.
+    if kind == "runtime_retired" and not any(entry[4:5] == ["retired"] for entry in named):
+        return True
+    if kind == "paper_fill_simulated" and _receipt_written_by(stored, ev, "counted_fill", None):
+        counted = {entry[0] for entry in named if entry[4:5] == ["counted_fill"]}
+        if ev.get("event_id") not in counted and len(counted) < runtime_summary._COUNTED_FILL_IDS_LIMIT:
+            return True
     if _lifecycle_trace_id(ev):
         # Every one is listed until newer ones push it off the end of the bounded list.
         listed = {entry[0] for entry in named if entry[4:5] == ["recent_lifecycle"]}
@@ -1990,7 +2073,10 @@ def _left_trace_missing(
         key = tuple(str(meta.get(k) or "").strip() for k in ("decision_id", "instrument_id"))
         rows = stored.get("instrument_counterfactuals") or ()
         kept = {(str(r.get("decision_id")), str(r.get("instrument_id"))) for r in rows if isinstance(r, Mapping)}
-        if all(key) and key not in kept and len(rows) < runtime_summary._MAX_INSTRUMENT_COUNTERFACTUAL_ROWS:
+        # A full list keeps the greatest "decision|instrument" keys.
+        if all(key) and key not in kept and (
+                len(rows) < runtime_summary._MAX_INSTRUMENT_COUNTERFACTUAL_ROWS
+                or "|".join(key) > min("|".join(k) for k in kept)):
             return True
     echo = meta.get("derived_from_threshold_evaluation") is True
     # A metric is kept until one at least as late replaces it.
@@ -2009,9 +2095,12 @@ def _left_trace_missing(
     for source, row in series:
         if row is None:
             continue
-        probe = {"paper_account_lineage_binding_ids": stored.get("paper_account_lineage_binding_ids"),
+        probe = {"paper_account_lineage_binding_ids": marks.get("lineage"),
                  "quarter_equity_observations": [{**row, "binding_id": _event_binding_id(ev, meta)}]}
-        runtime_summary._bound_account_series(probe, event_at=max(newest, default=None))
+        # The older writer also trimmed to the quarter of its binding's latest event.
+        latest = _parse(bounds[2])
+        runtime_summary._bound_account_series(
+            probe, event_at=max([*newest, *([latest] if latest else [])], default=None))
         if not probe["quarter_equity_observations"]:
             continue
         # A quarter row is kept once however many reads state it; an order row is kept per event.
@@ -2048,7 +2137,7 @@ def _older_writer_readable(
 
     def can_have_read(seen: tuple[Any, ...]) -> bool:
         at, kind, _, ev, seq = seen
-        if _left_trace_missing(stored, named, ev):
+        if seen[2] != bounds[0] or _left_trace_missing(stored, named, ev, bounds):
             return False
         if _lifecycle_trace_id(ev):
             return True  # a full receipt list can have dropped it
@@ -2111,9 +2200,10 @@ def _named_event_unproven(
     noted = stored.get(HEARTBEAT_SEEN_KEY) is not None
     bounds = _older_binding_bounds(stored)
     older_names = len(stored.get(NAMED_EVENTS_KEY) or []) if noted else len(required)
-    if bounds and _binding_end_unread(bounds, _older_writer_readable(
-            stored, found, required[:older_names], bounds, _bounds_arrival_id(stored))):
-        return True
+    if bounds:
+        read = _older_writer_readable(stored, found, required[:older_names], bounds, _bounds_arrival_id(stored))
+        if _binding_end_unread(bounds, read) or _attempt_unread(_older_binding_marks(stored), bounds[0], read):
+            return True
     for index, (event_id, at, kind, binding, *source) in enumerate(required):
         if event_id not in found:
             return True
@@ -4469,7 +4559,7 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
             current[NAMED_EVENTS_KEY] = named
         if bounds := _binding_bounds(current):  # a rollover resets them
             current[NAMED_BOUNDS_KEY] = [*bounds, _bounded_ladder_text(
-                current.get("last_event_id"), _MAX_LADDER_BINDING_ID_BYTES)]
+                current.get("last_event_id"), _MAX_LADDER_BINDING_ID_BYTES), _older_marks(current)]
         if POLICY_KEY in current and not current.get(POLICY_OBSERVED_AT_KEY):
             # The older writer's last arrival, before this one replaces it.
             arrival = _bounded_ladder_text(current.get("last_event_at"), _MAX_POLICY_OBSERVED_AT_BYTES)

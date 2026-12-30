@@ -3126,3 +3126,129 @@ def test_r65_both_cursors_share_one_event_budget(postgres, snapshots, refused):
         assert result["complete"] is True
         ids = {e["event_id"] for e in result["events"]} | {a["event_id"] for a in result["order_anchors"]}
         assert len(ids) == 5000
+
+
+def _r66_event(template, name, event_type, *, hour="04", **extra):
+    out = dict(copy.deepcopy(template), event_id=name, event_type=event_type, metrics={}, metadata={},
+               created_at=_r53_at(template, f"{hour}:00"), **extra)
+    out.pop("pnl_as_of", None)
+    return out
+
+
+def _r66_refused_then_proven(postgres, tmp_path, monkeypatch, *, history, by_time, arrived, listed, kept,
+                             inventory, path, unlisted=()):
+    """Two starts without the real events refuse; two with them match a fresh replay."""
+    fresh = _fresh(tmp_path, by_time)
+    database = postgres(arrived)
+    for _ in range(2):
+        served = _upgrade(path, kept, database, inventory, _through(listed))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
+    database = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, by_time, database, [e for e in by_time if e["event_id"] not in unlisted],
+                          _through(by_time))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("kind", ["retired", "fill", "counterfactual"])
+def test_r66_a_read_the_older_writer_would_have_kept_shows_no_end(
+    postgres, tmp_path, monkeypatch, kind, start,
+):
+    """A retirement, a counted fill and a grading row that sorts into a full list are all kept."""
+    older, continued, early = _r63_case("first", "read")
+    extra = []
+    if kind == "retired":
+        other = _r66_event(early, "other", "runtime_retired")
+    elif kind == "fill":
+        other = _r66_event(early, "other", "paper_fill_simulated")
+        other["metrics"] = {"fill_quantity": 1, "fill_price": 10}
+        other["metadata"] = {"derived_from_threshold_evaluation": True}
+    else:
+        def grade(name, decision):
+            out = _r66_event(early, name, "persona_instrument_counterfactual", hour="05")
+            out["metadata"] = {"decision_id": decision, "instrument_id": "2330"}
+            return out
+
+        extra = [grade(f"grade-{n}", f"d{n:04d}") for n in range(512)]
+        older[1:1] = extra
+        other = grade("other", "d9999")
+        other["created_at"] = early["created_at"]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    listed = [e for e in by_time if e is not early]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    kept = sorted([other, *listed], key=lambda e: e["created_at"])
+    graded = {e["event_id"] for e in extra}  # no policy read, so no inventory lists them
+    _r66_refused_then_proven(
+        postgres, tmp_path, monkeypatch, path=path, history=history, by_time=by_time, listed=listed,
+        kept=kept, inventory=[e for e in listed if e["event_id"] not in graded], unlisted=graded,
+        arrived=[other, *(e for e in history if e is not early)])
+
+
+@pytest.mark.parametrize("continue_first", [False, True])
+@pytest.mark.parametrize("before_late", [True, False])
+def test_r66_the_latest_valuation_attempt_needs_its_own_source(
+    postgres, tmp_path, monkeypatch, before_late, continue_first,
+):
+    """An account-only read of the same instant cannot have given the stored attempt time."""
+    older, continued, early = _r63_case("latest", "read")
+    other = _r66_event(early, "other", "runtime_state_snapshot")
+    other["metadata"] = {"account_facts": early["metadata"]["account_facts"]}
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    listed = [e for e in by_time if e is not early]
+    kept = sorted([other, *listed], key=lambda e: e["created_at"])
+    late = older[1]
+    arrived = [other, late] if before_late else [late, other]
+    if continue_first:
+        _project(path, continued)
+    else:
+        for _ in range(2):
+            _upgrade(path, kept, postgres(arrived), kept, _through(older))
+        _project(path, continued)
+    _r66_refused_then_proven(
+        postgres, tmp_path, monkeypatch, path=path, history=history, by_time=by_time, listed=listed,
+        kept=kept, inventory=kept, arrived=[*arrived, *continued])
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+@pytest.mark.parametrize("first_kind", ["marks_unavailable", "order"])
+def test_r66_the_older_binding_latest_time_sets_the_quarter_floor(
+    postgres, tmp_path, monkeypatch, first_kind, rebound,
+):
+    """The older writer trimmed a read of two quarters ago; its absence proves nothing."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r66-{first_kind}-{rebound}"
+    stale = snap._r49_read("idle", rt, date(2026, 6, 30), "04")
+    if first_kind == "order":
+        stale.update(event_type="order_submitted", metrics={}, metadata={})
+        stale.pop("pnl_as_of", None)
+    else:
+        stale["metadata"]["performance_telemetry"] = {"status": "marks_unavailable"}
+    reads = [snap._r49_read("idle", rt, d) for d in days]
+    kept_count = 6 if rebound else len(reads)
+    if rebound:
+        reads[6:] = [snap._r49_read("idle", rt, d, binding="rtb-paper-002",
+                                    effective_at=f"{days[6]}T01:00:00Z") for d in days[6:]]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [stale, *reads[:kept_count]])
+    if rebound:
+        _project(path, reads[kept_count:])
+    history = [stale, *reads]
+    fresh = _fresh(tmp_path, history)
+    inventory = [e for e in history if e is not stale] if first_kind == "order" else history
+    database = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, history, database, inventory, _through(history))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
