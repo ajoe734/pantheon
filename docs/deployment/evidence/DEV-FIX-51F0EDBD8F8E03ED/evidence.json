@@ -59,7 +59,10 @@
     "A leased directory that still has files but lost its worktree registration now refuses instead of being quarantined and recreated.",
     "The brief destination check is path based; bind mounts and a link made between the check and the write are not detected.",
     "A checkout moved outside git (plain mv) whose holder has no worker record cannot be found from the recorded path.",
-    "An old delivery or worker record that never gained release or exit proof now also blocks a clean or rebuilt owner checkout until it is reconciled."
+    "An old delivery or worker record that never gained release or exit proof now also blocks a clean or rebuilt owner checkout until it is reconciled.",
+    "An unsynced -vN checkout at the leased path is still adopted when it has commits on top of the leased branch (established dev behaviour, OPS-WORKER-RESUME-001). This does not fully meet the round 13 request to refuse every unsynced -vN.",
+    "A checkout renamed with plain mv (not git worktree move) looks like a deleted one. Its private gitdir is still removed only when the index equals HEAD and nothing holds it; unstaged files stay wherever they were moved.",
+    "A process that refers only to the moved directory is found through the registration refusal, not through the process scan."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -222,6 +225,21 @@
       "recovery_group": "test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
       "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_13": {
+    "reviewed_head": "83c7b02f23a1",
+    "fixes": [
+      "No repository-wide worktree prune. A vanished checkout's private gitdir is removed one at a time, only without index.lock, unfinished operation, user process or open file, and with an index equal to HEAD.",
+      "A leased checkout that is gone is refused while any registration matching its path, task branch family or gitdir name points to an existing directory. A present one must still be on its recorded branch, or on a -vN with commits on top of it.",
+      "A delivery found by checkout path but naming no task is held to the release or exit proof.",
+      "A declared directory artifact covers its children with or without a trailing slash, as worker_commit.py does.",
+      "Intermittent live_process: a same-user process ending between the cwd and fd reads raised EPERM and failed the whole scan. Such a process is skipped only if every thread is gone, dead or exiting."
+    ],
+    "reproduction": "Three concurrent test_worker_workspace runs failed 3 to 5 cases each, mostly PermissionError on /proc/<pid>/fd; after the fix all three passed 179.",
+    "validation": {
+      "group": "worker_workspace, host_storage, worker_recovery and the three supervisor workspace classes: 246 passed, 414 subtests passed, exit 0 (origin/dev 03c80b6fd9 merged)",
+      "supervisor": "test_supervisor.py: 517 passed, 1 failed (known sandbox read-only failure), exit 1"
     }
   }
 }
