@@ -104,7 +104,7 @@ class Env:
     def pin(self, **doc) -> None:
         (self.evidence / "pin.json").write_text(json.dumps(doc), encoding="utf-8")
 
-    def sweeper(self, *, mode: str = "delete", pins: bool = True, override: bool = True, **kwargs):
+    def sweeper(self, *, mode: str = "enforce", pins: bool = True, override: bool = True, **kwargs):
         environ = {ret.MODE_ENV: mode, ret.ALLOW_LARGE_ENV: "1" if override else "",
                    "INTRADAY_STORE_ROOT": str(self.intraday)}
         if pins and not list(self.evidence.iterdir()):
@@ -133,6 +133,27 @@ def test_only_copies_older_than_the_retention_window_are_deleted(env):
     assert not any(p.exists() for p in expired) and all(p.exists() for p in kept)
     assert out["bundles"] == 1 and out["run_files"] == 2
     assert env.run()["deleted_partitions"] == 0  # rerun
+
+
+def test_enforce_respects_the_share_limit_with_a_pinned_expired_copy(env):
+    expired = _run_files(env.root, OLD, "free")
+    pinned = _run_files(env.root, BEFORE, "pinned")
+    env.pin(ingest_run_id="pinned")
+    kept = _run_files(env.root, CUTOFF) + _run_files(env.root, "2026-12-24")
+
+    # Two of eight partitions would exceed the limit. No override in Compose.
+    refused = env.run(mode="enforce", override=False)
+    assert refused["refused"] and refused["deleted_partitions"] == 0
+    assert all(p.exists() for p in expired + pinned + kept)
+
+    kept += _run_files(env.root, TODAY)
+    dry = env.run(mode="dry_run", override=False)
+    assert dry["would_delete_partitions"] == 2 and dry["delete_share"] == ret.MAX_DELETE_SHARE
+    assert all(p.exists() for p in expired + pinned + kept)
+    actual = env.run(mode="enforce", override=False)
+    assert actual["deleted_partitions"] == 2 and actual["deleted_bytes"] == dry["would_delete_bytes"]
+    assert not any(p.exists() for p in expired)
+    assert all(p.exists() for p in pinned + kept)
 
 
 def test_dry_run_deletes_nothing(env):
