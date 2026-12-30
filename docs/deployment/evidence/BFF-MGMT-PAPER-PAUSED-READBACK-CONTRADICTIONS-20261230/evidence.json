@@ -3,33 +3,38 @@
   "owner": "Claude2",
   "reviewer": "Codex2",
   "recorded_at": "2026-12-30",
-  "tested_tree": "b1b59a97c3",
-  "merged_base": "0693aaedb812bbe240407de5b9cc194aef9ab503 (merged after the runs; it changes no BFF file)",
+  "tested_tree": "working tree on the merge of origin/dev 91a2eab3be into 97ca114852; product and test blobs are those committed with this record",
+  "merged_base": "91a2eab3be (merged before these runs; it changes no BFF file)",
   "change": {
     "judgement_point": "management_read_models/service.py::_pulse_paused_book_is_proven (the #9491 proof)",
     "refuses": [
-      "binding or summary deployment_mode/deployment_stage present and not paper",
+      "binding or summary deployment_stage, deployment_mode or deploymentStage that is supplied (anything but null or \"\") and is not a string that normalize_trading_stage reads as paper (so False, 0, blank, unknown and live refuse; paper_running is paper)",
       "pnl_currency, currency or ledger_currency naming more than one ISO currency across summary, metrics, account_facts, book, book facts and every latest sample",
       "only one of ledger_cash and ledger_cash_fill_count, or a count that is not an int equal to the book's fill_count",
       "any supplied cash or ledger_cash (summary, metrics, account_facts, book, latest samples) that is not a number equal to the book cash",
       "a latest sample portfolio_value different from its equity",
       "ledger_cash_as_of unreadable, or later than the book time or the summary's collected_at",
-      "last_fill.at later than the valuation time"
+      "last_fill.at later than the valuation time",
+      "_counted_fill_total above the book's fill_count, or executed_trade_count other than that fill_count",
+      "a supplied realized_pnl or total_costs on the book that is not a number",
+      "last_fill.at earlier than the valuation period start"
     ],
     "unchanged": "Absent optional fields keep the existing contract; a single correct currency is accepted. The currency resolver, the probe, the FE and deployment are untouched."
   },
   "local_proof": {
-    "before_fix": "Review of 157a42b252 reproduced 3 of 3 books summed (17978.114634) for the listed cases.",
-    "after_fix": "Each case, expired and fresh heartbeat: 2 of 3 covered, subtotal 16072.837509, total_pnl null, close-b not ranked. Agreeing claims, a cash time 1 s before the book and omitted optional fields still sum 3.",
-    "witness_matrix": "#9530 fe08c0079d PAUSED_SOURCE_MUTATIONS with this service.py, 29 mutations with and without summary scalars: all 58 report 2 books, 16072.833438.",
-    "test_bff_pm12_persona_league.py": "376 passed (269 s)",
-    "related_suites": "trading pulse, snapshot freshness, monitoring session, account lineage, strategy metrics, read-model router, management context and cross-page probe tests: 319 passed",
-    "guards": "diff_budget exit 0 (production +26, test +84, docs/evidence about +34 net); runtime mirror guard and git diff --check exit 0"
+    "before_fix": "These tests against the 97ca114852 service.py: 86 of 220 selected (stage claim and self-contradicting book) failed; 25 of them are the upstream deployment_stage cases below, which the final tests no longer assert that way.",
+    "after_fix": "Each contradiction, expired and fresh heartbeat: 2 books, subtotal 16072.837509, total_pnl null, close-b not ranked. Supplied paper claims, aliases read by the proof, and omitted fields still sum 3 (17978.114634).",
+    "witness_matrix": "#9530 8dc4df35e1 with this service.py, with and without summary scalars: the 28 PAUSED_SOURCE_MUTATIONS (56 cases) and, separately, the 4 CONTRADICTORY_QINGHE_BOOK cases (8 cases) all report 2 books, 16072.833438.",
+    "witness_tests": "#9530 -k 'mutated_source or contradictory_paused_book or two_member_subtotal': 64 passed, 4 failed. The 4 are CONTRADICTORY_QINGHE_BOOK without summary scalars: the product group is the two-book subtotal, but the witness reports inline_pnl_mismatch, metric_mismatch:pnl and pulse_stale_against_unchanged_source instead of pnl_group_value_mismatch.",
+    "test_bff_pm12_persona_league.py": "554 passed (213 s)",
+    "related_suites": "trading pulse, snapshot freshness, monitoring session, account lineage, ledger book, strategy metrics, read-model router, paused paper readback, cockpit trading/P&L/management, real read models and acceptance/test_trading_pulse_operator.py on this branch: 532 passed (277 s)",
+    "guards": "see handoff"
   },
   "limits_and_residuals": [
+    "deployment_stage is also read literally ahead of the paused proof, by scope admission (binding) and record matching (summary); identical on origin/dev and not changed here. Binding deployment_stage paper_running, blank or unknown: the binding is not admitted and total_pnl is the other two books (16072.837509). ' Paper ': a separate stage group, total_pnl null. live: not in the paper subtotal; total_pnl is null on an expired heartbeat and 16072.837509 on a fresh one. Summary deployment_stage other than the binding's exact value, including paper_running and ' Paper ': summary not matched, book excluded. Changing this would alter unpaused reads and global stage handling, outside this task.",
     "A fill event's created_at is stamped at publication (paper_runtime.py OrderEvent default), while the valuation time is the ledger's filled_at. A real book whose publication crosses a second boundary, or is delayed, would be refused as a later fill. It fails closed (that book leaves the total); the review required refusing later fills, and no tolerance was added.",
     "test_close_pause_carries_a_book_that_covers_the_last_fill gave all three books one last_fill time, after close-c's valuation. Each now uses its own valuation time; its assertion is unchanged.",
-    "#9530 witness still reports metric_mismatch:pnl for unproven books with no summary scalar, and row_pnl_currency_mismatch for currency conflicts although the subtotal matches; both stay with #9530. Probe and currency resolver unchanged.",
+    "#9530 witness reports row-level codes (see witness_tests; also row_pnl_currency_mismatch for currency conflicts) for unproven books although the subtotal matches; they stay with #9530. Probe and currency resolver unchanged.",
     "Because #9491 applies the same proof to the other participants of a sum holding a carried book, these refusals apply there too.",
     "Hosted was not read by this worker; acceptance after merge belongs to the release checks."
   ],

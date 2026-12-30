@@ -127,6 +127,7 @@ from services.control_plane.bff.management_read_models.trading_performance impor
     build_cockpit_attention,
     extract_binding_ledger_performance,
     normalize_iso_currency as _normalize_iso_currency,
+    normalize_trading_stage,
     resolve_ledger_pnl_currency as _resolve_ledger_pnl_currency,
     taiwan_session_state,
 )
@@ -2778,14 +2779,20 @@ def _pulse_paused_book_is_proven(
     account = book.get("paper_account")
     if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
         return False
-    if any(str(source.get(k) or "paper").strip().lower() != "paper"
-           for source in (binding, raw) for k in ("deployment_mode", "deployment_stage")):
+    # Every stage the binding or summary claims must be paper; only None or "" is an omission.
+    stages = (source.get(k) for source in (binding, raw)
+              for k in ("deployment_stage", "deployment_mode", "deploymentStage"))
+    if any(v not in (None, "") and (not isinstance(v, str)
+                                    or normalize_trading_stage({"deployment_stage": v}) != "paper")
+           for v in stages):
         return False
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
         return False
     facts = book.get("account_facts")
     if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
+        return False
+    if any(facts.get(k) is not None and _pulse_number(facts[k]) is None for k in ("realized_pnl", "total_costs")):
         return False
     # The book must name its binding. A predecessor's book, or any published
     # lineage, has to cover this binding as well as the book's own.
@@ -2817,8 +2824,8 @@ def _pulse_paused_book_is_proven(
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
     covered, ahead, since = facts.get("fill_count"), raw.get("_counted_fill_ahead"), raw.get("_fills_since_book")
-    counts = [raw[k] for k in ("_counted_fill_through", "executed_trade_count", "ledger_fill_count")
-              if raw.get(k) is not None]
+    counts = [raw[k] for k in ("_counted_fill_through", "_counted_fill_total", "executed_trade_count",
+                               "ledger_fill_count") if raw.get(k) is not None]
     if ahead is not None and (not isinstance(ahead, str) or not re.fullmatch("[0-9a-f]+", ahead)):
         return False
     if since is not None and (not isinstance(since, list) or not all(
@@ -2828,6 +2835,9 @@ def _pulse_paused_book_is_proven(
         return False
     sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
     if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
+        return False
+    # Telemetry never serves this counter below the fills its book holds.
+    if raw.get("executed_trade_count") not in (None, covered):
         return False
     # Telemetry publishes cash and its count together, copied from this book.
     ledger_cash, cash_fills = raw.get("ledger_cash"), raw.get("ledger_cash_fill_count")
@@ -2848,7 +2858,9 @@ def _pulse_paused_book_is_proven(
         if not isinstance(raw["last_fill"], dict):
             return False
         filled_at = _parse_time(raw["last_fill"].get("at"))
-        if filled_at == unknown or filled_at >= booked_at or filled_at > _parse_time(ctx.get("pnl_at")):
+        # The valuation period opens with the ledger and ends after its last fill.
+        if (filled_at == unknown or filled_at >= booked_at
+                or not _parse_time(ctx.get("pnl_period_start_at")) <= filled_at <= _parse_time(ctx.get("pnl_at"))):
             return False
     pnl = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
     book_cash, book_initial, cash, value, initial = (

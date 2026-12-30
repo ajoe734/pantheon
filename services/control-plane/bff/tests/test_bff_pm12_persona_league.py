@@ -2754,6 +2754,12 @@ def _tie_close_b_sample(store, index, **change):
     samples.insert(len(samples) if index is None else index, {**samples[-1], **change})
 
 
+def _close_b_start_after_last_fill(store):
+    summary = store.summaries["rt-close-b"]
+    summary["last_fill"]["at"] = "2026-12-29T02:00:00Z"
+    summary["pnl_period_start_at"] = _close_b_sample(store)["period_start_at"] = "2026-12-29T02:00:01Z"
+
+
 @pytest.mark.parametrize("contradict", [
     lambda store: store.summaries["rt-close-b"].update(ledger_cash_fill_count=3),
     lambda store: _close_b_binding(store).update(deployment_mode="live"),
@@ -2776,11 +2782,22 @@ def _tie_close_b_sample(store, index, **change):
     lambda store: _tie_close_b_sample(store, None, cash=1),
     lambda store: store.summaries["rt-close-b"].update(ledger_cash_as_of="2099-01-01T00:00:00Z"),
     lambda store: store.summaries["rt-close-b"].update(ledger_cash_as_of="invalid"),
+    _close_b_start_after_last_fill,
+    lambda store: store.summaries["rt-close-b"].update(_counted_fill_total=9),
+    lambda store: store.summaries["rt-close-b"].update(executed_trade_count=1),
+    lambda store: store.summaries["rt-close-b"]["ledger_book"]["account_facts"].update(total_costs="invalid"),
+    lambda store: store.summaries["rt-close-b"]["ledger_book"]["account_facts"].update(realized_pnl="invalid"),
+    lambda store: _close_b_binding(store).update(deploymentStage="live"),
+    lambda store: store.summaries["rt-close-b"].update(deploymentStage="live"),
+    lambda store: _close_b_binding(store).update(deployment_mode=False),
+    lambda store: store.summaries["rt-close-b"].update(deployment_mode=False),
 ], ids=["cash_fill_count", "deployment_mode", "currency", "cash_without_count", "count_without_cash",
         "float_cash_count", "raw_mode", "fill_after_valuation", "ledger_cash", "raw_cash",
         "raw_facts_cash", "raw_metrics_cash", "sample_cash", "sample_ledger_cash", "sample_value",
         "sample_currency", "book_currency", "tied_sample_first", "tied_sample_last",
-        "cash_seen_after_book", "cash_seen_invalid"])
+        "cash_seen_after_book", "cash_seen_invalid", "start_after_last_fill", "counted_total_above_book",
+        "executed_below_book", "invalid_total_costs", "invalid_realized_pnl",
+        "binding_camel_stage", "raw_camel_stage", "binding_mode_false", "raw_mode_false"])
 @pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
 def test_close_pause_excludes_a_self_contradicting_book(contradict, alive_at, tmp_path):
     store = _ClosePauseStore()
@@ -2794,6 +2811,66 @@ def test_close_pause_excludes_a_self_contradicting_book(contradict, alive_at, tm
     assert not any(r.get("ranking_eligible") for r in pulse["rankings"] if r["persona_id"] == "close-b")
     ranked = {i["persona_id"]: i for i in _close_ranking(store, tmp_path)["items"]}
     assert ranked["close-b"]["eligible"] is False and ranked["close-b"]["rank"] is None
+
+
+_CLOSE_STAGE_FIELDS = ("deployment_stage", "deployment_mode", "deploymentStage")
+
+
+def _claim_close_b_stage(alive_at, claims):
+    store = _ClosePauseStore()
+    store.summaries = {f"rt-{n}": _close_summary(n, pnl, alive_at=alive_at) for n, pnl in _CLOSE_PNL.items()}
+    for target, field, value in claims:
+        record = _close_b_binding(store) if target == "binding" else store.summaries["rt-close-b"]
+        record.pop(field, None) if value is _OMITTED else record.update({field: value})
+    return _close_pulse(store)["summary"]
+
+
+_OMITTED = object()
+
+
+def _paper_subtotal(summary):
+    return sum(g["value"] or 0 for g in summary["pnl_groups"] if g["stage"] == "paper")
+
+
+# A binding's deployment_stage is read by scope admission, ahead of the paused proof:
+# it decides which stage (if any) the binding belongs to, and so what total_pnl covers.
+
+
+@pytest.mark.parametrize("value", ["live", False, 0, " ", "unknown"], ids=["live", "false", "zero", "blank", "unknown"])
+@pytest.mark.parametrize("field", _CLOSE_STAGE_FIELDS)
+@pytest.mark.parametrize("target", ["binding", "raw"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_refuses_a_stage_claim_other_than_paper(alive_at, target, field, value):
+    summary = _claim_close_b_stage(alive_at, [(target, field, value)])
+    assert _paper_subtotal(summary) == pytest.approx(16072.837509)
+    if (target, field) != ("binding", "deployment_stage"):
+        assert summary["total_pnl"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    (field, value) for field in _CLOSE_STAGE_FIELDS
+    for value in ("paper", " Paper ", "paper_running", None, "", _OMITTED)
+    # Admission and record matching compare deployment_stage literally (see the evidence residuals).
+    if not (field == "deployment_stage" and value in (" Paper ", "paper_running"))
+], ids=lambda v: "omitted" if v is _OMITTED else repr(v))
+@pytest.mark.parametrize("target", ["binding", "raw"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_sums_a_book_whose_stage_claim_is_paper_or_omitted(alive_at, target, field, value):
+    summary = _claim_close_b_stage(alive_at, [(target, field, value)])
+    assert summary["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("other", ["live", False], ids=["live", "false"])
+@pytest.mark.parametrize("raw_field", _CLOSE_STAGE_FIELDS)
+@pytest.mark.parametrize("binding_field", _CLOSE_STAGE_FIELDS)
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_checks_every_stage_claim_of_binding_and_summary(alive_at, binding_field, raw_field, other):
+    for binding_value, raw_value in (("paper", other), (other, "paper")):
+        summary = _claim_close_b_stage(
+            alive_at, [("binding", binding_field, binding_value), ("raw", raw_field, raw_value)])
+        assert _paper_subtotal(summary) == pytest.approx(16072.837509)
+        if (binding_field, binding_value) != ("deployment_stage", other):
+            assert summary["total_pnl"] is None
 
 
 @pytest.mark.parametrize("field", ["pnl_currency", "currency", "ledger_currency"])
