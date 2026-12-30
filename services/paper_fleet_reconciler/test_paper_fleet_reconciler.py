@@ -10740,6 +10740,402 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
                     self.assertFalse(temp.exists())
                     self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "unlinked")
 
+    def test_pr9532_r12_monitoring_sessions_protection(self) -> None:
+        from copy import deepcopy
+        from datetime import datetime, timezone
+
+        import paper_fleet_reconciler as pfr
+        from paper_fleet_reconciler import PaperFleetReconciler
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        bid = "rb-pr9532-r12-ms"
+        other_bid = "rb-pr9532-r12-other"
+        target_name = f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+        now_rfc3339 = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        good_desired = {
+            "bindings": [],
+            "excluded": [{"binding_id": bid, "status": "retired", "deployment_mode": "paper"}],
+        }
+
+        def _make_recon(store_path: Path, *, summary_binding_id: Optional[str] = None, summary_runtime_id: Optional[str] = None):
+            class _R(PaperFleetReconciler):
+                def _fetch_fleet_state(self):
+                    return ([], set())
+
+                def _fetch_runtime_summaries(self):
+                    if summary_runtime_id is None:
+                        return {}
+                    return {
+                        summary_runtime_id: {
+                            "runtime_id": summary_runtime_id,
+                            "runtime_binding_id": summary_binding_id or bid,
+                            "last_heartbeat_at": now_rfc3339,
+                            "state": "active",
+                        }
+                    }
+
+            return _R(
+                worker_base_port=9970,
+                poll_interval_seconds=999,
+                monitoring_session_store_path=str(store_path),
+                monitoring_heartbeat_stale_after_seconds=300,
+                drain_timeout_seconds=1,
+                leader_store=_unit_leader_store(),
+            )
+
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as md:
+            root = Path(sd)
+            meta = Path(md)
+            active_store = meta / "active_sessions.json"
+            active_store.write_text(
+                json.dumps(
+                    {
+                        "monitoring_sessions": [
+                            {
+                                "session_id": f"prmon-{bid}-live",
+                                "id": f"prmon-{bid}-live",
+                                "session_type": "paper_runtime_monitoring",
+                                "binding_id": bid,
+                                "runtime_binding_id": bid,
+                                "runtime_id": "rt-r12-live",
+                                "deployment_stage": "paper",
+                                "status": "running",
+                                "started_at": now_rfc3339,
+                                "ended_at": None,
+                                "last_heartbeat_at": now_rfc3339,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            recon_active = _make_recon(
+                active_store,
+                summary_binding_id=bid,
+                summary_runtime_id="rt-r12-live",
+            )
+            active_snap_full = recon_active.reconcile_once()
+            active_snap_active_only = recon_active.snapshot(include_ended_monitoring_sessions=False)
+            self.assertEqual(active_snap_full["cycle_count"], 1)
+            self.assertTrue(active_snap_full["is_leader"])
+            self.assertEqual(active_snap_full["workers"], [])
+            self.assertEqual(active_snap_full["active_monitoring_session_count"], 1)
+
+            # End the session through real PaperFleetReconciler._end_monitoring_session for control.
+            recon_active._end_monitoring_session(
+                f"prmon-{bid}-live",
+                reason="stale_heartbeat",
+                staleness={
+                    "status": "stale",
+                    "reason": "stale_heartbeat",
+                    "last_known_at": now_rfc3339,
+                    "age_seconds": 600,
+                    "threshold_seconds": 300,
+                },
+                error="simulated ended session last_error",
+            )
+            ended_snap_full = recon_active.snapshot(include_ended_monitoring_sessions=True)
+            ended_snap_active_only = recon_active.snapshot(include_ended_monitoring_sessions=False)
+            self.assertEqual(ended_snap_full["active_monitoring_session_count"], 0)
+            self.assertEqual(ended_snap_full["ended_monitoring_session_count"], 1)
+            self.assertEqual(ended_snap_active_only["monitoring_sessions"], [])
+            self.assertEqual(ended_snap_active_only["ended_monitoring_session_count"], 1)
+
+            # Unrelated binding active session control.
+            other_store = meta / "other_sessions.json"
+            other_store.write_text(
+                json.dumps(
+                    {
+                        "monitoring_sessions": [
+                            {
+                                "session_id": f"prmon-{other_bid}-live",
+                                "id": f"prmon-{other_bid}-live",
+                                "session_type": "paper_runtime_monitoring",
+                                "binding_id": other_bid,
+                                "runtime_binding_id": other_bid,
+                                "runtime_id": "rt-r12-other",
+                                "deployment_stage": "paper",
+                                "status": "running",
+                                "started_at": now_rfc3339,
+                                "ended_at": None,
+                                "last_heartbeat_at": now_rfc3339,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            recon_other = _make_recon(
+                other_store,
+                summary_binding_id=other_bid,
+                summary_runtime_id="rt-r12-other",
+            )
+            unrelated_active_snap = recon_other.reconcile_once()
+            self.assertEqual(unrelated_active_snap["active_monitoring_session_count"], 1)
+
+            # Active same-binding session fails closed (both snapshot modes).
+            for label, snap in (
+                ("active_full", active_snap_full),
+                ("active_only", active_snap_active_only),
+            ):
+                chk = pfr.classify_outbox_binding_protection(
+                    target_name,
+                    desired_state=good_desired,
+                    fleet_state=snap,
+                )
+                self.assertFalse(chk["eligible"], label)
+                self.assertEqual(chk["status"], "protected_active_monitoring_session", label)
+                self.assertEqual(chk["binding_id"], bid, label)
+
+            # Ended same-binding session and unrelated active session pass.
+            for label, snap in (
+                ("ended_full", ended_snap_full),
+                ("ended_active_only", ended_snap_active_only),
+                ("unrelated_active", unrelated_active_snap),
+            ):
+                chk = pfr.classify_outbox_binding_protection(
+                    target_name,
+                    desired_state=good_desired,
+                    fleet_state=snap,
+                )
+                self.assertTrue(chk["eligible"], f"{label}: {chk}")
+                self.assertEqual(chk["status"], "verified_retired", label)
+
+            # Malformed / contradictory monitoring session matrix.
+            base_clean = deepcopy(ended_snap_full)
+            bad_matrix = (
+                (
+                    "monitoring_last_error",
+                    {**base_clean, "monitoring_last_error": "load failed"},
+                    "malformed_fleet_state",
+                ),
+                (
+                    "active_count_mismatch",
+                    {**base_clean, "active_monitoring_session_count": 1},
+                    "malformed_fleet_state",
+                ),
+                (
+                    "omitted_sessions_nonzero_active",
+                    {"workers": [], "active_monitoring_session_count": 1},
+                    "malformed_fleet_state",
+                ),
+                (
+                    "non_list_sessions",
+                    {**base_clean, "monitoring_sessions": {}},
+                    "malformed_fleet_state",
+                ),
+                (
+                    "contradictory_active_false_running",
+                    {
+                        "workers": [],
+                        "monitoring_sessions": [
+                            {
+                                "session_id": "s-contra",
+                                "binding_id": bid,
+                                "status": "running",
+                                "active": False,
+                                "ended_at": None,
+                            }
+                        ],
+                    },
+                    "malformed_fleet_state",
+                ),
+                (
+                    "non_paper_scope_ended_session",
+                    {
+                        "workers": [],
+                        "monitoring_sessions": [
+                            {
+                                "session_id": "s-live-scope",
+                                "binding_id": bid,
+                                "status": "ended",
+                                "active": False,
+                                "ended_at": now_rfc3339,
+                                "deployment_stage": "live",
+                            }
+                        ],
+                    },
+                    "non_paper_scope",
+                ),
+                (
+                    "runtime_binding_id_only_active",
+                    {
+                        "workers": [],
+                        "monitoring_sessions": [
+                            {
+                                "session_id": "s-rbid-only",
+                                "runtime_binding_id": bid,
+                                "status": "running",
+                                "ended_at": None,
+                            }
+                        ],
+                    },
+                    "protected_active_monitoring_session",
+                ),
+                (
+                    "active_true_overrides_ended_status",
+                    {
+                        "workers": [],
+                        "monitoring_sessions": [
+                            {
+                                "session_id": "s-active-override",
+                                "binding_id": bid,
+                                "status": "ended",
+                                "active": True,
+                                "ended_at": now_rfc3339,
+                            }
+                        ],
+                    },
+                    "protected_active_monitoring_session",
+                ),
+            )
+            for label, flt, expected_status in bad_matrix:
+                res = pfr.classify_outbox_binding_protection(
+                    target_name,
+                    desired_state=good_desired,
+                    fleet_state=flt,
+                )
+                self.assertFalse(res["eligible"], label)
+                self.assertEqual(res["status"], expected_status, label)
+
+            # Plan, apply, refresh 1/2/3, and pending_unlink resume checks.
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / target_name
+            temp = root / f"{target_name}.r1200001.tmp"
+            ev1 = self._make_event_record(note="base")
+            LifecycleTelemetryOutbox(target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            t_state = json.loads(target.read_text(encoding="utf-8"))
+            ev2 = self._make_event_record(note="ev2", prior=t_state["pending"][0])
+            tmp_state = deepcopy(t_state)
+            tmp_state["pending"].append(
+                {
+                    "admission_no": tmp_state["next_admission_no"],
+                    "journey_id": ev2[1],
+                    "event_id": ev2[0]["event_id"],
+                    "sequence_no": ev2[2]["sequence_no"],
+                    "payload": ev2[0],
+                }
+            )
+            tmp_state["next_admission_no"] += 1
+            tmp_state["chains"][ev2[1]] = ev2[2]
+            orig_target = target.read_bytes()
+            orig_temp = json.dumps(tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            target.write_bytes(orig_target)
+            temp.write_bytes(orig_temp)
+            os.utime(temp, ns=(old_ns, old_ns))
+            init_rp = meta / "r12-init.receipt.json"
+            init_plan = pfr.plan_paper_outbox_temp_reconciliation(
+                temp, target, now_ns=now_ns, desired_state=good_desired, fleet_state=active_snap_full
+            )
+            self.assertFalse(init_plan["eligible_for_apply"])
+            self.assertIn("protected_active_monitoring_session", init_plan["blocking_reasons"])
+            init_apply = pfr.apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=init_rp,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=good_desired,
+                fleet_state=active_snap_full,
+            )
+            self.assertEqual(init_apply["status"], "blocked")
+            self.assertIn("protected_active_monitoring_session", init_apply["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), orig_target)
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertFalse(init_rp.exists())
+
+            for fail_call in (1, 2, 3):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r12-ref-{fail_call}.receipt.json"
+                calls = {"n": 0}
+
+                def _prov(_fc: int = fail_call, _c: Dict[str, int] = calls):
+                    _c["n"] += 1
+                    return {
+                        "desired_state": good_desired,
+                        "fleet_state": active_snap_full if _c["n"] == _fc else ended_snap_full,
+                        "retirement_proof": None,
+                    }
+
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=good_desired,
+                    fleet_state=ended_snap_full,
+                    protection_state_provider=_prov,
+                )
+                self.assertEqual(res["status"], "blocked", f"refresh {fail_call}")
+                self.assertIn("protected_active_monitoring_session", res["blocking_reasons"], f"refresh {fail_call}")
+                self.assertEqual(temp.read_bytes(), orig_temp, f"refresh {fail_call}")
+                if fail_call in (1, 2):
+                    self.assertEqual(target.read_bytes(), orig_target, f"refresh {fail_call}")
+                    self.assertFalse(rp.exists(), f"refresh {fail_call}")
+                else:
+                    self.assertEqual(res.get("unlink_status"), "pending_unlink")
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    # Resume initial + refresh 1 and 2 blocked while active session exists.
+                    res_ri = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=good_desired,
+                        fleet_state=active_snap_full,
+                    )
+                    self.assertEqual(res_ri["status"], "blocked")
+                    self.assertIn("protected_active_monitoring_session", res_ri["blocking_reasons"])
+                    self.assertTrue(temp.exists())
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    for r_call in (1, 2):
+                        rcalls = {"n": 0}
+
+                        def _rprov(_rc: int = r_call, _cnt: Dict[str, int] = rcalls):
+                            _cnt["n"] += 1
+                            return {
+                                "desired_state": good_desired,
+                                "fleet_state": active_snap_full if _cnt["n"] == _rc else ended_snap_full,
+                                "retirement_proof": None,
+                            }
+
+                        res_rr = pfr.apply_paper_outbox_temp_reconciliation(
+                            temp,
+                            target,
+                            receipt_path=rp,
+                            operator_authorization="op-auth",
+                            now_ns=now_ns,
+                            desired_state=good_desired,
+                            fleet_state=ended_snap_full,
+                            protection_state_provider=_rprov,
+                        )
+                        self.assertEqual(res_rr["status"], "blocked", f"resume {r_call}")
+                        self.assertIn("protected_active_monitoring_session", res_rr["blocking_reasons"], f"resume {r_call}")
+                        self.assertTrue(temp.exists())
+                        self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    # Clean resume succeeds once session is ended.
+                    res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=good_desired,
+                        fleet_state=ended_snap_full,
+                    )
+                    self.assertEqual(res_ok["status"], "reconciled")
+                    self.assertFalse(temp.exists())
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "unlinked")
+
 
 if __name__ == "__main__":
     import sys

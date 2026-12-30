@@ -3637,6 +3637,32 @@ def _extract_snapshot_binding_id(
     return (bid, None)
 
 
+def _extract_monitoring_session_binding_id(
+    entry: Mapping[str, Any],
+    *,
+    field_label: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Extract and validate binding identity from a monitoring session entry."""
+    bid: Optional[str] = None
+    if "binding_id" in entry and entry["binding_id"] is not None:
+        raw_bid = entry["binding_id"]
+        if not isinstance(raw_bid, str) or not raw_bid.strip():
+            return (None, f"{field_label} entry has invalid binding_id")
+        bid = raw_bid.strip()
+    rbid: Optional[str] = None
+    if "runtime_binding_id" in entry and entry["runtime_binding_id"] is not None:
+        raw_rbid = entry["runtime_binding_id"]
+        if not isinstance(raw_rbid, str) or not raw_rbid.strip():
+            return (None, f"{field_label} entry has invalid runtime_binding_id")
+        rbid = raw_rbid.strip()
+    if bid is not None and rbid is not None and bid != rbid:
+        return (None, f"{field_label} entry has conflicting binding_id and runtime_binding_id")
+    resolved = bid if bid is not None else rbid
+    if resolved is None:
+        return (None, f"{field_label} entry missing valid string binding_id or runtime_binding_id")
+    return (resolved, None)
+
+
 def _collect_binding_identity_entries(
     obj: Any,
     *,
@@ -3957,6 +3983,19 @@ _PROTECTION_POSITIVE_STATUSES = frozenset(
         "running",
     }
 )
+_ACTIVE_MONITORING_SESSION_STATUSES = frozenset(
+    {
+        "running",
+        "active",
+        "open",
+        "live",
+        "starting",
+        "paused",
+        "draining",
+        "stopping",
+    }
+)
+_ENDED_MONITORING_SESSION_STATUSES = frozenset({"ended", "stale", "failed"})
 _PROTECTION_NEGATIVE_BOOL_KEYS = (
     "failed",
     "partial",
@@ -4363,6 +4402,12 @@ def classify_outbox_binding_protection(
             base_result["status"] = "malformed_fleet_state"
             base_result["reason"] = f"{f_label}.is_leader must be true, got {f_obj['is_leader']!r}"
             return base_result
+        if "monitoring_last_error" in f_obj and f_obj["monitoring_last_error"] is not None:
+            base_result["status"] = "malformed_fleet_state"
+            base_result["reason"] = (
+                f"{f_label}.monitoring_last_error must be null, got {f_obj['monitoring_last_error']!r}"
+            )
+            return base_result
         for worker_count_key in ("worker_count", "workers_count", "total_workers", "total_worker_count"):
             if worker_count_key in f_obj:
                 worker_count_val = f_obj[worker_count_key]
@@ -4482,6 +4527,178 @@ def classify_outbox_binding_protection(
                     )
                     return base_result
 
+    has_monitoring_sessions = "monitoring_sessions" in fleet_state
+    matched_active_monitoring_sessions: List[str] = []
+    matched_session_contra_err: Optional[tuple[str, str]] = None
+    matched_session_scope_err: Optional[tuple[str, str]] = None
+    matched_session_tenants: Set[str] = set()
+    matched_session_tenant_err: Optional[tuple[str, str]] = None
+    active_monitoring_sessions = 0
+    ended_monitoring_sessions = 0
+    monitoring_sessions: List[Any] = []
+    if has_monitoring_sessions:
+        raw_monitoring_sessions = fleet_state.get("monitoring_sessions")
+        if not isinstance(raw_monitoring_sessions, list):
+            base_result["status"] = "malformed_fleet_state"
+            base_result["reason"] = "fleet_state.monitoring_sessions must be a list"
+            return base_result
+        monitoring_sessions = raw_monitoring_sessions
+        for session in monitoring_sessions:
+            if not isinstance(session, Mapping):
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = "fleet_state.monitoring_sessions contains a non-object entry"
+                return base_result
+            s_bid, s_bid_err = _extract_monitoring_session_binding_id(
+                session,
+                field_label="fleet_state.monitoring_sessions",
+            )
+            if s_bid_err is not None or s_bid is None:
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = (
+                    s_bid_err or "fleet_state.monitoring_sessions entry has invalid binding_id"
+                )
+                return base_result
+            if "active" in session and session["active"] is not None and not isinstance(session["active"], bool):
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = (
+                    f"fleet_state.monitoring_sessions[{s_bid}].active must be boolean or null"
+                )
+                return base_result
+            if "status" in session and session["status"] is not None and not isinstance(session["status"], str):
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = (
+                    f"fleet_state.monitoring_sessions[{s_bid}].status must be string or null"
+                )
+                return base_result
+            if "ended_at" in session and session["ended_at"] is not None and not isinstance(session["ended_at"], str):
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = (
+                    f"fleet_state.monitoring_sessions[{s_bid}].ended_at must be string or null"
+                )
+                return base_result
+            if "staleness" in session and session["staleness"] is not None and not isinstance(session["staleness"], Mapping):
+                base_result["status"] = "malformed_fleet_state"
+                base_result["reason"] = (
+                    f"fleet_state.monitoring_sessions[{s_bid}].staleness must be object or null"
+                )
+                return base_result
+            session_dict = dict(session)
+            explicit_active = session.get("active")
+            norm_status = session["status"].strip().lower() if isinstance(session.get("status"), str) else ""
+            has_ended_at = isinstance(session.get("ended_at"), str) and bool(session["ended_at"].strip())
+            has_staleness = PaperFleetReconciler._monitoring_session_staleness_marker(session_dict) is not None
+            reconciler_open = PaperFleetReconciler._monitoring_session_open(session_dict)
+            is_session_open = (explicit_active is True) or reconciler_open
+            if is_session_open:
+                active_monitoring_sessions += 1
+            else:
+                ended_monitoring_sessions += 1
+            if _binding_state_filename(s_bid) == state_filename:
+                if is_session_open:
+                    matched_active_monitoring_sessions.append(s_bid)
+                else:
+                    if matched_session_contra_err is None:
+                        if explicit_active is False and not (
+                            has_ended_at
+                            or norm_status in _ENDED_MONITORING_SESSION_STATUSES
+                            or has_staleness
+                        ):
+                            matched_session_contra_err = (
+                                s_bid,
+                                f"fleet_state.monitoring_sessions[{s_bid}] has active=false without ended_at, ended status, or staleness",
+                            )
+                        elif norm_status in _ACTIVE_MONITORING_SESSION_STATUSES:
+                            matched_session_contra_err = (
+                                s_bid,
+                                f"fleet_state.monitoring_sessions[{s_bid}] has contradictory active status {norm_status!r}",
+                            )
+                        elif isinstance(session.get("metadata"), Mapping):
+                            s_meta = session["metadata"]
+                            for m_active_key in ("active", "is_active", "running", "is_running"):
+                                if s_meta.get(m_active_key) is True:
+                                    matched_session_contra_err = (
+                                        s_bid,
+                                        f"fleet_state.monitoring_sessions[{s_bid}].metadata has contradictory {m_active_key}=true",
+                                    )
+                                    break
+                            if (
+                                matched_session_contra_err is None
+                                and isinstance(s_meta.get("status"), str)
+                                and s_meta["status"].strip().lower() in _ACTIVE_MONITORING_SESSION_STATUSES
+                            ):
+                                matched_session_contra_err = (
+                                    s_bid,
+                                    f"fleet_state.monitoring_sessions[{s_bid}].metadata has contradictory active status {s_meta['status']!r}",
+                                )
+                    if matched_session_scope_err is None:
+                        s_scope_err = _validate_paper_scope_fields(
+                            session,
+                            label=f"fleet_state.monitoring_sessions[{s_bid}]",
+                        )
+                        if s_scope_err is not None:
+                            matched_session_scope_err = (s_bid, s_scope_err)
+                    s_tid, s_tid_err = _extract_optional_tenant_ids(
+                        session,
+                        label=f"fleet_state.monitoring_sessions[{s_bid}]",
+                        include_lookup=False,
+                    )
+                    if s_tid_err is not None and matched_session_tenant_err is None:
+                        matched_session_tenant_err = (s_bid, s_tid_err)
+                    elif s_tid is not None:
+                        matched_session_tenants.add(s_tid)
+
+    for f_obj, f_label in fleet_sources:
+        for ms_count_key in ("monitoring_session_count", "monitoring_sessions_count"):
+            if ms_count_key in f_obj:
+                ms_count_val = f_obj[ms_count_key]
+                expected_ms_count = len(monitoring_sessions) if has_monitoring_sessions else 0
+                if type(ms_count_val) is not int or ms_count_val != expected_ms_count:
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{ms_count_key}={ms_count_val!r} does not match "
+                        f"monitoring_sessions count={expected_ms_count}"
+                    )
+                    return base_result
+        for active_ms_count_key in (
+            "active_monitoring_session_count",
+            "active_monitoring_sessions_count",
+        ):
+            if active_ms_count_key in f_obj:
+                active_ms_count_val = f_obj[active_ms_count_key]
+                expected_active_ms = active_monitoring_sessions if has_monitoring_sessions else 0
+                if type(active_ms_count_val) is not int or active_ms_count_val != expected_active_ms:
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{active_ms_count_key}={active_ms_count_val!r} does not match "
+                        f"active monitoring_sessions count={expected_active_ms}"
+                    )
+                    return base_result
+        for ended_ms_count_key in (
+            "ended_monitoring_session_count",
+            "ended_monitoring_sessions_count",
+        ):
+            if ended_ms_count_key in f_obj:
+                ended_ms_count_val = f_obj[ended_ms_count_key]
+                if type(ended_ms_count_val) is not int or ended_ms_count_val < 0:
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{ended_ms_count_key}={ended_ms_count_val!r} must be a non-negative integer"
+                    )
+                    return base_result
+                if has_monitoring_sessions and (
+                    ended_ms_count_val < ended_monitoring_sessions
+                    or (
+                        ended_monitoring_sessions > 0
+                        and ended_ms_count_val != ended_monitoring_sessions
+                    )
+                ):
+                    base_result["status"] = "malformed_fleet_state"
+                    base_result["reason"] = (
+                        f"{f_label}.{ended_ms_count_key}={ended_ms_count_val!r} does not match "
+                        f"ended monitoring_sessions count={ended_monitoring_sessions}"
+                    )
+                    return base_result
+
     matched_excluded: List[tuple[str, Mapping[str, Any]]] = []
     for item in excluded_bindings:
         if not isinstance(item, Mapping):
@@ -4508,6 +4725,32 @@ def classify_outbox_binding_protection(
         base_result["reason"] = f"binding {matched_active_workers[0]} has a non-stopped worker"
         return base_result
 
+    if matched_active_monitoring_sessions:
+        base_result["status"] = "protected_active_monitoring_session"
+        base_result["binding_id"] = matched_active_monitoring_sessions[0]
+        base_result["reason"] = (
+            f"binding {matched_active_monitoring_sessions[0]} has an open/active monitoring session"
+        )
+        return base_result
+
+    if matched_session_contra_err is not None:
+        base_result["status"] = "malformed_fleet_state"
+        base_result["binding_id"] = matched_session_contra_err[0]
+        base_result["reason"] = matched_session_contra_err[1]
+        return base_result
+
+    if matched_session_scope_err is not None:
+        base_result["status"] = "non_paper_scope"
+        base_result["binding_id"] = matched_session_scope_err[0]
+        base_result["reason"] = matched_session_scope_err[1]
+        return base_result
+
+    if matched_session_tenant_err is not None:
+        base_result["status"] = "malformed_fleet_state"
+        base_result["binding_id"] = matched_session_tenant_err[0]
+        base_result["reason"] = matched_session_tenant_err[1]
+        return base_result
+
     if matched_worker_contra_err is not None:
         base_result["status"] = "malformed_fleet_state"
         base_result["binding_id"] = matched_worker_contra_err[0]
@@ -4526,7 +4769,7 @@ def classify_outbox_binding_protection(
         base_result["reason"] = matched_worker_tenant_err[1]
         return base_result
 
-    base_tenants: Set[str] = set(matched_worker_tenants)
+    base_tenants: Set[str] = set(matched_worker_tenants) | matched_session_tenants
     if desired_tid is not None:
         base_tenants.add(desired_tid)
     if fleet_tid is not None:
