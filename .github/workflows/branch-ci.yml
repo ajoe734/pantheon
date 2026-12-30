@@ -1279,13 +1279,15 @@ jobs:
           TEST_STACK_DUMP_SECONDS: "180"
         run: |
           set -uo pipefail
-          # Same 4 independent suites, each in its own isolated process with
+          # 4 independent suites, telemetry in two groups: its pool-risk files
+          # replay whole histories and alone come close to one suite's bound.
+          # Each suite or group runs in its own isolated process with
           # dedicated TMPDIR/data dirs across the 4-vCPU runner (no shared
           # conftest or pytest cache).
           logs="$RUNNER_TEMP/runtime-logs"
           data="$RUNNER_TEMP/runtime-data"
           mkdir -p "$logs"
-          for s in telemetry openclaw-gateway-adapter capital pantheon-persona-tools; do
+          for s in telemetry telemetry-pool-risk openclaw-gateway-adapter capital pantheon-persona-tools; do
             mkdir -p "$data/$s/tmp" "$data/$s/data"
           done
           # suite NAME SIGNAL CMD...: run CMD bounded by SUITE_LIMIT_SECONDS and
@@ -1301,7 +1303,8 @@ jobs:
           # One literal pytest command per suite: scripts/ci_test_inventory.py
           # reads these lines to know which test files this job covers.
           dump="faulthandler_timeout=$TEST_STACK_DUMP_SECONDS"
-          suite telemetry ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/telemetry &
+          suite telemetry ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/telemetry --ignore=services/telemetry/test_pool_risk_snapshot.py --ignore=services/telemetry/test_pool_risk_ladder_event_reader.py &
+          suite telemetry-pool-risk ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_pool_risk_ladder_event_reader.py &
           suite openclaw-gateway-adapter ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/openclaw-gateway-adapter &
           CAPITAL_DATA_DIR="$data/capital/data" \
           PANTHEON_GOVERNANCE_DATA_DIR="$data/capital/data" \
@@ -1310,7 +1313,7 @@ jobs:
             suite pantheon-persona-tools TERM sh -c 'npm ci && npm test') &
           wait
           rc=0
-          for name in openclaw-gateway-adapter pantheon-persona-tools telemetry capital; do
+          for name in openclaw-gateway-adapter pantheon-persona-tools telemetry telemetry-pool-risk capital; do
             read -r code seconds <"$logs/$name.result" || { code=missing; seconds=unknown; }
             echo "::group::$name (exit $code, ${seconds}s)"
             cat "$logs/$name.log"

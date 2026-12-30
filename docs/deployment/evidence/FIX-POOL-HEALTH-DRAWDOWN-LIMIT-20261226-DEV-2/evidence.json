@@ -1,34 +1,52 @@
 {
-  "r50": {
-    "scope": "Codex2 reopen of #9452 @2bad4ae57d: a stored policy claim was excused by an equal read elsewhere (earlier day, retired binding, earlier read of the day), and a timestamped missing-facts read counted as unstated.",
+  "r51": {
+    "scope": "Codex2 reopen of #9452 @5b4d467f0d: a row stamped by this writer survived an omitted read; a last arrival moved back hid a newer read; a first complete start refused history the older writer never saw.",
     "fixes": [
-      "A claim with a read time (POLICY_OBSERVED_AT_KEY, history _observed_at, _unavailable.observed_at) needs a listed read of that instant.",
-      "An older-writer claim without one needs the latest listed read of its day, the one a rebuild ends on.",
-      "The late-delivery allowance applies only when the older writer's last arrival is on an earlier day than the claim.",
-      "risk_policy_facts_missing is a read the events must list; legacy_policy now keeps _unavailable and the older writer's last arrival."
+      "A row this writer stamped (_policy_observed_at, _observed_at, policy_unavailable.observed_at) needs a listed read of that instant with the same limits or failure reason, and the same binding on the row's own day. A read without facts lists risk_policy_facts_missing only.",
+      "Older-writer claims and rows are judged against reads up to the latest instant that writer is known to have read (max of last_event_at and _binding_latest_event_at), not its last arrival; later listed reads are ones it never saw.",
+      "When the last arrival moved time back, the read at exactly that instant can also explain an older-writer claim."
     ],
-    "persisted_state": "No new writer, table or schedule; same runtime summary projection store. Measured indent=2 ceilings: legacy_policy 923 B per pool evidence entry (was 582 B) x 8 = 7,384 B per summary, 22,152 B for three; _pool_risk_older_writer_last_event_at 89 B once per upgraded summary, 267 B for three. Written once over an older writer's policy; 0 B/day. legacy_policy is removed when a verified rebuild replaces the entry; the arrival note stays with the summary.",
-    "proposed_manifest_entry": "Unchanged writer: the existing runtime summary projection store; register these ceilings with the earlier entries, replacing r49's 582 B figure.",
+    "ci_grouping": {
+      "reason": "Serial telemetry passed CI in 392 s at fd0f9664ee (run 162511217179, 1865 tests) and hit the 480 s bound at a3dcbb606d (162453719513). Scaling local per-test times to that run puts this head above 480 s (estimate, about 515 s).",
+      "change": "Same job and step: suite telemetry ignores test_pool_risk_snapshot.py and test_pool_risk_ladder_event_reader.py; suite telemetry-pool-risk runs exactly those two. Bounds, stack dump, timeouts, triggers, gates and permissions are unchanged.",
+      "coverage": "collect-only: 829 + 1343 = 2172 ids, union equals services/telemetry, no duplicates; ci_test_inventory check ok.",
+      "estimate": "About 190 s and 340 s on the CI runner by the same scaling; only the remote run proves it."
+    },
+    "persisted_state": "No new writer, table or schedule. Adds _pool_risk_older_writer_latest_event_at (91 B indent=2 ceiling per summary, 273 B for three) and legacy_policy.latest_read (67 B ceiling per pool evidence entry, 536 B per summary at 8 entries, 1,608 B for three), written only when the older writer's last arrival moved time back; 0 B/day.",
+    "proposed_manifest_entry": "Unchanged writer: the existing runtime summary projection store; register these ceilings with the earlier entries.",
     "limits": [
-      "An older-writer store whose claim cannot be tied to a listed read stays incomplete and retries, even if the inventory is in fact complete (for example a same-day late delivery with no later read by this writer).",
-      "Contrived late deliveries are not excluded: a delivery stamped before an omitted read that reaches the older writer after it can still move its last arrival back.",
-      "An undated older-writer error is explained by any listed policy error."
+      "A live read newer than the configured inventory keeps a stamped row refused until the inventory lists it.",
+      "An older-writer store whose claim cannot be tied to a listed read stays incomplete and retries, even if the inventory is in fact complete.",
+      "A read delivered to the database after the older writer stopped but timed before its latest read cannot be told apart from one it saw.",
+      "An older writer that never recorded its latest read time is bounded by nothing once this writer has touched the store."
     ],
     "verification": [
       {
-        "command": "pytest -q -k r50 test_pool_risk_ladder_event_reader.py (isolated PostgreSQL, production inventory loader) with 2bad4ae57d pool_risk_snapshot.py and runtime_summary.py",
-        "result": "16 failed (06Z restored 0.05), 4 passed"
+        "command": "pytest -q -n 6 test_pool_risk_ladder_event_reader.py -k r51 (isolated PostgreSQL) with 5b4d467f0d pool_risk_snapshot.py",
+        "result": "29 failed, 17 passed"
       },
       {
-        "command": "pytest -q -n 8 services/telemetry",
-        "result": "2119 passed, 7 skipped, 320 subtests, exit 0"
+        "command": "pytest -q -n 6 services/telemetry --ignore=<the two pool-risk files>",
+        "result": "826 passed, 3 skipped, 320 subtests, exit 0, 175 s"
+      },
+      {
+        "command": "pytest -q -n 6 test_pool_risk_snapshot.py test_pool_risk_ladder_event_reader.py",
+        "result": "1339 passed, 4 skipped, exit 0, 210 s"
       },
       {
         "command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-        "result": "50 passed, exit 0"
+        "result": "53 passed, exit 0"
+      },
+      {
+        "command": "both groups serial and concurrent, local load average about 14, 580 s bound",
+        "result": "both exit 124; not counted as passed"
       }
     ],
-    "ci_runtime_risk": "The telemetry runtime job bound stays 480s and branch-ci.yml is unchanged; the local runs used xdist and do not show the serial CI duration.",
+    "manifest_sync_required": true
+  },
+  "r50": {
+    "note": "r50 is verbatim under r50 in this blob (git cat-file -p <blob>).",
+    "blob": "9cf65562a8bb9b9ee5b9afe41b47bf4bc9265259",
     "manifest_sync_required": true
   },
   "r49": {
@@ -60,7 +78,9 @@
   },
   "scope": {
     "changed_files": [
+      ".github/workflows/branch-ci.yml",
       "docs/deployment/evidence/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2/evidence.json",
+      "scripts/test_ci_runtime_suite_bounds.py",
       "services/telemetry/ingest_svc.py",
       "services/telemetry/main.py",
       "services/telemetry/pool_risk_snapshot.py",

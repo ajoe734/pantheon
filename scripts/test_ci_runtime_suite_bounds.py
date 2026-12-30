@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BRANCH_CI = ROOT / ".github" / "workflows" / "branch-ci.yml"
 STEP_NAME = "Run runtime service tests (parallel per service)"
 SUITES = ("telemetry", "openclaw-gateway-adapter", "capital", "pantheon-persona-tools")
+# The telemetry files that run as their own bounded group.
+POOL_RISK_FILES = ("services/telemetry/test_pool_risk_snapshot.py",
+                   "services/telemetry/test_pool_risk_ladder_event_reader.py")
 KILL_AFTER_SECONDS = 30
 
 
@@ -44,10 +47,13 @@ def test_each_suite_is_bounded_below_the_step_limit():
     assert f"-k {KILL_AFTER_SECONDS} \"$SUITE_LIMIT_SECONDS\"" in script
     # Every suite starts through the bounded wrapper, and nothing else runs tests.
     # The commands stay literal so ci_test_inventory.py sees what the job covers.
-    assert script.count("-m pytest") == 3
-    for name in SUITES[:3]:
+    assert script.count("-m pytest") == 4
+    ignored = "".join(f" --ignore={path}" for path in POOL_RISK_FILES)
+    targets = {"telemetry": f"services/telemetry{ignored}", "telemetry-pool-risk": " ".join(POOL_RISK_FILES),
+               **{name: f"services/{name}" for name in SUITES[1:3]}}
+    for name, target in targets.items():
         assert (f"suite {name} ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider "
-                f"-o \"$dump\" services/{name} &") in script
+                f"-o \"$dump\" {target} &") in script
     assert script.count("npm ") == 2
     assert "suite pantheon-persona-tools TERM sh -c 'npm ci && npm test'" in script
 
@@ -57,6 +63,8 @@ def _fixture_repo(tmp_path: Path) -> tuple[Path, dict]:
     for name in SUITES[:3]:
         (repo / "services" / name).mkdir(parents=True)
     (repo / "services/telemetry/test_ok.py").write_text("def test_ok():\n    assert True\n")
+    for index, path in enumerate(POOL_RISK_FILES):
+        (repo / path).write_text(f"def test_pool_risk_{index}():\n    assert True\n")
     (repo / "services/capital/test_fail.py").write_text(
         "def test_fail():\n    assert False, 'capital boom'\n")
     (repo / "services/openclaw-gateway-adapter/test_hang.py").write_text(
@@ -94,7 +102,35 @@ def test_a_hung_suite_is_named_with_its_stack_and_every_log_is_printed(tmp_path)
     assert "::error title=Runtime suite failed::capital exited 1" in out
     assert "capital boom" in out
     assert "::group::telemetry (exit 0," in out and "1 passed" in out
+    assert "::group::telemetry-pool-risk (exit 0," in out and "2 passed" in out
     assert "::group::pantheon-persona-tools (exit 0," in out and "npm test" in out
+
+
+@pytest.mark.parametrize("body, code, title", [
+    ("def test_pool_risk_0():\n    assert False, 'pool risk boom'\n", 1, "failed::telemetry-pool-risk exited 1"),
+    ("import time\n\n\ndef test_pool_risk_0():\n    time.sleep(60)\n", 124, "hung::telemetry-pool-risk ran past 6s"),
+])
+def test_the_pool_risk_group_reports_its_own_failure_and_timeout(tmp_path, body, code, title):
+    repo, env = _fixture_repo(tmp_path)
+    (repo / POOL_RISK_FILES[0]).write_text(body)
+    (repo / "services/openclaw-gateway-adapter/test_hang.py").write_text("def test_ok():\n    assert True\n")
+    (repo / "services/capital/test_fail.py").write_text("def test_ok():\n    assert True\n")
+    done = subprocess.run(["bash", "-e", "-c", runtime_step()["run"]], cwd=repo, env=env, text=True,
+                          capture_output=True, timeout=120)
+    out = done.stdout + done.stderr
+    assert done.returncode == 1, out
+    assert f"::error title=Runtime suite {title}" in out
+    assert f"::group::telemetry-pool-risk (exit {code}," in out
+    assert "::group::telemetry (exit 0," in out  # the other group is judged on its own
+
+
+def test_each_telemetry_file_runs_in_exactly_one_group():
+    from scripts import ci_test_inventory
+
+    coverage = ci_test_inventory.covered_files(ROOT, with_sweep=False)
+    telemetry = [f for f in ci_test_inventory.tracked_test_files(ROOT) if f.startswith("services/telemetry/")]
+    assert set(POOL_RISK_FILES) <= set(telemetry)
+    assert all(coverage.get(f) == "whole" for f in telemetry)
 
 
 def test_the_test_sweep_does_not_run_these_suites_again():

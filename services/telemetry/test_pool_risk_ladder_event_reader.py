@@ -1680,3 +1680,90 @@ def test_r50_an_equal_read_elsewhere_does_not_excuse_an_omitted_one(
     served = _upgrade(path, full, source, full, _through(full))
     assert served["pool_drawdown_ladder_history"]["history_complete"] is True
     assert _risk(served) == _risk(fresh)
+
+
+# R51: a row stamped with a read time needs that read, and an older row answers only to what its writer saw.
+
+
+def _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed, full):
+    """Starts over a list missing a read stay refused; the complete list then matches a fresh replay."""
+    fresh = _fresh(tmp_path, full)
+    source = postgres(listed)
+    for _ in range(2):
+        served = _upgrade(path, listed, source, listed, _through(listed))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, full, passes=False)
+    source = postgres(full)
+    served = _upgrade(path, full, source, full, _through(full))
+    assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+    assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+@pytest.mark.parametrize("account", [False, True])
+@pytest.mark.parametrize("shape", ["same_day", "same_day_switch", "no_facts"])
+def test_r51_an_earlier_days_stamped_row_needs_its_own_read(
+    postgres, tmp_path, monkeypatch, shape, account, rebound,
+):
+    prefix, today, omitted, carry = _r50_case(shape, account)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, prefix)
+    _upgrade(path, prefix, postgres(prefix), None, None)
+    binding = "rtb-paper-003" if rebound else carry["binding_id"]
+    later = snap._r49_read(
+        "idle", carry["runtime_id"], date(2026, 12, 28), binding=binding,
+        effective_at="2026-12-28T01:00:00Z" if rebound else None)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for event in (*today, carry, later):
+        store.project_event(copy.deepcopy(event))
+    store.close()
+    full = [*prefix, *today, carry, later]
+    listed = [e for e in full if e is not omitted]
+    _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed, full)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r51_a_last_arrival_moved_back_hides_no_read(postgres, tmp_path, monkeypatch, start):
+    prefix, today, omitted, carry = _r50_case("same_day", True)
+    today[-1]["created_at"] = today[-1]["created_at"].replace("T05:00", "T02:30")
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [*prefix, *today])
+    full = sorted([*prefix, *today, carry], key=lambda e: e["created_at"])
+    listed = [e for e in full if e is not omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed, full)
+
+
+def _r51_later_read(mode, order, prefix, removed):
+    """The older writer saw 04Z only, or 06Z before it; the database and inventory hold both."""
+    rt = f"rt-r51-{mode}-{order}-{prefix}-{removed}"
+    days, history = snap._r49_twenty_days(mode, rt)
+    history = history if prefix else []
+    missing = dict(off=None, warn=None)
+    four = snap._r49_read(mode, rt, days[20], "04", **({} if removed else missing))
+    six = snap._r49_read(mode, rt, days[20], **(missing if removed else {}))
+    older = [*history, four] if order == "only_04z" else [*history, six, four]
+    return older, [*history, four, six]
+
+
+@pytest.mark.parametrize("prefix", [True, False])
+@pytest.mark.parametrize("removed", [True, False])
+@pytest.mark.parametrize("order", ["only_04z", "06z_first"])
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r51_a_complete_start_matches_fresh_whatever_the_older_writer_saw(
+    postgres, tmp_path, monkeypatch, start, mode, order, removed, prefix,
+):
+    older, events = _r51_later_read(mode, order, prefix, removed)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events)
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+    if prefix:  # a removed limit fails the day; a later stated one passes it
+        _assert_probes(monkeypatch, served, fresh, events, passes=not removed)
