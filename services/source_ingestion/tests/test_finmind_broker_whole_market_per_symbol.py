@@ -1039,3 +1039,114 @@ def test_r24_stored_key_must_be_the_one_the_id_names(tmp_path, tamper):
     assert fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols=symbols, now=NOW)["passed"]
     last = Fetcher()
     assert run(tmp_path, last, symbols)["status"] == "already_complete" and not last.calls
+
+
+def test_r25_padded_partition_keeps_every_committed_row_until_complete(tmp_path, monkeypatch):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
+    symbols = {str(1101 + i) for i in range(1001)}
+    clock = Clock()
+    for _ in range(5):
+        run(tmp_path, Fetcher(), symbols, clock, max_requests=250)
+    part, = (tmp_path / "keyed" / "tw_broker_top" / f"date={DAY}").iterdir()
+    part.write_bytes(part.read_bytes() + b"\0")  # same content, a size the manifest no longer proves
+    again = Fetcher()
+    result = run(tmp_path, again, symbols)
+    assert result["status"] == "already_complete" and not again.calls, result
+    assert result["partition_row_count"] == 2002 and result["coverage"]["missing_count"] == 0
+
+
+def test_r25_unrecoverable_partition_refetches_every_lost_symbol(tmp_path, monkeypatch):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 2)
+    symbols = {str(1101 + i) for i in range(101)}
+    assert run(tmp_path, Fetcher(), symbols)["status"] == "complete"
+    part, = (tmp_path / "keyed" / "tw_broker_top" / f"date={DAY}").iterdir()
+    damaged = part.read_bytes()[:40]
+    part.write_bytes(damaged)
+    kept = tmp_path / "keyed" / "tw_broker_top" / fbb.DAMAGED_DIR / f"date={DAY}"
+    first = Fetcher()
+    partial = run(tmp_path, first, symbols, max_requests=100)
+    assert partial["status"] == "partial" and (kept / part.name).read_bytes() == damaged, partial
+    rest = Fetcher()
+    done = run(tmp_path, rest, symbols)
+    assert done["status"] == "complete" and done["coverage"]["missing_count"] == 0, done
+    assert {s for s, _ in first.calls + rest.calls} == symbols and not kept.exists()
+    last = Fetcher()
+    assert run(tmp_path, last, symbols)["status"] == "already_complete" and not last.calls
+
+
+def _r25_buy(records):
+    return next(r for r in records if r["source_id"].startswith("finmind-broker-top:1101:") and ":buy:" in r["source_id"])
+
+
+def _r25_alias(value):
+    def tamper(records):
+        _r25_buy(records)["metadata"]["normalized_row"]["symbol_canonical"] = value
+    return tamper
+
+
+def _r25_rank(value):
+    def tamper(records):
+        record = _r25_buy(records)
+        record["source_id"] = record["source_id"].rsplit(":", 1)[0] + f":{value}"
+    return tamper
+
+
+def _r25_dataset(records):
+    _r25_buy(records)["metadata"]["dataset"] = "tw_other"
+
+
+def _r25_side(records):
+    record = _r25_buy(records)
+    record["source_id"] = record["source_id"].replace(":buy:", ":ask:")
+    record["metadata"]["normalized_row"]["side"] = "ask"
+
+
+def _r25_both_suffixed(records):
+    for record in records:
+        if record["source_id"].startswith("finmind-broker-top:1101:"):
+            record["source_id"] = record["source_id"].replace(":1101:", ":1101.TW:")
+            record["metadata"]["normalized_row"]["symbol"] = "1101.TW"
+
+
+@pytest.mark.parametrize("tamper", [
+    _r25_alias("1101.TW"), _r25_alias("  "), _r25_rank("X"), _r25_rank("1.0"), _r25_rank("Z" * 16),
+    _r25_dataset, _r25_side, _r25_both_suffixed,
+])
+def test_r25_stored_row_the_writer_would_not_key_is_replaced(tmp_path, tamper):
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    symbols = {"1101", "2330"}
+    assert run(tmp_path, Fetcher(), symbols)["status"] == "complete"
+    store = keyed_dataset_store(tmp_path, "tw_broker_top")
+    records = store.records(DAY)
+    tamper(records)
+    store.delete_partition(DAY)
+    store.write_records(records, ingest_run_id="tampered")
+    assert not fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols=symbols, now=NOW)["passed"]
+    again = Fetcher()
+    repaired = run(tmp_path, again, symbols)
+    assert repaired["status"] == "complete" and [s for s, _ in again.calls] == ["1101"], repaired
+    assert repaired["partition_row_count"] == 4
+    last = Fetcher()
+    assert run(tmp_path, last, symbols)["status"] == "already_complete" and not last.calls
+
+
+def test_r25_adapter_hash_form_is_an_accepted_identity(tmp_path):
+    adapter = fm.FinMindTaiwanBrokerDailyReportAdapter()
+    record, = adapter.records_from_daily_report_payload(
+        [{"stock_id": "1101", "date": DAY, "securities_trader": "甲", "buy": 1000, "sell": 0}])
+    from services.source_ingestion.market_data_storage import _compact_keyed_record
+
+    stored = _compact_keyed_record(record, "tw_broker_top")
+    assert fm.broker_record_identity_error(stored, DAY) is None
+
+
+@pytest.mark.parametrize("sent,counted", [(False, 0), (True, 1)])
+def test_r25_whole_day_route_counts_only_requests_that_left(tmp_path, sent, counted):
+    class Refusing(Fetcher):
+        def fetch_storage_objects_raw(self, *args):
+            raise fm.FinMindQuotaError("quota", request_sent=sent)
+
+    receipt = fbb.run_whole_market_session(market_data_root=tmp_path, trade_date=DAY, fetcher=Refusing(),
+        expected_symbols={"1101"}, storage_objects_enabled=True, now=lambda: NOW)
+    assert receipt["requests_made"] == counted, receipt

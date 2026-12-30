@@ -831,3 +831,26 @@ def test_r24_branch_detail_judges_the_whole_envelope(payload) -> None:
         adapter.branch_detail_records_from_payload(payload)
     agreeing = {"date": "2026-12-24", "stock_id": "2330", "data": [_R24_ROW]}
     assert len(adapter.branch_detail_records_from_payload(agreeing)) == 1
+
+
+@pytest.mark.parametrize("missing", ["date", "stock_id"])
+def test_r25_branch_packet_with_one_unattributable_row_is_refused_whole(missing) -> None:
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+
+    good = {"stock_id": "2330", "date": "2026-06-08", "securities_trader": "甲", "buy": 1, "sell": 0}
+    bad = {k: v for k, v in good.items() if k != missing}
+    adapter = fm.FinMindTaiwanBrokerDailyReportAdapter()
+    with pytest.raises(fm.SourceEvidenceError):
+        adapter.branch_detail_records_from_payload([good, bad])
+
+
+@pytest.mark.parametrize("field", ["as_of_date", "event_time"])
+def test_r25_date_stated_above_the_rows_must_agree_with_them(field) -> None:
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+
+    row = {"stock_id": "2330", "date": "2026-06-08", "securities_trader": "甲", "buy": 1, "sell": 0}
+    payload = {"status": 200, "msg": "success", "data": [row], "raw_row": {field: "2026-06-05"}}
+    adapter = fm.FinMindTaiwanBrokerDailyReportAdapter()
+    assert adapter.top_rows_from_payload(payload) == ()
+    with pytest.raises(fm.SourceEvidenceError):
+        adapter.branch_detail_records_from_payload(payload)

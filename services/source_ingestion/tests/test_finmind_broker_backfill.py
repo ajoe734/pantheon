@@ -819,3 +819,77 @@ def test_r24_backfill_day_with_a_conflicting_row_is_not_complete(tmp_path, monke
     assert fbb.verify_two_year_backfill_coverage(tmp_path, min_sessions=1, min_symbols_per_session=1)["passed"]
     last = FakeFetcher()
     assert _backfill_day(tmp_path, last).skipped_completed == ["2026-06-08"] and not last.calls
+
+
+def _backfill_part(root):
+    part, = (root / "keyed" / "tw_broker_top" / "date=2026-06-08").iterdir()
+    return part, root / "keyed" / "tw_broker_top" / "_manifest" / "date=2026-06-08.json"
+
+
+@pytest.mark.parametrize("rows", [[], ROWS[:1]], ids=["empty", "fewer"])
+def test_r25_backfill_smaller_replacement_stays_retryable(tmp_path, rows) -> None:
+    assert _backfill_day(tmp_path, FakeFetcher()).completed == ["2026-06-08"]
+    part, _ = _backfill_part(tmp_path)
+    part.rename(tmp_path / "isolated.gz")
+    body = None if rows else json.dumps({"status": 200, "msg": "success", "data": []}).encode()
+    for _ in range(2):
+        fetcher = FakeFetcher(rows=rows or None, body=body)
+        result = _backfill_day(tmp_path, fetcher)
+        assert fetcher.calls == ["2026-06-08"] and result.status == "partial", result
+        assert result.remaining_dates_count == 1 and not result.completed
+    assert _backfill_day(tmp_path, FakeFetcher()).completed == ["2026-06-08"]
+
+
+@pytest.mark.parametrize("damage", ["partition", "content_digest", "key_version", "gzip_body", "gzip_cut"])
+def test_r25_backfill_resume_and_probe_share_one_completeness_rule(tmp_path, damage) -> None:
+    assert _backfill_day(tmp_path, FakeFetcher()).completed == ["2026-06-08"]
+    part, manifest_path = _backfill_part(tmp_path)
+    manifest = json.loads(manifest_path.read_text())
+    if damage == "partition":
+        manifest["partition"] = "2026-06-05"
+    elif damage in ("content_digest", "key_version"):
+        manifest[damage] = "wrong"
+    else:
+        raw = bytearray(part.read_bytes())
+        if damage == "gzip_body":
+            raw[len(raw) // 2:len(raw) // 2 + 10] = b"\xff" * 10  # past the gzip header
+        else:
+            raw = raw[:40]
+            manifest["bytes"] = manifest["files"][0]["bytes"] = len(raw)
+        part.write_bytes(bytes(raw))
+    manifest_path.write_text(json.dumps(manifest))
+    probe = fbb.verify_two_year_backfill_coverage(tmp_path, min_sessions=1, min_symbols_per_session=1)
+    assert not probe["passed"] and probe["deficient_sessions"], probe
+    again = FakeFetcher()
+    result = _backfill_day(tmp_path, again)
+    if damage == "key_version":  # the keyed writer keeps a partition of another key version untouched
+        assert result.status == "partial" and not result.completed, result
+        return
+    assert result.status == "ok", result
+    assert fbb.verify_two_year_backfill_coverage(tmp_path, min_sessions=1, min_symbols_per_session=1)["passed"]
+    last = FakeFetcher()
+    assert _backfill_day(tmp_path, last).skipped_completed == ["2026-06-08"] and not last.calls
+
+
+def test_r25_backfill_row_cap_counts_the_merged_partition_and_keeps_the_old_one(tmp_path) -> None:
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    assert _backfill_day(tmp_path, FakeFetcher()).completed == ["2026-06-08"]
+    store = keyed_dataset_store(tmp_path, "tw_broker_top")
+    records = store.records("2026-06-08")
+    for record in records:
+        if record["source_id"].split(":")[1] == "2317":
+            record["source_id"] = record["source_id"].replace(":2317:", ":2444:")
+            record["metadata"]["normalized_row"]["symbol"] = "2444"
+    store.delete_partition("2026-06-08")
+    store.write_records(records, ingest_run_id="other")
+    (tmp_path / "backfill_state.json").unlink()
+    before = _backfill_part(tmp_path)[0].read_bytes()
+    rows = [dict(row, stock_id={"2317": "2444", "2330": "2450"}[row["stock_id"]]) for row in ROWS]
+    day = date(2026, 6, 8)
+    store_rows = store.verify_partition("2026-06-08")["row_count"]
+    result = run_backfill(output_dir=tmp_path, start=day, end=day, fetcher=FakeFetcher(rows=rows),
+                          sleep=lambda s: None, max_session_rows=3, max_total_rows=3)
+    assert store_rows == 3
+    assert result.status == "cap_exceeded" and "rows_cap_exceeded" in result.reason, result
+    assert _backfill_part(tmp_path)[0].read_bytes() == before and result.total_stored_rows == 3

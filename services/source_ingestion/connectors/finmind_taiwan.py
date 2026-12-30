@@ -318,6 +318,10 @@ def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
     return stated_row_date_conflicts(holders, date.fromisoformat(day), also_keys=frozenset({"mdate"}), parse=parse)
 
 
+_BROKER_RANK_RE = re.compile(r"[1-9][0-9]{0,3}")
+_BROKER_HASH_RE = re.compile(r"[0-9a-f]{16}")
+
+
 def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | None:
     """Why a stored ``finmind-broker-top:symbol:date:side:x`` record contradicts its own id or declared dates.
 
@@ -328,12 +332,24 @@ def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | N
     holders = (record, meta, row)
     source_id = str(record.get("source_id") or "")
     parts = source_id.split(":")
-    if len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or not parts[4]:
+    compact = bool(len(parts) == 5 and _BROKER_RANK_RE.fullmatch(parts[4]))
+    if (len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or parts[3] not in ("buy", "sell")
+            or _broker_symbol(parts[1]) != parts[1] or not (compact or _BROKER_HASH_RE.fullmatch(parts[4]))):
         return f"source_id {source_id!r} does not name a broker row of {day}"
+    declared = [h["dataset"] for h in holders if h.get("dataset") not in (None, "")]
+    if any(value != "tw_broker_top" for value in declared):
+        return f"record declares dataset {declared!r}, not 'tw_broker_top'"
+    # The key the keyed writer really builds (no normalisation) has to be the one the id names.
+    from ..daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+    keyed = KeyedDatasetStore(".", KEYED_DATASETS["tw_broker_top"]).key_of(record)
+    if (keyed is None or keyed[0][:3] != (parts[1], day, parts[3])
+            or not _BROKER_RANK_RE.fullmatch(keyed[0][3]) or (compact and keyed[0][3] != parts[4])):
+        return f"source_id {source_id!r} is not the keyed writer's key {keyed!r}"
     layers = [record, *_broker_holders(meta), *_broker_holders(row)]
     checks = [(("symbol_canonical", *_BROKER_SYMBOL_KEYS, "code"), parts[1], _broker_symbol),
               (("side", "direction"), parts[3], str)]
-    if parts[4].isdigit() and len(parts[4]) != 16:  # compact form; the adapter's row hash has 16 characters
+    if compact:  # otherwise the adapter's 16-hex row hash
         # Without its rank the writer would key this row by broker instead.
         if _broker_absent(row.get("rank")) and not _broker_absent(row.get("broker_id")):
             return f"source_id {source_id!r} names a rank the stored row no longer has"
@@ -357,7 +373,11 @@ def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_
     holders = _broker_holders(payload) + _broker_holders(payload.get("data"))
     rows = _rows_from_payload(payload)  # every supported form: data, data.data/results/items, results, items
     day = parse_strict_finmind_broker_date(trade_date) if trade_date else None
-    if day and broker_stated_date_conflicts(holders, day):
+    # Without a requested day the rows name it: a date stated above them under any name must still agree.
+    days = {day} if day else {
+        parse_strict_finmind_broker_date(n.get(k)) for h in rows for n in _broker_holders(h) for k in _BROKER_DATE_KEYS
+    } - {None}
+    if any(broker_stated_date_conflicts(holders, stated_day) for stated_day in days):
         return True
     for keys, parse, wanted in (
         (_BROKER_DATE_KEYS, parse_strict_finmind_broker_date, trade_date),
@@ -797,8 +817,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         for row, row_date, row_symbol in validated_items:
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
-            if not row_symbol or not row_date or not broker:
-                continue
+            if not broker:
+                return ()  # an unattributable row leaves the whole packet unaccepted, never a partial ranking
             key = (row_date, row_symbol, broker_id, broker)
             bucket = grouped.setdefault(
                 key,
@@ -987,14 +1007,13 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             date = _text(_first(row, "date", "mdate"))
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
-            if not symbol or not date or not (broker or broker_id):
-                continue
             day = parse_strict_finmind_broker_date(date)
             conflicts = broker_stated_date_conflicts((row,), day) if day else []
             if conflicts:
                 raise SourceEvidenceError(f"FinMind broker branch row of {date} also states dates {conflicts}")
-            if validate_broker_row_identity(row) is None:
-                raise SourceEvidenceError(f"FinMind broker branch row does not prove one stock and date: {dict(row)!r}")
+            if not symbol or not date or not (broker or broker_id) or validate_broker_row_identity(row) is None:
+                raise SourceEvidenceError(
+                    f"FinMind broker branch row does not prove one stock, date and branch: {dict(row)!r}")
             bucket = grouped.setdefault(
                 (date, symbol, broker_id, broker),
                 {"date": date, "symbol": symbol, "broker": broker, "broker_id": broker_id or None,

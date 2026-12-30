@@ -37,11 +37,13 @@ import gzip
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
+import zlib
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -414,9 +416,11 @@ def run_backfill(
         day_s = day.isoformat()
         if broker_trade_date_error(day_s, now()):
             continue  # not yet published: no request, no record, stays remaining
+        store.restore(day_s)
         if day_s in completed:
             # Skipped without refetching only for an empty holiday or a partition that still proves the day.
-            if day_s in empty_set or (day_s in partition_stats and _partition_proven(store, day_s)):
+            if (day_s in empty_set and day_s not in partition_stats) or (
+                    day_s in partition_stats and _backfill_partition_problem(store, day_s, sessions_state.get(day_s)) is None):
                 result.skipped_completed.append(day_s)
                 if day_s in sessions_state:
                     result.session_symbol_counts[day_s] = int(
@@ -436,6 +440,7 @@ def run_backfill(
                     and readback["coverage"]["single_sided_count"] == 0
                     and readback["coverage"]["identity_conflict_count"] == 0
                     and readback["coverage"]["symbols_with_both_sides"] >= MIN_STORED_SYMBOLS
+                    and _backfill_partition_problem(store, day_s, sessions_state.get(day_s)) is None
                 ):
                     p_rows, p_bytes = partition_stats[day_s]
                     both_cnt = int(readback["coverage"]["symbols_with_both_sides"])
@@ -520,7 +525,12 @@ def run_backfill(
             _emit_safe_traceback(day_s, token)
             continue
 
+        previously_stored = day_s in partition_stats or bool(sessions_state.get(day_s, {}).get("rows"))
         if not agg:
+            if previously_stored:
+                result.failed[day_s] = "provider returned no rows for a session that was stored before"
+                result.status = "partial"
+                continue
             # Holiday / no data: mark done so it is not refetched.
             result.empty_dates.append(day_s)
             empty_set.add(day_s)
@@ -540,13 +550,6 @@ def run_backfill(
         if invalid_row:
             result.failed[day_s] = "whole-day body row failed identity validation"
             result.status = "partial"
-            continue
-
-        if not by_symbol:
-            result.empty_dates.append(day_s)
-            empty_set.add(day_s)
-            completed.add(day_s)
-            _save_state(state_path, completed, empty_set, sessions_state)
             continue
 
         available_time = datetime.now(timezone.utc).isoformat()
@@ -577,11 +580,31 @@ def run_backfill(
             result.stopped_reason = result.reason
             break
 
+        other_rows, other_bytes = running_total_rows - old_rows, running_total_bytes - old_bytes
+        declared = store.declaration
+        byte_limit = min(x for x in (declared.day_budget_bytes, max_session_bytes, max_total_bytes - other_bytes)
+                         if x is not None)
+        # The writer refuses before its manifest swap, so a refused write leaves the old generation in place.
+        store.row_limit = min(max_session_rows, max_total_rows - other_rows)
+        store.declaration = replace(declared, day_budget_bytes=byte_limit)
         try:
             store.write_records(compact_records, ingest_run_id=day_run_id)
+        except _BrokerRowsCapExceeded as exc:
+            result.status = "cap_exceeded"
+            if exc.rows > max_session_rows:
+                result.reason = f"session_rows_cap_exceeded on {day_s}: {exc.rows} > {max_session_rows}"
+            else:
+                result.reason = f"total_rows_cap_exceeded on {day_s}: {other_rows + exc.rows} > {max_total_rows}"
+            result.stopped_reason = result.reason
+            break
         except DailyBudgetError as exc:
             result.status = "cap_exceeded"
-            result.reason = f"day_budget_exceeded on {day_s}: {_safe_reason(exc, token)}"
+            if exc.size > max_session_bytes:
+                result.reason = f"session_bytes_cap_exceeded on {day_s}: {exc.size} > {max_session_bytes}"
+            elif other_bytes + exc.size > max_total_bytes:
+                result.reason = f"total_bytes_cap_exceeded on {day_s}: {other_bytes + exc.size} > {max_total_bytes}"
+            else:
+                result.reason = f"day_budget_exceeded on {day_s}: {_safe_reason(exc, token)}"
             result.stopped_reason = result.reason
             break
         except (KeyedDatasetError, OSError) as exc:
@@ -589,30 +612,24 @@ def run_backfill(
             result.status = "partial"
             _emit_safe_traceback(day_s, token)
             continue
+        finally:
+            store.row_limit, store.declaration = None, declared
 
         manifest = store.read_manifest(day_s) or {}
         part_bytes = int(manifest.get("bytes") or 0)
         part_rows = int(manifest.get("row_count") or len(compact_records))
-        projected_bytes = running_total_bytes - old_bytes + part_bytes
-        if part_bytes > max_session_bytes or projected_bytes > max_total_bytes:
-            store.delete_partition(day_s)
-            partition_stats.pop(day_s, None)
-            running_total_rows = sum(r for r, _ in partition_stats.values())
-            running_total_bytes = sum(b for _, b in partition_stats.values())
-            result.status = "cap_exceeded"
-            if part_bytes > max_session_bytes:
-                result.reason = f"session_bytes_cap_exceeded on {day_s}: {part_bytes} > {max_session_bytes}"
-            else:
-                result.reason = f"total_bytes_cap_exceeded on {day_s}: {projected_bytes} > {max_total_bytes}"
-            result.stopped_reason = result.reason
-            break
+        projected_rows, projected_bytes = other_rows + part_rows, other_bytes + part_bytes
 
-        if not _partition_proven(store, day_s):
-            result.failed[day_s] = "stored partition does not verify against its own identity and dates"
+        problem = _backfill_partition_problem(store, day_s, sessions_state.get(day_s))
+        if problem:
+            result.failed[day_s] = f"stored partition is not complete: {problem}"
             result.status = "partial"
+            partition_stats[day_s] = (part_rows, part_bytes)
+            running_total_rows, running_total_bytes = projected_rows, projected_bytes
             completed.discard(day_s)
             _save_state(state_path, completed, empty_set, sessions_state)
             continue
+        store.release_damaged(day_s)
 
         partition_stats[day_s] = (part_rows, part_bytes)
         running_total_rows = projected_rows
@@ -868,10 +885,11 @@ def _broker_record_broken(record: Mapping[str, Any], trade_date: str) -> bool:
 
 
 def _record_symbols(store: Any, record: Mapping[str, Any]) -> set[str]:
-    """The symbol a record is keyed under and the one its id names; they differ when either was altered."""
+    """The bare stock codes of a record's key and id; they differ when either was altered."""
     keyed = store.key_of(record)
     named = str(record.get("source_id") or "").split(":")
-    return ({keyed[0][0]} if keyed is not None else set()) | set(named[1:2])
+    values = ([keyed[0][0]] if keyed is not None else []) + named[1:2]
+    return {symbol for symbol in map(_broker_symbol, values) if symbol}
 
 
 def _identity_conflicts(store: Any, trade_date: str) -> set[str]:
@@ -883,36 +901,90 @@ def _identity_conflicts(store: Any, trade_date: str) -> set[str]:
     return out
 
 
-def _broker_top_store(root: str | Path) -> Any:
-    """The keyed ``tw_broker_top`` store of every writer here.
+# A partition that no longer reads strictly is kept here until its replacement verifies (one copy per session).
+DAMAGED_DIR = "_damaged"
 
-    The keyed writer keeps a stored row whose ``normalized_row`` is unchanged, so a broken id, connector or
-    date would survive every refetch. While writing, this store drops the broken rows of the symbols being
-    written, and an unreadable partition, and publishes a new generation in the usual atomic step."""
-    from .daily_bars_store import KeyedDatasetError, keyed_dataset_store
 
-    store = keyed_dataset_store(root, "tw_broker_top")
-    if store is None:
-        return None
+class _BrokerRowsCapExceeded(Exception):
+    def __init__(self, rows: int) -> None:
+        super().__init__(f"merged partition would hold {rows} rows")
+        self.rows = rows
 
-    class _ReplacingStore(type(store)):
+
+def _broker_store_class() -> type:
+    """The keyed ``tw_broker_top`` store of every reader and writer here.
+
+    Reads verify the manifest's own partition and report a corrupt body as unreadable. The keyed writer keeps a
+    stored row whose ``normalized_row`` is unchanged, so a broken id, connector or date would survive every
+    refetch: while writing, broken rows of the symbols being written are dropped. A partition that no longer
+    reads is recovered only when the recovered rows reproduce its content digest; otherwise its files are copied
+    aside before a new generation is published in the usual atomic step."""
+    from .daily_bars_store import KeyedDatasetError, KeyedDatasetStore, _sha
+
+    class _BrokerStore(KeyedDatasetStore):
         incoming: set[str] | None = None
+        incoming_keys: set[tuple[str, ...]] = frozenset()
+        row_limit: int | None = None
+
+        def verify_partition(self, partition):
+            check = super().verify_partition(partition)
+            if check["verified"] and self.read_manifest(partition).get("partition") != partition:
+                return {"partition": partition, "verified": False, "reason": "manifest_partition_mismatch",
+                        "keys": set()}
+            return check
 
         def _write_partition(self, partition, incoming):
             self.incoming = set().union(*(_record_symbols(self, item) for item in incoming.values()))
+            self.incoming_keys = set(incoming)
             try:
                 return super()._write_partition(partition, incoming)
             finally:
                 self.incoming = None
 
+        def _strict(self, manifest):
+            try:
+                return super()._read_partition(manifest)
+            except (zlib.error, EOFError) as exc:
+                raise KeyedDatasetError(f"tw_broker_top partition body is corrupt: {type(exc).__name__}") from exc
+
+        def _recover(self, manifest):
+            """The committed rows of a damaged partition, only if they reproduce its content digest."""
+            rows: dict = {}
+            try:
+                for entry in manifest.get("files", ()):
+                    with gzip.open(self.base / entry["path"], "rt", encoding="utf-8") as handle:
+                        for line in handle:
+                            if line.strip():
+                                item = json.loads(line)
+                                item["_hash"] = self.content_hash(item)
+                                rows[self.key_of(item)[0]] = item
+            except (OSError, EOFError, ValueError, TypeError, zlib.error):
+                return None
+            digest = _sha(sorted([list(k), v["_hash"]] for k, v in rows.items()))
+            return rows if digest == manifest.get("content_digest") else None
+
+        def _keep_damaged(self, manifest):
+            target = self.base / DAMAGED_DIR / f"date={manifest.get('partition')}"
+            if target.exists():
+                return  # the first damaged generation is the one worth keeping
+            for entry in manifest.get("files", ()):
+                source = self.base / str(entry.get("path") or "")
+                if source.is_file():
+                    target.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target / source.name)
+                    (target / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+
         def _read_partition(self, manifest):
             if self.incoming is None:
-                return super()._read_partition(manifest)
+                return self._strict(manifest)
             try:
-                held = super()._read_partition(manifest)
-            except (KeyedDatasetError, FileNotFoundError, gzip.BadGzipFile, EOFError, ValueError):
-                manifest["content_digest"] = None
-                return {}
+                held = self._strict(manifest)
+            except (KeyedDatasetError, OSError, ValueError):
+                held = self._recover(manifest)
+                if held is None:
+                    self._keep_damaged(manifest)
+                    held = {}
+                manifest["content_digest"] = None  # always publish a fresh, readable generation
             bad = [key for key, item in held.items()
                    if _broker_record_broken(item, str(manifest.get("partition")))
                    and _record_symbols(self, item) & self.incoming]
@@ -920,16 +992,75 @@ def _broker_top_store(root: str | Path) -> Any:
                 del held[key]
             if bad:
                 manifest["content_digest"] = None  # the key set and hashes may end up as before
+            if self.row_limit is not None and len(set(held) | self.incoming_keys) > self.row_limit:
+                raise _BrokerRowsCapExceeded(len(set(held) | self.incoming_keys))
             return held
 
-    store.__class__ = _ReplacingStore
+        def restore(self, partition):
+            """Republish a damaged partition whose committed rows are all still recoverable (no request)."""
+            try:
+                manifest = self.read_manifest(partition)
+            except KeyedDatasetError:
+                return
+            if manifest is None or manifest.get("partition") != partition or self.verify_partition(partition)["verified"]:
+                return
+            held = self._recover(manifest)
+            if held:
+                self.write_records([{k: v for k, v in item.items() if k != "_hash"} for item in held.values()],
+                                   ingest_run_id="restore")
+
+        def release_damaged(self, partition):
+            """Drop the kept copy once its replacement is proven complete."""
+            shutil.rmtree(self.base / DAMAGED_DIR / f"date={partition}", ignore_errors=True)
+
+    return _BrokerStore
+
+
+def _broker_top_store(root: str | Path) -> Any:
+    from .daily_bars_store import keyed_dataset_store
+
+    store = keyed_dataset_store(root, "tw_broker_top")
+    if store is not None:
+        store.__class__ = _broker_store_class()
     return store
 
 
-def _partition_proven(store: Any, trade_date: str) -> bool:
-    """A stored day is complete only while its non-empty partition reads back and agrees with its own dates."""
-    check = store.verify_partition(trade_date)
-    return bool(check.get("verified") and check.get("row_count") and not _identity_conflicts(store, trade_date))
+def _broker_read_store(root: str | Path) -> Any:
+    """Probe-side store: no repair, no directories, no writes."""
+    from .daily_bars_store import KEYED_DATASETS
+
+    return _broker_store_class()(root, KEYED_DATASETS["tw_broker_top"])
+
+
+def _backfill_partition_problem(store: Any, day: str, receipt: Mapping[str, Any] | None = None) -> str | None:
+    """The one completeness rule of a backfilled session, shared by resume, completion and the coverage probe.
+
+    ``receipt`` is the session entry of ``backfill_state.json``: a replacement may not hold less than it recorded."""
+    try:
+        manifest = store.read_manifest(day)
+    except Exception as exc:  # noqa: BLE001
+        return f"manifest_error: {type(exc).__name__}"
+    if not manifest or manifest.get("key_fields") != list(store.declaration.key_fields):
+        return "key_fields_mismatch_or_missing_manifest"
+    check = store.verify_partition(day)
+    if not check.get("verified") or not check.get("row_count"):
+        return f"partition_unverified: {check.get('reason')}"
+    records = store.records(day)
+    if any(_broker_record_broken(record, day) for record in records):
+        return "record_identity_conflict"
+    sides: dict[str, set[str]] = defaultdict(set)
+    for record in records:
+        metadata = record.get("metadata") or {}
+        if metadata.get("license_scope") != "vendor_research" or metadata.get("redistribution_allowed") is not False:
+            return "licence_metadata_invalid"
+        key = store.key_of(record)[0]
+        sides[key[0]].add(key[2])
+    both = sum(1 for values in sides.values() if values == {"buy", "sell"})
+    recorded = receipt or {}
+    if (len(records) < int(recorded.get("rows") or 0) or len(sides) < int(recorded.get("symbols") or 0)
+            or both < int(recorded.get("symbols_with_both_sides") or 0)):
+        return "fewer_rows_or_symbols_than_the_session_receipt"
+    return None
 
 
 def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | None) -> dict[str, Any]:
@@ -940,7 +1071,7 @@ def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | Non
     conflicting = _identity_conflicts(store, trade_date) if check.get("verified") else set()
     if check.get("verified"):
         for symbol, day, side, rank in check["keys"]:
-            if day == trade_date and side in sides and symbol not in conflicting:
+            if day == trade_date and side in sides and _broker_symbol(symbol) not in conflicting:
                 per_symbol[symbol].add(side)
                 sides[side] += 1
     both_sides = {symbol for symbol, values in per_symbol.items() if values == {"buy", "sell"}}
@@ -1006,6 +1137,8 @@ def _run_whole_market_storage_objects(
         "fallback_required": False,
     }
     store = _broker_top_store(root)
+    if store is not None:
+        store.restore(trade_date)
     expected = expected_symbols if expected_symbols is not None else traded_share_symbols(root, trade_date)
     prior = read_whole_market_receipt(root, trade_date)
     if prior and prior.get("status") in ("complete", "already_complete") and store is not None:
@@ -1058,14 +1191,14 @@ def _run_whole_market_storage_objects(
             return finish("no_data", "provider returned no whole-day file for the session")
         agg = aggregate_branch_rows(raw, expected_trade_date=trade_date)
     except FinMindCredentialError as exc:
-        receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
+        receipt["requests_made"] = receipt["requests_made"] or int(getattr(exc, "request_sent", True))
         return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="credential_or_plan_rejected",
                       provider_msg=sanitize_finmind_message(getattr(exc, "provider_msg", "") or str(exc), token))
     except FinMindQuotaError as exc:
-        receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
+        receipt["requests_made"] = receipt["requests_made"] or int(getattr(exc, "request_sent", True))
         return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="quota_exhausted")
     except FinMindFetchError as exc:
-        receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
+        receipt["requests_made"] = receipt["requests_made"] or int(getattr(exc, "request_sent", True))
         return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="provider_error")
     except Exception as exc:  # noqa: BLE001 - corrupt body / network: no data was written
         receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
@@ -1279,6 +1412,8 @@ def run_whole_market_session(
         _write_receipt(root, receipt)
         return dict(receipt)
 
+    if store is not None:
+        store.restore(trade_date)
     if not fetcher.credential_status().get("available"):
         return finish("credential_unavailable", "missing FinMind credential")
     expected = expected_symbols if expected_symbols is not None else (traded_share_symbols(root, trade_date) or set())
@@ -1296,6 +1431,9 @@ def run_whole_market_session(
     done = {sym for sym, values in sides.items() if values == {"buy", "sell"}}
     done -= _identity_conflicts(store, trade_date) if check.get("verified") else set()
     attempted = set(cursor.get("attempted_symbols", [])) & expected
+    # A symbol that once had rows is proven only by the partition, never by an earlier empty answer.
+    attempted &= set(sides) | (set(cursor.get("last_empty_unix_by_symbol", {}))
+                               - set(cursor.get("first_observed_unix_by_symbol", {})))
     attempted.update(done & expected)
     if readback["status"] == "complete" and attempted >= expected:
         # A cursor rebuilt above must keep the symbols the partition proves, or the probe never passes.
@@ -1422,6 +1560,8 @@ def run_whole_market_session(
     complete = readback["status"] == "complete" and attempted >= expected
     cursor["complete"] = complete
     _save_cursor(path, cursor)
+    if complete:
+        store.release_damaged(trade_date)
     receipt["stopped_reason"] = stopped
     receipt.update(transient_skipped=len(skipped), symbols_pending=len(expected - attempted))
     return finish("complete" if complete else provider_status or "partial",
@@ -1433,10 +1573,8 @@ def verify_whole_market_session(
     now: datetime | None = None, is_session_day: Any = None,
 ) -> dict[str, Any]:
     """Executable hosted acceptance probe. No provider requests, factory repairs, directories or writes."""
-    from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
-
     root = Path(root)
-    store = KeyedDatasetStore(root, KEYED_DATASETS["tw_broker_top"])
+    store = _broker_read_store(root)
     expected = expected_symbols if expected_symbols is not None else traded_share_symbols(root, trade_date)
     before = store.read_manifest(trade_date)
     readback = _whole_market_readback(store, trade_date, expected)
@@ -1474,7 +1612,7 @@ def verify_two_year_backfill_coverage(
     and sell sides and at least ``min_symbols_per_session`` two-sided symbols, and records per-session
     symbol counts. Never creates directories, never mutates manifests or partitions, and makes 0 requests.
     """
-    from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+    from .daily_bars_store import KEYED_DATASETS
 
     root = Path(market_data_root)
     base_dir = root / "keyed" / "tw_broker_top"
@@ -1500,7 +1638,8 @@ def verify_two_year_backfill_coverage(
             "deficient_sessions": [],
         }
 
-    store = KeyedDatasetStore(root, decl)
+    store = _broker_read_store(root)
+    sessions = _load_state(root / "backfill_state.json")[2]
     partitions = [p for p in store.partitions() if re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", p)]
     if not partitions:
         return {
@@ -1593,6 +1732,11 @@ def verify_two_year_backfill_coverage(
             continue
         if decl.day_budget_bytes is not None and part_bytes > decl.day_budget_bytes:
             deficient_sessions.append({"session": day_s, "reason": f"over_day_budget:{part_bytes}"})
+            continue
+
+        problem = _backfill_partition_problem(store, day_s, sessions.get(day_s))
+        if problem:
+            deficient_sessions.append({"session": day_s, "reason": problem})
             continue
 
         both_sides_count = sum(1 for s in sides_by_symbol.values() if s == {"buy", "sell"})
