@@ -1,0 +1,135 @@
+{
+  "task_id": "TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "phase": "RC6 WP6.5",
+  "recorded_at": "2026-12-30",
+  "base_commit": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "code_commit": "c91ae59093084722b8b62b4a72553f12571b089d",
+  "delivery_state": "open_pr_pending_review",
+  "hosted_receipt": {
+    "root_run_id": "52685981233",
+    "physical_pair": {
+      "bff": "95402742e86c1477e1cf82bf38b80b0fc41fc5e4",
+      "fe": "067bc7c16783772d182d52ef24048ed932c0fde0"
+    },
+    "artifacts": [
+      {
+        "id": 18216053612,
+        "name": "pantheon-cross-repo-release-52685981233-1"
+      },
+      {
+        "id": 18216883835,
+        "name": "dev-acceptance-verdict-52685981233-1"
+      }
+    ],
+    "browser_qa_outcome": "failed",
+    "browser_qa_views": [
+      "zh-TW/1440",
+      "zh-TW/390",
+      "en-US/1440"
+    ],
+    "browser_qa_failures_per_view": [
+      "row[0]:pnl_value_currency",
+      "row[1]:pnl_value_currency",
+      "row[0]:ledger_values",
+      "row[0]:pnl_scope",
+      "row[1]:ledger_values",
+      "row[1]:pnl_scope"
+    ],
+    "operator_probe_outcome": {
+      "id": "probe:trading-pulse-operator",
+      "exit_code": 77,
+      "status": "skipped",
+      "unverifiable": "source_changed_during_read:attempts=6"
+    }
+  },
+  "changes": [
+    "acceptance/trading_pulse_facts.py: stdlib-only helpers _authorized_lineage, _telemetry_degraded, _binding_stage/_binding_id/_binding_tenant_claims/_is_market_input_stale_paper_pause, _proven_flat_paper_book (including ledger_cash_fill_count >= covered), _carried_stale_scope, and carried_stale_cohorts; extend _heartbeat_stale for top-level stale/is_stale and last_known_at+threshold_seconds integer truncation; reconcile absent historical PnL on unresumed market_input_stale paused flat paper bindings in ledger_pnl_facts without mutating raw or dropping stale provenance; keep source_stale/pnl_scope/capital_return/fill_rate_facts fail-closed (no stale current return or ranking); recognize PR #9491 carried stale cohorts in pnl_groups with source_status='stale' and stale_runtime_count.",
+    "acceptance/probes/trading-pulse-operator: pass binding to ledger_pnl_facts, source_stale, pnl_scope, and capital_return; include runtime_id/binding in pnl_groups facts and compute carried_stale_cohorts; include source_status=='stale' in group signature and enforce exact stale_runtime_count; propagate degraded_is_stale for degraded peers beside a carried cohort.",
+    "scripts/run_dev_trading_pulse_readonly_qa.py: keep raw unmodified telemetry digest in provenance; pass binding to ledger_pnl_facts, capital_return, source_stale, and fill_rate_facts; compute carried_stale_cohorts and propagate stale provenance (source_status='stale', return_on_capital=None, fill_rate_state='stale') to degraded peers beside carried cohorts without extra HTTP calls.",
+    "acceptance/test_trading_pulse_operator.py: add faithful Root 52685981233 paused flat-paper three-row fixture (including ledger_cash/ledger_cash_fill_count matching RuntimeSummaryProjectionStore._sync_ledger_cash_from_book), two-row mismatch reproduction, heartbeat truncation test, real BFF PR #9491 carried stale cohort & mixed-fleet tests, known-zero test, 48 fail-closed mutation cases (including stale_ledger_cash_fill_count), and 6 smuggled/mislabeled carried-group probe attacks.",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py: add browser witness tests reproducing the two-row mismatch when bindings are active, reconciling Root 52685981233 paused paper PnL and carried stale cohort matching real BFF _pulse_pnl_groups with unmodified raw digest and 3 telemetry GETs, degraded peer beside carried cohort, 6 negative cases, and known zero."
+  ],
+  "changed_sha256": {
+    "acceptance/trading_pulse_facts.py": "5c1c65524f1b80b1836361fdf9d36227ee818cf67e92231d6c5ec2ac0776d5f5",
+    "acceptance/probes/trading-pulse-operator": "82fdaa447b37f145e04256a1bb312f36526aa7a1e6ba7efede6fb36d0f6bba6d",
+    "acceptance/test_trading_pulse_operator.py": "133c39a04ddab4b2003710aec5b2b4a0dc6f59e812cbcac746b7d1b9d65a7848",
+    "scripts/run_dev_trading_pulse_readonly_qa.py": "448316986a3fc8334480544d024429e7c762f4a4b9dfb71f0a8f6289dde226c7",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "9650f740d0fbf6a24fce751cb9d64dfb657ef8f0a2f22b552525ae99f1571257"
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
+      "exit_code": 0,
+      "result": "367 passed in 57.97s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k \"trading_pulse\"",
+      "exit_code": 0,
+      "result": "6 passed, 521 deselected in 49.48s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cross_repo_release_controller.py -k \"trading_pulse\"",
+      "exit_code": 0,
+      "result": "1 passed, 133 deselected in 2.20s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true, entries=406, waivers=4, failures=[] (bounded=53, unbounded=17, unreviewed=336)"
+    },
+    {
+      "command": "cd \"$TMPDIR\" && env -u PYTHONPATH /usr/bin/python3 -I -c \"import sys; sys.path.insert(0, '<worktree>'); from acceptance.trading_pulse_facts import ledger_pnl_facts, pnl_groups, source_stale, carried_stale_cohorts; print(pnl_groups([], include_members=True))\"",
+      "exit_code": 0,
+      "result": "[]"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "clean (empty output)"
+    },
+    {
+      "command": "Read-only node check against ajoe734/execute-plans 067bc7c16783772d182d52ef24048ed932c0fde0:scripts/accept-trading-pulse-hosted-readonly.mjs (extracted to temp dir)",
+      "exit_code": 0,
+      "result": "REJECTED: invalid input: group member identity, scope or freshness"
+    }
+  ],
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_deployment_gates": 0,
+    "business_runtime_writes": 0,
+    "extra_http_requests": 0,
+    "cadence": "Existing supplementary non-gating read-only Dev release QA and operator probe; no new recurring job.",
+    "hosted_scale": "At most 200 runtime bindings using the same direct Registry, Telemetry summary, and Strategy-Spec GETs already fetched.",
+    "retained_evidence": "Existing single bounded per-release evidence bundle (sanitized summary + at most 2 masked screenshots, <= 5 MiB total); 0 B/day routine growth outside releases; existing cleanup and retention unchanged.",
+    "task_artifact": "One manually committed review evidence manifest under 16 KiB; no automated growth."
+  },
+  "residual_findings": [
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "ajoe734/execute-plans companion Trading Pulse QA/UI follow-up (RC6 WP6.5)",
+      "finding": "At execute-plans 067bc7c16783772d182d52ef24048ed932c0fde0, scripts/accept-trading-pulse-hosted-readonly.mjs rejects valid carried stale subtotals enabled by PR #9491: groupProblem (L192-195, L209-210) rejects stalePnl(r) and !availablePnl(r) members; validateInput (L290-294) omits stale status from the group key and calls groupProblem; wireGroupMatchesWitness (L601-616) does not compare source_status or stale_runtime_count; assessWire (L662, L697-705) collapses stale source_status to 'unavailable' and rejects carried stale rows via groupProblem. In addition, src/lib/bff-v1/management.ts (normalizeTradingPulsePnlGroups L5150-5205) does not normalize sourceStatus/staleRuntimeCount, and src/management/pages/oversight/_core.tsx (L2690-2760) renders pnl_groups without stale subtotal provenance. Confirmed via read-only node check: validateInput throws 'invalid input: group member identity, scope or freshness'.",
+      "disposition": "Requires an execute-plans QA/UI follow-up before hosted three-view browser QA can pass while paused paper books are carried; tracked outside this Pantheon-only task scope."
+    },
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse stdlib witness (acceptance/trading_pulse_facts.py)",
+      "finding": "A mixed fleet combining a carried stale flat paper book with a fresh open-position book remains fail-closed in the stdlib-only witness because verifying live open-position marks requires mark-calendar evidence outside stdlib.",
+      "disposition": "Intentional fail-closed boundary documented for reviewers; no calendar/service import added to acceptance/trading_pulse_facts.py."
+    },
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse post-merge hosted acceptance",
+      "finding": "This task is not yet merged, deployed, or accepted on hosted Dev. Physical pair identity, probe:trading-pulse-operator, and the three-view browser QA receipt must be collected after merge/deploy (and alongside the execute-plans carried-subtotal follow-up when paused books are carried).",
+      "disposition": "Pending Codex review, merge, Dev deploy, and post-merge hosted acceptance receipt."
+    }
+  ],
+  "review": {
+    "status": "pending",
+    "assigned_reviewer": "Codex",
+    "family_independence": "Antigravity2 owner, Codex reviewer; distinct model families."
+  }
+}
