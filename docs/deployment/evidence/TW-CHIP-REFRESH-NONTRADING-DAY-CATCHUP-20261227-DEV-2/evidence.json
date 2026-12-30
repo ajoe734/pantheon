@@ -14,7 +14,7 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "b4db13bc731b597e86d6df9db9b172f3a4cd7c85",
+  "frozen_review_base_dev_sha": "b7c3fc04114990fe29da3b377f959030ba804166",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -22,7 +22,7 @@
   "r22_tests": "the round_22 verification ran on 5084c458185f8ca0971694e73d4d7852a0b9be00 plus the r22 code; the later dev sync to the frozen base changed only BFF, persona and two other tasks' evidence files, none of this task's files",
   "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test",
   "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test; they ran with dev 71c9118ce2 merged, and the later dev sync to the frozen base changed only research, template-search probe and another task's evidence files",
-  "round_25_tests": "all round_25 verification ran on the merge of b4db13bc73 plus the round_25 code; dev then advanced to b7c3fc0411, which touches no source or test file of this task (problem-register.md merges cleanly)"
+  "round_25_tests": "all round_25 verification ran on the merge of b4db13bc73 plus the round_25 code; the later dev sync to the frozen base changed no source or test file of this task (only problem-register.md overlaps, merged cleanly)"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -299,6 +299,7 @@
    "incidental": "the whole-day route counts a request only when it was sent"
   },
   "behaviour_change": "preflight and terminal verifier now run one docker compose ps and one docker exec into source-ingest, read-only, after all receipt checks pass; an image without the probe function or an unreachable container means collect again (preflight) or fail (verifier). A branch or top-N packet with one unattributable row is refused whole",
-  "test_fixture_changes": "receipt-only fixtures gained a fake for the container probe (in-process function, or a docker on PATH for child verifiers); no assertion changed"
+  "test_fixture_changes": "receipt-only fixtures gained a fake for the container probe (in-process function, or a docker on PATH for child verifiers); no assertion changed",
+  "diff_budget": "against the frozen base: production net +2800, test net +8483"
  }
 }
