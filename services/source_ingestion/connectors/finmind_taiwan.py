@@ -294,6 +294,16 @@ def _broker_wrapper_clean(value: Any) -> bool:
     return _broker_wrapper_clean(value.get("raw_row"))
 
 
+def _refuse_unpublished_broker_date(value: Any) -> None:
+    """One gate before a report is requested and before its records are built: a closed or unpublished day has none."""
+    from ..finmind_broker_backfill import broker_trade_date_error
+
+    day = parse_strict_finmind_broker_date(value)
+    refused = broker_trade_date_error(day or str(value), datetime.now(timezone.utc))
+    if refused:
+        raise FinMindFetchError(f"FinMind broker report refused: {refused}")
+
+
 def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
     """Dates under any name the storage readback reads (``as_of_date``, ``event_time``, ...) that are not ``day``.
 
@@ -812,6 +822,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         trace_id: str = "",
     ) -> tuple[SourceRecord, ...]:
         records: list[SourceRecord] = []
+        if trade_date is not None and _text(trade_date):
+            _refuse_unpublished_broker_date(trade_date)
         # api_endpoint is only the actual transport request URL supplied by the caller;
         # never the derived fallback, and never a URL carrying secrets.
         request_endpoint = _safe_request_endpoint(source_url)
@@ -819,13 +831,16 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             # Reject before any record is built so a secret-bearing URL is never
             # retained in source_url, api_endpoint, body or readback.
             raise FinMindFetchError("FinMind broker request URL carries credentials or is not a clean http(s) URL")
-        for row in self.top_rows_from_payload(
+        top_rows = self.top_rows_from_payload(
             payload,
             symbol=symbol,
             trade_date=trade_date,
             source_url=source_url,
             available_time=available_time,
-        ):
+        )
+        for day in sorted({row["date"] for row in top_rows}):
+            _refuse_unpublished_broker_date(day)
+        for row in top_rows:
             key_payload = {
                 "symbol": row["symbol"],
                 "date": row["date"],
@@ -949,6 +964,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             bucket["price_levels"] += 1
         stamp = available_time or _utc_now()
         records: list[SourceRecord] = []
+        for day in sorted({key[0] for key in grouped}):
+            _refuse_unpublished_broker_date(day)
         for (date, symbol, broker_id, broker), row in sorted(grouped.items()):
             row["net_qty"] = row["buy_qty"] - row["sell_qty"]
             row_hash = _stable_hash({"symbol": symbol, "date": date, "broker_id": broker_id, "broker": broker})
@@ -1515,6 +1532,7 @@ class FinMindLiveFetcher:
 
         Returns ``(payload, quota_meta)``.
         """
+        _refuse_unpublished_broker_date(date)
         token = self._require_token()
         params: dict[str, str] = {"data_id": symbol, "date": date}
         url = _finmind_url(FINMIND_BROKER_DAILY_REPORT_ENDPOINT, params)

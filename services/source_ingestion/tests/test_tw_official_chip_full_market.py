@@ -1233,3 +1233,18 @@ def test_r21_margin_anchor_refuses_another_stock_venue_or_dataset(tmp_path, laye
     following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "500"} for row in _balances(1, 0)]
     with pytest.raises(SourceEvidenceError):
         fetch(following)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("symbol_canonical", "9999.TWO"), ("venue", "TPEx"), ("dataset", "tw_broker_top"),
+])
+def test_r22_margin_raw_layer_identity_cannot_anchor(tmp_path, key, value) -> None:
+    import json
+
+    records, write, fetch = _stored_1223(tmp_path, _balances(1, unchanged=0))
+    meta = json.loads(json.dumps(records[0].metadata))
+    meta["normalized_row"]["raw_row"][key] = value
+    write("2026-12-23", [meta])
+    following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "500"} for row in _balances(1, 0)]
+    with pytest.raises(SourceEvidenceError, match="inconsistent row"):
+        fetch(following)

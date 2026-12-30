@@ -14,11 +14,12 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "91a2eab3be74a6a3946545664c504528c352cc66",
+  "frozen_review_base_dev_sha": "5084c458185f8ca0971694e73d4d7852a0b9be00",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
-  "r15_tests": "the verification entries below ran on this base plus the r15 code"
+  "r15_tests": "the verification entries below ran on this base plus the r15 code",
+  "r22_tests": "the round_22 verification ran on this base plus the r22 code"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -191,7 +192,7 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "91a2eab3be74a6a3946545664c504528c352cc66",
+  "base_dev_sha": "5084c458185f8ca0971694e73d4d7852a0b9be00",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -394,5 +395,48 @@
    "not_run": "hosted CI for this head, hosted or outbound operations"
   }
  },
- "round_21": {"reviewed_head": "0a50204e69760fe128f43055167cd628cc36938e", "fixes": {"1": "one broker trade-date gate (trading session, already published) before the per-symbol and whole-market split, in preparation, terminal coverage and the read-only proof", "2": "margin rows compare symbol, symbol_canonical, venue and dataset on every layer, ingest_job.dataset included, for both lookups and the readback", "3": "header-dated official rows and TDCC rows judge every raw date column; lending, day trading and TDCC read every row-date spelling", "4": "futures and put/call rows without their own provider date fail before writing; header and job dates are never borrowed", "5": "FinMind coverage and the storage readback apply the write's date rule to every layer of old and latest batches", "6": "FinMind ISO datetimes are accepted alike under date, mdate, trade_date and Date in JSON, nested rows and the parquet path's shared validator; contradictions are refused", "7": "a partial SSF source_id and a stated schema_hash other than the declared one are refused"}, "behaviour_change": "an explicit broker date on a closed or unpublished day now spends no request; the responses above now fail the run", "request_caps": "unchanged; no new scheduled job or writer", "verification": {"market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 590 passed in 380.17s (limit 600s). Three other single runs with this head's code were cut off at 595-598s while host load reached 11-22 and do not count; the same tests also passed in two parts (82 and 508). An r9/r8/finmind subset took 108s before this round and 101s after", "source_tests": "ten source test files: 1151 passed, 1 skipped in 491.76s", "workflow_and_diagnostics": "166 passed in 389.42s", "deploy_nonprod_vm": "-k 'finmind or diagnos or transport or source_refresh or bounded or size': 119 passed, 1 skipped, 245 deselected in 227.61s; the rest of that file not run", "not_run": "hosted CI for this head, hosted or outbound operations"}}
+ "round_21": {
+  "reviewed_head": "0a50204e69760fe128f43055167cd628cc36938e",
+  "fixes": {
+   "1": "one broker trade-date gate (trading session, already published) before the per-symbol and whole-market split, in preparation, terminal coverage and the read-only proof",
+   "2": "margin rows compare symbol, symbol_canonical, venue and dataset on every layer, ingest_job.dataset included, for both lookups and the readback",
+   "3": "header-dated official rows and TDCC rows judge every raw date column; lending, day trading and TDCC read every row-date spelling",
+   "4": "futures and put/call rows without their own provider date fail before writing; header and job dates are never borrowed",
+   "5": "FinMind coverage and the storage readback apply the write's date rule to every layer of old and latest batches",
+   "6": "FinMind ISO datetimes are accepted alike under date, mdate, trade_date and Date in JSON, nested rows and the parquet path's shared validator; contradictions are refused",
+   "7": "a partial SSF source_id and a stated schema_hash other than the declared one are refused"
+  },
+  "behaviour_change": "an explicit broker date on a closed or unpublished day now spends no request; the responses above now fail the run",
+  "request_caps": "unchanged; no new scheduled job or writer",
+  "verification": {
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 590 passed in 380.17s (limit 600s). Three other single runs with this head's code were cut off at 595-598s while host load reached 11-22 and do not count; the same tests also passed in two parts (82 and 508). An r9/r8/finmind subset took 108s before this round and 101s after",
+   "source_tests": "ten source test files: 1151 passed, 1 skipped in 491.76s",
+   "workflow_and_diagnostics": "166 passed in 389.42s",
+   "deploy_nonprod_vm": "-k 'finmind or diagnos or transport or source_refresh or bounded or size': 119 passed, 1 skipped, 245 deselected in 227.61s; the rest of that file not run",
+   "not_run": "hosted CI for this head, hosted or outbound operations"
+  }
+ },
+ "round_22": {
+  "reviewed_head": "e6e5170863c6f0cb00afa1a3e39000c6e3fa2e2c",
+  "fixes": {
+   "1": "the broker fetcher refuses a closed or unpublished date before the request, and the adapter before building records (request date and row dates), so ordinary runs and DLQ replay spend no request and write nothing",
+   "2": "preflight, preparation and terminal coverage read SOURCE_INGEST_BOUNDED_TRADE_DATE strictly by one rule; a refused date is a preflight error; the variable applies to the broker profile only",
+   "3": "margin identity (symbol_canonical, venue, dataset) is judged on every raw_row level; the stored record source_id must be the writer's for its dataset, venue and stock",
+   "4": "an SSF source_id must be the writer's five-part id; only a tombstone leaves contract and month empty; other official and TAIFEX chip records are held to their writer format too",
+   "5": "TDCC undated rows are judged against every date name in the response header",
+   "6": "frozen base SHAs and the problem-register tail corrected"
+  },
+  "behaviour_change": "a stored chip record whose source_id is not its writer's is collected again; the responses above now fail the run",
+  "request_caps": "unchanged; no new scheduled job or writer",
+  "changed_existing_tests": "no assertion changed; fixtures now use writer-format source_id values",
+  "not_covered": "the request gate sits in FinMindLiveFetcher.fetch_broker_report (provider_adapters.py is outside this task), so a test double replacing that method is not gated at request time; its records are still refused",
+  "verification": {
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py: exit 0, 606 passed in 413.91s (wall 415s, limit 600s); log_sha256 4e270d62b93dfef9dfaa52e9d77405032cf479557517da32095e2d20a373db59",
+   "source_tests": "ten source test files plus four broker files in two batches: 786 passed in 248.89s; 490 passed, 1 skipped in 175.49s",
+   "workflow": "110 passed in 235.32s",
+   "diagnostics_contract": "56 passed in 101.29s",
+   "deploy_nonprod_vm_selection": "145 selected: 138 passed, 7 failed on a fixture id the writer cannot produce, 1 skipped; after the fixture fix the 7 passed",
+   "static": "bash -n scripts/deploy_nonprod_vm.sh and git diff --check: exit 0"
+  }
+ }
 }

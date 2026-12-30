@@ -714,3 +714,32 @@ def test_r21_an_iso_datetime_is_one_date_under_every_name(key: str, nested: bool
     assert {r["date"] for r in got} == {"2026-12-24"}
     clash = {**row, "raw_row": {"date": "2026-12-23"}}
     assert adapter.top_rows_from_payload({"data": [clash]}, symbol="2330", trade_date="2026-12-24") == ()
+
+
+@pytest.mark.parametrize("day", ["2026-12-25", "2026-12-26", "2099-01-05"])
+def test_r22_broker_closed_or_unpublished_date_requests_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, day: str,
+) -> None:
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": day} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    payload = {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}
+    with patch(_BROKER_TOKEN_PATH, side_effect=lambda *a, **k: _mock_http_response(payload)) as opened:
+        with pytest.raises(SourceEvidenceError, match="refused"):
+            _broker_refresh({"symbols": ["2330"], "run_date": day})
+    opened.assert_not_called()
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    for trade_date in (day, None):  # the request's date, or only the rows' own
+        with pytest.raises(FinMindFetchError, match="refused"):
+            adapter.records_from_daily_report_payload(payload, symbol="2330", trade_date=trade_date)
+
+
+def test_r22_broker_published_session_is_requested_and_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": "2026-12-24"} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    payload = {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}
+    with patch(_BROKER_TOKEN_PATH, side_effect=lambda *a, **k: _mock_http_response(payload)) as opened:
+        records = _broker_refresh({"symbols": ["2330"], "run_date": "2026-12-24"})
+    assert opened.call_count == 1
+    assert records and {r.source_id.split(":")[2] for r in records} == {"2026-12-24"}

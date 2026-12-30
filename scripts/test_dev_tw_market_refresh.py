@@ -1670,7 +1670,7 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
     return {"connectors": [{
         "connector_id": connector,
         "latest_source_record": {
-            "source_id": (f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0]
+            "source_id": (f"tw-taifex:{dataset}:CDF:202611:test" if profile == CHIP_PROFILES[0]
                           else f"finmind-broker-top:2330:{session}:buy:pf"),
             "status": "normalized",
             "provenance": {"source_ingest_run_id": "run-pf-1", "dataset": dataset, "trade_date": session,
@@ -4166,7 +4166,10 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
             else '2026-11-12' if dataset == 'tw_valuation_bwibbu'
             else '2026-11-11'
         )
-        record = {'source_id': f'{prefix}:{dataset}:recorded',
+        venue = profile.get('venues', ['TAIFEX'])[0]
+        identity = ('TX:202701:regular' if dataset == 'taifex_tx_daily'
+                    else 'MARKET:ALL' if prefix == 'tw-taifex' else f'{venue}:market')
+        record = {'source_id': f'{prefix}:{dataset}:{identity}:recorded',
                   'metadata': {'dataset': dataset, 'schema_hash': profile['schema_hash'],
                                'date': default_date, 'venue': profile.get('venues', ['TAIFEX'])[0],
                                'provider_listed_count': 1000, 'ingest_time': '2026-11-13T11:00:30Z'},
@@ -7706,7 +7709,8 @@ def _chip_readback_record(
         f"{prefix}:{ds}:::{session}" if cid == "tw-taifex-futures-options-chip" and (meta_extra or {}).get("tombstone")
         else f"{prefix}:{ds}:CDF:202611:{session}" if cid == "tw-taifex-futures-options-chip"
         else f"finmind-broker-top:2330:{session}:buy:rb" if cid == "tw-finmind-broker-daily-report"
-        else f"{prefix}:{ds}:{venue}:2330:{session}"
+        else f"{prefix}:{ds}:TX:202701:regular:{session}" if ds == "taifex_tx_daily"
+        else f"{prefix}:{ds}:{venue}:{meta.get('symbol') or '2330'}:{session}"
     )
     return {
         "connectors": [
@@ -11045,3 +11049,101 @@ def test_r20_cash_preflight_uses_the_governed_calendar(now, snapshot_day, force,
         res = _run_preflight_script(force, when, snap)
         assert (res["status"], res["session_date"]) == ("proceed", expected), res
         assert str(controller_worker._latest_eligible_session("tw-taifex-futures-options-chip", when)) == expected
+
+
+@pytest.mark.parametrize("explicit,stored,expected", [
+    ("2026-12-23", "2026-12-23", ("skipped", "weekend", "2026-12-23")),
+    ("2026-12-23", "2026-12-24", ("proceed", None, "2026-12-23")),
+    ("2026-12-25", "2026-12-24", ("error", "bounded_trade_date_refused", None)),
+    ("2026-12-28", "2026-12-24", ("error", "bounded_trade_date_refused", None)),
+    ("2026-12-23T00:00:00", "2026-12-23", ("error", "bounded_trade_date_refused", None)),
+])
+def test_r22_preflight_honours_the_explicit_broker_date(monkeypatch, explicit, stored, expected) -> None:
+    profile = ("tw-finmind-broker-daily-report", "tw_broker_top")
+    monkeypatch.setenv("SOURCE_INGEST_BOUNDED_TRADE_DATE", explicit)
+    result = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-26T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-26"), profile=profile,
+        readback=_preflight_readback(profile, stored), source_records=_preflight_broker_coverage(stored))
+    status, reason, session = expected
+    assert result["status"] == status, result
+    assert reason is None or result["reason"] == reason, result
+    assert session is None or result["session_date"] == session, result
+
+
+@pytest.mark.parametrize("cid,source_id", [
+    ("tw-official-twse-margin-balances", None),
+    ("tw-official-twse-margin-balances", "tw-official:tw_margin_short_balance:TPEx:9999:abc"),
+    ("tw-official-twse-margin-balances", "tw-official:tw_margin_short_balance:TWSE:9999:abc"),
+    ("ssf", None),
+    ("ssf", "tw-taifex:taifex_ssf_contracts:ZZF"),
+    ("ssf", "tw-taifex:taifex_ssf_contracts:::abc"),
+    ("ssf", "tw-taifex:taifex_ssf_contracts:ZZF:202701:abc"),
+])
+def test_r22_record_source_id_must_name_the_stored_row(tmp_path: Path, monkeypatch, cid, source_id) -> None:
+    """The writer's own id passes both gates; an id naming another market, stock or contract passes neither."""
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import _dated_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    if cid == "ssf":
+        call, symbols = _dated_call("ssf", "2026-12-24")[0], "2000.TW,2001.TW"
+    else:
+        call, symbols = _r8_plain_call(cid, _r8_plain_payload(cid)), "2330.TW"
+
+    def tamper_state(state, _receipts):
+        if source_id is not None:
+            state["latest_source_record"]["source_id"] = source_id
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols=symbols,
+        tamper_state=tamper_state)
+    if source_id is None:
+        assert (proc.returncode, preflight["status"]) == (0, "skipped"), (proc.stderr, preflight)
+    else:
+        assert proc.returncode != 0 and preflight["status"] == "proceed", (proc.stdout, preflight)
+
+
+@pytest.mark.parametrize("day,written", [
+    ("2026-12-24", True), ("2026-12-25", False), ("2026-12-26", False), ("2099-01-05", False),
+])
+def test_r22_broker_dlq_replay_cannot_fetch_or_write_a_closed_or_unpublished_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, day: str, written: bool,
+) -> None:
+    """A failed frontier keeps the date it was enqueued with; its replay answers to the same gate as a new run."""
+    from services.foundation import EnvironmentScope, EventEnvelope, TraceContext
+    from services.source_ingestion.connectors import finmind_taiwan
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "rt"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("FINMIND_API_TOKEN", "offline-token")
+    requests: list[str] = []
+
+    def transport(self, url, *, token, max_bytes=0):
+        requests.append(url)
+        row = {"stock_id": "2330", "date": day, "securities_trader": "A", "securities_trader_id": "1",
+               "price": 1, "buy": 10, "sell": 0}
+        return json.dumps({"status": 200, "msg": "success", "data": [row]}).encode(), {"request_url": url}
+
+    monkeypatch.setattr(finmind_taiwan.FinMindLiveFetcher, "_get_raw", transport)
+    runtime = SourceIngestionRuntime()
+    cid = "tw-finmind-broker-daily-report"
+    adapter = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter()
+    fetch = {**adapter.fetch_config(), "request": {"symbols": ["2330"], "run_date": day}}
+    runtime.connector_store.upsert_config(adapter.connector(), fetch)
+    frontier = runtime.store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T11:00:00Z", max_attempts=1)
+    runtime.store.claim_frontier(frontier.frontier_id)
+    runtime.store.fail_frontier(frontier.frontier_id, error="external egress denied", backoff_seconds=0)
+    event = EventEnvelope.new(
+        event_type="source_ingestion.scheduled_run_failed", aggregate_type="source_ingest_run",
+        aggregate_id="run-r22", sequence_no=1, trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+        producer_service="source-ingestion", payload={"connector_id": cid, "frontier_id": frontier.frontier_id},
+    )
+    if written:
+        runtime.pipeline.replay_source_event(event)
+    else:
+        with pytest.raises(Exception, match="did not complete"):
+            runtime.pipeline.replay_source_event(event)
+    assert len(requests) == (1 if written else 0), requests
+    assert bool(list((tmp_path / "store").rglob(f"date={day}*"))) is written

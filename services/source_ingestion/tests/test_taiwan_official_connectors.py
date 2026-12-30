@@ -3877,3 +3877,32 @@ def test_r17_tdcc_header_date_is_judged_for_text_and_mapping_bodies(as_text: boo
     body = {"date": "20261223", "data": [{"資料日期": "20261224", "證券代號": "2330", "持股分級": "1"}]}
     with pytest.raises(SourceEvidenceError, match="contradicts"):
         TdccShareholdingDistributionAdapter().records_from_payload(json.dumps(body) if as_text else body)
+
+
+@pytest.mark.parametrize("header,accepted", [
+    ({}, True),
+    ({"as_of_date": "2026-12-24"}, True),
+    ({"as_of_date": "2026-12-23"}, False),
+    ({"price_date": "2026-12-23"}, False),
+    ({"event_time": "2026-12-23T00:00:00Z"}, False),
+])
+def test_r22_tdcc_undated_rows_answer_to_the_whole_header(header, accepted) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.taiwan_official import TdccShareholdingDistributionAdapter
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    payload = {"Date": "20261224", **header, "data": [{"證券代號": "2330", "持股分級": 1}]}
+
+    def run():
+        return execute_provider_owned_adapter(
+            connector=TdccShareholdingDistributionAdapter().connector(),
+            fetch={"adapter": "TdccShareholdingDistributionAdapter.records_from_payload",
+                   "request": {"payload": payload}},
+            trace_id="r22",
+        )
+
+    if accepted:
+        assert [r.metadata["date"] for r in run()] == ["2026-12-24"]
+    else:
+        with pytest.raises(SourceEvidenceError, match="conflict"):
+            run()

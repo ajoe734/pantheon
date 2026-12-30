@@ -2285,7 +2285,7 @@ if connector_id == "tw-finmind-broker-daily-report":
  from services.source_ingestion.chip_publication_schedule import governed_chip_session_day as _is_fm_day
  from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
  _fm_expected_session = (
- os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
+ os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()
  or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
  )
  from services.source_ingestion.finmind_broker_backfill import broker_trade_date_error
@@ -3342,6 +3342,15 @@ if connector_id == "tw-finmind-broker-daily-report" or is_finmind_fundamental:
 elif connector_id in CHIP_PUBLICATION_SCHEDULES:
  session_date = latest_published_chip_session(connector_id, now_u, is_session_day=is_session_day)
  session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
+# An explicit broker date is the one prepare enqueues and readback proves; refuse it here by the same rule.
+explicit_day = os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip() if connector_id == "tw-finmind-broker-daily-report" else ""
+if explicit_day:
+ from services.source_ingestion.finmind_broker_backfill import broker_trade_date_error
+ refused = broker_trade_date_error(explicit_day, now_u, is_session_day)
+ if refused:
+  emit("error", reason="bounded_trade_date_refused", detail=refused, **cd)
+ session_date = date.fromisoformat(explicit_day)
+ session_close = datetime(session_date.year, session_date.month, session_date.day, 18, 0, tzinfo=tz).astimezone(timezone.utc)
 if is_dateless_chip:
  sch = CHIP_PUBLICATION_SCHEDULES[connector_id]
  if is_session_day(now_t.date() - timedelta(days=sch.publication_day_offset)) and sch.earliest_observed_publication_time_taipei <= now_t.time() < sch.publication_time_taipei:
@@ -4280,7 +4289,7 @@ if _sel:
  _session_now=_p
 if is_finmind:
  run_date=latest_published_broker_session(_session_now,is_session_day=_twse_session_day).isoformat()
- _ex=os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE","").strip()
+ _ex=os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE","").strip() if connector_id=="tw-finmind-broker-daily-report" else ""
  if _ex:
   from services.source_ingestion.finmind_broker_backfill import broker_trade_date_error
   _bad=broker_trade_date_error(_ex,_session_now,_twse_session_day)

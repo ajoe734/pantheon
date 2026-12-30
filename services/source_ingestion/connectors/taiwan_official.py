@@ -3393,8 +3393,10 @@ def _refuse_response_date_conflict(dataset: str, holders: Sequence[Any], session
 
 
 def _header_dates(payload: Any) -> Mapping[str, Any]:
-    """The response header's own date columns, without the rows under it."""
-    return _extract_payload_raw_dates(payload) if isinstance(payload, Mapping) else {}
+    """The whole response header without the rows under it, so every date name the readback reads is checked."""
+    if not isinstance(payload, Mapping):
+        return {}
+    return {key: value for key, value in payload.items() if key not in _ROW_CONTAINERS}
 
 
 def _refuse_self_dated_row_conflict(dataset: str, row: Mapping[str, Any]) -> None:

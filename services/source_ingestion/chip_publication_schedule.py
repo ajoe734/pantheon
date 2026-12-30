@@ -1133,8 +1133,10 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     if(tb is True and kd not in("","stock_future_tombstone")) or(tb is False and kd=="stock_future_tombstone"):return e(f"tombstone={tb!r} kind={kd!r}")
     if(obs&emp) or not((obs|emp)<=sc) or not(w<=(obs|emp)):return e(f"incomplete obs={sorted(obs)} emp={sorted(emp)} scope={sorted(sc)}")
     sp=str(source_id or "").strip().split(":")
-    # A source id that names any part of a contract must name all of it; a tombstone names none.
-    named_ct=sp[2:4] if len(sp)>=4 and sp[:2]==["tw-taifex","taifex_ssf_contracts"] else []
+    # The writer's id is tw-taifex:taifex_ssf_contracts:<contract>:<month>:<hash>; only a tombstone leaves
+    # the contract and month empty.
+    if len(sp)!=5 or sp[:2]!=["tw-taifex","taifex_ssf_contracts"] or not sp[4].strip():return e(f"source_id {source_id!r} is not a contract record id")
+    named_ct=sp[2:4]
     hc=any(x.strip() for x in named_ct)
     if tb is True or kd=="stock_future_tombstone":
         raw=any(_ssf_raw_rows(m,row,f"raw_{side}_row",side) for side in("market","margin")) or any(set(s["raw_row"])-{"market","margin"} for s in(m,row) if isinstance(s.get("raw_row"),dict))
@@ -1149,7 +1151,7 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     c_cts={p[1] for p in parts}
     if len(obs)>len(c_cts):return e(f"obs={len(obs)}>ct={len(c_cts)}")
     id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}|{f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
-    if hc:id_evs.add("ssf:"+":".join(named_ct))
+    id_evs.add("ssf:"+":".join(named_ct))
     if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"cid={sorted(id_evs)}")
     tc=next(iter(id_evs)).split(":")[1]
     sct,er=gl("snapshot_contracts",sl)
@@ -1244,26 +1246,14 @@ def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any], con
     columns = {_squash_key(alias): field for field, aliases in zip(fields, _FULL_MARKET_COLUMN_ALIASES)
                for alias in aliases}
     job = meta.get("ingest_job")
-    holders = (meta, nrow, job if isinstance(job, Mapping) else {})
-    declared = [x["dataset"] for x in holders if _is_stated(x.get("dataset"))]
-    if any(value != MARGIN_DATASET for value in declared):
-        return f"row declares dataset {declared!r}, not {MARGIN_DATASET!r}"
-    expected_venues = {v.upper() for v in TW_CHIP_REFRESH_PROFILES.get(connector_id, {}).get("venues") or ()}
-    venues = {str(x["venue"]).strip().upper() for x in (meta, nrow) if _is_stated(x.get("venue"))}
-    # The keyed writer files a row under ``symbol_canonical`` first, so it names the security as much as ``symbol``.
-    symbols = [x["symbol"] for x in (meta, nrow) if _is_stated(x.get("symbol"))]
-    for text in (str(x["symbol_canonical"]).strip().upper() for x in (meta, nrow)
-                 if _is_stated(x.get("symbol_canonical"))):
-        code, _, suffix = text.partition(".")
-        symbols.append(code)
-        if suffix:
-            venues.add({"TW": "TWSE", "TWO": "TPEX"}.get(suffix, suffix))
-    if len(venues) > 1 or (expected_venues and venues - expected_venues):
-        return f"row layers name venues {sorted(venues)!r}, not {sorted(expected_venues)!r}"
+    identities: list[Mapping[str, Any]] = [meta, nrow]
+    symbols: list[Any] = []
     balances: list[tuple[str, str, Any]] = []
     for holder in (meta, nrow):
         level = holder.get("raw_row")
         while isinstance(level, Mapping):
+            # A raw layer that restates the identity is held to the same rule as the stored layers.
+            identities.append(level)
             for key, value in level.items():
                 field = columns.get(_squash_key(str(key)))
                 if field == "symbol" and _is_stated(value):
@@ -1271,6 +1261,22 @@ def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any], con
                 elif field not in (None, "symbol"):
                     balances.append((field, str(key), value))
             level = level.get("raw_row")
+    declared = [x["dataset"] for x in (*identities, job if isinstance(job, Mapping) else {})
+                if _is_stated(x.get("dataset"))]
+    if any(value != MARGIN_DATASET for value in declared):
+        return f"row declares dataset {declared!r}, not {MARGIN_DATASET!r}"
+    expected_venues = {v.upper() for v in TW_CHIP_REFRESH_PROFILES.get(connector_id, {}).get("venues") or ()}
+    venues = {str(x["venue"]).strip().upper() for x in identities if _is_stated(x.get("venue"))}
+    # The keyed writer files a row under ``symbol_canonical`` first, so it names the security as much as ``symbol``.
+    symbols += [x["symbol"] for x in (meta, nrow) if _is_stated(x.get("symbol"))]
+    for text in (str(x["symbol_canonical"]).strip().upper() for x in identities
+                 if _is_stated(x.get("symbol_canonical"))):
+        code, _, suffix = text.partition(".")
+        symbols.append(code)
+        if suffix:
+            venues.add({"TW": "TWSE", "TWO": "TPEX"}.get(suffix, suffix))
+    if len(venues) > 1 or (expected_venues and venues - expected_venues):
+        return f"row layers name venues {sorted(venues)!r}, not {sorted(expected_venues)!r}"
     # A row stored without any symbol is refused by the anchor rule, which says so.
     if len({str(value).strip().upper() for value in symbols}) > 1:
         return f"row layers name different securities: {symbols!r}"
@@ -1304,6 +1310,29 @@ def _margin_row_date_error(connector_id: str, row: Mapping[str, Any], meta: Mapp
         return dateless_acquisition_error(
             connector_id, [meta.get("ingest_time"), row.get("ingest_time")], date.fromisoformat(day))
     return problem
+
+
+def _chip_source_id_error(source_id: Any, connector_id: str, dataset: str, meta: Mapping[str, Any],
+                          row: Mapping[str, Any]) -> str | None:
+    """Why a stored record's id is not the official writer's ``prefix:dataset:...:hash`` for this very row."""
+    parts = str(source_id or "").strip().split(":")
+    official = connector_id.startswith("tw-official-")
+    size = 6 if dataset == "taifex_tx_daily" else 5
+    bad = f"source_id {source_id!r} does not name this {dataset} record"
+    if len(parts) != size or parts[:2] != ["tw-official" if official else "tw-taifex", dataset] or not parts[-1]:
+        return bad
+    if official:
+        venues = {v.upper() for v in TW_CHIP_REFRESH_PROFILES.get(connector_id, {}).get("venues") or ()}
+        stated = {str(x["venue"]).strip().upper() for x in (meta, row) if x.get("venue")}
+        symbols = {str(x["symbol"]).strip().upper() for x in (meta, row) if x.get("symbol")}
+        if parts[2].upper() not in venues or stated - {parts[2].upper()} or symbols - {parts[3].upper()}:
+            return bad
+        return None
+    for key, named in (("contract", parts[2]), ("contract_month", parts[3] if size == 6 else None)):
+        stated = {str(x[key]).strip() for x in (meta, row) if x.get(key)}
+        if named is not None and stated - {named}:
+            return bad
+    return None
 
 
 def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str | None:
@@ -1487,6 +1516,10 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             return e(problem)
     if margin:
         problem = margin_row_value_error(meta, row, connector_id)
+        if problem:
+            return e(problem)
+    if record is not None and not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
+        problem = _chip_source_id_error(record.get("source_id"), connector_id, dataset, meta, row)
         if problem:
             return e(problem)
     if not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:

@@ -5584,6 +5584,8 @@ def _chip_readback_entry(
             "source_id": (
                 f"{prefix}:{dataset}:QFF:202611:hash1"
                 if connector_id == "tw-taifex-futures-options-chip"
+                else f"{prefix}:{dataset}:TX:202612:regular:hash1"
+                if dataset == "taifex_tx_daily"
                 else f"{prefix}:{dataset}:{venue}:2330:hash1"
             ),
             "status": "normalized",
