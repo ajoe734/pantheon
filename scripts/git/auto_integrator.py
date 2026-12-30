@@ -767,7 +767,8 @@ class PrObservationCache:
     """Bounded cross-run observation cache for waiting PRs and workflow IDs.
 
     Safety invariants:
-      - Never used by ``revalidate_before_merge`` (always ``bypass_cache=True``).
+      - Never used by ``revalidate_before_merge`` (always ``bypass_cache=True``
+        and ``bypass_workflow_cache=True``).
       - A cached waiting PR is reused ONLY when all three REST conditional GETs
         (check-runs, commit status, pulls list) return HTTP 304 Not Modified,
         AND initial ETag seeding verified REST response bodies matched the PR.
@@ -2255,6 +2256,10 @@ class _BranchCiWorkflowCachingRunner:
                         self._observation_cache.set_workflow_id(
                             self._repository, wf_id, workflow=WORKFLOW_KEY_BRANCH_CI
                         )
+                elif self._observation_cache is not None:
+                    self._observation_cache.evict_workflow_id(
+                        self._repository, workflow=WORKFLOW_KEY_BRANCH_CI
+                    )
         return result
 
 
@@ -2500,6 +2505,7 @@ def _fetch_check_suite_jobs_graphql(
     base: str,
     expected_conclusions: frozenset[str],
     attempt: int,
+    expected_workflow_id: str | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str]:
     """Fetch all CheckRun jobs and steps for a verified attempt-1 CheckSuite via GraphQL."""
     from urllib.parse import urlparse
@@ -2528,9 +2534,19 @@ def _fetch_check_suite_jobs_graphql(
             head_branch=head_branch,
             base=base,
             expected_conclusions=expected_conclusions,
+            expected_workflow_id=expected_workflow_id,
         )
         if gql_latest is None:
             return None, f"GraphQL checkSuites snapshot rejected: {gql_select_reason}"
+        expected_wf = str(expected_workflow_id or "").strip()
+        if (
+            expected_wf.isdigit()
+            and str(gql_latest.get("workflow_id") or "").strip() != expected_wf
+        ):
+            return (
+                None,
+                "GraphQL checkSuites snapshot workflow_id disagrees with expected Branch CI workflow",
+            )
         if sum(1 for item in gql_runs if item.get("id") == run_id) != 1:
             return None, "could not uniquely resolve GraphQL check suite for run"
         run_wf_id = run.get("workflow_id")
@@ -2652,6 +2668,7 @@ def inspect_full_ci_dispatch_state(
     binding: github_review_bridge.ReviewBinding,
     now: float | None = None,
     observation_cache: PrObservationCache | None = None,
+    bypass_workflow_cache: bool = False,
 ) -> github_review_bridge.FullCiDispatchState:
     """Return tri-state dispatch status for ``(binding.pr, binding.head_sha)``.
 
@@ -2681,7 +2698,12 @@ def inspect_full_ci_dispatch_state(
         )
         return checked, caching_runner
 
-    state, caching_runner = _run_bridge_check(use_cache=observation_cache is not None)
+    state, caching_runner = _run_bridge_check(
+        use_cache=observation_cache is not None and not bypass_workflow_cache
+    )
+    authoritative_live_workflow_id: str | None = (
+        None if caching_runner.used_cache else caching_runner.live_workflow_id
+    )
     expected_path = f".github/workflows/{FULL_CI_WORKFLOW_FILE}"
     if caching_runner.used_cache:
         wrong_workflow_run = bool(
@@ -2708,6 +2730,7 @@ def inspect_full_ci_dispatch_state(
                     repository, workflow=WORKFLOW_KEY_BRANCH_CI
                 )
             live_state, live_runner = _run_bridge_check(use_cache=False)
+            authoritative_live_workflow_id = live_runner.live_workflow_id
             if (
                 live_state.status == github_review_bridge.FULL_CI_STATUS_UNSUPPORTED
                 and observation_cache is not None
@@ -2739,6 +2762,19 @@ def inspect_full_ci_dispatch_state(
             return github_review_bridge.FullCiDispatchState(
                 status=github_review_bridge.FULL_CI_STATUS_UNKNOWN,
                 detail=f"{state.detail}; GraphQL fallback unavailable: {gql_problem}",
+            )
+        if (
+            authoritative_live_workflow_id is not None
+            and gql_wf_id != authoritative_live_workflow_id
+        ):
+            return github_review_bridge.FullCiDispatchState(
+                status=github_review_bridge.FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"{state.detail}; GraphQL fallback rejected: live REST "
+                    f"Branch CI Gate workflow_id {authoritative_live_workflow_id} "
+                    f"conflicts with GraphQL workflow_id {gql_wf_id}"
+                ),
+                workflow_id=authoritative_live_workflow_id,
             )
         if observation_cache is not None:
             observation_cache.set_workflow_id(
@@ -2897,6 +2933,7 @@ def _select_latest_bound_full_ci_run(
     head_branch: str,
     base: str,
     expected_conclusions: frozenset[str],
+    expected_workflow_id: str | None = None,
 ) -> tuple[Mapping[str, Any] | None, str]:
     """Select the single latest PR-bound Branch CI run without fetching jobs."""
 
@@ -2915,6 +2952,16 @@ def _select_latest_bound_full_ci_run(
     if None in started or started.count(max(started)) != 1:
         return None, "the latest run cannot be determined"
     run = runs[started.index(max(started))]
+    expected_wf = str(expected_workflow_id or "").strip()
+    if (
+        expected_wf.isdigit()
+        and run.get("workflow_id") is not None
+        and str(run.get("workflow_id")).strip() != expected_wf
+    ):
+        return (
+            None,
+            "the latest run workflow_id disagrees with expected active Branch CI workflow",
+        )
     slug = repository.casefold()
     bound_prs = run["pull_requests"]
     if not (
@@ -2953,6 +3000,7 @@ def _select_latest_bound_full_ci_run_and_jobs(
     base: str,
     expected_conclusions: frozenset[str],
     require_pin: bool = True,
+    expected_workflow_id: str | None = None,
 ) -> tuple[Mapping[str, Any] | None, tuple[Mapping[str, Any], ...], dict[str, Mapping[str, Any]], str]:
     """Select the single latest PR-bound Branch CI run and verify its jobs."""
 
@@ -2964,6 +3012,7 @@ def _select_latest_bound_full_ci_run_and_jobs(
         head_branch=head_branch,
         base=base,
         expected_conclusions=expected_conclusions,
+        expected_workflow_id=expected_workflow_id,
     )
     if run is None:
         return None, (), {}, select_reason
@@ -2979,6 +3028,7 @@ def _select_latest_bound_full_ci_run_and_jobs(
             base=base,
             expected_conclusions=expected_conclusions,
             attempt=attempt,
+            expected_workflow_id=expected_workflow_id,
         )
         if jobs is None:
             return None, (), {}, jobs_problem
@@ -3007,6 +3057,7 @@ def _select_latest_bound_full_ci_run_and_jobs(
                 base=base,
                 expected_conclusions=expected_conclusions,
                 attempt=attempt,
+                expected_workflow_id=expected_workflow_id,
             )
             if jobs is None:
                 return None, (), {}, jobs_problem
@@ -3048,6 +3099,7 @@ def _evaluate_confirmed_full_ci_failure(
     head_branch: str,
     base: str,
     required_contexts: Sequence[str],
+    expected_workflow_id: str | None = None,
 ) -> tuple[str | None, str]:
     """Prove failure from a complete set of Branch CI workflow runs for ``head_sha``."""
 
@@ -3060,6 +3112,7 @@ def _evaluate_confirmed_full_ci_failure(
         head_branch=head_branch,
         base=base,
         expected_conclusions=FULL_CI_FAILED_CONCLUSIONS,
+        expected_workflow_id=expected_workflow_id,
     )
     if run is None:
         return None, reason
@@ -3104,6 +3157,7 @@ def _evaluate_confirmed_full_ci_success(
     base: str,
     required_contexts: Sequence[str],
     missing_required: Sequence[str] = (),
+    expected_workflow_id: str | None = None,
 ) -> tuple[str | None, str]:
     """Prove success of required full CI jobs from the latest bound PR dispatch.
 
@@ -3119,6 +3173,7 @@ def _evaluate_confirmed_full_ci_success(
         head_branch=head_branch,
         base=base,
         expected_conclusions=FULL_CI_FAILED_CONCLUSIONS | {"success"},
+        expected_workflow_id=expected_workflow_id,
     )
     if run is None:
         return None, reason
@@ -3209,6 +3264,7 @@ def confirmed_full_ci_success(
     required_contexts: Sequence[str],
     missing_required: Sequence[str] = (),
     runs: Sequence[Mapping[str, Any]] | None = None,
+    expected_workflow_id: str | None = None,
 ) -> tuple[str | None, str]:
     """Prove that required full CI jobs succeeded on the latest bound PR dispatch."""
 
@@ -3236,6 +3292,7 @@ def confirmed_full_ci_success(
             base=base,
             required_contexts=required_contexts,
             missing_required=missing_required,
+            expected_workflow_id=expected_workflow_id,
         )
     except (
         github_review_bridge.GitHubReviewBridgeError,
@@ -3315,6 +3372,7 @@ def classify_failed_full_ci_run(
     base: str,
     required_contexts: Sequence[str],
     missing_required: Sequence[str] = (),
+    expected_workflow_id: str | None = None,
 ) -> FailedFullCiVerdict:
     """Single reading of a failed run, shared by integration and the merge lock."""
 
@@ -3327,7 +3385,11 @@ def classify_failed_full_ci_run(
         "base": base,
     }
     failure, failure_reason = confirmed_full_ci_failure(
-        json_runner, runs=runs, required_contexts=required_contexts, **bound
+        json_runner,
+        runs=runs,
+        required_contexts=required_contexts,
+        expected_workflow_id=expected_workflow_id,
+        **bound,
     )
     if failure:
         return FailedFullCiVerdict("test_failure", failure)
@@ -3339,6 +3401,7 @@ def classify_failed_full_ci_run(
                 github_review_bridge.FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS
             ),
             require_pin=False,
+            expected_workflow_id=expected_workflow_id,
             **bound,
         )
         if run is None:
@@ -3350,6 +3413,7 @@ def classify_failed_full_ci_run(
                 runs=runs,
                 required_contexts=required_contexts,
                 missing_required=missing_required,
+                expected_workflow_id=expected_workflow_id,
                 **bound,
             )
             if success:
@@ -3442,6 +3506,7 @@ def judge_published_full_ci_failure(
     required_contexts: Sequence[str],
     published: frozenset[str],
     observation_cache: PrObservationCache | None = None,
+    bypass_workflow_cache: bool = False,
 ) -> FailedFullCiVerdict:
     """Ask the latest attempt for this PR head whether a published red still holds."""
 
@@ -3450,6 +3515,7 @@ def judge_published_full_ci_failure(
         repository=repository,
         binding=binding,
         observation_cache=observation_cache,
+        bypass_workflow_cache=bypass_workflow_cache,
     )
     if state.fetched_runs is None:
         return FailedFullCiVerdict("unknown", state.detail)
@@ -3463,6 +3529,7 @@ def judge_published_full_ci_failure(
         base=binding.base,
         required_contexts=required_contexts,
         missing_required=tuple(sorted(published)),
+        expected_workflow_id=state.workflow_id,
     )
 
 
@@ -3476,6 +3543,7 @@ def confirmed_full_ci_failure(
     base: str,
     required_contexts: Sequence[str],
     runs: Sequence[Mapping[str, Any]] | None = None,
+    expected_workflow_id: str | None = None,
 ) -> tuple[str | None, str]:
     """Prove that the dispatched full CI of this exact PR head failed.
 
@@ -3511,6 +3579,7 @@ def confirmed_full_ci_failure(
             head_branch=head_branch,
             base=base,
             required_contexts=required_contexts,
+            expected_workflow_id=expected_workflow_id,
         )
     except (
         github_review_bridge.GitHubReviewBridgeError,
@@ -4986,6 +5055,7 @@ def revalidate_before_merge(
                 required_contexts=repo_required_checks,
                 published=published,
                 observation_cache=observation_cache,
+                bypass_workflow_cache=True,
             )
         unproven = verdict is not None and verdict.kind not in {
             "test_failure",
@@ -5016,6 +5086,7 @@ def revalidate_before_merge(
             repository=repo_slug,
             binding=binding,
             observation_cache=observation_cache,
+            bypass_workflow_cache=True,
         )
         run_failed = (
             dispatch_state.run_status == "completed"
@@ -5040,6 +5111,7 @@ def revalidate_before_merge(
             "required_contexts": repo_required_checks,
             "missing_required": missing_required,
             "runs": dispatch_state.fetched_runs,
+            "expected_workflow_id": dispatch_state.workflow_id,
         }
         success_proof, success_reason = confirmed_full_ci_success(json_runner, **bound)
         if not success_proof:
@@ -6628,6 +6700,7 @@ def _integrate_candidate_body(
                         required_contexts=repo_required_checks,
                         missing_required=missing_required,
                         runs=dispatch_state.fetched_runs,
+                        expected_workflow_id=dispatch_state.workflow_id,
                     )
                 if not success_proof:
                     if observation_cache is not None and (
@@ -6679,6 +6752,7 @@ def _integrate_candidate_body(
                 base=base,
                 required_contexts=repo_required_checks,
                 missing_required=missing_required,
+                expected_workflow_id=dispatch_state.workflow_id,
             )
             prefix = f"PR #{number} checks are {checks.state}; not merging. "
             if missing_required:

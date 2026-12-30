@@ -323,7 +323,12 @@ guard:
   any colliding Branch CI entry. On a cached Branch CI hit, HTTP 404, any run
   whose workflow path is not `.github/workflows/branch-ci.yml`, or a
   `not_dispatched` result triggers eviction (for 404 / wrong workflow) and a
-  live inventory revalidation before any CI dispatch can be attempted.
+  live inventory revalidation before any CI dispatch can be attempted. Any live
+  inventory response without exactly one active Branch CI Gate workflow also
+  evicts the cached ID. Final merge revalidation (`revalidate_before_merge`)
+  always sets `bypass_workflow_cache=True` so it requires fresh authoritative
+  active workflow identity and current run proof, falling back to verified
+  GraphQL only on REST 403.
 - **Fail-closed GraphQL `checkSuites` fallback on REST 403**:
   When REST workflow inventory, workflow runs, or run-attempt jobs fail with
   HTTP 403 / rate-limit exhaustion, the integrator queries GraphQL
@@ -333,7 +338,10 @@ guard:
   workflow ID, `workflow_dispatch` event, exact PR binding (`number`,
   `headRefOid`, `headRefName`, `baseRefName`, non-fork `headRepository`),
   latest `runAttempt`, `detailsUrl`, and non-truncated `pageInfo`/`totalCount`
-  for suites, PRs, check runs, and steps all match. When REST runs succeeded but
+  for suites, PRs, check runs, and steps all match. Conflicting live REST vs
+  GraphQL workflow IDs are rejected fail-closed before updating the cache or
+  accepting proof, both on REST-runs-403 fallback and on REST-jobs-403 fallback
+  (via `expected_workflow_id`). When REST runs succeeded but
   REST jobs hit HTTP 403, the GraphQL `checkSuites` fallback re-evaluates the
   complete snapshot via `_select_latest_bound_full_ci_run` and requires strict
   agreement with the selected REST run (`id`, `run_attempt`, `head_sha`,

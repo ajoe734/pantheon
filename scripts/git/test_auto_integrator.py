@@ -12419,11 +12419,13 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
         attempt: int = 1,
         started_at: str = "2026-12-30T05:01:10Z",
         updated_at: str = "2026-12-30T05:49:56Z",
+        workflow_id: int | None = None,
+        run_id: int | None = None,
     ) -> dict[str, Any]:
         repo = {"full_name": self.REPO}
         return {
-            "id": self.RUN_ID,
-            "workflow_id": self.BRANCH_CI_WF_ID,
+            "id": self.RUN_ID if run_id is None else run_id,
+            "workflow_id": self.BRANCH_CI_WF_ID if workflow_id is None else workflow_id,
             "run_attempt": attempt,
             "run_started_at": started_at,
             "created_at": started_at,
@@ -12823,7 +12825,8 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
             self.assertEqual(len(self._workflow_list_commands(r1)), 1)
             cache1.save()
 
-            # Process 2: fresh cache instance hits persisted ID while workflows inventory returns HTTP 403.
+            # Process 2: fresh cache instance hits persisted ID on pre-check while
+            # workflows inventory returns HTTP 403 and GraphQL is unavailable.
             clock[0] += 300.0
             cache2 = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
             self.assertEqual(
@@ -12831,6 +12834,22 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
                 str(self.BRANCH_CI_WF_ID),
             )
             self.assertIsNone(cache2.get_workflow_id(self.REPO))
+            r2_precheck = self._make_runner(
+                pr,
+                workflows_error="gh: API rate limit exceeded (HTTP 403)",
+                gql_error="gh: GraphQL unavailable",
+            )
+            st2 = auto_integrator.inspect_full_ci_dispatch_state(
+                auto_integrator.GitHubJsonCommandRunner(r2_precheck, root=REPO_ROOT),
+                repository=self.REPO,
+                binding=self._binding(),
+                observation_cache=cache2,
+            )
+            self.assertTrue(st2.is_succeeded)
+            self.assertEqual(len(self._workflow_list_commands(r2_precheck)), 0)
+
+            # Full integration reuses the cached ID on pass 1, then forces one live
+            # inventory read at final revalidation and recovers via verified GraphQL.
             r2 = self._make_runner(
                 pr,
                 workflows_error="gh: API rate limit exceeded (HTTP 403)",
@@ -12845,9 +12864,10 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
                 observation_cache=cache2,
             )
             self.assertEqual(res.action, "merged")
-            self.assertEqual(len(self._workflow_list_commands(r2)), 0)
+            self.assertEqual(len(self._workflow_list_commands(r2)), 1)
             self.assertEqual(len(self._merge_commands(r2)), 1)
             self.assertEqual(r2.branch_ci_dispatches, [])
+            self.assertTrue(any(cmd[:3] == ["gh", "api", "graphql"] for cmd in r2.commands))
 
     def test_workflow_cache_expiry_and_idle_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -13466,6 +13486,329 @@ class BranchCiWorkflowQuotaResilienceTests(unittest.TestCase):
                 self.assertEqual(self._merge_commands(runner), [])
                 self.assertEqual(runner.branch_ci_dispatches, [])
                 open_unblock.assert_not_called()
+
+    def test_final_revalidation_rejects_workflow_disabled_after_first_pass(self) -> None:
+        outer = self
+        candidate, pr, gate, cfg = self._fixture()
+        for label, use_cache in (
+            ("cache_disabled", False),
+            ("initially_empty_cache", True),
+        ):
+            with self.subTest(case=label):
+                workflows_state = ["active"]
+                jobs_seen = [0]
+
+                class DisableAfterFirstJobsRunner(FakeRunner):
+                    def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                        cmd = [str(arg) for arg in args]
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and len(cmd) == 3
+                            and cmd[2].endswith("/actions/workflows?per_page=100")
+                        ):
+                            self.commands.append(cmd)
+                            body = {
+                                "workflows": [
+                                    {
+                                        "id": outer.CANONICAL_WF_ID,
+                                        "name": "Canonical Review Gate",
+                                        "state": "active",
+                                    },
+                                    {
+                                        "id": outer.BRANCH_CI_WF_ID,
+                                        "name": "Branch CI Gate",
+                                        "state": workflows_state[0],
+                                    },
+                                ]
+                            }
+                            return completed(cmd, stdout=json.dumps(body))
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and "/actions/workflows/" in cmd[2]
+                            and "/runs?" in cmd[2]
+                        ):
+                            self.commands.append(cmd)
+                            rows = self._effective_branch_ci_runs()
+                            return completed(
+                                cmd,
+                                stdout=json.dumps({"total_count": len(rows), "workflow_runs": rows}),
+                            )
+                        if (
+                            cmd[:2] == ["gh", "api"]
+                            and "/attempts/" in cmd[-1]
+                            and "/jobs?" in cmd[-1]
+                        ):
+                            self.commands.append(cmd)
+                            jobs_seen[0] += 1
+                            if jobs_seen[0] == 1:
+                                workflows_state[0] = "disabled_manually"
+                            rows = outer._rest_green_jobs()
+                            return completed(
+                                cmd,
+                                stdout=json.dumps({"total_count": len(rows), "jobs": rows}),
+                            )
+                        return super().run(args, **kwargs)
+
+                runner = DisableAfterFirstJobsRunner(
+                    pr=pr,
+                    branch_ci_runs=[self._rest_branch_ci_run()],
+                    branch_ci_jobs=self._rest_green_jobs(),
+                )
+                cache = auto_integrator.PrObservationCache() if use_cache else None
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-WF"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=cache,
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(len(self._workflow_list_commands(runner)), 2)
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                if cache is not None:
+                    self.assertIsNone(
+                        cache.get_workflow_id(
+                            self.REPO,
+                            workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                        )
+                    )
+
+    def test_warm_cache_historical_success_does_not_merge_when_replacement_workflow_is_active_and_queued(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        replacement_wf_id = 278205247
+        replacement_run_id = 52683358999
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        old_run = self._rest_branch_ci_run(
+            workflow_id=self.BRANCH_CI_WF_ID,
+            run_id=self.RUN_ID,
+        )
+        queued_replacement_run = self._rest_branch_ci_run(
+            workflow_id=replacement_wf_id,
+            run_id=replacement_run_id,
+            status="queued",
+            conclusion=None,
+            started_at="2026-12-30T06:10:00Z",
+            updated_at="2026-12-30T06:10:05Z",
+        )
+        cases = (
+            (
+                "rest_shows_old_disabled_replacement_active_queued",
+                {
+                    "workflows_payload": {
+                        "workflows": [
+                            {"id": self.CANONICAL_WF_ID, "name": "Canonical Review Gate", "state": "active"},
+                            {"id": self.BRANCH_CI_WF_ID, "name": "Branch CI Gate", "state": "disabled_manually"},
+                            {"id": replacement_wf_id, "name": "Branch CI Gate", "state": "active"},
+                        ]
+                    },
+                    "runs_by_wf": {
+                        str(self.BRANCH_CI_WF_ID): [old_run],
+                        str(replacement_wf_id): [queued_replacement_run],
+                    },
+                },
+                1,
+                str(replacement_wf_id),
+            ),
+            (
+                "rest_403_graphql_old_disabled_replacement_active_queued",
+                {
+                    "workflows_error": err_403,
+                    "runs_by_wf": {str(self.BRANCH_CI_WF_ID): [old_run]},
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [
+                            self._gql_suite(
+                                suite_id="CS_OLD_DISABLED",
+                                wf_id=self.BRANCH_CI_WF_ID,
+                                wf_state="DISABLED_MANUALLY",
+                                run_id=self.RUN_ID,
+                            ),
+                            self._gql_suite(
+                                suite_id="CS_NEW_QUEUED",
+                                wf_id=replacement_wf_id,
+                                wf_state="ACTIVE",
+                                run_id=replacement_run_id,
+                                status="QUEUED",
+                                conclusion=None,
+                                created_at="2026-12-30T06:10:00Z",
+                                updated_at="2026-12-30T06:10:05Z",
+                            ),
+                        ]
+                    ),
+                },
+                1,
+                str(self.BRANCH_CI_WF_ID),
+            ),
+            (
+                "rest_403_graphql_only_replacement_active_queued",
+                {
+                    "workflows_error": err_403,
+                    "runs_by_wf": {str(self.BRANCH_CI_WF_ID): [old_run]},
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [
+                            self._gql_suite(
+                                suite_id="CS_NEW_QUEUED",
+                                wf_id=replacement_wf_id,
+                                wf_state="ACTIVE",
+                                run_id=replacement_run_id,
+                                status="QUEUED",
+                                conclusion=None,
+                                created_at="2026-12-30T06:10:00Z",
+                                updated_at="2026-12-30T06:10:05Z",
+                            ),
+                        ]
+                    ),
+                },
+                1,
+                str(replacement_wf_id),
+            ),
+            (
+                "rest_403_and_graphql_unavailable_never_merges_from_cache",
+                {
+                    "workflows_error": err_403,
+                    "runs_by_wf": {str(self.BRANCH_CI_WF_ID): [old_run]},
+                    "gql_error": "gh: GraphQL unavailable",
+                },
+                1,
+                str(self.BRANCH_CI_WF_ID),
+            ),
+        )
+        for label, runner_kwargs, expected_wf_reads, expected_cached_id in cases:
+            with self.subTest(case=label):
+                cache = auto_integrator.PrObservationCache()
+                cache.set_workflow_id(
+                    self.REPO,
+                    str(self.BRANCH_CI_WF_ID),
+                    workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                )
+                runner = self._make_runner(pr, **runner_kwargs)
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-WF"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=cache,
+                    )
+                self.assertEqual(res.action, "waiting")
+                self.assertEqual(len(self._workflow_list_commands(runner)), expected_wf_reads)
+                self.assertEqual(self._merge_commands(runner), [])
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                self.assertEqual(
+                    cache.get_workflow_id(
+                        self.REPO,
+                        workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                    ),
+                    expected_cached_id,
+                )
+
+    def test_conflicting_live_rest_and_graphql_workflow_ids_fail_closed_without_overwriting_cache(self) -> None:
+        candidate, pr, gate, cfg = self._fixture()
+        live_wf_id = 278205247
+        err_403 = "gh: API rate limit exceeded (HTTP 403)"
+        live_workflows = {
+            "workflows": [
+                {"id": self.CANONICAL_WF_ID, "name": "Canonical Review Gate", "state": "active"},
+                {"id": live_wf_id, "name": "Branch CI Gate", "state": "active"},
+            ]
+        }
+        run_without_wf_id = self._rest_branch_ci_run(workflow_id=live_wf_id)
+        run_without_wf_id.pop("workflow_id", None)
+        cases = (
+            (
+                "rest_runs_403_graphql_conflicting_wf_id_waits",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=self.BRANCH_CI_WF_ID)]
+                    ),
+                },
+                "waiting",
+                0,
+            ),
+            (
+                "rest_jobs_403_run_with_wf_id_graphql_conflicting_wf_id_waits",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_by_wf": {
+                        str(live_wf_id): [self._rest_branch_ci_run(workflow_id=live_wf_id)]
+                    },
+                    "jobs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=self.BRANCH_CI_WF_ID)]
+                    ),
+                },
+                "waiting",
+                0,
+            ),
+            (
+                "rest_jobs_403_run_omitting_wf_id_graphql_conflicting_wf_id_waits",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_by_wf": {str(live_wf_id): [run_without_wf_id]},
+                    "jobs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=self.BRANCH_CI_WF_ID)]
+                    ),
+                },
+                "waiting",
+                0,
+            ),
+            (
+                "valid_403_recovery_matching_wf_id_merges",
+                {
+                    "workflows_payload": live_workflows,
+                    "runs_error": err_403,
+                    "gql_suites_payload": self._gql_suites_payload(
+                        [self._gql_suite(wf_id=live_wf_id)]
+                    ),
+                },
+                "merged",
+                1,
+            ),
+        )
+        for label, runner_kwargs, expected_action, expected_merges in cases:
+            with self.subTest(case=label):
+                cache = auto_integrator.PrObservationCache()
+                runner = self._make_runner(pr, **runner_kwargs)
+                with mock.patch.object(
+                    auto_integrator, "open_unblock_task", return_value="UNBLOCK-WF"
+                ) as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                        observation_cache=cache,
+                    )
+                self.assertEqual(res.action, expected_action)
+                self.assertEqual(len(self._merge_commands(runner)), expected_merges)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_not_called()
+                self.assertEqual(
+                    cache.get_workflow_id(
+                        self.REPO,
+                        workflow=auto_integrator.WORKFLOW_KEY_BRANCH_CI,
+                    ),
+                    str(live_wf_id),
+                )
 
 
 if __name__ == "__main__":
