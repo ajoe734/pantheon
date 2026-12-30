@@ -34,7 +34,7 @@ import time
 from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from adapters.base import DeliveryRequest
 from common import (
@@ -1257,13 +1257,22 @@ def _review_competing_writer_refusal(
     def active(record: Any) -> bool:
         if not isinstance(record, Mapping):
             return False
-        expiry = record.get("lease_expires_at")
-        expires = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
-        return bool(
-            record.get("status") in active_statuses
-            or _record_has_live_pid(record)
-            or (expiry and (not expires or expires >= datetime.now(timezone.utc)))
-        )
+        if _record_has_live_pid(record):
+            return True
+        now = datetime.now(timezone.utc)
+        for layer in _record_layers(record):
+            if layer.get("status") in active_statuses:
+                return True
+            if bool(layer.get("active")):
+                return True
+            if "released" in layer and layer.get("released") is not True:
+                return True
+            expiry = layer.get("lease_expires_at")
+            if expiry not in (None, ""):
+                expires = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
+                if expires is None or expires.tzinfo is None or expires >= now:
+                    return True
+        return False
 
     touching_events, touching_workers = _activity_touching(state, task_id, worktree)
     last_id = str(lease_map.get("last_queue_event_id") or "")
@@ -1664,6 +1673,11 @@ def _refresh_reused_worker_worktree(
             _check_index_operation(gitdir)
             if worker_worktree_base_relation(worktree_path, base_sha) not in {"contains_base", "diverged"}:
                 raise RuntimeError("index_lock_unsafe_base_relation")
+        else:
+            _check_visible_index(worktree_path)
+            _check_index_operation(gitdir)
+            if _index_git(worktree_path, "ls-files", "-u"):
+                raise RuntimeError("unmerged_index")
 
         def status() -> tuple[str, list[str]]:
             return _classify_worktree_path_dirt(worktree_path)
@@ -1677,6 +1691,8 @@ def _refresh_reused_worker_worktree(
             paths = _staged_index_split_paths_matching_head(worktree_path, locked=lock_id is not None)
             if not paths:
                 return False, "index_lock_not_parent_split" if lock_id else "skipped_dirty_worktree"
+            if lock_id:
+                _check_submodules(worktree_path)
             if _index_identity(index) != index_id or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head:
                 return False, "index_split_changed"
             index_restored = _restore_reused_index_split(
@@ -1921,32 +1937,21 @@ def _status_root(config: dict[str, Any]) -> str:
 
 
 def _lease_is_occupied(lease: Mapping[str, Any]) -> bool:
-    """True if a lease record claims to be active, unreleased, running, or unexpired."""
-    if bool(lease.get("active")):
-        return True
-    if lease.get("released", True) is not True:
-        return True
-    if lease.get("status", "released") != "released":
-        return True
+    """True if any layer of a lease claims to be active, unreleased, running, or unexpired."""
     if _record_has_live_pid(lease):
         return True
-    expiry = lease.get("lease_expires_at")
-    if expiry not in (None, ""):
-        parsed = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
-        if parsed is None or parsed.tzinfo is None or parsed >= datetime.now(timezone.utc):
+    now = datetime.now(timezone.utc)
+    for layer in _record_layers(lease):
+        if bool(layer.get("active")):
             return True
-    meta = lease.get("metadata")
-    if isinstance(meta, Mapping):
-        if bool(meta.get("active")):
+        if "released" in layer and layer.get("released") is not True:
             return True
-        if "released" in meta and meta.get("released") is not True:
+        if layer.get("status") not in (None, "", "released"):
             return True
-        if meta.get("status") not in (None, "", "released"):
-            return True
-        meta_expiry = meta.get("lease_expires_at")
-        if meta_expiry not in (None, ""):
-            parsed = _parse_iso_utc(meta_expiry) if isinstance(meta_expiry, str) else None
-            if parsed is None or parsed.tzinfo is None or parsed >= datetime.now(timezone.utc):
+        expiry = layer.get("lease_expires_at")
+        if expiry not in (None, ""):
+            parsed = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
+            if parsed is None or parsed.tzinfo is None or parsed >= now:
                 return True
     return False
 
@@ -2057,9 +2062,9 @@ def _owner_lease_refusal(
         if gen_value <= 0 or (max_generation is not None and gen_value > max_generation):
             return "lease.task_generation"
 
-    # Nested layers on the lease (metadata, intent, request_snapshot) may be
-    # absent, but any value they do carry must agree with the outer attribution.
-    for layer in lease_layers[1:]:
+    # Outer and nested layers on the lease (metadata, intent, request_snapshot)
+    # may omit fields, but any value any layer carries must agree with attribution.
+    for layer in lease_layers:
         ids, malformed = _extract_layer_task_ids(layer)
         if malformed or (ids and ids != {task_id}):
             return "lease.task_id"
@@ -2094,7 +2099,10 @@ def _owner_lease_refusal(
                 not isinstance(val, str) or supervisor.canonical_agent_name(config, val) != actor
             ):
                 return f"lease.{field}"
-        embedded_task = _layer(layer.get("task"))
+        raw_task = layer.get("task")
+        if raw_task is not None and not isinstance(raw_task, Mapping):
+            return "lease.task"
+        embedded_task = _layer(raw_task)
         for raw_gen, label in (
             (layer.get("task_generation"), "lease.task_generation"),
             (embedded_task.get("generation"), "lease.task_generation"),
@@ -2615,49 +2623,93 @@ def _activity_touching(
 ) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
     """Deliveries and workers of this task or checkout, judged together.
 
-    Either kind is found by task name or recorded path, and brings in the
-    records it is linked to by queue event or run identity across all layers.
+    Either kind is found by task name or recorded path, and linked
+    bidirectionally across leases, runs, and queue events over all layers.
     """
-    events = (state.get("queue") or {}).get("events") or {}
-    workers = state.get("workers") or {}
+    events = _layer(_layer(state.get("queue")).get("events"))
+    workers = _layer(state.get("workers"))
+    leases = _layer(_layer(state.get("worker_worktrees")).get("leases"))
 
-    def touches(record: Any) -> bool:
+    def touches(record: Any, *, include_path: bool = False) -> bool:
         layers = _record_layers(record)
         return (bool(task_id) and task_id in _named_task_ids(*layers)) or any(
             _paths_overlap(worktree_path, path)
-            for path in _record_workspace_paths(record)
+            for path in _record_workspace_paths(record, include_path=include_path)
         )
+
+    def lease_event_ids(lease_val: Any) -> set[str]:
+        found = _record_event_ids(lease_val)
+        for layer in _record_layers(lease_val):
+            last_id = layer.get("last_queue_event_id")
+            if isinstance(last_id, str) and last_id:
+                found.add(last_id)
+        outer = _layer(lease_val)
+        for section, fields in (
+            ("prelaunch_admission", ("event_id", "prior_event_id")),
+            ("wip_resume", ("event_id",)),
+        ):
+            sub = _layer(outer.get(section))
+            for field in fields:
+                val = sub.get(field)
+                if isinstance(val, str) and val:
+                    found.add(val)
+        return found
 
     matched_runs = {run for run, worker in workers.items() if touches(worker)}
     keys = {key for key, record in events.items() if touches(record)}
-    if task_id:
-        lease = _layer(_layer(_layer(state.get("worker_worktrees")).get("leases")).get(task_id))
-        for candidate in (
-            lease.get("last_queue_event_id"),
-            _layer(lease.get("prelaunch_admission")).get("event_id"),
-            _layer(lease.get("prelaunch_admission")).get("prior_event_id"),
-        ):
-            if isinstance(candidate, str) and candidate and candidate in events:
-                keys.add(candidate)
+    matched_leases = {
+        lk for lk, lv in leases.items()
+        if (bool(task_id) and lk == task_id) or touches(lv, include_path=True)
+    }
     runs = set(matched_runs)
-    for _ in range(len(events) + len(workers) + 1):
+    for lk in matched_leases:
+        lv = leases.get(lk)
+        keys |= lease_event_ids(lv) & events.keys()
+        runs |= _record_run_ids(lv)
+    for _ in range(len(events) + len(workers) + len(leases) + 2):
         new_keys = set(keys)
         new_runs = set(runs)
         for run in matched_runs:
-            new_keys |= _record_event_ids(workers.get(run)) & events.keys()
-            new_runs |= _record_run_ids(workers.get(run))
-        for key in new_keys:
+            worker = workers.get(run)
+            new_keys |= _record_event_ids(worker) & events.keys()
+            new_runs |= _record_run_ids(worker)
+            new_runs.add(run)
+        for key in list(new_keys):
             if key in events:
-                new_runs |= _record_run_ids(events[key])
-        new_matched = {
+                ev = events[key]
+                new_runs |= _record_run_ids(ev)
+                new_keys |= _record_event_ids(ev) & events.keys()
+        for lk in matched_leases:
+            lv = leases.get(lk)
+            new_keys |= lease_event_ids(lv) & events.keys()
+            new_runs |= _record_run_ids(lv)
+        for key, rec in events.items():
+            if key not in new_keys and (
+                bool(_record_run_ids(rec) & new_runs)
+                or bool(_record_event_ids(rec) & new_keys)
+            ):
+                new_keys.add(key)
+        new_matched_runs = {
             run for run, worker in workers.items()
             if run in new_runs
             or bool(_record_run_ids(worker) & new_runs)
             or bool(_record_event_ids(worker) & new_keys)
         }
-        if new_keys == keys and new_runs == runs and new_matched == matched_runs:
+        new_matched_leases = set(matched_leases) | {
+            lk for lk, lv in leases.items()
+            if bool(_record_run_ids(lv) & new_runs)
+            or bool(lease_event_ids(lv) & new_keys)
+        }
+        if (
+            new_keys == keys
+            and new_runs == runs
+            and new_matched_runs == matched_runs
+            and new_matched_leases == matched_leases
+        ):
             break
-        keys, runs, matched_runs = new_keys, new_runs, new_matched
+        keys, runs, matched_runs, matched_leases = (
+            new_keys, new_runs, new_matched_runs, new_matched_leases
+        )
     found = {key: record for key, record in events.items() if key in keys}
     return found, [_layer(workers[run]) for run in matched_runs if run in workers]
 
@@ -2989,6 +3041,23 @@ def _check_submodules(worktree_path: Path) -> None:
             raise RuntimeError(f"submodule_changes: {name}")
 
 
+def _check_checkout_clean_state(worktree_path: Path, *, include_leases: bool = True) -> None:
+    """Verify visible index, submodules, no unfinished git op, unmerged entries, or live users."""
+    _check_visible_index(worktree_path)
+    root = worktree_path.resolve()
+    gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
+    _check_index_operation(gitdir)
+    if os.path.lexists(gitdir / "index.lock"):
+        raise RuntimeError("index_lock")
+    if _index_git(worktree_path, "ls-files", "-u"):
+        raise RuntimeError("unmerged_index")
+    if include_leases:
+        if _worktree_has_live_process(worktree_path):
+            raise RuntimeError("live_process")
+    else:
+        _scan_process_users((str(root), str(gitdir)), prefix="checkout")
+
+
 def _check_quiet_checkout(worktree_path: Path) -> None:
     gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
     _check_index_operation(gitdir)
@@ -3111,7 +3180,10 @@ def _original_checkout_refusal(
     ):
         if str(lease.get(field) or expected) != expected:
             return f"lease.{field}"
-    for layer in lease_layers[1:]:
+    for layer in lease_layers:
+        raw_task = layer.get("task")
+        if raw_task is not None and not isinstance(raw_task, Mapping):
+            return "lease.task"
         for field in ("repository_id", "workspace_repository_id"):
             val = layer.get(field)
             if val not in (None, "") and (not isinstance(val, str) or val != repository_id):
@@ -3122,19 +3194,46 @@ def _original_checkout_refusal(
     leased = recorded.resolve()
     if leased in {source_root.resolve(), Path(_status_root(config))}:
         return "lease.shared_root"
+    recorded_branch = str(lease.get("branch") or "")
+    for layer in lease_layers:
+        for field in ("path", "workspace_path"):
+            val = layer.get(field)
+            if val in (None, ""):
+                continue
+            if not isinstance(val, str):
+                return f"lease.{field}"
+            try:
+                if Path(val).resolve() != leased:
+                    return f"lease.{field}"
+            except (OSError, TypeError, ValueError):
+                return f"lease.{field}"
+        for field in ("branch", "workspace_branch"):
+            val = layer.get(field)
+            if val in (None, ""):
+                continue
+            if not isinstance(val, str):
+                return f"lease.{field}"
+            if recorded_branch:
+                if val != recorded_branch:
+                    return f"lease.{field}"
+            elif not task_branch_matches(val, branch):
+                return f"lease.{field}"
     if owner_dispatch and (refusal := _conflicting_lease_refusal(
         state, task_id=task_id, worktree_path=leased,
     )):
         return refusal
     present = _present_lease_path(lease, repository_id) is not None
-    recorded_branch = str(lease.get("branch") or "")
     if present and requested in (None, leased):
         if recorded_branch and not _lease_branch_still_holds(leased, recorded_branch, branch):
             return "lease.branch"
         return None
-    if owner_dispatch and (refusal := _checkout_writer_refusal(
+    if refusal := _conflicting_lease_refusal(
+        state, task_id=task_id, worktree_path=leased,
+    ):
+        return refusal
+    if refusal := _checkout_writer_refusal(
         config, state, task_id=task_id, worktree_path=leased,
-    )):
+    ):
         return refusal
     leased_branch = recorded_branch or branch
     if not task_branch_matches(leased_branch, branch):
@@ -3402,7 +3501,7 @@ def _owner_archive_matches(
             return False
         # What is deleted, present and untracked comes from the checkout, never
         # from the manifest being checked.
-        dirty_entries = _git_dirty_entries(worktree_path)
+        dirty_entries = _git_porcelain_z_entries(worktree_path)
         dirty = {entry["path"] for entry in dirty_entries}
         for entry in dirty_entries:
             orig_path = entry.get("orig_path")
@@ -3674,7 +3773,7 @@ def _resume_owner_wip_worktree(worktree_path: Path, base_sha: str) -> tuple[bool
     def snapshot() -> tuple[list[tuple[str, str, str]], str]:
         entries = sorted(
             (e["status"], e["path"], e.get("orig_path", ""))
-            for e in _git_dirty_entries(worktree_path)
+            for e in _git_porcelain_z_entries(worktree_path)
         )
         return entries, git("stash", "list", "--format=%H").stdout
 
@@ -3930,6 +4029,10 @@ def _quarantine_recovery_worktree(
 
         # This restores only tracked/indexed source. Unlike removing a whole
         # worktree, it leaves ignored local files and all commits untouched.
+        try:
+            _check_checkout_clean_state(worktree_path, include_leases=True)
+        except (OSError, RuntimeError):
+            return False, "recovery_checkout_in_use", binding
         if same_snapshot and (current_diff.stdout or current_staged.stdout):
             restored = git("restore", f"--source={source_head}", "--staged", "--worktree", "--", ".")
             if restored.returncode:
@@ -4221,6 +4324,10 @@ def prepare_worker_workspace(
         })
         return False, message
 
+    if request.reason == REASON_REVIEW_READY:
+        cur_event = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
+        if isinstance(cur_event, Mapping) and cur_event.get("status") in {"started", "waiting_approval"}:
+            return False, "review_workspace_already_leased"
     owner_reason = str(request.reason or "") in {
         REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS,
     }
@@ -4229,7 +4336,7 @@ def prepare_worker_workspace(
             config, state, task_id=workspace_task_id, repository_id=repository_id,
             source_root=repo_root, branch=branch,
             requested=workspace_path if request.metadata.get("workspace_path") else None,
-            owner_dispatch=owner_reason,
+            owner_dispatch=(request.reason != REASON_REVIEW_READY),
         )
     except (OSError, RuntimeError, ValueError) as exc:
         original_refusal = str(exc)
@@ -4272,6 +4379,22 @@ def prepare_worker_workspace(
     # which Git keeps, is checked out again, unless its private index or a
     # process there still holds something.
     recorded_path = str(_layer(leases.get(workspace_task_id)).get("path") or "")
+    if leases.get(workspace_task_id) is None:
+        drop_refusal = (
+            _review_competing_writer_refusal(
+                config, state, task_id=workspace_task_id,
+                worktree=worktree_path, queue_event_id=queue_event_id,
+            )
+            if request.reason == REASON_REVIEW_READY
+            else _checkout_writer_refusal(
+                config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+            )
+        )
+        if drop_refusal:
+            return refuse(
+                drop_refusal,
+                f"Cannot replace vanished workspace of {workspace_task_id}: {drop_refusal}.",
+            )
     try:
         _drop_missing_worktree_registrations(
             repo_root, worker_task_branch(config, workspace_task_id), branch,
@@ -4314,10 +4437,15 @@ def prepare_worker_workspace(
             "shared_checkout_rejected",
             f"Cannot dispatch {workspace_task_id} in a shared checkout: {worktree_path}.",
         )
-    if not reused and owner_reason and (writer := _checkout_writer_refusal(
-        config, state, task_id=workspace_task_id, worktree_path=worktree_path,
-    )):
-        return refuse(writer, f"Cannot create task workspace {worktree_path}: {writer}.")
+    if not reused:
+        if writer := _checkout_writer_refusal(
+            config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+        ):
+            return refuse(writer, f"Cannot create task workspace {worktree_path}: {writer}.")
+        try:
+            _scan_process_users((str(worktree_path),), prefix="checkout")
+        except (OSError, RuntimeError) as exc:
+            return refuse("live_process", f"Cannot create task workspace {worktree_path}: {exc}.")
     if existing:
         if repository_id == "pantheon" and (
             alias := _context_write_alias(worktree_path, request.task_id)
@@ -4340,6 +4468,9 @@ def prepare_worker_workspace(
                         f"Cannot reuse review workspace {worktree_path}: {writer_refusal}.",
                     )
                 try:
+                    _check_visible_index(worktree_path)
+                    if _index_git(worktree_path, "ls-files", "-u"):
+                        raise RuntimeError("unmerged_index")
                     _check_index_operation(review_gitdir)
                 except (OSError, RuntimeError) as exc:
                     return refuse(
@@ -4379,6 +4510,17 @@ def prepare_worker_workspace(
             else:
                 return False, "index_lock_wip_recovery_refused"
         if recovery_eligible:
+            if writer_refusal := _checkout_writer_refusal(
+                config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+            ):
+                if writer_refusal == "active_worker":
+                    return False, f"Cannot quarantine active worker workspace {worktree_path}."
+                return False, f"Cannot quarantine recovery WIP for {workspace_task_id}: {writer_refusal}."
+            try:
+                _check_checkout_clean_state(worktree_path, include_leases=True)
+                has_dirty = bool(_git_porcelain_z_entries(worktree_path))
+            except (OSError, RuntimeError) as exc:
+                return False, f"Cannot quarantine recovery WIP for {workspace_task_id}: {exc}."
             supervisor = _supervisor_module()
             status = load_status(config)
             task = supervisor.task_index_from_status(config, status).get(workspace_task_id)
@@ -4386,7 +4528,7 @@ def prepare_worker_workspace(
             if receipt is None or receipt.get("receipt_id") != request.metadata.get("recovery_receipt_id"):
                 return False, "Recovery receipt changed before workspace preparation."
             recovery_workspace = worker_recovery_workspace_facts(receipt.get("workspace"))
-            if recovery_workspace or _git_dirty_entries(worktree_path):
+            if recovery_workspace or has_dirty:
                 active_roots = active_worker_workspace_roots(config, state)
                 if any(_paths_overlap(worktree_path, active) for active in active_roots):
                     return False, f"Cannot quarantine active worker workspace {worktree_path}."
@@ -4481,11 +4623,12 @@ def prepare_worker_workspace(
     request.metadata.pop("owner_wip_resume_applies", None)
     wip_verify: Callable[[], tuple[str, str]] | None = None
     wip_expected: tuple[str, str] | None = None
+    refresh_status = ""
     if reused or creation_origin != "base_snapshot":
-        owner_dispatch = reused and not recovery_workspace and owner_reason
+        non_review_reuse = reused and request.reason != REASON_REVIEW_READY
         safety_refusal = _owner_dispatch_safety_refusal(
             config, state, task_id=workspace_task_id, branch=branch, worktree_path=worktree_path,
-        ) if owner_dispatch else None
+        ) if non_review_reuse else None
         admission = None
         if safety_refusal is None and reused and not recovery_workspace:
             admission = _same_owner_reopen_wip_may_resume(
@@ -4536,6 +4679,9 @@ def prepare_worker_workspace(
                     worktree=worktree_path, queue_event_id=queue_event_id,
                 ):
                     raise RuntimeError(writer_refusal)
+                _check_visible_index(worktree_path)
+                if _index_git(worktree_path, "ls-files", "-u"):
+                    raise RuntimeError("unmerged_index")
                 gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
                 _check_index_operation(gitdir)
                 if _worktree_has_live_process(worktree_path):
@@ -4587,7 +4733,59 @@ def prepare_worker_workspace(
             f"worktree {worktree_path} base_relation_failed."
         )
 
+    locked_review_repaired = bool(
+        reused
+        and request.reason == REASON_REVIEW_READY
+        and refresh_status.startswith("index_restored+index_lock_archived=")
+    )
+
+    def pre_write_guard() -> str | None:
+        writer_refusal = (
+            _review_competing_writer_refusal(
+                config, state, task_id=workspace_task_id,
+                worktree=worktree_path, queue_event_id=queue_event_id,
+            )
+            if request.reason == REASON_REVIEW_READY
+            else _checkout_writer_refusal(
+                config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+            )
+        )
+        if writer_refusal:
+            return writer_refusal
+        try:
+            _check_checkout_clean_state(worktree_path, include_leases=not locked_review_repaired)
+        except (OSError, RuntimeError) as exc:
+            return str(exc)
+        return None
+
     request.metadata.pop("owner_wip_resume_applies", None)
+    if wip_verify is None:
+        if guard_refusal := pre_write_guard():
+            return refuse(
+                guard_refusal,
+                f"Cannot write worker context in {worktree_path}: {guard_refusal}.",
+            )
+    workspace_meta_keys = (
+        "workspace_mode",
+        "workspace_path",
+        "workspace_branch",
+        "status_root",
+        "workspace_source_root",
+        "workspace_repository_id",
+        "workspace_base_ref",
+        "workspace_base_sha",
+        "workspace_base_fetched_at",
+        "workspace_base_relation",
+    )
+    had_workspace_meta = {k: request.metadata[k] for k in workspace_meta_keys if k in request.metadata}
+
+    def restore_workspace_meta() -> None:
+        for k in workspace_meta_keys:
+            if k in had_workspace_meta:
+                request.metadata[k] = had_workspace_meta[k]
+            else:
+                request.metadata.pop(k, None)
+
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
@@ -4604,6 +4802,7 @@ def prepare_worker_workspace(
     )
     if repository_id == "pantheon":
         if alias := _context_write_alias(worktree_path, request.task_id):
+            restore_workspace_meta()
             return refuse(alias, f"Cannot write worker context in {worktree_path}: {alias}.")
         materialized_context_files = materialize_worker_context_files(
             config, request, worktree_path
@@ -4616,6 +4815,9 @@ def prepare_worker_workspace(
     if wip_verify is not None and wip_expected is not None:
         preserved = request.metadata.get("owner_wip_preserved")
         intact = unchanged = False
+        writer_refusal = _checkout_writer_refusal(
+            config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+        )
         try:
             intact = not preserved or _owner_archive_matches(
                 config, Path(preserved["archive"]), worktree_path
@@ -4625,16 +4827,24 @@ def prepare_worker_workspace(
             unchanged = wip_verify() == wip_expected
         except (OSError, RuntimeError, ValueError):
             pass
-        if not (intact and unchanged):
+        if writer_refusal or not (intact and unchanged):
             # Only this call's copy, and only while the checkout still holds
             # everything it was meant to preserve.
             if unchanged and new_archive:
                 shutil.rmtree(new_archive, ignore_errors=True)
             request.metadata.pop("owner_wip_resume_admitted", None)
+            restore_workspace_meta()
+            reason = writer_refusal or "owner_wip_changed_before_lease"
             return False, (
                 f"Cannot lease isolated worker worktree for {workspace_task_id}: "
-                f"worktree {worktree_path} owner_wip_changed_before_lease."
+                f"worktree {worktree_path} {reason}."
             )
+    elif guard_refusal := pre_write_guard():
+        restore_workspace_meta()
+        return refuse(
+            guard_refusal,
+            f"Cannot lease isolated worker worktree for {workspace_task_id}: {guard_refusal}.",
+        )
     prior_lease = leases.get(workspace_task_id)
     leases[workspace_task_id] = {
         "task_id": request.task_id,
@@ -5229,10 +5439,26 @@ def _cleanup_worktree_protection(
             and recorded_branch != default_branch
         ):
             return "skipped", "branch_attribution_pending"
-        if exists and is_non_terminal_task:
-            if _git_dirty_entries(wt_path):
-                return "skipped", "resumable_wip"
+        protected_lease = is_non_terminal_task or bool(effective_task_id) or bool(lease)
+        if exists and protected_lease:
             try:
+                actual_branch = _index_git(
+                    wt_path, "symbolic-ref", "--quiet", "--short", "HEAD",
+                ).strip()
+            except (OSError, RuntimeError):
+                return "skipped", "resumable_git_state"
+            if (
+                not actual_branch
+                or (recorded_branch and actual_branch != recorded_branch)
+                or (effective_task_id and default_branch and actual_branch != default_branch)
+            ):
+                return "skipped", "branch_attribution_pending"
+            try:
+                _check_visible_index(wt_path)
+                if _git_porcelain_z_entries(wt_path):
+                    return "skipped", "resumable_wip"
+                if _index_git(wt_path, "ls-files", "-u"):
+                    return "skipped", "resumable_git_state"
                 gitdir = Path(_index_git(wt_path, "rev-parse", "--absolute-git-dir").strip())
                 try:
                     (gitdir / "index.lock").lstat()
@@ -5245,7 +5471,7 @@ def _cleanup_worktree_protection(
                 return "skipped", "resumable_git_state"
         if (
             not exists
-            and is_non_terminal_task
+            and (is_non_terminal_task or (bool(effective_task_id) and bool(recorded_branch)))
             and repository_root is not None
             and repository_root.is_dir()
             and default_branch
@@ -5549,7 +5775,10 @@ def _cleanup_registered_worker_worktrees(
             continue
 
         status_proc = subprocess.run(
-            ["git", "-C", str(wt_path), "status", "--porcelain", "--untracked-files=all"],
+            [
+                "git", "-C", str(wt_path), "status", "--porcelain",
+                "--untracked-files=all", "--ignore-submodules=none",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -5558,6 +5787,14 @@ def _cleanup_registered_worker_worktrees(
             summary["failed"] += 1
             summary["details"].append({"path": str(wt_path), "error": (status_proc.stderr or status_proc.stdout or "").strip()})
             continue
+
+        if not status_proc.stdout.strip():
+            try:
+                _check_visible_index(wt_path)
+            except (OSError, RuntimeError) as exc:
+                summary["failed"] += 1
+                summary["details"].append({"path": str(wt_path), "error": str(exc)})
+                continue
 
         force_remove = False
         if status_proc.stdout.strip():
@@ -7039,7 +7276,8 @@ def recover_currentbase_worktree(
         if not isinstance(existing_provenance, Mapping) or any(existing_provenance.get(k) != prov.get(k) for k in ("task_id", "repository_id", "owner", "task_generation", "source_branch", "source_head", "base_sha", "target_branch", "patch_sha256", "worktree_path", "declared_paths")): return False, "recovery_provenance_mismatch", None
         return True, "already_recovered", prov
     if curr != source_branch: return False, "source_branch_mismatch", None
-    if not callable(publish_provenance) or subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True).stdout.strip(): return False, ("publication_callback_required" if not callable(publish_provenance) else "worktree_dirty_cannot_recover"), None
+    status_proc = subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], capture_output=True, text=True)
+    if not callable(publish_provenance) or status_proc.returncode != 0 or status_proc.stdout.strip(): return False, ("publication_callback_required" if not callable(publish_provenance) else ("status_probe_failed" if status_proc.returncode != 0 else "worktree_dirty_cannot_recover")), None
     with tempfile.TemporaryDirectory(prefix="pantheon-recovery-index-") as index_dir:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(index_dir) / "index"))
         if subprocess.run(["git", "-C", str(repo_root), "read-tree", res_base], env=env, capture_output=True).returncode != 0: return False, "read_tree_failed", None
