@@ -10418,7 +10418,8 @@ def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Pat
     ("dual", None, "freshness_time"), ("dual", None, "receipt_rejected"),
     *((mode, None, fault) for mode in ("dual", "keyed_only") for fault in (
         "latest_state_missing", "latest_state_other_batch", "job_symbols", "declared_missing",
-        "latest_source_date", "older_batch_rejected")),
+        "latest_source_date", "older_batch_rejected", "older_batch_run_date", "wrong_day_batch_empty",
+        "wrong_day_batch_preserved")),
 ])
 def test_r9_finmind_broker_every_batch_needs_its_write(
     tmp_path: Path, monkeypatch, mode: str, failing_batch, fault
@@ -10502,6 +10503,21 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
     elif fault == "older_batch_rejected":
         receipts[0].update(raw_count=receipts[0]["normalized_count"] + 1, rejected_count=1)
         records[0]["metadata"]["source_ingest_run_id"] = "run-b2"
+    elif fault == "older_batch_run_date":
+        records[0]["metadata"]["ingest_job"]["run_date"] = "2026-12-23"
+    elif fault and fault.startswith("wrong_day_batch"):
+        extra = json.loads(json.dumps(receipts[0]))
+        extra["ingest_run_id"] = extra["storage_refs"]["ingest_run_id"] = "run-b3"
+        if fault == "wrong_day_batch_empty":
+            extra["storage_refs"] = {}
+        else:
+            for proof in extra["storage_refs"]["keyed_receipts"]:
+                proof.update(status="preserved", ingest_run_id="run-b3")
+        receipts.append(extra)
+        other = json.loads(json.dumps(records[0]).replace(day, "2026-12-23"))
+        other["metadata"]["source_ingest_run_id"] = "run-b3"
+        records.append(other)
+        ran.append({"connector_id": cid, "frontier_id": "fr-run-b3", "run_date": day, "ingest_run_id": "run-b3"})
     for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {}),
                           ("records", {"source_records": records})):
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -10514,13 +10530,15 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
         env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
              "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
              "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log"),
-             "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": "fr-run-b1,fr-run-b2"},
+             "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": ",".join(x["frontier_id"] for x in ran)},
         label="verify-r9-broker", fixed_now=finished)
     pf = _run_preflight_script(
         False, datetime.fromisoformat("2026-12-26T08:28:00+08:00"),
         _preflight_snapshot(day, calendar_day="2026-12-26"), profile=(cid, ds), readback=readback,
         receipts=receipts, source_records=records, active_symbols="2330.TW,2317.TW")
-    if fault:
+    if fault and fault.startswith("wrong_day_batch"):  # the two good batches already cover every stock
+        assert proc.returncode != 0 and "run-b3" in proc.stderr, (proc.stderr, proc.stdout)
+    elif fault:
         assert proc.returncode != 0 and pf["status"] == "proceed", (proc.stderr, proc.stdout, pf)
     elif failing_batch is None:
         assert proc.returncode == 0, proc.stderr

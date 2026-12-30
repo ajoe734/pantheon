@@ -461,3 +461,23 @@ def test_dateless_previous_row_needs_an_acquisition_time_of_its_session(tmp_path
             lookup(cid, date(2026, 11, 17))
     else:
         assert lookup(cid, date(2026, 11, 17))["2330"]["margin_balance"] == 1
+
+
+@pytest.mark.parametrize("table,column", [
+    ("SingleStockFuturesMargining", "ContractMonth"), ("SingleStockFuturesMargining", "UnderlyingSecurityCode"),
+    ("DailyMarketReportFut", "UnderlyingSecurityCode"), ("DailyMarketReportFut", "到期月份(週別)"),
+])
+@pytest.mark.parametrize("value", [0, False, "0"])
+def test_r17_ssf_zero_or_false_identity_is_refused(table, column, value):
+    call = ssf_call(2, 5000)
+    call["fetch"]["request"]["payload"][table][0][column] = value
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("value", [0, False])
+def test_r17_ssf_readback_refuses_a_zero_or_false_identity(value):
+    from services.source_ingestion.connectors.taiwan_official import ssf_raw_row_identity
+
+    with pytest.raises(SourceEvidenceError, match="invalid"):
+        ssf_raw_row_identity({"Contract": "AAF", "raw_row": {"ContractMonth": value}})

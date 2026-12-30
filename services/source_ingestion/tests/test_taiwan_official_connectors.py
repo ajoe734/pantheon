@@ -3853,3 +3853,27 @@ def test_r16_header_date_is_judged_for_text_and_mapping_bodies(cid: str, dataset
         "dataset": dataset, "payload": json.dumps(body) if as_text else body}}
     with pytest.raises(SourceEvidenceError, match="contradicts|conflicting|different|mixed"):
         execute_provider_owned_adapter(connector=provider.connector(), fetch=fetch, trace_id="r16", job_parameters={})
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize("dataset", [
+    "tw_margin_short_balance", "tw_institutional_flow", "tw_securities_lending", "tw_day_trading",
+])
+def test_r17_official_header_date_is_judged_for_text_and_mapping_bodies(dataset: str, as_text: bool) -> None:
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    provider = TaiwanOfficialMarketDatasetAdapter()
+    body = {"date": "20261224", "data": [{"Code": "2330", "Date": "20261223"}]}
+    fetch = {**provider.fetch_config(), "request": {
+        "dataset": dataset, "venues": ["TPEx"], "payload": json.dumps(body) if as_text else body}}
+    with pytest.raises(SourceEvidenceError, match="contradicts|conflicting"):
+        execute_provider_owned_adapter(connector=provider.connector(), fetch=fetch, trace_id="r17", job_parameters={})
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_r17_tdcc_header_date_is_judged_for_text_and_mapping_bodies(as_text: bool) -> None:
+    from services.source_ingestion.connectors.taiwan_official import TdccShareholdingDistributionAdapter
+
+    body = {"date": "20261223", "data": [{"資料日期": "20261224", "證券代號": "2330", "持股分級": "1"}]}
+    with pytest.raises(SourceEvidenceError, match="contradicts"):
+        TdccShareholdingDistributionAdapter().records_from_payload(json.dumps(body) if as_text else body)

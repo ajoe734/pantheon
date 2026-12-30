@@ -1852,6 +1852,8 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         source_dataset = source_dataset or str(endpoint.get("source_dataset") or dataset)
         api_endpoint = api_endpoint or str(endpoint.get("endpoint") or "")
         full_market = self._is_full_market_chip(dataset)
+        if dataset in {*_GOVERNED_DAILY_FLOW_DATASETS, "tw_securities_lending", "tw_day_trading"}:
+            _refuse_header_row_date_conflict(payload, self.connector_id, dataset)
         payload_date: str | None = None
         payload_raw_dates: dict[str, Any] = {}
         if full_market:
@@ -2807,6 +2809,8 @@ class TdccShareholdingDistributionAdapter(SourceConnectorProvider):
         is_correction: bool = False,
         correction_reason: str = "",
     ) -> tuple[dict[str, Any], ...]:
+        payload = _decoded_payload(payload)
+        _refuse_header_row_date_conflict(payload, self.connector_id, str(source_dataset))
         rows = _rows_from_payload(payload)
         resolved_symbols = symbols if symbols is not None else self.symbols
         target_symbols = {str(s).strip().upper() for s in (resolved_symbols or ())} if resolved_symbols else None
@@ -3269,6 +3273,15 @@ def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequ
             raise SourceEvidenceError(f"{table} row has conflicting {'/'.join(aliases)}: {sorted(map(str, values))!r}")
 
 
+def _refuse_broken_identity(table: str, row: Mapping[str, Any]) -> None:
+    """0 or False in a contract, underlying, month or session column is a broken value, never an absent one."""
+    names = {_squash_key(alias) for aliases in _TAIFEX_SSF_COLUMN_ALIASES[:4] for alias in aliases}
+    for key, value in row.items():
+        if _squash_key(str(key)) in names and _is_stated(value) and (
+                isinstance(value, bool) or not str(value).strip().strip("0.")):
+            raise SourceEvidenceError(f"{table} row has invalid {str(key)!r}: {value!r}")
+
+
 def chip_raw_row_session(raw: Mapping[str, Any]) -> str:
     """The one date a raw row or response header states ('' when none); conflicts, also with its ``raw_row``
     levels, raise on write and readback."""
@@ -3282,6 +3295,7 @@ def ssf_raw_row_identity(row: Mapping[str, Any]) -> dict[str, str]:
     """
     row = _merge_nested_raw_row(row)
     _refuse_conflicting_aliases("SSF raw row", row, _TAIFEX_SSF_COLUMN_ALIASES)
+    _refuse_broken_identity("SSF raw row", row)
     return {
         "session": _text(_first(row, "TradingSession", "交易時段")),
         "contract": _text(_first(row, "Contract", "契約代號")),
@@ -3335,6 +3349,7 @@ def taifex_ssf_normalized_rows(
             continue
         for row in _ssf_payload_rows(table, payload.get(table), _TAIFEX_SSF_MARGIN_REQUIRED):
             _refuse_conflicting_aliases(table, row, _TAIFEX_SSF_COLUMN_ALIASES)
+            _refuse_broken_identity(table, row)
             margin_date = _extract_strict_chip_raw_date(row, connector_id=table, dataset=TAIFEX_SSF_DATASET)
             latest_margin_date = max(latest_margin_date, margin_date)
             code = _text(_first(row, "Contract", "契約代號"))
@@ -3412,6 +3427,7 @@ def taifex_ssf_normalized_rows(
     seen_ssf_keys: set[tuple[str, str]] = set()
     for row in market_rows:
         _refuse_conflicting_aliases("DailyMarketReportFut", row, _TAIFEX_SSF_COLUMN_ALIASES)
+        _refuse_broken_identity("DailyMarketReportFut", row)
         code = _text(_first(row, "Contract", "契約代號"))
         month = _text(_first(row, "ContractMonth(Week)", "ContractMonth", "到期月份(週別)"))
         session = _text(_first(row, "TradingSession", "交易時段"))
@@ -3726,6 +3742,15 @@ def _refuse_envelope_date_conflict(payload: Mapping[str, Any], row_days: set[str
         parsed = _parse_strict_tw_date(value)
         if parsed is None or row_days - {parsed.isoformat()}:
             raise SourceEvidenceError(f"response {key} {value!r} contradicts the row dates {sorted(row_days)!r}")
+
+
+def _refuse_header_row_date_conflict(payload: Any, connector_id: str, dataset: str) -> None:
+    """The header of a row envelope (object or decoded JSON text) must agree with every dated row."""
+    if isinstance(payload, Mapping) and any(payload.get(key) for key in _ROW_CONTAINERS):
+        days = {_extract_strict_chip_raw_date(row, connector_id=connector_id, dataset=dataset)
+                for row in _rows_from_payload(payload)} - {""}
+        if days:  # undated rows leave the header as their only date, which the caller judges strictly
+            _refuse_envelope_date_conflict(payload, days)
 
 
 def _tx_daily_source_rows(payload: Any) -> tuple[dict[str, Any], ...]:

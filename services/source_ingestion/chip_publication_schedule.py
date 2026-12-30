@@ -1345,6 +1345,9 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
             scheduled_day = date.fromisoformat(str(job.get("run_date") or ""))
             if scheduled_day < previous_chip_session(date.fromisoformat(day), is_session_day=governed_chip_session_day):
                 raise ValueError("older")
+            # The broker report is requested by its job day, so no early publication puts it a day ahead.
+            if connector_id == "tw-finmind-broker-daily-report" and scheduled_day.isoformat() != day:
+                raise ValueError("other session")
             if not _is_chip_session_day(scheduled_day, governed_chip_session_day):
                 raise ValueError("closed")
             # A run cannot have been scheduled for a day after the one it finished on.
@@ -1362,6 +1365,8 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     # Every row is proven by the provider's raw date; only a margin row without one may use its balance chain.
     chains = [x["session_chain"] for x in (meta, row) if x.get("session_chain") is not None]
     margin = connector_id in margin_chain_connector_ids()
+    if any(chain != chains[0] for chain in chains):
+        return e(f"session_chain layers contradict each other: {chains!r}")
     for chain in chains:
         problem = margin_session_chain_error(chain, connector_id, day) if margin else "session_chain on a non-margin source"
         if problem:
@@ -1508,14 +1513,28 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
     from .connectors.taiwan_official import _CHIP_RAW_DATE_SQUASHED_KEYS, _parse_strict_tw_date, _squash_key
 
     keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate"}
-    chain = nrow.get("session_chain")
-    values = [chain.get("session")] if isinstance(chain, Mapping) else []
-    for source in (meta, nrow, meta.get("raw_row"), nrow.get("raw_row"),
-                   meta.get("payload_raw_dates"), nrow.get("payload_raw_dates")):
-        if isinstance(source, Mapping):
-            values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
+    chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
+    if any(chain != chains[0] for chain in chains):
+        raise ChipSessionUndecidable(
+            f"{connector_id}: stored margin partition {session.isoformat()} holds a row whose session_chain "
+            "layers contradict each other (conflict)"
+        )
+    values = [chain.get("session") for chain in chains[:1] if isinstance(chain, Mapping)]
+    broken: list[Any] = []
+    pending: list[Any] = [meta, nrow]
+    while pending:  # both layers with every raw_row and payload_raw_dates level under them
+        source = pending.pop()
+        if source is None or (isinstance(source, str) and not source.strip()):
+            continue
+        if not isinstance(source, Mapping):
+            broken.append(source)
+            continue
+        values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
+        pending += [source.get("raw_row"), source.get("payload_raw_dates")]
     values += [_taipei_day(source.get("event_time")) for source in (meta, nrow)]
-    bad = sorted({str(v) for v in values if str(v or "").strip() and _parse_strict_tw_date(v) != session})
+    # Only None and blank text are absent: 0 or False is a broken date, never an undated row.
+    bad = sorted({str(v) for v in values if v is not None and str(v).strip() and _parse_strict_tw_date(v) != session}
+                 | {str(v) for v in broken})
     if bad:
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"
@@ -1526,7 +1545,7 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
 
 def _taipei_day(value: Any) -> str:
     """Taipei calendar day of a stored ``event_time``; text that is not a date or a timestamp is returned as is."""
-    text = str(value or "").strip()
+    text = "" if value is None else str(value).strip()
     if len(text) <= 10:
         return text
     try:

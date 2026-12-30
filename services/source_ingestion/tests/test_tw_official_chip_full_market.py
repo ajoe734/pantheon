@@ -1121,3 +1121,32 @@ def test_r16_numeric_zero_is_a_stated_balance(tmp_path, extra: dict) -> None:
     following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "1000"} for row in payload]
     with pytest.raises(SourceEvidenceError, match="conflict"):
         fetch([{**row, **extra} for row in following])
+
+
+@pytest.mark.parametrize("extra", [
+    {"raw_row": {"raw_row": {"Date": "20261222"}}}, {"raw_row": {"raw_row": {"Date": 0}}},
+    {"raw_row": {"raw_row": {"Date": False}}}, {"raw_row": 0}, {"payload_raw_dates": {"Date": 0}},
+    {"payload_raw_dates": False}, {"date": 0}, {"date": False}, {"event_time": 0},
+])
+def test_r17_a_broken_nested_date_is_never_a_legacy_first_load(tmp_path, extra: dict) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+
+    def undated(metadata: dict) -> dict:
+        row = {k: v for k, v in metadata["normalized_row"].items() if k != "session_chain"}
+        meta = {k: v for k, v in metadata.items() if k != "session_chain"}
+        return {**meta, "date": "", "event_time": "", "normalized_row": {**row, "date": "", "event_time": ""}, **extra}
+
+    write("2026-12-23", [undated(r.metadata) for r in records])
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        fetch(payload)
+
+
+def test_r17_two_chain_layers_that_contradict_each_other_prove_nothing(tmp_path) -> None:
+    payload = _balances(10, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [{**r.metadata, "session_chain": {
+        **r.metadata["normalized_row"]["session_chain"], "status": "chain_verified", "matched_count": 10,
+        "first_load_accepted": False}} for r in records])
+    with pytest.raises(SourceEvidenceError, match="contradict"):
+        fetch([{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "1000"} for row in payload])

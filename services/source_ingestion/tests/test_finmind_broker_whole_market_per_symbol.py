@@ -732,7 +732,9 @@ def test_only_a_truly_empty_envelope_is_an_attempted_symbol(tmp_path, payload, d
     assert result["symbols_pending"] == (0 if done else 1)
 
 
-def test_r14_error_body_leaves_the_symbol_pending_and_retried(tmp_path, monkeypatch):
+@pytest.mark.parametrize("body", [{"status": 200, "error": "upstream unavailable"},
+                                  {"status": 200, "date": 0, "data": []}])
+def test_r14_error_body_leaves_the_symbol_pending_and_retried(tmp_path, monkeypatch, body):
     monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
     now, symbols = datetime(2026, 12, 26, 12, 25, tzinfo=timezone.utc), {str(2000 + i) for i in range(1001)}
     clock = Clock()
@@ -741,7 +743,7 @@ def test_r14_error_body_leaves_the_symbol_pending_and_retried(tmp_path, monkeypa
         def _get_raw(self, url, *, token, max_bytes=None):
             raw, meta = super()._get_raw(url, token=token, max_bytes=max_bytes)
             if "data_id=2000&" in url:
-                raw = json.dumps({"status": 200, "error": "upstream unavailable"}).encode()
+                raw = json.dumps(body).encode()
             return raw, meta
 
     def collect(fetcher):
@@ -831,3 +833,38 @@ def test_r16_parquet_row_errors_are_judged_before_aggregation_drops_them(column,
         "price": 10.0, "buy": 1000, "sell": 0, column: value}]), sink)
     with pytest.raises(fbb.FinMindFetchError, match="error or container column"):
         fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-06-08")
+
+
+_R17_ROW = {"date": "2026-12-24", "stock_id": "2330", "securities_trader": "a", "buy": 1000, "sell": 0}
+
+
+@pytest.mark.parametrize("body", [
+    *({"status": 200, key: value, "data": []} for key in ("date", "trade_date", "data_id", "stock_id")
+      for value in (0, False)),
+    {"status": 200, "data": [], "raw_row": {"date": 0}},
+    *({"status": 200, **extra, "data": [_R17_ROW]} for extra in (
+        {"trade_date": 0}, {"date": False}, {"raw_row": {"date": 0}}, {"data_id": 0})),
+    *({"status": 200, "data": [{**_R17_ROW, **extra}]} for extra in (
+        {"data_id": 0}, {"data_id": False}, {"symbol": "0"}, {"raw_row": {"data_id": 0}},
+        {"trade_date": 0}, {"raw_row": {"msg": 0}})),
+])
+def test_r17_zero_or_false_identity_is_a_broken_value_not_a_missing_one(body):
+    assert not fm.FinMindTaiwanBrokerDailyReportAdapter().records_from_daily_report_payload(
+        body, symbol="2330", trade_date="2026-12-24")
+    rows = fm.broker_payload_rows(body)
+    refused = fm.broker_envelope_conflicts(body, symbol="2330", trade_date="2026-12-24") or rows is None or (
+        bool(rows) and any(fm.validate_broker_row_identity(
+            r, expected_symbol="2330", expected_trade_date="2026-12-24") is None for r in rows))
+    assert refused
+
+
+@pytest.mark.parametrize("column", ["data_id", "stock_code"])
+def test_r17_parquet_zero_symbol_alias_is_refused(column):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import io
+
+    sink = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist([{**_R17_ROW, "securities_trader_id": "1", "price": 10.0, column: 0}]), sink)
+    with pytest.raises(fbb.FinMindFetchError, match="symbol"):
+        fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-12-24")

@@ -2288,7 +2288,7 @@ if connector_id == "tw-finmind-broker-daily-report":
  os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
  or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
  )
- _batch_errors = []
+ _batch_errors, _proven = [], []
  def _fm_accept(rec):
   if rec.get("connector_id") != connector_id or finmind_record_run_id(rec) not in run_ids:
    return False
@@ -2298,6 +2298,8 @@ if connector_id == "tw-finmind-broker-daily-report":
   error = finmind_batch_storage_error(rec, receipts, _fm_expected_session, freshness, latest_record)
   if error:
    _batch_errors.append(error)
+  else:
+   _proven.append(rec)
   return not error
  seen, missing_syms, covered_syms, _ = finmind_coverage(
  all_records, expected_symbols, accept=_fm_accept, expected_date=_fm_expected_session,
@@ -2311,7 +2313,7 @@ if connector_id == "tw-finmind-broker-daily-report":
   f"covered={covered_syms} missing={missing_syms}; not accepted as fresh"
   )
  for _rid in sorted(_sched_rids or run_ids):
-  _error = finmind_selected_batch_error(_rid, receipts, all_records, bool(_sel_fids or _sel_rd))
+  _error = finmind_selected_batch_error(_rid, receipts, _proven, bool(_sel_fids or _sel_rd))
   if _error:
    raise SystemExit(_error)
 def canonical_taiwan_symbol(value):
@@ -2674,7 +2676,7 @@ def finmind_selected_batch_error(run_id, receipts, records, attribute):
   if r.get("status") != "completed" or r.get("typed_failure") is not None or r.get("rejected_count") not in (None, 0) or r.get("raw_count") not in (None, stored) or refused:
    return f"storage evidence for batch {run_id!r}: receipt status={r.get('status')!r} rejected_count={r.get('rejected_count')!r} keyed_rejections={refused!r}"
  if not found or (attribute and not any(finmind_record_run_id(x) == run_id for x in records)):
-  return f"storage evidence for batch {run_id!r}: no receipt or no source record names it"
+  return f"storage evidence for batch {run_id!r}: no receipt or no proven source record of this session"
  return None
 def finmind_coverage(records, expected, *, accept, expected_date=None):
  import re as _fre

@@ -251,6 +251,19 @@ def _bare_tw_symbol(value: Any) -> str:
     return text
 
 
+def _broker_absent(value: Any) -> bool:
+    """Only ``None`` and blank text state nothing; 0 or False is a broken value, not a missing one."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _broker_symbol(value: Any) -> str | None:
+    """Bare stock code of a stated value, ``None`` when it cannot name a stock."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    text = _bare_tw_symbol(str(value))
+    return text if text.strip("0") else None
+
+
 _BROKER_DATE_KEYS = ("date", "mdate", "trade_date", "Date")
 _BROKER_SYMBOL_KEYS = ("stock_id", "data_id", "symbol", "stock_code")
 
@@ -270,7 +283,8 @@ def _broker_wrapper_clean(value: Any) -> bool:
         return True
     if not isinstance(value, Mapping):
         return False
-    status, msg = value.get("status"), str(value.get("msg") or "").strip().lower()
+    status, msg = value.get("status"), value.get("msg")
+    msg = "" if _broker_absent(msg) else str(msg).strip().lower()
     if status not in (None, "") and str(status).strip() not in ("200", "201"):
         return False
     if msg not in ("", "success") or value.get("error") or value.get("errors"):
@@ -288,9 +302,9 @@ def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_
     rows = _rows_from_payload(payload)  # every supported form: data, data.data/results/items, results, items
     for keys, parse, wanted in (
         (_BROKER_DATE_KEYS, parse_strict_finmind_broker_date, trade_date),
-        (_BROKER_SYMBOL_KEYS, _bare_tw_symbol, symbol),
+        (_BROKER_SYMBOL_KEYS, _broker_symbol, symbol),
     ):
-        stated = {parse(h[k]) or "?" for h in holders for k in keys if _text(h.get(k))}
+        stated = {parse(h[k]) or "?" for h in holders for k in keys if not _broker_absent(h.get(k))}
         if not stated:
             continue
         known = {parse(x) for h in rows for n in _broker_holders(h) for k in keys if (x := n.get(k))}
@@ -363,7 +377,7 @@ def validate_broker_row_identity(
     holders = _broker_holders(row)
     parsed_dates: set[str] = set()
     for raw in (h.get(key) for h in holders for key in _BROKER_DATE_KEYS):
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if _broker_absent(raw):
             continue
         parsed = parse_strict_finmind_broker_date(raw)
         if parsed is None:
@@ -378,9 +392,12 @@ def validate_broker_row_identity(
             return None
     row_symbols: set[str] = set()
     for raw in (h.get(key) for h in holders for key in _BROKER_SYMBOL_KEYS):
-        bare = _bare_tw_symbol(raw)
-        if bare:
-            row_symbols.add(bare)
+        if _broker_absent(raw):
+            continue
+        bare = _broker_symbol(raw)
+        if bare is None:
+            return None
+        row_symbols.add(bare)
     if len(row_symbols) != 1:
         return None  # the request scope is never evidence of which stock a row describes
     expected_bare = _bare_tw_symbol(expected_symbol) if expected_symbol else ""

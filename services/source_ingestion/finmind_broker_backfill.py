@@ -54,7 +54,8 @@ from .connectors.finmind_taiwan import (
     FinMindQuotaError,
     FinMindTransientError,
     sanitize_finmind_message,
-    _bare_tw_symbol,
+    _broker_absent,
+    _broker_symbol,
     parse_strict_finmind_broker_date,
     _broker_wrapper_clean,
     broker_envelope_conflicts,
@@ -774,14 +775,14 @@ def aggregate_branch_rows(raw: bytes, *, expected_trade_date: str | None = None)
     if primary_sym_str.null_count > 0:
         raise FinMindFetchError(f"whole-day parquet has null value in {sym_col!r}")
     for val in pc.unique(primary_sym_str).to_pylist():
-        if val is None or not _bare_tw_symbol(val):
+        if val is None or _broker_symbol(val) is None:
             raise FinMindFetchError(f"whole-day parquet has blank symbol in {sym_col!r}")
     if len(sym_cols) > 1:
         sym_pairs = pa.table({c: table[c].cast(pa.string()) for c in sym_cols}).group_by(sym_cols).aggregate([])
         pair_cols = [sym_pairs[c].to_pylist() for c in sym_cols]
         for tup in zip(*pair_cols):
-            distinct = {_bare_tw_symbol(v) for v in tup if v is not None and _bare_tw_symbol(v)}
-            if len(distinct) != 1:
+            distinct = {_broker_symbol(v) for v in tup if not _broker_absent(v)}
+            if len(distinct) != 1 or None in distinct:
                 raise FinMindFetchError(
                     f"whole-day parquet has conflicting symbol aliases across {sym_cols!r}: {dict(zip(sym_cols, tup))!r}"
                 )
