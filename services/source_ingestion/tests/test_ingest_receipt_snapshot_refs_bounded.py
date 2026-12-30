@@ -603,3 +603,20 @@ def test_combined_v2_byte_budget_on_append_and_rewrite(tmp_path, inline_size, bu
         assert incoming.evidence_refs["evidence_bundle_ids"] == ids
         assert not new_scheduler.journal_backup_path(new_path).exists()
     assert _receipt_row(original) == before
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_v2_budget_includes_newline_and_preserves_exact_fit(tmp_path, extra):
+    from dataclasses import replace
+
+    receipt = _mixed_receipt(1, 2)
+    padding = STORAGE_LINE_BOUND + extra - len(_receipt_row(receipt))
+    assert padding > 0
+    receipt = replace(receipt, trace_id=receipt.trace_id + "a" * padding)
+    before = _receipt_row(receipt)
+    assert len(before) == STORAGE_LINE_BOUND + extra
+    path = tmp_path / "schedule.jsonl"
+    saved = JsonlIngestScheduleStore(path, retention_days=0).upsert_receipt(receipt)
+    assert len(path.read_bytes()) <= STORAGE_LINE_BOUND
+    assert path.read_bytes() == _receipt_row(saved) == new_scheduler.rewrite_journal_line(before, frozenset())
+    assert (path.read_bytes() == before) == (extra == 0)

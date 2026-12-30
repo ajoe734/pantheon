@@ -16,6 +16,8 @@ from services.source_ingestion import scheduler as sched
 from services.source_ingestion.scheduler import JsonlIngestScheduleStore
 from services.source_ingestion.tests.test_ingest_receipt_snapshot_refs_bounded import (
     _legacy_receipt,
+    _mixed_receipt,
+    _receipt_row,
 )
 
 # dev head this task started from: it already rewrites in place (the candidate hosted ran 2026-11-17).
@@ -377,8 +379,6 @@ def test_retention_disabled_or_unresolved_drops_nothing(tmp_path, case):
 
 @pytest.mark.parametrize("days", [0, 30])
 def test_irreducible_oversize_sweep_never_stages_a_rewrite(tmp_path, monkeypatch, days):
-    from services.source_ingestion.tests.test_ingest_receipt_snapshot_refs_bounded import _receipt_row
-
     path = tmp_path / "schedule.jsonl"
     receipt = sched.IngestReceipt.from_dict({
         **_legacy_receipt(1).to_dict(), "created_at": OLD,
@@ -400,3 +400,26 @@ def test_irreducible_oversize_sweep_never_stages_a_rewrite(tmp_path, monkeypatch
     assert store.journal_stats()["receipt_lines_over_budget"] == 1
     assert path.read_bytes() == original and _files(path) == {path.name}
     assert (path.stat().st_ino, path.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_v2_rewrite_keeps_old_pin_and_original_backup_after_low_space(tmp_path, monkeypatch):
+    path = tmp_path / "schedule.jsonl"
+    store = JsonlIngestScheduleStore(path, retention_days=30, pinned_run_ids=lambda: ["pin"])
+    payload = _mixed_receipt(50, 32).to_dict()
+    original = b"".join(_receipt_row(sched.IngestReceipt.from_dict(
+        {**payload, "created_at": OLD, "ingest_run_id": run_id})) for run_id in ("pin", "drop"))
+    path.write_bytes(original)
+    with monkeypatch.context() as patch:
+        real = sched.shutil.disk_usage
+        patch.setattr(sched.shutil, "disk_usage", lambda p: real(p)._replace(free=0))
+        assert not store.enforce_retention(now=RETENTION_NOW)["rewritten"]
+        assert path.read_bytes() == original and _files(path) == {path.name}
+        pinned = store.get_receipt("pin")
+        assert len(_receipt_row(pinned)) <= sched.RECEIPT_LINE_BUDGET_BYTES
+        assert store.journal_stats()["receipt_lines_over_budget"] == 2
+    result = store.enforce_retention(now=RETENTION_NOW)
+    assert result["rewritten"] and result["slimmed_rows"] == result["expired_rows"] == 1
+    assert path.read_bytes() == _receipt_row(pinned)
+    assert store.get_receipt("pin") == pinned and store.get_receipt("drop") is None
+    assert sched.journal_backup_path(path).read_bytes() == original
+    assert not store.enforce_retention(now=RETENTION_NOW)["rewritten"]
