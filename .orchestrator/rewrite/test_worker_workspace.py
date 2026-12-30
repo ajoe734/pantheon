@@ -1087,6 +1087,36 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertEqual((archive / "index.lock").read_bytes(), b"")
         self.assertEqual(json.loads((archive / "manifest.json").read_text())["source_head"], self.head)
 
+    def test_unlocked_review_refresh_checks_writers_after_the_card(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        ahead = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "dev advanced")
+        self.git("update-ref", "refs/remotes/origin/dev", ahead)
+        real, calls, holders = self.module._card_authority, [], []
+
+        def authority(*args):
+            result = real(*args)
+            calls.append(1)
+            if len(calls) == 2:
+                holders.append(subprocess.Popen(
+                    [sys.executable, "-c",
+                     "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+                     str(self.source)],
+                    cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                ))
+                self.addCleanup(holders[0].communicate)
+                holders[0].stdout.readline()
+            return result
+
+        lease = dict(self.leases[self.task["id"]])
+        with mock.patch.object(self.module, "_card_authority", authority):
+            ok, error, _ = self.prepare()
+        self.assertTrue(holders)
+        self.assertFalse(ok, error)
+        self.assertIn("live_process", error)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.leases[self.task["id"]], lease)
+
     def test_archive_is_bounded_deduplicated_and_swept(self):
         archive = self.module._archive_review_index
 
@@ -1964,6 +1994,34 @@ class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"# uncommitted source\n")
         self.assertEqual((workspace / "draft.txt").read_bytes(), b"untracked draft\n")
 
+    def test_branch_switched_after_restore_keeps_the_untracked_source(self) -> None:
+        fixture = self.integration.LostLeaseWorkspaceRecoveryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="recovery switched ")
+        self.addCleanup(directory.cleanup)
+        _, _, state, workspace = fixture._started_workspace(Path(directory.name))
+        source = workspace / ".orchestrator/supervisor.py"
+        source.write_bytes(b"# uncommitted source\n")
+        (workspace / "draft.txt").write_bytes(b"untracked draft\n")
+        task, receipt_id, event_id = fixture._fence_and_reassign(state)
+        request = fixture._replacement_request(task, receipt_id, event_id)
+        real, switched = self.workspace_module._card_authority, []
+
+        def authority(*args):
+            result = real(*args)
+            if not switched and source.read_bytes() != b"# uncommitted source\n":
+                switched.append(1)
+                fixture._git(workspace, "switch", "-qc", "task/OTHER")
+            return result
+
+        with mock.patch.object(self.workspace_module, "_card_authority", authority):
+            ok, error = fixture._prepare_replacement(state, request, event_id)
+        self.assertTrue(switched)
+        self.assertFalse(ok, error)
+        self.assertIn("recovery_checkout_changed_before_removal", str(error))
+        self.assertEqual((workspace / "draft.txt").read_bytes(), b"untracked draft\n")
+
     def test_clean_retry_revalidates_existing_archive_without_republication(self) -> None:
         request = self._rebuilt_request()
         with mock.patch.object(
@@ -2111,6 +2169,25 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                         self.assertGreaterEqual(len(seen), call)
                         self.assertTrue(workspace.exists())
                         self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_cleanup_never_drops_a_lease_rebound_while_the_card_is_read(self) -> None:
+        for when, hook, call in (
+            ("card read", "load_status", 2), ("removal", "_remove_worker_worktree", 1),
+        ):
+            with self.subTest(when):
+                fixture, task, state, workspace = self._cleanup_fixture()
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                rebound = {"path": str(workspace.parent / "elsewhere"), "branch": "task/OTHER"}
+
+                def apply(state=state, task=task, rebound=rebound):
+                    state["worker_worktrees"]["leases"][task["id"]] = dict(rebound)
+
+                patcher, seen = self._after(hook, call, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                self.assertGreaterEqual(len(seen), call)
+                self.assertEqual(workspace.exists(), when == "card read")
+                self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], rebound)
 
     def test_dirty_tree_is_kept_when_the_final_card_is_live_or_unreadable(self) -> None:
         for change in ("live", "unreadable"):
@@ -4095,6 +4172,65 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     [p.read_text() for p in self.root.rglob("files/scoped_service.py")],
                     ["unstaged\n"],
                 )
+
+    def test_source_rewritten_while_the_card_is_read_keeps_the_only_copy(self) -> None:
+        real, calls = worker_workspace._card_authority, []
+
+        def authority(config, task_id):
+            calls.append(1)
+            if len(calls) == 4:
+                (self.worktree / "scoped_service.py").write_text("newer\n")
+                status = json.loads(Path(config["paths"]["status_file"]).read_text())
+                card = next(t for t in status["tasks"] if t["id"] == task_id)
+                card["owner"] = "Codex"
+                self._write_status(config, card)
+            return real(config, task_id)
+
+        with mock.patch.object(worker_workspace, "_card_authority", authority):
+            launches, _, _ = self._planned_exit_resume()
+        self.assertGreaterEqual(len(calls), 4)
+        self.assertEqual(launches, [])
+        self.assertEqual(
+            [p.read_text() for p in self.root.rglob("files/scoped_service.py")], ["unstaged\n"],
+        )
+
+    def test_lease_or_worker_changed_during_the_last_compare_is_not_leased(self) -> None:
+        seen: dict = {}
+
+        def worker():
+            seen["state"]["workers"]["run-9"] = self._worker(
+                "run-9", logical_agent_id="Codex", status="running",
+            )
+
+        def lease():
+            seen["state"]["worker_worktrees"]["leases"][self.task_id]["last_target_agent"] = "Codex"
+
+        for change in (worker, lease):
+            with self.subTest(change.__name__), self._at_archive_compare(5, change):
+                launches, _, _ = self._planned_exit_resume(
+                    lambda state: seen.update(state=state), lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+                lease_row = seen["state"]["worker_worktrees"]["leases"][self.task_id]
+                self.assertNotIn("wip_resume", lease_row)
+
+    def test_unreadable_names_never_escape_the_queue(self) -> None:
+        def stage_raw_name(state):
+            folder = self.worktree / "docs" / "evidence"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / os.fsdecode(b"name-\xff")).write_bytes(b"raw\n")
+            self._git(self.worktree, "add", "docs/evidence")
+
+        self._planned_exit_resume(stage_raw_name, lease_kept=False)
+        self.assertEqual(
+            (self.worktree / "docs/evidence" / os.fsdecode(b"name-\xff")).read_bytes(), b"raw\n",
+        )
+        for error in (RuntimeError("probe"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            with self.subTest(type(error).__name__), mock.patch.object(
+                worker_workspace, "_checkout_stamp", side_effect=error,
+            ):
+                launches, _, _ = self._planned_exit_resume(lease_kept=False)
+                self.assertEqual(launches, [])
 
     def test_archive_damaged_after_it_was_verified_is_not_leased(self) -> None:
         real_verify = worker_workspace._verify_archive_payloads
