@@ -1,0 +1,196 @@
+{
+  "task_id": "TEST-WALL-CLOCK-REDIS-LEASE-BARRIER-20261230",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "tested_commit": "e219c57854689943a7e9b5f859eed31c8a06af34",
+  "tested_file_blob": "1845d5dc439859a175ddefc2444cf133088d3cf1",
+  "change": {
+    "scope": "test-only; no production code changed",
+    "barrier": "two spawned contenders wait on multiprocessing Barrier(2) before try_acquire_lease",
+    "lease_ttl_seconds": {
+      "before": 0.4,
+      "after": 5.0
+    },
+    "takeover_wait": "polls Redis TIME until past the first leader's expires_at_ms (was sleep(0.45))",
+    "process_join_timeout_seconds": {
+      "before": 10,
+      "after": 90
+    },
+    "assertions": "no leadership exclusivity, takeover or stale-token assertion removed or weakened"
+  },
+  "command": "PYTHONPATH=<temp redis dir> \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/paper_fleet_reconciler/test_paper_fleet_reconciler.py -k TestRedisFencedLeaderLease -q -rs -p no:cacheprovider",
+  "environment": {
+    "redis_server": "redis:7-alpine disposable container",
+    "redis_client": "8.2.1, installed with pip --target into a temporary directory",
+    "host_cpus": 12
+  },
+  "idle_runs": [
+    {
+      "run": 1,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 16.98
+    },
+    {
+      "run": 2,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 16.12
+    },
+    {
+      "run": 3,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 19.39
+    },
+    {
+      "run": 4,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 27.13
+    },
+    {
+      "run": 5,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 19.53
+    },
+    {
+      "run": 6,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 18.88
+    },
+    {
+      "run": 7,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 21.23
+    },
+    {
+      "run": 8,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 22.7
+    },
+    {
+      "run": 9,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 22.12
+    },
+    {
+      "run": 10,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 23.08
+    },
+    {
+      "run": 11,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 14.9
+    },
+    {
+      "run": 12,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 13.52
+    },
+    {
+      "run": 13,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 14.43
+    },
+    {
+      "run": 14,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 15.43
+    },
+    {
+      "run": 15,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 15.44
+    },
+    {
+      "run": 16,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 15.18
+    },
+    {
+      "run": 17,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 15.12
+    },
+    {
+      "run": 18,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 14.86
+    },
+    {
+      "run": 19,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 14.97
+    },
+    {
+      "run": 20,
+      "exit_code": 0,
+      "passed": 2,
+      "seconds": 15.33
+    }
+  ],
+  "constrained_runs": {
+    "setup": "pytest and four busy loops all pinned to CPU 0 with taskset",
+    "runs": [
+      {
+        "run": 1,
+        "exit_code": 0,
+        "passed": 2,
+        "seconds": 63.29
+      },
+      {
+        "run": 2,
+        "exit_code": 0,
+        "passed": 2,
+        "seconds": 64.07
+      },
+      {
+        "run": 3,
+        "exit_code": 0,
+        "passed": 2,
+        "seconds": 62.8
+      },
+      {
+        "run": 4,
+        "exit_code": 0,
+        "passed": 2,
+        "seconds": 56.9
+      },
+      {
+        "run": 5,
+        "exit_code": 0,
+        "passed": 2,
+        "seconds": 57.62
+      },
+      {
+        "run": 6,
+        "exit_code": 0,
+        "passed": 2,
+        "seconds": 55.67
+      }
+    ]
+  },
+  "observations": [
+    "The shared worker venv has no redis package, so this class is skipped there with exit 0. 20 such skip-only runs were discarded and are not counted above.",
+    "No file under .github/workflows names this class; these results are local, not CI.",
+    "The pre-change test was not run to reproduce the original flake."
+  ],
+  "manifest_sync_required": false
+}
