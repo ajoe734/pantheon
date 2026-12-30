@@ -1363,7 +1363,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(search_module.TemplateDemandSearch, 'run',
-                        lambda self, demand: self.store.record_template_search(
+                        lambda self, demand, *, checkpoint: self.store.record_template_search(
                             demand['tenant_id'], demand['demand_id'], result))
     demand = module.research_demand_store.open('tenant-a', BODY)
     module._search_demand_templates([demand])

@@ -1428,14 +1428,16 @@ def day_receipts(demand, day):
     }
 
 
-def search_checkpoint(demand, run_id, started_at, *, legacy=False):
+def search_checkpoint(demand, run_id, started_at, *, carried=()):
     """Rebuild the logical view from the locked demand, independently of process search_id."""
     prior = (demand.get("discovery") or {}).get("template_search") or {}
     daily = day_receipts(demand, started_at[:10])
     same = prior.get("logical_run_id") == run_id and prior.get("run_at", "")[:10] == started_at[:10]
-    ids = set(prior.get("run_attempt_ids") or ()) if same else set()
-    own = [aid for aid, receipt in daily.items() if aid in ids or receipt.get("logical_run_id") == run_id
-           or (legacy and "logical_run_id" not in receipt)]
+    ids = set(carried)
+    if same:
+        ids.update(prior.get("run_attempt_ids") or ())
+    own = [aid for aid, receipt in daily.items() if receipt.get("logical_run_id") == run_id
+           or (aid in ids and "logical_run_id" not in receipt)]
     return {"logical_run_id": run_id, "run_at": started_at, "run_attempt_ids": own,
             "templates_attempted": sum("reused_from" not in daily[aid] for aid in own)}
 
@@ -1494,9 +1496,8 @@ class TemplateDemandSearch:
                 timestamp = checkpoint["run_at"]
                 # Refresh under flock even when another worker dispatched with a stale snapshot.
                 checkpoint = search_checkpoint(demand, checkpoint["logical_run_id"], timestamp,
-                                               legacy=checkpoint.get("legacy", False))
-                daily = day_receipts(demand, timestamp[:10])
-                spent = sum("reused_from" not in receipt for receipt in daily.values())
+                                               carried=checkpoint["run_attempt_ids"])
+                spent = sum("reused_from" not in receipt for receipt in day_receipts(demand, timestamp[:10]).values())
                 started = min(started, self.clock() - (now - datetime.fromisoformat(timestamp)).total_seconds())
             sources = _reusable_attempts(rows, demand, timestamp[:10])
             del rows  # retain only compact references while running a backtest
@@ -1539,8 +1540,13 @@ class TemplateDemandSearch:
                 demand["tenant_id"], demand["demand_id"], record, tried_families=tried)
 
         def expired():
-            return (self.clock() - started >= RUN_TIME_BUDGET_SECONDS
-                    or (checkpoint and self.store._now().astimezone(timezone.utc).date().isoformat() != timestamp[:10]))
+            if self.clock() - started >= RUN_TIME_BUDGET_SECONDS:
+                return True
+            if checkpoint:
+                now = self.store._now().astimezone(timezone.utc)
+                anchor = datetime.fromisoformat(timestamp)
+                return now.date() != anchor.date() or (now - anchor).total_seconds() >= RUN_TIME_BUDGET_SECONDS
+            return False
 
         try:
             if checkpoint and expired():
@@ -1577,6 +1583,9 @@ class TemplateDemandSearch:
             match_state["entries"] = entries
             if self.registrar is not None:
                 for prev_aid, prev_receipt in previous.items():
+                    if checkpoint and expired():
+                        record["reason"] = "run_time_budget_exhausted"
+                        return persist()
                     if (isinstance(prev_receipt, Mapping)
                             and prev_receipt.get("status") == "admitted"
                             and not _closed_matches_only(prev_receipt, previous_evaluations)
@@ -1617,6 +1626,9 @@ class TemplateDemandSearch:
 
             release_free_memory()
             for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen):
+                if checkpoint and expired():
+                    record["reason"] = "run_time_budget_exhausted"
+                    break
                 entry = view["entry"]
                 if entry.get("artifact_type") != "alpha_template":
                     continue
@@ -1745,11 +1757,11 @@ class TemplateDemandSearch:
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"
             ) for item in record["excluded"])
-            if not new_attempts and record.get("reason", "").startswith((
+            if not record["templates_attempted"] and record.get("reason", "").startswith((
                 "market_evaluation_over_memory:", "market_evaluation_over_limit:",
             )):
                 record["reason"] = "template_search_unavailable:" + record["reason"]
-            elif not new_attempts and integrity_excluded:
+            elif not record["templates_attempted"] and integrity_excluded:
                 record["reason"] = (
                     "template_search_unavailable:template_integrity_mismatch:"
                     + str(integrity_excluded)

@@ -83,7 +83,9 @@ def audit(day, runs, demands=()):
                 stamps.append((stamp, identity))
         stamps.sort(key=lambda item: item[0])
         done = instant(run.get("completed_at") or run.get("updated_at"))
-        durations, previous = [], run_at
+        if result.get("start_upper_bound"):
+            errors.append({"original_start_unknown": run_id})
+        durations, previous = [], None if result.get("start_upper_bound") else run_at
         for stamp, identity in stamps:
             if previous is not None and identity not in seen:
                 durations.append(seconds(stamp, previous))
@@ -96,7 +98,9 @@ def audit(day, runs, demands=()):
         elif (result.get("templates_attempted") or 0) > len(stamps):
             errors.append({"missing_gate_times": run_id})
         gates.extend(durations)
-        rows.append({"run_id": run_id, "start_to_gate": seconds(run_at, created), "gate": durations,
+        queued = seconds(run_at, created)
+        rows.append({"run_id": run_id, "start_to_gate": queued if queued is not None and queued >= 0
+                     and not result.get("start_upper_bound") else None, "gate": durations,
                      # The run's own counter; runs recorded without it show their measured gate times.
                      "evaluations": result.get("templates_attempted", len(stamps)),
                      "reason": reason or None,

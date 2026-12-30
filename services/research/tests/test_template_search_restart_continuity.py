@@ -59,6 +59,7 @@ def replay(tmp_path, monkeypatch):
     service = _load_service_module(data_dir=str(tmp_path / "service"))
     service.research_demand_store = ResearchDemandStore(store.path, now=lambda: now[0])
     monkeypatch.setattr(service, "utc_now", lambda: now[0].isoformat())
+
     def load(_):
         if now[0] < at("10:35:57"):
             raise service._RetrainFailure("template_mandate", "persona request failed: URLError DNS")
@@ -92,7 +93,8 @@ def replay(tmp_path, monkeypatch):
     monkeypatch.setattr(service.urllib.request, "urlopen", ready)
     service.time = SimpleNamespace(monotonic=lambda: now[0].timestamp(),
                                    sleep=lambda seconds: now.__setitem__(0, now[0] + timedelta(seconds=seconds)))
-    return SimpleNamespace(**locals())
+    return SimpleNamespace(service=service, search=search, store=store, params=params, target=target,
+                           rid=rid, interrupt=interrupt, probes=probes, calls=calls, now=now)
 
 
 def join(rid):
@@ -117,7 +119,7 @@ def test_startup_gap(replay, partial):
     result = run["template_search"]
     assert run["status"] == "completed", result["reason"]
     assert r.probes and r.probes[-1] >= started + timedelta(seconds=43)
-    assert run["status"] == "completed" and result["templates_attempted"] == 10
+    assert result["templates_attempted"] == 10
     assert len(result["run_attempt_ids"]) == len(result["attempts"]) == 16
     assert {aid: result["attempts"][aid] for aid in original} == original
     assert len(r.calls) == len(set(r.calls)) == 16
@@ -127,7 +129,11 @@ def test_startup_gap(replay, partial):
     assert len(r.calls) == 16
 
 
-def test_legacy_retry_after_last_possible_deadline(replay):
+@pytest.mark.parametrize("when,reason", [
+    ("10:36:00", "template_search_unavailable:original_start_unknown"),
+    ("10:37:16.894182", "run_time_budget_exhausted"),
+])
+def test_legacy_retry_with_only_a_deadline_upper_bound(replay, when, reason):
     r = replay
     original = r.interrupt()["attempts"]
     r.now[0] = at("10:35:27.023613")
@@ -137,13 +143,13 @@ def test_legacy_retry_after_last_possible_deadline(replay):
     r.now[0] = at("10:35:33")
     r.service.store.put_run({**r.service.get_run(r.rid), "template_search": failure})
     r.service._finish_run(r.rid, "failed", failure["reason"], "research-orchestrator")
-    r.now[0] = at("10:37:16.894182")
+    r.now[0] = at(when)
     actor = r.service._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
     child = r.service.retry_run(r.rid, r.service.RetryRunBody(reason="recovered"), verified_actor=actor)
     join(child["run_id"])
     result = r.service.get_run(child["run_id"])["template_search"]
     assert result["attempts"] == original and result["templates_attempted"] == 7
-    assert result["reason"] == "run_time_budget_exhausted" and not r.probes
+    assert result["start_upper_bound"] and result["reason"] == reason and not r.probes
     assert len(r.calls) == 13
 
 
@@ -247,3 +253,107 @@ def test_day_receipt_scope(replay):
     for key in ("demand_ref", "persona_id", "tenant_id", "attempt_day"):
         attempts[key] = {**fresh, key: "wrong"}
     assert len(day_receipts(row, "2026-12-30")) == 13
+
+
+def test_restart_cannot_reopen_yesterdays_interrupted_clock(replay):
+    r = replay
+    held = r.interrupt()
+    r.now[0] += timedelta(days=1)
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    result = r.service.get_run(r.rid)["template_search"]
+    assert result["reason"] == "run_time_budget_exhausted"
+    assert result["attempts"] == held["attempts"] and result["run_at"] == held["run_at"]
+    assert not r.probes and len(r.calls) == 13
+
+
+def test_child_final_receipt_survives_parent_crash_without_resubmission(replay):
+    r = replay
+    r.now[0] = at("10:36:00")
+    with pytest.raises(r.service._RetrainFinished):
+        r.service._execute_template_search(r.rid, r.params)
+    run = r.service.get_run(r.rid)
+    assert run["status"] == "running"
+    prior = run.pop("template_search")
+    r.service.store.put_run(run)
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    recovered = r.service.get_run(r.rid)
+    assert recovered["status"] == "completed" and recovered["template_search"] == prior
+    assert not r.probes and len(r.calls) == 16
+
+
+def test_resumed_first_evaluation_requires_cold_memory(replay, monkeypatch):
+    from services.research import template_demand_search as engine
+
+    r = replay
+    held = r.interrupt()
+    monkeypatch.setattr(engine, "process_rss_bytes", lambda *_: 800 * 1024**2)
+    monkeypatch.setattr(engine, "container_memory_limit_bytes", lambda *_: 1536 * 1024**2)
+    r.now[0] = at("10:35:57")
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    result = r.service.get_run(r.rid)["template_search"]
+    assert result["reason"].startswith(f"market_evaluation_over_memory:{800 * 1024**2}+{engine.SEARCH_COLD_BYTES}")
+    assert result["attempts"] == held["attempts"] and len(r.calls) == 13
+
+
+def test_closed_demand_does_not_wait_or_launch(replay):
+    r = replay
+    r.now[0] += timedelta(days=31)
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    assert r.service.get_run(r.rid)["template_search"]["reason"] == "demand_closed"
+    assert not r.probes and len(r.calls) == 6
+
+
+def test_only_one_more_gate_fits_when_recovered_at_second_583(replay, monkeypatch):
+    r = replay
+    r.interrupt()
+    r.now[0] = at("10:35:27")
+    reject = admission.evaluate_template_candidate
+
+    def normal_cost(**kwargs):
+        r.now[0] += timedelta(seconds=60)
+        return reject(**kwargs)
+
+    monkeypatch.setattr(admission, "evaluate_template_candidate", normal_cost)
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    result = r.service.get_run(r.rid)["template_search"]
+    assert result["reason"] == "run_time_budget_exhausted"
+    assert result["templates_attempted"] == 8 and len(r.calls) == 14
+    assert r.now[0] == at("10:36:59")
+
+
+def test_startup_wait_cannot_renew_elapsed_search(replay):
+    r = replay
+    held = r.interrupt()
+    r.now[0] = at("10:35:27")
+    # Five seconds left on this search when Research resumes.
+    r.service.store.put_run({**r.service.get_run(r.rid), "template_search_started_at": at("10:25:32").isoformat()})
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    run = r.service.get_run(r.rid)
+    assert run["status"] == "failed" and r.now[0] == at("10:35:32")
+    assert run["template_search"]["attempts"] == held["attempts"]
+    assert "persona_startup:gaierror" in run["rejection"]["detail"]
+    assert run["rejection"]["detail"].endswith("run_time_budget_exhausted")
+
+
+def test_approved_registration_is_never_resent_on_restart(replay, monkeypatch):
+    r = replay
+    held = r.interrupt()
+    fresh = next(receipt for receipt in held["attempts"].values() if "reused_from" not in receipt)
+    fresh.update(status="admitted", gate={"passed": True}, artifact={"artifact_id": "already-registered"},
+                 registration={"status": "approved", "registry_id": "prior"})
+    r.store.record_template_search("tenant-a", r.target["demand_id"], held)
+    monkeypatch.setattr("services.research.candidate_registration.TemplateCandidateRegistrar.register_passed_attempt",
+                        lambda *a, **kw: pytest.fail("approved registration resubmitted"))
+    r.now[0] = at("10:35:14")
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    run = r.service.get_run(r.rid)
+    assert run["status"] == "completed" and len(r.calls) == 16
+    assert fresh in run["template_search"]["attempts"].values()
+    assert r.probes[-1] >= at("10:35:57")

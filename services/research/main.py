@@ -4190,7 +4190,6 @@ def _template_search_result(request: dict, failure=None) -> dict:
     }
     if not current and request.get("checkpoint"):
         record.update(request["checkpoint"])
-        record.pop("legacy", None)
     record["reason"] = (failure if failure == "run_time_budget_exhausted"
                         else "template_search_unavailable:" + failure)
     if demand and demand["status"] == "open":
@@ -4218,24 +4217,42 @@ def _template_checkpoint(run, demand):
         if prior and prior.date() == now.date():
             start = prior
     prior_at = _parse_run_as_of(previous.get("run_at"))
-    legacy = False
+    carried = ()
+    # A pre-upgrade running job can cross midnight without a run-side anchor.
+    # A newly created retry on the next day has its own as-of and budget.
+    if (not start and not parent and run["status"] == "running" and prior_at
+            and prior_at >= _template_search_as_of(run) and not previous.get("reason")
+            and previous.get("logical_run_id") in (None, logical)):
+        start = prior_at
+    upper_bound = run.get("template_search_start_upper_bound") is True or bool(
+        parent and start and parent.get("template_search_start_upper_bound"))
     if prior_at and prior_at.date() == (start or now).date():
         if previous.get("logical_run_id") == logical:
             start = min(start or prior_at, prior_at)
+            upper_bound = upper_bound or previous.get("start_upper_bound") is True
         elif (not previous.get("logical_run_id") and (parent or run["status"] == "running")
               and (not previous.get("reason") or previous["reason"].startswith("template_search_unavailable:"))
               and prior_at >= _template_search_as_of(parent or run)):
             # Pre-upgrade failures could overwrite run_at and clear run_attempt_ids.
             # A gate timestamp is only an upper bound on the lost original start.
-            legacy = True
-            stamps = [_parse_run_as_of((r.get("gate") or {}).get("timestamp"))
-                      for r in day_receipts(demand, prior_at.date().isoformat()).values()
-                      if "reused_from" not in r]
-            first = min((stamp for stamp in stamps if stamp), default=prior_at)
-            start = min(start or prior_at, prior_at, first)
-    checkpoint = search_checkpoint(demand, logical, (start or now).isoformat(), legacy=legacy)
-    if legacy:
-        checkpoint["legacy"] = True
+            daily = day_receipts(demand, prior_at.date().isoformat())
+            queued = _template_search_as_of(parent or run)
+            carried = []
+            start = min(start or prior_at, prior_at)
+            original_ids = set(previous.get("run_attempt_ids") or ())
+            for aid, receipt in daily.items():
+                if "logical_run_id" in receipt or (original_ids and aid not in original_ids):
+                    continue
+                stamp = _parse_run_as_of((receipt.get("gate") or {}).get("timestamp"))
+                if stamp and stamp < queued:
+                    continue
+                carried.append(aid)
+                if stamp and stamp < start:
+                    start = stamp
+                    upper_bound = True
+    checkpoint = search_checkpoint(demand, logical, (start or now).isoformat(), carried=carried)
+    if upper_bound:
+        checkpoint["start_upper_bound"] = True
     return checkpoint
 
 
@@ -4254,7 +4271,7 @@ def _persona_startup_readiness(run_id, started_at):
         now = research_demand_store._now().astimezone(timezone.utc)
         remaining = RUN_TIME_BUDGET_SECONDS - (now - start).total_seconds()
         if remaining <= 0 or start.date() != now.date():
-            return "run_time_budget_exhausted"
+            return failure + ":run_time_budget_exhausted" if attempt else "run_time_budget_exhausted"
         window = min(remaining, deadline - time.monotonic())
         if window <= 0:
             break
@@ -4268,13 +4285,14 @@ def _persona_startup_readiness(run_id, started_at):
             failure = f"persona_startup:HTTP_{exc.code}"
             if exc.code not in _RETRAIN_TRANSIENT_HTTP_STATUSES:
                 return failure
-        except (OSError, ValueError, AttributeError) as exc:
+        except (OSError, ValueError, AttributeError, http.client.IncompleteRead) as exc:
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             failure = f"persona_startup:{type(cause).__name__}:{getattr(cause, 'errno', None)}"
             if not (isinstance(cause, (TimeoutError, ConnectionError))
                     or isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN):
                 return failure
         if attempt < 12:
+            remaining = RUN_TIME_BUDGET_SECONDS - (research_demand_store._now() - start).total_seconds()
             time.sleep(max(0, min(4, remaining, deadline - time.monotonic())))
     return failure
 
@@ -4290,9 +4308,7 @@ def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any], *, sta
     demand = _search_demand(params)
     with _plan_progress_lock:
         run = get_run(run_id)
-        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
-            return
-        if run.get("status") not in ("queued", "running"):
+        if run.get("status") not in ("queued", "running") or run.get("cancellation_fence"):
             return
         if not demand:
             raise _RetrainFailure("template_search", "research_demand_missing")
@@ -4302,24 +4318,45 @@ def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any], *, sta
             run["created_at"] = utc_now()
         run_as_of = _template_search_as_of(run)
         checkpoint = _template_checkpoint(run, demand)
+        previous = (demand.get("discovery") or {}).get("template_search") or {}
+        # Child finished, but the parent may have died before recording the terminal transition.
+        committed = (previous.get("search_id") and previous["search_id"] == run.get("template_search_id")
+                     and previous.get("logical_run_id") == checkpoint["logical_run_id"] and previous.get("reason"))
+        if not committed:
+            run["template_search_id"] = uuid.uuid4().hex
+        if checkpoint.get("start_upper_bound"):
+            run["template_search_start_upper_bound"] = True
         run.update(status="running", updated_at=utc_now(), template_search_started_at=checkpoint["run_at"])
         saved = store.put_run(run)
         if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
             return
-    failure = None
-    if startup and demand["status"] == "open":
-        failure = _persona_startup_readiness(run_id, checkpoint["run_at"])
-        active = store.get_run(run_id) or {}
-        if failure == "cancelled" or active.get("cancellation_fence") or active.get("status") != "running":
-            return
-        demand = _search_demand(params)
-    if not demand or demand["status"] != "open":
-        raise _RetrainFinished("template_search_completed", "demand_closed")
-    result = _template_search_result({
-        "run_id": run_id, "search_id": uuid.uuid4().hex, "as_of": run_as_of.isoformat(),
-        "checkpoint": checkpoint,
-        "tenant_id": demand["tenant_id"], "persona_id": demand["persona_id"], "demand_id": demand["demand_id"],
-    }, failure)
+    if committed:
+        result = _run_search_record(previous, previous.get("attempts") or {})
+    else:
+        failure = None
+        if checkpoint.get("start_upper_bound"):
+            from services.research.template_demand_search import RUN_TIME_BUDGET_SECONDS
+
+            # Never spend the interval between a lost start and the first gate.
+            elapsed = research_demand_store._now() - datetime.fromisoformat(checkpoint["run_at"])
+            failure = ("run_time_budget_exhausted" if elapsed.total_seconds() >= RUN_TIME_BUDGET_SECONDS
+                       else "original_start_unknown")
+        elif startup and demand["status"] == "open":
+            failure = _persona_startup_readiness(run_id, checkpoint["run_at"])
+            active = store.get_run(run_id) or {}
+            if failure == "cancelled" or active.get("cancellation_fence") or active.get("status") != "running":
+                return
+            demand = _search_demand(params)
+        if not demand:
+            raise _RetrainFailure("template_search", "research_demand_missing")
+        if demand["status"] != "open":
+            result = {"reason": "demand_closed"}
+        else:
+            result = _template_search_result({
+                "run_id": run_id, "search_id": run["template_search_id"], "as_of": run_as_of.isoformat(),
+                "checkpoint": checkpoint,
+                "tenant_id": demand["tenant_id"], "persona_id": demand["persona_id"], "demand_id": demand["demand_id"],
+            }, failure)
     with _plan_progress_lock:
         run = get_run(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
