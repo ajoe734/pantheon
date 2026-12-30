@@ -140,6 +140,19 @@ def carried_entry_failures(entry, book, tenant, binding):
             or ctx.get("pnl_definition") != book["pnl_definition"]
             or entry.get("as_of") != book["as_of"] or ctx.get("as_of") != book["as_of"]):
         failures.append("carried_row_scope_mismatch")
+    # The per-metric period and unit restate the book's P&L interval and currency.
+    periods, units = ctx.get("metric_periods") or {}, ctx.get("metric_units") or {}
+    if not isinstance(periods, dict) or not isinstance(units, dict):
+        failures.append("carried_row_scope_mismatch")
+    else:
+        period = periods.get("pnl")
+        if "pnl" in periods and (not isinstance(period, dict)
+                                 or period.get("start_at") != book["period_start_at"]
+                                 or period.get("as_of") != book["as_of"]
+                                 or period.get("end_at") not in (None, book["as_of"])):
+            failures.append("carried_row_scope_mismatch")
+        if "pnl" in units and units["pnl"] != book["currency"]:
+            failures.append("row_pnl_currency_mismatch")
     if (str(entry.get("deployment_stage") or "").strip().lower() != "paper"
             or (entry.get("deployment_mode") not in (None, "")
                 and str(entry.get("deployment_mode")).strip().lower() != "paper")

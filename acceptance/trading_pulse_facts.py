@@ -434,11 +434,18 @@ def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids, end):
     return scoped
 
 
+# A label holding any of these names a date or a time, not just a display period.
+_NAMES_A_TIME = re.compile(r"\d{8}|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"
+                           r"|\d{4}-?W\d{2}|\d{1,2}:\d{2}")
+
+
 def _period_claims_agree(raw, start, end):
     """Every time a summary states for its PnL period is the observation's.
 
     The browser witness reads pnl_period and pnl_period_label before
     pnl_period_start_at. A label naming no time (2026Q4) claims nothing here.
+    One that does must be the start date alone (YYYY-MM-DD) or a zoned
+    timestamp of the start instant; anything else cannot prove it agrees.
     """
     period = raw.get("pnl_period")
     claims = [(raw.get("pnl_at"), end), (raw.get("pnl_period_end_at"), end), (raw.get("pnl_period_start_at"), start)]
@@ -447,11 +454,10 @@ def _period_claims_agree(raw, start, end):
     if any(value is not None and _time(value) != moment for value, moment in claims):
         return False
     for label in (period, raw.get("pnl_period_label")):
-        try:
-            named = datetime.fromisoformat(label.replace("Z", "+00:00"))
-        except (ValueError, TypeError, AttributeError):
+        if not isinstance(label, str) or not _NAMES_A_TIME.search(label):
             continue
-        if named != start if named.tzinfo else named.date() != start.date():
+        named = label.strip()
+        if named != start.date().isoformat() and _time(named) != start:
             return False
     return True
 

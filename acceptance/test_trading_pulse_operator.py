@@ -2677,6 +2677,26 @@ def test_formal_witness_keeps_unranked_history_and_consistent_fresh_ranking():
     assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
 
 
+@pytest.mark.parametrize("served", ["runtime_rows", "rankings"])
+@pytest.mark.parametrize("field,key,value,code", [
+    ("metric_periods", "start_at", "2099-01-01T00:00:00Z", "carried_row_scope_mismatch"),
+    ("metric_periods", "as_of", "2099-01-01T00:00:00Z", "carried_row_scope_mismatch"),
+    ("metric_periods", "end_at", "2099-01-01T00:00:00Z", "carried_row_scope_mismatch"),
+    ("metric_periods", "start_at", None, "carried_row_scope_mismatch"),
+    ("metric_units", None, "USD", "row_pnl_currency_mismatch"),
+])
+def test_formal_witness_rejects_contradicting_carried_metric_declaration(served, field, key, value, code):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    entry = world["pulse"][served][1]
+    ctx = entry["performance_context"] = copy.deepcopy(entry["performance_context"])
+    if key is None:
+        ctx[field]["pnl"] = value
+    else:
+        ctx[field]["pnl"][key] = value
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and code in report["failed"], report
+
+
 @pytest.mark.parametrize("attack,code", [
     ({"runtime_binding_id": "foreign"}, "inline_ranking_identity_mismatch"),
     ("duplicate", "inline_ranking_identity_mismatch"),
@@ -3150,8 +3170,16 @@ CONTRADICTING_PERIODS = {
     "timestamp_period": {"pnl_period": _FOREIGN_PERIOD},
     "timestamp_label": {"pnl_period_label": _FOREIGN_PERIOD},
     "date_label": {"pnl_period_label": "2099-01-01"},
+    # Qinghe's book starts 2026-11-10T07:01:48Z.
+    "naive_same_day_label": {"pnl_period_label": "2026-11-10T23:59:59"},
+    "naive_start_label": {"pnl_period_label": "2026-11-10T07:01:48"},
+    "trailing_space_label": {"pnl_period": _FOREIGN_PERIOD + " "},
+    "leading_space_label": {"pnl_period_label": " 2099-01-01"},
+    "unparsed_time_label": {"pnl_period": "since 2099-01-01"},
+    "slashed_date_label": {"pnl_period_label": "2099/1/1"},
 }
-AGREEING_PERIODS = ["structured", "quarter_only", "text_label", "label_field", "start_label"]
+AGREEING_PERIODS = ["structured", "quarter_only", "text_label", "label_field", "start_label",
+                    "padded_start_label", "offset_start_label", "start_date_label"]
 
 
 def agreeing_period(case, obs):
@@ -3162,6 +3190,9 @@ def agreeing_period(case, obs):
         "text_label": {"pnl_period": "2026Q4"},
         "label_field": {"pnl_period_label": "2026Q4"},
         "start_label": {"pnl_period": start},
+        "padded_start_label": {"pnl_period_label": f" {start} "},
+        "offset_start_label": {"pnl_period": start.replace("Z", "+00:00")},
+        "start_date_label": {"pnl_period_label": start[:10]},
     }[case]
 
 

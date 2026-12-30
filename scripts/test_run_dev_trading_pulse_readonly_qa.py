@@ -1457,7 +1457,8 @@ def test_browser_witness_recomputes_two_member_cohort_on_mutated_source(tmp_path
 
 
 @pytest.mark.parametrize("scalar", [False, True])
-@pytest.mark.parametrize("case", ["structured", "flat_end", "timestamp_label"])
+@pytest.mark.parametrize("case", ["structured", "flat_end", "timestamp_label",
+                                  "naive_same_day_label", "trailing_space_label"])
 def test_browser_witness_rejects_book_under_a_contradicting_period_claim(tmp_path, case, scalar):
     from acceptance import test_trading_pulse_operator as formal
 
@@ -1474,7 +1475,7 @@ def test_browser_witness_rejects_book_under_a_contradicting_period_claim(tmp_pat
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
 
 
-@pytest.mark.parametrize("case", ["structured", "text_label", "label_field"])
+@pytest.mark.parametrize("case", ["structured", "text_label", "label_field", "padded_start_label"])
 def test_browser_witness_keeps_book_with_an_agreeing_period_or_display_label(tmp_path, case):
     from acceptance import test_trading_pulse_operator as formal
 
