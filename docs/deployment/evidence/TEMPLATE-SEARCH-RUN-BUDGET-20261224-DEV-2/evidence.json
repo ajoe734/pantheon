@@ -1,0 +1,152 @@
+{
+  "task_id": "TEMPLATE-SEARCH-RUN-BUDGET-20261224-DEV-2",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "recorded_on": "2026-12-30",
+  "base": "d0f985227c93d70a5c704b94f355bab9917ef011",
+  "implementation_commit": "4eedfe3a815eb3bb187f27c3194b4f59c95d3e9a",
+  "class": "RC2 WP2.1 / WP2.3, docs/operations/problem-register.md, #9229 and #9505 with #9554 restart continuity",
+  "incident": {
+    "source": "W3 task receipt 2026-12-30 18:47Z at 856db3f1 and read-only comparison at 19:02Z on 856db3f1/dae91b8f, RC2-WP2.1-DEV2-pre-52805380193-20261230.json. Figures supplied in the dispatch. Private receipt not copied or independently fetched.",
+    "fresh_by_demand": [
+      10,
+      7,
+      10,
+      10
+    ],
+    "reused": 22,
+    "distinct_backtests": 37,
+    "performance_groups": 12,
+    "groups_by_demand": [
+      3,
+      3,
+      4,
+      6
+    ],
+    "largest_group": 24,
+    "decisions_checked": 259,
+    "order_replay": "0050, 2317 and 2330, 240 rows from 2026-09-01 through 2026-12-29. VMA10, VSUMP20, WVMA5 and CNTN10 led to 57 identical next-open 10-share orders. W3 digest c7167a5b5012fa8280e8d4d92942e9cdc4485bf85e75ba2639a9136758aac624. Diagnosis only."
+  },
+  "ordering": {
+    "inputs": "Existing attested market. Cut the shared records and market session union at floor(session count times the gate's in_sample_ratio), reserving the final IS session for next-open execution. Use the first three sorted symbols with aligned, same-day-visible bars and the default screen's 60 prior bars plus at most 30 signal days. No further market read.",
+    "rule": "Use evaluate_alpha_template_series on unlagged price-volume inputs. Compare positive, nonpositive and unavailable states after screen warm-up. Rebuild coverage for already attempted template ids from the current training prefix. Keep requested families ahead of ordinary families and preserve #9505 formula rotation as the tie-breaker within each tier. Serve each as-yet-unrepresented pattern first, then deferred repeats in their original order. Only recorded or reused attempts add coverage. Missing samples or unscorable templates keep the ordinary search path.",
+    "limits": "This bounded signal comparison can both miss differences outside the prefix and distinguish signals the screen later suppresses. It never replaces a trial or claims equivalent fills. No second trading replay, result ranking, persistent signature, changed compiler, gate, fee, benchmark, retirement, registration or execution rule. No paper or live authority added."
+  },
+  "offline_replay": {
+    "source": "test_template_demand_search._signal_context, first 130 common sessions from template_demand_tw_bars.json. A third in-memory symbol repeats 2330 to meet the unmodified three-symbol minimum. Neither extra source coverage nor performance evidence.",
+    "method": "Compare _ordered_template_views without and with the sample, adding each selected id to seen. For each of six registered templates use compile_template and the existing GovernedVectorbtInputAdapter.prepare and _artifact_order_sizes on the same 270 rows of the first 90 sessions. Compare every finite (instrument, date, size) triple including flat exits.",
+    "before": [
+      "CNTN10",
+      "KMID",
+      "VMA10",
+      "VSUMD10",
+      "VSUMP20",
+      "WVMA5"
+    ],
+    "after": [
+      "CNTN10",
+      "KMID",
+      "VSUMD10",
+      "VMA10",
+      "VSUMP20",
+      "WVMA5"
+    ],
+    "distinct_order_sequences_in_first_three": [
+      2,
+      3
+    ],
+    "orders_in_after_order": [
+      87,
+      66,
+      63,
+      87,
+      87,
+      87
+    ],
+    "continuation": "First search spends one trial. Reloading both stores and reversing the catalog spends two on KMID and VSUMD10. The remaining three repeats still get trials. Six receipts retained, four volume trials, zero new on another search. Exhausted momentum does not claim CNTN10 coverage. A separate requested-volume test poisons post-cut values and verifies each series read ends at 78 bars for 132 shared sessions and a 0.6 IS ratio.",
+    "readback": "A local real KMID rejection with the full common-date fixture exercised all seven numeric decisions. The read-only probe counted one gate across a retry and reuse, and detected a flipped check. An exploratory replay of the unaligned fixture had no numeric result because 0050 lacked a 2025-06-11 execution bar and status. Only shared dates were used in the test, with no production backfill."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Existing weekday 10:00 UTC persona cycle, one search per open demand, 4 open demands and a sensitivity case of 12. No extra job. Same 10 fresh trials and 600 seconds including setup and restart, 500 family limit, 31200 symbol-day guard, 640/448 MiB cold/warm reserves and 90% ceiling including service RSS.",
+    "measurement": "Local Python 3.12, hosted_shape_context with 60 x 485 replicated recorded bars, 182 registry entries, priority volume, no prior ids. With the market resident, time sample construction and iteration, adding each time-series id to seen. One sequential run, no gates. First ten 0.098 s without the sample and 0.222 s with it. All 171 time-series templates 0.137 s and 0.806 s. Peak process RSS 114620 to 114748 KiB. These measurements are not hosted latency guarantees.",
+    "first_ten_patterns_before_after": [
+      7,
+      10
+    ],
+    "increment": "Up to 513 symbol-series evaluations per search at this catalog size, each at most 90 bars. At most 171 x 90 pattern bytes plus Python containers, released with the iterator. Four full traversals at the measured delta add about 2.68 s per day, twelve about 8.03 s. No added persistent fields, rows, files or bytes for the ordering itself. The choice of template can change the serialized size of existing receipts. Shared manifest left for serialized reconciliation.",
+    "proposed_entries": [
+      {
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "/data/research-orchestrator/research_demands.json",
+        "writer": "ResearchDemandStore.record_template_search",
+        "cadence": "Atomic rewrite after each terminal receipt, registration and run end. Same-day reuse and registration retries unchanged.",
+        "count_at_hosted_scale": "One file and transient replacement. Up to 40 fresh evaluations across 4 demands.",
+        "size": "Local aligned rejection demand file 22958 B. Existing manifest mean 29092 B per indented full rejection. Passing receipts add artifact and registration.",
+        "growth_per_day": "Existing estimate 291502 B per demand, 1166008 B for 4 or 3498024 B for 12, plus reuse and registration. Zero new ordering bytes.",
+        "cap": "One attempt per template per demand, 171 at current scale, about 5 MB at the measured mean. No global byte limit.",
+        "cleanup": "30 day demand TTL. Compact closed gate and artifact bodies 60 days after expiry. Keep compact receipts and demand rows. Atomic rename consumes replacement.",
+        "bound_proof": {
+          "file": "services/research/research_demand.py",
+          "contains": "CLOSED_COMPACT_AFTER = timedelta(days=60)"
+        }
+      },
+      {
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "/data/research-orchestrator/research_runs.json",
+        "writer": "ResearchOrchestratorStore._put_record",
+        "cadence": "Existing run creation and updates. Resume in place. Explicit retries retain their own snapshots.",
+        "count_at_hosted_scale": "One file and transient replacement, 4 daily search rows plus retries.",
+        "size": "Existing manifest estimate about 29 KB per full receipt and 291502 B per ten fresh, plus reuse and retried registrations.",
+        "growth_per_day": "About 1.2 MB for 4, 3.5 MB for 12 plus reuse and retries. Zero additional records or bytes for ordering.",
+        "cap": "RESEARCH_STORE_MAX_RUNS defaults to 5000 records, retaining active runs. No byte cap.",
+        "cleanup": "prune_record_map removes the oldest terminal records above the count limit. Atomic rename consumes replacement.",
+        "bound_proof": {
+          "file": "services/research/store.py",
+          "contains": "RESEARCH_STORE_MAX_RUNS"
+        }
+      }
+    ]
+  },
+  "hosted_verification": {
+    "executed": false,
+    "scope": "After dev deployment verify the hosted manifest and every expected steady service at the selected release. Use the served release scripts in the authorized compose directory and an existing UTC day of receipts. No job triggers, writes, or waiting for rare events.",
+    "commands": [
+      "docker compose exec -T research-orchestrator-svc python -B - \"${DAY:?UTC day required}\" --verify-backtests < scripts/probe_template_search_timing.py",
+      "docker compose exec -T research-orchestrator-svc python -B - \"${DAY:?UTC day required}\" < scripts/probe_template_search_same_day_reuse.py"
+    ],
+    "interpretation": "Check exit statuses and errors. Compare fresh vs reused, unique nine-field performance groups, largest and per-demand counts against W3. Require verifiable fresh numeric receipts, seven consistent decisions per backtest and unchanged costs, fill, thresholds and timing. No diversity floor or new deployment gate. Performance grouping is a diagnostic and does not enter search."
+  },
+  "validation": {
+    "environment": "Python 3.12 from scripts/dev/provision_python_distribution.py --venv-dir in a mktemp -d directory. PY is that interpreter. OPENBLAS_NUM_THREADS, OMP_NUM_THREADS and MKL_NUM_THREADS set to 1. Bash brace expansion.",
+    "distinct_passed": 118,
+    "base_refresh": "First two batches on 255f923f85 plus the task changes. Rebased onto #9552 d0f985227c. Verified git diff --exit-code between pre- and post-rebase implementation for all five touched paths. Third batch repeats the new cases after rebase.",
+    "checks": [
+      {
+        "command": "timeout -k 15 550 \"$PY\" -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'training_order or training_patterns or variant_rotation or volume_variants or mid_score_match or one_search_evaluates or no_evaluation_starts or search_killed or time_spent_loading or guard_after_an_attempt or memory_guard_is_read or later_evaluations or registry_binding_mismatch or exhausted_family or cycle_match_is_recorded or evaluation_memory_guard or evaluation_over_the_cost or passing_candidates or compiled_artifact_carries or new_daily_snapshot or run_record_holds or both_budget_stops'",
+        "exit_code": 0,
+        "passed": 39,
+        "seconds": 57.08
+      },
+      {
+        "command": "timeout -k 15 720 \"$PY\" -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_search_{restart_continuity,process,same_day_reuse}.py scripts/test_probe_template_search_timing.py",
+        "exit_code": 0,
+        "passed": 79,
+        "seconds": 164.22
+      },
+      {
+        "command": "timeout -k 15 240 \"$PY\" -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py services/research/tests/test_template_search_same_day_reuse.py -k 'training_order or training_patterns or timing_probe_rechecks'",
+        "exit_code": 0,
+        "passed": 5,
+        "seconds": 21.93
+      },
+      {
+        "command": "git diff --check origin/dev && python3 -m py_compile services/research/template_demand_search.py scripts/probe_template_search_timing.py services/research/tests/test_template_{demand_search,search_same_day_reuse}.py",
+        "exit_code": 0
+      }
+    ],
+    "not_counted": "An early pytest invocation named a nonexistent separate same-day probe test module and exited 4 before collection. The actual same-day probe tests live in test_template_search_same_day_reuse.py and passed in the corrected batch. Focused tests only."
+  }
+}
