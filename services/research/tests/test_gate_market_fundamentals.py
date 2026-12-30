@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import gzip
 import json
 from pathlib import Path
+import threading
 from typing import Any
 from unittest import mock
 
@@ -15,6 +16,7 @@ from services.registry import factor_rule as fr
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
 from services.research import template_demand_search as tds
 from services.research.alpha_replication import replication_controller as rc
+from services.research.alpha_replication import revalidation_worker as rw
 from services.research.alpha_replication.admission import (
     CardSpecAdmissionOwner,
     ReplicationAdmissionStore,
@@ -3541,6 +3543,109 @@ def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
     assert _measure_pit_history(resolved, artifact)[:2] == (11, 10)
     lagged = [*logic["inputs"], {**logic["inputs"][-1], "availability_lag_days": 90}]
     assert tds.gate_market_fundamental_coverage_gaps(lagged, market)[0]["covered"] == 0
+
+
+@pytest.fixture
+def mixed_readiness(mixed_store, monkeypatch):
+    monkeypatch.setattr(rc, "MARKET_WORK_DONE", threading.Event())
+    for flag in ("CARD_MARKET_READ", "MARKET_READ_RETENTION_PENDING", "MARKET_READ_REFUSED"):
+        monkeypatch.setattr(rw, flag, threading.Event())
+    root, dataset = mixed_store
+    _write(root, INDEX, "2026-05-20", _index_row(20001))
+    _write(root, VALUATION, "2026-05-20", _filing(VALUATION, pe_ratio=12),
+           _filing(VALUATION, "2317.TWSE", pe_ratio=13))
+    market = tds.market_from_dataset(dataset, root=root)
+    config = mock.Mock()
+    config.dataset_resolver.return_value = {**dataset, "candidate_pool_market": market}
+    config.memory_probe.return_value = (100 * 1024**2, 1024 * 1024**2)
+    readiness = rc.card_evaluation_readiness(config, reuse_loaded_market=True)
+    reads = []
+    read = tds._read_mixed_series
+
+    def observe(root, ds, symbols):
+        reads.append((ds, rw.MARKET_EVALUATION_LOCK.locked(), config.memory_probe.call_count))
+        return read(root, ds, symbols)
+
+    monkeypatch.setattr(tds, "_read_mixed_series", observe)
+    return readiness, config, market, reads
+
+
+@pytest.mark.parametrize("ds,field", [(INDEX, "close"), (VALUATION, "pe_ratio")])
+@pytest.mark.parametrize("eps_first", [True, False])
+def test_mixed_readiness_checks_each_first_read_under_lock(mixed_readiness, ds, field, eps_first):
+    readiness, config, market, reads = mixed_readiness
+    eps = _draft_card_entry("eps", _statements_card_artifact("eps"))
+    if eps_first:
+        assert readiness(eps, {}) is None
+        assert not reads and not market.mixed_reads
+    mixed = _draft_card_entry(ds, _mixed_artifact(ds, field))
+    assert readiness(mixed, {}) is None
+    assert readiness(mixed, {}) is None
+    assert reads == [(ds, True, 2)]
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
+    with rw.MARKET_EVALUATION_LOCK:
+        assert readiness(eps, {}) is None
+        assert readiness(mixed, {}) is None
+    assert config.memory_probe.call_count == 2
+    config.dataset_resolver.assert_called_once()
+
+
+@pytest.mark.parametrize("ds,field", [(INDEX, "close"), (VALUATION, "pe_ratio")])
+@pytest.mark.parametrize("hold", ["busy", "memory", "in_flight"])
+def test_mixed_readiness_defers_without_mutation_then_retries(mixed_readiness, ds, field, hold):
+    readiness, config, market, reads = mixed_readiness
+    assert readiness(_draft_card_entry("eps", _statements_card_artifact("eps")), {}) is None
+    draft = _draft_card_entry(ds, _mixed_artifact(ds, field))
+    before = json.dumps(market)
+    if hold == "busy":
+        with rw.MARKET_EVALUATION_LOCK:
+            assert readiness(draft, {}) == rw.TEMPLATE_BATCH_RUNNING_REASON
+    elif hold == "memory":
+        rss, limit = 1022 * 1024**2, 1024 * 1024**2
+        with mock.patch.object(config, "memory_probe", return_value=(rss, limit)), \
+                mock.patch.object(rw, "release_free_memory"):
+            assert readiness(draft, {}) == f"market_evaluation_over_memory:{rss}+{tds.SEARCH_COLD_BYTES}:{limit}"
+    else:
+        with mock.patch.object(rw, "daily_bars_read_in_flight", return_value=True):
+            assert readiness(draft, {}) == rw.DAILY_BARS_READ_IN_FLIGHT_REASON
+    assert not reads and not market.mixed_reads and json.dumps(market) == before
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
+    assert readiness(draft, {}) is None
+    assert reads == [(ds, True, 2)]
+    config.dataset_resolver.assert_called_once()
+
+
+def test_mixed_readiness_rechecks_headroom_after_universe_load(mixed_readiness):
+    readiness, config, market, reads = mixed_readiness
+    draft = _draft_card_entry(INDEX, _mixed_artifact(INDEX, "close"))
+    high = (1022 * 1024**2, 1024 * 1024**2)
+    config.memory_probe.side_effect = [config.memory_probe.return_value, high, high]
+    with mock.patch.object(rw, "release_free_memory"):
+        assert readiness(draft, {}).startswith("market_evaluation_over_memory:")
+    assert not reads and not market.mixed_reads
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
+    config.memory_probe.side_effect = None
+    assert readiness(draft, {}) is None
+    assert readiness(_draft_card_entry(VALUATION, _mixed_artifact(VALUATION, "pe_ratio")), {}) is None
+    assert reads == [(INDEX, True, 4), (VALUATION, True, 5)]
+    config.dataset_resolver.assert_called_once()
+
+
+def test_mixed_readiness_caches_source_error_and_releases_lock(mixed_readiness, mixed_store):
+    readiness, config, market, reads = mixed_readiness
+    root, _ = mixed_store
+    assert readiness(_draft_card_entry("eps", _statements_card_artifact("eps")), {}) is None
+    _write(root, INDEX, "2026-05-21").write_bytes(b"invalid gzip")
+    draft = _draft_card_entry(INDEX, _mixed_artifact(INDEX, "close"))
+    expected = f"needs_data:{INDEX}.close:coverage=0/2:uncovered=2317.TW,2330.TW"
+    assert readiness(draft, {}) == expected
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
+    assert "BadGzipFile" in market.mixed_reads[INDEX]
+    with rw.MARKET_EVALUATION_LOCK:
+        assert readiness(draft, {}) == expected
+    assert reads == [(INDEX, True, 2)]
+    assert config.memory_probe.call_count == 2
+    config.dataset_resolver.assert_called_once()
 
 
 @pytest.mark.parametrize("first", ["eps", INDEX])
