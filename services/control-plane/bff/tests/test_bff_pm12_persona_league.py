@@ -3632,6 +3632,54 @@ def test_close_pause_latest_event_past_collection_needs_agreeing_times(last_even
     _close_assert_uncovered(_close_reordered_pulse(apply, _HEARTBEATS[0]))
 
 
+@pytest.mark.parametrize("dated", [_close_book_dated, _close_valuation_dated], ids=["book", "valuation"])
+def test_close_pause_last_event_alone_does_not_extend_to_the_latest_event(dated):
+    def apply(summary):
+        dated("2026-12-29T05:30:01Z")(summary)
+        del summary["collected_at"]
+        summary["_binding_latest_event_at"] = "2026-12-29T05:30:01Z"
+        assert summary["last_event_at"] == _HEARTBEATS[0]
+
+    _close_assert_uncovered(_close_reordered_pulse(apply, _HEARTBEATS[0]))
+
+
+def test_close_pause_last_event_alone_proves_its_own_book():
+    def apply(summary):
+        del summary["collected_at"]
+
+    total = _close_reordered_pulse(apply, _HEARTBEATS[0])["total_pnl"]
+    assert total == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def _close_heartbeat_only(change=lambda summary: None, **binding):
+    """rt-close-b keeps no collected_at, last_event_at or latest event time, only its heartbeat."""
+    store = _ClosePauseStore()
+    store.runtime_bindings[1].update(binding)
+    summary = store.summaries["rt-close-b"]
+    for key in ("collected_at", "last_event_at", "_binding_latest_event_at"):
+        summary.pop(key, None)
+    assert summary["last_heartbeat_at"] == summary["staleness"]["last_known_at"] == _HEARTBEATS[0]
+    change(summary)
+    return _close_pulse(store)["summary"]
+
+
+@pytest.mark.parametrize("at", ["2026-12-29T05:29:59Z", _HEARTBEATS[0]])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+def test_close_pause_sums_a_book_dated_by_its_bindings_heartbeat(start, at):
+    assert _close_heartbeat_only(**{start: at})["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("change", [
+    _close_book_dated("2026-12-29T05:30:01Z"),
+    _close_valuation_dated("2026-12-29T05:30:01Z"),
+    lambda summary: summary.pop("last_heartbeat_at"),
+    lambda summary: summary.update(last_heartbeat_at="2027-03-01T00:00:00Z"),
+    lambda summary: summary.update(_OTHER_BINDING),
+], ids=["later_book", "later_valuation", "no_heartbeat", "future_heartbeat", "other_binding"])
+def test_close_pause_heartbeat_proves_no_more_than_its_own_time(change):
+    _close_assert_uncovered(_close_heartbeat_only(change))
+
+
 def test_close_pause_sums_a_valuation_delivered_before_an_older_heartbeat():
     store = _ClosePauseStore()
     _close_projected_events(_HEARTBEATS[0], _close_later_valuation("2026-12-29T05:30:01Z"))(store)

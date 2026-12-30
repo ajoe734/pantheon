@@ -2,28 +2,20 @@
   "task_id": "BFF-MGMT-PAPER-PAUSED-BOOK-SOURCE-TIME-20261230",
   "owner": "Claude2",
   "reviewer": "Codex2",
-  "change": "_pulse_paused_book_is_proven requires the book event time and valuation time to be no later than a source event of the binding. _binding_latest_event_at counts past collected_at only when collected_at and last_event_at are both present and equal and it is not past the read clock; the read clock only limits these times. A known valuation of the same runtime, binding lineage and ledger period that names another currency refuses the book, even when a later valuation hides it.",
+  "change": "_pulse_paused_book_is_proven requires the book event time and valuation time to be no later than a source event of the binding. _binding_latest_event_at counts past collected_at only when the raw collected_at and last_event_at are each present and equal and it is not past the read clock; the read clock only limits these times. A known valuation of the same runtime, binding lineage and ledger period that names another currency refuses the book, even when a later valuation hides it. A summary with neither collected_at nor last_event_at may be dated by its last_heartbeat_at when that falls between the binding start and the read clock.",
   "reproduced_before_fix": "New cases on the unchanged product code: 15 failed (book or valuation dated 05:30:01, 05:35:00, 06:13:00 past all source events; missing, unparsable or future latest event time with a late heartbeat), 15 selected tests passed.",
   "verification": [
     {
       "command": "pytest -q tests/test_bff_pm12_persona_league.py (in services/control-plane/bff)",
-      "result": "633 passed, exit 0"
+      "result": "645 passed, exit 0"
     },
     {
       "command": "pytest -q test_runtime_state_trades.py test_bff_pm12_portfolio_book_contract.py and tests/{trading_pulse_snapshot_freshness, trading_pulse_monitoring_session_scope, trading_performance_account_lineage, bff_b3_trading_pulse, cockpit_trading_overview, cockpit_pnl_today_reasons, strategy_metrics_truth}",
       "result": "293 passed, exit 0"
     },
     {
-      "command": "pytest -q tests/test_cockpit_cause_codes.py",
-      "result": "34 passed, exit 0"
-    },
-    {
-      "command": "pytest -q tests/test_control_room_slim_views.py",
-      "result": "20 passed, 1 skipped, exit 0"
-    },
-    {
-      "command": "pytest -q tests/test_management_read_models_router.py",
-      "result": "44 passed, exit 0"
+      "command": "pytest -q tests/test_cockpit_cause_codes.py tests/test_control_room_slim_views.py tests/test_management_read_models_router.py",
+      "result": "98 passed, 1 skipped, exit 0"
     }
   ],
   "not_verified": [
@@ -34,7 +26,8 @@
   "residual": [
     "A late older heartbeat combined with a newer event stamped after the request snapshot makes the latest event time unusable, so that book is not summed until a later read (fails closed).",
     "Ledger cash seen later than a rewound collected_at is still refused, as before.",
-    "A summary whose collected_at and last_event_at agree cannot be told apart from a genuine one if only _binding_latest_event_at is forged later, within the read clock."
+    "A summary whose collected_at and last_event_at agree cannot be told apart from a genuine one if only _binding_latest_event_at is forged later, within the read clock.",
+    "With no binding start recorded, the heartbeat fallback is limited by the read clock only, as _pulse_matching_record does."
   ],
   "new_writers_or_schedules": false,
   "manifest_sync_required": false,
@@ -45,5 +38,12 @@
       "an earlier USD valuation of the same ledger was masked by a later unnamed or TWD one"
     ],
     "reproduced_before_fix": "8 new cases failed and 3 positive controls passed on the previous product code."
+  },
+  "review_round_3": {
+    "findings": [
+      "a missing collected_at fell back to last_event_at, which then agreed with itself and admitted the latest event time",
+      "a summary with no main times and no latest event time lost the proof its binding heartbeat gives"
+    ],
+    "reproduced_before_fix": "6 new cases failed and 10 selected cases passed on the previous product code."
   }
 }
