@@ -1116,3 +1116,25 @@ def test_t86_late_partition_can_interleave_previously_equal_copies(tmp_path, mon
     expected = _all_run_reference(paths, _FLOW_FIELDS, symbols, [day, later])
     assert [o["value"] for o in expected[_FLOW_FIELDS[0]]["10000.TW"]] == [6500000, 6700000, 6500000]
     assert feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day, later]) == expected
+
+
+def test_t86_rechecks_skipped_copy_if_it_changes_during_indexed_seek(tmp_path, monkeypatch):
+    day = "2024-11-11"
+    first = _t86_run(tmp_path, monkeypatch, day, 2)
+    other = first.with_name("run-01.jsonl")
+    other.write_bytes(first.read_bytes())
+    paths, symbols = [first, other], ("10000.TW",)
+    feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day])
+    scan = feed._iter_flow_rows
+    reads = []
+
+    def replace_after_selection(path, codes, offsets=None):
+        reads.append(path)
+        if offsets is not None:
+            other.write_bytes(other.read_bytes().replace(b'"foreign_net_shares":6500000', b'"foreign_net_shares":6800000'))
+        yield from scan(path, codes, offsets)
+
+    monkeypatch.setattr(feed, "_iter_flow_rows", replace_after_selection)
+    result = feed._read_flow_series(paths, _FLOW_FIELDS, symbols, [day])
+    assert reads == [first, first, other]
+    assert result == _all_run_reference(paths, _FLOW_FIELDS, symbols, [day])

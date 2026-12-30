@@ -897,6 +897,8 @@ _ROW_SYMBOL = re.compile(rb'"symbol(?:_canonical)?"\s*:\s*"?\s*([0-9A-Za-z]+)')
 _FlowSignature = tuple[tuple[Path, int, int, int, int, int], ...]
 _FlowLines = dict[Path, tuple[int, ...]]
 _FLOW_INDEX: dict[tuple[Any, ...], _FlowLines] = {}
+_FLOW_INDEX_MAX_FILES_PER_DAY = 128
+_FLOW_INDEX_MAX_LINES_PER_DAY = 3 * MAX_FLOW_SYMBOLS
 
 
 def _flow_signature(paths: Sequence[Path]) -> _FlowSignature:
@@ -1029,8 +1031,8 @@ def _read_flow_series(
     wanted = frozenset(symbols)
     # Canonical codes are digits with at most one letter. Include both cases so the
     # prefilter can compare the regex matches without allocating uppercase copies.
-    codes = frozenset(code for symbol in symbols for code in
-                      (symbol.partition(".")[0].encode(), symbol.partition(".")[0].lower().encode()))
+    bare = {symbol.partition(".")[0].encode() for symbol in symbols}
+    codes = frozenset(bare | {code.lower() for code in bare})
     published = {day: parse_time(default_available_time(day, 0, hour=_COLLECTOR_FLOW_HOUR)) for day in sessions}
     ordered = sorted(paths)
     out: dict[_FlowField, dict[str, list[dict[str, Any]]]] = {field: {} for field in fields}
@@ -1054,7 +1056,17 @@ def _read_flow_series(
         key = (request, signature)
         with _CACHE_LOCK:
             index = _FLOW_INDEX.get(key) if day in published else None
-        versions, outside_window = _flow_versions(runs, fields, wanted, codes, published, index)
+        try:
+            versions, outside_window = _flow_versions(runs, fields, wanted, codes, published, index)
+        except (ValueError, OSError, EOFError):
+            # A replacement during an indexed seek can invalidate a line boundary.
+            # Only retry when source identity actually changed. Never mask corrupt data.
+            if index is None or signature == _flow_signature(runs):
+                raise
+            versions, outside_window = _flow_versions(runs, fields, wanted, codes, published, None)
+        else:
+            if index is not None and signature != _flow_signature(runs):
+                versions, outside_window = _flow_versions(runs, fields, wanted, codes, published, None)
         if any(event != day for _, _, event in versions):
             # A partition can be dated by availability. A revision from another directory
             # could fall between two equal values. Restore the full, stable path order.
@@ -1064,12 +1076,14 @@ def _read_flow_series(
         selected = emit(versions)
         # Reuse across rolling windows only when every relevant observation belongs
         # to this partition. Verify the source identities again after the scan.
-        if index is None and not outside_window and day in published and signature == _flow_signature(runs):
-            if len(runs) <= 128 and sum(map(len, selected.values())) <= MAX_FLOW_SYMBOLS * 3:
-                with _CACHE_LOCK:
-                    while len(_FLOW_INDEX) >= MAX_BARS_PER_SYMBOL:
-                        _FLOW_INDEX.pop(next(iter(_FLOW_INDEX)))
-                    _FLOW_INDEX[key] = selected
+        if (index is None and not outside_window and day in published
+                and len(runs) <= _FLOW_INDEX_MAX_FILES_PER_DAY
+                and sum(map(len, selected.values())) <= _FLOW_INDEX_MAX_LINES_PER_DAY
+                and signature == _flow_signature(runs)):
+            with _CACHE_LOCK:
+                while len(_FLOW_INDEX) >= MAX_BARS_PER_SYMBOL:
+                    _FLOW_INDEX.pop(next(iter(_FLOW_INDEX)))
+                _FLOW_INDEX[key] = selected
     return out
 
 
