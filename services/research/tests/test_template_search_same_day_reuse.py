@@ -435,3 +435,15 @@ def test_timing_probe_reports_the_evaluations_of_each_run(pair):
     del record["templates_attempted"]
     row, = timing_audit(day, {"r": run})["runs"]
     assert row["evaluations"] == 3
+
+
+def test_failed_persona_and_daily_overrun_are_visible_after_retry():
+    run = _completed_run("d", "2026-12-23T10:05:00Z")
+    reason = "template_search_unavailable:persona_startup:gaierror"
+    failed = {**run, "status": "failed", "template_search": {**run["template_search"], "reason": reason}}
+    run["template_search"]["attempts"] = {
+        str(i): {"attempt_day": "2026-12-23", "template_id": str(i), "dataset_id": "market", "family_id": "f"}
+        for i in range(11)}
+    errors = audit(date(2026, 12, 23), {"parent": failed, "child": run}, [])["errors"]
+    assert {"search_unavailable": "d", "reason": reason, "template_id": None} in errors
+    assert {"daily_budget_exceeded": "d", "count": 11} in errors
