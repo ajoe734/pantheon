@@ -2,7 +2,7 @@
   "task_id": "CASE-FILE-SEARCH-TIMEOUT-RETRY-20261230",
   "owner": "Claude",
   "reviewer": "Antigravity2",
-  "base": "dc6b4b8df76a459b46ac9673b668773c9c382c66",
+  "base": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
   "new_persistent_writer": false,
   "new_schedule": false,
   "manifest_sync_required": false,
@@ -84,11 +84,12 @@
       "acceptance/test_memory_knowledge_isolated_e2e.py": 6,
       "acceptance/test_case_file_research_evidence.py": 64,
       "services/persona/test_pool_autonomy_cycle.py": 137,
-      "services/research/tests/test_template_demand_search.py": "148 passed (four batches: 43, 33, 37, 35)"
+      "services/research/tests/test_template_demand_search.py": "210 passed after merging dev 446c4f4028 (batches: 56, 12, 18, 13, 51, 60)"
     },
     "timed_out_not_counted": [
       "test_template_demand_search.py as one 590 s batch (exit 124); rerun in four batches",
-      "a ten-minute multi-file batch containing test_persona_cycle_controller.py (exit 124); the unfinished files were rerun"
+      "a ten-minute multi-file batch containing test_persona_cycle_controller.py (exit 124); the unfinished files were rerun",
+      "after that merge, two template-search batches (43 and 18 tests) exceeded 295 s and 195 s; both were rerun to completion in smaller or longer batches"
     ]
   },
   "research_demand_budget": {
