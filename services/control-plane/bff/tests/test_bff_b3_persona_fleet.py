@@ -4197,6 +4197,55 @@ def test_persona_fleet_and_health_share_one_runtime_decision(
                 assert "rt-old" not in rendered
 
 
+@pytest.mark.parametrize("retired_first", (True, False))
+@pytest.mark.parametrize("with_league", (False, True))
+@pytest.mark.parametrize(
+    ("summary_id", "owned"),
+    (("rt-old", False), ("rt-new", True), ("matrix-summary", True)),
+)
+def test_persona_fleet_and_health_attribute_id_only_persona_summary(
+    summary_id: str,
+    owned: bool,
+    with_league: bool,
+    retired_first: bool,
+) -> None:
+    """``id`` naming a recorded runtime is attributed to that runtime, so the
+    persona tag cannot carry a retired runtime's telemetry onto the live one.
+    A live ``id``, or one naming no runtime, stays valid persona telemetry."""
+    retired = _matrix_runtime_record(
+        "runtime_binding_id", "rb-old", state="retired", day="01", runtime_id="rt-old"
+    )
+    del retired["persona_id"]
+    active = _matrix_runtime_record(
+        "runtime_binding_id", "rb-new", state="active", day="29", runtime_id="rt-new"
+    )
+    summary = {
+        "id": summary_id,
+        "persona_id": "persona-matrix",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-29T10:00:00Z",
+        "pnl": _MATRIX_RETIRED_PNL,
+        "drawdown": _MATRIX_RETIRED_DRAWDOWN,
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        fleet, health = _matrix_entry_points(
+            td,
+            records=[retired, active] if retired_first else [active, retired],
+            summary=summary,
+            league_runtime_id="rt-old" if with_league else None,
+        )
+
+    assert fleet["runtime_id"] == health["runtime_id"] == "rt-new"
+    assert fleet["has_trading_telemetry"] is owned
+    assert health["has_trading_telemetry"] is owned
+    if not owned:
+        assert fleet["status"] == "healthy"
+        assert fleet["health"] != "critical"
+        assert fleet["runtime_binding"]["health"] != "critical"
+
+
 @pytest.mark.parametrize("with_league", (False, True))
 def test_persona_fleet_and_health_return_null_runtime_for_retired_only_binding(
     with_league: bool,

@@ -12172,11 +12172,21 @@ def _persona_fleet_telemetry_pool_ids(summary: Mapping[str, Any]) -> Set[str]:
     )
 
 
-def _persona_fleet_telemetry_runtime_ids(summary: Mapping[str, Any]) -> Set[str]:
-    return _persona_fleet_telemetry_tag_values(
+def _persona_fleet_telemetry_runtime_ids(
+    summary: Mapping[str, Any],
+    known_runtime_ids: Set[str] = frozenset(),
+) -> Set[str]:
+    """Runtime tags; without any, an ``id`` naming a recorded runtime counts."""
+
+    runtime_ids = _persona_fleet_telemetry_tag_values(
         summary,
         ("runtime_id", "runtimeId", "execution_runtime_id", "executionRuntimeId"),
     )
+    if not runtime_ids:
+        own_id = str(summary.get("id") or "").strip()
+        if own_id in known_runtime_ids:
+            return {own_id}
+    return runtime_ids
 
 
 @dataclass(frozen=True)
@@ -12190,6 +12200,7 @@ class _PersonaFleetRuntimeContext:
     unowned_runtimes_by_pool: Mapping[str, List[Dict[str, Any]]]
     pool_claimants: Mapping[str, Set[str]]
     recorded_pool_ids: Set[str]
+    recorded_runtime_ids: Set[str]
     retired_only_runtime_ids: Set[str]
     retired_capital_binding_ids: Set[str]
 
@@ -12258,6 +12269,7 @@ def _persona_fleet_runtime_context(
         recorded_pool_ids={
             pool for pool in (_persona_fleet_runtime_pool_id(rt, cb_pool_by_id) for rt in records) if pool
         },
+        recorded_runtime_ids=active_ids | retired_ids,
         retired_only_runtime_ids=retired_ids - active_ids,
         retired_capital_binding_ids=retired_cbids,
     )
@@ -12381,6 +12393,7 @@ def _resolve_persona_fleet_runtime(
 
 def _persona_fleet_telemetry_index(
     summaries: Sequence[Any],
+    known_runtime_ids: Set[str],
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Group summaries by runtime ID; summaries naming none are kept under ``""``."""
 
@@ -12388,7 +12401,7 @@ def _persona_fleet_telemetry_index(
     for summary in summaries or ():
         if not isinstance(summary, dict):
             continue
-        runtime_ids = _persona_fleet_telemetry_runtime_ids(summary) or {
+        runtime_ids = _persona_fleet_telemetry_runtime_ids(summary, known_runtime_ids) or {
             str(summary.get("id") or "").strip()
             if not _persona_fleet_telemetry_persona_ids(summary)
             else ""
@@ -12401,15 +12414,15 @@ def _persona_fleet_telemetry_index(
 def _persona_fleet_telemetry_is_eligible(
     summary: Mapping[str, Any],
     resolution: _PersonaFleetRuntimeResolution,
-    cb_persona_by_id: Mapping[str, str],
-    cb_pool_by_id: Mapping[str, str],
+    context: _PersonaFleetRuntimeContext,
 ) -> bool:
     """Reject a summary carrying any tag that contradicts the resolution."""
 
     persona_ids = _persona_fleet_telemetry_persona_ids(summary)
     if persona_ids - {resolution.persona_id}:
         return False
-    if _persona_fleet_telemetry_runtime_ids(summary) & resolution.retired_runtime_ids:
+    runtime_ids = _persona_fleet_telemetry_runtime_ids(summary, context.recorded_runtime_ids)
+    if runtime_ids & resolution.retired_runtime_ids:
         return False
     binding_ids = _persona_fleet_telemetry_binding_ids(summary)
     if binding_ids & resolution.retired_binding_ids:
@@ -12419,10 +12432,10 @@ def _persona_fleet_telemetry_is_eligible(
     capital_ids = _persona_fleet_telemetry_capital_binding_ids(summary)
     if capital_ids:
         for capital_id in capital_ids:
-            owner = str(cb_persona_by_id.get(capital_id) or "").strip()
+            owner = str(context.cb_persona_by_id.get(capital_id) or "").strip()
             if owner and owner != resolution.persona_id:
                 return False
-            pool = str(cb_pool_by_id.get(capital_id) or "").strip()
+            pool = str(context.cb_pool_by_id.get(capital_id) or "").strip()
             if pool and resolution.pool_ids and pool not in resolution.pool_ids:
                 return False
         if capital_ids & resolution.retired_capital_binding_ids:
@@ -12477,9 +12490,7 @@ def _attribute_persona_fleet_telemetry(
         eligible = [
             (position, summary)
             for position, summary in enumerate(candidates)
-            if _persona_fleet_telemetry_is_eligible(
-                summary, resolution, context.cb_persona_by_id, context.cb_pool_by_id
-            )
+            if _persona_fleet_telemetry_is_eligible(summary, resolution, context)
         ]
         if not eligible:
             return None
@@ -13800,7 +13811,7 @@ def _persona_fleet_slim_list_payload(
             wait([*prefetch_futures, *directory_future], timeout=2.0)
         raise
     telemetry_cache: Dict[str, Optional[Dict[str, Any]]] = {}
-    telemetry_index: Dict[str, List[Dict[str, Any]]] = {}
+    fleet_telemetry: List[Dict[str, Any]] = []
     telemetry_list_loaded = False
     try:
         fleet_telemetry = list(_fleet_telemetry_summaries() or [])
@@ -13816,7 +13827,6 @@ def _persona_fleet_slim_list_payload(
             )
             if runtime_id:
                 telemetry_cache[runtime_id] = telemetry
-        telemetry_index = _persona_fleet_telemetry_index(fleet_telemetry)
         telemetry_list_loaded = True
     except Exception:
         telemetry_cache = {}
@@ -13913,6 +13923,9 @@ def _persona_fleet_slim_list_payload(
         bindings_by_persona=bindings_by_persona,
         league_by_persona=league_by_persona,
         context_defaults=context_defaults,
+    )
+    telemetry_index = _persona_fleet_telemetry_index(
+        fleet_telemetry, runtime_context.recorded_runtime_ids
     )
 
     def finalize_row(row: Dict[str, Any], persona_id: str, is_retired_persona: bool, persona: Dict[str, Any]) -> None:
@@ -14031,9 +14044,13 @@ def _persona_fleet_slim_list_payload(
                 fetched = telemetry_cache[runtime_id]
                 if isinstance(fetched, dict):
                     fetched_summaries.append(
-                        fetched if _persona_fleet_telemetry_runtime_ids(fetched) else {**fetched, "runtime_id": runtime_id}
+                        fetched
+                        if _persona_fleet_telemetry_runtime_ids(fetched, runtime_context.recorded_runtime_ids)
+                        else {**fetched, "runtime_id": runtime_id}
                     )
-            row_telemetry_index = _persona_fleet_telemetry_index(fetched_summaries)
+            row_telemetry_index = _persona_fleet_telemetry_index(
+                fetched_summaries, runtime_context.recorded_runtime_ids
+            )
         else:
             row_telemetry_index = telemetry_index
         telemetry_summaries = (
@@ -19464,7 +19481,9 @@ def _build_persona_health_items_impl(
         league_by_persona=league_by_persona,
         context_defaults=context_defaults,
     )
-    telemetry_index = _persona_fleet_telemetry_index(all_telemetry)
+    telemetry_index = _persona_fleet_telemetry_index(
+        all_telemetry, runtime_context.recorded_runtime_ids
+    )
     routed_strategy_counts = _routed_strategy_counts_by_persona() if personas_list else {}
     from ..loop_inventory import project_persona_cycle_health
     packet_reader = getattr(read_store, "list_ooda_packets", None)

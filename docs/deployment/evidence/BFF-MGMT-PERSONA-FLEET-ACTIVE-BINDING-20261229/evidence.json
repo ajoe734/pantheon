@@ -10,7 +10,7 @@
   "changes": [
     {
       "path": "services/control-plane/bff/personas/service.py",
-      "summary": "One resolver (_resolve_persona_fleet_runtime) returns the selected binding, valid and retired runtime ID sets, binding IDs, pool and the sanitized league row for both fleet and health. One function (_attribute_persona_fleet_telemetry) decides telemetry ownership. With binding records the runtime ID comes only from the selected non-retired binding, otherwise null. A league row naming a retired runtime loses its ID and metrics. Removed the duplicated per-entry filtering, unused runtime indexes and unused selector helpers."
+      "summary": "One resolver (_resolve_persona_fleet_runtime) returns the selected binding, valid and retired runtime ID sets, binding IDs, pool and the sanitized league row for both fleet and health. One function (_attribute_persona_fleet_telemetry) decides telemetry ownership. With binding records the runtime ID comes only from the selected non-retired binding, otherwise null. A league row naming a retired runtime loses its ID and metrics. Removed the duplicated per-entry filtering, unused runtime indexes and unused selector helpers. A summary with no runtime tag whose id names a recorded runtime is now indexed and filtered as that runtime, so a persona_id tag cannot carry a retired runtime's metrics onto the live binding."
     },
     {
       "path": "scripts/probe_management_cross_page_invariants.py",
@@ -18,7 +18,7 @@
     },
     {
       "path": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
-      "summary": "Added a 160-case matrix (identity field x league row x summary tag x same/different runtime ID x input order) asserting both entry points, plus a retired-only case with and without a league row. Updated assertions that expected a retired runtime ID to null, and two tests that called removed helpers."
+      "summary": "Added a 160-case matrix (identity field x league row x summary tag x same/different runtime ID x input order) asserting both entry points, plus a retired-only case with and without a league row. Updated assertions that expected a retired runtime ID to null, and two tests that called removed helpers. Added id-only persona summary cases (retired id rejected; live id and an id naming no runtime kept; league row and input order varied) asserting both entry points."
     },
     {
       "path": "docs/deployment/evidence/BFF-MGMT-PERSONA-FLEET-ACTIVE-BINDING-20261229/evidence.json",
@@ -31,12 +31,22 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_archived_lifecycle.py services/control-plane/bff/tests/test_persona_health_single_owner.py services/control-plane/bff/tests/test_persona_lifecycle_owner_vocabulary.py scripts/test_probe_management_cross_page_invariants.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py -p no:cacheprovider",
         "exit_code": 0,
-        "result": "329 passed"
+        "result": "341 passed (run as two batches: test_bff_b3_persona_fleet.py 203, remaining six files 138)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k cross_page -p no:cacheprovider",
         "exit_code": 0,
         "result": "9 passed, 518 deselected"
+      },
+      {
+        "command": "pytest test_bff_b3_persona_fleet.py -k id_only_persona_summary against service.py at a6ffe88a0f",
+        "exit_code": 1,
+        "result": "4 failed, 8 passed (expected: reproduces the reviewer finding)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_pathreon_market_persona_fleet_contract.py -p no:cacheprovider",
+        "exit_code": 1,
+        "result": "10 failed, 58 passed, 8 skipped; identical failing set with service.py at origin/dev 6c8ce73c97, at a6ffe88a0f and on this head. Not counted in total_passed."
       },
       {
         "command": "new matrix and retired-only tests replayed against service.py at 8d1732e01d",
@@ -49,7 +59,7 @@
         "result": "no whitespace errors"
       }
     ],
-    "total_passed": 338,
+    "total_passed": 350,
     "total_failed": 0
   },
   "runtime_budget": {
@@ -69,6 +79,11 @@
       "location": "services/control-plane/bff/personas/service.py, _persona_fleet_runtime_binding_id (origin/dev 75bd04a87d: 12112-12131)",
       "summary": "Pre-existing on base: _persona_fleet_runtime_binding_id checks capital binding fields before runtime_id/id, so it can return a capital binding ID for a runtime record identified only by id (observed cb-id instead of new-id). Out of scope for this task; track separately.",
       "status": "Still open, out of scope."
+    },
+    {
+      "location": "services/control-plane/bff/test_pathreon_market_persona_fleet_contract.py",
+      "summary": "Pre-existing on base 6c8ce73c97: 10 tests fail (ranking eligibility and read-count assertions among them). Same failing set before and after this task.",
+      "status": "Open, out of scope; track separately."
     }
   ],
   "behavior_changes": [
