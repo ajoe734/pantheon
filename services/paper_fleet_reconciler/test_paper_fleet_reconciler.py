@@ -44,6 +44,7 @@ def _redis_lease_process(
     reconciler_id: str,
     ttl_seconds: float,
     result_queue,
+    start_barrier=None,
 ) -> None:
     import redis
     from paper_fleet_reconciler import (
@@ -60,6 +61,9 @@ def _redis_lease_process(
         leader_lease_ttl_seconds=ttl_seconds,
         reconciler_id=reconciler_id,
     )
+    if start_barrier is not None:
+        # Spawn and import time differ per process; contend only once all are ready.
+        start_barrier.wait(timeout=60)
     acquired = reconciler.try_acquire_lease()
     result_queue.put(
         {
@@ -4293,14 +4297,18 @@ class TestRedisFencedLeaderLease(_RealRedisDockerTestCase):
     def test_two_real_reconciler_processes_converge_and_stale_token_is_fenced(self):
         context = multiprocessing.get_context("spawn")
         result_queue = context.Queue()
+        start_barrier = context.Barrier(2)
+        # Must outlast process exit and the parent's assertions on a loaded runner.
+        lease_ttl_seconds = 5.0
         contenders = [
             context.Process(
                 target=_redis_lease_process,
                 args=(
                     self.redis_url,
                     f"reconciler-process-{index}",
-                    0.4,
+                    lease_ttl_seconds,
                     result_queue,
+                    start_barrier,
                 ),
             )
             for index in (1, 2)
@@ -4308,7 +4316,7 @@ class TestRedisFencedLeaderLease(_RealRedisDockerTestCase):
         for process in contenders:
             process.start()
         for process in contenders:
-            process.join(timeout=10)
+            process.join(timeout=90)
             self.assertEqual(process.exitcode, 0)
 
         first_round = [result_queue.get(timeout=2) for _ in contenders]
@@ -4318,18 +4326,23 @@ class TestRedisFencedLeaderLease(_RealRedisDockerTestCase):
         self.assertEqual(len(followers), 1)
         first_token = leaders[0]["token"]
 
-        time.sleep(0.45)
+        # Wait out the lease on the Redis clock, which is what decides expiry.
+        while True:
+            seconds, microseconds = self.redis.time()
+            if seconds * 1000 + microseconds // 1000 > leaders[0]["expires_at_ms"]:
+                break
+            time.sleep(0.05)
         successor = context.Process(
             target=_redis_lease_process,
             args=(
                 self.redis_url,
                 "reconciler-process-successor",
-                0.4,
+                lease_ttl_seconds,
                 result_queue,
             ),
         )
         successor.start()
-        successor.join(timeout=10)
+        successor.join(timeout=90)
         self.assertEqual(successor.exitcode, 0)
         successor_result = result_queue.get(timeout=2)
         self.assertTrue(successor_result["acquired"])
@@ -4338,7 +4351,7 @@ class TestRedisFencedLeaderLease(_RealRedisDockerTestCase):
         stale_renewal = self._store().acquire_or_renew(
             leaders[0]["reconciler_id"],
             first_token,
-            0.4,
+            lease_ttl_seconds,
         )
         self.assertFalse(stale_renewal.acquired)
         self.assertEqual(stale_renewal.token, successor_result["token"])
