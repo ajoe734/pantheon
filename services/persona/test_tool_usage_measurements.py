@@ -44,6 +44,8 @@ from services.persona.tool_usage_measurements import (
     MAX_RECEIPT_RECORDS_PER_PERSONA,
     MAX_WORK_SUMMARIES_PER_PERSONA,
     PersistentToolMeasurementOwner,
+    validate_and_normalize_replay_receipt,
+    TOOL_MEASUREMENTS_METADATA_KEY,
     ToolMeasurementError,
     classify_tool_outcome,
     normalize_cost_measurement,
@@ -1535,3 +1537,97 @@ def test_stored_replay_without_a_source_confers_nothing(tmp_path):
         min_real_works=1,
     )["tool_experience"]["replay_distribution"]
     assert (result["verified"], result["pending"]) == (0, 1)
+
+
+def _persist_old_writer_state(store_path: Path, replays: list[dict[str, Any]]) -> None:
+    """Store replays with summaries linked the way the pre-fix writer linked them: work or attempt."""
+    persona_owner = PersistentPersonaOwner.from_json_path(store_path)
+    persona = persona_owner.get("persona-alpha").model_dump(mode="json")
+    state = persona["metadata"][TOOL_MEASUREMENTS_METADATA_KEY]
+    state["replay_receipts"] = replays
+    for work_ref, summary in state["work_summaries"].items():
+        attempts = set(summary["attempt_ids"])
+        linked = [r for r in replays if r["work_ref"] == work_ref or r["original_attempt_id"] in attempts]
+        if linked:
+            summary.update(reproducibility_status="verified", replay_count=len(linked))
+    committed, _ = persona_owner.try_metadata_cas(
+        "persona-alpha",
+        guard=lambda snap: True,
+        metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: state},
+        actor_id="legacy-writer-fixture",
+    )
+    assert committed
+
+
+@pytest.mark.parametrize("source", ["e1", None])
+@pytest.mark.parametrize("evicted", [False, True])
+def test_historical_summaries_are_reconciled_with_retained_evidence(tmp_path, source, evicted):
+    _, _, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    body = _replay_body("rp", event=source)
+    replay = validate_and_normalize_replay_receipt(
+        body, expected_tenant_id="tenant-alpha", expected_persona_id="persona-alpha"
+    )
+    if evicted:
+        # 199 w2 receipts plus a later pending w1 event push e1 past the 200-record cap.
+        for start in range(0, 199, 50):
+            _ingest(store_path, [
+                _actual_receipt(source_event_id=f"x{i}", attempt_id=f"x{i}", work_ref="w2")
+                for i in range(start, min(start + 50, 199))
+            ])
+        later = _actual_receipt(source_event_id="e2", outcome_category="pending")
+    else:
+        later = _actual_receipt(source_event_id="e2", work_ref="w2", outcome_category="timeout")
+    _ingest(store_path, [later])
+    _persist_old_writer_state(store_path, [replay])
+    stored = store_path.read_bytes()
+
+    owner = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+    scope = {"persona_id": "persona-alpha", "tenant_id": "tenant-alpha"}
+    view = owner.get_measurements(**scope)
+    # A retained, explicitly named receipt keeps its replay; nothing else inherits it.
+    expected = 1 if source and not evicted else 0
+    works = view["works"]
+    assert sum(w["replay_count"] for w in works.values()) == expected
+    assert view["aggregates"]["reproducibility_counts"]["verified"] == expected
+    later_work = later["work_ref"]
+    assert (works[later_work]["reproducibility_status"] == "verified") is False
+    assert owner.get_work_summary(**scope, work_ref=later_work)["work"] == works[later_work]
+
+    resent = _ingest(store_path, [later])
+    assert (resent["deduplicated"], resent["affected_works"]) == (1, {later_work: works[later_work]})
+    retry = owner.record_replay_receipt(**scope, replay_receipt=body, actor_id="test")
+    assert (retry["deduplicated"], retry["work_summary"]) == (True, works.get("w1"))
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("original_source_event_id", "e" * 160 + "X"),
+        ("original_source_event_id", False),
+        ("original_source_event_id", []),
+        ("original_source_event_id", ""),
+        ("original_attempt_id", "a" * 160 + "X"),
+        ("original_attempt_id", 7),
+        ("work_ref", "w" * 200 + "X"),
+        ("work_ref", ["w"]),
+        ("replay_receipt_id", "r" * 160 + "X"),
+    ],
+)
+def test_replay_identity_cannot_be_truncated_or_coerced(tmp_path, field, value):
+    receipt = _actual_receipt(source_event_id="e" * 160, attempt_id="a" * 160, work_ref="w" * 200)
+    record, reload, store_path = _attribution_owner(tmp_path, [receipt])
+    body = {
+        **_replay_body("r" * 160, work_ref="w" * 200, event="e" * 160),
+        "original_attempt_id": "a" * 160,
+    }
+    stored = store_path.read_bytes()
+
+    with pytest.raises(ToolMeasurementError) as exc:
+        record({**body, field: value})
+    assert (exc.value.status_code, exc.value.reason) == (422, "invalid_replay_identity")
+    assert store_path.read_bytes() == stored
+
+    # Values at the limit, and a null source, still resolve to the unique receipt.
+    assert record({**body, "original_source_event_id": None})["replay_receipt"]["original_source_event_id"] == "e" * 160
+    assert reload()["aggregates"]["reproducibility_counts"]["verified"] == 1

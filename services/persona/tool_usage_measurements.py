@@ -777,6 +777,20 @@ def validate_and_normalize_receipt(
     return normalized
 
 
+def _replay_identity(raw: Mapping[str, Any], key: str, max_chars: int) -> str | None:
+    """Read a replay identity field, rejecting values that coercion or truncation would alias."""
+    value = raw.get(key)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = _sanitize_text(value, max_chars=len(value))
+        if len(text) <= max_chars:
+            return text
+    raise ToolMeasurementError(
+        "invalid_replay_identity", 422, f"{key} must be a string of at most {max_chars} characters"
+    )
+
+
 def validate_and_normalize_replay_receipt(
     raw: Mapping[str, Any],
     *,
@@ -801,10 +815,13 @@ def validate_and_normalize_replay_receipt(
     if not persona_id or persona_id != str(expected_persona_id or "").strip():
         raise ToolMeasurementError("persona_mismatch", 403, "replay receipt persona_id mismatch")
 
-    replay_receipt_id = _sanitize_text(raw.get("replay_receipt_id") or "", max_chars=160)
-    original_attempt_id = _sanitize_text(raw.get("original_attempt_id") or "", max_chars=160)
-    original_source_event_id = _sanitize_text(raw.get("original_source_event_id") or "", max_chars=160) or None
-    work_ref = _sanitize_text(raw.get("work_ref") or "", max_chars=200)
+    replay_receipt_id = _replay_identity(raw, "replay_receipt_id", 160)
+    original_attempt_id = _replay_identity(raw, "original_attempt_id", 160)
+    original_source_event_id = _replay_identity(raw, "original_source_event_id", 160)
+    # Only an absent or null source means omitted; a blank one is not a request to resolve it.
+    if original_source_event_id == "":
+        raise ToolMeasurementError("invalid_replay_identity", 422, "original_source_event_id must not be blank")
+    work_ref = _replay_identity(raw, "work_ref", 200)
     verifier = _sanitize_text(raw.get("verifier") or "", max_chars=120)
     status_val = _sanitize_text(raw.get("status") or "", max_chars=32).lower()
     if not replay_receipt_id or not original_attempt_id or not work_ref or not verifier:
@@ -1318,14 +1335,21 @@ class PersistentToolMeasurementOwner:
         raw = meta.get(TOOL_MEASUREMENTS_METADATA_KEY)
         if not isinstance(raw, Mapping):
             return _default_measurement_state()
+        receipts = [dict(r) for r in (raw.get("receipts") or []) if isinstance(r, Mapping)]
+        replays = [dict(r) for r in (raw.get("replay_receipts") or []) if isinstance(r, Mapping)]
+        by_work: dict[str, list[dict[str, Any]]] = {}
+        for rec in receipts:
+            by_work.setdefault(str(rec.get("work_ref") or ""), []).append(rec)
         return {
             "schema_version": str(raw.get("schema_version") or TOOL_MEASUREMENTS_SCHEMA_VERSION),
-            "receipts": [dict(r) for r in (raw.get("receipts") or []) if isinstance(r, Mapping)],
-            "replay_receipts": [dict(r) for r in (raw.get("replay_receipts") or []) if isinstance(r, Mapping)],
+            "receipts": receipts,
+            "replay_receipts": replays,
+            # Stored summaries may carry replay links made by older matching rules, so only their
+            # keys (the capped work set) are trusted; content comes from the retained evidence.
             "work_summaries": {
-                str(k): dict(v)
-                for k, v in (raw.get("work_summaries") or {}).items()
-                if isinstance(v, Mapping)
+                str(k): _recompute_work_summary(str(k), by_work[str(k)], replays)
+                for k in (raw.get("work_summaries") or {})
+                if str(k) in by_work
             },
             "updated_at": raw.get("updated_at"),
         }
