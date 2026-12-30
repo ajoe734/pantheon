@@ -2084,3 +2084,86 @@ def test_r55_only_the_claims_own_binding_and_source_witness_it(
     gone = {e["event_id"] for e in lost}
     listed = [e for e in ingest if e["event_id"] not in gone]
     _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest)
+
+
+# R56: an event the stored summary names is required by id, time, kind and binding.
+
+
+def _r56_case(variant):
+    """``(older, listed, full)``: the older writer's events, a list that lost or changed a named one, all."""
+    prefix, (early, three, four, tail), _, carry = _r50_case("same_day", True)
+
+    def plain(event, **changes):
+        event = copy.deepcopy(dict(event, **changes))
+        event["metadata"].pop("account_facts", None)
+        return event
+
+    if variant in ("heartbeat_lost", "heartbeat_retimed", "heartbeat_new_id", "heartbeat_rekinded"):
+        early = dict(early, event_type="heartbeat", metrics={})
+        four = plain(four, event_type="heartbeat", metrics={})
+        older = [*prefix, three, early, four, tail]
+        kept = [*prefix, three, early]
+        if variant == "heartbeat_retimed":
+            kept.append(dict(four, created_at=_r53_at(four, "02:30")))
+        elif variant == "heartbeat_new_id":
+            kept.append(_r53_copy(four))
+        elif variant == "heartbeat_rekinded":
+            kept.append(dict(four, event_type="runtime_state_snapshot"))
+        return older, [*kept, tail, carry], [*older, carry]
+    one = _r53_copy(three, created_at=_r53_at(three, "01:00"))
+    if variant == "last_snapshot_lost":
+        three, four = plain(three), plain(four)
+        older = [*prefix, one, four, three]
+        return older, [*prefix, one, carry], [*older, carry]
+    assert variant == "named_snapshot_then_stated"
+    four = plain(four)
+    stated = _r53_copy(three, created_at=_r53_at(three, "05:15"))
+    older = [*prefix, early, four]
+    return older, [*prefix, early, stated, carry], [*older, stated, carry]
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("variant", [
+    "heartbeat_lost", "heartbeat_retimed", "heartbeat_new_id", "heartbeat_rekinded",
+    "last_snapshot_lost", "named_snapshot_then_stated",
+])
+def test_r56_a_named_event_missing_or_changed_is_not_replaced(
+    postgres, tmp_path, monkeypatch, start, variant,
+):
+    older, listed, full = _r56_case(variant)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, full)
+
+
+@pytest.mark.parametrize("live_between", [False, True])
+@pytest.mark.parametrize("kept", [True, False])
+def test_r56_only_a_plain_heartbeat_still_stored_may_be_unlisted(
+    postgres, tmp_path, monkeypatch, live_between, kept,
+):
+    """The older writer's last heartbeat carried nothing: the list may skip it, the database may not."""
+    prefix, (_, three, _, tail), _, carry = _r50_case("same_day", True)
+    beat = dict(_r53_copy(tail, created_at=_r53_at(tail, "05:30")), event_type="heartbeat", metrics={})
+    beat["metadata"].pop("account_facts", None)
+    older = [*prefix, three, tail, beat]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    listed = [*prefix, three, tail, carry]
+    if live_between:  # this writer replaces both names before an inventory is configured
+        _boot_without_inventory(path, older)
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.project_event(copy.deepcopy(carry))
+        later = dict(beat, event_id="r56-live-beat", created_at=_r53_at(beat, "06:30"))
+        store.project_event(copy.deepcopy(later))
+        store.close()
+        older.append(later)
+    stored = [*older, carry] if kept else [e for e in (*older, carry) if e is not beat]
+    fresh = _fresh(tmp_path, sorted([*older, carry], key=lambda e: e["created_at"]))
+    source = postgres(stored)
+    for _ in range(2):
+        served = _upgrade(path, listed, source, listed, _through([*older, carry]))
+        complete = (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        assert bool(complete) is kept
+        if kept:
+            assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, listed, passes=kept)

@@ -4715,13 +4715,19 @@ def test_round7_finding3_rank1_rank2_cross_permutations_and_missing_facts(
                             verdict="passed", exit_code=0)
 
 
+class _ReaderEvents(list):
+    """What the reader's history returns, with everything the database ``held`` behind it."""
+
+
 def _r8_reader_events(seq):
     """Exact #9448 reader contract: snapshots + policy-bearing events, excluding plain heartbeats."""
-    return [
+    events = _ReaderEvents(
         e for e in seq
         if e.get("event_type") in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
         or "risk_policy_facts" in (e.get("metadata") or {})
-    ]
+    )
+    events.held = list(seq)
+    return events
 
 
 def _r8_catalog(rt, events, *, eff_by_bid=None, pool=POOL, tenant="tenant-dev"):
@@ -4763,8 +4769,17 @@ def _r8_catalog(rt, events, *, eff_by_bid=None, pool=POOL, tenant="tenant-dev"):
 
 def _r8_reader(reader_ev):
     class _Reader:
-        def pool_risk_ladder_events(self, *a, **k):
-            return {"complete": True, "events": reader_ev}
+        def pool_risk_ladder_events(self, *a, order_event_ids=(), **k):
+            result = {"complete": True, "events": reader_ev}
+            if order_event_ids:  # the reader also fetches, by name, events its history leaves out
+                listed = {e["event_id"] for e in reader_ev}
+                result["order_anchors"] = [
+                    {"event_id": e["event_id"], "created_at": e["created_at"], "event_type": e["event_type"],
+                     "binding_id": e.get("binding_id"), "omissible": True}
+                    for e in getattr(reader_ev, "held", ())
+                    if e["event_id"] in order_event_ids and e["event_id"] not in listed
+                ]
+            return result
 
     return _Reader()
 
@@ -6572,7 +6587,8 @@ def _r12_upgrade_twice(tmp_path, seq, rt):
     reader_ev = _r8_reader_events(seq)
     # Like that reader, state the order ingest accepted each event: the order the older writer saw.
     arrival = {e["event_id"]: n for n, e in enumerate(seq, 1)}
-    reader_ev = [dict(e, ingested_seq=arrival[e["event_id"]]) for e in reader_ev]
+    reader_ev = _ReaderEvents(dict(e, ingested_seq=arrival[e["event_id"]]) for e in reader_ev)
+    reader_ev.held = list(seq)
     path = tmp_path / "legacy.json"
     _write_real_b9495a9d_summary(path, seq)
     served = []
@@ -8823,7 +8839,8 @@ class _CoveredInventory(dict):
 
 def _r34_upgrade(tmp_path, seq, rt, first):
     """Real b9495a9d persistence, an optional unproven startup, then two with account coverage."""
-    events = [e for e in seq if e in _r8_reader_events(seq) or "account_facts" in (e.get("metadata") or {})]
+    events = _ReaderEvents(e for e in seq if e in _r8_reader_events(seq) or "account_facts" in (e.get("metadata") or {}))
+    events.held = list(seq)
     path = tmp_path / "legacy.json"
     _write_real_b9495a9d_summary(path, seq)
 

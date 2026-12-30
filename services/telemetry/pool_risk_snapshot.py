@@ -1171,6 +1171,8 @@ HEARTBEAT_SEEN_KEY = "_pool_risk_heartbeat_seen"  # last heartbeat this writer f
 LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only over an older writer's policy
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
 LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
+NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding] it held by name
+_MAX_NAMED_EVENT_ID_BYTES = 128
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
 _PRECLOSE_REFUSAL = "_preclose_refusal"  # row refused for a pre-close read; judged again on every pass
@@ -1689,11 +1691,68 @@ def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str
     entry = store.get(pool_str) if isinstance(store, Mapping) else None
     claim = entry.get(_LEGACY_POLICY_CLAIM) if isinstance(entry, Mapping) else None
     claim = claim if isinstance(claim, Mapping) else {}
-    ids = (_older_writer_arrival_id(stored), claim.get("last_arrival_id"))
+    ids = (_older_writer_arrival_id(stored), claim.get("last_arrival_id"),
+           *(named[0] for named in _required_events(stored)))
     instants = (stored.get(LAST_ARRIVAL_KEY) or stored.get("last_event_at"), _older_writer_latest(stored),
                 stored.get(LAST_SEEN_KEY), claim.get("last_arrival"), claim.get("latest_read"))
     return (sorted({v for v in ids if isinstance(v, str) and v}),
             sorted({v for v in instants if isinstance(v, str) and _parse(v) is not None}))
+
+
+def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
+    """The events a stored summary names: its last one and its last heartbeat.
+
+    An id or time too long to keep stays ``None``, which nothing can match.
+    """
+    named = []
+    for id_key, at_key, kind in (
+            ("last_event_id", "last_event_at", summary.get("last_event_type")),
+            ("last_heartbeat_event_id", "last_heartbeat_at", "heartbeat")):
+        if summary.get(id_key):
+            named.append([_bounded_ladder_text(summary[id_key], _MAX_NAMED_EVENT_ID_BYTES),
+                          _bounded_ladder_text(summary.get(at_key), _MAX_POLICY_OBSERVED_AT_BYTES),
+                          _bounded_ladder_text(kind, _MAX_LADDER_BINDING_ID_BYTES),
+                          _bounded_ladder_text(_current_runtime_binding_id(summary), _MAX_LADDER_BINDING_ID_BYTES)])
+    return named
+
+
+def _required_events(stored: Mapping[str, Any]) -> list[Sequence[Any]]:
+    """Every event the history must hold: those named now and those the older writer named."""
+    return [*(stored.get(NAMED_EVENTS_KEY) or []), *_summary_named_events(stored)]
+
+
+def _named_event_unproven(
+    stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]], order_anchors: Sequence[Mapping[str, Any]],
+) -> bool:
+    """True when a named event is gone, or is no longer of that time, kind and binding.
+
+    Another read of equal value does not stand in for it. One the list leaves out must be
+    fetched by name and shown to be a read the history never holds, such as a plain heartbeat.
+    """
+    found: dict[Any, tuple[Any, Any, Any]] = {}
+    for anchor in order_anchors:
+        if anchor.get("omissible"):
+            found[anchor.get("event_id")] = (
+                anchor.get("created_at"), anchor.get("event_type"), anchor.get("binding_id"))
+    for ev in events:
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        found[ev.get("event_id")] = (ev.get("created_at"), ev.get("event_type"), _event_binding_id(ev, meta))
+    required = list(_required_events(stored))
+    pool_str = str(stored.get("capital_pool_id") or "").strip()
+    evidence = stored.get(LADDER_EVIDENCE_KEY)
+    entry = evidence.get(pool_str) if isinstance(evidence, Mapping) else None
+    claim = entry.get(_LEGACY_POLICY_CLAIM) if isinstance(entry, Mapping) else None
+    if isinstance(claim, Mapping) and claim.get("last_arrival_id"):
+        required.append([claim["last_arrival_id"], claim.get("last_arrival"), None, claim.get("binding_id")])
+    for event_id, at, kind, binding in required:
+        if event_id not in found:
+            return True
+        seen_at, seen_kind, seen_binding = found[event_id]
+        if _parse(at) is None or _parse(seen_at) != _parse(at):
+            return True
+        if (kind and seen_kind != kind) or (binding and seen_binding != binding):
+            return True
+    return False
 
 
 def _writes_policy(ev: Mapping[str, Any]) -> bool:
@@ -4012,6 +4071,8 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
     gap = bool(current.get("last_heartbeat_at")) and seen != beat
     if seen is None:
         current[HEARTBEAT_SEEN_KEY] = beat
+        if named := _summary_named_events(current):  # before this writer's events replace the names
+            current[NAMED_EVENTS_KEY] = named
         if POLICY_KEY in current and not current.get(POLICY_OBSERVED_AT_KEY):
             # The older writer's last arrival, before this one replaces it.
             arrival = _bounded_ladder_text(current.get("last_event_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
@@ -4479,6 +4540,8 @@ def stored_policy_contradicted(
         return (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"),
                 _finite(gross), _finite(limit), _finite(warn))
 
+    if _named_event_unproven(stored, events, order_anchors):
+        return True
     if stored_evidence_unlisted(stored, events, order_anchors) or _stamped_reads_unlisted(stored, events, fact):
         return True
     pool_str = str(stored.get("capital_pool_id") or "").strip()
@@ -8425,6 +8488,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         LAST_ARRIVAL_KEY,
         LAST_SEEN_KEY,
         LAST_ARRIVAL_ID_KEY,
+        NAMED_EVENTS_KEY,
     )
     rows = served_rows(summary)
     if rows is None:

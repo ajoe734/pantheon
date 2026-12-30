@@ -5289,11 +5289,16 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 self.assertEqual((report["verdict"], code), (expected_verdict, expected_code))
 
         def _filter_9448(seq):
-            return [
+            events = [
                 e for e in seq
                 if e.get("event_type") in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
                 or "risk_policy_facts" in (e.get("metadata") or {})
             ]
+            from services.telemetry import test_pool_risk_snapshot as tprs
+
+            events = tprs._ReaderEvents(events)
+            events.held = list(seq)
+            return events
 
         def _inv_file(tmp_dir, rt, pool_id, by_id, reader_ev):
             p = Path(tmp_dir) / "inv.json"
@@ -5319,7 +5324,9 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
             def _mk_reader():
                 def r(binding_id, tenant_id=None, limit=50):
                     return []
-                r.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": reader_ev}  # type: ignore[attr-defined]
+                from services.telemetry import test_pool_risk_snapshot as tprs
+
+                r.pool_risk_ladder_events = tprs._r8_reader(reader_ev).pool_risk_ladder_events  # type: ignore[attr-defined]
                 return r
 
             svc1 = self._run_startup(
@@ -5574,7 +5581,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
         days = tprs._trading_days_from(date(2026, 12, 8), 20)
 
         def _filter_9448(seq):
-            return sorted(
+            events = sorted(
                 [
                     e for e in seq
                     if e.get("event_type") in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
@@ -5582,6 +5589,11 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 ],
                 key=lambda e: e.get("created_at") or "",
             )
+            from services.telemetry import test_pool_risk_snapshot as tprs
+
+            events = tprs._ReaderEvents(events)
+            events.held = list(seq)
+            return events
 
         def _inv_file(tmp_dir, rt, pool_id, by_id, reader_ev):
             p = Path(tmp_dir) / "inv.json"
@@ -5607,7 +5619,9 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
             def _mk_reader():
                 def r(binding_id, tenant_id=None, limit=50):
                     return []
-                r.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": reader_ev}  # type: ignore[attr-defined]
+                from services.telemetry import test_pool_risk_snapshot as tprs
+
+                r.pool_risk_ladder_events = tprs._r8_reader(reader_ev).pool_risk_ladder_events  # type: ignore[attr-defined]
                 return r
 
             svc1 = self._run_startup(
@@ -5856,7 +5870,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
         days = tprs._trading_days_from(date(2026, 12, 8), 20)
 
         def _filter_9448(seq):
-            return sorted(
+            events = sorted(
                 [
                     e for e in seq
                     if e.get("event_type") in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
@@ -5864,6 +5878,11 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 ],
                 key=lambda e: e.get("created_at") or "",
             )
+            from services.telemetry import test_pool_risk_snapshot as tprs
+
+            events = tprs._ReaderEvents(events)
+            events.held = list(seq)
+            return events
 
         def _inv_file(tmp_dir, rt, pool_id, by_id, reader_ev):
             p = Path(tmp_dir) / "inv.json"
@@ -5889,7 +5908,9 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
             def _mk_reader():
                 def r(binding_id, tenant_id=None, limit=50):
                     return []
-                r.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": reader_ev}  # type: ignore[attr-defined]
+                from services.telemetry import test_pool_risk_snapshot as tprs
+
+                r.pool_risk_ladder_events = tprs._r8_reader(reader_ev).pool_risk_ladder_events  # type: ignore[attr-defined]
                 return r
 
             svc1 = self._run_startup(
@@ -6115,7 +6136,7 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
         days = tprs._trading_days_from(date(2026, 12, 8), 20)
 
         def _filter_9448(seq):
-            return sorted(
+            events = sorted(
                 [
                     e for e in seq
                     if e.get("event_type") in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
@@ -6123,6 +6144,11 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 ],
                 key=lambda e: e.get("created_at") or "",
             )
+            from services.telemetry import test_pool_risk_snapshot as tprs
+
+            events = tprs._ReaderEvents(events)
+            events.held = list(seq)
+            return events
 
         def _inv_file(tmp_dir, rt, pool_id, by_id, reader_ev):
             p = Path(tmp_dir) / "inv.json"
@@ -6148,7 +6174,9 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
             def _mk_reader():
                 def r(binding_id, tenant_id=None, limit=50):
                     return []
-                r.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": reader_ev}  # type: ignore[attr-defined]
+                from services.telemetry import test_pool_risk_snapshot as tprs
+
+                r.pool_risk_ladder_events = tprs._r8_reader(reader_ev).pool_risk_ladder_events  # type: ignore[attr-defined]
                 return r
 
             svc1 = self._run_startup(

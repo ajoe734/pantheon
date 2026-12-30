@@ -1,19 +1,28 @@
 {
- "r55": {
-  "scope": "Codex2 reopen of #9452 @da3bf5e49e: another binding's read, another source kind's read, or a read behind a book-less rollover witnessed a claim whose own read was omitted, giving history_complete=true and a passing 0.05 limit.",
+ "r56": {
+  "scope": "Codex2 review of #9452 @1a4fe8e51f: an event the older writer named (last event, last heartbeat) was missing or changed in the database, an equal-value read stood in for it, and the history was reported complete.",
   "fixes": [
-   "A witness must be a read of the claim's binding and, where the claim states one, of its _basis (runtime_state_snapshot or last_valuation_event), on the stamped, ingest-order, fallback, late-delivery and stamped-row paths.",
-   "The stored policy and its history belong to the current binding (both are dropped at a rollover); the preserved older-writer claim now keeps its binding_id and _basis.",
-   "A rollover proved by lineage in the witness filter needs a published book (integer ledger_revision), as live projection does.",
-   "Verified replay stores an unresolved read under that read's own _basis instead of always last_valuation_event."
+   "Before a rebuild every named event (current summary, names kept from the older writer, and the kept claim's last arrival) must be found by id with the same time, kind and binding; otherwise the reads are refused and retried at a later start.",
+   "A named event the list leaves out passes only when the reader fetched it by name and it is one its history selection never holds (e.g. a plain heartbeat with no policy or account facts).",
+   "The older writer's two names are kept once, at this writer's first contact, so later live events cannot erase what has to be checked."
   ],
-  "persisted_state": "No new writer, table or schedule. The one preserved claim per pool projection gains binding_id and _basis, each at most 64 bytes (under 200 bytes of JSON in total), written once, never grown, removed with the projection's ladder evidence.",
+  "persisted_state": "No new writer, table or schedule. One field per paper summary, _pool_risk_older_writer_named_events.",
   "verification": [
-   "pytest -k r55 test_pool_risk_ladder_event_reader.py before the fix: 8 failed (rebound claim, both source kinds, book-less rollover; two starts each); 2 passed",
-   "pytest -n 8 test_pool_risk_snapshot.py test_pool_risk_ladder_event_reader.py: 1410 passed, 4 skipped, exit 0, 363 s",
+   "pytest -k r56 test_pool_risk_ladder_event_reader.py before the fix: 14 failed, 2 passed",
+   "pytest test_pool_risk_ladder_event_reader.py: 447 passed, exit 0",
+   "pytest -n 8 test_pool_risk_snapshot.py: 979 passed, 4 skipped, exit 0",
    "pytest -n 6 services/telemetry --ignore=<the two pool-risk files>: 826 passed, 3 skipped, 320 subtests passed, exit 0",
    "pytest test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py: 53 passed, exit 0"
   ],
+  "test_double_change": "The offline ladder readers in test_pool_risk_snapshot.py and test_main_routes.py now answer the by-name lookup from the events behind their filtered history, as the PostgreSQL reader does.",
+  "residuals": [
+   "A named event that retention later removes, or an id over 128 bytes, keeps the history unproven."
+  ],
+  "manifest_sync_required": true
+ },
+ "r55": {
+  "note": "r55 is verbatim under r55 in this blob (git cat-file -p <blob>).",
+  "blob": "e8190a06ca03a7a50bd09ac5801ead131fa66120",
   "manifest_sync_required": true
  },
  "r54": {
@@ -306,6 +315,22 @@
     "bound_proof": {
      "file": "services/telemetry/pool_risk_snapshot.py",
      "contains": "def _bounded_claim("
+    }
+   },
+   {
+    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing projection and startup backfill writes)",
+    "kind": "json_summary_field",
+    "register_class": "RC2",
+    "name": "PoolRiskSnapshot older writer's named events",
+    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_older_writer_named_events",
+    "cadence": "Written once per paper summary, at this writer's first contact with a summary the older writer left.",
+    "size": "at most two [id<=128, time<=40, kind<=64, binding<=64] entries, under 640 B compact per summary; three pools under 1920 B",
+    "growth_per_day": "0 B",
+    "cap": "two entries per summary; over-long values stored as null",
+    "cleanup": "leaves with the summary on retirement; stripped from served_view()",
+    "bound_proof": {
+     "file": "services/telemetry/pool_risk_snapshot.py",
+     "contains": "_MAX_NAMED_EVENT_ID_BYTES = 128"
     }
    }
   ],

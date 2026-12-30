@@ -2938,8 +2938,11 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.LAST_ARRIVAL_KEY,
             _pool_risk_snapshot.LAST_SEEN_KEY,
             _pool_risk_snapshot.LAST_ARRIVAL_ID_KEY,
+            _pool_risk_snapshot.NAMED_EVENTS_KEY,
             "last_heartbeat_at",
             "last_heartbeat_event_id",
+            "last_event_id",
+            "last_event_at",
         )
         return {k: summary.get(k) for k in keys if k in summary}
 

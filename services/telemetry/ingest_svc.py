@@ -1340,7 +1340,8 @@ def build_postgres_event_reader(
                         if (not isinstance(event, dict) or event.get("event_id") != row["event_id"]
                                 or event.get("event_type") != row["event_type"]):
                             return {"complete": False, "reason": "ladder_event_conflict"}
-                        if _ladder_binding(event, identity, binding_ids) is None:
+                        bid = _ladder_binding(event, identity, binding_ids)
+                        if bid is None:
                             return {"complete": False, "reason": "ladder_identity_conflict"}
                         try:
                             created = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
@@ -1348,8 +1349,15 @@ def build_postgres_event_reader(
                             created = None
                         if (created != row["created_at"] or not isinstance(row["ingested_seq"], int)):
                             return {"complete": False, "reason": "ladder_order_conflict"}
+                        meta = event.get("metadata") or {}
+                        # Whether the history selection below never holds this event.
+                        omissible = not (
+                            row["event_type"] in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
+                            or "risk_policy_facts" in meta
+                            or (row["event_type"] == "heartbeat" and "account_facts" in meta))
                         anchors.append({"event_id": row["event_id"], "created_at": event["created_at"],
-                                        "ingested_seq": row["ingested_seq"]})
+                                        "ingested_seq": row["ingested_seq"], "event_type": row["event_type"],
+                                        "binding_id": bid, "omissible": omissible})
                 cursor = await conn.cursor(sql, binding_ids, identity["tenant_id"], timeout=5.0)
                 while True:
                     page = await cursor.fetch(100, timeout=5.0)
