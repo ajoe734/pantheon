@@ -5941,6 +5941,7 @@ class ManagementService:
         completed_contributors: Optional[Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = None,
         contributors: Optional[Sequence[str]] = None,
         compact: bool = False,
+        meeting_action_detail: bool = False,
     ) -> Dict[str, Any]:
         """Compose the human inbox from its contributors, read concurrently.
 
@@ -5964,6 +5965,7 @@ class ManagementService:
             identity=identity,
             contributors=target_contributors,
             only_human_needed=True,
+            meeting_action_detail=meeting_action_detail,
         )
         if not readers:
             return self.compose_human_inbox(
@@ -6074,10 +6076,11 @@ class ManagementService:
 
         completed_snapshot = dict(completed)
         if (failures.get("meetings", {}).get("reason") == "read_timeout"
-                and not hasattr(store, "list_meetings")):
+                and (meeting_action_detail or not hasattr(store, "list_meetings"))):
             from services.control_plane.bff.meetings.client import cached_human_inbox_meeting_items
             cached_items, cached_surface = cached_human_inbox_meeting_items(
                 snap, identity=identity, reason=failures["meetings"]["reason"],
+                research_only=meeting_action_detail,
             )
             if cached_surface.get("staleness", {}).get("served_from") == "cache":
                 completed_snapshot["meetings"] = cached_items, cached_surface
@@ -6119,6 +6122,7 @@ class ManagementService:
         identity: Optional[Any] = None,
         contributors: Optional[Sequence[str]] = None,
         only_human_needed: bool = True,
+        meeting_action_detail: bool = False,
     ) -> Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]]:
         """One reader per contributor; each returns (records, surface) or raises."""
         readers: Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = {}
@@ -6186,7 +6190,9 @@ class ManagementService:
 
         def _meetings() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
             from services.control_plane.bff.meetings.client import read_human_inbox_meeting_items
-            return read_human_inbox_meeting_items(snap, store=store, identity=identity)
+            return read_human_inbox_meeting_items(
+                snap, store=store, identity=identity, research_only=meeting_action_detail,
+            )
 
         if store is not None:
             if allowed is None or "approval_queue" in allowed:
@@ -6200,7 +6206,9 @@ class ManagementService:
         if allowed is None or "meetings" in allowed:
             from services.consultation.client import ConsultationServiceClient
             from services.control_plane.bff.research.client import resolve_orchestrator_base_url
-            if (store is not None and hasattr(store, "list_meetings")) or ConsultationServiceClient.configured() or resolve_orchestrator_base_url():
+            # An unconfigured Research owner must report an incomplete action read.
+            if (meeting_action_detail or hasattr(store, "list_meetings")
+                    or ConsultationServiceClient.configured() or resolve_orchestrator_base_url()):
                 readers["meetings"] = _meetings
         return readers
 
@@ -6310,6 +6318,7 @@ class ManagementService:
     ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
         target_contributors = _human_inbox_contributors_for_item_id(item_id)
         target_source_type = _human_inbox_source_type_for_item_id(item_id)
+        meeting_action_detail = target_source_type == "meeting" and item_id.strip().lower().startswith("meeting_action:")
         inbox_kwargs: Dict[str, Any] = {
             "page_size": 2000,
             "identity": identity,
@@ -6321,10 +6330,11 @@ class ManagementService:
                 params = inspect.signature(self.get_human_inbox).parameters
             except (TypeError, ValueError):
                 params = {}
-            if "contributors" in params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
+            accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "contributors" in params or accepts_kwargs:
                 inbox_kwargs["contributors"] = target_contributors
+            if meeting_action_detail and ("meeting_action_detail" in params or accepts_kwargs):
+                inbox_kwargs["meeting_action_detail"] = True
         res = self.get_human_inbox(**inbox_kwargs)
         items = res.get("data", {}).get("items", [])
         raw_failures = list(res.get("meta", {}).get("degradation", {}).get("contributors", []) or [])
@@ -6337,9 +6347,8 @@ class ManagementService:
                 if isinstance(sub_surfaces, dict):
                     consult_surf = sub_surfaces.get("consultation") if isinstance(sub_surfaces.get("consultation"), dict) else {}
                     research_surf = sub_surfaces.get("research") if isinstance(sub_surfaces.get("research"), dict) else {}
-                    clean_id = str(item_id or "").strip().lower()
                     if (
-                        not clean_id.startswith("meeting_action:")
+                        not meeting_action_detail
                         and consult_surf.get("status") == "ok"
                         and research_surf.get("reason") == "research_owner_unconfigured"
                     ):
