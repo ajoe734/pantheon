@@ -26,6 +26,7 @@ import json
 import os
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import parse_qs, urlsplit
 import urllib.request as urllib_request
 import uuid
 
@@ -34,6 +35,7 @@ from fastapi import Body, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from services.control_plane.bff.auth import policy as auth_policy
 from services.control_plane.bff.models import ErrorCode, OperatorIdentity
 from services.control_plane.bff.ports import create_in_memory_read_surface_ports
 from services.control_plane.bff.strategies.router import create_strategies_router
@@ -338,6 +340,10 @@ class _ListDetailFacadeTestStore:
     def get_ranking(self, ranking_id: Optional[str]) -> Optional[dict[str, Any]]:
         return {"id": "rk-snap-001", "ranking_snapshot_id": "rk-snap-001", "snapshot_id": "rk-snap-001", "quarter": "2026Q2", "status": "admitted", "rankings": []}
 
+    def get_latest_ranking_snapshot(self, *, surface: str = "quarterly") -> Optional[dict[str, Any]]:
+        # Keep strategy reads on this fixture instead of the default Postgres reader.
+        return self.get_quarterly_ranking_snapshot(None) if surface == "quarterly" else None
+
     def get_quarterly_ranking_snapshot(self, snapshot_id: Optional[str]) -> Optional[dict[str, Any]]:
         return self.get_ranking_snapshot(snapshot_id)
 
@@ -448,8 +454,6 @@ def _mock_coordinate_persona_create(record: Any, payload: dict, owner: str) -> t
         record.state = "completed"
     if hasattr(record, "current_step"):
         record.current_step = "ready"
-    if hasattr(record, "references"):
-        record.references = []
     return record, persona, meta, None
 
 
@@ -630,9 +634,9 @@ def _create_app() -> FastAPI:
     )
     persona_rtr = create_personas_router(
         service=persona_svc,
-        extract_identity_fn=_test_extract_identity,
-        require_read_role_fn=_test_require_read_role,
-        require_operator_role_fn=_test_require_operator_role,
+        extract_identity_fn=auth_policy.extract_identity,
+        require_read_role_fn=auth_policy.require_read_role,
+        require_operator_role_fn=auth_policy.require_operator_role,
         bff_error_fn=_test_bff_error,
     )
     app.include_router(persona_rtr)
@@ -719,14 +723,47 @@ def _fresh_client(td: str) -> TestClient:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _seed_persona(client: TestClient, name: str = "Momentum Persona") -> str:
+def _persona_jwt(monkeypatch, *, tenant: str = "tenant-alpha", role: str = "operator") -> str:
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    secret = "memory-auth-test-secret-0123456789abcdef"
+    for name in ("PANTHEON_RUNTIME_JWT_SECRET", "PANTHEON_BFF_JWT_SECRET"):
+        monkeypatch.setenv(name, secret)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    return encode_jwt_hs256(
+        {"sub": "op-mem", "operator_id": "op-mem", "roles": [role], "tenant_id": tenant, "exp": 4102444800},
+        secret=secret,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _local_persona_owners(monkeypatch):
+    _clear_owner_urls(monkeypatch)
+
+
+def _clear_owner_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The detail projections must see only owners configured by this test.
+    for owner in ("CAPITAL", "CONSULTATION", "MEMORY", "PERSONA", "RESEARCH", "REGISTRY"):
+        for suffix in ("API_URL", "SERVICE_URL"):
+            monkeypatch.delenv(f"PANTHEON_{owner}_{suffix}", raising=False)
+    for name in ("MEMORY_URL", "PANTHEON_RESEARCH_ORCHESTRATOR_API_URL",
+                 "RESEARCH_ORCHESTRATOR_URL", "RESEARCH_ORCHESTRATOR_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def persona_headers(monkeypatch):
+    return {"Authorization": f"Bearer {_persona_jwt(monkeypatch)}"}
+
+
+def _seed_persona(client: TestClient, headers: dict[str, str], name: str = "Momentum Persona") -> str:
     """Create a persona via BFF and return its id."""
     import uuid
     key = f"b2-persona-{uuid.uuid4().hex[:8]}"
     resp = client.post(
         "/bff/personas",
         json={"name": name},
-        headers={**OPERATOR_HEADERS, "Idempotency-Key": key},
+        headers={**headers, "Idempotency-Key": key},
     )
     assert resp.status_code == 201, resp.text
     return resp.json()["data"]["id"]
@@ -919,12 +956,12 @@ def test_bff_strategy_specs_unauthorized() -> None:
 # 4. GET /bff/personas
 # ---------------------------------------------------------------------------
 
-def test_bff_personas_list_returns_envelope() -> None:
+def test_bff_personas_list_returns_envelope(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            resp = client.get("/bff/personas", headers=OPERATOR_HEADERS)
+            resp = client.get("/bff/personas", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert "data" in body
@@ -934,19 +971,19 @@ def test_bff_personas_list_returns_envelope() -> None:
             facade_state.read_store = original
 
 
-def test_bff_personas_list_dto_shape() -> None:
+def test_bff_personas_list_dto_shape(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            _seed_persona(client)
-            resp = client.get("/bff/personas", headers=OPERATOR_HEADERS)
+            pid = _seed_persona(client, persona_headers)
+            resp = client.get("/bff/personas", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             items = resp.json()["data"]
             assert len(items) >= 1
             item = items[0]
-            assert "id" in item
-            assert "name" in item
+            assert item["id"] == pid
+            assert item["name"] == "Momentum Persona"
             assert "state" in item
             assert "archetype" in item
         finally:
@@ -968,31 +1005,34 @@ def test_bff_personas_list_unauthorized() -> None:
 # 5. GET /bff/personas/{id}
 # ---------------------------------------------------------------------------
 
-def test_bff_persona_detail_found() -> None:
+def test_bff_persona_detail_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Detail Persona")
-            resp = client.get(f"/bff/personas/{pid}", headers=OPERATOR_HEADERS)
+            pid = _seed_persona(client, persona_headers, "Detail Persona")
+            resp = client.get(f"/bff/personas/{pid}", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert "data" in body and "meta" in body
             data = body["data"]
             assert data["id"] == pid
-            assert "name" in data
+            assert data["name"] == "Detail Persona"
+            # A provisioning reference alone is not a running paper binding.
+            assert data["paperRuntime"] is None
+            assert data["paperRuntimeUnavailableReason"] == "no_paper_binding"
             assert "state" in data
             assert "archetype" in data
         finally:
             facade_state.read_store = original
 
 
-def test_bff_persona_detail_not_found() -> None:
+def test_bff_persona_detail_not_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            resp = client.get("/bff/personas/nonexistent-persona-b2", headers=OPERATOR_HEADERS)
+            resp = client.get("/bff/personas/nonexistent-persona-b2", headers=persona_headers)
             assert resp.status_code == 404, resp.text
             detail = resp.json()
             assert detail["error"]["code"] == "RESOURCE_NOT_FOUND"
@@ -1015,27 +1055,28 @@ def test_bff_persona_detail_unauthorized() -> None:
 # 6. GET /bff/personas/{id}/route-policy
 # ---------------------------------------------------------------------------
 
-def test_bff_persona_route_policy_found() -> None:
+def test_bff_persona_route_policy_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Route Policy Persona")
-            resp = client.get(f"/bff/personas/{pid}/route-policy", headers=OPERATOR_HEADERS)
+            pid = _seed_persona(client, persona_headers, "Route Policy Persona")
+            resp = client.get(f"/bff/personas/{pid}/route-policy", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert "data" in body and "meta" in body
             assert body["data"]["personaId"] == pid
+            assert body["data"]["route"] == "default"
         finally:
             facade_state.read_store = original
 
 
-def test_bff_persona_route_policy_not_found() -> None:
+def test_bff_persona_route_policy_not_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            resp = client.get("/bff/personas/ghost-persona/route-policy", headers=OPERATOR_HEADERS)
+            resp = client.get("/bff/personas/ghost-persona/route-policy", headers=persona_headers)
             assert resp.status_code == 404, resp.text
         finally:
             facade_state.read_store = original
@@ -1056,27 +1097,28 @@ def test_bff_persona_route_policy_unauthorized() -> None:
 # 7. GET /bff/personas/{id}/evaluations
 # ---------------------------------------------------------------------------
 
-def test_bff_persona_evaluations_found() -> None:
+def test_bff_persona_evaluations_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Eval Persona")
-            resp = client.get(f"/bff/personas/{pid}/evaluations", headers=OPERATOR_HEADERS)
+            pid = _seed_persona(client, persona_headers, "Eval Persona")
+            resp = client.get(f"/bff/personas/{pid}/evaluations", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert "data" in body and "meta" in body
-            assert isinstance(body["data"], list)
+            assert body["data"] == [{"session_id": f"session-{pid}", "persona_id": pid}]
+            assert body["page_info"]["total"] == 1
         finally:
             facade_state.read_store = original
 
 
-def test_bff_persona_evaluations_not_found() -> None:
+def test_bff_persona_evaluations_not_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            resp = client.get("/bff/personas/ghost-persona/evaluations", headers=OPERATOR_HEADERS)
+            resp = client.get("/bff/personas/ghost-persona/evaluations", headers=persona_headers)
             assert resp.status_code == 404, resp.text
         finally:
             facade_state.read_store = original
@@ -1097,36 +1139,23 @@ def test_bff_persona_evaluations_unauthorized() -> None:
 # 8. GET /bff/personas/{id}/memory
 # ---------------------------------------------------------------------------
 
-def test_bff_persona_memory_found() -> None:
+def test_bff_persona_memory_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Memory Persona")
-            resp = client.get(f"/bff/personas/{pid}/memory", headers=OPERATOR_HEADERS)
+            pid = _seed_persona(client, persona_headers, "Memory Persona")
+            resp = client.get(f"/bff/personas/{pid}/memory", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             # memory endpoint returns a list of memory items under data
             assert "data" in body and "meta" in body and "page_info" in body
-            assert isinstance(body["data"], list)
+            assert body["data"] == []
             assert body["meta"]["status"] == "degraded"
             assert body["meta"]["memory_source"]["reason"] == "memory_plane_unconfigured"
             assert body["meta"]["memory_source"]["fallback_used"] is False
         finally:
             facade_state.read_store = original
-
-
-def _memory_jwt(monkeypatch, tenant: str = "tenant-alpha") -> str:
-    from services.runtime_auth_inbound import encode_jwt_hs256
-
-    secret = "memory-auth-test-secret-0123456789abcdef"
-    for name in ("PANTHEON_RUNTIME_JWT_SECRET", "PANTHEON_BFF_JWT_SECRET"):
-        monkeypatch.setenv(name, secret)
-    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
-    return encode_jwt_hs256(
-        {"sub": "op-mem", "operator_id": "op-mem", "roles": ["operator"], "tenant_id": tenant, "exp": 4102444800},
-        secret=secret,
-    )
 
 
 class _MemFakeResponse:
@@ -1143,11 +1172,11 @@ class _MemFakeResponse:
         return json.dumps(self._payload).encode()
 
 
-def test_bff_persona_memory_reads_canonical_memory_plane(monkeypatch) -> None:
-    captured = {}
+def test_bff_persona_memory_reads_canonical_memory_plane(persona_headers, monkeypatch) -> None:
+    captured = {"requests": []}
 
     def fake_urlopen(request, timeout):
-        captured["url"] = request.full_url
+        captured["requests"].append(request)
         captured["headers"] = {k.lower(): v for k, v in request.header_items()}
         return _MemFakeResponse(
             {
@@ -1166,10 +1195,9 @@ def test_bff_persona_memory_reads_canonical_memory_plane(monkeypatch) -> None:
             monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory:8080")
             monkeypatch.setattr(facade_state.urllib_request, "urlopen", fake_urlopen)
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Canonical Memory Persona")
+            pid = _seed_persona(client, persona_headers, "Canonical Memory Persona")
             captured["persona_id"] = pid
-            token = _memory_jwt(monkeypatch)
-            resp = client.get(f"/bff/personas/{pid}/memory", headers={"Authorization": f"Bearer {token}"})
+            resp = client.get(f"/bff/personas/{pid}/memory", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert body["data"] == [
@@ -1179,22 +1207,29 @@ def test_bff_persona_memory_reads_canonical_memory_plane(monkeypatch) -> None:
             source = body["meta"]["memory_source"]
             assert source["available"] is True
             assert source["workspace_is_source_of_truth"] is False
-            assert "scope=persona" in captured["url"]
-            assert f"persona_id={pid}" in captured["url"]
-            # Actual transport carries the caller's verified identity and tenant;
-            # roles are never asserted through the query string.
-            assert captured["headers"]["authorization"] == f"Bearer {token}"
+            assert source["fallback_used"] is False
+            request, = captured["requests"]
+            assert request.get_method() == "GET"
+            url = urlsplit(request.full_url)
+            assert (url.netloc, url.path) == ("memory:8080", "/api/memory/retrieve")
+            query = parse_qs(url.query, keep_blank_values=True)
+            assert query["actor_id"] == ["op-mem"]
+            assert query["actor_roles"] == [""]
+            assert query["scope"] == ["persona"]
+            assert query["persona_id"] == query["session_persona_id"] == [pid]
+            assert captured["headers"]["authorization"] == persona_headers["Authorization"]
             assert captured["headers"]["x-tenant-id"] == "tenant-alpha"
-            assert "actor_roles=&" in captured["url"] or "actor_roles=" in captured["url"]
-            assert "operator" not in captured["url"].split("actor_roles=")[1].split("&")[0]
         finally:
             facade_state.read_store = original
 
 
-def test_bff_persona_memory_denied_stays_explicit(monkeypatch) -> None:
+def test_bff_persona_memory_denied_stays_explicit(persona_headers, monkeypatch) -> None:
     from urllib import error as urllib_error
 
+    calls = []
+
     def deny(request, timeout):
+        calls.append(request)
         raise urllib_error.HTTPError(request.full_url, 403, "forbidden", {}, None)
 
     with tempfile.TemporaryDirectory() as td:
@@ -1203,21 +1238,23 @@ def test_bff_persona_memory_denied_stays_explicit(monkeypatch) -> None:
             monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory:8080")
             monkeypatch.setattr(facade_state.urllib_request, "urlopen", deny)
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Denied Memory Persona")
-            token = _memory_jwt(monkeypatch)
-            resp = client.get(f"/bff/personas/{pid}/memory", headers={"Authorization": f"Bearer {token}"})
+            pid = _seed_persona(client, persona_headers, "Denied Memory Persona")
+            resp = client.get(f"/bff/personas/{pid}/memory", headers=persona_headers)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert body["data"] == []
             assert body["meta"]["status"] == "degraded"
             src = body["meta"]["memory_source"]
             assert src["available"] is False and src["fallback_used"] is False
+            assert len(calls) == 1
+            assert calls[0].get_header("X-tenant-id") == "tenant-alpha"
+            assert calls[0].get_header("Authorization") == persona_headers["Authorization"]
             assert src["reason"] == "memory_plane_access_denied" and src["http_status"] == 403
         finally:
             facade_state.read_store = original
 
 
-def test_bff_persona_memory_unbound_tenant_never_calls_memory(monkeypatch) -> None:
+def test_bff_persona_memory_unbound_tenant_never_calls_memory(persona_headers, monkeypatch) -> None:
     calls = []
     monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory:8080")
     monkeypatch.setattr(facade_state.urllib_request, "urlopen", lambda *a, **k: calls.append(a))
@@ -1225,27 +1262,45 @@ def test_bff_persona_memory_unbound_tenant_never_calls_memory(monkeypatch) -> No
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            pid = _seed_persona(client, "Unbound Memory Persona")
-            token = _memory_jwt(monkeypatch)
+            pid = _seed_persona(client, persona_headers, "Unbound Memory Persona")
             resp = client.get(
                 f"/bff/personas/{pid}/memory",
-                headers={"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-beta"},
+                headers={**persona_headers, "X-Tenant-Id": "tenant-beta"},
             )
             assert resp.status_code == 200, resp.text
-            src = resp.json()["meta"]["memory_source"]
-            assert src["available"] is False
+            body = resp.json()
+            assert body["data"] == body["items"] == []
+            assert body["meta"]["status"] == "degraded"
+            src = body["meta"]["memory_source"]
+            assert src["available"] is False and src["fallback_used"] is False
+            assert src["http_status"] == 403
             assert src["reason"] == "memory_plane_tenant_unbound"
             assert calls == []
         finally:
             facade_state.read_store = original
 
 
-def test_bff_persona_memory_not_found() -> None:
+def test_bff_persona_memory_requires_read_role(persona_headers, monkeypatch, tmp_path) -> None:
+    original = facade_state.read_store
+    try:
+        client = _fresh_client(str(tmp_path))
+        pid = _seed_persona(client, persona_headers, "Restricted Memory Persona")
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory:8080")
+        monkeypatch.setattr(urllib_request, "urlopen", lambda *a, **kw: pytest.fail("unexpected Memory request"))
+        token = _persona_jwt(monkeypatch, role="guest")
+        resp = client.get(f"/bff/personas/{pid}/memory", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["error"]["code"] == "FORBIDDEN"
+    finally:
+        facade_state.read_store = original
+
+
+def test_bff_persona_memory_not_found(persona_headers) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
             client = _fresh_client(td)
-            resp = client.get("/bff/personas/ghost-persona/memory", headers=OPERATOR_HEADERS)
+            resp = client.get("/bff/personas/ghost-persona/memory", headers=persona_headers)
             assert resp.status_code == 404, resp.text
         finally:
             facade_state.read_store = original
@@ -1502,7 +1557,7 @@ def test_bff_rebalance_detail_unauthorized() -> None:
 # 15. GET /api/v1/operator/persona-management/{persona_id} Readiness & Linkage
 # ---------------------------------------------------------------------------
 
-def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_running_health() -> None:
+def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_running_health(monkeypatch) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
@@ -1601,7 +1656,7 @@ def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_
 
             resp = client.get(
                 f"/api/v1/operator/persona-management/{persona_id}",
-                headers=OPERATOR_HEADERS,
+                headers={"Authorization": f"Bearer {_persona_jwt(monkeypatch, tenant='tenant-default')}"},
             )
             assert resp.status_code == 200, resp.text
             payload = resp.json()["data"]
@@ -1626,7 +1681,7 @@ def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_
             facade_state.read_store = original
 
 
-def test_persona_management_keeps_unreconciled_research_only_degraded() -> None:
+def test_persona_management_keeps_unreconciled_research_only_degraded(monkeypatch) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
@@ -1645,7 +1700,7 @@ def test_persona_management_keeps_unreconciled_research_only_degraded() -> None:
 
             resp = client.get(
                 f"/api/v1/operator/persona-management/{persona_id}",
-                headers=OPERATOR_HEADERS,
+                headers={"Authorization": f"Bearer {_persona_jwt(monkeypatch, tenant='tenant-default')}"},
             )
             assert resp.status_code == 200, resp.text
             payload = resp.json()["data"]
@@ -2007,9 +2062,46 @@ def test_persona_management_detail_does_not_compute_rich_source_health_or_unused
         assert len(body["data"]["approvals"]) == 1
 
 
+def _expected_detail_from_directory(legacy_dto: dict[str, Any]) -> dict[str, Any]:
+    """Extend the unbounded directory projection from the fixture's owner facts."""
+    # Only rb-0 belongs to persona-0. Its active plan supersedes the
+    # provisioning plan, and a running binding has no pause metadata.
+    return {
+        **legacy_dto,
+        "runtimeBindingId": "rb-0",
+        "runtimeId": "rt-0",
+        "deploymentPlanId": "plan-unlisted-0",
+        "paperRuntime": {
+            "runtimeId": "rt-0", "runtimeBindingId": "rb-0", "status": "running",
+            "pauseReason": None, "pausedAt": None, "pausedBy": None,
+            "pauseExpiresAt": None, "pausePolicy": None,
+        },
+        "paperRuntimeUnavailableReason": None,
+        # No Capital readback, strategy pool, cycle packets or panel owners.
+        # Missing observations stay explicit, including all nullable fields.
+        "riskPolicyChange": {
+            "requestedRisk": None, "effectiveRisk": None, "status": "unavailable",
+            "policyVersion": None, "approvalId": None,
+        },
+        "strategyPool": {
+            "current": None, "versions": None, "memberVirtualBooks": None,
+            "health": None, "cycles": None, "openDemands": None, "memberRules": None,
+        },
+        "personaCycle": {
+            "dayStatus": None, "cycle": None, "memorySummary": None,
+            "consultationMemos": None, "harness": None, "harnessExperiences": None,
+        },
+    }
+
+
 def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC3 & AC4: Detail responses stay field-for-field identical and CPU time drops by >= 50%."""
+    """Check DTO parity and work counts. Run this file directly for the CPU budgets."""
+    _compare_detail_paths(monkeypatch)
+
+
+def _compare_detail_paths(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[float, float]]:
     import time
+    from unittest.mock import patch
     from services.control_plane.bff.command_queue import CommandStore
     from services.control_plane.bff.core.owner_reads import request_read_scope
     from services.control_plane.bff.ports import create_persona_registry_write_owner
@@ -2068,7 +2160,11 @@ def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: 
             legacy_raw = directory.records_by_id["persona-0"]
             legacy_routed = len(store.list_strategy_specs(persona_id="persona-0") or [])
             legacy_dto = persona_service._project_persona_dto(legacy_raw, overlay=None, routed_strategies=legacy_routed)
-            assert json.dumps(r_bff.json()["data"], sort_keys=True) == json.dumps(legacy_dto, sort_keys=True)
+            expected = _expected_detail_from_directory(legacy_dto)
+            assert json.dumps(r_bff.json()["data"], sort_keys=True) == json.dumps(expected, sort_keys=True)
+            surfaces = r_bff.json()["meta"]["surfaces"]
+            assert surfaces["persona_cycles"]["reason"] == "cycle_owner_unavailable"
+            assert surfaces["persona_memory_summary"]["reason"] == "memory_owner_unconfigured"
 
             legacy_fleet = persona_service._project_persona_fleet_item(
                 store.get_persona("persona-0"),
@@ -2159,8 +2255,35 @@ def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: 
             bounded_mgmt_call()
             dt_bounded_mgmt = time.process_time() - t0
 
-            assert dt_bounded_bff <= dt_legacy_bff * 0.5, (dt_legacy_bff, dt_bounded_bff)
-            assert dt_bounded_mgmt <= dt_legacy_mgmt * 0.5, (dt_legacy_mgmt, dt_bounded_mgmt)
+            # Keep spy overhead out of the CPU samples. Exercise each spy on the
+            # legacy path first so a disconnected spy cannot make a bound pass.
+            with patch.object(
+                persona_service, "_persona_record_for_provisioning",
+                wraps=persona_service._persona_record_for_provisioning,
+            ) as project:
+                legacy_bff_call()
+                assert project.call_count == len(fx["raws"]) == 160
+                project.reset_mock()
+                bounded_bff_call()
+                project.assert_called_once()
+                assert project.call_args.args[0].persona_id == "persona-0"
+
+            with (
+                patch.object(service, "get_deployment_plan", wraps=service.get_deployment_plan) as plan,
+                patch.object(service, "get_approval_decision", wraps=service.get_approval_decision) as approval,
+            ):
+                legacy_mgmt_call()
+                assert plan.call_count == approval.call_count == 2
+                plan.reset_mock()
+                approval.reset_mock()
+                bounded_mgmt_call()
+                plan.assert_not_called()
+                approval.assert_not_called()
+
+            return {
+                "detail": (dt_legacy_bff, dt_bounded_bff),
+                "management": (dt_legacy_mgmt, dt_bounded_mgmt),
+            }
         finally:
             persona_service._current_persona_service.reset(token)
 
@@ -2951,7 +3074,11 @@ def test_persona_detail_registry_count_failures_preserve_exact_status_and_error(
 def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC4: BFF CPU for one GET /bff/personas/{id} with PANTHEON_REGISTRY_API_URL set drops by >= 70% on the same machine."""
+    """Check HTTP parity and bytes read. Run this file directly for the 70% CPU budget."""
+    _compare_registry_paths(monkeypatch)
+
+
+def _compare_registry_paths(monkeypatch: pytest.MonkeyPatch) -> tuple[float, float]:
     import time
     import services.control_plane.bff.command_adapters.base as adapter_base
     from services.control_plane.bff.command_queue import CommandStore
@@ -2962,14 +3089,15 @@ def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
     fx = _build_hosted_registry_strategy_fixture()
     entries_json = json.dumps(fx["registry_entries"])
     counts_json = json.dumps(fx["binding_counts"])
+    response_sizes: list[int] = []
     monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
     monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.hosted.internal")
 
     def registry_http(url: str, **_kw: Any) -> Any:
-        if url.endswith("view=persona_binding_counts"):
-            return json.loads(counts_json)
-        return json.loads(entries_json)
+        payload = counts_json if url.endswith("view=persona_binding_counts") else entries_json
+        response_sizes.append(len(payload))  # json.dumps produces ASCII here.
+        return json.loads(payload)
 
     monkeypatch.setattr(adapter_base, "http_request_json", registry_http)
 
@@ -3030,10 +3158,13 @@ def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
             assert r_warm.status_code == 200
 
             # Measure AFTER (bounded persona_binding_counts read on hosted registry URL path)
+            response_sizes.clear()
             t0_after = time.process_time()
             r_after = client.get("/bff/personas/persona-0", headers=OPERATOR_HEADERS)
             cpu_after = time.process_time() - t0_after
             assert r_after.status_code == 200
+            assert response_sizes == [len(counts_json)]
+            bounded_bytes = response_sizes.pop()
 
             # Measure BEFORE (legacy full strategy spec read on hosted registry URL path)
             orig_fn = persona_service._routed_strategies_for_persona
@@ -3051,10 +3182,29 @@ def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
                 monkeypatch.setattr(detail_routes, "_routed_strategies_for_persona", orig_fn)
 
             assert json.dumps(r_after.json(), sort_keys=True) == json.dumps(r_before.json(), sort_keys=True)
-            assert cpu_after <= cpu_before * 0.30, (cpu_before, cpu_after)
+            assert response_sizes == [len(entries_json)]
+            assert bounded_bytes <= response_sizes[0] * 0.30
+            return cpu_before, cpu_after
     finally:
         owner_reads.authorization.reset(tok_auth)
         owner_reads.selected_tenant.reset(tok_tenant)
 
 
+if __name__ == "__main__":
+    # Opt-in same-machine benchmark. Required CI checks deterministic work
+    # counts only (docs/operations/test-wall-clock-baseline/README.md).
+    with pytest.MonkeyPatch.context() as patches:
+        _clear_owner_urls(patches)
+        samples = _compare_detail_paths(patches)
+    with pytest.MonkeyPatch.context() as patches:
+        _clear_owner_urls(patches)
+        samples["registry"] = _compare_registry_paths(patches)
 
+    failures = []
+    for name, max_ratio in (("detail", 0.50), ("management", 0.50), ("registry", 0.30)):
+        before, after = samples[name]
+        print(f"{name} CPU seconds: legacy={before:.9f} bounded={after:.9f} max_ratio={max_ratio}")
+        if before <= 0 or after > before * max_ratio:
+            failures.append(name)
+    if failures:
+        raise SystemExit(f"CPU reduction below target: {', '.join(failures)}")
