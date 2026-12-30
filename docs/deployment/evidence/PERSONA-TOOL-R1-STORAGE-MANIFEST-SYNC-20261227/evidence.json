@@ -2,7 +2,7 @@
   "task_id": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
   "owner": "Codex",
   "reviewer": "Antigravity",
-  "base": "b7c3fc04114990fe29da3b377f959030ba804166",
+  "base": "94ee2644ecb2f80fcd574cd2b7a905f0452e5739",
   "manifest": "docs/operations/storage-manifest.json",
   "manifest_blob": "b08c0a60aa79e047a28baed6d943dda01d552d54",
   "manifest_sync_required": false,
@@ -322,6 +322,17 @@
         "runtime_budgets/research_runs.json"
       ],
       "decision": "Same writers as #9554. Template ordering adds zero stored bytes or records. The local aligned rejection file was 22958 B."
+    },
+    {
+      "task": "PERSONA-TOOL-R1-P3B-CANONICAL-CITATION-20261230",
+      "pr": 9559,
+      "merge": "94ee2644ecb2f80fcd574cd2b7a905f0452e5739",
+      "evidence_blob": "2db7ff465b16d4efec110203883e4afb04b9bcf9",
+      "flags": {
+        "runtime_budget.manifest_sync_required": false
+      },
+      "destinations": [],
+      "decision": "Only citation matching changed. No new or changed writers, jobs or queues and 0 extra persistent bytes/day."
     }
   ],
   "inherited_observations": {
@@ -363,48 +374,18 @@
     }
   },
   "validation": [
-    {
-      "command": "python3 scripts/check_storage_manifest.py",
-      "exit": 0,
-      "entries": 408,
-      "bounded": 52,
-      "unbounded": 22,
-      "unreviewed": 334,
-      "waivers": 4,
-      "failures": []
-    },
-    {
-      "command": "python3 -m unittest scripts.test_check_storage_manifest",
-      "exit": 0,
-      "passed": 11
-    },
-    {
-      "command": "python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
-      "exit": 0,
-      "passed": 75,
-      "scope": "Full suite before the final measured.size and source annotation. Local fixtures include test_mount_alias_dedup_preserves_canonical_cap_and_history asserting exceeded_size at 101 MB and exceeded_growth at +59 MB/day."
-    },
-    {
-      "command": "python3 -m unittest scripts.test_measure_hosted_storage.MountCoverageAndDeduplication.test_mount_alias_dedup_preserves_canonical_cap_and_history scripts.test_measure_hosted_storage.StorageAttribution.test_attribution_never_suppresses_red_or_implies_zero_on_failure",
-      "exit": 0,
-      "passed": 2,
-      "scope": "Repeated with the final queue measurement annotation."
-    },
-    {
-      "command": "git diff --check origin/dev",
-      "exit": 0
-    },
-    {
-      "comparison": "Compare manifest arrays by index and (kind, name or pattern, owner) against base. Every changed key appears exactly once among manifest destinations. Check file/contains references recursively for changed objects. Other fields outside the two arrays unchanged.",
-      "entries_updated": 14,
-      "runtime_budgets_updated": 7,
-      "runtime_budgets_appended": 7,
-      "new_runtime_writers": 0
-    }
+    {"command": "python3 scripts/check_storage_manifest.py", "exit": 0, "entries": 408, "bounded": 52, "unbounded": 22, "unreviewed": 334, "waivers": 4, "failures": []},
+    {"command": "python3 -m unittest scripts.test_check_storage_manifest", "exit": 0, "passed": 11},
+    {"command": "python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow", "exit": 0, "passed": 75, "scope": "Full suite rerun after correcting queue sources and sample times. Local fixtures include test_mount_alias_dedup_preserves_canonical_cap_and_history asserting exceeded_size at 101 MB and exceeded_growth at +59 MB/day."},
+    {"command": "python3 -m unittest scripts.test_measure_hosted_storage.MountCoverageAndDeduplication.test_mount_alias_dedup_preserves_canonical_cap_and_history scripts.test_measure_hosted_storage.StorageAttribution.test_attribution_never_suppresses_red_or_implies_zero_on_failure", "exit": 0, "passed": 2, "scope": "Repeated with the final queue measurement annotation."},
+    {"command": "python3 -m pytest -q scripts/test_ci_docs_only_change.py", "exit": 0, "passed": 119},
+    {"command": "git diff --check origin/dev", "exit": 0},
+    {"ci_run": 52847786248, "head": "0c5054e85d18c3f1270ff02082b54b379a24de26", "result": "Shard 0 job 163598120649 had one failure in the register reader test, reproduced locally. Service suites failed on that leg. Smoke acceptance passed. No other job failed."},
+    {"comparison": "Compare arrays by index and (kind, name or pattern, owner) against base. Resolve each source destination to one entry. Check file/contains references recursively for changed objects. Only queue measured changed since 0c5054e85d18.", "entries_updated": 14, "runtime_budgets_updated": 7, "runtime_budgets_appended": 7, "new_runtime_writers": 0}
   ],
   "residual_findings": [
     "RC3 WP3.1 retains physical history work for private memory and lessons, optional OODA JSONL, consultation journals and workflow history, research tickets/notes, closed demands and protected active runs. Profile item counts do not bound optional payload bytes.",
     "RC3 WP3.1 source_ingestion retains permanent queue identities, outstanding size and growth alarms and market run-file retention. The 17416364 B paper temp belongs to RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230 (#9532), including its separate operator receipt and staging registration. Hosted reconciliation belongs to RC3-PAPER-PERF-17MB-HOSTED-RECONCILE-20261230. No paper cleanup here.",
-    "#9453 TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2 remains open at 278f33f5ea63bd7ff354e9e315026195fc605d5c. Its source chain must reconcile final writer_runtime_budget for SSF partitions, dual files and tick logs after merge. Exclude candidate and superseded sample figures from this base."
+    "#9453 TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2 was open at a46daacdaa75684414f8fefab69b00a467fac172 during recheck. Its source chain must reconcile final writer_runtime_budget for SSF partitions, dual files and tick logs after merge. Exclude candidate and superseded sample figures from this base."
   ]
 }
