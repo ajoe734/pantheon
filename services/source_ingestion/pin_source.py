@@ -143,7 +143,7 @@ def _unresolved_daily_bars_ref(text: str) -> bool:
 
 def _walk(node: Any, refs: _Refs, depth: int = 0) -> None:
     if depth > MAX_DEPTH:
-        return
+        raise PinSourceUnavailable(f"pin evidence exceeds depth {MAX_DEPTH}")
     if isinstance(node, str):
         for match in _GMD_RE.finditer(node):
             refs.datasets[match.group(0)] = match.group(1)
@@ -320,8 +320,10 @@ class PinSource:
             raise PinSourceUnavailable(f"unresolved dataset reference ({len(refs.unresolved)}): {sorted(refs.unresolved)[0]}")
         runs = frozenset(refs.runs)
         dates = set(refs.dates)
+        # Receipt retention may skip run-file discovery, but must reject unresolved dataset pins too.
+        dataset_dates = self._dataset_dates(refs.datasets)
         if with_dates:
-            dates |= self._run_file_dates(runs) | self._dataset_dates(refs.datasets)
+            dates |= self._run_file_dates(runs) | dataset_dates
         return PinSet(runs, frozenset(dates), count, tuple(str(p) for p in self.paths), frozenset(refs.datasets))
 
     # The callable ``JsonlIngestScheduleStore(pinned_run_ids=...)`` takes; it raises when unresolved.

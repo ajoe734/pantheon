@@ -93,6 +93,14 @@ def test_unresolvable_pins_raise_with_a_readable_reason(tmp_path, monkeypatch, s
     assert source.health()["resolved"] is False and match in source.health()["reason"]
 
 
+def test_a_depth_limit_cannot_hide_pins(tmp_path, monkeypatch):
+    monkeypatch.setattr("services.source_ingestion.pin_source.MAX_DEPTH", 2)
+    path = tmp_path / "paper.json"
+    path.write_text(json.dumps({"ledger": [{"ingest_run_id": "ingest-pinned"}]}))
+    with pytest.raises(PinSourceUnavailable, match="exceeds depth"):
+        PinSource([path]).run_ids()
+
+
 def test_cli_writes_the_pinned_dates_for_the_cleanup_script(tmp_path, capsys):
     (tmp_path / "p.json").write_text(json.dumps({"ingest_run_id": "ingest-x", "trade_date": "2026-11-12"}))
     out = tmp_path / "dates.json"
@@ -215,7 +223,27 @@ def test_an_unresolved_daily_bars_reference_refuses(tmp_path, ref):
     source = PinSource([_gate_receipt(tmp_path, ref)], run_files_root=store)
     with pytest.raises(PinSourceUnavailable, match="unresolved dataset reference"):
         source.read()
+    with pytest.raises(PinSourceUnavailable, match="unresolved dataset reference"):
+        source.run_ids()
     assert source.health()["resolved"] is False
+
+
+def test_receipt_retention_requires_the_governed_end_day_even_for_run_ids_only(tmp_path):
+    gate = _gate_receipt(tmp_path, GMD)
+    paper = tmp_path / "paper.json"
+    paper.write_text(json.dumps({"ingest_run_id": "ingest-pinned"}))
+    root = _stored_days(tmp_path / "market", ["2026-12-15"])
+    source = PinSource([paper, gate], run_files_root=root)
+    path = tmp_path / "journal.jsonl"
+    _journal(path)
+    before = path.read_bytes()
+    store = JsonlIngestScheduleStore(path, retention_days=30, pinned_run_ids=source.run_ids)
+    assert store.journal_stats()["receipt_pin_source"]["retention_dropped_nothing"] is True
+    assert path.read_bytes() == before
+    _stored_days(root, ["2026-12-16"])
+    assert source.run_ids() == {"ingest-pinned"}
+    store = JsonlIngestScheduleStore(path, retention_days=30, pinned_run_ids=source.run_ids)
+    assert set(store._receipts) == {"ingest-pinned", "ingest-newer-a", "ingest-newer-b"}
 
 
 def test_dated_daily_bars_references_of_member_books_pin_their_day(tmp_path):
@@ -229,6 +257,8 @@ def test_dated_daily_bars_references_of_member_books_pin_their_day(tmp_path):
 def test_a_governed_reference_without_a_store_refuses_and_a_logical_id_pins_nothing(tmp_path):
     with pytest.raises(PinSourceUnavailable, match="no market data store root"):
         PinSource([_gate_receipt(tmp_path, GMD)]).read()
+    with pytest.raises(PinSourceUnavailable, match="no market data store root"):
+        PinSource([_gate_receipt(tmp_path, GMD)]).run_ids()
     assert PinSource([_gate_receipt(tmp_path, "governed-market:tw-daily")]).read().trade_dates == frozenset()
 
 

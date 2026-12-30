@@ -501,21 +501,28 @@ its SQLite file is held locked past the 10 s busy timeout (both fail with `datab
 
 ## source-retention-dry-run state probe (`acceptance/probes/source-retention-dry-run`)
 
-The probe runs in the source-ingest-scheduler container for SOURCE-RETENTION-PINS-WIRED-20261224.
-It reads `GET /api/source-ingest/retention` and `GET /health` and never calls `/retention/run`.
+The scheduled state probe runs in the steady `persona` container. It reads
+`GET /api/source-ingest/retention` and `GET /health` through `SOURCE_INGEST_API_URL` or
+`ACCEPTANCE_SOURCE_INGEST_URL`. It never calls `/retention/run`.
 
-- Exit 77 skips an unset service URL, a confirmed `retention_never_ran` response or a readable report
-  dated on or before 2026-12-24. A missing or invalid report date, an unreadable report or a failed
-  request exits 1. Dates must be real calendar dates in `YYYY-MM-DD` form.
-- Exit 0 requires a newer report with `last_run_status`, `last_run_mode` and current `mode` all set to
-  `dry_run`. A nonempty `mode_problem` fails the check even if the service fell back to `dry_run`.
-  The probe omits the raw setting from its diagnostic. The warrant step must be `ok`.
-- Each of `daily_bars`, `lineage`, `snapshot_current` and `keyed` must have non-negative integer
-  `would_delete_rows`, `would_delete_partitions` and `would_delete_bytes` and no `blocked`, `refused`
-  or `note` marker. Booleans are invalid. The summary shows the date and counts per store.
-- Both snapshot modes must be `dual`, with `snapshot_current.mismatch_count` equal to integer zero and
-  no `shadow_error`. The in-memory counter covers only the time since the last service restart.
+For **pre-cutover evidence**, run `python -m acceptance.retention_dry_run` with the same URL.
+Only exit 0 with current mode, last run mode and status all `dry_run` qualifies. Keep this
+readback with the served revision. An enforcement report always fails this command.
 
-Any failed check exits 1. The isolated tests in `acceptance/test_retention_dry_run.py` exercise the
-readback. SOURCE-RETENTION-ENABLE-ENFORCE-20261226 still needs hosted dry-run and pin evidence
-from the same release.
+For **routine health**, `acceptance/probes/source-retention-dry-run` retains its registered ID.
+It checks the same dry-run conditions in `dry_run` mode. In `enforce` mode it requires a matching
+`last_run_mode`, status `completed`, explicit pin resolution and valid actual deletion counts.
+The summary labels planned counts in dry runs and actual counts in enforcement. A previous-mode
+report cannot establish current health.
+
+- Exit 77 skips an unset URL, confirmed `retention_never_ran` or a readable report dated on or
+  before 2026-12-24. Invalid dates, unreadable responses and failed requests exit 1.
+- Both checks require an ISO calendar date, no alarm or mode problem, no unresolved pins and an
+  `ok` warrant step. Older dry-run reports signal unresolved pins through a blocked status.
+- Each of `daily_bars`, `lineage`, `snapshot_current`, `keyed` and `volume_components` must have
+  nonnegative integer `would_delete_rows`, `would_delete_partitions` and `would_delete_bytes` and
+  no `blocked`, `refused` or `note` marker. The same numeric rules apply to `deleted_rows`,
+  `deleted_partitions` and `deleted_bytes` in enforcement. Dry-run deletion counts must be zero
+  when reported. Booleans are invalid.
+- Both snapshot modes must be `dual`, with integer zero `snapshot_current.mismatch_count` and no
+  `shadow_error`. The in-memory counter covers only the time since the last service restart.
