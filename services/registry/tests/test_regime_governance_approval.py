@@ -777,6 +777,57 @@ def test_store_isolates_candidate_and_approved_and_migrates_legacy_candidate_row
     assert store.list_regimes(strategy_id="strat-a", served_only=True)[0]["record"]["state"] == "active"
 
 
+def test_store_approved_commit_archives_invalidated_legacy_candidate_rows_and_activates():
+    store = RegimeStore()
+    session, version = "2026-12-23", "set-deadbeef123456"
+    ms_id = market_state_id("TW", session, version, 1)
+    rid = f"regime:TW:strat-a:{session}:{version[4:12]}:r1"
+
+    cand_ms = {"market": "TW", "session": session, "model_set_version": version, "model_status": "candidate",
+               "revision": 1, "state": "current", "input_digest": "d1", "axes": {}}
+    cand_row = {"record": {"regime_id": rid, "strategy_id": "strat-a", "state": "proposed", "metadata": {}},
+                "market": "TW", "session": session, "revision": 1, "model_set_version": version,
+                "model_status": "candidate", "owner_tenant": TENANT}
+    appr_ms = {**cand_ms, "model_status": "approved"}
+    appr_row = {**copy.deepcopy(cand_row), "model_status": "approved"}
+    appr_row["record"]["state"] = "validated"
+
+    # Seed legacy unprefixed candidate rows and invalidate them via the pre-change verify_inputs path.
+    store._market.put(ms_id, cand_ms)
+    store._regimes.put(rid, cand_row)
+    store.for_model_status("candidate").evaluator_invalidate("TW", session, version, 1, "revised_inputs")
+    assert store._market.get(ms_id)["state"] == "invalidated"
+    assert store._regimes.get(rid)["record"]["state"] == "invalidated"
+    assert store.list_market_states("TW", session, served_only=True) == []
+    assert store.list_regimes(strategy_id="strat-a", served_only=True) == []
+
+    # Without re-seeding proposed rows, approved commit must archive invalidated legacy rows and activate.
+    out = store.for_model_status("approved").evaluator_commit(appr_ms, [appr_row])
+    assert out["market_state_stored"] is True
+    assert out["regime_ids"] == [rid]
+
+    served_ms = store.list_market_states("TW", session, served_only=True)
+    assert len(served_ms) == 1 and served_ms[0]["model_status"] == "approved" and served_ms[0]["state"] == "current"
+    served_regimes = store.list_regimes(strategy_id="strat-a", served_only=True)
+    assert len(served_regimes) == 1 and served_regimes[0]["record"]["state"] == "active"
+
+    archived_ms = store._market.get(f"candidate:{ms_id}")
+    assert archived_ms is not None and archived_ms["model_status"] == "candidate" and archived_ms["state"] == "invalidated"
+    archived_r = store._regimes.get(f"candidate:{rid}")
+    assert archived_r is not None and archived_r["model_status"] == "candidate" and archived_r["record"]["state"] == "invalidated"
+
+    assert store.for_model_status("candidate").get_market_state("TW", session, version)["state"] == "invalidated"
+    assert store.for_model_status("candidate").get_regime(rid)["record"]["state"] == "invalidated"
+    assert store.for_model_status("approved").get_market_state("TW", session, version)["state"] == "current"
+    assert store.for_model_status("approved").get_regime(rid)["record"]["state"] == "active"
+
+    # Retrying approved commit is idempotent and keeps serving the active approved row.
+    retry = store.for_model_status("approved").evaluator_commit(appr_ms, [appr_row])
+    assert retry["market_state_stored"] is False
+    assert retry["regime_ids"] == []
+    assert [r["record"]["state"] for r in store.list_regimes(strategy_id="strat-a", served_only=True)] == ["active"]
+
+
 def test_http_evaluate_before_and_after_governance_promotion_serves_approved_state(client, monkeypatch):
     headers = _jwt()
     cand = _register_candidate_http(client, headers, version=HOSTED_CANDIDATE_VERSION)

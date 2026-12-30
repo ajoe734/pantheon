@@ -135,9 +135,12 @@ _LINEAGE_REF_KEYS = (
 def validate_regime_candidate_for_approval(entry: Any) -> dict[str, Any]:
     """Fail-closed check that a Registry entry is a validated paper regime model candidate.
 
-    Canonical approval always flows through ``RegistryService.advance_artifact_state`` backed
-    by an authoritative unscoped Governance ``ApprovalDecision``; this helper adds regime
-    validation/metadata checks without widening paper auto-approval or bypassing auth.
+    This is a non-HTTP programmatic/operator helper with no production caller on
+    ``POST /api/registry/entries/{registry_id}/advance``; its regime-metadata and
+    validation-report checks apply only when invoked programmatically or manually
+    (see runbook Step 1). Canonical approval on ``POST /advance`` enforces authoritative
+    unscoped Governance ``ApprovalDecision``, tenant, CAS, and retired-approver checks
+    without widening paper auto-approval or bypassing auth.
     """
     from ..split_api import RegistryError
 
@@ -222,7 +225,10 @@ def promote_regime_candidate(
 ):
     """Promote a validated paper regime candidate to ``approved`` via Governance authority.
 
-    Delegates Governance decision verification, tenant scoping, CAS, and receipt replay to
+    This is a non-HTTP programmatic/operator helper with no production caller on
+    ``POST /api/registry/entries/{registry_id}/advance``. When called directly it runs
+    ``validate_regime_candidate_for_approval`` before delegating Governance decision
+    verification, tenant scoping, CAS, and receipt replay to
     ``RegistryService.advance_artifact_state``. Never accepts a caller-supplied approver.
     """
     current = registry_service.get(registry_id).entry

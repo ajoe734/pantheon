@@ -187,7 +187,7 @@ class RegimeStore:
     def evaluator_commit(self, market_state: dict, regimes: Sequence[dict]) -> dict:
         """Store the measurement once and each strategy record once; returns what was newly stored."""
         status = market_state.get("model_status")
-        key = f"regime:{market_state['market']}:{market_state['session']}:{market_state['model_set_version']}:{status or 'approved'}"
+        key = f"regime:{market_state['market']}:{market_state['session']}:{market_state['model_set_version']}"
         with self._serialized(key):
             ms_id = market_state_id(market_state["market"], market_state["session"],
                                     market_state["model_set_version"], market_state["revision"])
@@ -231,7 +231,7 @@ class RegimeStore:
                 else:
                     existing_r = self._regimes.get(rid)
                     if existing_r is not None:
-                        if existing_r.get("model_status") == "candidate" and existing_r["record"]["state"] == "proposed":
+                        if existing_r.get("model_status") == "candidate":
                             cand_r_key = _regime_row_key(rid, "candidate")
                             if self._regimes.get(cand_r_key) is None:
                                 self._regimes.put(cand_r_key, existing_r)
@@ -280,7 +280,7 @@ class RegimeStore:
     def evaluator_invalidate(self, market: str, session: str, model_set_version: str, revision: int,
                              reason: str, *, model_status: Optional[str] = None) -> dict:
         """Revised inputs: the stored measurement and its strategy records become ``invalidated``."""
-        key = f"regime:{market}:{session}:{model_set_version}:{model_status or 'all'}"
+        key = f"regime:{market}:{session}:{model_set_version}"
         with self._serialized(key):
             now = utc_now_iso()
             ms_id = market_state_id(market, session, model_set_version, revision)

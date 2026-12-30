@@ -4,7 +4,7 @@
   "problem_register_class": "RC2",
   "owner": "Antigravity",
   "reviewer": "Claude",
-  "base_commit": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "base_commit": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
   "hosted_behavior_claimed": false,
   "operator_authorization": {
     "timestamp": "2026-12-30T06:22:37Z",
@@ -27,23 +27,24 @@
     "governance_auth_bypassed": false,
     "caller_supplied_approver_retired": true,
     "regime_http_route_surface_unchanged": true,
-    "canonical_promotion_endpoint": "POST /api/registry/entries/{registry_id}/advance"
+    "canonical_promotion_endpoint": "POST /api/registry/entries/{registry_id}/advance",
+    "regime_promotion_helpers_enforcement_scope": "validate_regime_candidate_for_approval and promote_regime_candidate in services/registry/regime/routes.py are non-HTTP programmatic/operator helpers with no production caller on POST /api/registry/entries/{registry_id}/advance. Their regime-metadata and validation-report checks apply only when invoked programmatically or manually (runbook Step 1); POST /advance enforces authoritative unscoped Governance ApprovalDecision, tenant, CAS, and retired-approver checks."
   },
   "changes": [
     {
       "path": "services/registry/regime/store.py",
-      "sha256": "2c024b9653082b46983ec01c5d8f42ca4804cd028f09117dda309ed3039c7184",
-      "summary": "Isolated candidate vs approved rows under candidate: key prefix with legacy unprefixed candidate row archival/migration on approved commit; scoped get_market_state, get_regime, and evaluator_invalidate by model_status; restricted list_regimes(served_only=True) to model_status == 'approved'; added private _StatusScopedRegimeStore and RegimeStore.for_model_status() while preserving WRITE_METHODS and zero public writer prefixes."
+      "sha256": "3541d4c6c59546e3d969f22e8fff14d3f221b9c4427c463b4b2c12a7b80793ca",
+      "summary": "Isolated candidate vs approved rows under candidate: key prefix with legacy unprefixed candidate row archival/migration on approved commit for any candidate state (including invalidated rows from pre-change verify_inputs runs); kept serialization lock key status-agnostic across shared legacy keys; scoped get_market_state, get_regime, and evaluator_invalidate by model_status; restricted list_regimes(served_only=True) to model_status == 'approved'; added private _StatusScopedRegimeStore and RegimeStore.for_model_status() while preserving WRITE_METHODS and zero public writer prefixes."
     },
     {
       "path": "services/registry/regime/routes.py",
-      "sha256": "c0e3a2e3aa452c376feec26a260b9c66af8b77e0348488d0b8096ad25cf3266b",
-      "summary": "Kept exact 4 existing regime HTTP routes unchanged. Updated POST /api/registry/regime/evaluate to run RegimeEvaluator per model status using store.for_model_status(status) so promoting a candidate model to approved immediately allows computing and serving approved market_state and active RegimeState records for the same session and model_set_version. Added non-HTTP fail-closed validate_regime_candidate_for_approval() and promote_regime_candidate() helpers delegating Governance verification, tenant scoping, CAS, and receipt replay to RegistryService.advance_artifact_state."
+      "sha256": "161089b55bf3ddb8bf64d8bae520fdcfb308d9c9046adda1540e4b7aaa7fbb98",
+      "summary": "Kept exact 4 existing regime HTTP routes unchanged. Updated POST /api/registry/regime/evaluate to run RegimeEvaluator per model status using store.for_model_status(status) so promoting a candidate model to approved immediately allows computing and serving approved market_state and active RegimeState records for the same session and model_set_version. Added non-HTTP fail-closed validate_regime_candidate_for_approval() and promote_regime_candidate() programmatic/operator helpers (docstrings explicitly note no production caller on POST /api/registry/entries/{registry_id}/advance) delegating Governance verification, tenant scoping, CAS, and receipt replay to RegistryService.advance_artifact_state."
     },
     {
       "path": "services/registry/tests/test_regime_governance_approval.py",
-      "sha256": "a3711e2b3ed081c8c0b39fe744c175fd370d97a9bd3a3d995634dfc5d789f702",
-      "summary": "Added deterministic offline tests (no numpy/pandas/scipy/statsmodels dependency) covering positive promotion via real loopback HTTP ApprovalReader and acceptance.regime_hosted.check_models, promote_regime_candidate replay/divergence for 1.86590.84745, fail-closed negative refusals (missing/denied/503/retired approver/rejected/conditional/revoked/superseded/expired/provenance/tenant/target/auth/CAS/ineligible), non-widened paper auto-approval boundary, RegimeStore candidate/approved isolation and legacy migration, and post-promotion HTTP evaluate/readback."
+      "sha256": "0c12a38aa955bc7b506d5228e4a8db38b9efd29fdb36ea90b6a00e747061b6ce",
+      "summary": "Added deterministic offline tests (no numpy/pandas/scipy/statsmodels dependency) covering positive promotion via real loopback HTTP ApprovalReader and acceptance.regime_hosted.check_models, promote_regime_candidate replay/divergence for 1.86590.84745, fail-closed negative refusals (missing/denied/503/retired approver/rejected/conditional/revoked/superseded/expired/provenance/tenant/target/auth/CAS/ineligible), non-widened paper auto-approval boundary, RegimeStore candidate/approved isolation and legacy migration for both proposed and invalidated legacy candidate market+regime rows, and post-promotion HTTP evaluate/readback."
     }
   ],
   "operator_approval_runbook": {
@@ -150,12 +151,12 @@
     "batch_1_and_3": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/tests/test_regime_governance_approval.py services/registry/regime/tests/test_store.py services/registry/regime/tests/test_profiles.py services/registry/test_paper_scope_registry.py services/registry/test_first_release_contract.py acceptance/test_regime_hosted.py services/registry/test_registry_auth_wiring.py",
       "exit_code": 0,
-      "summary": "227 passed, 1 skipped, 3 warnings in 154.21s"
+      "summary": "228 passed, 1 skipped, 3 warnings in 103.19s"
     },
     "batch_2": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/regime/tests/test_routes.py services/registry/regime/tests/test_evaluator.py",
       "exit_code": 0,
-      "summary": "56 passed, 1 warning in 389.80s"
+      "summary": "56 passed, 1 warning in 275.38s"
     },
     "static_invariants": {
       "command": "python3 -m py_compile services/registry/regime/routes.py services/registry/regime/store.py services/registry/tests/test_regime_governance_approval.py + AST WRITE_METHODS caller scan + RegimeStore public_writers check",
