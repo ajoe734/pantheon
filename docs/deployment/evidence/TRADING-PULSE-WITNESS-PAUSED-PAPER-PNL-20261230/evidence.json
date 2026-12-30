@@ -4,8 +4,8 @@
   "reviewer": "Codex",
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
-  "base_commit": "5084c458185f8ca0971694e73d4d7852a0b9be00",
-  "code_commit": "8052bb7f2d2c9526faeebe0d9fc6ffed782fb730",
+  "base_commit": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
+  "code_commit": "8b64a7ce17d62fa093c5ec24412d94af2c332330",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -61,20 +61,21 @@
     "Review of d7bc99b620: the paused-book proof refuses an authorized known sample whose fill_count is missing or above the book's; an observation whose period starts after its as_of is not currency evidence; on a stale or degraded source, another currency in any authorized sample or its mark_refs counts as mixed even when a summary scalar pins pnl_at (fresh sources unchanged). Five Qinghe-only mutations run on both witnesses with and without scalars, plus earlier-sample positives (fill_count 7, later period start within as_of); 12 of the new cases failed on the previous helper.",
     "Review of d3114960a0: the proven paper book and carried probe amounts reconcile at a fixed absolute precision (no tolerance that grows with principal; fresh groups unchanged); distinct _counted_fill_ids may be absent or truncated but not exceed the book fill_count, and a non-list shape proves nothing; a foreign identity or non-paper stage on the book, account, facts, raw metrics/account_facts, last_fill or a latest observation drops the book (one shared _owned_by_book rule with currency evidence). Twelve Qinghe-only mutations run on both witnesses with and without summary scalars, plus consistent-claim positives, a 100,000,000 principal pair and a +0.000015 subtotal attack on both served lists; 51 of the new cases failed on the previous implementation.",
     "Review of 14a6a5677a: the paused-book proof requires every period time the summary states (pnl_at, pnl_period_start_at, pnl_period_end_at, a structured pnl_period, or a date/timestamp-valued pnl_period or pnl_period_label) to be the observation's, because the browser witness reads pnl_period and pnl_period_label first; text display labels stay. A proven stale paper book with a summary PnL now supplies only the missing pnl_period_start_at, pnl_at and pnl_definition from the same observation, keeping PnL (including zero), stale provenance and the raw digest. 34 of the new cases failed on the previous helper.",
-    "Review of 070ac6d8e5: period labels naming a date or time must prove the book's start (naive or unparsed values do not); the probe rejects carried metric_periods.pnl or metric_units.pnl contradictions. 26 new cases failed before."
+    "Review of 070ac6d8e5: period labels naming a date or time must prove the book's start (naive or unparsed values do not); the probe rejects carried metric_periods.pnl or metric_units.pnl contradictions. 26 new cases failed before.",
+    "Review of 658b02f9d6: the paused-book proof applies the product's summary join: environment must be paper when deployment_stage is absent, and collected_at (else last_event_at) must not predate activated_at (else created_at) nor be later than the evaluation clock. Five Qinghe-only mutations run on both witnesses with and without scalars (two members), with paper-environment and predecessor-valuation positives; 20 of the 26 new cases failed on the previous helper."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "c5604d91912d75fb8ff6f82e759ec2183bb13165dab51ef25a9301bbb3a05ebf",
+    "acceptance/trading_pulse_facts.py": "51a44ba92639cd1c52a306959960dddab6688e68a3d052bf6dcd64791716ba43",
     "acceptance/probes/trading-pulse-operator": "59666ab4e4ac04ed35c68e5e7e157ab438bff731075b9ac788575ed13f4c82cd",
-    "acceptance/test_trading_pulse_operator.py": "0a62a926c58c0310ffff7137d34df66f2c3032b49f47e28634b723e612fa3f20",
+    "acceptance/test_trading_pulse_operator.py": "5bdde0b5751ecdb0b4114ab2e434b65cbffd76c761cf66d22097227867bf9548",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "f23967872af9952acf2d88cdcd5931259e6fa19e142c0d68fa186f6f566e60bf",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "ebb217ebb059773742aa359180dafc2785e1b9de47a4b2e46e8a590cd5f8c308"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "b1a2702a3ffab5ecee7d2a3614e214f5aeb8d249645114ab004a2a059e8330cc"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "915 passed"
+      "result": "941 passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -94,7 +95,7 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +1095/-126, test +2195/-3, docs/evidence +201 (before this evidence refresh)"
+      "result": "production +1106/-126, test +2247/-3, docs/evidence +202 (before this evidence refresh)"
     },
     {
       "command": "git diff --check origin/dev...HEAD",
@@ -135,12 +136,6 @@
     },
     {
       "class": "RC6 WP6.5",
-      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "On Qinghe-only source mutations binding_deployment_mode_live, raw_deployment_stage_live, last_fill_after_valuation_before_book, ledger_cash_fill_count_higher, obs_cash_not_numeric, obs_ledger_cash_one, obs_portfolio_value_conflict, obs_currency_vs_pnl_currency, raw_currency_vs_ledger_currency, raw_cash_one, raw_account_facts_cash_one and raw_metrics_cash_one the in-repo BFF projection still sums three members (17978.110563 TWD); both witnesses refuse and report two (16072.833438 TWD). The same three-member subtotal remains for Qinghe-only period_start_after_last_fill, counted_fill_total_above_book, executed_trade_count_below_book and non-numeric total_costs.",
-      "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
-    },
-    {
-      "class": "RC6 WP6.5",
       "owning_work_package": "Trading Pulse stdlib witness",
       "finding": "When an unproven book has no summary scalar, the product still shows the historical row PnL while the witness does not recover it; the formal probe reports metric_mismatch:pnl even though the two-member subtotal matches.",
       "disposition": "Intentional fail-closed boundary; independent proof is never borrowed from the product response."
@@ -160,37 +155,7 @@
     {
       "class": "RC6 WP6.5",
       "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "For a Qinghe-only paused book written before its period start while covering 8 fills, or reporting zero fills with a last fill or non-zero PnL, the in-repo BFF still sums three members (17978.110563 TWD); both witnesses report two (16072.833438 TWD).",
-      "disposition": "Witness fails closed. Product tightening needs its own task."
-    },
-    {
-      "class": "RC6 WP6.5",
-      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "The in-repo BFF projection still sums three members (17978.110563 TWD) for Qinghe-only sources with positions_by_underlying holding 10 units of 2330.TWSE, positions_status=unavailable (ledger_book_superseded), only positions_unavailable_reason, or non-empty ledger_book.positions; and, with no Qinghe summary scalars, when the only currency claim is an added earlier sample of a foreign tenant, foreign runtime, no runtime_id or no binding_id. Both witnesses refuse and report two members (16072.833438 TWD).",
-      "disposition": "Witness fails closed. Product tightening needs its own task."
-    },
-    {
-      "class": "RC6 WP6.5",
-      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "With no Qinghe summary scalars the in-repo BFF projection still sums three members (17978.110563 TWD) when the only currency claim is a raw mark_refs entry of a foreign binding, a held mark with a foreign tenant or runtime or no binding_id, or an earlier sample under an unbooked binding or a conflicting capital pool. With scalars it also does so for the foreign-binding ref and the three held-mark cases. Both witnesses refuse and report two members (16072.833438 TWD).",
-      "disposition": "Witness fails closed. Product tightening needs its own task."
-    },
-    {
-      "class": "RC6 WP6.5",
-      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "For Qinghe-only sources the in-repo BFF still sums three members (17978.110563 TWD) when: with no summary scalars, the only currency claim is an earlier sample counting 9 fills against a book of 8 or with a period start after its as_of; with or without scalars, an earlier sample counts 9 fills; with scalars, an earlier sample or its mark_refs names USD. Both witnesses refuse and report two members (16072.833438 TWD).",
-      "disposition": "Witness fails closed. Product tightening needs its own task."
-    },
-    {
-      "class": "RC6 WP6.5",
-      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "The in-repo BFF projection still sums three members (17978.110563 TWD), with or without Qinghe summary scalars, for Qinghe-only sources with: nine distinct _counted_fill_ids against a book of eight, or a non-list _counted_fill_ids; a latest observation with a foreign runtime_binding_id or pnl_binding_id; ledger_book deployment_stage=live or a foreign runtime_binding_id; account_facts deployment_mode=live or a foreign binding_id; a foreign binding_id on paper_account; a foreign runtime_id in raw metrics; last_fill deployment_stage=live. Both witnesses refuse and report two members (16072.833438 TWD). A book cash 0.00009 off is refused by both the BFF and the witnesses.",
-      "disposition": "Witness fails closed. Product tightening needs its own task."
-    },
-    {
-      "class": "RC6 WP6.5",
-      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-      "finding": "For a Qinghe-only paused book whose raw pnl_period states another period (start_at 2099-01-01, as_of 2099-01-02), with or without summary scalars, the in-repo BFF still sums three members (17978.110563 TWD); both witnesses report two (16072.833438 TWD).",
+      "finding": "Re-measured after merging dev (with #9540): the BFF test projection still counts three members for these Qinghe-only mutations of the test matrix, where both witnesses report two (16072.833438 TWD). * = only without summary scalars, + = only with them: account_foreign_binding_id book_before_period book_deployment_stage_live book_foreign_runtime_binding_id book_holds_positions counted_fill_ids_exceed_book counted_fill_ids_not_a_list currency_from_foreign_binding_ref currency_from_foreign_pool_obs* currency_from_foreign_runtime_mark currency_from_foreign_runtime_obs* currency_from_foreign_tenant_mark currency_from_foreign_tenant_obs* currency_from_obs_ahead_of_book_fills* currency_from_obs_period_after_as_of* currency_from_unattributed_runtime_obs* currency_from_unbooked_binding_obs* currency_from_unbound_mark currency_from_unbound_obs* earlier_obs_ahead_of_book_fills earlier_obs_in_other_currency+ earlier_obs_mark_in_other_currency+ facts_deployment_mode_live facts_foreign_binding_id held_underlying_beside_flat_book last_fill_deployment_stage_live obs_foreign_pnl_binding_id obs_foreign_runtime_binding_id positions_status_unavailable positions_unavailable_reason_only raw_metrics_foreign_runtime zero_fills_with_last_fill zero_fills_with_pnl. The projection skips _pulse_matching_record, so the environment, activation-time and future-time cases it also counts as three are left out: the product join refuses them.",
       "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
     }
   ],
