@@ -1034,6 +1034,10 @@ def test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yie
         for phrase in forbidden_legacy:
             assert phrase not in text, f"{name} still contains {phrase!r}"
         assert "from this cycle's" in text, name
+        assert "persona_capability_snapshot if offered and useful" in text, name
+        assert "Only if relied on, copy its canonical_ref verbatim (never snapshot_id or evidence_refs)" in text, name
+        assert "capability status alone, never authorization, research findings or investment rationale" in text, name
+        assert text.count("snapshot canonical_ref") == text.count("from this cycle's"), name
         assert "memory/segment canonical_ref/canonical_ids" in text, name
         assert "prefixed owner" in text, name
         assert "owner_measurement.artifact_refs result IDs" in text, name
