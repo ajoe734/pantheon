@@ -1473,7 +1473,7 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
                     "matched_count": 1, "mismatched_count": 0}}
             freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
             stored = meta.get("normalized_row") or {}
-            if (stored.get("session_chain") or meta.get("session_chain")) and not (stored.get("raw_row") or meta.get("raw_row")):
+            if day and (stored.get("session_chain") or meta.get("session_chain")) and not (stored.get("raw_row") or meta.get("raw_row")):
                 # A stored row without a provider date states when it was acquired: the morning after its session.
                 after = datetime.fromisoformat(f"{day}T00:00:00+00:00") + timedelta(days=1)
                 meta.setdefault("ingest_time", after.strftime("%Y-%m-%dT%H:%M:%SZ"))

@@ -14,7 +14,7 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "6c8ce73c9786c6661b3680b70c0284235f563919",
+  "frozen_review_base_dev_sha": "95402742e86c1477e1cf82bf38b80b0fc41fc5e4",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -185,13 +185,13 @@
   "ci_timeout_seconds": 600,
   "ci_timeout_modified": false,
   "original_def_test_preserved": "126/126",
-  "total_def_test_functions": 172
+  "total_def_test_functions": 176
  },
  "handoff_for_parent_card": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "6c8ce73c9786c6661b3680b70c0284235f563919",
+  "base_dev_sha": "95402742e86c1477e1cf82bf38b80b0fc41fc5e4",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -330,6 +330,26 @@
    "syntax": "bash -n and git diff --check passed",
    "counterexamples": "the new round 18 cases fail on the reviewed head",
    "after_merge": "origin/dev 95402742e8 merged (no overlapping files): source tests 1001 passed, 1 skipped; market refresh 574 passed, 408.97s (wall 411s)"
+  }
+ },
+ "round_19": {
+  "reviewed_head": "e5e0d47b5ec8d136e8590f55e4b64fdffe41716d",
+  "fixes": {
+   "1": "every raw date layer is judged before TAIFEX writes and on SSF readback; a stored contract_family or dataset contradicting the record is refused",
+   "2": "TAIFEX and full-market rows are written only for a governed session whose 13:30 close is at or before the acquisition time",
+   "3": "margin raw security and four balances must match the stored values on preflight, terminal and both previous-session lookups",
+   "4": "a rebuilt broker cursor keeps the symbols the partition proves; a whole-day receipt naming another session is rewritten from the verified partition without a request; the per-session backfill reuse copies only readback values and is unchanged",
+   "5": "frozen base SHA and test function count corrected"
+  },
+  "behaviour_change": "a response for a closed or not yet closed session fails the run; a stored run with the contradictions above is collected again; a stored previous margin row whose raw and stored values disagree stops the next dateless batch",
+  "test_fixture_fixed": "_stub_state_with_ssf_evidence in scripts/test_dev_tw_market_refresh.py raised ValueError for a record with no date at all, failing test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_error; assertions unchanged",
+  "verification": {
+   "source_tests": "ten source test files in two batches: 584 passed in 131.50s; 458 passed, 1 live skipped in 136.60s",
+   "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py after the fixture fix: 581 passed, 464.11s (wall 466s, limit 600s)",
+   "deploy_nonprod_vm": "all 365 cases in two batches: 181 passed, 2 skipped in 324.01s; 182 passed in 533.03s; one unsplit run exceeded 595s and does not count",
+   "workflow_diagnostics": "166 passed, 371.61s",
+   "syntax": "bash -n and git diff --check passed; diff_budget exit 0",
+   "not_run": "hosted CI for this head, hosted or outbound operations"
   }
  }
 }
