@@ -1575,13 +1575,15 @@ class TwseDailyPriceHistorySpider:
         dates: Sequence[str],
         symbols_filter: Sequence[str] | None = None,
         fetched_at: datetime | str | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> list[CollectedItem]:
         """One item per (date, symbol, category) from the four official reports.
 
-        Only the manual components run requests these reports. Daily ``collect()`` uses MI_INDEX.
+        Requested by ``run_volume_components`` (scheduled via ``capture_volume_components`` or manual). Daily ``collect()`` uses MI_INDEX.
         A symbol absent from an odd-lot or fixed-price report
         gets no item for that category (never assumed zero); absent from the complete block report
-        means zero. Any bad report raises and nothing is returned.
+        means zero. Any bad report raises and nothing is returned. With ``clock``, a row is dated
+        when its own report's response arrived, not at ``fetched_at``.
         """
         fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
         allowed = None if symbols_filter is None else {str(s).strip().upper() for s in symbols_filter}
@@ -1592,6 +1594,7 @@ class TwseDailyPriceHistorySpider:
             for category, (report, template, fields, _column, _unit) in TWSE_VOLUME_COMPONENT_REPORTS.items():
                 url = template.format(yyyymmdd=day.replace("-", ""))
                 response = self.fetcher.fetch(url)
+                arrived_iso = fetched_iso if clock is None else utc_iso(clock())
                 if response.http_status != 200 or len(response.body) > 8 * 1024 * 1024:
                     raise TwseVolumeComponentParseError(f"{report}: not a bounded HTTP 200 response")
                 payload = json.loads(response.text)
@@ -1600,6 +1603,7 @@ class TwseDailyPriceHistorySpider:
                     "report": report, "api_endpoint": url, "fields": list(fields),
                     "response_sha256": hashlib.sha256(response.body).hexdigest(),
                     "report_total_row": payload["data"][-1],
+                    "fetched_at": arrived_iso,
                 })
             symbols = sorted(set().union(*(parsed for parsed, _ in reports.values())))
             for symbol in symbols:
@@ -1620,8 +1624,8 @@ class TwseDailyPriceHistorySpider:
                     items.append(CollectedItem(
                         item_id=f"twse-volume-component-{day}-{symbol}-{category}",
                         url=proof["api_endpoint"],
-                        fetched_at=fetched_iso,
-                        published_at=_price_published_at(day, fetched_iso),
+                        fetched_at=proof["fetched_at"],
+                        published_at=_price_published_at(day, proof["fetched_at"]),
                         text=f"TWSE {proof['report']} {symbol} ({day}): {category}={row['volume']} {row['unit']}",
                         lang="zh-TW",
                         hashed_author=None,

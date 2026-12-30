@@ -1702,7 +1702,7 @@ esac
         "last_run_date": "2026-12-28", "last_run_status": "dry_run", "last_run_mode": "dry_run",
         "mode": "dry_run", "warrant_step": {"status": "ok"},
         "stores": {name: {"would_delete_rows": 0, "would_delete_partitions": 0, "would_delete_bytes": 0}
-                   for name in ("daily_bars", "lineage", "snapshot_current", "keyed")},
+                   for name in ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")},
     }
     if case == "malformed":
         volume = {}

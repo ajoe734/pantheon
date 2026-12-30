@@ -124,12 +124,14 @@ def test_price_source_status_and_run_state_are_untouched(tmp_path, test_hasher):
     runner.bundle_writer.update_host_status(
         source_id=SOURCE, status="complete", last_run_at="2026-12-22T06:40:00Z",
         last_run_id="close-2026-12-22-1440")
-    watched = [host / "status.json", host / "bundles" / "status.json", runner.state_store.state_file]
+    watched = [host / "status.json", host / "bundles" / "status.json"]
     before = [p.read_bytes() for p in watched]
+    price = runner.state_store.get_source_state(SOURCE).to_dict()
 
     run(runner)
 
     assert [p.read_bytes() for p in watched] == before
+    assert runner.state_store.get_source_state(SOURCE).to_dict() == price
     index = json.loads((host / "bundles" / "index.json").read_text())
     assert [e["run_id"] for e in index["bundles"]] == [RUN_ID]
 
@@ -141,7 +143,8 @@ def test_access_block_writes_nothing_and_keeps_price_source_state(tmp_path, test
     with pytest.raises(FetchAccessBlockedError):
         run(runner)
     assert bundle_dirs(tmp_path / "host") == []
-    assert not runner.state_store.state_file.exists()
+    assert set(json.loads(runner.state_store.state_file.read_text())["sources"]) == {
+        runner_module.VOLUME_COMPONENTS_STATE_KEY}
 
 
 @pytest.mark.parametrize("gate, error", [("disabled", SourceDisabledError), ("paused", SourcePausedError)])
@@ -212,3 +215,56 @@ def test_cli_access_block_fails_without_output(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
     assert [c["url"] for c in transport.calls] == [component_url("intraday_odd")]
     assert bundle_dirs(tmp_path / "host") == []
+
+
+@pytest.mark.parametrize("symbols, pattern", [
+    (["2330.TPEX"], "explicit symbol list"),
+    (["6488.TWO", "2330.TPEX"], "explicit symbol list"),
+    (["2330."], "invalid volume component symbol list"),
+    (["2330.TWSE", "2330."], "invalid volume component symbol list"),
+])
+def test_non_twse_or_empty_suffix_manual_run_makes_zero_requests(tmp_path, test_hasher, symbols, pattern):
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    with pytest.raises(CollectorConfigError, match=pattern):
+        run(runner, symbols)
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
+
+
+def test_mixed_manual_run_fetches_twse_only(tmp_path, test_hasher):
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    outcome = run(runner, ["6488.TPEX", "2330.TWSE", "2330.TPEX"])
+    rows = [json.loads(line) for line in outcome.bundle.items_path.read_text(encoding="utf-8").splitlines()]
+    assert len(transport.calls) == 4
+    assert {r["symbol"] for r in rows} == {"2330"}
+
+
+@pytest.mark.parametrize("symbols", ["2330.TPEX", "2330."])
+def test_cli_refuses_non_twse_only_or_empty_suffix_without_fetching(tmp_path, monkeypatch, symbols):
+    transport = transport_with()
+    monkeypatch.setattr(runner_module, "LiveScraplingTransport", lambda: transport)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(cli_args(tmp_path, "--symbols", symbols, *DATE_ARGS))
+    assert refused.value.code == 2
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
+
+
+@pytest.mark.parametrize("bad_run_id", [
+    "volume-components-manual|items=bad",
+    "volume-components-manual test",
+    f"volume-components-{'x' * 160}",
+    "volume-components-a..b",
+])
+def test_invalid_component_run_id_rejected_before_any_request(tmp_path, test_hasher, monkeypatch, bad_run_id):
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    with pytest.raises(CollectorConfigError):
+        run(runner, run_id=bad_run_id)
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
+
+    monkeypatch.setattr(runner_module, "LiveScraplingTransport", lambda: transport)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(cli_args(tmp_path, "--symbols", "2330", "--run-id", bad_run_id, *DATE_ARGS))
+    assert refused.value.code == 2
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
