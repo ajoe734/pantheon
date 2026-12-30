@@ -1417,6 +1417,29 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
     return ordered
 
 
+def day_receipts(demand, day):
+    """Only owner receipts within this demand and UTC day, including pre-checkpoint rows."""
+    search = (demand.get("discovery") or {}).get("template_search") or {}
+    return {
+        aid: receipt for aid, receipt in (search.get("attempts") or {}).items()
+        if isinstance(receipt, Mapping) and receipt.get("attempt_day") == day
+        and receipt.get("demand_ref") == demand["demand_id"]
+        and all(receipt.get(key, demand[key]) == demand[key] for key in ("tenant_id", "persona_id"))
+    }
+
+
+def search_checkpoint(demand, run_id, started_at, *, legacy=False):
+    """Rebuild the logical view from the locked demand, independently of process search_id."""
+    prior = (demand.get("discovery") or {}).get("template_search") or {}
+    daily = day_receipts(demand, started_at[:10])
+    same = prior.get("logical_run_id") == run_id and prior.get("run_at", "")[:10] == started_at[:10]
+    ids = set(prior.get("run_attempt_ids") or ()) if same else set()
+    own = [aid for aid, receipt in daily.items() if aid in ids or receipt.get("logical_run_id") == run_id
+           or (legacy and "logical_run_id" not in receipt)]
+    return {"logical_run_id": run_id, "run_at": started_at, "run_attempt_ids": own,
+            "templates_attempted": sum("reused_from" not in daily[aid] for aid in own)}
+
+
 class TemplateDemandSearch:
     """One bounded search, using the same durable gate counters as replication."""
 
@@ -1452,7 +1475,7 @@ class TemplateDemandSearch:
         self.service_statm_path = service_statm_path
         self.clock = clock
 
-    def run(self, demand):
+    def run(self, demand, *, checkpoint=None):
         started = self.clock()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock_path.open("a") as lock:
@@ -1464,12 +1487,22 @@ class TemplateDemandSearch:
                           if r["demand_id"] == demand["demand_id"] and r["persona_id"] == demand["persona_id"])
             if demand["status"] != "open":
                 return demand
-            timestamp = self.store._now().astimezone(timezone.utc).isoformat()
+            now = self.store._now().astimezone(timezone.utc)
+            timestamp = now.isoformat()
+            spent = 0
+            if checkpoint:
+                timestamp = checkpoint["run_at"]
+                # Refresh under flock even when another worker dispatched with a stale snapshot.
+                checkpoint = search_checkpoint(demand, checkpoint["logical_run_id"], timestamp,
+                                               legacy=checkpoint.get("legacy", False))
+                daily = day_receipts(demand, timestamp[:10])
+                spent = sum("reused_from" not in receipt for receipt in daily.values())
+                started = min(started, self.clock() - (now - datetime.fromisoformat(timestamp)).total_seconds())
             sources = _reusable_attempts(rows, demand, timestamp[:10])
             del rows  # retain only compact references while running a backtest
-            return self._run(demand, timestamp, sources, started)
+            return self._run(demand, timestamp, sources, started, checkpoint, spent)
 
-    def _run(self, demand, timestamp, sources, started):
+    def _run(self, demand, timestamp, sources, started, checkpoint, spent):
         from services.research.alpha_replication.admission import evaluate_template_candidate
         from services.research.alpha_replication.revalidation_worker import release_free_memory
         from services.research.candidate_registration import TemplateProofCapturingGate
@@ -1478,6 +1511,9 @@ class TemplateDemandSearch:
         seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)}
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
+        if checkpoint:
+            record.update(checkpoint)
+        carried = record.get("run_attempt_ids", [])
         tried = set(demand["tried_families"])
         previous_evaluations = dict(((demand.get("discovery") or {}).get("template_search") or {})
                                     .get("match_evaluations") or {})
@@ -1495,14 +1531,21 @@ class TemplateDemandSearch:
                 merged = {**previous_evaluations, **evaluations}
                 record["match_evaluations"] = dict(list(merged.items())[-MATCH_EVALUATION_LIMIT:])
             # Demand receipts are cumulative; these ids and counts belong only to this run.
-            record["run_attempt_ids"] = list(record["attempts"])
+            record["run_attempt_ids"] = list(dict.fromkeys([*carried, *record["attempts"]]))
             record["excluded_by_reason"] = dict(sorted(Counter(
                 item["reason"] for item in record["excluded"]
             ).items()))
             return self.store.record_template_search(
                 demand["tenant_id"], demand["demand_id"], record, tried_families=tried)
 
+        def expired():
+            return (self.clock() - started >= RUN_TIME_BUDGET_SECONDS
+                    or (checkpoint and self.store._now().astimezone(timezone.utc).date().isoformat() != timestamp[:10]))
+
         try:
+            if checkpoint and expired():
+                record["reason"] = "run_time_budget_exhausted"
+                return persist()
             context = self.context_loader(demand)
             dataset, universe = context["dataset"], _symbols(context["universe"])
             if not dataset.get("dataset_id") or not dataset.get("source_dataset_refs") or not dataset.get("records"):
@@ -1603,6 +1646,8 @@ class TemplateDemandSearch:
                                _COMPILE_CONVENTION, gate_digest])
                 identity = {"template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
                             "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
+                if checkpoint:
+                    identity["logical_run_id"] = checkpoint["logical_run_id"]
                 if dataset.get("store_version_id") is not None:
                     identity["store_version_id"] = dataset["store_version_id"]
                 if key in sources:
@@ -1611,10 +1656,10 @@ class TemplateDemandSearch:
                     # This run's identity (incl. store_version_id) wins over anything an old receipt carried.
                     record["attempts"][aid] = {**sources[key], **identity}
                     continue
-                if new_attempts >= self.run_budget:
+                if spent + new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
-                if self.clock() - started >= RUN_TIME_BUDGET_SECONDS:
+                if expired():
                     record["reason"] = "run_time_budget_exhausted"
                     break
                 if new_attempts:
@@ -1649,6 +1694,9 @@ class TemplateDemandSearch:
                 aid = artifact["artifact_id"]
                 if aid in previous:
                     continue
+                if checkpoint and expired():
+                    record["reason"] = "run_time_budget_exhausted"
+                    break
                 new_attempts += 1
                 before = self.gate.get_family_total_trial_count(family)
                 response = evaluate_template_candidate(

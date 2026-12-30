@@ -52,6 +52,8 @@ def replay(tmp_path, monkeypatch):
     monkeypatch.setattr(admission, "evaluate_template_candidate", reject)
     search.run(first)
     search.run_budget = 10
+    monkeypatch.setattr("services.research.alpha_replication.shared_stores.SharedReplicationGate",
+                        lambda **_: search.gate)
     monkeypatch.setenv("ALPHA_REPLICATION_DATA_DIR", str(tmp_path / "alpha"))
     monkeypatch.setenv("RESEARCH_REPLICATION_TRIAL_COUNTER_PATH", str(tmp_path / "trials.json"))
     service = _load_service_module(data_dir=str(tmp_path / "service"))

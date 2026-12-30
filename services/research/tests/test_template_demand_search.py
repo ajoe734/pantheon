@@ -1694,6 +1694,7 @@ def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_o
         mod = _load_service_module(data_dir=research_dir)
         monkeypatch.setattr(mod, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
         monkeypatch.setattr(mod, 'utc_now', lambda: wall_clock_iso)
+        monkeypatch.setattr(mod, "_persona_startup_readiness", lambda *_: None)
         monkeypatch.setattr(mod, '_retrain_call', lambda **kw: (
             {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'metadata': {}}
             if kw['service'] == 'persona' else []))
