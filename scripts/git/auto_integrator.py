@@ -146,6 +146,8 @@ PR_CACHE_MAX_BYTES = 131072
 PR_CACHE_WAITING_TTL_SECONDS = 30 * 60
 PR_CACHE_ENTRY_RETENTION_SECONDS = 6 * 3600
 PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 6 * 3600
+WORKFLOW_KEY_CANONICAL_REVIEW_GATE = "canonical_review_gate"
+WORKFLOW_KEY_BRANCH_CI = "branch-ci.yml"
 
 
 @dataclass(frozen=True)
@@ -848,7 +850,7 @@ class PrObservationCache:
                 wf_id = str(v.get("workflow_id") or "").strip() if isinstance(v, Mapping) else ""
                 if (
                     isinstance(v, Mapping)
-                    and wf_id
+                    and wf_id.isdigit()
                     and _safe_cache_timestamp(v.get("cached_at")) is not None
                 ):
                     cleaned_wfs[str(k)] = {"workflow_id": wf_id, "cached_at": float(v["cached_at"])}
@@ -1048,9 +1050,19 @@ class PrObservationCache:
             self.entries.pop(key, None)
             self._dirty = True
 
-    def get_workflow_id(self, repository_slug: str) -> str | None:
+    def _workflow_cache_key(
+        self, repository_slug: str, workflow: str | None = None
+    ) -> str:
         slug = normalize_github_repo_slug(repository_slug).casefold()
-        rec = self.workflow_ids.get(slug)
+        if not slug:
+            return ""
+        wf = str(workflow or "").strip().casefold()
+        if not wf or wf == WORKFLOW_KEY_CANONICAL_REVIEW_GATE:
+            return slug
+        return f"{slug}::{wf}"
+
+    def _valid_cached_workflow_id(self, key: str) -> str | None:
+        rec = self.workflow_ids.get(key)
         if not isinstance(rec, Mapping):
             return None
         cached_at = _safe_cache_timestamp(rec.get("cached_at"))
@@ -1059,15 +1071,61 @@ class PrObservationCache:
         if self._now() - cached_at > PR_CACHE_WORKFLOW_ID_TTL_SECONDS:
             return None
         wf_id = str(rec.get("workflow_id") or "").strip()
-        return wf_id or None
+        if not wf_id.isdigit():
+            return None
+        return wf_id
 
-    def set_workflow_id(self, repository_slug: str, workflow_id: str) -> None:
-        slug = normalize_github_repo_slug(repository_slug).casefold()
+    def get_workflow_id(
+        self, repository_slug: str, *, workflow: str | None = None
+    ) -> str | None:
+        key = self._workflow_cache_key(repository_slug, workflow)
+        if not key:
+            return None
+        wf_id = self._valid_cached_workflow_id(key)
+        if wf_id is None:
+            return None
+        wf_norm = str(workflow or "").strip().casefold()
+        if wf_norm == WORKFLOW_KEY_BRANCH_CI:
+            canonical_slug = normalize_github_repo_slug(repository_slug).casefold()
+            canonical_id = self._valid_cached_workflow_id(canonical_slug)
+            if canonical_id is not None and canonical_id == wf_id:
+                return None
+        return wf_id
+
+    def set_workflow_id(
+        self,
+        repository_slug: str,
+        workflow_id: str,
+        *,
+        workflow: str | None = None,
+    ) -> None:
+        key = self._workflow_cache_key(repository_slug, workflow)
         wf_id = str(workflow_id or "").strip()
-        if not slug or not wf_id:
+        if not key or not wf_id.isdigit():
             return
-        self.workflow_ids[slug] = {"workflow_id": wf_id, "cached_at": self._now()}
+        canonical_slug = normalize_github_repo_slug(repository_slug).casefold()
+        wf_norm = str(workflow or "").strip().casefold()
+        if wf_norm == WORKFLOW_KEY_BRANCH_CI:
+            canonical_id = self._valid_cached_workflow_id(canonical_slug)
+            if canonical_id is not None and canonical_id == wf_id:
+                return
+        elif not wf_norm or wf_norm == WORKFLOW_KEY_CANONICAL_REVIEW_GATE:
+            branch_ci_key = f"{canonical_slug}::{WORKFLOW_KEY_BRANCH_CI}"
+            branch_ci_rec = self.workflow_ids.get(branch_ci_key)
+            if (
+                isinstance(branch_ci_rec, Mapping)
+                and str(branch_ci_rec.get("workflow_id") or "").strip() == wf_id
+            ):
+                self.workflow_ids.pop(branch_ci_key, None)
+        self.workflow_ids[key] = {"workflow_id": wf_id, "cached_at": self._now()}
         self._dirty = True
+
+    def evict_workflow_id(
+        self, repository_slug: str, *, workflow: str | None = None
+    ) -> None:
+        key = self._workflow_cache_key(repository_slug, workflow)
+        if key and self.workflow_ids.pop(key, None) is not None:
+            self._dirty = True
 
     def get_is_required_map(
         self,
@@ -1994,22 +2052,711 @@ def has_full_ci_check_in_rollup(rollup: Any) -> bool:
     return False
 
 
+_REST_RATE_LIMIT_403_RE = re.compile(
+    r"\b(?:http\s+403|403\s+forbidden|status\s+403|rate\s+limit\s+exceeded|"
+    r"secondary\s+rate\s+limit|abuse\s+detection)\b",
+    re.IGNORECASE,
+)
+
+_BRANCH_CI_CHECK_SUITES_GRAPHQL_QUERY = """
+query($owner: String!, $repo: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    object(oid: $oid) {
+      ... on Commit {
+        oid
+        checkSuites(first: 50) {
+          totalCount
+          pageInfo { hasNextPage }
+          nodes {
+            id
+            databaseId
+            status
+            conclusion
+            createdAt
+            updatedAt
+            branch { name }
+            repository { nameWithOwner }
+            matchingPullRequests(first: 10) {
+              totalCount
+              pageInfo { hasNextPage }
+              nodes {
+                number
+                headRefName
+                headRefOid
+                baseRefName
+                repository { nameWithOwner }
+                headRepository { nameWithOwner }
+              }
+            }
+            workflowRun {
+              databaseId
+              event
+              displayTitle
+              runAttempt
+              createdAt
+              updatedAt
+              workflow { databaseId name state }
+              file { path }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+_BRANCH_CI_CHECK_SUITE_JOBS_GRAPHQL_QUERY = """
+query($id: ID!) {
+  node(id: $id) {
+    ... on CheckSuite {
+      id
+      databaseId
+      status
+      conclusion
+      commit { oid }
+      workflowRun { databaseId runAttempt }
+      checkRuns(first: 50, filterBy: {checkType: LATEST}) {
+        totalCount
+        pageInfo { hasNextPage }
+        nodes {
+          databaseId
+          name
+          status
+          conclusion
+          detailsUrl
+          steps(first: 80) {
+            totalCount
+            pageInfo { hasNextPage }
+            nodes {
+              name
+              status
+              conclusion
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _is_rest_rate_limit_or_403(error: Exception | str) -> bool:
+    text = str(error or "")
+    return bool(_REST_RATE_LIMIT_403_RE.search(text))
+
+
+def _is_not_found_error(error: Exception | str) -> bool:
+    if isinstance(error, Exception):
+        try:
+            if github_review_bridge._is_not_found(error):
+                return True
+        except Exception:
+            pass
+    text = str(error or "").casefold()
+    return "http 404" in text or "not found" in text
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _normalize_graphql_state(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
+def _is_untruncated_connection(conn: Any) -> tuple[list[Any] | None, str]:
+    if not isinstance(conn, Mapping):
+        return None, "missing GraphQL connection"
+    page_info = conn.get("pageInfo")
+    nodes = conn.get("nodes")
+    total_count = conn.get("totalCount")
+    if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not False:
+        return None, "GraphQL connection is truncated or missing pageInfo"
+    if not isinstance(nodes, list):
+        return None, "GraphQL connection nodes malformed"
+    if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count != len(nodes):
+        return None, "GraphQL connection totalCount does not match nodes"
+    return nodes, ""
+
+
+class _BranchCiWorkflowCachingRunner:
+    """Cache only the repository's Branch CI Gate workflow ID on REST lookup."""
+
+    def __init__(
+        self,
+        json_runner: GitHubJsonCommandRunner,
+        *,
+        repository: str,
+        observation_cache: PrObservationCache | None,
+        use_cache: bool = True,
+    ) -> None:
+        self._json_runner = json_runner
+        self._repository = repository
+        self._observation_cache = observation_cache
+        self._use_cache = use_cache
+        self._workflows_endpoint = f"repos/{repository}/actions/workflows?per_page=100"
+        self.used_cache = False
+        self.live_workflow_id: str | None = None
+
+    def run_json(
+        self,
+        args: Sequence[str],
+        *,
+        payload: Mapping[str, Any] | None = None,
+    ) -> Any:
+        cmd = [str(arg) for arg in args]
+        is_workflows_list = (
+            payload is None
+            and cmd[:2] == ["gh", "api"]
+            and len(cmd) == 3
+            and cmd[2] == self._workflows_endpoint
+        )
+        if is_workflows_list and self._use_cache and self._observation_cache is not None:
+            cached_wf_id = self._observation_cache.get_workflow_id(
+                self._repository, workflow=WORKFLOW_KEY_BRANCH_CI
+            )
+            if cached_wf_id:
+                self.used_cache = True
+                return {
+                    "workflows": [
+                        {
+                            "id": int(cached_wf_id),
+                            "name": FULL_CI_WORKFLOW_NAME,
+                            "state": "active",
+                        }
+                    ]
+                }
+        if payload is None:
+            result = self._json_runner.run_json(cmd)
+        else:
+            result = self._json_runner.run_json(cmd, payload=payload)
+        if is_workflows_list and isinstance(result, Mapping):
+            workflows = result.get("workflows")
+            if isinstance(workflows, list):
+                matches = [
+                    wf
+                    for wf in workflows
+                    if isinstance(wf, Mapping)
+                    and str(wf.get("name") or "").strip()
+                    in github_review_bridge.BRANCH_CI_WORKFLOW_NAMES
+                    and str(wf.get("state") or "").strip().lower() == "active"
+                    and str(wf.get("id") or "").strip().isdigit()
+                ]
+                if len(matches) == 1:
+                    wf_id = str(matches[0]["id"]).strip()
+                    self.live_workflow_id = wf_id
+                    if self._observation_cache is not None:
+                        self._observation_cache.set_workflow_id(
+                            self._repository, wf_id, workflow=WORKFLOW_KEY_BRANCH_CI
+                        )
+        return result
+
+
+class _StaticWorkflowRunsJsonRunner:
+    """Expose already-fetched GraphQL check-suite runs to bridge evaluation."""
+
+    def __init__(
+        self,
+        *,
+        repository: str,
+        workflow_id: str,
+        runs: Sequence[Mapping[str, Any]],
+    ) -> None:
+        self._repository = repository
+        self._workflow_id = workflow_id
+        self._runs = [dict(run) for run in runs]
+        self._workflows_endpoint = f"repos/{repository}/actions/workflows?per_page=100"
+        self._runs_prefix = f"repos/{repository}/actions/workflows/{workflow_id}/runs"
+
+    def run_json(
+        self,
+        args: Sequence[str],
+        *,
+        payload: Mapping[str, Any] | None = None,
+    ) -> Any:
+        del payload
+        cmd = [str(arg) for arg in args]
+        if len(cmd) == 3 and cmd[:2] == ["gh", "api"]:
+            if cmd[2] == self._workflows_endpoint:
+                return {
+                    "workflows": [
+                        {
+                            "id": int(self._workflow_id),
+                            "name": FULL_CI_WORKFLOW_NAME,
+                            "state": "active",
+                        }
+                    ]
+                }
+            if cmd[2].startswith(self._runs_prefix):
+                return {"total_count": len(self._runs), "workflow_runs": self._runs}
+        raise github_review_bridge.GitHubReviewBridgeError(
+            f"unexpected static GraphQL evaluation call: {' '.join(cmd)}"
+        )
+
+
+def _fetch_branch_ci_runs_graphql(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    repository: str,
+    head_sha: str,
+) -> tuple[str | None, list[dict[str, Any]], str]:
+    """Fetch PR-bound Branch CI Gate check suites for ``head_sha`` via GraphQL.
+
+    Returns ``(workflow_id, runs, problem)``. Fails closed on GraphQL errors,
+    wrong repository/commit/workflow identity, ambiguous workflows, or any
+    truncation.
+    """
+    if "/" not in repository:
+        return None, [], "invalid repository slug"
+    owner, repo = repository.split("/", 1)
+    norm_head = str(head_sha or "").strip().lower()
+    if not owner or not repo or not norm_head:
+        return None, [], "missing repository or head SHA"
+    try:
+        payload = json_runner.run_json(
+            [
+                "gh",
+                "api",
+                "graphql",
+                "-F",
+                f"owner={owner}",
+                "-F",
+                f"repo={repo}",
+                "-F",
+                f"oid={norm_head}",
+                "-f",
+                f"query={_BRANCH_CI_CHECK_SUITES_GRAPHQL_QUERY}",
+            ]
+        )
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception as exc:
+        return None, [], f"GraphQL checkSuites query failed: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, [], "GraphQL checkSuites payload malformed"
+    if payload.get("errors"):
+        return None, [], "GraphQL checkSuites returned errors"
+    data = payload.get("data")
+    repo_obj = data.get("repository") if isinstance(data, Mapping) else None
+    if not isinstance(repo_obj, Mapping):
+        return None, [], "GraphQL repository missing"
+    repo_name = str(repo_obj.get("nameWithOwner") or "").strip()
+    if repo_name.casefold() != repository.casefold():
+        return None, [], "GraphQL repository mismatch"
+    commit_obj = repo_obj.get("object")
+    if not isinstance(commit_obj, Mapping):
+        return None, [], "GraphQL commit missing"
+    if str(commit_obj.get("oid") or "").strip().lower() != norm_head:
+        return None, [], "GraphQL commit oid mismatch"
+    suite_nodes, suite_problem = _is_untruncated_connection(commit_obj.get("checkSuites"))
+    if suite_nodes is None:
+        return None, [], f"GraphQL checkSuites: {suite_problem}"
+
+    seen_wf_ids: set[int] = set()
+    runs: list[dict[str, Any]] = []
+    expected_path = f".github/workflows/{FULL_CI_WORKFLOW_FILE}"
+    for node in suite_nodes:
+        if not isinstance(node, Mapping):
+            return None, [], "GraphQL checkSuite node malformed"
+        wfr = node.get("workflowRun")
+        if wfr is None:
+            continue
+        if not isinstance(wfr, Mapping):
+            return None, [], "GraphQL workflowRun malformed"
+        wf = wfr.get("workflow")
+        wf_file = wfr.get("file")
+        if not isinstance(wf, Mapping) or not isinstance(wf_file, Mapping):
+            return None, [], "GraphQL workflow identity missing"
+        wf_name = str(wf.get("name") or "").strip()
+        wf_path = str(wf_file.get("path") or "").strip().split("@")[0]
+        name_match = wf_name in github_review_bridge.BRANCH_CI_WORKFLOW_NAMES
+        path_match = wf_path == expected_path
+        if not name_match and not path_match:
+            continue
+        if name_match != path_match:
+            return None, [], "ambiguous Branch CI workflow identity in GraphQL check suite"
+        if str(wf.get("state") or "").strip().upper() != "ACTIVE":
+            return None, [], "Branch CI Gate workflow is not active in GraphQL"
+        wf_db_id = wf.get("databaseId")
+        if not _is_positive_int(wf_db_id):
+            return None, [], "invalid Branch CI workflow databaseId in GraphQL"
+        seen_wf_ids.add(wf_db_id)
+        if len(seen_wf_ids) > 1:
+            return None, [], "multiple Branch CI workflow IDs in GraphQL check suites"
+        suite_repo_obj = node.get("repository")
+        suite_repo = (
+            str(suite_repo_obj.get("nameWithOwner") or "").strip()
+            if isinstance(suite_repo_obj, Mapping)
+            else ""
+        )
+        if suite_repo.casefold() != repository.casefold():
+            return None, [], "GraphQL checkSuite repository mismatch"
+        suite_id = str(node.get("id") or "").strip()
+        wfr_db_id = wfr.get("databaseId")
+        run_attempt = wfr.get("runAttempt")
+        if not suite_id or not _is_positive_int(wfr_db_id) or not _is_positive_int(run_attempt):
+            return None, [], "invalid GraphQL checkSuite or workflowRun identity"
+        event = str(wfr.get("event") or "").strip()
+        if not event:
+            return None, [], "GraphQL workflowRun event missing"
+        if event != "workflow_dispatch":
+            continue
+        pr_nodes, pr_problem = _is_untruncated_connection(node.get("matchingPullRequests"))
+        if pr_nodes is None:
+            return None, [], f"GraphQL matchingPullRequests: {pr_problem}"
+        bound_prs: list[dict[str, Any]] = []
+        for pr_node in pr_nodes:
+            if not isinstance(pr_node, Mapping):
+                return None, [], "GraphQL matchingPullRequests node malformed"
+            pr_num = pr_node.get("number")
+            pr_head_sha = str(pr_node.get("headRefOid") or "").strip().lower()
+            pr_head_ref = str(pr_node.get("headRefName") or "").strip()
+            pr_base_ref = str(pr_node.get("baseRefName") or "").strip()
+            if not _is_positive_int(pr_num) or not pr_head_sha or not pr_head_ref or not pr_base_ref:
+                return None, [], "GraphQL matchingPullRequests entry incomplete"
+            bound_prs.append(
+                {
+                    "number": pr_num,
+                    "head": {"sha": pr_head_sha, "ref": pr_head_ref},
+                    "base": {"ref": pr_base_ref},
+                }
+            )
+        head_repo_slug = ""
+        if len(pr_nodes) == 1:
+            pr_repo_obj = pr_nodes[0].get("repository")
+            head_repo_obj = pr_nodes[0].get("headRepository")
+            pr_repo_name = (
+                str(pr_repo_obj.get("nameWithOwner") or "").strip()
+                if isinstance(pr_repo_obj, Mapping)
+                else ""
+            )
+            head_repo_name = (
+                str(head_repo_obj.get("nameWithOwner") or "").strip()
+                if isinstance(head_repo_obj, Mapping)
+                else ""
+            )
+            if pr_repo_name.casefold() == repository.casefold() and head_repo_name:
+                head_repo_slug = head_repo_name
+        branch_obj = node.get("branch")
+        branch_name = (
+            str(branch_obj.get("name") or "").strip()
+            if isinstance(branch_obj, Mapping)
+            else ""
+        )
+        created_at = str(wfr.get("createdAt") or node.get("createdAt") or "").strip()
+        updated_at = str(wfr.get("updatedAt") or node.get("updatedAt") or "").strip()
+        runs.append(
+            {
+                "id": wfr_db_id,
+                "workflow_id": wf_db_id,
+                "run_attempt": run_attempt,
+                "run_started_at": created_at,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "path": wf_path,
+                "repository": {"full_name": suite_repo},
+                "head_repository": {"full_name": head_repo_slug},
+                "pull_requests": bound_prs,
+                "event": event,
+                "head_sha": norm_head,
+                "head_branch": branch_name,
+                "display_title": str(wfr.get("displayTitle") or "").strip(),
+                "status": _normalize_graphql_state(node.get("status")) or "",
+                "conclusion": _normalize_graphql_state(node.get("conclusion")),
+                "_graphql_check_suite_id": suite_id,
+                "_graphql_source": True,
+            }
+        )
+    if not seen_wf_ids:
+        return None, [], "no matching active Branch CI Gate check suite found via GraphQL"
+    if len(runs) > 1 and any(run.get("run_attempt", 1) > 1 for run in runs):
+        created_ts = [_parse_github_timestamp(run.get("created_at")) for run in runs]
+        updated_ts = [_parse_github_timestamp(run.get("updated_at")) for run in runs]
+        if None in created_ts or None in updated_ts:
+            return None, [], "ambiguous latest run order across rerun attempts in GraphQL"
+        max_created = max(ts for ts in created_ts if ts is not None)
+        max_updated = max(ts for ts in updated_ts if ts is not None)
+        if created_ts.count(max_created) != 1 or updated_ts.count(max_updated) != 1:
+            return None, [], "ambiguous latest run order across rerun attempts in GraphQL"
+        if created_ts.index(max_created) != updated_ts.index(max_updated):
+            return None, [], "ambiguous latest run order across rerun attempts in GraphQL"
+    return str(next(iter(seen_wf_ids))), runs, ""
+
+
+def _fetch_check_suite_jobs_graphql(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    repository: str,
+    run: Mapping[str, Any],
+    head_sha: str,
+    attempt: int,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Fetch latest CheckRun jobs and steps for a verified CheckSuite via GraphQL."""
+    from urllib.parse import urlparse
+
+    norm_head = str(head_sha or "").strip().lower()
+    run_id = run.get("id")
+    if not _is_positive_int(run_id) or not _is_positive_int(attempt):
+        return None, "invalid run or attempt for GraphQL jobs lookup"
+    check_suite_id = str(run.get("_graphql_check_suite_id") or "").strip()
+    if not check_suite_id:
+        _wf_id, gql_runs, problem = _fetch_branch_ci_runs_graphql(
+            json_runner, repository=repository, head_sha=norm_head
+        )
+        if problem:
+            return None, f"GraphQL suite lookup failed: {problem}"
+        matches = [
+            item
+            for item in gql_runs
+            if item.get("id") == run_id
+            and item.get("run_attempt") == attempt
+            and str(item.get("head_sha") or "").strip().lower() == norm_head
+        ]
+        if len(matches) != 1:
+            return None, "could not uniquely resolve GraphQL check suite for run attempt"
+        check_suite_id = str(matches[0].get("_graphql_check_suite_id") or "").strip()
+        if not check_suite_id:
+            return None, "GraphQL check suite ID missing"
+    try:
+        payload = json_runner.run_json(
+            [
+                "gh",
+                "api",
+                "graphql",
+                "-F",
+                f"id={check_suite_id}",
+                "-f",
+                f"query={_BRANCH_CI_CHECK_SUITE_JOBS_GRAPHQL_QUERY}",
+            ]
+        )
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception as exc:
+        return None, f"GraphQL checkSuite jobs query failed: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, "GraphQL checkSuite jobs payload malformed"
+    if payload.get("errors"):
+        return None, "GraphQL checkSuite jobs returned errors"
+    data = payload.get("data")
+    node = data.get("node") if isinstance(data, Mapping) else None
+    if not isinstance(node, Mapping):
+        return None, "GraphQL checkSuite node missing"
+    if str(node.get("id") or "").strip() != check_suite_id:
+        return None, "GraphQL checkSuite node id mismatch"
+    commit_obj = node.get("commit")
+    if not isinstance(commit_obj, Mapping) or str(commit_obj.get("oid") or "").strip().lower() != norm_head:
+        return None, "GraphQL checkSuite commit mismatch"
+    wfr = node.get("workflowRun")
+    if (
+        not isinstance(wfr, Mapping)
+        or wfr.get("databaseId") != run_id
+        or wfr.get("runAttempt") != attempt
+    ):
+        return None, "GraphQL checkSuite run or attempt mismatch"
+    if _normalize_graphql_state(node.get("status")) != "completed":
+        return None, "GraphQL checkSuite is not completed"
+    if _normalize_graphql_state(node.get("conclusion")) != _normalize_graphql_state(run.get("conclusion")):
+        return None, "GraphQL checkSuite conclusion mismatch"
+    cr_nodes, cr_problem = _is_untruncated_connection(node.get("checkRuns"))
+    if cr_nodes is None:
+        return None, f"GraphQL checkRuns: {cr_problem}"
+
+    jobs: list[dict[str, Any]] = []
+    for cr in cr_nodes:
+        if not isinstance(cr, Mapping):
+            return None, "GraphQL checkRun node malformed"
+        cr_id = cr.get("databaseId")
+        cr_name = str(cr.get("name") or "").strip()
+        if not _is_positive_int(cr_id) or not cr_name:
+            return None, "GraphQL checkRun missing id or name"
+        details_url = str(cr.get("detailsUrl") or "").strip()
+        if not details_url:
+            return None, "GraphQL checkRun missing detailsUrl"
+        parsed_url = urlparse(details_url)
+        expected_suffix = f"/actions/runs/{run_id}/job/{cr_id}"
+        expected_path = f"/{repository.casefold()}{expected_suffix}"
+        url_path = parsed_url.path.rstrip("/").casefold()
+        if parsed_url.scheme:
+            if url_path != expected_path:
+                return None, "GraphQL job detailsUrl does not match repository, run, or job"
+        elif not url_path.endswith(expected_suffix):
+            return None, "GraphQL job detailsUrl does not match run or job"
+        step_nodes, step_problem = _is_untruncated_connection(cr.get("steps"))
+        if step_nodes is None:
+            return None, f"GraphQL checkRun steps: {step_problem}"
+        steps: list[dict[str, Any]] = []
+        for step in step_nodes:
+            if not isinstance(step, Mapping) or not str(step.get("name") or "").strip():
+                return None, "GraphQL checkRun step malformed"
+            steps.append(
+                {
+                    "name": str(step["name"]),
+                    "status": _normalize_graphql_state(step.get("status")) or "",
+                    "conclusion": _normalize_graphql_state(step.get("conclusion")),
+                }
+            )
+        jobs.append(
+            {
+                "id": cr_id,
+                "name": cr_name,
+                "status": _normalize_graphql_state(cr.get("status")) or "",
+                "conclusion": _normalize_graphql_state(cr.get("conclusion")),
+                "head_sha": norm_head,
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "steps": steps,
+            }
+        )
+    return jobs, ""
+
+
 def inspect_full_ci_dispatch_state(
     json_runner: GitHubJsonCommandRunner,
     *,
     repository: str,
     binding: github_review_bridge.ReviewBinding,
     now: float | None = None,
+    observation_cache: PrObservationCache | None = None,
 ) -> github_review_bridge.FullCiDispatchState:
-    """Return tri-state dispatch status for ``(binding.pr, binding.head_sha)``."""
+    """Return tri-state dispatch status for ``(binding.pr, binding.head_sha)``.
 
-    return github_review_bridge.inspect_branch_ci_dispatch_state(
-        json_runner,
-        repository=repository,
-        binding=binding,
-        now=now,
-        recent_min_interval_seconds=FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS,
-    )
+    Caches the repository's Branch CI Gate ``workflow_id`` separately from the
+    canonical review gate inside ``PrObservationCache``. When a cached ID hits
+    HTTP 404, returns runs from another workflow, or yields ``not_dispatched``,
+    it revalidates live before allowing any caller to dispatch CI. Under REST
+    HTTP 403/rate-limit exhaustion, falls back to fail-closed GraphQL
+    ``checkSuites`` inspection without ever returning ``not_dispatched``.
+    """
+
+    def _run_bridge_check(
+        *, use_cache: bool
+    ) -> tuple[github_review_bridge.FullCiDispatchState, _BranchCiWorkflowCachingRunner]:
+        caching_runner = _BranchCiWorkflowCachingRunner(
+            json_runner,
+            repository=repository,
+            observation_cache=observation_cache,
+            use_cache=use_cache,
+        )
+        checked = github_review_bridge.inspect_branch_ci_dispatch_state(
+            caching_runner,
+            repository=repository,
+            binding=binding,
+            now=now,
+            recent_min_interval_seconds=FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS,
+        )
+        return checked, caching_runner
+
+    state, caching_runner = _run_bridge_check(use_cache=observation_cache is not None)
+    expected_path = f".github/workflows/{FULL_CI_WORKFLOW_FILE}"
+    if caching_runner.used_cache:
+        wrong_workflow_run = bool(
+            state.fetched_runs
+            and any(
+                isinstance(run, Mapping)
+                and str(run.get("path") or "").strip()
+                and str(run.get("path") or "").strip().split("@")[0] != expected_path
+                for run in state.fetched_runs
+            )
+        )
+        cached_not_found = (
+            state.status == github_review_bridge.FULL_CI_STATUS_UNKNOWN
+            and _is_not_found_error(state.detail)
+        )
+        needs_live_recheck = (
+            wrong_workflow_run
+            or cached_not_found
+            or state.status == github_review_bridge.FULL_CI_STATUS_NOT_DISPATCHED
+        )
+        if needs_live_recheck:
+            if (wrong_workflow_run or cached_not_found) and observation_cache is not None:
+                observation_cache.evict_workflow_id(
+                    repository, workflow=WORKFLOW_KEY_BRANCH_CI
+                )
+            live_state, live_runner = _run_bridge_check(use_cache=False)
+            if (
+                live_state.status == github_review_bridge.FULL_CI_STATUS_UNSUPPORTED
+                and observation_cache is not None
+            ):
+                observation_cache.evict_workflow_id(
+                    repository, workflow=WORKFLOW_KEY_BRANCH_CI
+                )
+            if (
+                live_runner.live_workflow_id is not None
+                and state.workflow_id
+                and live_runner.live_workflow_id != state.workflow_id
+                and observation_cache is not None
+            ):
+                observation_cache.set_workflow_id(
+                    repository,
+                    live_runner.live_workflow_id,
+                    workflow=WORKFLOW_KEY_BRANCH_CI,
+                )
+            state = live_state
+
+    if (
+        state.status == github_review_bridge.FULL_CI_STATUS_UNKNOWN
+        and _is_rest_rate_limit_or_403(state.detail)
+    ):
+        gql_wf_id, gql_runs, gql_problem = _fetch_branch_ci_runs_graphql(
+            json_runner, repository=repository, head_sha=binding.head_sha
+        )
+        if gql_problem or not gql_wf_id:
+            return github_review_bridge.FullCiDispatchState(
+                status=github_review_bridge.FULL_CI_STATUS_UNKNOWN,
+                detail=f"{state.detail}; GraphQL fallback unavailable: {gql_problem}",
+            )
+        if observation_cache is not None:
+            observation_cache.set_workflow_id(
+                repository, gql_wf_id, workflow=WORKFLOW_KEY_BRANCH_CI
+            )
+        gql_runner = _StaticWorkflowRunsJsonRunner(
+            repository=repository,
+            workflow_id=gql_wf_id,
+            runs=gql_runs,
+        )
+        gql_state = github_review_bridge.inspect_branch_ci_dispatch_state(
+            gql_runner,
+            repository=repository,
+            binding=binding,
+            now=now,
+            recent_min_interval_seconds=FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS,
+        )
+        if gql_state.status == github_review_bridge.FULL_CI_STATUS_NOT_DISPATCHED:
+            if (
+                gql_state.run_status == "completed"
+                and gql_state.run_conclusion
+                in github_review_bridge.FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS
+                and gql_state.fetched_runs
+            ):
+                return github_review_bridge.FullCiDispatchState(
+                    status=github_review_bridge.FULL_CI_STATUS_UNKNOWN,
+                    detail=(
+                        f"{gql_state.detail} (GraphQL fallback under REST 403; "
+                        "refusing re-dispatch)"
+                    ),
+                    workflow_id=gql_state.workflow_id,
+                    run_id=gql_state.run_id,
+                    run_status=gql_state.run_status,
+                    run_conclusion=gql_state.run_conclusion,
+                    fetched_runs=gql_state.fetched_runs,
+                )
+            return github_review_bridge.FullCiDispatchState(
+                status=github_review_bridge.FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"{state.detail}; GraphQL fallback found no verified Branch CI Gate "
+                    f"run for PR #{binding.pr} ({binding.head_sha[:12]})"
+                ),
+                workflow_id=gql_state.workflow_id,
+            )
+        return gql_state
+
+    return state
 
 
 def outstanding_full_ci_dispatch_wait(
@@ -2021,6 +2768,7 @@ def outstanding_full_ci_dispatch_wait(
     head_branch: str = "",
     base: str = "dev",
     now: float | None = None,
+    observation_cache: PrObservationCache | None = None,
 ) -> str | None:
     """Describe why full Branch CI should NOT be re-dispatched (dispatched or unknown)."""
 
@@ -2031,7 +2779,11 @@ def outstanding_full_ci_dispatch_wait(
         base=base,
     )
     state = inspect_full_ci_dispatch_state(
-        json_runner, repository=repository, binding=binding, now=now
+        json_runner,
+        repository=repository,
+        binding=binding,
+        now=now,
+        observation_cache=observation_cache,
     )
     if state.status == github_review_bridge.FULL_CI_STATUS_DISPATCHED:
         return state.detail
@@ -2160,17 +2912,44 @@ def _select_latest_bound_full_ci_run_and_jobs(
     attempt = run["run_attempt"]
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
         return None, (), {}, "invalid run attempt"
-    payload = json_runner.run_json(
-        [
-            "gh",
-            "api",
-            f"repos/{repository}/actions/runs/{run['id']}/attempts/{attempt}"
-            "/jobs?per_page=100",
-        ]
-    )
-    jobs = payload["jobs"]
-    if payload["total_count"] != len(jobs):
-        return None, (), {}, "job list is truncated"
+    if run.get("_graphql_source"):
+        jobs, jobs_problem = _fetch_check_suite_jobs_graphql(
+            json_runner,
+            repository=repository,
+            run=run,
+            head_sha=head_sha,
+            attempt=attempt,
+        )
+        if jobs is None:
+            return None, (), {}, jobs_problem
+    else:
+        try:
+            payload = json_runner.run_json(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repository}/actions/runs/{run['id']}/attempts/{attempt}"
+                    "/jobs?per_page=100",
+                ]
+            )
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception as exc:
+            if not _is_rest_rate_limit_or_403(exc):
+                raise
+            jobs, jobs_problem = _fetch_check_suite_jobs_graphql(
+                json_runner,
+                repository=repository,
+                run=run,
+                head_sha=head_sha,
+                attempt=attempt,
+            )
+            if jobs is None:
+                return None, (), {}, jobs_problem
+        else:
+            jobs = payload["jobs"]
+            if payload["total_count"] != len(jobs):
+                return None, (), {}, "job list is truncated"
     if any(
         (job["run_id"], job["run_attempt"], job["head_sha"])
         != (run["id"], attempt, head_sha)
@@ -2598,11 +3377,15 @@ def judge_published_full_ci_failure(
     binding: github_review_bridge.ReviewBinding,
     required_contexts: Sequence[str],
     published: frozenset[str],
+    observation_cache: PrObservationCache | None = None,
 ) -> FailedFullCiVerdict:
     """Ask the latest attempt for this PR head whether a published red still holds."""
 
     state = inspect_full_ci_dispatch_state(
-        json_runner, repository=repository, binding=binding
+        json_runner,
+        repository=repository,
+        binding=binding,
+        observation_cache=observation_cache,
     )
     if state.fetched_runs is None:
         return FailedFullCiVerdict("unknown", state.detail)
@@ -3950,6 +4733,7 @@ def revalidate_before_merge(
     prior_decision: review_gate.GateDecision,
     prior_pr_number: int | None,
     config: Mapping[str, Any],
+    observation_cache: PrObservationCache | None = None,
 ) -> tuple[Mapping[str, Any], review_gate.GateDecision, CheckSummary]:
     """Re-read canonical authority and the exact live PR immediately before merge."""
 
@@ -4137,6 +4921,7 @@ def revalidate_before_merge(
                 binding=binding,
                 required_contexts=repo_required_checks,
                 published=published,
+                observation_cache=observation_cache,
             )
         unproven = verdict is not None and verdict.kind not in {
             "test_failure",
@@ -4166,6 +4951,7 @@ def revalidate_before_merge(
             json_runner,
             repository=repo_slug,
             binding=binding,
+            observation_cache=observation_cache,
         )
         run_failed = (
             dispatch_state.run_status == "completed"
@@ -5407,6 +6193,7 @@ def _integrate_candidate_body(
             ),
             required_contexts=repo_required_checks,
             published=published,
+            observation_cache=observation_cache,
         )
         if verdict.kind not in {"test_failure", "workflow_drift"}:
             if observation_cache is not None:
@@ -5749,7 +6536,10 @@ def _integrate_candidate_body(
         )
         json_runner = GitHubJsonCommandRunner(runner, root=target_root)
         dispatch_state = inspect_full_ci_dispatch_state(
-            json_runner, repository=repo_slug, binding=binding
+            json_runner,
+            repository=repo_slug,
+            binding=binding,
+            observation_cache=observation_cache,
         )
         if dispatch_state.is_succeeded and checks.state in {"pending", "green"}:
             missing_required = missing_required_only(
@@ -6349,6 +7139,7 @@ def _integrate_candidate_body(
                     prior_decision=decision,
                     prior_pr_number=number,
                     config=config,
+                    observation_cache=observation_cache,
                 )
                 if execute:
                     merge_proc = runner.run(

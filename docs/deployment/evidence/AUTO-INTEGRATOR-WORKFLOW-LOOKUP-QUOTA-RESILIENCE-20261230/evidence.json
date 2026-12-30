@@ -1,0 +1,70 @@
+{
+  "schema": "pantheon-task-evidence/v1",
+  "task_id": "AUTO-INTEGRATOR-WORKFLOW-LOOKUP-QUOTA-RESILIENCE-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "problem_register_class": "RC1",
+  "base_sha": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "incident_reproduction": {
+    "pr": 9522,
+    "head_sha": "718410ebe7569129f5f6429e42c3d48f9ecaf54c",
+    "branch_ci_run_id": 52683358928,
+    "branch_ci_workflow_id": 278205246,
+    "symptom": "REST gh api repos/ajoe734/pantheon/actions/workflows?per_page=100 returned HTTP 403 under shared-token rate exhaustion while GraphQL remained available, stalling PR #9522 for 15+ minutes.",
+    "isolated_repro_command": "inspect_full_ci_dispatch_state(Repro403(), repository='ajoe734/pantheon', binding=ReviewBinding(pr=9522, ...))",
+    "isolated_repro_before": "unknown Branch CI workflow lookup failed: gh: API rate limit exceeded (HTTP 403) calls: [['gh', 'api', 'repos/ajoe734/pantheon/actions/workflows?per_page=100']]",
+    "shared_bridge_assessment": "scripts/git/github_review_bridge.py did not require modification; per-workflow caching, wrong-workflow eviction, and fail-closed GraphQL checkSuites fallback are all contained cleanly in the scripts/git/auto_integrator.py caller layer."
+  },
+  "changes": {
+    "scripts/git/auto_integrator.py": [
+      "Added WORKFLOW_KEY_CANONICAL_REVIEW_GATE ('canonical_review_gate') and WORKFLOW_KEY_BRANCH_CI ('branch-ci.yml') inside PrObservationCache, keeping canonical gate IDs on bare '<owner>/<repo>' and Branch CI Gate IDs on '<owner>/<repo>::branch-ci.yml'.",
+      "Hardened PrObservationCache._load, get_workflow_id, set_workflow_id, and added evict_workflow_id to require numeric workflow IDs, isolate repo/workflow keys, prevent Branch CI from aliasing the canonical gate ID (including tampered on-disk entries), and evict colliding Branch CI entries when canonical gate ID is stored.",
+      "Added _BranchCiWorkflowCachingRunner and live revalidation in inspect_full_ci_dispatch_state: HTTP 404, non-branch-ci.yml run paths, or not_dispatched results on a cached ID trigger eviction (on 404/wrong-workflow) and live inventory revalidation before any CI dispatch.",
+      "Added fail-closed GraphQL checkSuites and checkRuns/steps fallback (_fetch_branch_ci_runs_graphql, _fetch_check_suite_jobs_graphql) on REST HTTP 403 / rate-limit exhaustion for workflow lookup, runs lookup, and run-attempt jobs lookup (live-verified at 1+1=2 GraphQL points). Enforces repo, commit SHA, active workflow name + path (.github/workflows/branch-ci.yml), unique workflow ID, workflow_dispatch event, exact PR binding and non-fork headRepository, latest runAttempt (and fails closed if createdAt vs updatedAt disagree across multi-run rerun attempts), detailsUrl, and non-truncated pageInfo/totalCount across suites/PRs/checkRuns/steps.",
+      "GraphQL fallback never returns not_dispatched under REST 403, preventing duplicate CI dispatches; pending/missing/ambiguous/mismatched/truncated suites remain waiting (unknown), while proven failed required jobs still report blocked (ci-red) or final-ci-red.",
+      "Propagated observation_cache through judge_published_full_ci_failure, outstanding_full_ci_dispatch_wait, _integrate_candidate_body, and revalidate_before_merge (workflow_id lookup only; PR/rollup fetching in revalidate_before_merge remains strictly bypass_cache=True)."
+    ],
+    "scripts/git/test_auto_integrator.py": [
+      "Added BranchCiWorkflowQuotaResilienceTests covering cross-process warm cache hit under HTTP 403 merging PR #9522, 6h TTL expiry and idle save() cleanup, repo/workflow isolation and canonical-alias rejection (including tampered JSON and non-digit IDs), wrong-workflow/404/empty-cache eviction and live revalidation, cold-cache REST 403 GraphQL fallback end-to-end merge, REST runs OK + REST jobs 403 GraphQL jobs fallback, and 22 fail-closed negative counterexamples (pending, incomplete job, failed required job ci-red, missing pin, missing merge-tree step, wrong head/PR/base/fork, wrong/mismatched/inactive workflow, truncated suites/runs/steps, attempt mismatch, ambiguous rerun-attempt order, newer active run, no matching run, GraphQL failure/errors) confirming 0 merges and 0 duplicate CI dispatches."
+    ],
+    "scripts/git/auto_integrator_contract.md": [
+      "Documented per-workflow ID caching, collision guards, wrong-workflow/404 eviction, fail-closed GraphQL checkSuites fallback, and the single-file cache runtime budget."
+    ]
+  },
+  "manifest_sync_required": true,
+  "storage_manifest_sync_coordination": {
+    "manifest_sync_required": true,
+    "note": "docs/operations/storage-manifest.json omitted from initial parallel-task contract and left untouched; pending serialized registration of the auto-integrator-pr-cache runtime_budgets entry (confirmed absent on origin/dev be18614f91b7)."
+  },
+  "runtime_budgets": [
+    {
+      "name": "Auto-integrator PR observation cache (<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json)",
+      "owner": "development-tooling (scripts/git/auto_integrator.py PrObservationCache)",
+      "kind": "development_host_cache_file",
+      "pattern": "<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json",
+      "cadence": "updated at most once per cron --execute run (every 5 min) when dirty or expired/over-cap (including idle runs after 21601s)",
+      "hosted_count_and_bytes": "1 file on dev host, <= 64 PR entries, <= 32 workflow_id entries (canonical gate + branch-ci.yml share this single bounded map), <= 131072 bytes (128 KiB)",
+      "growth_per_day": "0 B steady-state (atomic in-place overwrite with bounded LRU + TTL prune + byte cap)",
+      "enforced_cap": "PR_CACHE_MAX_ENTRIES = 64; PR_CACHE_MAX_WORKFLOW_IDS = 32; PR_CACHE_MAX_BYTES = 131072 (128 KiB)",
+      "retention_and_cleanup": "Lives under git-ignored .orchestrator/worker-runtime/ (mode 0600, atomic temp-file replace, no credentials); PR_CACHE_WAITING_TTL_SECONDS = 1800s (never extended by HTTP 304); PR_CACHE_ENTRY_RETENTION_SECONDS = 21600s and PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 21600s pruned every save() including idle runs; invalid JSON, non-digit workflow IDs, and bad timestamps dropped on load (fail open).",
+      "bound_proof": {
+        "file": "scripts/git/auto_integrator.py",
+        "contains": "PR_CACHE_MAX_BYTES = 131072"
+      }
+    }
+  ],
+  "verification": {
+    "status": "passed",
+    "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_auto_integrator.py scripts/git/test_github_review_bridge.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 369 passed, 1071 subtests passed in 88.83s (exit 0)",
+      "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0; run prior to adding static-ISO subTest ambiguous_rerun_attempt_order)",
+      "python3 -m py_compile scripts/git/auto_integrator.py scripts/git/test_auto_integrator.py -> exit 0",
+      "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
+      "git diff --check origin/dev -> exit 0",
+      "Live GitHub GraphQL schema/cost verification on PR #9522 and open PR #9525 -> Query 1 cost=1 pt (nodeCount=550), Query 2 cost=1 pt (nodeCount=2550)"
+    ]
+  },
+  "residual_findings_outside_scope": [
+    "docs/operations/storage-manifest.json still lacks a registered runtime_budgets entry for .orchestrator/worker-runtime/auto-integrator-pr-cache.json on origin/dev be18614f91b7 (already flagged manifest_sync_required=true)."
+  ]
+}

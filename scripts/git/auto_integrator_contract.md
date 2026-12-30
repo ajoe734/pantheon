@@ -305,3 +305,55 @@ unblock task. A same-name run superseded by a later-started one (for example
 the duplicate push/pull_request `Branch CI Gate` runs) can still be running
 while GitHub reports `BLOCKED`. When every rollup entry is complete, `BLOCKED`
 still opens the `merge-state-blocked` task. Other merge states are unchanged.
+
+## Workflow Lookup Caching and REST 403 GraphQL Fallback
+
+To prevent shared-token REST HTTP 403 exhaustion on
+`repos/<owner>/<repo>/actions/workflows?per_page=100` from stalling otherwise
+green PRs, `scripts/git/auto_integrator.py` applies two caller-layer defenses
+without modifying `scripts/git/github_review_bridge.py` or weakening any merge
+guard:
+
+- **Per-workflow, per-repository ID cache (`PrObservationCache`)**:
+  Canonical review gate IDs continue to use the bare normalized `<owner>/<repo>`
+  key, while Branch CI Gate IDs use `<owner>/<repo>::branch-ci.yml`. Only
+  numeric workflow IDs are loaded/stored. Branch CI lookups never fall back to
+  a canonical gate key, refuse to store or return an ID colliding with the
+  repository's active canonical gate ID, and setting a canonical gate ID evicts
+  any colliding Branch CI entry. On a cached Branch CI hit, HTTP 404, any run
+  whose workflow path is not `.github/workflows/branch-ci.yml`, or a
+  `not_dispatched` result triggers eviction (for 404 / wrong workflow) and a
+  live inventory revalidation before any CI dispatch can be attempted.
+- **Fail-closed GraphQL `checkSuites` fallback on REST 403**:
+  When REST workflow inventory, workflow runs, or run-attempt jobs fail with
+  HTTP 403 / rate-limit exhaustion, the integrator queries GraphQL
+  `commit.checkSuites` (and `node.checkRuns` for jobs/steps) using two bounded
+  queries. It accepts a suite only when repository, commit SHA, active workflow
+  name (`Branch CI Gate`) and path (`.github/workflows/branch-ci.yml`), unique
+  workflow ID, `workflow_dispatch` event, exact PR binding (`number`,
+  `headRefOid`, `headRefName`, `baseRefName`, non-fork `headRepository`),
+  latest `runAttempt`, `detailsUrl`, and non-truncated `pageInfo`/`totalCount`
+  for suites, PRs, check runs, and steps all match. Downstream job verification
+  (`Pin dispatch merge base`, `Prepare merged PR tree`, `Service suites` leg
+  and docs-only proof) runs unchanged. GraphQL fallback never returns
+  `not_dispatched`, so REST 403 never triggers duplicate CI dispatches; pending,
+  missing, ambiguous, mismatched, or truncated suites stay `waiting` (`unknown`),
+  while proven failed required jobs still report `blocked` (`ci-red`) /
+  `final-ci-red`.
+- **Single-file cache runtime budget**:
+  - Path: `<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json`
+    (git-ignored via `.gitignore`, mode `0600`, atomic temp-file replace).
+  - Cadence: saved at most once per `--execute` cron run (every 5 minutes) when
+    dirty or when expired/over-cap entries require pruning (including idle runs).
+  - Hosted count & size: 1 file on the development host, `<= 64` PR entries,
+    `<= 32` workflow ID entries, `<= 131072` bytes (128 KiB).
+  - Growth per day: `0` B steady-state (in-place atomic overwrite).
+  - Enforced caps & cleanup: `PR_CACHE_MAX_ENTRIES = 64`,
+    `PR_CACHE_MAX_WORKFLOW_IDS = 32`, `PR_CACHE_MAX_BYTES = 131072`,
+    `PR_CACHE_WAITING_TTL_SECONDS = 1800` (never extended by HTTP 304),
+    `PR_CACHE_ENTRY_RETENTION_SECONDS = 21600`,
+    `PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 21600`. Expired entries, invalid JSON,
+    non-digit workflow IDs, and bad timestamps are dropped on load/save (fail
+    open). Pending serialized registration in
+    `docs/operations/storage-manifest.json` is recorded with
+    `manifest_sync_required: true` in task evidence.
