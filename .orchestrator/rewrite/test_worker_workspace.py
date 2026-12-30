@@ -3185,6 +3185,110 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertEqual(launches, [])
                 self.assertEqual(self._full_snapshot(), before)
 
+    def _assert_planned_resumes(self, cases) -> None:
+        for name, corrupt, expected in cases:
+            with self.subTest(name):
+                launches, before, state = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+
+    def test_every_worker_layer_names_task_and_checkout(self) -> None:
+        def live(**layers):
+            return lambda state: state["workers"].update({"run-9": {
+                "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                "pid": os.getpid(), **layers,
+            }})
+
+        def previous(**layers):
+            return lambda state: state["workers"].update({"run-0": self._worker(**layers)})
+
+        away = "/nonexistent/elsewhere"
+
+        def mine(state):
+            path = state["worker_worktrees"]["leases"][self.task_id]["path"]
+            live(metadata={"workspace_path": path})(state)
+
+        task = {"id": self.task_id}
+        self._assert_planned_resumes((
+            ("live metadata path", mine, []),
+            ("live snapshot task", live(request_snapshot={"task_id": self.task_id}), []),
+            ("live metadata task", live(metadata={"task": task}), []),
+            ("live snapshot metadata task",
+             live(request_snapshot={"metadata": {"task_id": self.task_id}}), []),
+            ("previous metadata path", previous(metadata={"workspace_path": away}), []),
+            ("previous metadata task", previous(metadata={"task_id": "OTHER"}), []),
+            ("previous snapshot task", previous(request_snapshot={"task_id": "OTHER"}), []),
+            ("unrelated live worker", live(metadata={"workspace_path": away}), [1]),
+            ("previous slot", previous(
+                agent_id="claude2_1", metadata={"task": task},
+            ), [1]),
+        ))
+
+    def test_new_and_previous_delivery_identity_must_agree(self) -> None:
+        def new(change):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                intent = events[next(key for key in events if key != "evt-0")]["intent"]
+                change(intent)
+            return corrupt
+
+        def previous(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].update(fields)
+
+        self._assert_planned_resumes((
+            ("new logical agent", new(
+                lambda i: i["metadata"].update(logical_agent_id="codex")), []),
+            ("new task", new(lambda i: i["metadata"]["task"].update(id="OTHER")), []),
+            ("new owner", new(lambda i: i["metadata"]["task"].update(owner="Codex")), []),
+            ("new generation", new(lambda i: i["metadata"]["task"].update(generation=2)), []),
+            ("new display name", new(lambda i: i.update(target_display_name="Codex")), []),
+            ("previous display name", previous(target_display_name="Codex"), []),
+            ("previous logical agent",
+             previous(metadata={"logical_agent_id": "codex"}), []),
+            ("agreeing", new(
+                lambda i: i["metadata"].update(logical_agent_id="claude2")), [1]),
+        ))
+
+    def test_lease_without_run_name_needs_exit_proof(self) -> None:
+        def later(task_id=None, worker=None, **record):
+            intent = {
+                "task_generation": 1, "target_agent": "Claude2",
+                "reason": worker_workspace.REASON_OWNED_IN_PROGRESS,
+                "created_at": "2099-01-01T00:00:00Z",
+                **({"task_id": task_id} if task_id else {}),
+            }
+
+            def corrupt(state):
+                state["queue"]["events"]["evt-2"] = {
+                    "status": "queued", "intent": intent, **record,
+                }
+                if worker:
+                    state["workers"]["run-2"] = self._worker("run-2", "evt-2", status=worker)
+
+            return corrupt
+
+        acquired = {"lease_acquired_at": "2026-12-29T00:00:00Z"}
+        expires = {"lease_expires_at": "2099-01-01T00:00:00Z"}
+        retry = {**acquired, "retry_parent_run_id": "run-2"}
+        cases = []
+        for task_id in (self.task_id, None):
+            cases += [
+                (f"acquired and expiring {task_id}", later(task_id, **acquired, **expires), []),
+                (f"expiring {task_id}", later(task_id, **expires), []),
+                (f"unreadable release {task_id}", later(task_id, lease_released_at="?"), []),
+                (f"released {task_id}", later(
+                    task_id, **acquired, lease_released_at="2026-12-29T00:00:01Z"), [1]),
+            ]
+        cases += [
+            ("parent without record", later(self.task_id, **retry), []),
+            ("parent still running", later(self.task_id, worker="running", **retry), []),
+            ("retry with exited parent",
+             later(self.task_id, worker="retry_queued", **retry), [1]),
+        ]
+        self._assert_planned_resumes(cases)
+
     # -- real planner -> reservation -> process_queue reopen regression ------
 
     def _real_flow_fixture(self, *, owner="Claude2", reviewer="Codex"):

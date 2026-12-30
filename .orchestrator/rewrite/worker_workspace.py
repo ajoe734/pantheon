@@ -1636,6 +1636,10 @@ _EXITED_WORKER_STATUSES = frozenset(
 
 
 # Any of these on a queue record shows that a run may once have held it.
+# Any of these shows that a delivery was leased, even if no run is named.
+_LEASE_TRACES = ("lease_acquired_at", "lease_expires_at", "lease_released_at")
+
+
 _LAUNCH_TRACES = (
     "run_id", "lease_owner", "lease_acquired_at", "lease_expires_at", "lease_released_at",
     "processed_at", "requeued_at", "requeue_reason", "retry_parent_run_id",
@@ -1655,18 +1659,20 @@ def _delivery_intent(record: Any) -> Mapping[str, Any] | None:
     return intent
 
 
+def _layer(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _named_task_ids(*layers: Mapping[str, Any]) -> set[str]:
+    names = [layer.get("task_id") for layer in layers]
+    names += [_layer(layer.get("task")).get("id") for layer in layers]
+    return {name for name in names if isinstance(name, str) and name}
+
+
 def _delivery_task_ids(record: Any) -> set[str]:
     """Every task a queue record names, however malformed the rest of it is."""
-    def layer(value: Any) -> Mapping[str, Any]:
-        return value if isinstance(value, Mapping) else {}
-
-    intent = layer(record.get("intent") if isinstance(record, Mapping) else None)
-    metadata = layer(intent.get("metadata"))
-    names = (
-        intent.get("task_id"), layer(intent.get("task")).get("id"),
-        metadata.get("task_id"), layer(metadata.get("task")).get("id"),
-    )
-    return {name for name in names if isinstance(name, str) and name}
+    intent = _layer(_layer(record).get("intent"))
+    return _named_task_ids(intent, _layer(intent.get("metadata")))
 
 
 def _run_names(record: Mapping[str, Any], *keys: str) -> set[str] | None:
@@ -1696,6 +1702,10 @@ def _lease_released(record: Mapping[str, Any]) -> bool:
 
 def _has_launch_trace(record: Mapping[str, Any]) -> bool:
     return any(record.get(key) not in (None, "") for key in _LAUNCH_TRACES)
+
+
+def _has_lease_trace(record: Mapping[str, Any]) -> bool:
+    return any(record.get(key) not in (None, "") for key in _LEASE_TRACES)
 
 
 def _exited_owner_resume_refusal(
@@ -1790,13 +1800,11 @@ def _mappings(*values: Any) -> list[Mapping[str, Any]] | None:
     return [value or {} for value in values]
 
 
-def _worker_workspace_paths(worker: Mapping[str, Any]) -> list[str]:
-    snapshot = worker.get("request_snapshot")
-    metadata = snapshot.get("metadata") if isinstance(snapshot, Mapping) else None
-    return [
-        str(layer["workspace_path"]) for layer in (worker, snapshot, metadata)
-        if isinstance(layer, Mapping) and layer.get("workspace_path")
-    ]
+def _worker_layers(worker: Any) -> tuple[Mapping[str, Any], ...]:
+    """The worker, its metadata, its request snapshot and that one's metadata."""
+    worker = _layer(worker)
+    snapshot = _layer(worker.get("request_snapshot"))
+    return worker, _layer(worker.get("metadata")), snapshot, _layer(snapshot.get("metadata"))
 
 
 def _workers_touching(
@@ -1805,8 +1813,11 @@ def _workers_touching(
     """Workers of this task, or recorded anywhere as using this checkout."""
     return [
         worker for worker in (state.get("workers") or {}).values()
-        if worker.get("task_id") == task_id
-        or any(_paths_overlap(worktree_path, Path(path)) for path in _worker_workspace_paths(worker))
+        if task_id in _named_task_ids(*_worker_layers(worker))
+        or any(
+            _paths_overlap(worktree_path, Path(str(layer["workspace_path"])))
+            for layer in _worker_layers(worker) if layer.get("workspace_path")
+        )
     ]
 
 
@@ -1824,16 +1835,18 @@ def _delivery_contradicts(
     if outer is None:
         return True
     intent, worker = outer
-    inner = _mappings(intent.get("metadata"), worker.get("request_snapshot"))
+    inner = _mappings(
+        intent.get("metadata"), worker.get("metadata"), worker.get("request_snapshot"),
+    )
     if inner is None:
         return True
-    metadata, snapshot = inner
+    metadata, worker_metadata, snapshot = inner
     nested = _mappings(snapshot.get("metadata"))
     if nested is None:
         return True
     snapshot_metadata = nested[0]
-    layers = (intent, metadata, worker, snapshot, snapshot_metadata)
-    tasks = _mappings(*(layer.get("task") for layer in (intent, metadata, snapshot, snapshot_metadata)))
+    layers = (intent, metadata, worker, worker_metadata, snapshot, snapshot_metadata)
+    tasks = _mappings(*(layer.get("task") for layer in layers))
     if tasks is None or any(
         str(task.get("id") or intent.get("task_id")) != str(intent.get("task_id"))
         for task in tasks
@@ -1858,12 +1871,18 @@ def _delivery_contradicts(
         for value in generations
     ):
         return True
+    agents = [
+        layer.get(key) for layer in layers
+        for key in ("logical_agent_id", "target_agent", "target_display_name")
+    ]
     # agent_id names a dispatch slot unless no logical identity was recorded.
-    agents = [layer.get(key) for layer in layers for key in ("logical_agent_id", "target_agent")]
-    if not (worker.get("logical_agent_id") or snapshot_metadata.get("logical_agent_id")):
+    if not any(
+        layer.get("logical_agent_id")
+        for layer in (worker, worker_metadata, snapshot_metadata)
+    ):
         agents.append(worker.get("agent_id"))
-    canonical = _supervisor_module().canonical_agent_name
-    if len({canonical(config, str(agent)) for agent in agents if agent}) > 1:
+    named = {canonical(config, str(agent)) for agent in agents if agent}
+    if len(named | ({owner} if owner else set())) > 1:
         return True
     expected = {
         "event_id": event_id, "queue_event_id": event_id,
@@ -1906,7 +1925,11 @@ def _run_exit_proven(
 
 
 def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_id: str) -> bool:
-    """True if a delivery of this task still leases a run not shown to have exited."""
+    """True if a delivery of this task holds a lease not released or shown exited.
+
+    A retry drops the run name but keeps the lease time; its parent run's exit
+    record then has to account for it.
+    """
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
     lease = lease if isinstance(lease, Mapping) else {}
     for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
@@ -1915,12 +1938,12 @@ def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_
         named = _run_names(record, "lease_owner", "run_id")
         if named is None:
             return True
-        if not named or _lease_released(record):
+        if _lease_released(record) or not (named or _has_lease_trace(record)):
             continue
-        intent = _delivery_intent(record)
-        if intent is None or len(named) > 1 or not _run_exit_proven(
-            config, state, event_id, intent, *named, lease,
-        ):
+        if _delivery_intent(record) is None:
+            return True
+        refusal, exited = _prior_run_state(config, state, event_id, record, lease)
+        if refusal or not exited:
             return True
     return False
 
@@ -1937,6 +1960,7 @@ def _resume_conflict_refusal(
     source_root: Path,
     base_ref: str,
     queue_event_id: str | None,
+    delivery: Mapping[str, Any],
     generation: int,
 ) -> str | None:
     """Conflicts and competing writers that block every owner-WIP resume."""
@@ -1958,7 +1982,11 @@ def _resume_conflict_refusal(
             # Possibly ours: ignored only when visibly at rest.
             if status in ("completed", "failed") or (
                 status in ("queued", "pending")
-                and (_run_names(record, "lease_owner", "run_id") == set() or _lease_released(record))
+                and (
+                    _lease_released(record)
+                    or _run_names(record, "lease_owner", "run_id") == set()
+                    and not _has_lease_trace(record)
+                )
             ):
                 continue
             return "queue.unidentified"
@@ -1976,6 +2004,19 @@ def _resume_conflict_refusal(
     if _unreleased_delivery(config, state, task_id):
         return "queue.unreleased_lease"
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
+    intent = {"task_id": task_id, "task_generation": generation}
+    if queue_event_id in events:
+        intent = _delivery_intent(events[queue_event_id])
+    if (
+        intent is None
+        or intent.get("task_id") != task_id
+        or intent.get("task_generation") != generation
+        or _delivery_contradicts(
+            config, lease, str(queue_event_id or ""), intent, delivery,
+            owner=actor, max_generation=generation,
+        )
+    ):
+        return "delivery.identity"
     leased_id = str(lease.get("last_queue_event_id") or "")
     if leased_id not in events:
         return None
@@ -2472,6 +2513,7 @@ def _same_owner_reopen_wip_may_resume(
         config, state, task_id=task_id, actor=actor, repository_id=repository_id,
         branch=branch, worktree_path=worktree_path, source_root=source_root,
         base_ref=base_ref, queue_event_id=queue_event_id, generation=generation,
+        delivery={"task_id": request.task_id, "metadata": request.metadata},
     )
     if conflict:
         request.metadata["owner_wip_resume_refusal"] = conflict
