@@ -1456,6 +1456,22 @@ def test_browser_witness_recomputes_two_member_cohort_on_mutated_source(tmp_path
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
 
 
+@pytest.mark.parametrize("environment_only", [False, True])
+def test_browser_witness_keeps_summary_after_binding_start(tmp_path, environment_only):
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+        b["activated_at"] = "2026-12-30T06:00:00Z"
+    if environment_only:
+        for raw in raws.values():
+            raw["environment"] = raw.pop("deployment_stage")
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == group["stale_runtime_count"] == 3
+    assert group["value"] == pytest.approx(17978.110563, abs=1e-6)
+
+
 @pytest.mark.parametrize("scalar", [False, True])
 @pytest.mark.parametrize("case", ["structured", "flat_end", "timestamp_label",
                                   "naive_same_day_label", "trailing_space_label"])

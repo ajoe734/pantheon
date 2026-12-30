@@ -2423,6 +2423,18 @@ def test_non_stale_ledger_pnl_facts_rejects_currency_conflict_and_unbounded_futu
     assert ledger_pnl_facts(raw, "binding_3").get("pnl") is None
 
 
+def _environment_only(raw, environment):
+    del raw["deployment_stage"]
+    raw["environment"] = environment
+
+
+def _summary_before_binding(binding, raw, start_key, time_key):
+    """The summary's only time is the old heartbeat; the binding starts after it."""
+    binding[start_key] = "2026-12-30T06:00:00Z"
+    del raw["collected_at"], raw["last_event_at"]
+    raw[time_key] = raw["staleness"]["last_known_at"]
+
+
 def _qinghe(bindings, raws):
     raw = raws[_PAUSED_ROOT_ROWS[1][2]]
     return bindings[1], raw, raw["quarter_equity_observations"][0]
@@ -2475,6 +2487,11 @@ _HELD = {"2330.TWSE": {"net_delta_units": 10, "instruments": [
 # One Qinghe-only source mutation each, shared by the formal and browser witnesses.
 PAUSED_SOURCE_MUTATIONS = {
     "obs_cash_one": lambda b, r, o: o.update(cash=1),
+    "raw_environment_live": lambda b, r, o: _environment_only(r, "live"),
+    "summary_predates_activation": lambda b, r, o: _summary_before_binding(b, r, "activated_at", "collected_at"),
+    "summary_predates_creation": lambda b, r, o: _summary_before_binding(b, r, "created_at", "collected_at"),
+    "last_event_predates_activation": lambda b, r, o: _summary_before_binding(b, r, "activated_at", "last_event_at"),
+    "summary_from_the_future": lambda b, r, o: r.update(collected_at="2099-01-01T00:00:00Z"),
     "obs_ledger_cash_one": lambda b, r, o: o.update(ledger_cash=1),
     "obs_cash_not_numeric": lambda b, r, o: o.update(cash="unknown"),
     "obs_equity_moved_to_portfolio_value": lambda b, r, o: _drop_equity(o, substitute=True),
@@ -2619,6 +2636,24 @@ def test_formal_witness_takes_currency_from_an_authorized_quote(quote):
     if quote.get("ref"):
         quote = {"ref": {"binding_id": raw["binding_id"]}}
     _currency_only_from(raw, **quote)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+@pytest.mark.parametrize("patch", [
+    lambda b, r: _environment_only(r, "paper"),
+    # A predecessor's valuation may predate activation; the current summary may not.
+    lambda b, r: b.update(activated_at="2026-12-30T06:00:00Z"),
+    lambda b, r: b.update(created_at="2026-12-30T06:00:00Z"),
+    lambda b, r: b.update(activated_at="2026-12-30T06:00:00Z", created_at="2026-12-30T06:30:00Z"),
+])
+def test_formal_witness_keeps_paper_environment_and_summary_after_binding_start(patch):
+    people, bindings, raws = paused_three_row_world()
+    binding, raw, _ = _qinghe(bindings, raws)
+    patch(binding, raw)
     world = _build_bff_pulse_world(people, bindings, raws)
     group, = world["pulse"]["summary"]["pnl_groups"]
     assert group["covered_runtime_count"] == 3

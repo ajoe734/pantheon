@@ -487,6 +487,17 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     raw_stages = _stage_claims(raw)
     if raw_stages is None or (raw_stages and raw_stages != {"paper"}):
         return None
+    # The product joins a summary to its binding on this stage and on its time.
+    if (raw.get("deployment_stage") or raw.get("environment")) not in (None, "", "paper"):
+        return None
+    summary_at = raw.get("collected_at") or raw.get("last_event_at")
+    if summary_at:
+        at = _time(summary_at)
+        if at is None or at > datetime.now(timezone.utc):
+            return None
+        bound_from = binding and (binding.get("activated_at") or binding.get("created_at"))
+        if bound_from and (_time(bound_from) is None or at < _time(bound_from)):
+            return None
     if raw.get("positions_source") != "ledger_book":
         return None
     book = raw.get("ledger_book")
