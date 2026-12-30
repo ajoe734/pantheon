@@ -2047,3 +2047,40 @@ def test_r54_a_read_named_for_its_order_is_bounded_and_checked(postgres, by, cha
     else:
         assert result["complete"]
         assert [a["event_id"] for a in result["order_anchors"]] == ["named"]
+
+
+def _r55_case(variant):
+    """``(older, ingest, lost)``: the older writer's events, the database order and the lost reads."""
+    shape = "same_day" if variant.startswith("state_") else "same_day_switch"
+    prefix, (early, three, four, tail), _, carry = _r50_case(shape, True)
+    new = _r53_copy(three, created_at=_r53_at(three, "03:30"))
+    if variant == "rebound_claim_lost_both":  # the kept policy of 03Z is lost with the claimed read
+        older = [*prefix, early, three, four, tail]
+        return older, [*older, new, carry], [three, four]
+    three = copy.deepcopy(three)
+    del three["metadata"]["risk_policy_facts"]
+    if variant in ("state_early", "state_four"):
+        def plain(event):
+            return dict(event, event_type="heartbeat", metrics={})
+        early, four = (plain(early), four) if variant == "state_early" else (early, plain(four))
+    elif variant == "bookless_rollover":  # no book proves no rollover: the older writer rejects it
+        early = _r53_copy(four, created_at=_r53_at(three, "02:00"))
+        early["metadata"]["account_facts"] = {
+            "positions": [], "binding_lineage": ["rtb-paper-001", "rtb-paper-002"]}
+    older = [*prefix, early, three, four, tail]
+    return older, [*older, new, carry], [four]
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("variant", [
+    "rebound_claim", "rebound_claim_lost_both", "state_early", "state_four", "bookless_rollover",
+])
+def test_r55_only_the_claims_own_binding_and_source_witness_it(
+    postgres, tmp_path, monkeypatch, start, variant,
+):
+    older, ingest, lost = _r55_case(variant)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    gone = {e["event_id"] for e in lost}
+    listed = [e for e in ingest if e["event_id"] not in gone]
+    _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest)
