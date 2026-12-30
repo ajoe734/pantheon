@@ -3,7 +3,7 @@
   "owner": "Codex2",
   "reviewer": "Antigravity",
   "register_class": "RC3 WP3.1",
-  "scope": "Source-only. Deterministic offline SQLite replay. No hosted operations, manifest or alert edits.",
+  "scope": "Offline SQLite replay and exact registration of the two new tables in PR #9533. No hosted actions or changes to existing entries, alerts or CI.",
   "baseline": {
     "reference": "docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json #9517",
     "observed_at": 1798582008,
@@ -43,11 +43,7 @@
     "cap": "100,000,000 B main-file compaction target. Preserve exceeded_size and daily growth alarms. No hard byte ceiling for arbitrary new identities or protected work. SQLite WAL/SHM and VACUUM scratch are additional. Budget up to twice the database size in free space for VACUUM.",
     "cleanup": "At 64 MiB or after initial folding, process at most 500 indexed skip candidates/tick. Preserve the most recent 24 h of admissions and completions in place. Apply the #9517 codec to eligible legacy market skips there. Older canonical skips with expired payloads, market skips and typed l2_irrelevant closures can move atomically to lossless blocks. Default seven-day expiry replaces at most 500 terminal payloads and removes their terminal receipts per tick across both representations. Inspect up to 500 resolved letters per tick after 30 days. Keep active redrive counters, unresolved letters and all identities. Existing durable debt, free-page, cap and deadline gates drive VACUUM and TRUNCATE checkpoint. SQLite owns scratch cleanup and crash recovery.",
     "proposed_manifest_entry": {
-      "bound_proof": {
-        "contains": "QUEUE_CAP_BYTES = 100_000_000",
-        "file": "services/source_ingestion/distillation_worker.py"
-      },
-      "bound_status": "bounded",
+      "bound_status": "unbounded",
       "cadence": "Event-driven admissions, claims and terminal acks. Existing 60 s controller interval, up to 1,440 maintenance passes/day before processing time. No new scheduler, file or emitter.",
       "cap": "100,000,000 B main-file compaction target. Preserve exceeded_size and daily growth alarms. No hard byte ceiling for arbitrary new identities or protected work. SQLite WAL/SHM and VACUUM scratch are additional. Budget up to twice the database size in free space for VACUUM.",
       "cleanup": "At 64 MiB or after initial folding, process at most 500 indexed skip candidates/tick. Preserve the most recent 24 h of admissions and completions in place. Apply the #9517 codec to eligible legacy market skips there. Older canonical skips with expired payloads, market skips and typed l2_irrelevant closures can move atomically to lossless blocks. Default seven-day expiry replaces at most 500 terminal payloads and removes their terminal receipts per tick across both representations. Inspect up to 500 resolved letters per tick after 30 days. Keep active redrive counters, unresolved letters and all identities. Existing durable debt, free-page, cap and deadline gates drive VACUUM and TRUNCATE checkpoint. SQLite owns scratch cleanup and crash recovery.",
@@ -55,8 +51,8 @@
       "growth_per_day": "#9517 run 52614291327 normalized the prior interval to +83,744,455 B/day against the unchanged 50,000,000 B/day alarm. 3,766 versions in 36,668 s would be about 8,874/day if sustained. Unique identities remain permanent. Post-change net growth depends on inflow, payloads and expiry and has not been measured on hosted.",
       "kind": "compose_path",
       "measured": {
-        "size": "528609280 B reported, 529043456 B in subsequent read-only attribution",
-        "source": "Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json"
+        "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report. 528609280 B reported, 529043456 B in subsequent read-only attribution",
+        "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925. Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json"
       },
       "name": "/data/source-ingest/distill_job_queue.jsonl",
       "owner": "compose:source-ingest",
@@ -66,14 +62,54 @@
         "services/source_ingestion/distillation_controller.py"
       ],
       "register_class": "RC3",
-      "task": "RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230",
-      "pattern": "/data/source-ingest/distill_job_queue.jsonl"
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
     },
-    "block_budget": "Measured 42,737,664 allocated bytes across the two block tables and expiry index, about 228 B per folded job including retained snapshots. At the historical short-window rate, the same mix would add about 2.03 MB/day before expiry, excluding live tables and sidecars. This is a scenario, not a hosted rate. At most one additional folded scalar in the existing prune result, under 32 bytes per tick (46,080 bytes/day before existing log retention)."
+    "block_budget": "Measured 42,737,664 allocated bytes across the two block tables and expiry index, about 228 B per folded job including retained snapshots. At the historical short-window rate, the same mix would add about 2.03 MB/day before expiry, excluding live tables and sidecars. This is a scenario, not a hosted rate. At most one additional folded scalar in the existing prune result, under 32 bytes per tick (46,080 bytes/day before existing log retention).",
+    "manifest_sync": "R1 should reconcile the existing queue entry in place and verify the two registered tables without duplication. RC3 WP3.1 remains with source_ingestion for lifetime identity growth. No separate follow-up task ID has been assigned here.",
+    "registered_table_entries": [
+      {
+        "bound_status": "unbounded",
+        "cadence": "Existing controller every 60 s by default, up to 1440 passes/day. At 64 MiB or with existing blocks, inspect up to 500 skips/pass. Reset or backdated admission can restore a member on demand.",
+        "cap": "Up to 64 skips and 524288 decoded bytes per block. No lifetime block or byte limit. Shared queue alerts at 100000000 B and 50000000 B/day.",
+        "cleanup": "After 7 days by default, replace snapshots with markers and remove receipts, sharing a 500-job budget per tick with live rows. Keep exact identities. Restore rewrites the block or deletes it when empty. Queue VACUUM and checkpoint reclaim space.",
+        "growth_driver": "Older canonical skips outside the 24 h discovery windows. Offline replay of 200527 jobs folded 187202 skips into 2997 blocks, 40468480 B allocated plus 12288 B for distillation_skip_expiry.",
+        "growth_per_day": "At 8874 folded skips/day with the replay mix, about 142 new blocks and 1918924 B/day including the expiry index before expiry. Scenario only. The default fold budget is 720000 candidates/day.",
+        "kind": "table",
+        "name": "distillation_skip_blocks",
+        "owner": "source_ingestion",
+        "readers": [
+          "services/source_ingestion/distillation_worker.py",
+          "services/source_ingestion/distillation_controller.py"
+        ],
+        "register_class": "RC3",
+        "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+      },
+      {
+        "bound_status": "unbounded",
+        "cadence": "In the fold transaction on the existing 60 s controller tick, up to 500 new mappings/pass and 1440 passes/day by default. Restore can delete a mapping on demand.",
+        "cap": "At most 64 mappings per block. No lifetime row or byte limit. Shared queue alerts at 100000000 B and 50000000 B/day.",
+        "cleanup": "Delete the slot and block pair on restore only when the last matching member leaves. Snapshot expiry preserves the mapping for deduplication. Queue VACUUM and checkpoint reclaim space.",
+        "growth_driver": "One row per distinct 32-bit source slot in a block. Full source and version checks resolve collisions. Offline replay of 200527 jobs used 187202 mappings and 2256896 B allocated.",
+        "growth_per_day": "At 8874 folded skips/day with the replay mix, about 8874 mappings and 106984 B/day before restores. Scenario only. Up to 720000 inserts/day at the default maintenance cadence.",
+        "kind": "table",
+        "name": "distillation_skip_lookup",
+        "owner": "source_ingestion",
+        "readers": [
+          "services/source_ingestion/distillation_worker.py"
+        ],
+        "register_class": "RC3",
+        "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+      }
+    ],
+    "alert_limits": {
+      "max_bytes": 100000000,
+      "max_growth_per_day": 50000000,
+      "source": "scripts/measure_hosted_storage.py BUDGETS"
+    }
   },
   "replay": {
     "fixture": "The prior report supplies totals, not an export. Use 164,644 pruned market skips and 8,000 pruned done. Spread 24,000 unexpired market skips, 2,317 unexpired irrelevant skips and 975 unexpired done uniformly over seven days. Preserve all 583 pending and 8 retry_wait. Match the four logical byte totals. Synthetic unique long ids, separate 256-bit digests and per-row seed references. Model common feed metadata with 500 shared bytes and 550 unique bytes before base64. Check the pre-block market codec ratio against the #9517 sample of 44.89%. The skip mix, version distribution and shared entropy are assumptions. This replay measures this population only.",
-    "checks": "Compare all 200,527 (source_id, digest, status, exact snapshot) tuples by hash set removal, protected outbox and source tuples by value, plus job counts and sampled API reads. Require integrity_check, foreign_key_check, checkpointed WAL 0 and main file strictly below 100,000,000 bytes. Additional cases exercise forced slot collisions, leased and protected rows, reset, rollback, corruption, backdating, count preservation and controller expiry.",
+    "checks": "Compare all 200,527 (source_id, digest, status, exact snapshot) tuples by hash set removal, protected outbox and source tuples by value, plus job counts and sampled API reads. Require integrity_check, foreign_key_check, checkpointed WAL 0 and main file strictly below 100,000,000 bytes. Additional cases exercise forced slot collisions, leased and protected rows, reset, rollback, corruption, backdating, count preservation and controller expiry. After VACUUM, match the decoded count of each block and remove every distinct (slot, block) from the complete lookup set, requiring no missing or extra mappings.",
     "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 python -m pytest -qs services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_hosted_identity_floor_and_retained_snapshots",
     "before": {
       "batches": 0,
@@ -159,7 +195,8 @@
           "wal_bytes": 0
         }
       ]
-    }
+    },
+    "lookup_rows": 187202
   },
   "residual_findings": [
     {
