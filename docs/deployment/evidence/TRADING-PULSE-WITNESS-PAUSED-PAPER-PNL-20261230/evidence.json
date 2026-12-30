@@ -4,8 +4,8 @@
   "reviewer": "Codex",
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
-  "base_commit": "91a2eab3be74a6a3946545664c504528c352cc66",
-  "code_commit": "e7b5b279d8ca43c550197cd057ff1f59ae9b4188",
+  "base_commit": "f07190f9f713f4139889bbeba7b4e1aeff1d6bd2",
+  "code_commit": "3b4ffe9d0e487038fcb619a814d91d2592ce7529",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -54,20 +54,21 @@
     "Rework after review of fe08c0079d: the probe checks inline pulse.rankings by full (runtime_id, runtime_binding_id), rejects foreign or duplicate entries and a missing carried entry, and checks inline historical pnl and every declared currency against the independent read; registry-derived market_input_pause_withholds_rank excludes unresumed market-input pauses (not session_closed) from every ranking metric and inline claim without changing source staleness or subtotal comparability; the proven-book path rejects an invalid or later-than-book ledger_cash_as_of; an unresumed market_input_stale paper pause with degraded telemetry recovers a missing scalar only with full flat-book proof, even without a heartbeat staleness block.",
     "Rework after review of 7db59e2df9: the probe checks summary.pnl_groups on both the pulse and /rankings responses it already reads against one independently derived list (rankings codes carry a rankings_ prefix); both witnesses refuse a repeated tenant persona, runtime or binding, or a binding with conflicting IDs, before any telemetry read; with a carried subtotal the probe checks summary.total_pnl and the pnl card value, and it checks performance_context.ledger_fill_count on rows and carried inline entries.",
     "Review of c554331da2: the paused-book proof refuses a period start after the last fill, a counted fill total above or an executed_trade_count unlike the book fill_count, and supplied non-numeric realized_pnl/total_costs; the formal probe checks rankings top_runtime_id, operator_scope tenant_id, last_fill_at claims and named portfolio pnl_currency on summaries and the pnl card, without new reads. Both consumers have regression tests for the book cases.",
-    "Review rework of head 8dc4df35e1: the probe rejects source_status=available or valuation_status=current on a stale independent source in both runtime_rows and inline rankings, with or without a subtotal; rejects mixed/unknown currency declarations when every ledger is proven in one currency; binding, tenant and runtime ID claims must match exactly (no str/strip widening); a paused book holding fills but written before its period start, or holding no fills but reporting a last fill, PnL or costs, is not proven. One after-close fixture now marks its excluded heartbeat-stale row stale, as the product does."
+    "Review rework of head 8dc4df35e1: the probe rejects source_status=available or valuation_status=current on a stale independent source in both runtime_rows and inline rankings, with or without a subtotal; rejects mixed/unknown currency declarations when every ledger is proven in one currency; binding, tenant and runtime ID claims must match exactly (no str/strip widening); a paused book holding fills but written before its period start, or holding no fills but reporting a last fill, PnL or costs, is not proven. One after-close fixture now marks its excluded heartbeat-stale row stale, as the product does.",
+    "Review of 7b91dd3245: the paused-book proof compares supplied capital_pool_id and paper_account_id values exactly, so a padded ID drops that book in both witnesses; the formal probe expects portfolio currency status from every independently read row (mixed rows stay mixed, PnL without a currency stays unknown) and rejects a narrower claim on the pulse summary, rankings summary or pnl card. Regression tests failed 12/12 on the previous implementation."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "45cf845c0482470aa77c4c07067223c6d3fd81c20e383b82f8ca4a8918559e72",
-    "acceptance/probes/trading-pulse-operator": "557525b57dc09f06f8477f6f4d65a5b9b992d78daeaa57397a6bdc74bb0d7a24",
-    "acceptance/test_trading_pulse_operator.py": "c2a112ec71234aec9d8bd1d744f0356afcf899fc5ee4537520710552f9fcb7e3",
+    "acceptance/trading_pulse_facts.py": "0510dbce501fc5d52d96434a81d8e856079306fa366b7057682c587aceab5d03",
+    "acceptance/probes/trading-pulse-operator": "d8cba51983a598a252f6c82c6d57ede1ae98e097ee8a5ff86f69aeed93371ebb",
+    "acceptance/test_trading_pulse_operator.py": "0e656753ef9ad7e0149f0233e6d037363fc5323ef0c16509ed8c0c0f14cbdd15",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "f23967872af9952acf2d88cdcd5931259e6fa19e142c0d68fa186f6f566e60bf",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "116e5e3bb8bc566baf98e87d2e286502b05e3d4166a11b2f8a9c5bf20c83f8ff"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "acc9b5029ec2168dc1fb709c8aaedb6f674b35477bfbf7a9f51e92da550ad3c1"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "678 passed"
+      "result": "690 passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -87,7 +88,7 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +933/-116, test +1765/-3, docs/evidence +158 (before this evidence refresh)"
+      "result": "production +950/-120, test +1839/-3, docs/evidence +165 (before this evidence refresh)"
     },
     {
       "command": "git diff --check origin/dev...HEAD",
