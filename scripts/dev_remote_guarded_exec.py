@@ -222,20 +222,21 @@ def validate_outer_inner_deadline(
     deadline_seconds: int,
     inner_timeout_seconds: int | None,
     *,
-    min_headroom_seconds: int = MIN_INNER_DEADLINE_HEADROOM_SECONDS,
+    min_headroom_seconds: int | None = None,
 ) -> None:
     """Fail closed when outer transport deadline lacks headroom over inner budget."""
     if inner_timeout_seconds is None:
         return
+    headroom = MIN_INNER_DEADLINE_HEADROOM_SECONDS if min_headroom_seconds is None else min_headroom_seconds
     if type(inner_timeout_seconds) is not int or not 1 <= inner_timeout_seconds <= MAX_DEADLINE_SECONDS:
         raise TransportError("invalid inner timeout")
-    if type(min_headroom_seconds) is not int or min_headroom_seconds < 1:
+    if type(headroom) is not int or headroom < 1:
         raise TransportError("invalid inner deadline headroom")
-    required = inner_timeout_seconds + min_headroom_seconds
+    required = inner_timeout_seconds + headroom
     if deadline_seconds < required:
         print(
             f"[artifact-transport] outer deadline_seconds={deadline_seconds} required>={required} "
-            f"(inner_timeout_seconds={inner_timeout_seconds} + headroom={min_headroom_seconds})",
+            f"(inner_timeout_seconds={inner_timeout_seconds} + headroom={headroom})",
             file=sys.stderr,
             flush=True,
         )
@@ -306,12 +307,14 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
             if interrupted:
                 raise TransportError("startup interrupted")
             if time.monotonic() >= deadline:
-                elapsed = max(0.0, time.monotonic() - started)
-                print(
-                    f"[artifact-transport] outer deadline expired elapsed={elapsed:.3f}s deadline={deadline_seconds}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if effective_inner is not None:
+                    elapsed = max(0.0, time.monotonic() - started)
+                    print(
+                        f"[artifact-transport] outer deadline expired elapsed={elapsed:.3f}s "
+                        f"deadline={deadline_seconds}s inner={effective_inner}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 raise TransportError("startup deadline exceeded")
             status = child.poll()
             if status is not None:
@@ -333,12 +336,14 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
             if interrupted:
                 raise TransportError("execution interrupted")
             if time.monotonic() >= deadline:
-                elapsed = max(0.0, time.monotonic() - started)
-                print(
-                    f"[artifact-transport] outer deadline expired elapsed={elapsed:.3f}s deadline={deadline_seconds}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if effective_inner is not None:
+                    elapsed = max(0.0, time.monotonic() - started)
+                    print(
+                        f"[artifact-transport] outer deadline expired elapsed={elapsed:.3f}s "
+                        f"deadline={deadline_seconds}s inner={effective_inner}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 raise TransportError("execution deadline exceeded")
             if output is not None:
                 output.pump()
