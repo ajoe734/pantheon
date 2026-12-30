@@ -650,13 +650,21 @@ class JournalScan:
     rows: int = 0
     bytes: int = 0
     oversize_receipt_lines: int = 0
+    shrinkable_receipt_lines: int = 0
     receipts: int = 0
     drop_ids: frozenset[str] = frozenset()
     pinned_ids: frozenset[str] = frozenset()
 
     @property
     def needs_rewrite(self) -> bool:
-        return bool(self.oversize_receipt_lines or self.drop_ids)
+        return bool(self.shrinkable_receipt_lines or self.drop_ids)
+
+    def note_oversize(self, line: bytes) -> None:
+        # Unknown large fields still warrant an alarm, but never a backup
+        # and full journal copy. Use the very same transform as the writer.
+        self.oversize_receipt_lines += 1
+        if rewrite_journal_line(line, frozenset()) is not line:
+            self.shrinkable_receipt_lines += 1
 
 
 def scan_journal(
@@ -670,7 +678,7 @@ def scan_journal(
 
     Pinned receipts (never dropped): referenced by a watermark, by a frontier item, by a run
     that is not terminal, the newest run of each connector, or named in ``extra_pinned_run_ids``
-    (lineage). Only small non-receipt rows are parsed; memory is bounded by the id sets.
+    (lineage). Parse only small non-receipt rows and over-budget receipts, one at a time.
     """
     scan = JournalScan()
     cutoff = _retention_instant(now or datetime.now(timezone.utc)) if retention_days > 0 else None
@@ -699,7 +707,7 @@ def scan_journal(
             if record_type == "ingest_receipt":
                 scan.receipts += 1
                 if len(line) > RECEIPT_LINE_BUDGET_BYTES:
-                    scan.oversize_receipt_lines += 1
+                    scan.note_oversize(line)
                 if cutoff is not None:
                     match = _CREATED_AT_RE.match(line, 0, 4096)
                     stamp = _retention_instant(match.group(1).decode(errors="replace")) if match else None
@@ -744,7 +752,7 @@ def scan_oversize_receipts(path: Path) -> JournalScan:
     """``scan_journal`` for the case where nothing can expire: only over-budget receipt rows matter.
 
     A row within the line budget needs no rewrite whatever its type, so no such row is parsed
-    (replay parses it anyway). Only ``oversize_receipt_lines`` is filled in.
+    (replay parses it anyway). Count oversize rows and the subset that actually shrink.
     """
     scan = JournalScan()
     try:
@@ -757,7 +765,7 @@ def scan_oversize_receipts(path: Path) -> JournalScan:
                 continue
             ident = _line_identity(line)
             if ident is not None and ident[0] == "ingest_receipt":
-                scan.oversize_receipt_lines += 1
+                scan.note_oversize(line)
     return scan
 
 
@@ -775,16 +783,60 @@ def rewrite_journal_line(line: bytes, drop_ids: frozenset[str]) -> bytes | None:
         payload = entry.get("payload")
         if not isinstance(payload, Mapping):
             return line
-        new_payload, changed = compact_receipt_payload(payload)
-    except (ValueError, AttributeError):
+        new_payload, _ = compact_receipt_payload(payload)
+        row, _ = _receipt_row({**entry, "payload": new_payload})
+    except (ValueError, AttributeError, TypeError):
         return line
-    if not changed:
-        return line
-    return (_entry_line({**entry, "payload": dict(new_payload)}) + "\n").encode("utf-8")
+    return row.encode("utf-8") if len(row) < len(line) else line
 
 
 def _entry_line(entry: Mapping[str, Any]) -> str:
-    return json.dumps(entry, sort_keys=True, separators=(",", ":"))
+    return json.dumps(entry, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def _receipt_row(entry: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+    """Budget the entire compact JSONL row, including the envelope and newline.
+
+    JSON uses ASCII escapes, so the character count is the UTF-8 byte count.
+    Prefer keeping expandable storage refs. If they cannot fit, retain their
+    original digest and counts and explicitly account for omitted exceptions.
+    """
+    payload = entry["payload"]
+    row = _entry_line(entry) + "\n"
+    if len(row) <= RECEIPT_LINE_BUDGET_BYTES:
+        return row, payload
+
+    alternatives = []
+    evidence = payload.get("evidence_refs")
+    ids = evidence.get("evidence_bundle_ids") if isinstance(evidence, Mapping) else None
+    if isinstance(ids, (list, tuple)) and ids:
+        summary = dict(evidence)
+        del summary["evidence_bundle_ids"]
+        summary["evidence_bundle_id_count"] = len(ids)
+        summary["evidence_bundle_ids_sha256"] = hashlib.sha256(
+            json.dumps(ids, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        alternatives.append({**payload, "evidence_refs": summary})
+
+    storage = payload.get("storage_refs")
+    if isinstance(storage, Mapping) and storage.get("compact_schema") == STORAGE_REFS_COMPACT_SCHEMA:
+        inline = storage.get("inline_refs")
+        unlisted = storage.get("unlisted_ref_count", 0)
+        if (isinstance(inline, Mapping) and inline and isinstance(unlisted, int)
+                and all(isinstance(v, (list, tuple)) for v in inline.values())):
+            counts = dict(storage)
+            del counts["inline_refs"]
+            counts["unlisted_ref_count"] = unlisted + sum(map(len, inline.values()))
+            # Try omitting inline refs alone before summarizing both lists.
+            for base in (payload, *alternatives):
+                alternatives.append({**base, "storage_refs": counts})
+
+    for candidate in alternatives:
+        shorter = _entry_line({**entry, "payload": candidate}) + "\n"
+        if len(shorter) <= RECEIPT_LINE_BUDGET_BYTES:
+            return shorter, candidate
+    # Other large fields remain intact and visible to the existing alarm.
+    return row, payload
 
 
 @dataclass(frozen=True)
@@ -1018,7 +1070,7 @@ class JsonlIngestScheduleStore:
     def _slim_journal_unlocked(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Crash-safe in-place rewrite: receipts become counts and references; old ones expire.
 
-        One streaming scan decides what changes (receipt rows over the line budget, receipt rows
+        One streaming scan decides what changes (shrinkable over-budget receipts, receipt rows
         past ``retention_days`` that no run, watermark, frontier item or lineage pin references).
         With nothing to expire the scan looks only at over-budget rows (``scan_oversize_receipts``).
         Nothing to change: the journal is not touched. Otherwise the journal streams to a sibling
@@ -1060,9 +1112,10 @@ class JsonlIngestScheduleStore:
             scan = scan_oversize_receipts(self.path)
         stats["bytes_before"] = size
         if not scan.needs_rewrite:
+            stats["bytes_after"] = size
             return stats
         # What this start will do, readable before anything is replaced (health payload and log).
-        plan = {"receipts_to_compact": scan.oversize_receipt_lines, "receipts_to_drop_by_retention": len(scan.drop_ids),
+        plan = {"receipts_to_compact": scan.shrinkable_receipt_lines, "receipts_to_drop_by_retention": len(scan.drop_ids),
                 "bytes_before": size, "bytes_after": None}
         stats["plan"] = plan
         # Space needed: the new file (at most the old size); the backup is a hard link and adds none now.
@@ -1270,6 +1323,9 @@ class JsonlIngestScheduleStore:
         elif record_type == "ingest_receipt":
             self._note_receipt_line(len(line))
             payload, _ = compact_receipt_payload(payload)
+            if len(line) > RECEIPT_LINE_BUDGET_BYTES:
+                # A low-space gate may have left the original row on disk.
+                _, payload = _receipt_row({**entry, "payload": payload})
             receipt = IngestReceipt.from_dict(payload)
             self._put_receipt_unlocked(receipt)
         else:
@@ -1447,9 +1503,7 @@ class JsonlIngestScheduleStore:
                     "stage": "restart_recovery",
                 },
             )
-            self._append("ingest_receipt", terminal_receipt.ingest_run_id, terminal_receipt.to_dict())
-            self._put_receipt_unlocked(terminal_receipt)
-            recovered.append(terminal_receipt)
+            recovered.append(self._append_receipt_unlocked(terminal_receipt))
         return recovered
 
     def upsert_run(self, run: IngestRun) -> IngestRun:
@@ -1520,6 +1574,14 @@ class JsonlIngestScheduleStore:
             receipts = [self._receipts[run.ingest_run_id] for run in page if run.ingest_run_id in self._receipts]
             return page, receipts, total
 
+    def _append_receipt_unlocked(self, receipt: IngestReceipt) -> IngestReceipt:
+        payload = receipt.to_dict()
+        persisted = self._append("ingest_receipt", receipt.ingest_run_id, payload)
+        if persisted is not payload:
+            receipt = replace(receipt, evidence_refs=persisted["evidence_refs"], storage_refs=persisted["storage_refs"])
+        self._put_receipt_unlocked(receipt)
+        return receipt
+
     def upsert_receipt(self, receipt: IngestReceipt) -> IngestReceipt:
         # The durable receipt carries references, never snapshot bodies; the caller
         # keeps its own full batch. Memory and journal hold the identical slim form.
@@ -1531,8 +1593,7 @@ class JsonlIngestScheduleStore:
             receipt = replace(receipt, storage_refs=dict(compact_storage))
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
-            self._append("ingest_receipt", receipt.ingest_run_id, receipt.to_dict())
-            self._put_receipt_unlocked(receipt)
+            receipt = self._append_receipt_unlocked(receipt)
             if self.retention_days and time.monotonic() - self._last_retention_check > 86400:
                 self.enforce_retention_unlocked()
             return receipt
@@ -1862,7 +1923,7 @@ class JsonlIngestScheduleStore:
             raise SourceEvidenceError(f"Unknown crawl frontier item: {frontier_id}")
         return item
 
-    def _append(self, record_type: str, record_id: str, payload: Mapping[str, Any]) -> None:
+    def _append(self, record_type: str, record_id: str, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         if self._read_key is not None and self._read_offset != self._read_key[1]:
             raise SourceEvidenceError(f"Incomplete ingest schedule JSONL tail at {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1871,11 +1932,13 @@ class JsonlIngestScheduleStore:
             "schema_version": "ingest_schedule_store.v1",
             "record_type": record_type,
             "record_id": record_id,
-            "payload": dict(payload),
+            "payload": payload,
         }
-        row = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
         if record_type == "ingest_receipt":
-            self._note_receipt_line(len(row.encode("utf-8")))
+            row, payload = _receipt_row(entry)
+            self._note_receipt_line(len(row))
+        else:
+            row = _entry_line(entry) + "\n"
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(row)
             handle.flush()
@@ -1893,6 +1956,7 @@ class JsonlIngestScheduleStore:
         self._read_line_no += 1
         self._sample_growth(stat.st_size)
         self._read_key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        return payload
 
 
 def _utc_now() -> str:
