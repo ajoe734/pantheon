@@ -3712,13 +3712,47 @@ def test_close_pause_contradicting_heartbeat_cannot_extend_the_source_time(dated
     _close_assert_uncovered(_close_heartbeat_only(apply))
 
 
+def _close_fresh_beat(beat=_HEARTBEATS[0], health={"telemetry": "ok"}):
+    def apply(summary):
+        del summary["staleness"]
+        summary.update(last_heartbeat_at=beat, health_summary=health)
+    return apply
+
+
 @pytest.mark.parametrize("change", [
     _close_beat_and_known(_HEARTBEATS[0], "2026-12-29T05:30:00+00:00"),
-    lambda summary: summary.pop("staleness"),
-], ids=["same_instant", "fresh_without_staleness"])
+    _close_beat_and_known("2026-12-29T13:30:00+08:00", _HEARTBEATS[0]),
+    _close_fresh_beat(),
+    _close_fresh_beat("2026-12-29T13:30:00+08:00", None),
+], ids=["same_instant", "other_offset", "fresh_without_staleness", "fresh_without_health"])
 def test_close_pause_sums_a_book_dated_by_an_uncontradicted_heartbeat(change):
     total = _close_heartbeat_only(change, activated_at=_HEARTBEATS[0])["total_pnl"]
     assert total == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("beat", [_HEARTBEATS[0], _CLOSE_SNAP])
+@pytest.mark.parametrize("marked", [
+    {"health_summary": {"telemetry": "degraded"}},
+    {"health_summary": {"telemetry": "ok"}, "is_stale": True},
+], ids=["degraded", "is_stale"])
+def test_close_pause_degraded_beat_without_staleness_proves_nothing(marked, beat):
+    def apply(summary):
+        _close_fresh_beat(beat)(summary)
+        summary.update(marked)
+
+    _close_assert_uncovered(_close_heartbeat_only(apply, activated_at=_HEARTBEATS[0]))
+
+
+_UNZONED = "2026-12-29T05:30:00"
+
+
+@pytest.mark.parametrize("change", [
+    _close_beat_and_known(_UNZONED, _UNZONED),
+    _close_beat_and_known(_HEARTBEATS[0], _UNZONED),
+    _close_fresh_beat(_UNZONED),
+], ids=["unzoned_pair", "unzoned_known", "unzoned_fresh"])
+def test_close_pause_unzoned_heartbeat_time_proves_nothing(change):
+    _close_assert_uncovered(_close_heartbeat_only(change, activated_at=_HEARTBEATS[0]))
 
 
 def test_close_pause_sums_a_valuation_delivered_before_an_older_heartbeat():
