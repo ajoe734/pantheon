@@ -241,5 +241,25 @@
       "group": "worker_workspace, host_storage, worker_recovery and the three supervisor workspace classes: 246 passed, 414 subtests passed, exit 0 (origin/dev 03c80b6fd9 merged)",
       "supervisor": "test_supervisor.py: 517 passed, 1 failed (known sandbox read-only failure), exit 1"
     }
+  },
+  "review_round_14": {
+    "reviewed_head": "a87941d7245a",
+    "fixes": [
+      "A vanished checkout's private gitdir is removed only at the leased or requested path with HEAD on the branch being rebuilt; without a lease, that exact branch identifies the task. Detached, other-task and unsynced -vN HEADs refuse and keep gitdir and lease.",
+      "A similar or numbered gitdir name only nominates a candidate and never permits removal.",
+      "A lease moves only to a higher -vN that adds commits (the unnumbered branch is version 1)."
+    ],
+    "legacy_lease_fields": "Leases written by prepare_worker_workspace carry no owner or task_generation, so extra contradicting fields are not read. Owner and generation are judged from the leased queue event and worker records.",
+    "validation": {
+      "workspace_host_storage_recovery": "218 passed, 399 subtests passed, exit 0",
+      "supervisor": "517 passed, 1 failed, exit 1; the failure is the fixture regression below"
+    },
+    "fixture_regression_needs_artifact": {
+      "path": ".orchestrator/test_supervisor.py",
+      "test": "RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart",
+      "cause": "The leased checkout is its own git init, not a worktree of the delivery repository; the branch now refuses it.",
+      "verified": "In a disposable clone with the patch below the queue event starts and the successor launches. The assertions after that were not verified here: this worker sandbox keeps the fake worker from writing its evidence file.",
+      "patch": "diff --git a/.orchestrator/test_supervisor.py b/.orchestrator/test_supervisor.py\nindex 74fa0fde51..a00f89a84d 100644\n--- a/.orchestrator/test_supervisor.py\n+++ b/.orchestrator/test_supervisor.py\n@@ -20595,7 +20595,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):\n             task_state_dir.mkdir(parents=True)\n             task_state_event_log = task_state_dir / \"task-state-events.jsonl\"\n \n-            for d in (central, cmd_root, worktree):\n+            for d in (central, cmd_root):\n                 d.mkdir(parents=True, exist_ok=True)\n                 subprocess.run([\"git\", \"init\", \"-q\", \"-b\", \"dev\"], cwd=d, check=True)\n                 subprocess.run([\"git\", \"config\", \"user.name\", \"Tooling Admin\"], cwd=d, check=True)\n@@ -20607,6 +20607,12 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):\n                 subprocess.run([\"git\", \"commit\", \"-q\", \"-m\", \"init\"], cwd=d, check=True)\n                 subprocess.run([\"git\", \"update-ref\", \"refs/remotes/origin/dev\", \"HEAD\"], cwd=d, check=True)\n \n+            # The leased checkout must be registered to the delivery repository.\n+            subprocess.run(\n+                [\"git\", \"worktree\", \"add\", \"-q\", \"-b\", \"task/TASK-QUEUE-001\", str(worktree)],\n+                cwd=central, check=True,\n+            )\n+\n             cmd_sha = subprocess.check_output([\"git\", \"rev-parse\", \"HEAD\"], cwd=cmd_root, text=True).strip()\n \n             reopen_message = \"Independent Codex2 review REJECTS: missing negative validation\"\n@@ -20696,9 +20702,6 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):\n             fake_worker.write_text(fake_worker_source)\n             fake_worker.chmod(0o755)\n \n-            subprocess.run([\"git\", \"branch\", \"task/TASK-QUEUE-001\"], cwd=worktree, check=True)\n-            subprocess.run([\"git\", \"checkout\", \"task/TASK-QUEUE-001\"], cwd=worktree, check=True)\n-\n             initial_task = {\n                 \"id\": \"TASK-QUEUE-001\",\n                 \"title\": \"Test Queue Receipt Task\",\n"
+    }
   }
 }
