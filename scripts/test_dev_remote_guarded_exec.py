@@ -17,6 +17,7 @@ import uuid
 
 import pytest
 
+from scripts import dev_release_artifacts as artifacts
 from scripts import dev_remote_guarded_exec as sender
 from scripts import dev_remote_watchdog as watchdog
 
@@ -904,3 +905,161 @@ def test_sender_reports_script_size_before_sending_even_when_rejected(children, 
         f"[artifact-transport] remote script bytes={len(script)} limit=524288 left={-excess}\n")
     assert canary not in output + errors
     assert (json.loads(rest)["failure_stage"] == "transport") if excess else rest == ""
+
+
+@pytest.mark.parametrize("inner,outer", [(900, 840), (900, 900), (900, 959)])
+def test_sender_rejects_intraday_outer_deadline_below_inner_budget_before_ssh(
+    children, tmp_path, fake_ssh, inner, outer
+):
+    identity = tmp_path / "must-not-start-ssh"
+    process = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        "exit 0\n",
+        seconds=outer,
+        extra_env={
+            "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": "tw-finmind-kbar-1m",
+            "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": str(inner),
+            "TEST_SSH_IDENTITY": str(identity),
+        },
+    )
+    code, output, errors = finish(process)
+    assert code == 75
+    assert output == ""
+    assert not identity.exists()
+    expected_required = inner + sender.MIN_INNER_DEADLINE_HEADROOM_SECONDS
+    assert (
+        f"outer deadline_seconds={outer} required>={expected_required}" in errors
+    ), errors
+    record = artifacts.remote_failure_record(errors.encode("utf-8"))
+    assert record is not None, errors
+    assert record["failure_stage"] == "transport"
+    assert record["exit_code"] == 75
+
+
+def test_sender_accepts_intraday_outer_deadline_with_sufficient_headroom(
+    children, tmp_path, fake_ssh
+):
+    sender.validate_outer_inner_deadline(1080, 900)
+    with pytest.raises(sender.TransportError):
+        sender.validate_outer_inner_deadline(840, 900)
+
+    process = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        "printf 'aligned-ok\\n'; exit 0\n",
+        seconds=61,
+        extra_env={
+            "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": "tw-finmind-kbar-1m",
+            "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "1",
+        },
+    )
+    code, output, errors = finish(process)
+    assert code == 0, errors
+    assert output == "aligned-ok\n"
+    assert after_size_line(errors) == ""
+
+
+@pytest.mark.parametrize("bad_inner", ["abc", "0", "-5"])
+def test_sender_explicit_inner_timeout_and_non_intraday_connector_boundary(
+    children, tmp_path, fake_ssh, bad_inner
+):
+    identity = tmp_path / "must-not-start-ssh"
+    explicit_proc = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        "exit 0\n",
+        seconds=840,
+        extra_env={
+            "DEV_DEPLOY_INNER_TIMEOUT_SECONDS": "900",
+            "TEST_SSH_IDENTITY": str(identity),
+        },
+    )
+    exp_code, _, exp_errors = finish(explicit_proc)
+    assert exp_code == 75
+    assert not identity.exists()
+    assert "outer deadline_seconds=840 required>=960" in exp_errors
+
+    bad_proc = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        "exit 0\n",
+        seconds=1080,
+        extra_env={
+            "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": "tw-finmind-kbar-1m",
+            "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": bad_inner,
+            "TEST_SSH_IDENTITY": str(identity),
+        },
+    )
+    bad_code, _, bad_errors = finish(bad_proc)
+    assert bad_code == 75
+    assert not identity.exists()
+    assert artifacts.remote_failure_record(bad_errors.encode("utf-8"))["exit_code"] == 75
+
+    broker_proc = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        "printf 'broker-unchanged\\n'; exit 0\n",
+        seconds=5,
+        extra_env={
+            "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": "tw-finmind-broker-daily-report",
+            "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "900",
+        },
+    )
+    broker_code, broker_out, broker_errors = finish(broker_proc)
+    assert broker_code == 0, broker_errors
+    assert broker_out == "broker-unchanged\n"
+    assert after_size_line(broker_errors) == ""
+
+
+def test_sender_deadline_expiry_emits_numbers_only_elapsed_diagnostic(
+    children, tmp_path, fake_ssh
+):
+    secret = "PRIVATE_SCRIPT_CANARY_deadline_diag_773"
+    # Generic callers (effective_inner is None) keep stderr strictly as the
+    # optional size line followed by the single JSON failure_record line.
+    generic = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        f"export PRIVATE_VALUE={secret}\nsleep 20\n",
+        seconds=1,
+    )
+    g_code, g_output, g_errors = finish(generic)
+    assert g_code == 75
+    assert "[artifact-transport] outer deadline expired" not in g_errors, g_errors
+    g_lines = [ln for ln in after_size_line(g_errors).splitlines() if ln.strip()]
+    g_record = json.loads(g_lines[0])
+    assert g_record["failure_stage"] == "transport"
+    assert g_record["exit_code"] == 75
+    assert secret not in g_output + g_errors
+    assert "PRIVATE_VALUE" not in g_output + g_errors
+
+    # Intraday inner-budget-guarded callers emit numbers-only expiry diagnostics.
+    intraday = launch_sender(
+        children,
+        tmp_path,
+        fake_ssh,
+        f"export PRIVATE_VALUE={secret}\nsleep 20\n",
+        seconds=2,
+        extra_env={
+            "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": "tw-finmind-kbar-1m",
+            "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "1",
+        },
+        cli_setup="transport.MIN_INNER_DEADLINE_HEADROOM_SECONDS = 1",
+    )
+    code, output, errors = finish(intraday)
+    assert code == 75
+    assert "[artifact-transport] outer deadline expired elapsed=" in errors, errors
+    assert "deadline=2s inner=1s" in errors, errors
+    record = artifacts.remote_failure_record(errors.encode("utf-8"))
+    assert record is not None, errors
+    assert record["failure_stage"] == "transport"
+    assert record["exit_code"] == 75
+    assert secret not in output + errors
+    assert "PRIVATE_VALUE" not in output + errors
