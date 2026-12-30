@@ -92,6 +92,11 @@
       "command": "round 5: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, and test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, in three batches",
       "exit_code": 0,
       "summary": "96 passed, 42 passed, 74 passed"
+    },
+    {
+      "command": "round 5, after merging origin/dev: PYTHONHASHSEED=17 pytest services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "summary": "255 passed"
     }
   ],
   "residual_findings": [
