@@ -5,7 +5,7 @@
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
  "base_commit": "a6082024be519f8e1d0e86485c3c7783afd41fe6",
- "code_commit": "6f950fbeba55b22dbafd5e6c5f5c28926392b11f",
+ "code_commit": "e9a4d9233d6c92fe95f7a41f70d2090b2e4ad9de",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
@@ -71,12 +71,12 @@
   "Review of 1a291090b0: the probe refuses booleans as served amounts (same) and as inline rank claims, and refuses pnl_carry_basis on any layer (entry, performance_context, telemetry_summary) of a runtime row, inline ranking or ranking item not proven carried. 18 of the first 20 new cases failed before the fix.",
   "Review of 6bbdad90cc: with collected_at and last_event_at both absent, staleness.last_known_at is the report time only when it equals last_heartbeat_at, the field the telemetry owner derives it from and clears on rebind; the adopted time keeps the readable, not-future and binding-start checks, and primary times keep their priority. Paused fixtures now project both times. Cases: heartbeat missing, later, earlier, before the binding, future, unreadable, heartbeat without last_known_at, and a primary time without a heartbeat, on both witnesses; 48 of the selected 176 attribution runs fail on the previous helper.",
   "Review of 5e26aeb6d3 (AC2/3): report times and the collected_at/last_event_at pairing compare as readable zoned instants, not strings; when no last_known_at was written and the report is neither heartbeat-stale nor degraded, last_heartbeat_at alone attributes it. Expired or degraded reports still need both, naming one instant; unreadable, unzoned, future, contradictory and pre-binding times stay refused. Cases added to both witnesses; with the previous helper the suites give 40 failed, 1439 passed. The +08:00 and offset spellings are contract replays, not observed online.",
-  "Review of ba1518fb5d (AC2/3): a present staleness block is fresh only when it has a numeric age below a numeric threshold and no is_stale, stale status or last_known_at; an incomplete, at-threshold or non-object block is stale, and a block missing its age or threshold cannot date a report by last_known_at. Absent staleness is unchanged. Behavior change: age_seconds == threshold_seconds was fresh and is now stale, because the owner truncates the age. Five block cases x start field x scalar run on both witnesses, plus browser assertions that the excluded row has no return_on_capital and a stale fill rate; with the previous helper the suites give 42 failed, 1479 passed."
+  "Review of ba1518fb5d (AC2/3): a present staleness block is fresh only when it has a numeric age below a numeric threshold and no is_stale, stale status or last_known_at; an incomplete, at-threshold or non-object block is stale. Report attribution is unchanged: without a primary time, only a last_known_at naming the heartbeat instant dates such a block (stale, three members), otherwise the book is unproven (two members). Absent staleness is unchanged. Behavior change: age_seconds == threshold_seconds was fresh and is now stale, because the owner truncates the age. Five block cases x start field x scalar run on both witnesses; with the previous helper the suites give 42 failed, 1479 passed."
  ],
  "changed_sha256": {
-  "acceptance/trading_pulse_facts.py": "943dc96bf62e2d04e88ad7e0802197cc639521201c4bcc5e2ae600cbc34a7654",
+  "acceptance/trading_pulse_facts.py": "684129d22eb97283f5d8ea4fbe36bd3f01c4b0668f3fded406930d4b28637b1d",
   "acceptance/probes/trading-pulse-operator": "76c4906b18ed03611425e32e99f94494ad68ce8fa704c33b5f25e6d8c11ab557",
-  "acceptance/test_trading_pulse_operator.py": "f183d49fb08415f547cd79e9ddd7d672b445ab0f4a3fe13d076e7bb0b9fb9e1e",
+  "acceptance/test_trading_pulse_operator.py": "8e4ff223ab81b6210fd9233515cea8dc8581a5552b0fa6acb3598da4e097385c",
   "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
   "scripts/test_run_dev_trading_pulse_readonly_qa.py": "86a6082362df54c011341a1448aca97907952e52b2f7ebba794c9222875d9609"
  },
@@ -104,12 +104,12 @@
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
    "exit_code": 0,
-   "result": "passed; production +1218/-133, test +2802/-6, docs/evidence +257 (before this evidence refresh)"
+   "result": "passed; production +1218/-133, test +2802/-6, docs/evidence +261/-3 (before this evidence refresh)"
   },
   {
    "command": "the two witness suites with -k attributes_a_report, _pulse_paused_book_is_proven loaded in isolation from PR #9555 (head e2369b24dd) by a temporary plugin outside the repository",
    "exit_code": 0,
-   "result": "304 passed, 1217 deselected (run before the dev merge)"
+   "result": "304 passed, 1217 deselected (after the dev merge)"
   },
   {
    "command": "git diff --check origin/dev...HEAD",
@@ -242,6 +242,11 @@
    "owning_work_package": "Trading Pulse stdlib witness",
    "finding": "A fresh report refused for the carried subtotal (heartbeat missing, unreadable, future or before the binding, no primary time) still has its row PnL recovered without summary scalars by the unchanged fresh path.",
    "disposition": "Subtotal refuses it; fresh row recovery left unchanged, as in the entry above on fresh recovery."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Pantheon BFF Trading Pulse stale distinction (RC6 WP6.5); not changed by this witness task",
+   "finding": "For a heartbeat-fresh summary whose staleness block holds only a last_known_at naming that heartbeat (no age or threshold), the current product projection counts the row but serves it as current (stale_runtime_count 2 where the witness proves 3 stale; same members and value 17978.110563). The witness rejects it with row_stale_claimed_current and inline_stale_claimed_current. A contract replay, not observed online: the telemetry owner writes all three fields together."
   }
  ],
  "review": {
