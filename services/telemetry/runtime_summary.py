@@ -2905,7 +2905,7 @@ class RuntimeSummaryProjectionStore:
             seen[eid] = bid
             validated.append(event)
         if expected_event_bindings is not None:
-            witnesses = {e["event_id"] for e in validated if _pool_risk_snapshot.is_close_witness(e)}
+            witnesses = {e["event_id"] for e in validated if _pool_risk_snapshot.is_unlisted_witness(e)}
             listed = {k: v for k, v in seen.items() if k in expected_event_bindings or k not in witnesses}
             if listed != expected_event_bindings or set(seen.values()) != allowed_set:
                 return None

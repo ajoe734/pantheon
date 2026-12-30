@@ -1172,7 +1172,7 @@ LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only o
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
 LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
 NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding, source?, facts?] it held
-NAMED_BOUNDS_KEY = "_pool_risk_older_writer_binding_bounds"  # [binding, first, latest] of its events
+NAMED_BOUNDS_KEY = "_pool_risk_older_writer_binding_bounds"  # [binding, first, latest, its last arrival id]
 _MAX_NAMED_EVENTS = 5000  # distinct ids, the reader's event bound; more can never be proven
 _MAX_NAMED_EVIDENCE_BYTES = 2_800_000  # their entries as json.dumps text; past it nothing is proven
 _NAMED_METRICS = {  # summary metric -> the event keys that carry it
@@ -1700,11 +1700,11 @@ def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str
     entry = store.get(pool_str) if isinstance(store, Mapping) else None
     claim = entry.get(_LEGACY_POLICY_CLAIM) if isinstance(entry, Mapping) else None
     claim = claim if isinstance(claim, Mapping) else {}
-    ids = (_older_writer_arrival_id(stored), claim.get("last_arrival_id"),
+    ids = (_older_writer_arrival_id(stored), _bounds_arrival_id(stored), claim.get("last_arrival_id"),
            *(named[0] for named in _required_events(stored)))
     instants = (stored.get(LAST_ARRIVAL_KEY) or stored.get("last_event_at"), _older_writer_latest(stored),
                 stored.get(LAST_SEEN_KEY), claim.get("last_arrival"), claim.get("latest_read"),
-                *(_older_binding_bounds(stored) or ())[1:])
+                *(_older_binding_bounds(stored) or ())[1:3])
     return (sorted({v for v in ids if isinstance(v, str) and v}),
             sorted({v for v in instants if isinstance(v, str) and _parse(v) is not None}))
 
@@ -1947,13 +1947,58 @@ def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[A
     """Whether the first or latest instant the older writer accepted of its binding has no source left.
 
     Each is the time of an event it folded, whose id a later one may have replaced. Any event of that
-    binding at that instant, a plain heartbeat included, shows the time; ``found`` starts
-    ``(time, kind, binding)``.
+    binding at that instant it can have read, a plain heartbeat included, shows the time; ``found``
+    starts ``(time, kind, binding)``.
     """
     if not bounds:
         return False
     read = {_parse(seen[0]) for seen in found if seen[2] == bounds[0]}
-    return any(end is not None and _parse(end) not in read for end in bounds[1:])
+    return any(end is not None and _parse(end) not in read for end in bounds[1:3])
+
+
+def _older_writer_readable(
+    found: Mapping[Any, tuple[Any, ...]], named: Sequence[Sequence[Any]], bounds: Sequence[Any], arrival_id: Any,
+) -> list[tuple[Any, ...]]:
+    """The events of ``found`` the older writer can have read of the ``bounds`` binding, from what it kept.
+
+    Those it named it did. Another one counts only if reading it could have left the file as it is:
+    a heartbeat or a lifecycle identity needs the file to keep one of that binding, and a valuation
+    would still be in its quarter series. A heartbeat, or a kind that leaves nothing, must also have
+    been ingested by the last arrival: nothing else shows it was read. A database can ingest state
+    snapshots in another order than they were delivered in, so a later one counts too, except that
+    at the first instant it has to state a limit, or it could start the ladder later.
+    ``found`` is ``(time, kind, binding, event, ingest position)``. Without a recorded arrival, or a
+    position for it, there is no order to hold anything to; an arrival not found proves none.
+    """
+    last = found.get(arrival_id)
+    if not arrival_id or (last is not None and last[4] is None):
+        return list(found.values())
+    ids = {entry[0] for entry in named}
+    own = [entry for entry in named if entry[3] in (bounds[0], None, "")]
+    beat_kept = any(entry[2] == "heartbeat" or entry[4:5] == ["switch_heartbeat"] for entry in own)
+    lifecycle_kept = any(entry[4:5] in (["lifecycle"], ["recent_lifecycle"]) for entry in own)
+    newest = max((at for entry in named if entry[4:5] == ["quarter"] and (at := _parse(entry[1]))), default=None)
+    cut = last[4] if last is not None else None
+    first = _parse(bounds[1])
+
+    def can_have_read(seen: tuple[Any, ...]) -> bool:
+        at, kind, _, ev, seq = seen
+        in_order = isinstance(cut, int) and isinstance(seq, int) and seq <= cut
+        if kind == "heartbeat":
+            return beat_kept and in_order
+        if _lifecycle_trace_id(ev):
+            return lifecycle_kept
+        if kind == "pnl_snapshot":
+            # The series drops what is older than the previous quarter of its newest row.
+            seen_at = _parse(at)
+            return bool(newest and seen_at and (newest - seen_at).days > 92)
+        if in_order or kind != "runtime_state_snapshot":
+            return in_order
+        facts = (ev.get("metadata") or {}).get("risk_policy_facts")
+        return _parse(at) != first or (isinstance(facts, Mapping) and bool(facts.get("risk_policy_digest"))
+                                       and (_finite(facts.get("drawdown_risk_off")) or 0) > 0)
+
+    return [seen for event_id, seen in found.items() if event_id in ids or can_have_read(seen)]
 
 
 def _outside_binding_bounds(bounds: Optional[Sequence[Any]], binding: Any, seen_binding: str, at: Any) -> bool:
@@ -1982,14 +2027,16 @@ def _named_event_unproven(
     Another read of equal value does not stand in for it. One the list leaves out must be
     fetched by name and shown to be a read the history never holds, such as a plain heartbeat.
     """
-    found: dict[Any, tuple[Any, Any, Any, Mapping[str, Any]]] = {}
+    found: dict[Any, tuple[Any, Any, Any, Mapping[str, Any], Any]] = {}
     for anchor in order_anchors:
         if anchor.get("omissible"):
             found[anchor.get("event_id")] = (anchor.get("created_at"), anchor.get("event_type"),
-                                             anchor.get("binding_id"), anchor.get("event") or {})
+                                             anchor.get("binding_id"), anchor.get("event") or {},
+                                             anchor.get("ingested_seq"))
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-        found[ev.get("event_id")] = (ev.get("created_at"), ev.get("event_type"), _event_binding_id(ev, meta), ev)
+        found[ev.get("event_id")] = (ev.get("created_at"), ev.get("event_type"), _event_binding_id(ev, meta), ev,
+                                     ev.get("ingested_seq"))
     required = list(_required_events(stored))
     pool_str = str(stored.get("capital_pool_id") or "").strip()
     evidence = stored.get(LADDER_EVIDENCE_KEY)
@@ -2000,13 +2047,14 @@ def _named_event_unproven(
     # Only the older writer's names answer to its bounds; this writer's later events extend past them.
     noted = stored.get(HEARTBEAT_SEEN_KEY) is not None
     bounds = _older_binding_bounds(stored)
-    if _binding_end_unread(bounds, found.values()):
-        return True
     older_names = len(stored.get(NAMED_EVENTS_KEY) or []) if noted else len(required)
+    if bounds and _binding_end_unread(bounds, _older_writer_readable(
+            found, required[:older_names], bounds, _bounds_arrival_id(stored))):
+        return True
     for index, (event_id, at, kind, binding, *source) in enumerate(required):
         if event_id not in found:
             return True
-        seen_at, seen_kind, seen_binding, ev = found[event_id]
+        seen_at, seen_kind, seen_binding, ev, _ = found[event_id]
         if index < older_names and _outside_binding_bounds(bounds, binding, seen_binding, seen_at):
             return True
         if source and source[0] in _RECEIPTS:
@@ -2048,6 +2096,14 @@ def _rejected_a_read(stored: Mapping[str, Any]) -> bool:
 def _event_binding_id(ev: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
     return str(ev.get("binding_id") or ev.get("runtime_binding_id")
                or meta.get("binding_id") or meta.get("runtime_binding_id") or "").strip()
+
+
+def _bounds_arrival_id(stored: Mapping[str, Any]) -> Any:
+    """The older writer's last arrival, saved with its binding times before this writer replaces it."""
+    if stored.get(HEARTBEAT_SEEN_KEY) is None:
+        return stored.get("last_event_id")
+    bounds = stored.get(NAMED_BOUNDS_KEY) or ()
+    return bounds[3] if len(bounds) > 3 else None
 
 
 def _accepted_in_ingest_order(events: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -4349,7 +4405,8 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
         if named := _summary_named_events(current):  # before this writer's events replace the names
             current[NAMED_EVENTS_KEY] = named
         if bounds := _binding_bounds(current):  # a rollover resets them
-            current[NAMED_BOUNDS_KEY] = bounds
+            current[NAMED_BOUNDS_KEY] = [*bounds, _bounded_ladder_text(
+                current.get("last_event_id"), _MAX_LADDER_BINDING_ID_BYTES)]
         if POLICY_KEY in current and not current.get(POLICY_OBSERVED_AT_KEY):
             # The older writer's last arrival, before this one replaces it.
             arrival = _bounded_ladder_text(current.get("last_event_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
@@ -4394,11 +4451,14 @@ def has_unproven_account_reads(summary: Mapping[str, Any]) -> bool:
     )
 
 
-def is_close_witness(event: Mapping[str, Any]) -> bool:
-    """A heartbeat that reads no account or policy: it only shows the runtime alive after a close."""
-    return event.get("event_type") == "heartbeat" and not (
-        {"risk_policy_facts", "account_facts"} & set(event.get("metadata") or {})
-    )
+def is_unlisted_witness(event: Mapping[str, Any]) -> bool:
+    """An event an inventory need not list: not a state snapshot, no policy, no heartbeat account facts.
+
+    The history holds it for when it happened (alive after a close) or the binding it moves.
+    """
+    kind, meta = event.get("event_type"), event.get("metadata") or {}
+    return not (kind in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
+                or "risk_policy_facts" in meta or (kind == "heartbeat" and "account_facts" in meta))
 
 
 def within_coverage(event: Mapping[str, Any], covered_through: Any) -> bool:

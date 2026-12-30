@@ -83,6 +83,7 @@ from .dead_letter import (
     TAG_RETRY_EXHAUSTED,
 )
 from .runtime_summary import RuntimeSummaryProjectionStore
+from . import pool_risk_snapshot as _pool_risk_snapshot
 from .trade_episode_projection import TradeEpisodeProjectionStore
 
 TRADE_JOURNAL_EVENT_TYPES = frozenset({
@@ -1214,7 +1215,8 @@ def build_postgres_event_reader(
         # counts when it carries policy or account facts; a plain one witnesses nothing.
         # Of the plain ones, those after each Taipei day's close are kept up to two more
         # than that day's pre-close reads (one for a previous day's write delivered late):
-        # each can witness a close the live projection valued; so is the first carrying each rollover boundary or fill count.
+        # each can witness a close the live projection valued. Of any type, so is the first carrying each
+        # rollover boundary or rollback parent, and of the heartbeats each fill count.
         # Probe the binding expression index and payload GIN for aliases.
         # An alias conflict must reach validation even if only one id matches.
         owned = """(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
@@ -1263,8 +1265,8 @@ def build_postgres_event_reader(
                       AND (r.created_at AT TIME ZONE 'Asia/Taipei')::time < TIME '13:30')
                 LIMIT 5001
             ), movers AS (
-                -- A plain heartbeat can still move the valuation (rollover boundary,
-                -- fill count): keep the first one carrying each distinct value.
+                -- An event of any type can move the binding (effective time, rollback parent),
+                -- and a plain heartbeat the fill count: keep the first carrying each value.
                 SELECT mover.* FROM unnest($1::text[]) AS ids(bid)
                 CROSS JOIN LATERAL (
                     SELECT DISTINCT ON (moved)
@@ -1275,14 +1277,14 @@ def build_postgres_event_reader(
                             payload->'metadata'->'binding_effective_at',
                             payload->'metadata'->'runtime_binding'->'effective_at',
                             payload->'metadata'->'binding'->'effective_at',
-                            payload->'metadata'->'ledger_fill_count',
-                            payload->'metadata'->'performance_telemetry'->'fill_count') AS moved
+                            to_jsonb(NULLIF(payload->>'rollback_parent', '')),
+                            CASE WHEN event_type = 'heartbeat' THEN payload->'metadata'->'ledger_fill_count' END,
+                            CASE WHEN event_type = 'heartbeat'
+                                 THEN payload->'metadata'->'performance_telemetry'->'fill_count' END) AS moved
                         FROM {table}
                         WHERE {owned}
-                          AND event_type = 'heartbeat'
-                          AND NOT COALESCE(payload->'metadata' ?| array['risk_policy_facts', 'account_facts'], false)
-                    ) beats
-                    WHERE moved <> '[null, null, null, null, null, null]'::jsonb
+                    ) movable
+                    WHERE moved <> '[null, null, null, null, null, null, null]'::jsonb
                     ORDER BY moved, created_at, ingested_seq, event_id
                     LIMIT 5001
                 ) mover
@@ -1371,12 +1373,8 @@ def build_postgres_event_reader(
                                 created = None
                             if (created != row["created_at"] or not isinstance(row["ingested_seq"], int)):
                                 return {"complete": False, "reason": "ladder_order_conflict"}
-                            meta = event.get("metadata") or {}
-                            # Whether the history selection below never holds this event.
-                            omissible = not (
-                                row["event_type"] in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
-                                or "risk_policy_facts" in meta
-                                or (row["event_type"] == "heartbeat" and "account_facts" in meta))
+                            # Whether this read may stand for itself when the history below leaves it out.
+                            omissible = _pool_risk_snapshot.is_unlisted_witness(event)
                             named_events[row["event_id"]] = event
                             anchors.append({"event": event, "event_id": row["event_id"], "created_at": event["created_at"],
                                             "ingested_seq": row["ingested_seq"], "event_type": row["event_type"],
@@ -1422,17 +1420,13 @@ def build_postgres_event_reader(
             return {"complete": False, "reason": "ladder_page_gap"}
         if set(seen.values()) != set(binding_ids):
             return {"complete": False, "reason": "ladder_binding_gap"}
-        witnesses = {
-            e["event_id"] for e in events
-            if e["event_type"] == "heartbeat"
-            and not {"risk_policy_facts", "account_facts"} & set(e.get("metadata") or {})
-        }
+        witnesses = {e["event_id"] for e in events if _pool_risk_snapshot.is_unlisted_witness(e)}
         if expected is None:
             # A complete cursor cannot prove that retention never removed an
             # earlier read, including another read on the same trading day.
             return {"complete": False, "reason": "ladder_coverage_unverified",
                     "retained_events": [e for e in events if e["event_id"] not in witnesses]}
-        # A retained close witness reads no account or policy, so an inventory need not list it.
+        # A retained close or binding witness reads no policy, so an inventory need not list it.
         if {k: v for k, v in seen.items() if k in expected or k not in witnesses} != expected:
             return {"complete": False, "reason": "ladder_coverage_gap"}
         if order_event_ids:
@@ -1450,7 +1444,8 @@ def build_postgres_event_reader(
         completeness claim, the independent pre-retention event_id -> binding_id
         inventory of snapshots, policy-bearing events and heartbeats carrying
         account facts; the plain heartbeat that first
-        follows a day's close is returned whether listed or not. Never derive that
+        follows a day's close, and the first event carrying a binding boundary or
+        rollback parent, are returned whether listed or not. Never derive that
         inventory from this reader. Retained-only reads can supply positive
         evidence but cannot establish absence or authorize warmup.
         """

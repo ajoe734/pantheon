@@ -2892,3 +2892,90 @@ def test_r63_only_the_bindings_own_read_of_that_instant_shows_it(end, change, un
     reads[end - 1].update(change)
     found = [(r["created_at"], "heartbeat", r["binding_id"]) for r in reads]
     assert prs._binding_end_unread(bounds, found) is unread
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "rebound"])
+@pytest.mark.parametrize("shape, kind", [
+    *[(shape, kind) for shape in ("first", "latest") for kind in ("beat", "account_beat", "lifecycle", "pnl")],
+    ("first", "snapshot_without_limit"),
+])
+def test_r64_a_late_event_the_older_writer_cannot_have_read_shows_no_end(
+    postgres, tmp_path, monkeypatch, shape, kind, start,
+):
+    older, continued, early = _r63_case(shape, "read", rebound=start == "rebound")
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    if continued:
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        for event in continued:
+            store.project_event(copy.deepcopy(event))
+        store.close()
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    fresh = _fresh(tmp_path, by_time)
+    other = dict(copy.deepcopy(early), event_id="other", event_type="heartbeat", metrics={}, metadata={})
+    other.pop("pnl_as_of", None)
+    facts = {"account_facts": early["metadata"]["account_facts"]}
+    if kind == "beat":
+        other["metrics"] = {"heartbeat": 1}
+    elif kind == "account_beat":
+        other["metadata"] = copy.deepcopy(facts)
+    elif kind == "lifecycle":
+        other.update(event_type="risk_evaluation", trace_id="trace-other")
+    elif kind == "pnl":
+        other.update(event_type="pnl_snapshot", metrics=copy.deepcopy(early["metrics"]))
+    else:
+        other.update(event_type="runtime_state_snapshot", metadata=copy.deepcopy(facts))
+    listed = [e for e in by_time if e["event_id"] != early["event_id"]]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    kept = sorted([other, *listed], key=lambda e: e["created_at"])
+    inventory = listed if kind == "beat" else kept
+    arrived = [e for e in history if e["event_id"] != early["event_id"]]
+    source = postgres([*arrived, other])  # ingested after all the older writer read
+    for _ in range(2):
+        served = _upgrade(path, kept, source, inventory, _through(listed))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
+    plain = {e["event_id"] for e in by_time if e["event_type"] == "heartbeat" and not e["metadata"]}
+    source = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, by_time, source, [e for e in by_time if e["event_id"] not in plain],
+                          _through(by_time))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("kind", ["deploy_completed", "risk_evaluation", "order_submitted", "heartbeat"])
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r64_the_event_that_moves_the_binding_is_replayed_whatever_its_type(
+    postgres, tmp_path, monkeypatch, mode, kind,
+):
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r64-{mode}-{kind}"
+    reads = [snap._r49_read(mode, rt, d, **({} if n < 6 else dict(binding="rtb-paper-002")))
+             for n, d in enumerate(days)]
+    move = dict(copy.deepcopy(reads[6]), event_id=f"{rt}-move", event_type=kind, metrics={},
+                metadata={"runtime_binding_effective_at": f"{days[6]}T01:00:00Z"},
+                created_at=f"{days[6]}T04:00:00Z")  # the only event that states the boundary
+    move.pop("pnl_as_of", None)
+    history = sorted([*reads, move], key=lambda e: e["created_at"])
+    effective = {"rtb-paper-001": f"{days[0]}T01:00:00Z", "rtb-paper-002": f"{days[6]}T01:00:00Z"}
+    fresh = _fresh(tmp_path, history)
+    source = postgres(history)
+    for name, inventory in (("unlisted", reads), ("listed", history)):
+        path = tmp_path / f"{name}.json"
+        snap._write_real_b9495a9d_summary(path, history)
+        for _ in range(2):
+            lookup = _load_inventory(path, history, inventory, _through(history))
+            store = RuntimeSummaryProjectionStore(path=str(path))
+            store.backfill_pool_risk_ladder_history(
+                source, binding_store=snap._r8_catalog(rt, history, eff_by_bid=effective),
+                expected_event_inventory=lookup)
+            served = store.get(rt, tenant_id="tenant-dev")
+            store.close()
+            assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+            assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+            assert _risk(served) == _risk(fresh)
+            _assert_probes(monkeypatch, served, fresh, history, passes=True)
