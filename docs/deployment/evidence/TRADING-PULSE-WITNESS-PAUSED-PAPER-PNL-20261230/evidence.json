@@ -122,7 +122,7 @@
   "cadence": "Existing supplementary non-gating read-only Dev release QA and operator probe; no new recurring job.",
   "hosted_scale": "At most 200 runtime bindings using the same direct Registry, Telemetry summary, and Strategy-Spec GETs already fetched.",
   "retained_evidence": "Existing single bounded per-release evidence bundle (sanitized summary + at most 2 masked screenshots, <= 5 MiB total); 0 B/day routine growth outside releases; existing cleanup and retention unchanged.",
-  "task_artifact": "One manually committed review evidence manifest under 24 KiB; no automated growth."
+  "task_artifact": "One manually committed review evidence manifest under 32 KiB; no automated growth."
  },
  "residual_findings": [
   {
