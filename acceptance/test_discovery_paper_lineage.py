@@ -1,5 +1,6 @@
 """Isolated owner-shaped readbacks built by the production compilers. Not a hosted observation."""
 import json
+import urllib.request
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
@@ -1168,6 +1169,20 @@ def test_contradictory_approval_cost_fold_or_runtime_record_is_rejected(tmp_path
     assert not report["passed"] and found["reason"] == reason
 
 
+@pytest.fixture
+def isolated_registration(monkeypatch):
+    """Direct calls to Research tests bypass their _restore_process_globals fixture."""
+    from services.registry import storage
+    from services.registry.regime import store as regime_store
+
+    # urlopen caches the opener independently of OwnerEnvironment's build_opener patch.
+    # Save both singletons cleared by reset_store so teardown also restores populated stores.
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    monkeypatch.setattr(storage, "_default_store", None)
+    monkeypatch.setattr(regime_store, "_default", None)
+
+
+@pytest.mark.usefixtures("isolated_registration")
 def test_unedited_registry_http_response_is_admitted(tmp_path, monkeypatch):
     """The real gate, registrar and Registry service; the member file is the GET response as returned."""
     environments = []
@@ -1305,6 +1320,7 @@ def test_card_and_template_gate_candidate_must_be_the_judged_run(tmp_path, build
     assert reason in ("mismatch_backtest_run_id", "mismatch_candidate_id")
 
 
+@pytest.mark.usefixtures("isolated_registration")
 def test_formal_card_registration_keeps_its_run_identity(tmp_path, monkeypatch):
     """The real card path (stored text to registered candidate): GET unedited, then another run's id."""
     from services.research.tests import test_hypothesis_card_gate_candidate as card
@@ -1974,6 +1990,7 @@ def test_card_origin_checks_source_strategy_spec_id_and_preserves_custom_rules(t
     ("wrong_spec", "mismatch_source_strategy_spec_id"),
     ("reversed_rules", "rule_differs_from_template"),
 ])
+@pytest.mark.usefixtures("isolated_registration")
 def test_unedited_registry_registration_rejects_tampered_spec_and_reversed_rules(
     tmp_path, monkeypatch, mode, expected_reason
 ):

@@ -1,0 +1,243 @@
+{
+  "task_id": "RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC3 WP3.1",
+  "scope": "Offline SQLite replay and exact registration of the two new tables in PR #9533. No hosted actions or changes to existing entries, alerts or CI.",
+  "baseline": {
+    "reference": "docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json #9517",
+    "observed_at": 1798582008,
+    "file_bytes": 529043456,
+    "wal_bytes": 0,
+    "freelist_count": 0,
+    "status_counts": {
+      "done": 8975,
+      "pending": 583,
+      "retry_wait": 8,
+      "skipped": 190961
+    },
+    "pruned_rows": 172644,
+    "source_payload_bytes": {
+      "protected": 1227802,
+      "pruned": 2762304,
+      "unknown": 0,
+      "expired_unpruned": 0,
+      "unexpired_market_skip": 103541928,
+      "unexpired_other": 20792252
+    },
+    "permanent_index_payload_bytes": 145763932
+  },
+  "design": [
+    "Only canonical normalized skipped jobs move. Regenerate job_id, event_id and idempotency_key only after verifying exact derivation. Retain full source id and digest, outcome, seed, timestamps, retry history, unexpired receipt and first observation. No Bloom filter or lossy membership test.",
+    "Keep jobs with a Registry reference, leases, deferred work, DLQ rows, shared snapshots or an older live version in place. A backdated admission restores the newest later skip so the normal supersession SQL still sees it. Reset restores the snapshot, job and receipt in one transaction.",
+    "Keep both Discovery index windows and the newest done cards in the live tables. Preserve trigger totals across moves. Queue metrics, version lookup, source replay, list and catch-up include blocks. Storage probes still measure all allocated pages. Their raw SQL status and payload breakdown covers the live tables only, with compressed blocks attributed to other.",
+    "Use a compatible reader and writer together for all processes sharing the file. Earlier binaries cannot interpret archived identities. Do not roll back to an unaware writer against a migrated ledger."
+  ],
+  "manifest_sync_required": true,
+  "manifest_sync_owner": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "size_and_count": "One SQLite family, 529,043,456 B main, WAL 0 B and 200,527 jobs at #9517 readback. Same durable path and 2 new internal tables. No new service, scheduler, emitter or external store.",
+    "cadence": "Event-driven admissions, claims and terminal acks. Existing 60 s controller interval, up to 1,440 maintenance passes/day before processing time. No new scheduler, file or emitter.",
+    "growth_per_day": "#9517 run 52614291327 normalized the prior interval to +83,744,455 B/day against the unchanged 50,000,000 B/day alarm. 3,766 versions in 36,668 s would be about 8,874/day if sustained. Unique identities remain permanent. Post-change net growth depends on inflow, payloads and expiry and has not been measured on hosted.",
+    "cap": "100,000,000 B main-file compaction target. Preserve exceeded_size and daily growth alarms. No hard byte ceiling for arbitrary new identities or protected work. SQLite WAL/SHM and VACUUM scratch are additional. Budget up to twice the database size in free space for VACUUM.",
+    "cleanup": "At 64 MiB or after initial folding, process at most 500 indexed skip candidates/tick. Preserve the most recent 24 h of admissions and completions in place. Apply the #9517 codec to eligible legacy market skips there. Older canonical skips with expired payloads, market skips and typed l2_irrelevant closures can move atomically to lossless blocks. Default seven-day expiry replaces at most 500 terminal payloads and removes their terminal receipts per tick across both representations. Inspect up to 500 resolved letters per tick after 30 days. Keep active redrive counters, unresolved letters and all identities. Existing durable debt, free-page, cap and deadline gates drive VACUUM and TRUNCATE checkpoint. SQLite owns scratch cleanup and crash recovery.",
+    "proposed_manifest_entry": {
+      "bound_status": "unbounded",
+      "cadence": "Event-driven admissions, claims and terminal acks. Existing 60 s controller interval, up to 1,440 maintenance passes/day before processing time. No new scheduler, file or emitter.",
+      "cap": "100,000,000 B main-file compaction target. Preserve exceeded_size and daily growth alarms. No hard byte ceiling for arbitrary new identities or protected work. SQLite WAL/SHM and VACUUM scratch are additional. Budget up to twice the database size in free space for VACUUM.",
+      "cleanup": "At 64 MiB or after initial folding, process at most 500 indexed skip candidates/tick. Preserve the most recent 24 h of admissions and completions in place. Apply the #9517 codec to eligible legacy market skips there. Older canonical skips with expired payloads, market skips and typed l2_irrelevant closures can move atomically to lossless blocks. Default seven-day expiry replaces at most 500 terminal payloads and removes their terminal receipts per tick across both representations. Inspect up to 500 resolved letters per tick after 30 days. Keep active redrive counters, unresolved letters and all identities. Existing durable debt, free-page, cap and deadline gates drive VACUUM and TRUNCATE checkpoint. SQLite owns scratch cleanup and crash recovery.",
+      "growth_driver": "One source version and outbox per identity, receipt on claim, letter on exhaustion. Up to 100 catch-up admissions/tick plus independent ingest. In the same SQLite family, one lookup per distinct 32-bit source slot per block and at most 64 skips per compressed block (512 KiB decoded). At most 500 fold candidates per pass, 720,000/day. Directory collisions require exact source and version comparison.",
+      "growth_per_day": "#9517 run 52614291327 normalized the prior interval to +83,744,455 B/day against the unchanged 50,000,000 B/day alarm. 3,766 versions in 36,668 s would be about 8,874/day if sustained. Unique identities remain permanent. Post-change net growth depends on inflow, payloads and expiry and has not been measured on hosted.",
+      "kind": "compose_path",
+      "measured": {
+        "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report. 528609280 B reported, 529043456 B in subsequent read-only attribution",
+        "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925. Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json"
+      },
+      "name": "/data/source-ingest/distill_job_queue.jsonl",
+      "owner": "compose:source-ingest",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/distillation_worker.py",
+        "services/source_ingestion/distillation_controller.py"
+      ],
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+    },
+    "block_budget": "Measured 42,737,664 allocated bytes across the two block tables and expiry index, about 228 B per folded job including retained snapshots. At the historical short-window rate, the same mix would add about 2.03 MB/day before expiry, excluding live tables and sidecars. This is a scenario, not a hosted rate. At most one additional folded scalar in the existing prune result, under 32 bytes per tick (46,080 bytes/day before existing log retention).",
+    "manifest_sync": "R1 should reconcile the existing queue entry in place and verify the two registered tables without duplication. RC3 WP3.1 remains with source_ingestion for lifetime identity growth. No separate follow-up task ID has been assigned here.",
+    "registered_table_entries": [
+      {
+        "bound_status": "unbounded",
+        "cadence": "Existing controller every 60 s by default, up to 1440 passes/day. At 64 MiB or with existing blocks, inspect up to 500 skips/pass. Reset or backdated admission can restore a member on demand.",
+        "cap": "Up to 64 skips and 524288 decoded bytes per block. No lifetime block or byte limit. Shared queue alerts at 100000000 B and 50000000 B/day.",
+        "cleanup": "After 7 days by default, replace snapshots with markers and remove receipts, sharing a 500-job budget per tick with live rows. Keep exact identities. Restore rewrites the block or deletes it when empty. Queue VACUUM and checkpoint reclaim space.",
+        "growth_driver": "Older canonical skips outside the 24 h discovery windows. Offline replay of 200527 jobs folded 187202 skips into 2997 blocks, 40468480 B allocated plus 12288 B for distillation_skip_expiry.",
+        "growth_per_day": "At 8874 folded skips/day with the replay mix, about 142 new blocks and 1918924 B/day including the expiry index before expiry. Scenario only. The default fold budget is 720000 candidates/day.",
+        "kind": "table",
+        "name": "distillation_skip_blocks",
+        "owner": "source_ingestion",
+        "readers": [
+          "services/source_ingestion/distillation_worker.py",
+          "services/source_ingestion/distillation_controller.py"
+        ],
+        "register_class": "RC3",
+        "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+      },
+      {
+        "bound_status": "unbounded",
+        "cadence": "In the fold transaction on the existing 60 s controller tick, up to 500 new mappings/pass and 1440 passes/day by default. Restore can delete a mapping on demand.",
+        "cap": "At most 64 mappings per block. No lifetime row or byte limit. Shared queue alerts at 100000000 B and 50000000 B/day.",
+        "cleanup": "Delete the slot and block pair on restore only when the last matching member leaves. Snapshot expiry preserves the mapping for deduplication. Queue VACUUM and checkpoint reclaim space.",
+        "growth_driver": "One row per distinct 32-bit source slot in a block. Full source and version checks resolve collisions. Offline replay of 200527 jobs used 187202 mappings and 2256896 B allocated.",
+        "growth_per_day": "At 8874 folded skips/day with the replay mix, about 8874 mappings and 106984 B/day before restores. Scenario only. Up to 720000 inserts/day at the default maintenance cadence.",
+        "kind": "table",
+        "name": "distillation_skip_lookup",
+        "owner": "source_ingestion",
+        "readers": [
+          "services/source_ingestion/distillation_worker.py"
+        ],
+        "register_class": "RC3",
+        "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+      }
+    ],
+    "alert_limits": {
+      "max_bytes": 100000000,
+      "max_growth_per_day": 50000000,
+      "source": "scripts/measure_hosted_storage.py BUDGETS"
+    }
+  },
+  "replay": {
+    "fixture": "The prior report supplies totals, not an export. Use 164,644 pruned market skips and 8,000 pruned done. Spread 24,000 unexpired market skips, 2,317 unexpired irrelevant skips and 975 unexpired done uniformly over seven days. Preserve all 583 pending and 8 retry_wait. Match the four logical byte totals. Synthetic unique long ids, separate 256-bit digests and per-row seed references. Model common feed metadata with 500 shared bytes and 550 unique bytes before base64. Check the pre-block market codec ratio against the #9517 sample of 44.89%. The skip mix, version distribution and shared entropy are assumptions. This replay measures this population only.",
+    "checks": "Compare all 200,527 (source_id, digest, status, exact snapshot) tuples by hash set removal, protected outbox and source tuples by value, plus job counts and sampled API reads. Require integrity_check, foreign_key_check, checkpointed WAL 0 and main file strictly below 100,000,000 bytes. Additional cases exercise forced slot collisions, leased and protected rows, reset, rollback, corruption, backdating, count preservation and controller expiry. After VACUUM, match the decoded count of each block and remove every distinct (slot, block) from the complete lookup set, requiring no missing or extra mappings.",
+    "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 python -m pytest -qs services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_hosted_identity_floor_and_retained_snapshots",
+    "before": {
+      "batches": 0,
+      "cap_bytes": 100000000,
+      "file_bytes": 550457344,
+      "free_bytes": 0,
+      "freelist_count": 0,
+      "index_bytes": 197091328,
+      "index_payload_bytes": 166379369,
+      "last_packed_bytes": 0,
+      "page_bytes": 550457344,
+      "page_count": 134389,
+      "page_size": 4096,
+      "pruned_bytes": 0,
+      "table_bytes": 353345536,
+      "table_payload_bytes": 320732780,
+      "wal_bytes": 0
+    },
+    "after": {
+      "batches": 0,
+      "cap_bytes": 100000000,
+      "file_bytes": 95662080,
+      "free_bytes": 0,
+      "freelist_count": 0,
+      "index_bytes": 12423168,
+      "index_payload_bytes": 11720009,
+      "last_packed_bytes": 95662080,
+      "page_bytes": 95662080,
+      "page_count": 23355,
+      "page_size": 4096,
+      "pruned_bytes": 0,
+      "table_bytes": 83218432,
+      "table_payload_bytes": 70457632,
+      "wal_bytes": 0
+    },
+    "fold_passes": 382,
+    "live_table_rows": 13325,
+    "folded_rows": 187202,
+    "block_count": 2997,
+    "block_payload_bytes": 39125387,
+    "block_allocated_bytes": 40468480,
+    "lookup_allocated_bytes": 2256896,
+    "expiry_index_allocated_bytes": 12288,
+    "market_codec_bytes": 46832800,
+    "result": "Reproduced with 4096-byte pages and 382 bounded passes, one final VACUUM and checkpoint. All 200527 identities, statuses and snapshots accounted for. No protected tuple changes. The packed file had 4337920 B of headroom. Transient migration peaks are excluded.",
+    "additional_verification": "The final reader independently regenerated all 200,527 fixture records, verified full ids, digests, statuses, snapshots, seeds, folded receipt keys, directory membership and 199,936 terminal counts on the packed file. Reopen, sampled replay and one controller maintenance pass left 95,662,080 B, WAL 0 and no pending maintenance. The exact codec measurement uses the 83-byte JSON envelope, correcting a two-byte per-record overestimate in the initial diagnostic.",
+    "development_runs": "An earlier implementation with no recent backfill or irrelevant-skip packing, a second directory index and a different fixture (longer keys and 980 unique bytes without shared feed fields) missed the cap at 131,354,624 B. It is not a controlled before/after comparison. The final fixture models the reported codec ratio. Hosted aggregate evidence does not establish cross-record entropy.",
+    "ci_default": {
+      "scope": "Use the same opt-in full replay convention as the 460 MB lifetime test. CI exercises 40,103 jobs and a proportional 20,000,000 B ceiling because the source-ingestion CI runner has a 300 s per-test limit. The initial full offline run took 977.56 s here.",
+      "measurements": [
+        {
+          "batches": 0,
+          "cap_bytes": 100000000,
+          "file_bytes": 109780992,
+          "free_bytes": 0,
+          "freelist_count": 0,
+          "index_bytes": 39231488,
+          "index_payload_bytes": 32928742,
+          "last_packed_bytes": 0,
+          "page_bytes": 109780992,
+          "page_count": 26802,
+          "page_size": 4096,
+          "pruned_bytes": 0,
+          "table_bytes": 70529024,
+          "table_payload_bytes": 63992840,
+          "wal_bytes": 0
+        },
+        {
+          "batches": 0,
+          "cap_bytes": 100000000,
+          "file_bytes": 19222528,
+          "free_bytes": 0,
+          "freelist_count": 0,
+          "index_bytes": 2539520,
+          "index_payload_bytes": 2310532,
+          "last_packed_bytes": 19222528,
+          "page_bytes": 19222528,
+          "page_count": 4693,
+          "page_size": 4096,
+          "pruned_bytes": 0,
+          "table_bytes": 16662528,
+          "table_payload_bytes": 13998308,
+          "wal_bytes": 0
+        }
+      ]
+    },
+    "lookup_rows": 187202,
+    "directory_readback": "A separate read-only SQLite check decoded zlib and JSON and recomputed each signed slot from the first four SHA-256 bytes. All 187202 mappings matched, all 22558 retained folded receipts matched status, event, digest and seed, and trigger totals matched 190961 skipped and 8975 done. The smaller fixture held 600 blocks, 37440 mappings, 4512 retained folded receipts and 19222528 B."
+  },
+  "residual_findings": [
+    {
+      "id": "retained-identity-growth",
+      "register_class": "RC3 WP3.1",
+      "owner": "source_ingestion",
+      "finding": "Fixed per-block and maintenance bounds do not provide a lifetime cap for unbounded exact identities. More protected rows, less compressible snapshots or greater recent volume can still exceed budget. Keep the existing hosted size and growth alarms."
+    },
+    {
+      "id": "attribution-live-rows",
+      "register_class": "RC3 WP3.3",
+      "owner": "storage measurement",
+      "finding": "scripts/measure_hosted_storage.py status_counts, pruned_rows and source_payload_bytes query live tables only after migration. Include block aggregates for whole-ledger diagnostics in follow-up. Physical totals and alerts still cover the whole file."
+    }
+  ],
+  "verification": [
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "408 entries, 4 existing waivers, 0 failures. Compared with origin/dev, only two exact table entries added. Validated the R1 proposal with validate_entry and checked both alert constants against BUDGETS."
+    },
+    {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest",
+      "passed": 11
+    },
+    {
+      "command": "python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
+      "passed": 75
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_distillation_controller.py",
+      "result": "111 passed, 2 warnings in 495.45s"
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_discovery_summary.py",
+      "result": "169 passed, 3 warnings in 197.22s"
+    },
+    {
+      "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 python -m pytest -qs services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_hosted_identity_floor_and_retained_snapshots",
+      "result": "1 passed in 354.33s with all slot and block pairs verified"
+    }
+  ],
+  "verification_notes": "Offline worker distribution under TMPDIR with a fresh --basetemp per pytest batch. The system interpreter lacked httpx for one storage attribution test, so the entire 75-test batch ran again with the provisioned interpreter. Warnings concern deprecated test client and JSON schema APIs. Earlier timed-out batches excluded. The full replay repeats one of the 280 service tests at the larger scale. PR checks and independent approval are separate."
+}
