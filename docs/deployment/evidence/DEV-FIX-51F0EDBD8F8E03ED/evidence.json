@@ -3,7 +3,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "problem_class": "same-task-wip-blocks-native-worktree-lease",
-  "baseline": "75bd04a87d (origin/dev merged)",
+  "baseline": "a998abb833 (origin/dev merged)",
   "scope": "Development tooling and tests only. Temporary Git repositories and state; no live workspace, service, queue or source task was touched.",
   "original_task": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 keeps its delivery and external acceptance. This repair does not replace either.",
   "resume_location": "prepare_worker_workspace -> _same_owner_reopen_wip_may_resume -> _exited_owner_resume_refusal, on the original card's next owned_in_progress_dispatch after this code is in the promoted Supervisor runtime.",
@@ -15,10 +15,10 @@
     "The lease binding check is shared with the scope-amendment proof instead of duplicated."
   ],
   "validation": {
-    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 84 passed, 42 subtests passed in 56.06s, exit 0 (includes ReviewIndexLockTests, RecoveryWorktreeQuarantineTests, RecoveryWorktreeCleanRetryTests, OwnerWipResumeAutostashTests, CodexWorkerCatalogCleanupTests, WorkerTempDirTests, WorkerWorkspaceModuleTests)",
-    "recovery_currentbase": "test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests: 101 passed, 305 subtests passed in 378.48s, exit 0 (round 16)",
-    "recovery_and_storage": "test_host_storage.py, test_worker_recovery.py, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed in 63.01s, exit 0 (round 16)",
-    "supervisor": ".orchestrator/test_supervisor.py: Batch 1 (20 classes): 289 passed, 112 subtests passed in 156.96s, exit 0; Batch 2 (23 classes): 228 passed, 106 subtests passed, 1 failed (EROFS under read-only /tmp/pantheon-worker-temp). Same single queue-consumer test with mktemp -d /var/tmp TMPDIR: 1 passed in 14.00s, exit 0.",
+    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 86 passed, 46 subtests passed in 51.96s, exit 0 (round 17)",
+    "recovery_currentbase": "test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests: 105 passed, 349 subtests passed in 219.18s, exit 0 (round 17)",
+    "recovery_and_storage": "test_host_storage.py + test_worker_recovery.py: 36 passed, 112 subtests passed in 13.24s, exit 0 (round 17)",
+    "supervisor": "test_supervisor.py (518 passed, 218 subtests passed, exit 0 under /var/tmp TMPDIR): 3 workspace classes 31 passed/27 subtests in 29.13s; restart test 1 passed in 17.74s; remaining 486 passed/191 subtests in 285.97s (round 17)",
     "shared_quota": "31 passed (first round, not rerun)",
     "dev_plan": "765 passed, 38 skipped (first round, not rerun)",
     "known_failure": "None in product/tooling code. Under dispatched TMPDIR (/tmp/pantheon-worker-temp), RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fails with OSError EROFS writing fake_worker_evidence.json; same test passes under /var/tmp TMPDIR. Same-head CI remains required.",
@@ -296,6 +296,28 @@
       "recovery_and_storage": "67 passed, 139 subtests passed in 63.01s, exit 0",
       "supervisor": "Batch 1 (20 classes): 289 passed, 112 subtests passed in 156.96s, exit 0; Batch 2 (23 classes): 228 passed, 106 subtests passed, 1 failed (EROFS); queue-consumer test under /var/tmp TMPDIR: 1 passed in 14.00s, exit 0",
       "environment": "Under dispatched TMPDIR (/tmp/pantheon-worker-temp), RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fails with OSError [Errno 30] Read-only file system writing fake_worker_evidence.json; same test passes under mktemp -d /var/tmp TMPDIR. Same-head CI remains required."
+    },
+    "retained_obligations": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 retains its delivery and external acceptance. manifest_sync_required=true and runtime_budget/proposed_manifest_entry retained untouched; docs/operations/storage-manifest.json not modified."
+  },
+  "review_round_17": {
+    "base_head": "e2b62172aab25d7e468f5622e5647b3a4c8df91e",
+    "merged_origin_dev": "a998abb833820057ff44d3870374850b227f4ae7",
+    "commits": ["d968cac401", "f0b9fc31b1"],
+    "fixes": [
+      "Finding 1: Added _resolve_direct_branch_ref and _resolve_trusted_remote_branch_ref; wired into _create_worker_worktree, _branch_continues_lease, and prepare_worker_workspace so vanished-checkout rebuilds preserve the recorded branch via direct local or related origin ref and refuse if unverifiable instead of downgrading.",
+      "Finding 2: Added _is_reusable_scratch_path, _parse_porcelain_z, _git_porcelain_z_entries, _classify_worktree_entries, and _classify_worktree_path_dirt; checked both rename/copy ends (and legacy text mode) across all dirt/cleanup call sites and hardened _restore_reusable_scratch with reset/checkout/clean strictly inside scratch prefixes.",
+      "Finding 3: Split _HARD_LAUNCH_TRACES from processed_at, added _has_hard_launch_trace, _is_zoned_iso, _event_has_workers, _verify_prior_event_for_resume, and _is_verified_prelaunch_retry, recorded prelaunch_admission (with preserved_prior carry-forward) on leases, and wired into _exited_owner_resume_refusal, _engineering_resume_refusal, and _resume_conflict_refusal so transient retry_backoff and auth_retry_after launch once while rejecting cleared/unknown/tampered records.",
+      "Finding 4: Added _record_has_live_pid (pid/child_pid across _record_layers) and enforced across _lease_is_occupied, _checkout_writer_refusal, _resume_conflict_refusal, _prior_run_state, and _run_exit_proven; shared _review_competing_writer_refusal across locked (_review_index_authority) and unlocked (prepare_worker_workspace + check_unlocked_review_split) review split repairs."
+    ],
+    "new_regressions": "6 tests in test_worker_workspace.py: test_review_split_refuses_competing_writers_locked_and_unlocked, test_unlocked_review_split_refuses_live_process, test_vanished_checkout_rebuild_preserves_recorded_v2_or_refuses, test_rename_from_out_of_scope_to_scratch_is_refused_everywhere, test_transient_prelaunch_retry_backoff_launches_once_and_rejects_cleared_or_unknown, test_prior_event_live_pid_without_worker_row_refuses_resume.",
+    "validation": {
+      "batch_a_workspace_non_recovery": "86 passed, 105 deselected, 46 subtests passed in 51.96s, exit 0",
+      "batch_b_recovery_currentbase": "105 passed, 86 deselected, 349 subtests passed in 219.18s, exit 0",
+      "batch_c_storage_and_recovery": "36 passed, 112 subtests passed in 13.24s, exit 0",
+      "batch_d_supervisor_workspace": "31 passed, 487 deselected, 27 subtests passed in 29.13s, exit 0",
+      "batch_e_real_runner_restart": "1 passed, 517 deselected in 17.74s (mktemp -d /var/tmp TMPDIR), exit 0",
+      "supervisor_remaining": "486 passed, 32 deselected, 191 subtests passed in 285.97s (mktemp -d /var/tmp TMPDIR), exit 0",
+      "environment": "Under dispatched /tmp/pantheon-worker-temp TMPDIR, test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fails with Errno 30 EROFS writing fake_worker_evidence.json; passes under /var/tmp TMPDIR. Same-head CI remains required."
     },
     "retained_obligations": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 retains its delivery and external acceptance. manifest_sync_required=true and runtime_budget/proposed_manifest_entry retained untouched; docs/operations/storage-manifest.json not modified."
   }
