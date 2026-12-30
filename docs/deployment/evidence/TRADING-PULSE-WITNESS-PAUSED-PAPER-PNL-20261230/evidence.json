@@ -4,8 +4,8 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "dc6b4b8df76a459b46ac9673b668773c9c382c66",
- "code_commit": "2de86386ce777b1c149424f50aeaf8a32c4daae9",
+ "base_commit": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
+ "code_commit": "030dad2e3a3a549d34573fee8db948940d3faf0a",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
@@ -65,20 +65,21 @@
   "Review of 658b02f9d6: the paused-book proof applies the product's summary join: environment must be paper when deployment_stage is absent, and collected_at (else last_event_at) must not predate activated_at (else created_at) nor be later than the evaluation clock. Five Qinghe-only mutations run on both witnesses with and without scalars (two members), with paper-environment and predecessor-valuation positives; 20 of the 26 new cases failed on the previous helper.",
   "Review of 92e16914b6 (supersedes the max-of-source-times bound and the total_trades fallback above): the paused-book proof judges currency on the summary, metrics, account_facts, ledger_book, paper_account, book account_facts and samples; cash and initial_cash on every layer; ledger_cash and ledger_cash_fill_count only together; without ledger_fill_count both total_trades and metrics.total_trades must equal the book fill_count; a future source time raises no valuation bound (also in the non-stale recovery path). Qinghe-only mutations run on both witnesses with agreeing-claim positives; 57 of the new cases selected by name failed on the previous helper.",
   "Review of 63da6d7e02 (supersedes the carried-row-only context count check): the probe compares every supplied identity, stage, status, position_count, positions and trade-count claim of runtime_rows, inline pulse.rankings and ranking block items with the registry and telemetry reads; served_trade_count reads total_trades when ledger_fill_count is absent or null in both witnesses. The BFF test projection now uses _project_operator_runtime_state_row and seeds metrics from total_trades. On the previous implementation 39 of the 55 new cases failed.",
-  "Review of 520401e20e: the paused-book proof refuses a ledger_cash_as_of later than the report carrying it (collected_at, else last_event_at), as well as later than the book; the probe compares every supplied last_fill time of a projection and its telemetry_summary (runtime rows, inline rankings, ranking items) with the independent read. Without the fix 7 of the new cases fail (both witnesses for the cash bound; rows, telemetry_summary and inline for last_fill)."
+  "Review of 520401e20e: the paused-book proof refuses a ledger_cash_as_of later than the report carrying it (collected_at, else last_event_at), as well as later than the book; the probe compares every supplied last_fill time of a projection and its telemetry_summary (runtime rows, inline rankings, ranking items) with the independent read. Without the fix 7 of the new cases fail (both witnesses for the cash bound; rows, telemetry_summary and inline for last_fill).",
+  "Review of f380f14bc6 (supersedes the max-of-source-times bound of every earlier entry): the book and every valuation are bounded by collected_at, and by last_event_at only when collected_at is absent; a future or unreadable time still bounds nothing. One further case is proven: when collected_at equals last_event_at, a later valid _binding_latest_event_at (the telemetry owner's own same-binding event watermark, already in the summary read) is the bound, so a heartbeat delivered after a newer event no longer drops a proven book. The ledger cash time is still bounded by the report time. 68 new cases cover fresh and paused boundaries with and without summary scalars in both witnesses, and all 10 delivery orders through the product projection and list read; 18 of them fail on f380f14bc6."
  ],
  "changed_sha256": {
-  "acceptance/trading_pulse_facts.py": "604856e06a74de33ed094c5678d6d3aa454fd4b79bc86c4241b8c5359a01b7d7",
+  "acceptance/trading_pulse_facts.py": "04c8750e7317e37c50cdc0eae356ccf50a8cf44241ce42a3b28f111bc5ae7702",
   "acceptance/probes/trading-pulse-operator": "6d4afb2140c6c74641bae0d1cc7e3fd32249f74e678f1f058aad172411d22ac4",
-  "acceptance/test_trading_pulse_operator.py": "707f5c5b7ad75fb74506a09cd4012f14ef7d922d93184c625d14af1c546ec322",
+  "acceptance/test_trading_pulse_operator.py": "19e94e98280171e2ad19f83f7aed4cff909eb081295502c8ff8c4d5ae719d0cc",
   "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
-  "scripts/test_run_dev_trading_pulse_readonly_qa.py": "ea87a9be8eab1ab8077b5b47ce81b97c4b3074cb6954636f3a614e39c1ae3276"
+  "scripts/test_run_dev_trading_pulse_readonly_qa.py": "3ba59155b17eb8955014d7d20500d9f62646064f5fe6dd0a230c78a57030bd75"
  },
  "validation": [
   {
    "command": "python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
    "exit_code": 0,
-   "result": "1115 passed"
+   "result": "1183 passed"
   },
   {
    "command": "python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -98,17 +99,17 @@
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
    "exit_code": 0,
-   "result": "production +1158/-131, test +2490/-3, docs/evidence +175 (before this evidence refresh)"
+   "result": "passed=true, entries=408"
   },
   {
    "command": "git diff --check origin/dev...HEAD",
    "exit_code": 0,
-   "result": "clean"
+   "result": "production +1173/-131, test +2574/-4, docs/evidence +199 (before this evidence refresh)"
   },
   {
    "command": "isolated 128-case Qinghe time matrix (collected_at, last_event_at, ledger_cash_as_of each 29/30/31s or absent around a 23:36:30Z book, with and without summary scalars)",
    "exit_code": 0,
-   "result": "74 cases: product and witness keep 3 members, probe passes. 42 cases: both drop Qinghe (no subtotal failure; without scalars the row is still reported). 12 cases: product keeps 3, witness refuses (see residual_findings)."
+   "result": "128 cases: 66 product and witness keep 3 members and the probe passes; 42 both drop Qinghe (no subtotal failure; without scalars the row is still reported); 20 product keeps 3, witness refuses (see residual_findings)."
   }
  ],
  "runtime_budget": {
@@ -175,7 +176,7 @@
   {
    "class": "RC6 WP6.5",
    "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
-   "finding": "The product bounds the book time by max(performance_context.snapshot_at, collected_at or last_event_at). A book written after both source times but before the read, e.g. collected_at=last_event_at=23:36:29Z with event_time=23:36:30Z, is carried as a third member; the witness refuses it (12 of 128 time cases).",
+   "finding": "The product bounds the book time by max(performance_context.snapshot_at, collected_at or last_event_at); the witness bounds it by the report's own time. A book written after collected_at, e.g. collected_at=23:36:29Z with event_time=23:36:30Z, is carried by the product and refused by the witness (20 of 128 time cases).",
    "disposition": "Product source-bound residual. The witness is not loosened to follow the product (AC2); the probe reports the mismatch."
   },
   {
@@ -189,6 +190,18 @@
    "owning_work_package": "Trading Pulse stdlib witness",
    "finding": "Changing only the inline pulse.rankings performance_context.fill_rate_details.window start_at or end_exclusive_at still passes the probe (reported by the reviewer of 520401e20e; not re-measured here).",
    "disposition": "Outside this task's acceptance; no new requirement added."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
+   "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task.",
+   "finding": "The product still counts Qinghe (three members, 17978.110563) where both witnesses count two (16072.833438) because a valuation is later than the report can prove: collected_at=23:36:30Z, last_event_at=as_of=23:36:31Z; as_of 32s; and a missing, earlier, future or unreadable watermark, or collected_at unlike last_event_at."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Trading Pulse stdlib witness",
+   "finding": "A late delivery is proven only in the native shape (collected_at equal to last_event_at, later same-binding _binding_latest_event_at). The watermark is the owner's latest accepted event of the binding, not specifically the valuation event. Other rewound shapes stay unproven.",
+   "disposition": "Intentional boundary; no BFF change and no extra read."
   }
  ],
  "review": {
