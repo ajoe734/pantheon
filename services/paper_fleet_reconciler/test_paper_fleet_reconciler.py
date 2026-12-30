@@ -11743,6 +11743,329 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertFalse(temp_b.exists())
             self.assertEqual(len(json.loads(target_a.read_text(encoding="utf-8"))["pending"]), 3)
 
+    def test_pr9532_r17_direct_service_post_archive_protection_and_det_receipt_validation(self) -> None:
+        from copy import deepcopy
+        from unittest.mock import patch
+        import paper_fleet_reconciler as pfr
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+
+        def _make_pair(root: Path, bid: str) -> tuple[Path, Path, bytes, bytes]:
+            target = root / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.11223344.tmp"
+            ev1 = self._make_event_record(note=f"{bid}-1")
+            st1 = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note=f"{bid}-2", prior=st1["pending"][0])
+            self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            return (temp, target, target.read_bytes(), temp.read_bytes())
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as arch_d:
+            root = Path(state_d)
+            archive = Path(arch_d)
+            bid_a = "retired-r17-svc-a"
+            bid_b = "retired-r17-svc-b"
+            bid_c = "retired-r17-svc-c"
+            temp_a, target_a, orig_target_a, orig_temp_a = _make_pair(root, bid_a)
+            temp_b, target_b, orig_target_b, _orig_temp_b = _make_pair(root, bid_b)
+            temp_c, target_c, _orig_target_c, _orig_temp_c = _make_pair(root, bid_c)
+
+            retired_desired = {
+                "bindings": [],
+                "excluded": [
+                    _make_binding(bid_a, status="retired"),
+                    _make_binding(bid_b, status="retired"),
+                    _make_binding(bid_c, status="retired"),
+                ],
+            }
+            paused_desired_a = {
+                "bindings": [],
+                "excluded": [
+                    _make_binding(bid_a, status="paused"),
+                    _make_binding(bid_b, status="retired"),
+                    _make_binding(bid_c, status="retired"),
+                ],
+            }
+            fleet_empty = {"workers": []}
+            tenant_drift_desired_a = deepcopy(retired_desired)
+            tenant_drift_desired_a["excluded"][0]["tenant_id"] = "other-tenant"
+
+            # 1. Pre-replace protection flip and tenant drift during z.json archive scan block before os.replace.
+            for label, flipped_desired, expected_reason in (
+                ("prereplace_paused", paused_desired_a, "protected_paused_binding"),
+                ("prereplace_tenant_drift", tenant_drift_desired_a, "event_tenant_mismatch"),
+            ):
+                target_a.write_bytes(orig_target_a)
+                temp_a.write_bytes(orig_temp_a)
+                os.utime(temp_a, ns=(old_ns, old_ns))
+                sub_arch = archive / label
+                sub_arch.mkdir(parents=True, exist_ok=True)
+                (sub_arch / "z.json").write_text("{}", encoding="utf-8")
+                rp = sub_arch / "manual.json"
+                state = {"flipped": False}
+                real_inspect = pfr._inspect_receipt
+
+                def _wrap_pre(
+                    path: Path,
+                    _st: Dict[str, bool] = state,
+                    _real: Any = real_inspect,
+                ) -> Dict[str, Any]:
+                    res = _real(path)
+                    if not _st["flipped"] and Path(path).name == "z.json":
+                        if any(
+                            p.name.startswith(f".{target_a.name}.") and p.name.endswith(".tmp")
+                            for p in root.iterdir()
+                        ):
+                            _st["flipped"] = True
+                    return res
+
+                with patch.object(pfr, "_inspect_receipt", side_effect=_wrap_pre):
+                    res = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp_a,
+                        target_a,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=retired_desired,
+                        fleet_state=fleet_empty,
+                        protection_state_provider=lambda _st=state, _fd=flipped_desired: {
+                            "desired_state": _fd if _st["flipped"] else retired_desired,
+                            "fleet_state": fleet_empty,
+                        },
+                    )
+                self.assertTrue(state["flipped"], label)
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn(expected_reason, res["blocking_reasons"], label)
+                self.assertEqual(target_a.read_bytes(), orig_target_a, label)
+                self.assertEqual(temp_a.read_bytes(), orig_temp_a, label)
+                self.assertFalse(rp.exists(), label)
+
+            # 2. Fresh pre-unlink protection flip during z.json archive scan preserves temp and pending receipt.
+            sub_fresh = archive / "fresh_unlink"
+            sub_fresh.mkdir(parents=True, exist_ok=True)
+            (sub_fresh / "z.json").write_text("{}", encoding="utf-8")
+            rp_fresh = sub_fresh / "manual.json"
+            state_f = {"flipped": False}
+            real_inspect = pfr._inspect_receipt
+
+            def _wrap_fresh(path: Path) -> Dict[str, Any]:
+                res = real_inspect(path)
+                if not state_f["flipped"] and Path(path).name == "z.json" and rp_fresh.exists():
+                    state_f["flipped"] = True
+                return res
+
+            with patch.object(pfr, "_inspect_receipt", side_effect=_wrap_fresh):
+                res_f = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_a,
+                    target_a,
+                    receipt_path=rp_fresh,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                    protection_state_provider=lambda: {
+                        "desired_state": paused_desired_a if state_f["flipped"] else retired_desired,
+                        "fleet_state": fleet_empty,
+                    },
+                )
+            self.assertTrue(state_f["flipped"])
+            self.assertEqual(res_f["status"], "blocked")
+            self.assertIn("protected_paused_binding", res_f["blocking_reasons"])
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(json.loads(rp_fresh.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 3. Resume pre-unlink protection flip during z.json archive scan preserves temp and pending receipt.
+            state_r = {"z_hits": 0, "flipped": False}
+
+            def _wrap_resume(path: Path) -> Dict[str, Any]:
+                res = real_inspect(path)
+                if Path(path).name == "z.json":
+                    state_r["z_hits"] += 1
+                    if state_r["z_hits"] == 2:
+                        state_r["flipped"] = True
+                return res
+
+            with patch.object(pfr, "_inspect_receipt", side_effect=_wrap_resume):
+                res_r = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_a,
+                    target_a,
+                    receipt_path=rp_fresh,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                    protection_state_provider=lambda: {
+                        "desired_state": paused_desired_a if state_r["flipped"] else retired_desired,
+                        "fleet_state": fleet_empty,
+                    },
+                )
+            self.assertEqual(state_r["z_hits"], 2)
+            self.assertEqual(res_r["status"], "blocked")
+            self.assertIn("protected_paused_binding", res_r["blocking_reasons"])
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(json.loads(rp_fresh.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 4. Concurrent blocking receipt dropped into archive_dir during protection_state_provider
+            #    is caught by _snapshot_archive_dir_fast before os.replace and before os.unlink.
+            target_a.write_bytes(orig_target_a)
+            temp_a.write_bytes(orig_temp_a)
+            os.utime(temp_a, ns=(old_ns, old_ns))
+            sub_conc_rep = archive / "conc_prereplace"
+            sub_conc_rep.mkdir(parents=True, exist_ok=True)
+            rp_conc_rep = sub_conc_rep / "manual.json"
+            conc_rep_calls = {"n": 0}
+
+            def _prov_drop_prereplace() -> Dict[str, Any]:
+                conc_rep_calls["n"] += 1
+                if conc_rep_calls["n"] == 2:
+                    (sub_conc_rep / "concurrent-blocker.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": pfr.OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                                "temp_path": str(temp_a),
+                                "target_path": str(target_a),
+                                "unlink_status": "pending_unlink",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                return {"desired_state": retired_desired, "fleet_state": fleet_empty}
+
+            res_cr = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_a,
+                target_a,
+                receipt_path=rp_conc_rep,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=retired_desired,
+                fleet_state=fleet_empty,
+                protection_state_provider=_prov_drop_prereplace,
+            )
+            self.assertEqual(res_cr["status"], "blocked")
+            self.assertIn("unresolved_pending_receipt", res_cr["blocking_reasons"])
+            self.assertEqual(target_a.read_bytes(), orig_target_a)
+            self.assertTrue(temp_a.exists())
+            self.assertFalse(rp_conc_rep.exists())
+
+            sub_conc_unl = archive / "conc_preunlink"
+            sub_conc_unl.mkdir(parents=True, exist_ok=True)
+            rp_conc_unl = sub_conc_unl / "manual.json"
+            conc_unl_calls = {"n": 0}
+
+            def _prov_drop_preunlink() -> Dict[str, Any]:
+                conc_unl_calls["n"] += 1
+                if conc_unl_calls["n"] == 3:
+                    (sub_conc_unl / "concurrent-blocker.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": pfr.OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                                "temp_path": str(temp_a),
+                                "target_path": str(target_a),
+                                "unlink_status": "pending_unlink",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                return {"desired_state": retired_desired, "fleet_state": fleet_empty}
+
+            res_cu = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_a,
+                target_a,
+                receipt_path=rp_conc_unl,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=retired_desired,
+                fleet_state=fleet_empty,
+                protection_state_provider=_prov_drop_preunlink,
+            )
+            self.assertEqual(res_cu["status"], "blocked")
+            self.assertIn("unresolved_pending_receipt", res_cu["blocking_reasons"])
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(json.loads(rp_conc_unl.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 5. Deterministic pending receipt validation in _discover_pending_receipt_candidates
+            #    and direct apply: corrupted deterministic receipt is never queued, blocks both A and B,
+            #    allows unrelated C, and valid receipt resumes cleanly.
+            sub_p2 = archive / "p2_det"
+            sub_p2.mkdir(parents=True, exist_ok=True)
+            target_a.write_bytes(orig_target_a)
+            temp_a.write_bytes(orig_temp_a)
+            os.utime(temp_a, ns=(old_ns, old_ns))
+            det_a = pfr._deterministic_receipt_path(sub_p2, temp_a)
+            with patch.object(pfr.os, "unlink", side_effect=OSError("simulated unlink interrupt")):
+                res_int = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_a,
+                    target_a,
+                    receipt_path=det_a,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                )
+            self.assertEqual(res_int["status"], "blocked")
+            valid_det_raw = det_a.read_text(encoding="utf-8")
+            corrupted = json.loads(valid_det_raw)
+            corrupted["binding_protection"]["binding_id"] = bid_b
+            corrupted["binding_protection"]["state_filename"] = pfr._binding_state_filename(bid_b)
+            det_a.write_text(json.dumps(corrupted, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            disc = pfr._discover_pending_receipt_candidates(
+                sub_p2,
+                root,
+                discovered_temp_paths={temp_a, temp_b, temp_c},
+            )
+            self.assertEqual(disc["pending_candidates"], [])
+            self.assertIn(target_a.resolve(strict=False), disc["unresolved_target_keys"])
+            self.assertIn(target_b.resolve(strict=False), disc["unresolved_target_keys"])
+            self.assertNotIn(target_c.resolve(strict=False), disc["unresolved_target_keys"])
+
+            res_b = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_b,
+                target_b,
+                receipt_path=sub_p2 / "b.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=retired_desired,
+                fleet_state=fleet_empty,
+            )
+            self.assertEqual(res_b["status"], "blocked")
+            self.assertIn("deferred_pending_target_receipt", res_b["blocking_reasons"])
+            self.assertEqual(target_b.read_bytes(), orig_target_b)
+
+            res_c = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_c,
+                target_c,
+                receipt_path=sub_p2 / "c.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=retired_desired,
+                fleet_state=fleet_empty,
+            )
+            self.assertEqual(res_c["status"], "reconciled")
+            self.assertFalse(temp_c.exists())
+
+            det_a.write_text(valid_det_raw, encoding="utf-8")
+            disc_ok = pfr._discover_pending_receipt_candidates(
+                sub_p2,
+                root,
+                discovered_temp_paths={temp_a, temp_b},
+            )
+            self.assertEqual(len(disc_ok["pending_candidates"]), 1)
+            self.assertEqual(disc_ok["unresolved_results"], [])
+
+            res_a = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_a,
+                target_a,
+                receipt_path=det_a,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=retired_desired,
+                fleet_state=fleet_empty,
+            )
+            self.assertEqual(res_a["status"], "reconciled")
+            self.assertFalse(temp_a.exists())
+
 
 if __name__ == "__main__":
     import sys

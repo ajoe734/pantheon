@@ -6568,6 +6568,42 @@ def _check_pre_unlink_fast_identities(
     return (True, None, None)
 
 
+def _snapshot_archive_dir_fast(archive_dir: Path) -> tuple[Any, ...]:
+    """Capture pure metadata snapshot of ``archive_dir`` without reading any file."""
+    try:
+        dir_lstat = os.lstat(archive_dir)
+    except FileNotFoundError:
+        return ("absent", None, ())
+    except OSError:
+        return ("error", object())
+    if stat.S_ISLNK(dir_lstat.st_mode):
+        try:
+            dir_stat = os.stat(archive_dir)
+        except OSError:
+            return ("error", object())
+    else:
+        dir_stat = dir_lstat
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        return ("error", object())
+    entries_sig: List[tuple[str, tuple[int, int, int, int, int, int]]] = []
+    try:
+        with os.scandir(archive_dir) as it:
+            for entry in it:
+                if not _is_accepted_receipt_filename(entry.name):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                entries_sig.append((entry.name, PaperFleetReconciler._stat_identity_sig(st)))
+    except OSError:
+        return ("error", object())
+    entries_sig.sort(key=lambda item: item[0])
+    return (
+        "dir",
+        PaperFleetReconciler._stat_identity_sig(dir_lstat),
+        PaperFleetReconciler._stat_identity_sig(dir_stat),
+        tuple(entries_sig),
+    )
+
+
 def _verify_pre_unlink_state(
     *,
     temp_path: Path,
@@ -7342,27 +7378,45 @@ def _collect_plausible_affected_keys(
 
     bp = payload.get("binding_protection")
     if isinstance(bp, Mapping):
-        bp_bid = bp.get("binding_id")
-        if (
-            isinstance(bp_bid, str)
-            and bp_bid.strip()
-            and bp_bid == bp_bid.strip()
-            and os.sep not in bp_bid
-            and not (os.altsep and os.altsep in bp_bid)
-        ):
-            plausible_targets.add(
-                resolved_state_root / f"{_binding_state_filename(bp_bid)}.lifecycle-outbox.json"
-            )
+        for bid_key in ("binding_id", "runtime_binding_id"):
+            bp_bid = bp.get(bid_key)
+            if (
+                isinstance(bp_bid, str)
+                and bp_bid.strip()
+                and bp_bid == bp_bid.strip()
+                and "\x00" not in bp_bid
+            ):
+                plausible_targets.add(
+                    resolved_state_root / f"{_binding_state_filename(bp_bid)}.lifecycle-outbox.json"
+                )
         bp_sf = bp.get("state_filename")
         if (
             isinstance(bp_sf, str)
             and bp_sf.strip()
             and bp_sf == bp_sf.strip()
+            and "\x00" not in bp_sf
             and bp_sf not in (".", "..")
             and os.sep not in bp_sf
             and not (os.altsep and os.altsep in bp_sf)
         ):
-            plausible_targets.add(resolved_state_root / f"{bp_sf}.lifecycle-outbox.json")
+            sf_name = (
+                bp_sf
+                if bp_sf.endswith(".lifecycle-outbox.json")
+                else f"{bp_sf}.lifecycle-outbox.json"
+            )
+            plausible_targets.add(resolved_state_root / sf_name)
+
+    for top_bid_key in ("binding_id", "runtime_binding_id"):
+        top_bid = payload.get(top_bid_key)
+        if (
+            isinstance(top_bid, str)
+            and top_bid.strip()
+            and top_bid == top_bid.strip()
+            and "\x00" not in top_bid
+        ):
+            plausible_targets.add(
+                resolved_state_root / f"{_binding_state_filename(top_bid)}.lifecycle-outbox.json"
+            )
 
     if entry_name.endswith(".receipt.json"):
         stem = entry_name[: -len(".receipt.json")]
@@ -7375,6 +7429,7 @@ def _collect_plausible_affected_keys(
             stem = stem[:dot_idx]
         extracted_from_name = extract_stale_temp_target(stem, _RETIRED_BINDING_STORE_RE)
         if extracted_from_name and extracted_from_name.endswith(".lifecycle-outbox.json"):
+            plausible_temps.add(resolved_state_root / stem)
             plausible_targets.add(resolved_state_root / extracted_from_name)
 
     plausible_outbox_targets = {
@@ -7868,19 +7923,32 @@ def _discover_pending_receipt_candidates(
             _record_unresolved(msg, include_raw_paths=True)
             continue
 
-        is_deterministic_valid = (
+        is_deterministic_name = (
             unlink_status == "pending_unlink"
             and _canonicalize_leaf_path(_deterministic_receipt_path(receipt_dir, temp_key)) == receipt_resolved
         )
 
-        if is_deterministic_valid:
-            pending_candidates.append((temp_key, target_key, receipt_path, is_live_temp))
-            pending_msg = (
-                f"pending deterministic receipt {receipt_path} for {temp_key} "
-                f"must be finalized before mutating {target_key}"
+        if is_deterministic_name:
+            ok_pending, pending_err = _validate_reconciliation_receipt(
+                payload,
+                temp_path=temp_key,
+                target_path=target_key,
+                allowed_unlink_statuses={"pending_unlink"},
             )
-            pending_temp_keys.setdefault(temp_key, pending_msg)
-            pending_target_keys.setdefault(target_key, pending_msg)
+            if ok_pending:
+                pending_candidates.append((temp_key, target_key, receipt_path, is_live_temp))
+                pending_msg = (
+                    f"pending deterministic receipt {receipt_path} for {temp_key} "
+                    f"must be finalized before mutating {target_key}"
+                )
+                pending_temp_keys.setdefault(temp_key, pending_msg)
+                pending_target_keys.setdefault(target_key, pending_msg)
+                continue
+            _record_unresolved(
+                f"malformed pending deterministic receipt {receipt_path} for {temp_key}: "
+                f"{pending_err}",
+                include_raw_paths=True,
+            )
             continue
 
         _record_unresolved(
@@ -8010,6 +8078,116 @@ def apply_paper_outbox_temp_reconciliation(
         }
         out.update(extra)
         return out
+
+    def _verify_archive_then_protection_gate(
+        *,
+        fast_check: Callable[[], tuple[bool, Optional[str], Optional[str]]],
+        expected_binding_id: Optional[str],
+        bound_tenant_id: Optional[str],
+        initial_protection_tenant_id: Optional[str],
+        protection_fail_msg: str,
+        drift_fail_msg: str,
+        fast_after_archive_code: str,
+        fast_after_archive_msg: str,
+        fast_after_protection_code: str,
+        fast_after_protection_msg: str,
+        extra_blocked: Optional[Dict[str, Any]] = None,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        extra = dict(extra_blocked) if extra_blocked else {}
+        fresh_prot_out: Optional[Dict[str, Any]] = None
+
+        def _run_once() -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+            ok_arch, arch_code, arch_err = _check_archive_under_lock()
+            if not ok_arch:
+                return (
+                    None,
+                    _blocked(
+                        arch_code or "unresolved_pending_receipt",
+                        arch_err or "archive contains blocking receipt",
+                        **extra,
+                    ),
+                )
+            ok_fast, fast_code, fast_err = fast_check()
+            if not ok_fast:
+                return (
+                    None,
+                    _blocked(
+                        fast_code or fast_after_archive_code,
+                        fast_err or fast_after_archive_msg,
+                        **extra,
+                    ),
+                )
+            local_prot: Optional[Dict[str, Any]] = None
+            if protection_state_provider is not None:
+                ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
+                    target_path.name,
+                    protection_state_provider,
+                )
+                if not ok_prot:
+                    prot_extra = dict(extra)
+                    if fresh_prot is not None:
+                        prot_extra["binding_protection"] = fresh_prot
+                    return (
+                        None,
+                        _blocked(
+                            prot_reason or "protection_refresh_failed",
+                            prot_err or protection_fail_msg,
+                            **prot_extra,
+                        ),
+                    )
+                ok_bind, drift_reason, drift_err = _validate_refreshed_protection_binding(
+                    fresh_prot,
+                    expected_binding_id=expected_binding_id,
+                    bound_tenant_id=bound_tenant_id,
+                    initial_protection_tenant_id=initial_protection_tenant_id,
+                )
+                if not ok_bind:
+                    prot_extra = dict(extra)
+                    if fresh_prot is not None:
+                        prot_extra["binding_protection"] = fresh_prot
+                    return (
+                        None,
+                        _blocked(
+                            drift_reason or "ambiguous_binding_identity",
+                            drift_err or drift_fail_msg,
+                            **prot_extra,
+                        ),
+                    )
+                local_prot = fresh_prot
+                ok_fast_p, fast_p_code, fast_p_err = fast_check()
+                if not ok_fast_p:
+                    return (
+                        None,
+                        _blocked(
+                            fast_p_code or fast_after_protection_code,
+                            fast_p_err or fast_after_protection_msg,
+                            **extra,
+                        ),
+                    )
+            return (local_prot, None)
+
+        snap_before = _snapshot_archive_dir_fast(receipt_path.parent)
+        local_prot, err_res = _run_once()
+        if err_res is not None:
+            return (None, err_res)
+        fresh_prot_out = local_prot
+        snap_after = _snapshot_archive_dir_fast(receipt_path.parent)
+        if snap_after != snap_before:
+            local_prot, err_res = _run_once()
+            if err_res is not None:
+                return (None, err_res)
+            fresh_prot_out = local_prot
+            snap_final = _snapshot_archive_dir_fast(receipt_path.parent)
+            if snap_final != snap_after:
+                return (
+                    None,
+                    _blocked(
+                        "unresolved_pending_receipt",
+                        "archive directory changed concurrently during final verification",
+                        **extra,
+                    ),
+                )
+        return (fresh_prot_out, None)
 
     if not isinstance(operator_authorization, str) or not operator_authorization.strip():
         return _blocked(
@@ -8550,37 +8728,8 @@ def apply_paper_outbox_temp_reconciliation(
                         receipt_path=str(receipt_path),
                         unlink_status="pending_unlink",
                     )
-                if protection_state_provider is not None:
-                    ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
-                        target_path.name,
-                        protection_state_provider,
-                    )
-                    if not ok_prot:
-                        extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                        return _blocked(
-                            prot_reason or "protection_refresh_failed",
-                            prot_err or "binding protection check failed before resume unlink",
-                            receipt_path=str(receipt_path),
-                            unlink_status="pending_unlink",
-                            **extra_prot,
-                        )
-                    ok_bind, drift_reason, drift_err = _validate_refreshed_protection_binding(
-                        fresh_prot,
-                        expected_binding_id=rec_binding_id,
-                        bound_tenant_id=resume_bound_tenant,
-                        initial_protection_tenant_id=resume_initial_prot_tenant,
-                    )
-                    if not ok_bind:
-                        extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                        return _blocked(
-                            drift_reason or "ambiguous_binding_identity",
-                            drift_err or "binding identity changed during pre-unlink resume protection refresh",
-                            receipt_path=str(receipt_path),
-                            unlink_status="pending_unlink",
-                            **extra_prot,
-                        )
-                    refreshed_resume_protection = fresh_prot
-                    ok_fast, fast_code, fast_err = _check_pre_unlink_fast_identities(
+                gate_prot, gate_err = _verify_archive_then_protection_gate(
+                    fast_check=lambda: _check_pre_unlink_fast_identities(
                         temp_path=temp_path,
                         target_path=target_path,
                         receipt_path=receipt_path,
@@ -8588,38 +8737,25 @@ def apply_paper_outbox_temp_reconciliation(
                         expected_target_sig=pre_target_sig,
                         expected_receipt_sig=existing_receipt_sig,
                         held_locks=held_locks,
-                    )
-                    if not ok_fast:
-                        return _blocked(
-                            fast_code or "target_changed_before_unlink",
-                            fast_err or "state changed during pre-unlink resume protection refresh",
-                            receipt_path=str(receipt_path),
-                            unlink_status="pending_unlink",
-                        )
-                ok_arch, arch_code, arch_err = _check_archive_under_lock()
-                if not ok_arch:
-                    return _blocked(
-                        arch_code or "unresolved_pending_receipt",
-                        arch_err or "archive contains blocking receipt",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
-                    )
-                ok_fast_arch, fast_arch_code, fast_arch_err = _check_pre_unlink_fast_identities(
-                    temp_path=temp_path,
-                    target_path=target_path,
-                    receipt_path=receipt_path,
-                    expected_temp_sig=pre_temp_sig,
-                    expected_target_sig=pre_target_sig,
-                    expected_receipt_sig=existing_receipt_sig,
-                    held_locks=held_locks,
+                    ),
+                    expected_binding_id=rec_binding_id,
+                    bound_tenant_id=resume_bound_tenant,
+                    initial_protection_tenant_id=resume_initial_prot_tenant,
+                    protection_fail_msg="binding protection check failed before resume unlink",
+                    drift_fail_msg="binding identity changed during pre-unlink resume protection refresh",
+                    fast_after_archive_code="target_changed_before_unlink",
+                    fast_after_archive_msg="state changed during pre-unlink resume archive verification",
+                    fast_after_protection_code="target_changed_before_unlink",
+                    fast_after_protection_msg="state changed during pre-unlink resume protection refresh",
+                    extra_blocked={
+                        "receipt_path": str(receipt_path),
+                        "unlink_status": "pending_unlink",
+                    },
                 )
-                if not ok_fast_arch:
-                    return _blocked(
-                        fast_arch_code or "target_changed_before_unlink",
-                        fast_arch_err or "state changed during pre-unlink resume archive verification",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
-                    )
+                if gate_err is not None:
+                    return gate_err
+                if gate_prot is not None:
+                    refreshed_resume_protection = gate_prot
                 os.unlink(temp_path)
                 _fsync_dir(target_path.parent)
             except OSError as exc:
@@ -8773,74 +8909,8 @@ def apply_paper_outbox_temp_reconciliation(
                     "receipt_path_conflict",
                     f"receipt already exists at {receipt_path}",
                 )
-            ok_arch, arch_code, arch_err = _check_archive_under_lock()
-            if not ok_arch:
-                return _blocked(
-                    arch_code or "unresolved_pending_receipt",
-                    arch_err or "archive contains blocking receipt",
-                )
-            ok_fast_arch, fast_arch_code, fast_arch_err = _check_pre_replace_fast_identities(
-                temp_path=temp_path,
-                target_path=target_path,
-                receipt_path=receipt_path,
-                expected_temp_sig=pre_temp_sig,
-                expected_target_sig=pre_target_sig,
-                held_locks=held_locks,
-                stat_changed_code="stat_changed_before_apply",
-            )
-            if not ok_fast_arch:
-                return _blocked(
-                    fast_arch_code or "stat_changed_before_apply",
-                    fast_arch_err or "state changed during under-guard archive verification",
-                )
-
-            if protection_state_provider is not None:
-                ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
-                    target_path.name,
-                    protection_state_provider,
-                )
-                if not ok_prot:
-                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                    return _blocked(
-                        prot_reason or "protection_refresh_failed",
-                        prot_err or "binding protection check failed under guard",
-                        **extra_prot,
-                    )
-                ok_bind, drift_reason, drift_err = _validate_refreshed_protection_binding(
-                    fresh_prot,
-                    expected_binding_id=expected_binding_id,
-                    bound_tenant_id=bound_tenant_id,
-                    initial_protection_tenant_id=initial_protection_tenant_id,
-                )
-                if not ok_bind:
-                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                    return _blocked(
-                        drift_reason or "ambiguous_binding_identity",
-                        drift_err or "binding identity changed during under-guard protection refresh",
-                        **extra_prot,
-                    )
-                plan["binding_protection"] = fresh_prot
-                if (
-                    not _check_target_locks_intact(target_path, held_locks)
-                    or PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig)
-                    or PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig)
-                ):
-                    return _blocked(
-                        "stat_changed_before_apply",
-                        "temp, target, or lock changed during protection refresh",
-                    )
-                if PaperFleetReconciler._lstat_file_state(receipt_path)[0] != "absent":
-                    return _blocked(
-                        "receipt_path_conflict",
-                        f"receipt already exists at {receipt_path}",
-                    )
-                ok_arch, arch_code, arch_err = _check_archive_under_lock()
-                if not ok_arch:
-                    return _blocked(
-                        arch_code or "unresolved_pending_receipt",
-                        arch_err or "archive contains blocking receipt",
-                    )
-                ok_fast_arch, fast_arch_code, fast_arch_err = _check_pre_replace_fast_identities(
+            gate_prot, gate_err = _verify_archive_then_protection_gate(
+                fast_check=lambda: _check_pre_replace_fast_identities(
                     temp_path=temp_path,
                     target_path=target_path,
                     receipt_path=receipt_path,
@@ -8848,12 +8918,21 @@ def apply_paper_outbox_temp_reconciliation(
                     expected_target_sig=pre_target_sig,
                     held_locks=held_locks,
                     stat_changed_code="stat_changed_before_apply",
-                )
-                if not ok_fast_arch:
-                    return _blocked(
-                        fast_arch_code or "stat_changed_before_apply",
-                        fast_arch_err or "state changed during post-protection archive verification",
-                    )
+                ),
+                expected_binding_id=expected_binding_id,
+                bound_tenant_id=bound_tenant_id,
+                initial_protection_tenant_id=initial_protection_tenant_id,
+                protection_fail_msg="binding protection check failed under guard",
+                drift_fail_msg="binding identity changed during under-guard protection refresh",
+                fast_after_archive_code="stat_changed_before_apply",
+                fast_after_archive_msg="state changed during under-guard archive verification",
+                fast_after_protection_code="stat_changed_before_apply",
+                fast_after_protection_msg="temp, target, or lock changed during protection refresh",
+            )
+            if gate_err is not None:
+                return gate_err
+            if gate_prot is not None:
+                plan["binding_protection"] = gate_prot
 
             candidate_receipt = _build_pending_receipt()
             ok_cand, cand_err = _validate_reconciliation_receipt(
@@ -8919,59 +8998,7 @@ def apply_paper_outbox_temp_reconciliation(
                             "staging_changed_before_replace",
                             "owned staging file failed pre-replace content/sha256 verification",
                         )
-                    if protection_state_provider is not None:
-                        ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
-                            target_path.name,
-                            protection_state_provider,
-                        )
-                        if not ok_prot:
-                            extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                            return _blocked(
-                                prot_reason or "protection_refresh_failed",
-                                prot_err or "binding protection check failed before replace",
-                                **extra_prot,
-                            )
-                        ok_bind, drift_reason, drift_err = _validate_refreshed_protection_binding(
-                            fresh_prot,
-                            expected_binding_id=expected_binding_id,
-                            bound_tenant_id=bound_tenant_id,
-                            initial_protection_tenant_id=initial_protection_tenant_id,
-                        )
-                        if not ok_bind:
-                            extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                            return _blocked(
-                                drift_reason or "ambiguous_binding_identity",
-                                drift_err or "binding identity changed during pre-replace protection refresh",
-                                **extra_prot,
-                            )
-                        plan["binding_protection"] = fresh_prot
-                    if not _check_target_locks_intact(target_path, held_locks):
-                        return _blocked(
-                            "target_lock_changed",
-                            "target lock file changed during staging I/O before replace",
-                        )
-                    if PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig):
-                        return _blocked(
-                            "stat_changed_before_replace",
-                            "target changed during staging I/O before replace",
-                        )
-                    if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig):
-                        return _blocked(
-                            "stat_changed_before_replace",
-                            "temp changed during staging I/O before replace",
-                        )
-                    if PaperFleetReconciler._lstat_file_state(receipt_path)[0] != "absent":
-                        return _blocked(
-                            "receipt_path_conflict",
-                            f"receipt already exists at {receipt_path}",
-                        )
-                    ok_arch, arch_code, arch_err = _check_archive_under_lock()
-                    if not ok_arch:
-                        return _blocked(
-                            arch_code or "unresolved_pending_receipt",
-                            arch_err or "archive contains blocking receipt",
-                        )
-                    ok_fast_rep, fast_rep_code, fast_rep_err = _check_pre_replace_fast_identities(
+                    ok_fast_rep0, fast_rep0_code, fast_rep0_err = _check_pre_replace_fast_identities(
                         temp_path=temp_path,
                         target_path=target_path,
                         receipt_path=receipt_path,
@@ -8982,11 +9009,37 @@ def apply_paper_outbox_temp_reconciliation(
                         expected_staging_sig=expected_staging_sig,
                         stat_changed_code="stat_changed_before_replace",
                     )
-                    if not ok_fast_rep:
+                    if not ok_fast_rep0:
                         return _blocked(
-                            fast_rep_code or "stat_changed_before_replace",
-                            fast_rep_err or "state changed during pre-replace archive verification",
+                            fast_rep0_code or "stat_changed_before_replace",
+                            fast_rep0_err or "state changed during staging I/O before replace",
                         )
+                    gate_prot, gate_err = _verify_archive_then_protection_gate(
+                        fast_check=lambda: _check_pre_replace_fast_identities(
+                            temp_path=temp_path,
+                            target_path=target_path,
+                            receipt_path=receipt_path,
+                            expected_temp_sig=pre_temp_sig,
+                            expected_target_sig=pre_target_sig,
+                            held_locks=held_locks,
+                            staging_path=staging_path,
+                            expected_staging_sig=expected_staging_sig,
+                            stat_changed_code="stat_changed_before_replace",
+                        ),
+                        expected_binding_id=expected_binding_id,
+                        bound_tenant_id=bound_tenant_id,
+                        initial_protection_tenant_id=initial_protection_tenant_id,
+                        protection_fail_msg="binding protection check failed before replace",
+                        drift_fail_msg="binding identity changed during pre-replace protection refresh",
+                        fast_after_archive_code="stat_changed_before_replace",
+                        fast_after_archive_msg="state changed during pre-replace archive verification",
+                        fast_after_protection_code="stat_changed_before_replace",
+                        fast_after_protection_msg="state changed during pre-replace protection refresh",
+                    )
+                    if gate_err is not None:
+                        return gate_err
+                    if gate_prot is not None:
+                        plan["binding_protection"] = gate_prot
                     os.replace(staging_path, target_path)
                     staging_replaced = True
                     _fsync_dir(target_path.parent)
@@ -9057,37 +9110,8 @@ def apply_paper_outbox_temp_reconciliation(
                     unlink_status="pending_unlink",
                 )
 
-            if protection_state_provider is not None:
-                ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
-                    target_path.name,
-                    protection_state_provider,
-                )
-                if not ok_prot:
-                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                    return _blocked(
-                        prot_reason or "protection_refresh_failed",
-                        prot_err or "binding protection check failed before unlink",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
-                        **extra_prot,
-                    )
-                ok_bind, drift_reason, drift_err = _validate_refreshed_protection_binding(
-                    fresh_prot,
-                    expected_binding_id=expected_binding_id,
-                    bound_tenant_id=bound_tenant_id,
-                    initial_protection_tenant_id=initial_protection_tenant_id,
-                )
-                if not ok_bind:
-                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
-                    return _blocked(
-                        drift_reason or "ambiguous_binding_identity",
-                        drift_err or "binding identity changed during pre-unlink protection refresh",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
-                        **extra_prot,
-                    )
-                refreshed_pre_unlink_protection = fresh_prot
-                ok_fast, fast_code, fast_err = _check_pre_unlink_fast_identities(
+            gate_prot, gate_err = _verify_archive_then_protection_gate(
+                fast_check=lambda: _check_pre_unlink_fast_identities(
                     temp_path=temp_path,
                     target_path=target_path,
                     receipt_path=receipt_path,
@@ -9095,39 +9119,25 @@ def apply_paper_outbox_temp_reconciliation(
                     expected_target_sig=expected_target_sig,
                     expected_receipt_sig=pending_receipt_sig,
                     held_locks=held_locks,
-                )
-                if not ok_fast:
-                    return _blocked(
-                        fast_code or "target_changed_before_unlink",
-                        fast_err or "state changed during pre-unlink protection refresh",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
-                    )
-
-            ok_arch, arch_code, arch_err = _check_archive_under_lock()
-            if not ok_arch:
-                return _blocked(
-                    arch_code or "unresolved_pending_receipt",
-                    arch_err or "archive contains blocking receipt",
-                    receipt_path=str(receipt_path),
-                    unlink_status="pending_unlink",
-                )
-            ok_fast_arch, fast_arch_code, fast_arch_err = _check_pre_unlink_fast_identities(
-                temp_path=temp_path,
-                target_path=target_path,
-                receipt_path=receipt_path,
-                expected_temp_sig=pre_temp_sig,
-                expected_target_sig=expected_target_sig,
-                expected_receipt_sig=pending_receipt_sig,
-                held_locks=held_locks,
+                ),
+                expected_binding_id=expected_binding_id,
+                bound_tenant_id=bound_tenant_id,
+                initial_protection_tenant_id=initial_protection_tenant_id,
+                protection_fail_msg="binding protection check failed before unlink",
+                drift_fail_msg="binding identity changed during pre-unlink protection refresh",
+                fast_after_archive_code="target_changed_before_unlink",
+                fast_after_archive_msg="state changed during pre-unlink archive verification",
+                fast_after_protection_code="target_changed_before_unlink",
+                fast_after_protection_msg="state changed during pre-unlink protection refresh",
+                extra_blocked={
+                    "receipt_path": str(receipt_path),
+                    "unlink_status": "pending_unlink",
+                },
             )
-            if not ok_fast_arch:
-                return _blocked(
-                    fast_arch_code or "target_changed_before_unlink",
-                    fast_arch_err or "state changed during pre-unlink archive verification",
-                    receipt_path=str(receipt_path),
-                    unlink_status="pending_unlink",
-                )
+            if gate_err is not None:
+                return gate_err
+            if gate_prot is not None:
+                refreshed_pre_unlink_protection = gate_prot
 
             try:
                 os.unlink(temp_path)
