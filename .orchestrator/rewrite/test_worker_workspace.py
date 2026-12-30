@@ -1164,12 +1164,27 @@ class ReviewIndexLockTests(unittest.TestCase):
                 child.communicate(timeout=5)
 
     def test_nondumpable_bystander_does_not_prevent_review(self):
-        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", wraps=fcntl.fcntl) as calls:
+        lock_stat = self.lock.lstat()
+        index_stat = self.index.lstat()
+        guide_stat = (self.workspace / "AI_COLLABORATION_GUIDE.md").lstat()
+        leased_inodes: list[tuple[int, int]] = []
+        real_fcntl = fcntl.fcntl
+
+        def track_fcntl(fd, command, *args):
+            result = real_fcntl(fd, command, *args)
+            if command == fcntl.F_SETLEASE and args == (fcntl.F_WRLCK,):
+                info = os.fstat(fd)
+                leased_inodes.append((info.st_dev, info.st_ino))
+            return result
+
+        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", side_effect=track_fcntl):
             ok, error, _ = self.prepare()
             self.assertTrue(ok, error)
-            # Both inodes must be leased at both checks, even on a CI runner.
-            self.assertEqual(sum(c.args[1:] == (fcntl.F_SETLEASE, fcntl.F_WRLCK)
-                                 for c in calls.call_args_list), 4)
+            # Both lock and original index inodes must be leased at both checks,
+            # and checkout files (including AI_COLLABORATION_GUIDE.md) must be leased.
+            self.assertEqual(leased_inodes.count((lock_stat.st_dev, lock_stat.st_ino)), 2)
+            self.assertEqual(leased_inodes.count((index_stat.st_dev, index_stat.st_ino)), 2)
+            self.assertGreaterEqual(leased_inodes.count((guide_stat.st_dev, guide_stat.st_ino)), 1)
             self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
             self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
             self.assertFalse(self.lock.exists())
@@ -1574,6 +1589,76 @@ class ReviewIndexLockTests(unittest.TestCase):
                         self.assertEqual(target_file.read_text(encoding="utf-8"), "# dirty wip during merge\n")
                         self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], lease_before)
                     merge_head.unlink()
+
+    def test_locked_review_refuses_external_hardlink_writer(self):
+        guide = self.workspace / "AI_COLLABORATION_GUIDE.md"
+        hardlink = self.root / "external-guide-link.md"
+        os.link(guide, hardlink)
+        code = (
+            "import sys; "
+            "f = open(sys.argv[1], 'ab'); "
+            "print('ready', flush=True); "
+            "sys.stdin.read()"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", code, str(hardlink)],
+            cwd=str(self.root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "ready")
+                self.assertTrue(self.module._worktree_has_live_process(self.workspace))
+                self.refused("index_lock_in_use")
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertFalse((self.root / "archive").exists())
+                self.assertNotEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            finally:
+                holder.communicate(timeout=5)
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertFalse(self.lock.exists())
+
+    def test_review_prepare_rechecks_branch_and_dirt_after_materialization(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        real_materialize = self.module.materialize_worker_context_files
+        prior_lease = dict(self.leases[self.task["id"]])
+
+        def switch_during_materialize(*args, **kwargs):
+            result = real_materialize(*args, **kwargs)
+            self.git("switch", "-qc", "task/UNRELATED")
+            return result
+
+        with mock.patch.object(
+            self.module, "materialize_worker_context_files", side_effect=switch_during_materialize
+        ):
+            ok, error, _ = self.prepare()
+        self.assertFalse(ok, error)
+        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+        self.git("switch", "-q", self.task["delivery_binding"]["head_branch"])
+        self.git("branch", "-D", "task/UNRELATED")
+
+        extra = self.workspace / "unexpected_post_mat.py"
+
+        def dirty_during_materialize(*args, **kwargs):
+            result = real_materialize(*args, **kwargs)
+            extra.write_text("# injected dirt\n", encoding="utf-8")
+            return result
+
+        with mock.patch.object(
+            self.module, "materialize_worker_context_files", side_effect=dirty_during_materialize
+        ):
+            ok, error, _ = self.prepare()
+        self.assertFalse(ok, error)
+        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+        extra.unlink()
+
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
@@ -5896,6 +5981,346 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             with self.subTest(name="positive_control", requeue=requeue):
                 launches, _, _ = self._planned_exit_resume(requeue=requeue)
                 self.assertEqual(launches, [1], requeue)
+
+    def test_cleanup_done_protects_hidden_index_ops_conflicts_and_late_mutation(self) -> None:
+        import test_supervisor as integration
+
+        def make_done_fixture(tmp_dir: Path):
+            fix = integration.LostLeaseWorkspaceRecoveryTests()
+            fix.setUp()
+            self.addCleanup(fix.doCleanups)
+            _repo, task, state, workspace = fix._started_workspace(tmp_dir)
+            fix.config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(tmp_dir / "disposal-archive"),
+            }
+            done_task = dict(task, status="done")
+            fix._seed_status(fix.config, done_task)
+            return fix, done_task, state, workspace
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(hidden_flag=flag), tempfile.TemporaryDirectory(prefix="cleanup-done-hide-") as d:
+                fix, task, state, workspace = make_done_fixture(Path(d))
+                sup_file = workspace / ".orchestrator/supervisor.py"
+                orig = sup_file.read_bytes()
+                fix._git(workspace, "update-index", flag, ".orchestrator/supervisor.py")
+                sup_file.write_bytes(orig + b"# hidden done edit\n")
+                (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertEqual(last_run["archived"], 0, last_run)
+                self.assertTrue(workspace.exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+                self.assertEqual(sup_file.read_bytes(), orig + b"# hidden done edit\n")
+
+        with self.subTest("nonempty_index_lock"), tempfile.TemporaryDirectory(prefix="cleanup-done-lock-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+            gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+            (gitdir / "index.lock").write_bytes(b"live-lock")
+            worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertEqual(last_run["archived"], 0, last_run)
+            self.assertTrue(workspace.exists())
+
+        with self.subTest("merge_head"), tempfile.TemporaryDirectory(prefix="cleanup-done-merge-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+            gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+            head = fix._git(workspace, "rev-parse", "HEAD")
+            (gitdir / "MERGE_HEAD").write_text(head + "\n", encoding="utf-8")
+            worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertEqual(last_run["archived"], 0, last_run)
+            self.assertTrue(workspace.exists())
+
+        with self.subTest("unmerged_index"), tempfile.TemporaryDirectory(prefix="cleanup-done-unmerged-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+            blob = subprocess.run(
+                ["git", "-C", str(workspace), "hash-object", "-w", "--stdin"],
+                input="conflicted\n", text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(workspace), "update-index", "--index-info"],
+                input=f"100644 {blob} 2\tconflict.txt\n100644 {blob} 3\tconflict.txt\n",
+                text=True, capture_output=True, check=True,
+            )
+            worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertEqual(last_run["archived"], 0, last_run)
+            self.assertTrue(workspace.exists())
+
+        with self.subTest("late_edit_after_archive"), tempfile.TemporaryDirectory(prefix="cleanup-done-late-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("before\n", encoding="utf-8")
+            real_archive = worker_workspace._archive_dirty_worktree
+
+            def archive_then_edit(*args, **kwargs):
+                res = real_archive(*args, **kwargs)
+                (workspace / "visible.txt").write_text("after\n", encoding="utf-8")
+                return res
+
+            with mock.patch.object(worker_workspace, "_archive_dirty_worktree", side_effect=archive_then_edit):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertTrue(workspace.exists())
+            self.assertEqual((workspace / "visible.txt").read_text(encoding="utf-8"), "after\n")
+
+        with self.subTest("open_writer_after_archive"), tempfile.TemporaryDirectory(prefix="cleanup-done-writer-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            target = workspace / "visible.txt"
+            target.write_text("before\n", encoding="utf-8")
+            real_archive = worker_workspace._archive_dirty_worktree
+            holder_box: list[subprocess.Popen] = []
+
+            def archive_then_open(*args, **kwargs):
+                res = real_archive(*args, **kwargs)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; f=open(sys.argv[1],'r+b'); print('r',flush=True); sys.stdin.read()", str(target)],
+                    cwd=str(Path(d)), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+                holder_box.append(proc)
+                self.assertEqual(proc.stdout.readline().strip(), "r")
+                return res
+
+            try:
+                with mock.patch.object(worker_workspace, "_archive_dirty_worktree", side_effect=archive_then_open):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertTrue(workspace.exists())
+            finally:
+                for proc in holder_box:
+                    proc.communicate(timeout=5)
+
+        with self.subTest("ordinary_done_cleanup_control"), tempfile.TemporaryDirectory(prefix="cleanup-done-ok-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("done wip\n", encoding="utf-8")
+            changed = worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertTrue(changed)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["archived"], 1, last_run)
+            self.assertEqual(last_run["removed"], 1, last_run)
+            self.assertFalse(workspace.exists())
+            self.assertNotIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_unproven_owner_absent_or_malformed_leases_never_repairs_split(self) -> None:
+        with self.subTest("lease_absent"):
+            config, task, state = self._exited_fixture()
+            self._only_index_behind()
+            state["worker_worktrees"]["leases"].pop(self.task_id)
+            before = self._full_snapshot()
+            launches, record = self._run_process_queue(
+                config, {**task, "artifacts": ["docs/evidence/"]}, "Claude2", state=state,
+            )
+            self.assertEqual(launches, [], record)
+            self.assertEqual(self._full_snapshot(), before)
+            self.assertFalse(list(self.root.rglob("manifest.json")))
+
+        with self.subTest("leases_is_list"):
+            config, task, state = self._exited_fixture()
+            self._only_index_behind()
+            state["worker_worktrees"]["leases"] = []
+            before = self._full_snapshot()
+            launches, record = self._run_process_queue(
+                config, {**task, "artifacts": ["docs/evidence/"]}, "Claude2", state=state,
+            )
+            self.assertEqual(launches, [], record)
+            self.assertEqual(self._full_snapshot(), before)
+            self.assertIsInstance(state["worker_worktrees"]["leases"], list)
+            self.assertFalse(list(self.root.rglob("manifest.json")))
+
+        with self.subTest("valid_lease_control"):
+            config, task, state = self._exited_fixture()
+            self._only_index_behind()
+            self._assert_no_launch_untouched(config, {**task, "artifacts": ["docs/evidence/"]}, state)
+
+    def test_pre_write_guard_rechecks_binding_head_and_new_dirt_after_materialization(self) -> None:
+        def make_clean():
+            def corrupt(state):
+                (self.worktree / "docs" / "evidence" / "new.json").unlink()
+                (self.worktree / "docs" / "evidence" / "raw.bin").unlink()
+                (self.worktree / "scoped_service.py").write_text(
+                    self._git(self.worktree, "show", "HEAD:scoped_service.py") + "\n",
+                    encoding="utf-8",
+                )
+                self._git(self.worktree, "add", "scoped_service.py")
+            return corrupt
+
+        real_mat = worker_workspace.materialize_worker_context_files
+
+        def with_mat(action):
+            def wrapped(*args, **kwargs):
+                res = real_mat(*args, **kwargs)
+                action()
+                return res
+            return wrapped
+
+        def commit_head():
+            (self.worktree / "late.txt").write_text("late\n", encoding="utf-8")
+            self._git(self.worktree, "add", "late.txt")
+            self._git(self.worktree, "commit", "-qm", "late commit")
+
+        for name, action in (
+            ("switch_branch", lambda: self._git(self.worktree, "switch", "-qc", "task/UNRELATED")),
+            ("edit_unrelated", lambda: (self.worktree / "unrelated.py").write_text("late dirt\n", encoding="utf-8")),
+            ("advance_head", commit_head),
+        ):
+            with self.subTest(name=name), mock.patch.object(
+                worker_workspace, "materialize_worker_context_files", side_effect=with_mat(action)
+            ):
+                launches, _, _ = self._planned_exit_resume(make_clean())
+                self.assertEqual(launches, [], name)
+
+        with self.subTest("positive_control"):
+            launches, _, _ = self._planned_exit_resume(make_clean())
+            self.assertEqual(launches, [1])
+
+    def test_linked_lease_occupancy_cross_layer_run_evidence_and_future_release_refuse(self) -> None:
+        def sibling_linked_lease(state):
+            state["worker_worktrees"]["leases"]["OTHER"] = {
+                "task_id": "OTHER",
+                "path": str(self.root / "sibling-other"),
+                "last_queue_event_id": "evt-0",
+                "active": True,
+                "child_pid": os.getpid(),
+            }
+
+        def pending_intent_meta_busy(state):
+            state["queue"]["events"]["evt-busy"] = {
+                "status": "pending",
+                "intent": {
+                    "task_id": self.task_id,
+                    "task_generation": 1,
+                    "target_agent": "Claude2",
+                    "reason": worker_workspace.REASON_OWNED_IN_PROGRESS,
+                    "metadata": {
+                        "lease_owner": "busy",
+                        "lease_expires_at": "2099-01-01T00:00:00Z",
+                    },
+                },
+            }
+
+        def prior_snapshot_meta(fields):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"]["request_snapshot"] = {
+                    "metadata": dict(fields)
+                }
+            return corrupt
+
+        def future_release(state):
+            state["queue"]["events"]["evt-0"]["lease_released_at"] = "2099-12-29T00:00:00Z"
+
+        cases = {
+            "sibling_lease_linked_to_evt0_active_child_pid": sibling_linked_lease,
+            "pending_intent_metadata_lease_owner_unexpired": pending_intent_meta_busy,
+            "prior_snapshot_metadata_conflicting_run_id": prior_snapshot_meta({"run_id": "other"}),
+            "prior_snapshot_metadata_conflicting_lease_owner": prior_snapshot_meta({"lease_owner": "other"}),
+            "prior_snapshot_metadata_released_false": prior_snapshot_meta({"released": False}),
+            "prior_snapshot_metadata_status_running": prior_snapshot_meta({"status": "running"}),
+            "future_lease_released_at": future_release,
+        }
+        for requeue in (False, True):
+            for name, corrupt in cases.items():
+                with self.subTest(name=name, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [], (name, requeue))
+                    self.assertEqual(self._full_snapshot(), before)
+            with self.subTest(name="positive_control", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(requeue=requeue)
+                self.assertEqual(launches, [1], requeue)
+
+    def test_recover_currentbase_refuses_open_writer_git_op_hidden_edit_and_callback_dirt(self) -> None:
+        target = self.worktree / "scoped_service.py"
+
+        with self.subTest("open_writer"):
+            published = []
+            with subprocess.Popen(
+                [sys.executable, "-c", "import sys; f=open(sys.argv[1],'r+b'); print('r',flush=True); sys.stdin.read()", str(target)],
+                cwd=str(self.root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as holder:
+                try:
+                    self.assertEqual(holder.stdout.readline().strip(), "r")
+                    ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                        self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                        declared_paths=self.declared_paths, source_branch=self.source_branch,
+                        owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                        publish_provenance=lambda prov: (published.append(prov) or True),
+                    )
+                finally:
+                    holder.communicate(timeout=5)
+            self.assertFalse(ok)
+            self.assertEqual(published, [])
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+
+        with self.subTest("merge_head"):
+            published = []
+            merge_head = self._gitdir() / "MERGE_HEAD"
+            merge_head.write_text(self.current_dev_sha + "\n", encoding="utf-8")
+            try:
+                ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                    self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                    declared_paths=self.declared_paths, source_branch=self.source_branch,
+                    owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                    publish_provenance=lambda prov: (published.append(prov) or True),
+                )
+            finally:
+                merge_head.unlink()
+            self.assertFalse(ok)
+            self.assertEqual(published, [])
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(hidden=flag):
+                published = []
+                orig = target.read_bytes()
+                self._git(self.worktree, "update-index", f"--{flag}", "scoped_service.py")
+                target.write_bytes(orig + b"# hidden\n")
+                try:
+                    ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                        self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                        declared_paths=self.declared_paths, source_branch=self.source_branch,
+                        owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                        publish_provenance=lambda prov: (published.append(prov) or True),
+                    )
+                finally:
+                    self._git(self.worktree, "update-index", f"--no-{flag}", "scoped_service.py")
+                    target.write_bytes(orig)
+                self.assertFalse(ok)
+                self.assertEqual(published, [])
+                self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+
+        with self.subTest("callback_adds_outside_txt"):
+            outside = self.worktree / "outside.txt"
+            ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                declared_paths=self.declared_paths, source_branch=self.source_branch,
+                owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                publish_provenance=lambda _prov: (outside.write_text("late\n", encoding="utf-8") and False) or True,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+            self.assertFalse(self._git(self.repo, "for-each-ref", f"refs/heads/{self.source_branch}-v2"))
+            outside.unlink()
+
+        with self.subTest("positive_control"):
+            ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                declared_paths=self.declared_paths, source_branch=self.source_branch,
+                owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                publish_provenance=self.publish_provenance,
+            )
+            self.assertTrue(ok, status)
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), f"{self.source_branch}-v2")
 
 class OwnerWipResumeAutostashTests(unittest.TestCase):
     """Real-Git regression: WIP resume must never autostash or conflict-mark."""
