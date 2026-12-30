@@ -2971,10 +2971,22 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _pulse_telemetry_degraded(raw: Optional[Dict[str, Any]]) -> bool:
+    """No heartbeat, or one reporting a fault, even when nothing has expired."""
+    return bool(raw) and (raw.get("health_summary") or {}).get("telemetry") == "degraded"
+
+
+def _pulse_mark_not_current(ctx: Dict[str, Any]) -> None:
+    ctx["source_status"] = "stale"
+    if ctx["valuation_status"] == "current":
+        ctx["valuation_status"] = "stale"
+
+
 def _pulse_withhold_unproven_from_carry(books: List[Tuple[Dict[str, Any], Any, Dict[str, Any]]]) -> None:
     """A sum holding a carried flat book admits only proven books, whatever their pause reason.
 
-    Sums without a carried book, and each row's ranking, are left as they were.
+    A participant with degraded telemetry is stale there, and ranks as a stale
+    row. Sums without a carried book, and their rows, are left as they were.
     """
     def _sum_of(row: Dict[str, Any]) -> Tuple[Any, ...]:
         ctx = row["performance_context"]
@@ -2983,8 +2995,12 @@ def _pulse_withhold_unproven_from_carry(books: List[Tuple[Dict[str, Any], Any, D
     carried = {_sum_of(row) for _, _, row in books if row["performance_context"].get("pnl_carry_basis")}
     for binding, raw, row in books:
         ctx = row["performance_context"]
-        if (_sum_of(row) not in carried or ctx.get("pnl_carry_basis") or ctx.get("source_status") != "available"
-                or (raw and _pulse_paused_book_is_proven(binding, raw, row))):
+        if _sum_of(row) not in carried or ctx.get("pnl_carry_basis") or ctx.get("source_status") != "available":
+            continue
+        if _pulse_telemetry_degraded(raw):
+            _pulse_mark_not_current(ctx)
+            continue
+        if raw and _pulse_paused_book_is_proven(binding, raw, row):
             continue
         ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
         if ctx.get("market_input_paused") and ctx["valuation_status"] == "current":
@@ -5340,10 +5356,8 @@ class ManagementService:
             if _trading_pulse_stage(row) == "paper" and pause_reason == "market_input_stale" and ctx.get("market_input_paused"):
                 # A degraded summary (no heartbeat, or one reporting a fault) cannot
                 # vouch for a current book.
-                if raw and (raw.get("health_summary") or {}).get("telemetry") == "degraded":
-                    ctx["source_status"] = "stale"
-                    if ctx["valuation_status"] == "current":
-                        ctx["valuation_status"] = "stale"
+                if _pulse_telemetry_degraded(raw):
+                    _pulse_mark_not_current(ctx)
                 # No usable summary (missing, other tenant or binding) is unproven too.
                 if not raw or not _pulse_paused_book_is_proven(binding, raw, row):
                     ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"

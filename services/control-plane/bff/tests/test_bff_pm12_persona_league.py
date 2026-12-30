@@ -3269,3 +3269,30 @@ def test_close_pause_sum_without_a_carried_book_is_unchanged(tmp_path, monkeypat
     assert pulse["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
     assert not [r for r in pulse["runtime_rows"]
                 if r["performance_context"]["metric_reasons"].get("pnl_comparison")]
+
+
+@pytest.mark.parametrize("reason", [
+    "market_input_stale", "market_input_stale_refresh", "market_input_invalid",
+    "market_input_session_closed", None,
+], ids=["stale", "stale_refresh", "invalid", "session_closed", "active"])
+@pytest.mark.parametrize("degrade", [None, _close_without_heartbeat, _close_degraded_connectivity],
+                         ids=["healthy", "no_heartbeat", "degraded_heartbeat"])
+def test_close_pause_carried_sum_excludes_a_degraded_open_book(degrade, reason, tmp_path, monkeypatch):
+    """close-b and close-c are carried; close-a holds a proven book on today's quote."""
+    store = _ClosePauseStore()
+    apply = _close_projected_events(_HEARTBEATS[1], positions=("2330",), closed=True,
+                                    read=_close_listed(tmp_path, monkeypatch))
+    degrade(monkeypatch, apply, store) if degrade else apply(store)
+    if reason:
+        _close_admission(reason_code=reason)(store)
+    else:
+        store.runtime_bindings[0].update(status="active", metadata={})
+    pulse = _close_pulse(store)
+    ctx = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")["performance_context"]
+    expected = ("stale", "stale") if degrade else ("available", "current")
+    assert (ctx["source_status"], ctx["valuation_status"]) == expected
+    group, = pulse["summary"]["pnl_groups"]
+    assert (group["covered_runtime_count"], group["stale_runtime_count"]) == (2 if degrade else 3, 2)
+    total = sum(_CLOSE_PNL.values())
+    assert group["value"] == pytest.approx(1316.522438 if degrade else total)
+    assert pulse["summary"]["total_pnl"] == (None if degrade else pytest.approx(total))
