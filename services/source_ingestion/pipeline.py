@@ -74,6 +74,7 @@ from .market_data_storage import (
     _compact_keyed_record,
     _dataset_for_record,
     _industry_row,
+    _iter_normalized_rows,
     _slug,
 )
 from .requirement_state import LatestMarketSnapshotStore
@@ -247,15 +248,24 @@ def _collector_row_identity(record: SourceRecord) -> tuple[str, ...]:
             meta["content_hash"], meta["event_time"], meta["available_time"])
 
 
-def _collector_partition_rows(path: Path) -> Iterable[SourceRecord]:
+def _collector_partition_rows(path: Path, *, raw_path: Path | None = None) -> Iterable[SourceRecord]:
+    """The writer emits raw and normalized rows in the same order for a run file."""
     try:
-        with path.open() as handle:
-            for line in handle:
-                if line.strip():
-                    row = json.loads(line)
-                    yield SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
+        normalized = _iter_normalized_rows(path)
+        if raw_path is not None:
+            def checked_rows() -> Iterable[Mapping[str, Any]]:
+                for row, raw in zip(normalized, _iter_normalized_rows(raw_path), strict=True):
+                    if any(row[k] != raw[k] for k in ("connector_id", "source_id", "content_ref", "metadata")):
+                        raise SourceEvidenceError("Collector normalized row differs from recorded source")
+                    yield row
+
+            rows = checked_rows()
+        else:
+            rows = normalized
+        for row in rows:
+            yield SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise SourceEvidenceError("completed Collector normalized partition is missing or invalid") from exc
+        raise SourceEvidenceError("Collector normalized partition is missing or invalid") from exc
 
 
 class _CollectorMarketRefs(dict):
@@ -275,14 +285,18 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
     proportional to row count. Recompute from disk so retries cannot double count.
     """
     grouped: dict[tuple[str, ...], list[SourceRecord]] = {}
+    required_by_group = {}
     for record in result.records:
-        if not record.is_rejected:
-            group = _collector_market_group(record)
-            if isinstance(storage_refs, _CollectorMarketRefs) and group[-2] not in SURVIVORSHIP_AUX_KEYED_DATASETS:
-                origin = storage_refs.origins.get((*_collector_row_identity(record), group[3]))
-                if origin:
-                    group = origin[0]
-            grouped.setdefault(group, []).append(record)
+        if record.is_rejected:
+            continue
+        group = _collector_market_group(record)
+        if group[-2] not in SURVIVORSHIP_AUX_KEYED_DATASETS:
+            identity = _collector_row_identity(record)
+            uri = None
+            if isinstance(storage_refs, _CollectorMarketRefs):
+                group, uri = storage_refs.origins.get((*identity, group[3]), (group, None))
+            required_by_group.setdefault(group, {})[identity] = uri
+        grouped.setdefault(group, []).append(record)
     summaries = []
     for group, records in grouped.items():
         first = records[0]
@@ -319,12 +333,8 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
             # A capped page contributes to the whole original bundle. Only the
             # referenced file can prove a delivered row, never a sibling file.
             referenced = {ref["uri"] for ref in refs}
-            required = {}
-            for record in records:
-                identity = _collector_row_identity(record)
-                origin = (storage_refs.origins.get((*identity, _collector_market_group(record)[3]))
-                          if isinstance(storage_refs, _CollectorMarketRefs) else None)
-                required[identity] = origin[1] if origin else None
+            required = required_by_group[group]
+            first_identity = _collector_row_identity(first)
             if isinstance(storage_refs, _CollectorMarketRefs):
                 paths = storage_refs.pages.get(group, set())
             else:
@@ -336,7 +346,7 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
                     identity = _collector_row_identity(stored)
                     if uri in referenced and identity in required and required[identity] in (None, uri):
                         del required[identity]
-                        if identity == _collector_row_identity(first):
+                        if identity == first_identity:
                             # Preserve the actual raw URI, capture and bundle, even
                             # when the current verified delivery is a different run.
                             first = replace(first, metadata=stored.metadata, content_ref=stored.content_ref)
@@ -1862,7 +1872,8 @@ class IngestPipelineService:
                 or connector is None or connector.source_type.value != "market"):
             return persist_market_data_storage_refs(self.manager, self.market_data_storage_writer, result)
         refs = _CollectorMarketRefs()
-        fresh, reused = [], []
+        fresh = []
+        reused_files = {}
         refs_by_partition: dict[tuple[str, str], dict[str, IngestReceipt]] = {}
         for receipt in self.store.read_freshness_snapshot()["receipts"]:
             if receipt.status != "completed" or receipt.connector_id != connector.connector_id:
@@ -1890,7 +1901,12 @@ class IngestPipelineService:
                     if key[0] in CORPORATE_ACTION_RUN_FILE_DATASETS and not Path(uri).exists():
                         continue
                     evidence_ids = set(receipt.evidence_refs.get("evidence_bundle_ids", ()))
-                    for stored in _collector_partition_rows(Path(uri)):
+                    raw_path = next((Path(r["uri"]) for r in receipt.storage_refs.get("raw_refs", ())
+                                     if (r["dataset"], r["date"]) == key
+                                     and Path(r["uri"]).name.removesuffix(".gz") == Path(uri).name), None)
+                    if raw_path is None:
+                        raise SourceEvidenceError("Collector completed receipt is missing the source partition")
+                    for stored in _collector_partition_rows(Path(uri), raw_path=raw_path):
                         origin = _collector_market_group(stored)
                         if (origin[0] != connector.connector_id or origin[-2:] != key or
                                 stable_ref("evbundle", _collector_bundle_source_id(origin)) not in evidence_ids):
@@ -1902,7 +1918,7 @@ class IngestPipelineService:
             if matches:
                 origin, uri = matches.get(group[3]) or next(iter(matches.values()))
                 refs.origins[(*identity, group[3])] = (origin, uri)
-                reused.append(refs_by_partition[key][uri].storage_refs)
+                reused_files[uri] = (key, refs_by_partition[key][uri].storage_refs)
             else:
                 fresh.append(record)
         protected = self._pending_corporate_action_protected_paths(connector.connector_id)
@@ -1918,15 +1934,17 @@ class IngestPipelineService:
         new_count = refs["summary"]["normalized_row_count"]
         for key in ("raw_refs", "normalized_refs", "feature_refs"):
             by_uri = {r["uri"]: r for r in refs[key]}
-            for stored in reused:
+            for uri, (partition, stored) in reused_files.items():
                 for ref in stored.get(key, ()):
-                    by_uri.setdefault(ref["uri"], ref)
+                    if ((ref.get("source_dataset") or ref["dataset"], ref["date"]) == partition
+                            and Path(ref["uri"]).name.removesuffix(".gz") == Path(uri).name):
+                        by_uri.setdefault(ref["uri"], ref)
             refs[key] = list(by_uri.values())
         refs["summary"] = {
             "raw_ref_count": len(refs["raw_refs"]), "normalized_ref_count": len(refs["normalized_refs"]),
             "feature_ref_count": len(refs["feature_refs"]),
             "normalized_row_count": sum(r["row_count"] for r in refs["normalized_refs"]),
-            "new_normalized_row_count": new_count, "reused_record_count": len(reused),
+            "new_normalized_row_count": new_count, "reused_record_count": len(result.records) - len(fresh),
         }
         return refs
 

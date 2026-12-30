@@ -567,12 +567,15 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
                                     exclusive_connector_ids=[SOURCE], force_connector_ids=[SOURCE],
                                     controller_token=runtime.controller_token)
 
-    def deliver(batch, new, reused):
+    def offer(batch, **kwargs):
         run = f"run-{len(entries) + 1}"
-        added, entry = make(dataset, batch, run=run)
+        added, entry = make(dataset, batch, run=run, **kwargs)
         files.update(added)
         entries.append(entry)
         files["bundles/index.json"] = json.dumps({"bundles": entries}).encode()
+        return run
+
+    def consume(run, new, reused):
         outcome = tick()
         assert outcome["summary"]["total_failed"] == 0, outcome["failed"]
         receipt = outcome["ran"][0]["receipt"]
@@ -581,9 +584,9 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
         assert runtime.store.get_watermark(SOURCE).value == f"{fetched}#{run}"
         return receipt
 
-    first = deliver(rows[:1], 1, 0)
-    same = deliver(rows[:1], 0, 1)
-    mixed = deliver(rows, 1, 1)
+    first = consume(offer(rows[:1]), 1, 0)
+    same = consume(offer(rows[:1]), 0, 1)
+    mixed = consume(offer(rows), 1, 1)
     assert first["evidence_refs"]["evidence_bundle_ids"] == same["evidence_refs"]["evidence_bundle_ids"]
     assert len(mixed["evidence_refs"]["evidence_bundle_ids"]) == 2
     root = runtime.market_data_storage_writer.root
@@ -594,9 +597,12 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
 
     before = partitions()
     for _ in range(3):
-        assert deliver(rows, 0, 2)["evidence_refs"]["evidence_bundle_ids"] == mixed["evidence_refs"]["evidence_bundle_ids"]
+        assert consume(offer(rows), 0, 2)["evidence_refs"]["evidence_bundle_ids"] == mixed["evidence_refs"]["evidence_bundle_ids"]
         assert partitions() == before
     assert len(before) == 4
+    print("TAIEX_PARTITIONS", sorted((p.parent.name, len(data.splitlines()), len(data))
+                                     for p, data in before.items()))
+    assert len(runtime.evidence_repository.list_source_records()) == 2
     summaries = {r.metadata["trade_date"]: r.metadata for r in runtime.evidence_repository.list_source_records()}
     assert len(summaries) == 2
     for path in (root / "normalized").rglob("*.jsonl"):
@@ -614,3 +620,80 @@ def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch):
         read = http.get(f"/api/source-ingest/source-records/{row['source_id']}", headers=_read_headers("tenant-a"))
         assert read.status_code == 200
         assert read.json()["source_record"]["metadata"]["collector"] == meta["collector"]
+
+    # Reject damage before writing the correction. A failed attempt cannot
+    # acknowledge the bundle, advance the watermark or create a second copy.
+    revision = {"index-29": 42712.25}
+    run = offer(rows, close_by_item=revision)
+    cursor = runtime.store.get_watermark(SOURCE)
+    original = next(p for p in before if "normalized" in p.parts and p.parent.name == "date=2026-12-28")
+    damaged = json.loads(before[original])
+    digest = damaged["metadata"]["content_hash"]
+    damaged["metadata"]["content_hash"] = digest[:-1] + ("1" if digest[-1] == "0" else "0")
+    original.write_text(json.dumps(damaged))
+    failure = tick()
+    assert failure["summary"]["total_failed"] == 1
+    assert "normalized partition is missing or invalid" in failure["failed"][0]["error"]
+    assert runtime.store.get_watermark(SOURCE) == cursor
+    assert runtime.store.list_receipts()[-1].status == "failed"
+    original.write_bytes(before[original])
+    assert partitions() == before
+    from services.source_ingestion import pipeline, scheduler
+
+    retry_at = datetime.fromisoformat(failure["failed"][0]["frontier"]["available_at"])
+
+    class RetryClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return retry_at.astimezone(tz) if tz is not None else retry_at.replace(tzinfo=None)
+
+    monkeypatch.setattr(scheduler, "datetime", RetryClock)
+    monkeypatch.setattr(pipeline, "datetime", RetryClock)
+    corrected = consume(run, 1, 1)
+    assert corrected["evidence_refs"]["evidence_bundle_ids"] != mixed["evidence_refs"]["evidence_bundle_ids"]
+    after = partitions()
+    assert len(after) == 6 and before.items() <= after.items()
+    assert len(runtime.evidence_repository.list_source_records()) == 3
+    versions = [json.loads(data) for p, data in after.items()
+                if "normalized" in p.parts and p.parent.name == "date=2026-12-29"]
+    assert {v["metadata"]["normalized_row"]["close"] for v in versions} == {42711.92, 42712.25}
+    assert len({v["source_id"] for v in versions}) == 2
+    for version in versions:
+        read = http.get(f"/api/source-ingest/source-records/{version['source_id']}", headers=_read_headers("tenant-a"))
+        assert read.json()["source_record"]["metadata"]["content_hash"] == version["metadata"]["content_hash"]
+    runtime.store.reload()
+    consume(offer(rows, close_by_item=revision), 0, 2)
+    assert partitions() == after
+    print("TAIEX_CORRECTION", sorted((len(data.splitlines()), len(data)) for p, data in after.items() if p not in before))
+
+
+@pytest.mark.parametrize("field", [
+    "missing", "source_id", "connector_id", "tenant_id", "dataset", "trade_date", "content_hash",
+    "event_time", "available_time", "collector.source_id", "collector.bundle_sha256",
+])
+def test_partition_sibling_cannot_supply_missing_or_mismatched_proof(tmp_path, field):
+    from services.source_ingestion.pipeline import SourceEvidenceError, collector_market_bundle_records
+
+    adapter, _, _ = bundle(tmp_path, SPECS[0], count=1)
+    records = adapter.pull().records
+    manager = IngestManager()
+    manager.register_connector(adapter.connector())
+    run = manager.start_ingest_run(connector_id=adapter.connector_id, trace_id="tamper", trigger_type="manual")
+    result = ScheduledIngestResult(run=run, records=records, watermark=None,
+                                   collector_delivery=CollectorDelivery(records, lambda: None))
+    refs = MarketDataStorageWriter(tmp_path).write_run(result=result, connector=adapter.connector()).to_dict()
+    path = Path(refs["normalized_refs"][0]["uri"])
+    path.with_name("unreceipted.jsonl").write_bytes(path.read_bytes())
+    row = json.loads(path.read_bytes())
+    if field == "missing":
+        path.write_bytes(b"")
+    else:
+        target = row if field in ("source_id", "connector_id") else row["metadata"]
+        if field.startswith("collector."):
+            target = target["collector"]
+            field = field.split(".")[1]
+        value = target.get(field) or ""
+        target[field] = value[:-1] + ("0" if value.endswith("1") else "1")
+        path.write_text(json.dumps(row))
+    with pytest.raises(SourceEvidenceError, match="missing normalized rows"):
+        collector_market_bundle_records(result, refs)
