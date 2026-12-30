@@ -1504,6 +1504,23 @@ def _finmind_batch_evidence(receipts: list[dict], records: list) -> list[dict]:
     ]
 
 
+def _with_latest_batch_state(readback: dict, receipts: list[dict]) -> dict:
+    """The real readback states the latest batch's count and run; fill them where a fixture is silent."""
+    readback = json.loads(json.dumps(readback))
+    counts = {r.get("ingest_run_id"): r.get("normalized_count") for r in receipts}
+    items = readback.get("connectors")
+    for item in items if isinstance(items, list) else []:
+        freshness = item.get("freshness") if isinstance(item, dict) else None
+        latest = freshness.get("latest_receipt") if isinstance(freshness, dict) else None
+        if not isinstance(latest, dict) or counts.get(latest.get("ingest_run_id")) is None:
+            continue
+        run_id = latest["ingest_run_id"]
+        latest.setdefault("normalized_count", counts[run_id])
+        freshness.setdefault("latest_run", {"ingest_run_id": run_id, "status": "completed",
+                                            "normalized_count": counts[run_id]})
+    return readback
+
+
 def _run_preflight_script(
     force: bool,
     now_dt: datetime,
@@ -1537,15 +1554,20 @@ def _run_preflight_script(
     if receipts is None and connector == "tw-finmind-broker-daily-report" and source_records:
         # A stored broker record always names its batch run; fixtures silent about it get one.
         source_records = json.loads(json.dumps(source_records))
+        connectors = (readback or {}).get("connectors")
+        freshness = connectors[0].get("freshness") if isinstance(connectors, list) and connectors else None
+        silent_run = ((freshness or {}).get("latest_receipt") or {}).get("ingest_run_id") or "run-pf-fm"
         for record in source_records:
             holders = (record.get("provenance") or {}, record.get("metadata") or {})
             if not any(h.get("source_ingest_run_id") for h in holders):
-                record["provenance"] = {**holders[0], "source_ingest_run_id": "run-pf-fm"}
+                record["provenance"] = {**holders[0], "source_ingest_run_id": silent_run}
         run_ids = {str(h.get("source_ingest_run_id")) for r in source_records
                    for h in (r.get("provenance") or {}, r.get("metadata") or {}) if h.get("source_ingest_run_id")}
         stored_receipts = _finmind_batch_evidence([
             {"connector_id": connector, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
              "finished_at": now_dt.isoformat()} for run_id in sorted(run_ids)], source_records)
+        if readback is not None:
+            readback = _with_latest_batch_state(readback, stored_receipts)
 
     def urlopen(request, *, timeout):
         parsed = urllib.parse.urlparse(request.full_url)
@@ -4567,6 +4589,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
         ]
     }
     fm_receipts = {"receipts": _finmind_batch_evidence(fm_receipts["receipts"], fm_records["source_records"])}
+    fm_readback = _with_latest_batch_state(fm_readback, fm_receipts["receipts"])
     (tmp_path / "fm_receipts.json").write_text(json.dumps(fm_receipts), encoding="utf-8")
     (tmp_path / "fm_readback.json").write_text(json.dumps(fm_readback), encoding="utf-8")
     (tmp_path / "fm_records.json").write_text(json.dumps(fm_records), encoding="utf-8")
@@ -7666,7 +7689,8 @@ def _chip_readback_record(
     freshness: dict[str, Any] = {
         "last_success_at": observed_at,
         "latest_receipt": {"ingest_run_id": f"run-{session}", "finished_at": observed_at,
-                           "normalized_count": meta["provider_listed_count"]},
+                           # The broker batch stores one record per covered symbol of _preflight_broker_coverage.
+                           "normalized_count": 2 if cid == "tw-finmind-broker-daily-report" else meta["provider_listed_count"]},
         "source_timestamp_status": "valid",
         "status": "fresh",
     }
@@ -9242,7 +9266,8 @@ def test_r1_finmind_broker_per_record_symbol_and_date_validation(tmp_path: Path)
         "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
         "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm",
     }], records)}))
-    (tmp_path / "readback.json").write_text(json.dumps(rb))
+    (tmp_path / "readback.json").write_text(json.dumps(_with_latest_batch_state(
+        rb, json.loads((tmp_path / "receipts.json").read_text())["receipts"])))
     (tmp_path / "projection.json").write_text("{}")
     (tmp_path / "records.json").write_text(json.dumps({"source_records": records}))
     proc = _exec_embedded_python(
@@ -9923,7 +9948,7 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
         assert (pf["status"], pf["missing_symbols"]) == ("proceed", ["2317"]), (label, pf)
         fdir = tmp_path / f"fm_{label}"; fdir.mkdir()
         (fdir / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}]} | {"receipts": _finmind_batch_evidence([{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}], recs)}))
-        (fdir / "readback.json").write_text(json.dumps(fm_rb))
+        (fdir / "readback.json").write_text(json.dumps(_with_latest_batch_state(fm_rb, json.loads((fdir / "receipts.json").read_text())["receipts"])))
         (fdir / "projection.json").write_text("{}")
         (fdir / "records.json").write_text(json.dumps({"source_records": recs}))
         vp = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(fdir / "receipts.json"), str(fdir / "readback.json"), str(fdir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, "FINMIND_SOURCE_RECORDS_PATH": str(fdir / "records.json")}, label=f"r3-fm-{label}")
@@ -9958,7 +9983,7 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
     )
     mb_rcpts = {"receipts": _finmind_batch_evidence(mb_rcpts["receipts"], mb_recs)}
     (mb_dir / "receipts.json").write_text(json.dumps(mb_rcpts))
-    (mb_dir / "readback.json").write_text(json.dumps(mb_rb))
+    (mb_dir / "readback.json").write_text(json.dumps(_with_latest_batch_state(mb_rb, mb_rcpts["receipts"])))
     (mb_dir / "projection.json").write_text("{}")
     (mb_dir / "records.json").write_text(json.dumps({"source_records": mb_recs}))
     mb_env = {"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records.json"), "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": "fr-b1,fr-b2", "BOUNDED_REFRESH_SELECTED_RUN_DATE": "2026-12-24"}
