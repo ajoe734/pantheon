@@ -2956,6 +2956,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.doCleanups()
         self.setUp()
         sup, ts, config, task = self._real_flow_fixture()
+        config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
         _, _, state = self._exited_fixture()
         del state["queue"]["events"]["evt-1"]
         if not requeue:
@@ -3288,6 +3289,159 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
              later(self.task_id, worker="retry_queued", **retry), [1]),
         ]
         self._assert_planned_resumes(cases)
+
+    def _hold_wip_writer(self) -> None:
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+             "scoped_service.py"],
+            cwd=self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self.addCleanup(holder.communicate)
+        holder.stdout.readline()
+
+    def _leased_paths(self, state):
+        return state["worker_worktrees"]["leases"][self.task_id]["path"]
+
+    def test_present_original_lease_is_checked_before_any_other_tree(self) -> None:
+        def switch(branch, *, sync=False, writer=False):
+            def corrupt(state):
+                self._git(self.worktree, "switch", "-qc", branch.format(self.source_branch))
+                if sync:
+                    state["worker_worktrees"]["leases"][self.task_id]["branch"] = (
+                        branch.format(self.source_branch)
+                    )
+                if writer:
+                    self._hold_wip_writer()
+            return corrupt
+
+        for requeue in (False, True):
+            for name, corrupt, expected in (
+                ("original", None, [1]),
+                ("writer", lambda state: self._hold_wip_writer(), []),
+                ("wrong branch", switch("other-branch"), []),
+                ("wrong branch and writer", switch("other-branch", writer=True), []),
+                ("versioned branch", switch("{}-v2", sync=True), [1]),
+                ("versioned branch and writer",
+                 switch("{}-v2", sync=True, writer=True), []),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(
+                        Path(self._leased_paths(state)).resolve(), self.worktree.resolve()
+                    )
+                    self.assertFalse((self.root / "worktrees").exists())
+                    if expected and not requeue:
+                        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+
+    def test_context_destination_alias_is_refused_before_any_write(self) -> None:
+        def alias(kind):
+            def corrupt(state):
+                brief = self.worktree / worker_workspace._supervisor_module(
+                )._generated_worker_task_brief_path(self.task_id)
+                target = self.worktree / "scoped_service.py"
+                if kind == "parent symlink":
+                    brief.parent.parent.mkdir(parents=True)
+                    brief.parent.symlink_to(self.worktree / "docs" / "evidence")
+                    return
+                brief.parent.mkdir(parents=True)
+                if kind == "hard link":
+                    os.link(target, brief)
+                else:
+                    brief.symlink_to(target)
+            return corrupt
+
+        for requeue in (False, True):
+            for kind in ("hard link", "symlink", "parent symlink"):
+                with self.subTest(kind, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(alias(kind), requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(
+                        sorted(p.name for p in (self.worktree / "docs" / "evidence").iterdir()),
+                        ["evidence.json", "new.json", "raw.bin"],
+                    )
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+
+    def test_events_and_workers_of_the_checkout_are_judged_together(self) -> None:
+        def other_card(path=None):
+            def corrupt(state):
+                state["queue"]["events"]["evt-9"] = {
+                    "status": "started", "run_id": "run-9", "lease_owner": "run-9",
+                    "intent": {"task_id": "OTHER", "metadata": {
+                        "workspace_path": path or self._leased_paths(state),
+                    }},
+                }
+                state["workers"]["run-9"] = {
+                    "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                    "pid": os.getpid(),
+                }
+            return corrupt
+
+        def unknown_status(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "running", "intent": {
+                    "task_id": self.task_id, "created_at": "2099-01-01T00:00:00Z",
+                },
+            }
+
+        self._assert_planned_resumes((
+            ("other card on this checkout", other_card(), []),
+            ("same task unknown status", unknown_status, []),
+            ("other card elsewhere", other_card("/nonexistent/elsewhere"), [1]),
+        ))
+
+    def test_clean_checkout_with_a_possible_writer_is_not_launched(self) -> None:
+        def cleaned(extra=None):
+            def corrupt(state):
+                (self.worktree / "docs" / "evidence" / "new.json").unlink()
+                (self.worktree / "docs" / "evidence" / "raw.bin").unlink()
+                (self.worktree / "scoped_service.py").write_text(
+                    self._git(self.worktree, "show", "HEAD:scoped_service.py") + "\n",
+                    encoding="utf-8",
+                )
+                self._git(self.worktree, "add", "scoped_service.py")
+                self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
+                if extra:
+                    extra(state)
+            return corrupt
+
+        def worker(state):
+            state["workers"]["run-9"] = {
+                "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                "metadata": {"workspace_path": self._leased_paths(state)},
+            }
+
+        def event(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "started", "intent": {
+                    "task_id": "OTHER", "created_at": "2099-01-01T00:00:00Z",
+                    "metadata": {"workspace_path": self._leased_paths(state)},
+                },
+            }
+
+        for name, extra, expected in (
+            ("quiet", None, [1]), ("worker path only", worker, []), ("event only", event, []),
+        ):
+            with self.subTest(name):
+                launches, _, _ = self._planned_exit_resume(cleaned(extra))
+                self.assertEqual(launches, expected)
+
+    def test_bound_path_cannot_abandon_uncommitted_leased_work(self) -> None:
+        config, task, state = self._exited_fixture()
+        other = self.root / "other tree"
+        self._git(self.repo, "worktree", "add", "-q", "-b", f"{self.source_branch}-v2", str(other))
+        before = self._full_snapshot()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        self.worktree, original = other, self.worktree
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.worktree = original
+        self.assertFalse(ok, error)
+        self.assertIn("uncommitted work", error)
+        self.assertEqual(self._full_snapshot(), before)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
 
     # -- real planner -> reservation -> process_queue reopen regression ------
 

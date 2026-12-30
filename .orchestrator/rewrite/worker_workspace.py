@@ -1647,6 +1647,16 @@ _LAUNCH_TRACES = (
 )
 
 
+# Statuses that show nobody is writing now. Anything else, known or not, is
+# treated as a writer. Lost or drained workers are fenced before replacement.
+_AT_REST_DELIVERY_STATUSES = (
+    None, "", "queued", "pending", "retry_backoff", "completed", "done", "failed", "cancelled",
+)
+_QUIESCENT_WORKER_STATUSES = _EXITED_WORKER_STATUSES | {
+    "recovery_pending", "promotion_drained", "cancelled", "terminated",
+}
+
+
 def _delivery_intent(record: Any) -> Mapping[str, Any] | None:
     """The intent of a well-formed queue record; None means unknown evidence."""
     intent = record.get("intent") if isinstance(record, Mapping) else None
@@ -1807,17 +1817,38 @@ def _worker_layers(worker: Any) -> tuple[Mapping[str, Any], ...]:
     return worker, _layer(worker.get("metadata")), snapshot, _layer(snapshot.get("metadata"))
 
 
-def _workers_touching(
+def _activity_touching(
     state: Mapping[str, Any], task_id: str, worktree_path: Path,
-) -> list[Mapping[str, Any]]:
-    """Workers of this task, or recorded anywhere as using this checkout."""
-    return [
-        worker for worker in (state.get("workers") or {}).values()
-        if task_id in _named_task_ids(*_worker_layers(worker))
-        or any(
+) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
+    """Deliveries and workers of this task or checkout, judged together.
+
+    Either kind is found by task name or recorded path, and brings in the
+    records it is linked to by queue event or run identity.
+    """
+    events = (state.get("queue") or {}).get("events") or {}
+    workers = state.get("workers") or {}
+
+    def touches(*records: Any) -> bool:
+        layers = [layer for record in records for layer in _worker_layers(record)]
+        return task_id in _named_task_ids(*layers) or any(
             _paths_overlap(worktree_path, Path(str(layer["workspace_path"])))
-            for layer in _worker_layers(worker) if layer.get("workspace_path")
+            for layer in layers if layer.get("workspace_path")
         )
+
+    direct = {run for run, worker in workers.items() if touches(worker)}
+    keys = {
+        key for key, record in events.items()
+        if touches(record, _layer(record).get("intent"))
+    }
+    keys |= {str(_layer(workers[run]).get("queue_event_id") or "") for run in direct}
+    found = {key: record for key, record in events.items() if key in keys}
+    runs = direct.union(*(
+        _run_names(_layer(record), "lease_owner", "run_id") or set()
+        for record in found.values()
+    ))
+    return found, [
+        worker for run, worker in workers.items()
+        if run in runs or str(_layer(worker).get("queue_event_id") or "") in found
     ]
 
 
@@ -1924,16 +1955,18 @@ def _run_exit_proven(
     )
 
 
-def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_id: str) -> bool:
-    """True if a delivery of this task holds a lease not released or shown exited.
+def _unreleased_delivery(
+    config: dict[str, Any], state: Mapping[str, Any], task_id: str, worktree_path: Path,
+) -> bool:
+    """True if a delivery of this task or checkout holds a lease not released or shown exited.
 
     A retry drops the run name but keeps the lease time; its parent run's exit
     record then has to account for it.
     """
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
     lease = lease if isinstance(lease, Mapping) else {}
-    for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
-        if task_id not in _delivery_task_ids(record):
+    for event_id, record in _activity_touching(state, task_id, worktree_path)[0].items():
+        if not _delivery_task_ids(record):
             continue
         named = _run_names(record, "lease_owner", "run_id")
         if named is None:
@@ -1972,9 +2005,10 @@ def _resume_conflict_refusal(
     if refusal:
         return refusal
     events = (state.get("queue") or {}).get("events") or {}
+    touching, workers = _activity_touching(state, task_id, worktree_path)
     for key, record in events.items():
         named_tasks = _delivery_task_ids(record)
-        if named_tasks and task_id not in named_tasks:
+        if named_tasks and key not in touching:
             continue
         status = record.get("status") if isinstance(record, Mapping) else None
         intent = _delivery_intent(record)
@@ -1992,16 +2026,15 @@ def _resume_conflict_refusal(
             return "queue.unidentified"
         if intent is None:
             return "queue.malformed"
-        if status in ("started", "waiting_approval", "suspended_approval"):
+        if status not in _AT_REST_DELIVERY_STATUSES:
             return "queue.in_flight"
-    workers = _workers_touching(state, task_id, worktree_path)
     if any(
         str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
         or pid_is_alive(worker.get("pid"))
         for worker in workers
     ):
         return "active_worker"
-    if _unreleased_delivery(config, state, task_id):
+    if _unreleased_delivery(config, state, task_id, worktree_path):
         return "queue.unreleased_lease"
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
     intent = {"task_id": task_id, "task_generation": generation}
@@ -2144,19 +2177,26 @@ def _owner_dispatch_safety_refusal(
     """
     try:
         _check_visible_index(worktree_path)
+        events, workers = _activity_touching(state, task_id, worktree_path)
         if any(
             pid_is_alive(worker.get("pid"))
-            for worker in _workers_touching(state, task_id, worktree_path)
+            or str(worker.get("status") or "") not in _QUIESCENT_WORKER_STATUSES
+            for worker in workers
         ) or any(
             _paths_overlap(worktree_path, active)
             for active in active_worker_workspace_roots(config, state)
         ):
             return "active_worker"
+        if any(
+            _layer(record).get("status") not in _AT_REST_DELIVERY_STATUSES
+            for record in events.values()
+        ):
+            return "queue.in_flight"
         if _index_git(worktree_path, *_FULL_STATUS):
             lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
             if isinstance(lease, Mapping) and lease.get("branch") and lease["branch"] != branch:
                 return "lease.branch"
-            if _unreleased_delivery(config, state, task_id):
+            if _unreleased_delivery(config, state, task_id, worktree_path):
                 return "queue.unreleased_lease"
         _check_quiet_checkout(worktree_path)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -2902,6 +2942,56 @@ def worker_worktree_base_relation(worktree_path: Path, base_sha: str) -> str:
     return "diverged"
 
 
+def _present_lease_path(lease: Any, repository_id: str) -> Path | None:
+    """The leased checkout of this repository, unless its directory is gone."""
+    if not isinstance(lease, Mapping) or not lease.get("path"):
+        return None
+    if str(lease.get("repository_id") or repository_id) != repository_id:
+        return None
+    path = Path(str(lease["path"])).expanduser()
+    if not os.path.lexists(path) or (
+        path.is_dir() and not path.is_symlink() and not any(path.iterdir())
+    ):
+        return None
+    return path
+
+
+def _verify_leased_checkout(
+    source_root: Path, leased: Path, requested: Path | None, branch: str,
+) -> Path:
+    """Check the original lease before any other tree is found or created."""
+    if requested is not None and requested != leased.resolve():
+        # Another tree may replace the lease only if nothing is left behind.
+        if _classify_worktree_dirt(_index_git(leased, *_FULL_STATUS))[0] == "real":
+            raise RuntimeError(f"leased checkout {leased} still holds uncommitted work")
+        return requested
+    if not leased.is_absolute() or first_symlink_component(leased) is not None:
+        raise RuntimeError(f"leased checkout path cannot be trusted: {leased}")
+    resolved = leased.resolve()
+    validate_worker_workspace_binding(source_root, resolved, expected_branch=branch)
+    return resolved
+
+
+def _context_write_alias(worktree_path: Path, task_id: str | None) -> str | None:
+    """Why writing the generated task brief could change another file."""
+    relative = _supervisor_module()._generated_worker_task_brief_path(task_id)
+    destination = worktree_path / relative
+    try:
+        if first_symlink_component(destination) is not None:
+            return "context_destination_symlink"
+        try:
+            info = destination.lstat()
+        except FileNotFoundError:
+            info = None
+        if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            return "context_destination_linked"
+        if _index_git(worktree_path, "ls-files", "-z", "--", relative):
+            return "context_destination_tracked"
+    except (OSError, RuntimeError) as exc:
+        return f"context_destination_unverifiable: {exc}"
+    return None
+
+
 def prepare_worker_workspace(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3046,6 +3136,32 @@ def prepare_worker_workspace(
         leases = {}
         state["worker_worktrees"]["leases"] = leases
 
+    def refuse(status: str, message: str) -> tuple[bool, str]:
+        write_activity_log(config, {
+            "type": "dispatch_blocked_worktree_lease",
+            "task_id": request.task_id,
+            "workspace_task_id": workspace_task_id,
+            "target_agent": target_agent,
+            "queue_event_id": queue_event_id,
+            "message": message,
+            "workspace_path": str(worktree_path),
+            "refresh_status": status,
+        })
+        return False, message
+
+    leased = _present_lease_path(leases.get(workspace_task_id), repository_id)
+    if leased is not None:
+        try:
+            worktree_path = _verify_leased_checkout(
+                repo_root, leased,
+                workspace_path if request.metadata.get("workspace_path") else None, branch,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            return refuse(
+                "leased_workspace_rejected",
+                f"Cannot reuse task workspace for {workspace_task_id}: {exc}",
+            )
+
     # A registration whose directory vanished (for example /tmp cleared by a
     # host reboot) is not a reusable workspace. Let Git drop such records so
     # the task branch, which Git keeps, is checked out again at the canonical
@@ -3072,6 +3188,10 @@ def prepare_worker_workspace(
     if existing:
         worktree_path = existing
         reused = True
+        if repository_id == "pantheon" and (
+            alias := _context_write_alias(worktree_path, request.task_id)
+        ):
+            return refuse(alias, f"Cannot write worker context in {worktree_path}: {alias}.")
         if request.reason == REASON_REVIEW_READY:
             record = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
             if record.get("status") in {"started", "waiting_approval"}:
@@ -3309,6 +3429,8 @@ def prepare_worker_workspace(
         }
     )
     if repository_id == "pantheon":
+        if alias := _context_write_alias(worktree_path, request.task_id):
+            return refuse(alias, f"Cannot write worker context in {worktree_path}: {alias}.")
         materialized_context_files = materialize_worker_context_files(
             config, request, worktree_path
         )
