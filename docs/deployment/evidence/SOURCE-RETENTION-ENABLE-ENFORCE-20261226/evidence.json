@@ -1,0 +1,92 @@
+{
+  "task_id": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+  "work_package": "RC3 WP3.1 market data retention sweeper",
+  "operator_approval": {
+    "date": "2026-12-26",
+    "message": "都授權",
+    "scope": "Enable retention enforcement and the 30-day receipt window in Compose.",
+    "reaffirmed_at": "2026-12-29T21:30:06Z",
+    "source": "Canonical task brief and docs/operations/problem-register.md, WP3.1 market data retention sweeper"
+  },
+  "delivery_scope": "Source changes and isolated fixtures only. No deployment, hosted sweep invocation, hosted data deletion or share override.",
+  "pre_cutover": {
+    "probe": "probe:source-retention-dry-run",
+    "verification": "Downloaded the two acceptance-state-verdict-<run>-1 GitHub Actions artifacts. Each retention probe exited 0 with passed status and probeRevision equal to servedPair.backendSha. Both served readers required current and recorded mode and status dry_run, no mode_problem, an ok warrant step, valid per-store plans without objections and dual snapshots with zero mismatches and no shadow error.",
+    "pin_evidence": "At those revisions RetentionSweeper._sweep returns blocked with pins_unresolved before planning when PinSource.read cannot resolve pins. Thus successful dry_run proves resolution at scan time. The historical probe did not publish pin counts.",
+    "reports": [
+      {
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/52429897032",
+        "verdict_sha256": "a52b5ab4113f5a0eb35246ffab0e9d32c5e52bafd87a7c439f73d35b04dfa33f",
+        "backend_and_probe": "0e906dbeee3877b2d6d0c9c53a18f8bb95f8b60c",
+        "frontend": "66d9aaea3ca81e7ec381db0b97691c37c411e66e",
+        "run_date": "2026-12-29",
+        "finished_at": "2026-12-28T16:05:46+00:00",
+        "status": "dry_run",
+        "alarm": null
+      },
+      {
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/52622449364",
+        "verdict_sha256": "0a0720b606c25eaa582f04331e69e268400fd8d256ad10c29e2605ae13a036bb",
+        "backend_and_probe": "8a225f921dbe3d1e028b9d447beea83432a09e5a",
+        "frontend": "31a8ffb9e82741018775cc541a9db6e21248c911",
+        "run_date": "2026-12-30",
+        "finished_at": "2026-12-29T16:03:23+00:00",
+        "status": "dry_run",
+        "alarm": null
+      }
+    ],
+    "both_plans": "daily_bars, lineage and snapshot_current each reported 0 rows, 0 partitions and 0 bytes. keyed reported 0 rows, 18 partitions and 47678 bytes.",
+    "scope": "The register records the Dec 29 retention probe as accepted. Both reports predate #9380. Neither reports volume_components. Five-store checks below are local only. Neither aggregate state verdict passed. No hosted enforcement result is used for cutover evidence."
+  },
+  "safety": [
+    "Compose changes only SOURCE_INGEST_RETENTION_SWEEP_MODE=enforce and SOURCE_INGEST_RECEIPT_RETENTION_DAYS=30. Evidence patterns, exclusions and read-only mounts are unchanged. No large-delete override. Unset or invalid modes remain dry_run. The earlier delete mode is still supported.",
+    "Receipt-only scans validate governed dataset references even without expanding the run-file tree. A missing store or absent end day and evidence beyond the maximum scan depth block expiry. Tests exercise a denied read of one gate file with other valid sources and verify no receipt rewrite or sweep deletion.",
+    "The isolated hosted-layout replay verifies the planned and applied unpinned partition and warrant counts and unchanged pinned daily manifests. For volume components the isolated replay refuses 2 of 8 partitions, then removes only the planned 2 of 10 at the 20 percent limit while retaining pinned expired copies."
+  ],
+  "read_only_checks": {
+    "before": "python -m acceptance.retention_dry_run requires strictly dry_run evidence. Exit 77 is a skip.",
+    "steady": "acceptance/probes/source-retention-dry-run uses GET /api/source-ingest/retention and GET /health. In enforce mode it requires completed enforcement with resolved pins, matching modes, no alarms, warrant success, five unobstructed store plans and actual counts, dual snapshots and zero mismatches. It rejects partial and mixed-mode reports. A healthy no-op qualifies.",
+    "release_scope": "State probe only. No release gate added."
+  },
+  "rollback": [
+    "Set SOURCE_INGEST_RETENTION_SWEEP_MODE back to dry_run and SOURCE_INGEST_RECEIPT_RETENTION_DAYS back to the string 0 together in docker-compose.yml. Preserve all evidence paths, mounts and guards.",
+    "Deliver through the normal reviewed dev release path. Verify the served version and service health, both effective settings, and the next report separately from the previous mode.",
+    "Rollback stops future expiry. It does not recover removed data. The journal backup only covers receipts present in the saved journal. Any recovery requires a separate authorized procedure."
+  ],
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_writers": 0,
+    "retention-last-run.jsonl": {
+      "cadence": "One existing controller sweep at most per eligible Taipei trading day, using the TWSE session calendar. No scheduled sweep on closures.",
+      "count": 1,
+      "size": "1950 bytes in the prior 500-day simulation (SOURCE-RETENTION-SWEEPER-20261118-R2). Actual size depends on counters and samples.",
+      "growth_bytes_per_day": 0,
+      "cap_bytes": 65536,
+      "cleanup": "Reject oversize before writing. Atomically replace the previous report via one same-cap .tmp sibling. No report history."
+    },
+    "ingest_schedule.jsonl": {
+      "cadence": "Existing ingest writes, retention on load and at most daily on receipt writes. No additional append rows.",
+      "count_and_size": "One shared journal, historically 301 MB on 2026-12-24 per WP3.1. Prior SOURCE-RECEIPT-REFS-ONLY-20261117-R2 baseline of 5818 receipts. Up to one previous backup and one rewrite temporary file.",
+      "growth": "0 added append bytes/day. Prior manifest measurement about 0.8 MB/day. Net growth depends on activity and pins. The 5 MiB/hour growth alarm corresponds to 120 MiB/day.",
+      "cap": "16384 byte receipt line budget with compaction and alarms. No hard journal size cap. Only eligible receipts strictly older than 30 days expire. Keep run rows, newest or nonterminal runs, watermark, frontier and evidence references, ambiguous times and all receipts on unresolved evidence.",
+      "cleanup": "Atomic rewrite with the existing free space guard. One .pre-migrate.bak hard link kept for 7 days by default. Remove stale .slim.tmp on retry."
+    },
+    "probe": "Existing dev state cadence, up to two GETs per invocation and stdout only. Zero added files, rows or accumulating bytes/day. Existing stage keeps the last 2000 characters."
+  },
+  "validation": [
+    "Before repair, three governed-reference regressions failed on the previous run_ids path. After repair test_pin_source.py passed 27 tests.",
+    "timeout 900 python -m pytest -q --tb=short -rs --durations=5 services/source_ingestion/tests/test_{retention,intraday_volume_retention,pin_source,ingest_schedule_slim_backup,schedule_store_load_bound}.py passed 243 tests in 514.22s with 1 skip (opt-in RETENTION_SHAPED performance test). The two additional guard cases were collected separately.",
+    "python -m pytest -q --tb=short -rs acceptance/test_retention_dry_run.py services/source_ingestion/tests/test_retention_sessions.py scripts/test_dev_acceptance_stage.py -k 'retention or source_state_probes or persona_has_source_url' passed 183 tests.",
+    "python -m pytest -q --tb=short services/source_ingestion/tests/test_{retention,intraday_volume_retention}.py -k 'unreadable_gate or enforce_respects' passed both additional cases.",
+    "python scripts/check_storage_manifest.py passed with 406 entries and no failures. python -m pytest -q --tb=short scripts/test_check_storage_manifest.py passed 11 tests.",
+    "docker compose -f docker-compose.yml config --no-interpolate --quiet passed. Compared parsed source-ingest environment and mounts to origin/dev and verified one entry per updated writer."
+  ],
+  "residual_findings": [
+    "Separate persona probes failed in the same state artifacts. Run 52429897032 reported persona-pool-refill, persona-tool-mcp-registration-readback and persona-tool-profile-revision-readback. Run 52622449364 reported persona-pool-refill. Route to their existing persona owners."
+  ],
+  "local_tests": {
+    "passed_excluding_repeats": 439,
+    "skipped": 1,
+    "environment": "Checkout-scoped provision_python_distribution.py --venv-dir under TMPDIR"
+  }
+}
