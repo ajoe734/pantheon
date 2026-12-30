@@ -212,12 +212,12 @@ def _ensure_over_http(root, pid):
 
 
 def _assert_contended_sync(env, monkeypatch, first):
-    root, cli, client = env
+    root, cli, _ = env
     lock_path = root.parent / "registry.lock"
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(lock_path))
     monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(root.parent / "metadata.json"))
     snapshot = threading.Event()
-    contended = threading.Event()
+    resume = threading.Event()
     events = []
     guard = 30
 
@@ -229,9 +229,13 @@ def _assert_contended_sync(env, monkeypatch, first):
         def __enter__(self):
             if lock.acquire(blocking=False):
                 return
+            # A separate open must conflict with the first writer's flock too.
+            with lock_path.open("rb") as probe, pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             events.append("blocked")
-            contended.set()
-            assert lock.acquire(timeout=guard), "registry lock never released"
+            resume.set()
+            if not lock.acquire(timeout=guard):
+                raise TimeoutError("registry lock never released")
             events.append("acquired")
 
         def __exit__(self, *_):
@@ -243,10 +247,10 @@ def _assert_contended_sync(env, monkeypatch, first):
             # Ignore the HTTP preflight lookup. Pause after agents add, with
             # the unmodified snapshot that will be written back by this sync.
             rows = json.loads(proc.stdout)
-            if rows and rows[-1] == {"id": "persona-a"}:
+            if not snapshot.is_set() and rows == [{"id": "persona-a"}]:
                 events.append("snapshot-a")
                 snapshot.set()
-                assert contended.wait(guard), "no competing registry acquisition"
+                assert resume.wait(guard), "second sync stalled"
         if args[:4] == ["openclaw", "config", "set", "agents.list"]:
             events.append("write-" + cli.agents[-1]["id"])
         return proc
@@ -257,9 +261,10 @@ def _assert_contended_sync(env, monkeypatch, first):
         fcntl.flock(fd, operation)
         events.append({fcntl.LOCK_EX: "locked", fcntl.LOCK_UN: "released"}[operation])
 
+    observed_fcntl = SimpleNamespace(LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN, flock=observe_flock)
     with (
         patch.object(sync, "_registry_thread_lock", ObservedLock()),
-        patch.object(sync, "fcntl", SimpleNamespace(LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN, flock=observe_flock)),
+        patch.object(sync, "fcntl", observed_fcntl),
         patch.object(sync, "_default_runner", runner),
         patch.object(adapter_main, "_gateway_state_agent_runner", runner),
         patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
@@ -267,13 +272,17 @@ def _assert_contended_sync(env, monkeypatch, first):
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         a = pool.submit(first)
+        # A bypass or early failure must also unblock the peer. Only the
+        # recorded lock and write order below can establish contention.
+        a.add_done_callback(lambda _: snapshot.set())
         try:
             assert snapshot.wait(guard), "first sync never read agents.list"
             b = pool.submit(_ensure_over_http, root, "persona-b")
+            b.add_done_callback(lambda _: resume.set())
             a.result(timeout=guard)
             b.result(timeout=guard)
         finally:
-            contended.set()  # Unwind the snapshot wait even if scheduling failed.
+            resume.set()
 
     assert events == [
         "locked", "snapshot-a", "blocked", "write-persona-a", "released",
