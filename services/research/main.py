@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
@@ -2331,6 +2331,13 @@ def _retrain_env_float(name: str, default: float) -> float:
     return value if value > 0 else default
 
 
+_RETRAIN_GET_MAX_ATTEMPTS = 3
+_RETRAIN_GET_RETRY_BACKOFFS: Tuple[float, ...] = (0.5, 1.0)
+_RETRAIN_GET_MAX_TOTAL_BACKOFF_SECONDS = 2.0
+_RETRAIN_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+_RETRAIN_GET_RETRY_SLEEP: Optional[Callable[[float], None]] = None
+
+
 def _retrain_call(
     *,
     step: str,
@@ -2342,13 +2349,26 @@ def _retrain_call(
     body: Optional[Dict[str, Any]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
     timeout: float = 15.0,
+    max_attempts: Optional[int] = None,
+    retry_backoffs: Optional[Sequence[float]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
 ) -> Any:
     """One authenticated owner call.
 
     The service credential is read at call time from its mounted file, so a
-    rotated token is picked up without a restart.  A missing credential, a
-    transport error, a 401/403 or a 5xx fails the run at ``step``; any other
-    4xx is the owner's rejection and is returned to the caller as such.
+    rotated token is picked up without a restart.  All calls default to a
+    single attempt (``max_attempts=1``) so existing caller deadlines, per-read
+    timeout caps (such as ``_alpha_registry_reader``), and outer polling or
+    allocation loops are preserved without stacking retries.  Idempotent GET
+    callers that explicitly opt in via ``max_attempts`` (capped at
+    ``_RETRAIN_GET_MAX_ATTEMPTS=3``) retry transient transport errors
+    (URLError, TimeoutError, OSError) and HTTP 502/503/504 with total backoff
+    capped at <= 2.0s and injectable ``sleep``.  Non-GET methods, 4xx
+    responses, non-transient 5xx responses, ValueError, and missing
+    credentials always fail closed on a single attempt without retry, even if
+    ``max_attempts > 1`` is passed.  A missing credential, a transport error,
+    a 401/403 or a 5xx fails the run at ``step``; any other 4xx is the
+    owner's rejection and is returned to the caller as such.
     """
     from services.service_token_file import configured_service_token
 
@@ -2369,27 +2389,82 @@ def _retrain_call(
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     headers.update(extra_headers or {})
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            return json.loads(raw) if raw.strip() else {}
-    except urllib.error.HTTPError as exc:
-        detail = ""
+
+    is_idempotent_get = str(method or "").strip().upper() == "GET"
+    if is_idempotent_get:
+        raw_attempts = 1 if max_attempts is None else int(max_attempts)
+        total_attempts = max(1, min(raw_attempts, _RETRAIN_GET_MAX_ATTEMPTS))
+        backoffs = tuple(retry_backoffs) if retry_backoffs is not None else _RETRAIN_GET_RETRY_BACKOFFS
+        sleep_fn = sleep if sleep is not None else (_RETRAIN_GET_RETRY_SLEEP or time.sleep)
+    else:
+        total_attempts = 1
+        backoffs = ()
+        sleep_fn = time.sleep
+    total_backoff = 0.0
+
+    def _sleep_before_retry(attempt_index: int) -> None:
+        nonlocal total_backoff
+        raw_delay = backoffs[attempt_index] if attempt_index < len(backoffs) else (backoffs[-1] if backoffs else 0.0)
+        delay = max(0.0, float(raw_delay))
+        remaining_budget = max(0.0, _RETRAIN_GET_MAX_TOTAL_BACKOFF_SECONDS - total_backoff)
+        delay = min(delay, remaining_budget)
+        if delay > 0:
+            sleep_fn(delay)
+            total_backoff += delay
+
+    for attempt in range(total_attempts):
+        request = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
         try:
-            parsed = json.loads(exc.read().decode("utf-8"))
-            raw_detail = parsed.get("detail") if isinstance(parsed, dict) else None
-            if raw_detail is None and isinstance(parsed, dict):
-                raw_detail = parsed.get("error")
-            detail = raw_detail if isinstance(raw_detail, str) else json.dumps(raw_detail, sort_keys=True)
-        except Exception:  # noqa: BLE001 - the status line is enough.
-            detail = str(exc.reason or "")
-        detail = (detail or f"HTTP {exc.code}")[:500]
-        if exc.code in (401, 403) or exc.code >= 500 or exc.code in (408, 429):
-            raise _RetrainFailure(step, f"{service} returned HTTP {exc.code}: {detail}") from None
-        raise _OwnerRejection(exc.code, detail) from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise _RetrainFailure(step, f"{service} request failed: {type(exc).__name__}: {exc}") from None
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            if is_idempotent_get and exc.code in _RETRAIN_TRANSIENT_HTTP_STATUSES and attempt + 1 < total_attempts:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001 - best-effort close before retry.
+                    pass
+                logger.warning(
+                    "Transient HTTP %s on GET %s (%s/%s); retrying (%d/%d)",
+                    exc.code,
+                    url,
+                    service,
+                    step,
+                    attempt + 1,
+                    total_attempts,
+                )
+                _sleep_before_retry(attempt)
+                continue
+            detail = ""
+            try:
+                parsed = json.loads(exc.read().decode("utf-8"))
+                raw_detail = parsed.get("detail") if isinstance(parsed, dict) else None
+                if raw_detail is None and isinstance(parsed, dict):
+                    raw_detail = parsed.get("error")
+                detail = raw_detail if isinstance(raw_detail, str) else json.dumps(raw_detail, sort_keys=True)
+            except Exception:  # noqa: BLE001 - the status line is enough.
+                detail = str(exc.reason or "")
+            detail = (detail or f"HTTP {exc.code}")[:500]
+            if exc.code in (401, 403) or exc.code >= 500 or exc.code in (408, 429):
+                raise _RetrainFailure(step, f"{service} returned HTTP {exc.code}: {detail}") from None
+            raise _OwnerRejection(exc.code, detail) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if is_idempotent_get and attempt + 1 < total_attempts:
+                logger.warning(
+                    "Transient %s on GET %s (%s/%s): %s; retrying (%d/%d)",
+                    type(exc).__name__,
+                    url,
+                    service,
+                    step,
+                    exc,
+                    attempt + 1,
+                    total_attempts,
+                )
+                _sleep_before_retry(attempt)
+                continue
+            raise _RetrainFailure(step, f"{service} request failed: {type(exc).__name__}: {exc}") from None
+        except ValueError as exc:
+            raise _RetrainFailure(step, f"{service} request failed: {type(exc).__name__}: {exc}") from None
 
 
 def _retrain_record(run_id: str, **fields: Any) -> Dict[str, Any]:
@@ -3978,6 +4053,7 @@ def _template_search_context(
     persona = _retrain_call(
         step="template_mandate", service="persona", method="GET", tenant_id=tenant_id,
         token_variable="RESEARCH_PERSONA_SERVICE_TOKEN",
+        max_attempts=_RETRAIN_GET_MAX_ATTEMPTS,
         url=f"{persona_url}/api/personas/{urllib.parse.quote(demand['persona_id'], safe='')}")
     if persona.get("tenant_id") != tenant_id or persona.get("persona_id") != demand["persona_id"]:
         raise ValueError("template_mandate_owner_mismatch")
@@ -3990,7 +4066,9 @@ def _template_search_context(
     registry_url = os.getenv("PANTHEON_REGISTRY_URL", "http://registry:8087").rstrip("/")
     templates = _retrain_call(
         step="template_registry", service="registry", method="GET", tenant_id=tenant_id,
-        token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", url=f"{registry_url}/api/registry/alpha-templates?scope=time_series")
+        token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN",
+        max_attempts=_RETRAIN_GET_MAX_ATTEMPTS,
+        url=f"{registry_url}/api/registry/alpha-templates?scope=time_series")
     return {"universe": universe, "dataset": dataset, "templates": templates}
 
 
