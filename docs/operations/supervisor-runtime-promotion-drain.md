@@ -89,6 +89,61 @@ CAS adopts that receipt and never creates a second one. A changed canonical task
 generation consumes the obsolete runtime receipt without reviving the old task.
 Invalid drain evidence follows ordinary recovery, not planned-drain labeling.
 
+## Bounded post-marker cleanup grace (`SUP-PROMOTION-RUNNER-CLEANUP-20261229`)
+
+After `worker_runner.py` publishes its bound terminal marker (`status=promotion_drained`,
+`signal=15`, `exit_code=143` or `-15`, `finished_at`, `status_command_runtime`, and
+matching `promotion_drain_digest`), its `finally` block still removes the per-run temp
+directory synchronously via `remove_worker_temp_dir(...)`. When that cleanup lasts
+longer than the 15s `termination_timeout`, the runner remains alive past the initial
+wait even though its planned-drain marker is already on disk.
+
+`scripts/promote_supervisor_runtime.py::qualify_and_drain_incumbent_writers` now grants
+one bounded per-worker cleanup grace window (`DEFAULT_VERIFIED_DRAIN_CLEANUP_TIMEOUT_SECONDS = 120.0`,
+polled every `VERIFIED_DRAIN_CLEANUP_POLL_INTERVAL_SECONDS = 0.25` s) **only** after the
+initial `termination_timeout` expires AND all of the following hold:
+
+- The marker is a regular non-symlink JSON file with `status == "promotion_drained"`,
+  no revocation keys (`dispatch_binding_revoked`, `dispatch_binding_revocation`,
+  `revocation_reason`, `dispatch_binding_revocation_reason`,
+  `revocation_exception_type`), matching `run_id`, optional matching `task_id`,
+  non-boolean integer `pid`, `signal`, and `exit_code`, non-empty `finished_at`,
+  and matching `status_command_runtime` and `promotion_drain_digest`.
+- On cleanup-grace entry, one `runtime_state.load_runtime_state` call confirms
+  `promotion.phase == "draining"`, unchanged `promotion.epoch`, unchanged worker
+  lease binding and conflict status, valid process identity, and a `prepared` receipt
+  whose digest matches; the marker must satisfy
+  `runtime_state.valid_promotion_drain(..., terminal=True)` without mutating state.
+- On each subsequent 250 ms poll, a cheap `os.lstat` regular-file token
+  `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` guards both `state.json` and
+  the marker file. `load_runtime_state` is re-run **only** when the `state.json`
+  stat token changes (0 extra reads while `state.json` is unchanged, even at live
+  `5,183,833`-byte scale); a changed marker token alone re-reads only the marker
+  against the cached prepared binding; any missing/non-regular/symlinked file fails
+  closed immediately.
+- Process identity stays pinned via Linux start ticks; an unreadable `/proc` start
+  tick while the PID is still alive is treated as still alive.
+- Both the initial `termination_timeout` wait and the cleanup grace wait enforce a
+  fixed monotonic deadline (`deadline` and `deadline + cleanup_timeout_seconds`) with
+  at most one liveness check per iteration and no post-deadline second query. If the
+  process is still alive at the deadline, or exit is only observed after the deadline
+  (including when a final sleep overshoots past the deadline), the drain fails closed
+  and rolls back with zero confirmed receipts.
+
+The receipt stays `prepared` throughout cleanup and transitions to `drained` only
+after confirmed process exit and a final runtime-state CAS check verifying unchanged
+phase, epoch, worker binding, conflict status, `prepared` status, and digest. Any
+missing/invalid/revoked marker, concurrent runtime update, or grace expiration fails
+closed with zero confirmed receipt and enters the existing rollback path.
+
+Unchanged 15s termination budgets remain in force for `stop_existing_supervisor`,
+`stop_unaccepted_candidate`, readiness waiting, task-state lock draining, unmarked
+workers, legacy workers, revoked workers, and unverified markers. This adds zero
+scheduled jobs, services, queues, or persistent writers (`manifest_sync_required: false`).
+The drain result adds `cleanup_grace_run_ids` and `cleanup_grace_waited_seconds`
+(additive fields only), and promotion evidence records
+`verified_drain_cleanup_timeout_seconds`.
+
 ## First activation and operational evidence
 
 An incumbent with active workers or runtime-phase reservations must already contain both fence-aware supervisor
