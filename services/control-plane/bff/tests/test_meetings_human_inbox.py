@@ -1310,3 +1310,39 @@ def test_names_and_research_projection_have_independent_deadlines(
     _force_contributor_timeout(service, monkeypatch)
     cached = client.get(path, headers=_auth_headers())
     _assert_owner_items(cached, review=slow == "research", action=slow == "names")
+
+
+def test_confirmed_write_retires_only_older_rows_of_that_tenant_ticket(monkeypatch):
+    clock = [0.0]
+    pool = meetings_client.ReadSnapshots(entries=64, bytes_limit=8 * 1024 * 1024, ttl=600.0,
+                                         ttl_limit=600.0, clock=lambda: clock[0])
+    monkeypatch.setattr(meetings_client, "_INBOX_MEETING_SNAPSHOTS", pool)
+    rows = [{"ticket_id": "rt-done", "revision": 3}, {"ticket_id": "rt-open", "revision": 3}]
+    keys = [("tenant-a", "research", "alice"), ("tenant-a", "research", "bob"),
+            ("tenant-b", "research", "alice"), ("tenant-a", "consultation", None)]
+    value = {"items": rows, "last_known_at": "2026-12-30T00:00:00Z"}
+    for key in keys:
+        pool.remember(key, deepcopy(value))
+    order, charged = list(pool.entries), pool.bytes
+    clock[0] = 100.0
+    receipt = {"tenant_id": "tenant-a", "ticket_id": "rt-done", "revision": 4}
+    meetings_client.retire_human_inbox_ticket(receipt)
+    meetings_client.retire_human_inbox_ticket({**receipt, "revision": 2})  # Older replay.
+
+    def tickets(key):
+        return [row["ticket_id"] for row in pool.lookup(key)["items"]]
+
+    assert [tickets(key) for key in keys] == [["rt-open"], ["rt-open"]] + [["rt-done", "rt-open"]] * 2
+    assert list(pool.entries) == order and pool.bytes == charged
+    pool.remember(keys[0], deepcopy(value))  # Late pre-write read.
+    assert tickets(keys[0]) == ["rt-open"]
+    pool.remember(keys[0], {**value, "items": [{"ticket_id": "rt-done", "revision": 5}]})
+    assert tickets(keys[0]) == ["rt-done"]
+    for index in range(80):
+        meetings_client.retire_human_inbox_ticket({**receipt, "ticket_id": f"rt-{index}"})
+    assert len(pool.retired) == 64 and pool.bytes <= pool.bytes_limit
+    assert pool.lookup(keys[1]) is not None
+    clock[0] = 600.0  # Rewriting an entry never extends its age.
+    assert pool.lookup(keys[1]) is None
+    clock[0] = 701.0
+    assert pool.lookup(keys[0]) is None and not pool.retired and pool.bytes == 0
