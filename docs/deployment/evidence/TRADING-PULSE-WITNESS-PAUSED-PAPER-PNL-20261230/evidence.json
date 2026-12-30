@@ -5,7 +5,7 @@
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
   "base_commit": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
-  "code_commit": "f62f27523be666f783d663eab248d55dd641a1a5",
+  "code_commit": "d543a4f212b4126e3ef50030d085887e742840ea",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -45,34 +45,34 @@
     }
   },
   "changes": [
-    "acceptance/trading_pulse_facts.py: stdlib-only helpers raw_binding_matches, _binding_claims_match, _authorized_lineage, _telemetry_degraded, _binding_stage/_binding_id/_binding_tenant_claims/_is_market_input_stale_paper_pause, _proven_flat_paper_book (including ledger_cash_fill_count >= covered), carried_stale_scope (with _carried_stale_scope alias), and carried_stale_cohorts; extend _heartbeat_stale for top-level stale/is_stale and last_known_at+threshold_seconds truncation; validate all supplied binding claims across _proven_flat_paper_book, ledger_pnl_facts, _is_market_input_stale_paper_pause, _known_valued_sample_at_pnl_at, and pnl_definition; inspect all quarter_equity_observations before filtering so foreign/malformed latest or tied samples reject instead of falling back to older authorized samples; reject last_fill.at > valuation as_of in both paused and non-stale paths; add include_runtime_counts=False to pnl_groups so callers can verify covered_runtime_count and eligible_runtime_count without altering legacy default shape.",
-    "acceptance/probes/trading-pulse-operator: validate all supplied raw binding claims with raw_binding_matches; pass binding to ledger_pnl_facts, source_stale, pnl_scope, and capital_return; verify each row's pnl_currency (performance_context, row, telemetry_summary), economic scope, stale/paused provenance, and pnl_carry_basis membership against independent facts and carried_stale_scope; call pnl_groups(include_members=True, include_runtime_counts=True) and enforce exact int persona/runtime/stale counts plus exact sorted unique member_runtime_ids whenever supplied; propagate degraded_is_stale for degraded peers beside a carried cohort.",
+    "acceptance/trading_pulse_facts.py: stdlib-only helpers raw_binding_matches, _binding_claims_match, _authorized_lineage, _telemetry_degraded, _stage_claims/_binding_stage/_binding_id/_binding_tenant_claims/_is_market_input_stale_paper_pause, _proven_flat_paper_book, carried_stale_book, carried_stale_scope (with _carried_stale_scope alias), and carried_stale_cohorts; extend _heartbeat_stale for top-level stale/is_stale and last_known_at+threshold_seconds truncation; collect all valid ISO currency claims in ledger_currency (no first-wins shadowing) and check both obs.currency and obs.pnl_currency across _proven_flat_paper_book, ledger_pnl_facts, and capital_return; reject contradictory supplied stage claims across binding/raw/paper_account/observations and contradictory capital_pool_id/paper_account_id claims across binding/metadata/raw/book/paper_account/account_facts/observations (plus book/account_facts tenant_id and runtime_id); require exact ledger_cash_fill_count == book fill_count whenever ledger_cash or ledger_cash_fill_count is supplied (matching services/telemetry/runtime_summary.py:_sync_ledger_cash_from_book); bound book and valuation times by max(collected_at, last_event_at) or staleness.last_known_at when collected_at is absent (and fail closed when no independent source time exists); add include_runtime_counts=False to pnl_groups.",
+    "acceptance/probes/trading-pulse-operator: validate all supplied raw binding claims with raw_binding_matches; pass binding to ledger_pnl_facts, source_stale, pnl_scope, and capital_return; validate supplied row tenant_id, persona_id, deployment_stage/deployment_mode, and status against independent registry; use carried_stale_book to verify carried row identity, paper pause, all supplied currency fields (ctx/row/telemetry_summary), scope/timestamps (including ctx.as_of), stale/paused provenance, pnl_carry_basis membership, and flat cash/equity/portfolio_value/initial_cash/fill_count claims; call pnl_groups(include_members=True, include_runtime_counts=True) and enforce exact int persona/runtime/stale counts plus exact sorted unique member_runtime_ids whenever supplied; propagate degraded_is_stale for degraded peers beside a carried cohort.",
     "scripts/run_dev_trading_pulse_readonly_qa.py: validate all supplied raw binding claims with raw_binding_matches before telemetry acceptance; keep raw unmodified telemetry digest in provenance; pass binding to ledger_pnl_facts, capital_return, source_stale, and fill_rate_facts; compute carried_stale_cohorts and propagate stale provenance (source_status='stale', return_on_capital=None, fill_rate_state='stale') to degraded peers beside carried cohorts without extra HTTP calls.",
-    "acceptance/test_trading_pulse_operator.py: add faithful Root 52685981233 paused flat-paper three-row fixture, two-row mismatch reproduction, heartbeat truncation test, real BFF PR #9491 carried stale cohort & mixed-fleet tests, known-zero test, 53 fail-closed mutation cases (including conflicting runtime_binding_id, later/tied foreign-binding obs, later foreign-runtime obs, last_fill_after_valuation_before_book), multi-row replay tests confirming 2-member 16072.833438 recomputation matching #9491 BFF and probe rejection, non-stale regression tests, and 29+ probe attack cases covering currency, provenance, carry membership, runtime counts, and contradictory member_runtime_ids.",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py: add browser witness tests reproducing the two-row mismatch when bindings are active, reconciling Root 52685981233 paused paper PnL and carried stale cohort matching real BFF _pulse_pnl_groups with unmodified raw digest and 3 telemetry GETs, degraded peer beside carried cohort, 6 negative cases, known zero, conflicting raw runtime_binding_id unproven refusal, and 2-member 16072.833438 recomputation on foreign/tied obs and late fill."
+    "acceptance/test_trading_pulse_operator.py: faithful Root 52685981233 paused flat-paper three-row fixture, two-row mismatch reproduction, heartbeat truncation test, real BFF PR #9491 carried stale cohort & mixed-fleet tests, known-zero test, fail-closed mutation tests (including raw.deployment_stage=live, binding.deployment_mode=live, raw.capital_pool_id conflict, ledger_cash_fill_count=9/missing, raw.currency vs ledger_currency, obs.currency vs pnl_currency, obs.as_of=2099 without collected_at, and no independent source time), multi-row 2-member 16072.833438 recomputation and probe rejections (including matching 2099 row/group dates), non-stale regression tests, and probe attack tests covering carried row identity, stage, status, currency, ctx.as_of=2099, cash/portfolio_value/initial_cash/fill_count, provenance, runtime counts, and member_runtime_ids.",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py: browser witness tests reproducing the two-row mismatch when bindings are active, reconciling Root 52685981233 paused paper PnL and carried stale cohort matching real BFF _pulse_pnl_groups with unmodified raw digest and 3 telemetry GETs, degraded peer beside carried cohort, negative cases, known zero, conflicting raw runtime_binding_id unproven refusal, and 2-member 16072.833438 recomputation on foreign/tied obs, late fill, contradictory stage/pool/currency claims, ledger_cash_fill_count=9, and obs.as_of=2099 without collected_at."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "6f5aa03c28e772d80b167be476c5db526b6a55f90f5697f6ddb197e70b1b87e2",
-    "acceptance/probes/trading-pulse-operator": "4740b3e36887ed4ac2ebe4f99c7c1d05d3c14e40163df6d95382c30f8897b763",
-    "acceptance/test_trading_pulse_operator.py": "9e92880fb4a5d13bd4c9a23fa0aadee3b83c57327a6a985b7042794ab7b06fb4",
+    "acceptance/trading_pulse_facts.py": "54c75b6fd4adf306746d4d82a3df655b69e29b36b56cd98f33e6f11d0ca3d0a3",
+    "acceptance/probes/trading-pulse-operator": "e6f14a6bae5f6a9898f0903efa26ae031922f019d6a8f7a4e2c25932f2c5acb8",
+    "acceptance/test_trading_pulse_operator.py": "19fa5b49fe05d896403484872ea47fbac7b6d076b204a843c44f446772e91551",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "27fd101714083f07b0e21ee4529526d8d233d422e40da158f0e5fccfb8191b66",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "d18020c557da236d2a1aecb18e19701cf20e7379eaf9c138b5d0af4ac735d231"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "2da301952e460249f23c71ec53512aab21fdfb5c7e76fea0f04cdcf2e712c943"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "409 passed in 39.74s"
+      "result": "448 passed in 53.99s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k \"trading_pulse\"",
       "exit_code": 0,
-      "result": "6 passed, 521 deselected in 8.91s"
+      "result": "6 passed, 521 deselected in 6.63s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cross_repo_release_controller.py -k \"trading_pulse\"",
       "exit_code": 0,
-      "result": "1 passed, 133 deselected in 1.08s"
+      "result": "1 passed, 133 deselected in 0.69s"
     },
     {
       "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
@@ -80,7 +80,7 @@
       "result": "passed=true, entries=406, waivers=4, failures=[] (bounded=53, unbounded=17, unreviewed=336)"
     },
     {
-      "command": "cd \"$TMPDIR\" && env -u PYTHONPATH /usr/bin/python3 -I -c \"import sys; sys.path.insert(0, '<worktree>'); from acceptance.trading_pulse_facts import ledger_pnl_facts, pnl_groups, source_stale, carried_stale_cohorts, carried_stale_scope, raw_binding_matches; print(pnl_groups([], include_members=True, include_runtime_counts=True))\"",
+      "command": "cd \"$TMPDIR\" && env -u PYTHONPATH /usr/bin/python3 -I -c \"import sys; sys.path.insert(0, '<worktree>'); from acceptance.trading_pulse_facts import ledger_pnl_facts, pnl_groups, source_stale, carried_stale_cohorts, carried_stale_scope, carried_stale_book, raw_binding_matches; print(pnl_groups([], include_members=True, include_runtime_counts=True))\"",
       "exit_code": 0,
       "result": "[]"
     },
