@@ -6,7 +6,6 @@ and isolation, agent reconciliation, and OODA response identity.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -42,9 +41,11 @@ class MockMount:
         self.mount_mode = "read-only"
         self.owner_check = "ok"
 
+
 class MockMounts:
     def __init__(self, codex_mount: MockMount) -> None:
         self.codex_mount = codex_mount
+
     def validate_mounts(self) -> dict:
         return {"codex": self.codex_mount}
 
@@ -266,64 +267,94 @@ def test_private_memory_isolation_and_leakage_prevention() -> None:
                 raise ValueError(f"Gate failed: Leakage detected. Private memory of {hit['persona_id']} leaked to persona-alpha")
 
 
-def test_sync_persona_agents_reconciliation_and_model_drift() -> None:
-    # 1. Test model drift detection when existing agent has a different model
+def test_sync_persona_agents_reconciliation_and_model_drift(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "registry.lock"))
+    monkeypatch.setenv(GOVERNANCE_METADATA_PATH_ENV, str(tmp_path / "governance.json"))
+    models = ["fx-a/model-1", "fx-b/model-2", "fx-b/model-3"]
+    monkeypatch.setenv("OPENCLAW_MODEL_CHAIN", ",".join(models))
+    pid = "persona-alpha"
+    pinned = "fx-b/model-3"
+    workspace = f"/home/node/.openclaw/workspaces/{pid}"
     persona = {
-        "id": "persona-alpha",
+        "id": pid,
         "name": "Alpha Persona",
         "mandate": "Trade momentum",
-        "preferred_model": "fx-b/model-3",
+        "preferred_model": pinned,
     }
+    policy = {"model_routing": {"mode": "hard_pin", "model": pinned}}
+    list_agents = ["openclaw", "agents", "list", "--json"]
+    add = ["openclaw", "agents", "add", pid, "--workspace", workspace,
+           "--model", pinned, "--non-interactive", "--json"]
+    read = ["openclaw", "config", "get", "agents.list", "--json"]
+    write = ["openclaw", "config", "set", "agents.list"]
 
-    # Mock openclaw agents list to show an existing agent with a different model
-    def mock_runner_drift(args: list[str]):
-        if args[:3] == ["openclaw", "agents", "list"]:
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=0,
-                stdout=json.dumps({"agents": [{"id": "persona-alpha", "model": "fx-a/model-1"}]}),
-                stderr=""
-            )
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout="{}", stderr="")
+    def reconcile(agents, *, invalid_read=False, reject_write=False):
+        events = []
+        write_soul = mock.Mock()
 
-    report = sync_persona_agents(
-        [persona],
-        runner=mock_runner_drift,
-        soul_writer=lambda ws, s: None,
-        route_policy_resolver=lambda p: {"model_routing": {"mode": "hard_pin", "model": "fx-b/model-3"}},
-    )
+        def gateway(args):
+            if args == list_agents:
+                result = {"agents": agents}
+            elif args == ["openclaw", "config", "get", "agents.defaults.model", "--json"]:
+                result = {"primary": models[0], "fallbacks": models[1:]}
+            elif args == ["openclaw", "config", "get", "agents.defaults.models", "--json"]:
+                result = {model: {} for model in models}
+            elif args == add:
+                events.append("add")
+                agents.append({"id": args[3], "workspace": args[5], "model": args[7]})
+                result = {"id": args[3]}
+            elif args == read:
+                events.append("read")
+                result = {} if invalid_read else agents
+            elif args[:4] == write and args[5:] == ["--strict-json", "--replace"]:
+                events.append("write")
+                if reject_write:
+                    return subprocess.CompletedProcess(args, 1, "", "policy write denied")
+                agents[:] = json.loads(args[4])
+                result = {}
+            else:
+                pytest.fail(f"Unexpected OpenClaw command: {args}")
+            return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
 
-    assert len(report.failed) == 1
-    assert report.failed[0]["persona_id"] == "persona-alpha"
-    assert report.failed[0]["error"] == "model_drift_update_unavailable"
-    assert report.failed[0]["desired_model"] == "fx-b/model-3"
+        report = sync_persona_agents(
+            [persona], runner=gateway, soul_writer=write_soul, route_policy_resolver=lambda _: policy,
+        )
+        return report, events, write_soul
 
-    # 2. Test successful creation of a new agent
-    def mock_runner_create(args: list[str]):
-        if args[:3] == ["openclaw", "agents", "list"]:
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=0,
-                stdout=json.dumps({"agents": []}),
-                stderr=""
-            )
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout="{}", stderr="")
+    drift, events, soul = reconcile([{"id": pid, "model": models[0]}])
+    assert drift.created == drift.updated == []
+    assert len(drift.failed) == 1
+    assert drift.failed[0]["persona_id"] == pid
+    assert drift.failed[0]["error"] == "model_drift_update_unavailable"
+    assert drift.failed[0]["current_model"] == models[0]
+    assert drift.failed[0]["desired_model"] == pinned
+    assert events == []
+    soul.assert_not_called()
 
-    souls_written = {}
-    def mock_soul_writer(ws: str, soul: str):
-        souls_written[ws] = soul
+    # An add alone cannot establish success. The owner must read the new
+    # entry back and persist the hard pin before publishing the SOUL.
+    agents = []
+    created, events, soul = reconcile(agents)
+    assert created.failed == []
+    assert created.created == [pid]
+    assert events == ["add", "read", "write"]
+    assert len(agents) == 1
+    assert agents[0]["id"] == pid
+    assert agents[0]["workspace"] == workspace
+    assert agents[0]["model"] == {"primary": pinned, "fallbacks": []}
+    soul.assert_called_once_with(workspace, build_persona_soul(persona))
 
-    report_create = sync_persona_agents(
-        [persona],
-        runner=mock_runner_create,
-        soul_writer=mock_soul_writer,
-        route_policy_resolver=lambda p: {"model_routing": {"mode": "hard_pin", "model": "fx-b/model-3"}},
-    )
+    invalid, events, soul = reconcile([], invalid_read=True)
+    assert invalid.created == invalid.updated == []
+    assert invalid.failed == [{"persona_id": pid, "error": "agents.list config is not a JSON list"}]
+    assert events == ["add", "read"]
+    soul.assert_not_called()
 
-    assert len(report_create.created) == 1
-    assert report_create.created[0] == "persona-alpha"
-    assert len(report_create.failed) == 0
-    assert any(ws.endswith("/persona-alpha") for ws in souls_written)
+    denied, events, soul = reconcile([], reject_write=True)
+    assert denied.created == denied.updated == []
+    assert denied.failed == [{"persona_id": pid, "error": "policy write denied"}]
+    assert events == ["add", "read", "write"]
+    soul.assert_not_called()
 
 
 def test_live_response_identity() -> None:
