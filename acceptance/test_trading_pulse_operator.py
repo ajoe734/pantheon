@@ -2745,3 +2745,67 @@ def test_probe_refuses_ambiguous_registry_identity_before_telemetry(kind):
     with pytest.raises(probe.Unverifiable, match="independent_identity_ambiguous"):
         probe.check(lambda path: calls.append(path) or base(path), "tenant-dev")
     assert not any("telemetry" in path for path in calls)
+
+
+CONTRADICTORY_QINGHE_BOOK = ["start_after_last_fill", "counted_total_above_book",
+                             "executed_below_book", "invalid_total_costs"]
+
+
+def contradict_qinghe_book(mutation, raws):
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    if mutation == "start_after_last_fill":
+        raw["quarter_equity_observations"][0]["period_start_at"] = "2026-12-07T23:34:59Z"
+    elif mutation == "counted_total_above_book":
+        raw["_counted_fill_total"] = 9
+    elif mutation == "executed_below_book":
+        raw["executed_trade_count"] = 7
+    else:
+        raw["ledger_book"]["account_facts"].update(realized_pnl=0, total_costs="invalid")
+
+
+@pytest.mark.parametrize("mutation", CONTRADICTORY_QINGHE_BOOK)
+def test_formal_witness_rejects_subtotal_over_contradictory_paused_book(mutation):
+    people, bindings, raws = paused_three_row_world()
+    contradict_qinghe_book(mutation, raws)
+    assert ledger_pnl_facts(raws[bindings[1]["runtime_id"]], bindings[1]["binding_id"],
+                            binding=bindings[1]).get("pnl") is None
+    report = probe.check(after_close_fetcher(_build_bff_pulse_world(people, bindings, raws)), "tenant-dev")
+    assert not report["passed"] and "pnl_group_value_mismatch" in report["failed"], report
+
+
+@pytest.mark.parametrize("attack,code", [
+    ("top_runtime", "rankings_top_runtime_mismatch"),
+    ("scope_tenant", "operator_scope_tenant_mismatch"),
+    ("row_last_fill", "row_last_fill_mismatch"),
+    ("inline_last_fill", "inline_last_fill_mismatch"),
+    ("summary_usd", "portfolio_pnl_currency_mismatch"),
+    ("rankings_usd", "portfolio_pnl_currency_mismatch"),
+    ("card_usd", "portfolio_pnl_currency_mismatch"),
+])
+def test_formal_witness_rejects_unproven_response_declarations(attack, code):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    pulse, rankings = world["pulse"], world["rankings"]
+    total = pulse["summary"]["pnl_groups"][0]["value"]
+    named = {"pnl_currency": "TWD", "pnl_currency_status": "single_currency"}
+    pulse["summary"].update(named, total_pnl=total)
+    rankings["summary"].update(named, top_runtime_id=None)
+    pulse["cards"] = [{"card_id": "pnl", "value": total, "details": dict(named)}]
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+    if attack == "top_runtime":
+        rankings["summary"]["top_runtime_id"] = "rt-ad81501b"
+    elif attack == "scope_tenant":
+        for response in (pulse, rankings):
+            response["summary"]["operator_scope"]["tenant_id"] = "tenant-other"
+    elif attack == "row_last_fill":
+        pulse["runtime_rows"][1]["performance_context"]["last_fill_at"] = "2026-12-08T00:00:00Z"
+    elif attack == "inline_last_fill":
+        pulse["rankings"][1]["last_fill_at"] = "2026-12-08T00:00:00Z"
+    elif attack == "summary_usd":
+        pulse["summary"]["pnl_currency"] = "USD"
+    elif attack == "rankings_usd":
+        rankings["summary"]["pnl_currency"] = "USD"
+    else:
+        pulse["cards"][0]["details"]["pnl_currency"] = "USD"
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert code in report["failed"], report

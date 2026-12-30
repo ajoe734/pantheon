@@ -1483,3 +1483,23 @@ def test_browser_witness_refuses_ambiguous_registry_identity_before_telemetry(tm
     ambiguate_registry(kind, people, bindings)
     _, net, _ = _run_paused_browser_witness(tmp_path, people, bindings, raws, refused="identity_ambiguous")
     assert not any("/api/v1/telemetry/" in url for _, url in net.calls)
+
+
+@pytest.mark.parametrize("mutation", [
+    "start_after_last_fill", "counted_total_above_book", "executed_below_book", "invalid_total_costs",
+])
+def test_browser_witness_excludes_contradictory_paused_book(tmp_path, mutation):
+    from acceptance.test_trading_pulse_operator import (
+        contradict_qinghe_book, paused_three_row_world, _PAUSED_ROOT_ROWS,
+    )
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    contradict_qinghe_book(mutation, raws)
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    qinghe = next(r for r in src["rows"] if r["runtime_id"] == _PAUSED_ROOT_ROWS[1][2])
+    assert qinghe["pnl"] is None and qinghe["source_status"] == "stale"
+    group, = src["pnl_groups"]
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    assert group["value"] == pytest.approx(16072.833438, abs=1e-6)

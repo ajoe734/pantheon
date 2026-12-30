@@ -469,8 +469,8 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     covered = facts.get("fill_count")
     ahead = raw.get("_counted_fill_ahead")
     since = raw.get("_fills_since_book")
-    counts = [raw[k] for k in ("_counted_fill_through", "executed_trade_count", "ledger_fill_count")
-              if raw.get(k) is not None]
+    counts = [raw[k] for k in ("_counted_fill_through", "_counted_fill_total", "executed_trade_count",
+                               "ledger_fill_count") if raw.get(k) is not None]
     if raw.get("ledger_fill_count") is None and raw.get("total_trades") is not None:
         if not _nonneg_int(raw["total_trades"]):
             return None
@@ -484,6 +484,9 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
     if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
+        return None
+    # The owner serves this counter as never below the fills its book holds.
+    if raw.get("executed_trade_count") not in (None, covered):
         return None
 
     booked_at = _time(book.get("event_time"))
@@ -566,6 +569,9 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         pnl = number(obs.get("pnl"))
         start = _time(obs.get("period_start_at"))
         method = obs.get("valuation_method")
+        # The period starts with the ledger, so no fill of this book precedes it.
+        if start is not None and filled_at is not None and filled_at < start:
+            return None
         if (obs.get("status") != "known" or obs.get("reason")
                 or obs.get("runtime_id") != runtime
                 or obs.get("binding_id") not in obs_allowed
@@ -612,6 +618,8 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
             or not math.isclose(book_cash, equity, rel_tol=1e-9, abs_tol=1e-5)):
         return None
     realized, costs = number(facts.get("realized_pnl")), number(facts.get("total_costs"))
+    if any(facts.get(key) is not None and number(facts[key]) is None for key in ("realized_pnl", "total_costs")):
+        return None
     if realized is not None and costs is not None and not math.isclose(
             realized - costs, pnl, rel_tol=1e-9, abs_tol=1e-5):
         return None

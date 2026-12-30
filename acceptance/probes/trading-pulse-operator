@@ -115,6 +115,12 @@ def pnl_group_failures(actual_groups, wanted, facts):
 RANK_CLAIMS = ("ranking_eligible", "rank", "ranking_metric_value", "ranking_unit", "comparison_scope")
 
 
+def last_fill_at(raw):
+    """The ledger's last fill time, as the owner read spells it."""
+    fill = raw.get("last_fill") if isinstance(raw.get("last_fill"), dict) else {}
+    return fill.get("at") or fill.get("occurred_at") or fill.get("filled_at") or fill.get("created_at")
+
+
 def carried_entry_failures(entry, book, tenant, binding):
     """Check one product claim about a carried book against its independent proof.
 
@@ -268,8 +274,16 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
     expected_stages = {s: {"runtime_count": g["runtime_count"], "persona_count": len(g["persona_ids"])} for s, g in stages.items()}
     if scope.get("by_stage") != expected_stages:
         failures.append("stage_denominator_mismatch")
-    if rankings.get("summary", {}).get("operator_scope") != scope:
+    if "tenant_id" in scope and scope["tenant_id"] != tenant:
+        failures.append("operator_scope_tenant_mismatch")
+    rankings_summary = rankings.get("summary") or {}
+    if rankings_summary.get("operator_scope") != scope:
         failures.append("rankings_scope_mismatch")
+    # The named top runtime is the first served item, which is checked below.
+    if "top_runtime_id" in rankings_summary:
+        first = next(iter((rankings.get("items") or [{}])[0].get("items") or []), {})
+        if rankings_summary["top_runtime_id"] != first.get("runtime_id"):
+            failures.append("rankings_top_runtime_mismatch")
     expected_ids = {key[0] for key in expected}
     for key in ("missing_telemetry_runtime_ids", "missing_monitoring_runtime_ids", "missing_baseline_runtime_ids"):
         if set(summary.get(key) or []) - expected_ids:
@@ -290,6 +304,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             raise Unverifiable("independent_telemetry_scope_changed")
         ctx = row.get("performance_context") or {}
         raw_by_key[key] = raw
+        if "last_fill_at" in ctx and ctx["last_fill_at"] != last_fill_at(raw):
+            failures.append("row_last_fill_mismatch")
         currency[key], conflict = ledger_currency(raw, key[1])
         if conflict:
             failures.append("raw_pnl_currency_ledger_mismatch")
@@ -427,6 +443,17 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
     # The rankings response repeats the subtotals, so it gets the same check.
     failures.extend("rankings_" + code for code in pnl_group_failures(
         (rankings.get("summary") or {}).get("pnl_groups") or [], wanted, facts))
+    # A named portfolio currency is the one every independently read ledger uses.
+    named = {code for key, code in currency.items() if key not in carried_books}
+    named |= {book["currency"] for book in carried_books.values()} | {g["currency"] for g in wanted}
+    named.discard(None)
+    records = [summary, rankings_summary]
+    records += [c.get("details") or {} for c in pulse.get("cards") or [] if c.get("card_id") == "pnl"]
+    for record in records:
+        claimed = record.get("pnl_currency")
+        if ((claimed is not None and named != {claimed})
+                or (record.get("pnl_currency_status") == "single_currency" and len(named) != 1)):
+            failures.append("portfolio_pnl_currency_mismatch")
     # A carried fleet total exists only when one subtotal covers every runtime.
     if any(g.get("source_status") == "stale" for g in wanted):
         total = (wanted[0]["value"] if len(wanted) == 1
@@ -495,6 +522,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                                            degraded_is_stale=degraded_is_stale)
                 rank_scope = item.get("comparison_scope") or {}
                 ctx = item.get("performance_context") or {}
+                if "last_fill_at" in ctx and ctx["last_fill_at"] != last_fill_at(raw):
+                    failures.append("ranked_last_fill_mismatch")
                 if ctx.get("pnl_at") != raw.get("pnl_at"):
                     raise Unverifiable("ranking_sample_changed_during_read")
                 if (market_input_pause_withholds_rank(expected[key])
@@ -539,6 +568,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 continue
         inline_keys.add(key)
         book = carried_books.get(key)
+        for record in (entry, entry.get("performance_context") or {}):
+            if "last_fill_at" in record and record["last_fill_at"] != last_fill_at(raw_by_key[key]):
+                failures.append("inline_last_fill_mismatch")
         # Unranked history still states the independently read amount and currency.
         amount = book["pnl"] if book is not None else raw_by_key[key].get("pnl")
         if (book is not None or "pnl" in entry) and not same(entry.get("pnl"), amount):
