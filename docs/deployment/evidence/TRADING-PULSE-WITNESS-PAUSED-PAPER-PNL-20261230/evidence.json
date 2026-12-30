@@ -5,7 +5,7 @@
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
  "base_commit": "35489d829db1e31364a4560eac2bc4a34f44c324",
- "code_commit": "5e7f328dd8c042bfd81a483cea54aced431bdabe",
+ "code_commit": "17fb597322ebace01e8c969252b2f7fad8efe999",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
@@ -67,12 +67,13 @@
   "Review of 63da6d7e02 (supersedes the carried-row-only context count check): the probe compares every supplied identity, stage, status, position_count, positions and trade-count claim of runtime_rows, inline pulse.rankings and ranking block items with the registry and telemetry reads; served_trade_count reads total_trades when ledger_fill_count is absent or null in both witnesses. The BFF test projection now uses _project_operator_runtime_state_row and seeds metrics from total_trades. On the previous implementation 39 of the 55 new cases failed.",
   "Review of 520401e20e: the paused-book proof refuses a ledger_cash_as_of later than the report carrying it (collected_at, else last_event_at), as well as later than the book; the probe compares every supplied last_fill time of a projection and its telemetry_summary (runtime rows, inline rankings, ranking items) with the independent read. Without the fix 7 of the new cases fail (both witnesses for the cash bound; rows, telemetry_summary and inline for last_fill).",
   "Review of f380f14bc6 (supersedes the max-of-source-times bound of every earlier entry): the book and every valuation are bounded by collected_at, and by last_event_at only when collected_at is absent; a future or unreadable time still bounds nothing. One further case is proven: when collected_at equals last_event_at, a later valid _binding_latest_event_at (the telemetry owner's own same-binding event watermark, already in the summary read) is the bound, so a heartbeat delivered after a newer event no longer drops a proven book. The ledger cash time is still bounded by the report time. 68 new cases cover fresh and paused boundaries with and without summary scalars in both witnesses, and all 10 delivery orders through the product projection and list read; 18 of them fail on f380f14bc6.",
-  "Review of ff355f1bb7: with collected_at and last_event_at both absent, the paused-book proof bounded by staleness.last_known_at without checking it against the binding start. The adopted report time (collected_at, else last_event_at, else last_known_at) is now read once (_report_value) and must be readable, not future and not before activated_at (else created_at); the cash first-seen bound uses the same time; _binding_latest_event_at raises only the valuation bound. Replayed first: activated_at or created_at 06:00:00Z with last_known_at 05:57:13Z, with and without summary scalars, gave 4/4 false accepts (three members, 17978.110563); now two (16072.833438). A 14-case attribution matrix x 2 start fields x scalar x 2 witnesses adds 112 cases; 16 of them (before-start and watermark-only) fail on the previous helper."
+  "Review of ff355f1bb7: with collected_at and last_event_at both absent, the paused-book proof bounded by staleness.last_known_at without checking it against the binding start. The adopted report time (collected_at, else last_event_at, else last_known_at) is now read once (_report_value) and must be readable, not future and not before activated_at (else created_at); the cash first-seen bound uses the same time; _binding_latest_event_at raises only the valuation bound. Replayed first: activated_at or created_at 06:00:00Z with last_known_at 05:57:13Z, with and without summary scalars, gave 4/4 false accepts (three members, 17978.110563); now two (16072.833438). A 14-case attribution matrix x 2 start fields x scalar x 2 witnesses adds 112 cases; 16 of them (before-start and watermark-only) fail on the previous helper.",
+  "Review of 1a291090b0: the probe refuses booleans as served amounts (same) and as inline rank claims, and refuses pnl_carry_basis on any layer (entry, performance_context, telemetry_summary) of a runtime row, inline ranking or ranking item not proven carried. 18 of the first 20 new cases failed before the fix."
  ],
  "changed_sha256": {
   "acceptance/trading_pulse_facts.py": "152dbd07775e5e5cfcddf8766a98b76441b23258b4425b6ce3ea41a14c92193c",
-  "acceptance/probes/trading-pulse-operator": "6d4afb2140c6c74641bae0d1cc7e3fd32249f74e678f1f058aad172411d22ac4",
-  "acceptance/test_trading_pulse_operator.py": "b714c7f16926d7acf0a9c87236d4392f0464097cc85e94e649be633daae6d31f",
+  "acceptance/probes/trading-pulse-operator": "76c4906b18ed03611425e32e99f94494ad68ce8fa704c33b5f25e6d8c11ab557",
+  "acceptance/test_trading_pulse_operator.py": "9f8e48c4232dc88584ba0fc7cdc981bb829f6703738a2cb0531a5e2742dc1551",
   "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
   "scripts/test_run_dev_trading_pulse_readonly_qa.py": "2254b771a59da3b2211d4bc60674a9e72862be0067ed1738c4d02c9ae5c88692"
  },
@@ -80,7 +81,7 @@
   {
    "command": ".venv-pantheon/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
    "exit_code": 0,
-   "result": "1295 passed, 0 skipped, no timeout (run on the merged tree and again before commit 5e7f328dd8)"
+   "result": "1315 passed, 0 skipped (17fb597322)"
   },
   {
    "command": ".venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -100,7 +101,7 @@
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
    "exit_code": 0,
-   "result": "passed; production +1181/-131, test +2656/-4 (before this evidence refresh)"
+   "result": "passed; production +1195/-131, test +2733/-4, docs/evidence +231 (before this evidence refresh)"
   },
   {
    "command": "git diff --check origin/dev...HEAD",
@@ -215,6 +216,12 @@
    "owning_work_package": "Trading Pulse stdlib witness",
    "finding": "Fresh (not heartbeat-stale) scalar recovery applies no binding-start check, and no time bound when collected_at and last_event_at are both absent.",
    "disposition": "Outside the paused/fallback-time scope of this rework; fresh behaviour left unchanged for reviewer judgement."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Trading Pulse stdlib witness",
+   "finding": "A single-field contradiction in historical return fields or valuation_failure_reason still passes (reviewer of 1a291090b0; not re-measured).",
+   "disposition": "Not a return condition of that review."
   }
  ],
  "review": {
