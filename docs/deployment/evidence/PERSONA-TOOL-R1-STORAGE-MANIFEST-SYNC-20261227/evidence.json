@@ -2,9 +2,9 @@
   "task_id": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
   "owner": "Codex",
   "reviewer": "Antigravity",
-  "base": "8e3ffaf118e3d5c7ef52d481d9c8292a532ca37f",
+  "base": "b7c3fc04114990fe29da3b377f959030ba804166",
   "manifest": "docs/operations/storage-manifest.json",
-  "manifest_blob": "06ff37af7f1a08683b9dce493543d45d133bb746",
+  "manifest_blob": "b08c0a60aa79e047a28baed6d943dda01d552d54",
   "manifest_sync_required": false,
   "scope": "Storage registration only. No runtime, service, configuration, quota, schedule, retention, hosted read or hosted mutation in this task.",
   "serialization": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226 archived done, #9522 03c80b6fd911439e9c5fcb19dc90139884af1054. #9533 is also on this base. Preserve unrelated owner fields and all existing keys.",
@@ -330,7 +330,37 @@
     "rollout": "#9384 2026-12-29 13:59:43 UTC one 283 B wait file on the development host.",
     "research": "#9493 Dev 5084c458185f8ca0971694e73d4d7852a0b9be00 at 2026-12-30 15:26:29 UTC. File SHA256 e30d07ffd3e089378776f21549f0001dfe8c305019f6fdac4ff160de30a7e631. 7330519 to 8691806 B includes 27 new evaluations. Only 4 × 541 B attributed to the two fields by indent=2 subtraction. Closed rows retain final summaries.",
     "gateway": "#9546 Dev 856db3f1577328cad339b3919bb77ec2720a777b with FE dae91b8f667030d9b85dec67a662222d4b3cfb16. 2026-12-30 17:02:39 to 19:07:38 UTC, seven keys before and after, 2154 to 2166 B. Final SHA256 0aff24bb1d13a011d5ce7535566b504e63bb6edd32eb5ba28bb00510965ce83c.",
-    "queue": "#9517 reports and read_only_hosted. Permanent index payload 145763932 B already exceeded 100000000 B before compaction. #9533 offline replay folded 187202 skips into 2997 blocks. 42737664 B including lookup and expiry index, about 2.03 MB/day if 8874/day at this mix before expiry. Existing prune result adds under 32 B per tick (46080 B/day budget under existing log retention). Later Dev Storage Budget 52843898248 recorded 121241600 B (problem-register.md, 21:39 UTC), still above the size alert. No sustained post-change rate inferred."
+    "queue": "#9517 reports and read_only_hosted. Permanent index payload 145763932 B already exceeded 100000000 B before compaction. #9533 offline replay folded 187202 skips into 2997 blocks. 42737664 B including lookup and expiry index, about 2.03 MB/day if 8874/day at this mix before expiry. Existing prune result adds under 32 B per tick (46080 B/day budget under existing log retention). All three Dev Storage Budget reports flag exceeded_size (red) against 100000000 B, including 121241600 B at 21:30:40 UTC. No sustained post-change rate inferred.",
+    "queue_reports": {
+      "source": "Dev Storage Budget, hosted-storage-report ZIP, report.json. Match the artifact digest and workflow_run.head_sha, then read collected_at_iso, measurements[entry_id].bytes and the corresponding finding. Each sample covers one file.",
+      "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+      "samples": [
+        {
+          "run": 52733335806,
+          "artifact": 18234167020,
+          "workflow_head_sha": "91a2eab3be74a6a3946545664c504528c352cc66",
+          "zip_sha256": "4b794783048214ef406fb54bfe2c30cfcfcb20d40361e265fc25b0b7f49b4d45",
+          "collected_at_iso": "2026-12-30T10:44:04+00:00",
+          "bytes": 503730176
+        },
+        {
+          "run": 52779818462,
+          "artifact": 18252567467,
+          "workflow_head_sha": "dd8942ca4fb77b575e4322de8d8ea11c646e8d1b",
+          "zip_sha256": "e98656222f05aa65f99b9b10d9b2a47c279ec88c8ddf2b2383a89c26a86f8314",
+          "collected_at_iso": "2026-12-30T15:22:52+00:00",
+          "bytes": 442552320
+        },
+        {
+          "run": 52843898248,
+          "artifact": 18278059167,
+          "workflow_head_sha": "b4db13bc731b597e86d6df9db9b172f3a4cd7c85",
+          "zip_sha256": "9f1353e0a9cd5b0ec9d94e4521c0580c79cf970c028d06df7b3b44034006e7a7",
+          "collected_at_iso": "2026-12-30T21:30:40+00:00",
+          "bytes": 121241600
+        }
+      ]
+    }
   },
   "validation": [
     {

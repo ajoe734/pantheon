@@ -3190,8 +3190,8 @@
    "growth_per_day": "Hosted report 50606980900 measured +1346596 bytes/day before repair. Daily growth budget 50000000 bytes. Up to 720000 terminal payloads and 720000 resolved candidates per day at default cadence. Protected identities accumulate with unique versions. Before #9517 and #9533, runs 52505644019 and 52614291327 measured 493068288 B (3 files) then 528609280 B (1 file) over 36668 s, normalized +83744455 B/day across the family. No post-change hosted rate inferred.",
    "kind": "compose_path",
    "measured": {
-    "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report. 528609280 B reported, 529043456 B in subsequent read-only attribution. Dev 2026-12-30 sequence 503730176 B, 442552320 B, then 121241600 B at 21:39 UTC, still above the size alert.",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925. Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json. docs/operations/problem-register.md, Dev Storage Budget runs 52733335806, 52779818462 and 52843898248 (b4db13bc73)."
+    "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report. 528609280 B reported, 529043456 B in subsequent read-only attribution. Dev 2026-12-30 UTC: 503730176 B at 10:44:04, 442552320 B at 15:22:52 and 121241600 B at 21:30:40. All three samples exceeded the 100000000 B size alert.",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925. Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json. Dev Storage Budget hosted-storage-report/report.json (run/artifact at workflow SHA): 52733335806/18234167020 at 91a2eab3be74, 52779818462/18252567467 at dd8942ca4fb7, 52843898248/18278059167 at b4db13bc731b."
    },
    "name": "/data/source-ingest/distill_job_queue.jsonl",
    "owner": "compose:source-ingest",
