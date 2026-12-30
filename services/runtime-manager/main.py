@@ -75,11 +75,10 @@ GET   /__health__
 
 Authentication
 --------------
-All routes require ``Authorization: Bearer <token>``. Tokens are validated by
-``services.runtime_auth_inbound`` and may be either a HS256 JWT
-(``PANTHEON_RUNTIME_JWT_SECRET`` configured) or a structured legacy token
-shaped ``actor_id[:role1,role2]`` when ``PANTHEON_RUNTIME_AUTH_MODE`` is
-``permissive`` (default). Strict mode rejects unsigned tokens. Critical write
+Protected routes require ``Authorization: Bearer <token>``. Compose and the
+standalone server default to strict JWT verification via
+``services.runtime_auth_inbound``. Structured legacy tokens require an explicit
+``PANTHEON_RUNTIME_AUTH_MODE=permissive`` local test override. Critical write
 paths (kill-switch, safe-mode advance, evolution follow-through) additionally
 enforce MFA via ``X-MFA-Token`` (six-digit OTP) when
 ``PANTHEON_RUNTIME_MFA_REQUIRED=true``. RBAC is enforced per route by the
@@ -1215,5 +1214,7 @@ register_internal_api_routes(app, _get_service)
 
 
 if __name__ == "__main__":
+    if not os.getenv("PANTHEON_RUNTIME_AUTH_MODE", "").strip():
+        os.environ["PANTHEON_RUNTIME_AUTH_MODE"] = "strict"
     port = int(os.getenv("PORT", "8080"))
     app.run(host="0.0.0.0", port=port, debug=False)

@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -22,6 +23,17 @@ from scripts import dev_remote_watchdog as watchdog
 
 ROOT = Path(__file__).resolve().parents[1]
 NONCE = "a" * 32
+
+
+SIZE_LINE = re.compile(r"\[artifact-transport\] remote script bytes=(\d+) limit=524288 left=(-?\d+)\n")
+
+
+def after_size_line(errors):
+    """Require the sender's one numbers-only size line; return what follows it."""
+    text = errors.decode() if isinstance(errors, bytes) else errors
+    match = SIZE_LINE.match(text)
+    assert match and int(match[1]) + int(match[2]) == sender.MAX_SCRIPT_BYTES, text
+    return text[match.end():]
 
 
 def wait_until(check, timeout=4):
@@ -150,7 +162,7 @@ def test_sender_bootstrap_success_and_exact_exit_status(children, tmp_path, fake
     code, output, errors = finish(process)
     assert code == status, (output, errors)
     assert output == "safe-result\n"
-    assert errors == ""
+    assert after_size_line(errors) == ""
 
 
 def test_ssh_startup_exit_is_not_replaced_by_generic_capture_failure(children, tmp_path, fake_ssh):
@@ -159,7 +171,7 @@ def test_ssh_startup_exit_is_not_replaced_by_generic_capture_failure(children, t
     process = launch_sender(children, tmp_path, fake_ssh, "true\n")
     code, output, errors = finish(process)
     assert code == 255 and output == ""
-    if errors:
+    if errors := after_size_line(errors):
         row = json.loads(errors)
         assert row["failure_stage"] == "transport" and row["exit_code"] == 255
 
@@ -172,7 +184,7 @@ def test_startup_epipe_is_attributed_to_known_child_exit(children, tmp_path, fak
     code, output, errors = finish(process)
     assert code == status, (output, errors)
     assert output == ""
-    if errors:  # empty when the child exit is observed by the normal poll path
+    if errors := after_size_line(errors):  # empty when the child exit is observed by the normal poll path
         row = json.loads(errors)
         assert row["failure_stage"] == "transport" and row["exit_code"] == status
 
@@ -535,7 +547,7 @@ def observer(line):
                             ack_script(digest, after_ack=f"assert open({str(receipt)!r}).read()=='durable'"),
                             observer_code=observer)
     code, output, errors = finish(process, timeout=6)
-    assert (code, errors) == (0, "")
+    assert (code, after_size_line(errors)) == (0, "")
     assert output == f"SEAL {digest}\nafter-durable-ack\n"
     assert receipt.stat().st_mode & 0o777 == 0o600
 
@@ -609,7 +621,7 @@ def test_unterminated_oversized_stdout_fails_closed(children, tmp_path, fake_ssh
     assert process.returncode == 0, errors.decode()
     assert len(output) == 70000
     assert output == b"x" * 70000
-    assert errors == b""
+    assert after_size_line(errors) == ""
 
 
 def test_oversized_ordinary_line_with_newline_is_forwarded(children, tmp_path, fake_ssh):
@@ -620,7 +632,7 @@ def test_oversized_ordinary_line_with_newline_is_forwarded(children, tmp_path, f
     assert process.returncode == 0, errors.decode()
     assert len(output) == 70001
     assert output == b"x" * 70000 + b"\n"
-    assert errors == b""
+    assert after_size_line(errors) == ""
 
 
 def test_stdout_observer_drains_normal_tail_after_child_exit(children, tmp_path, fake_ssh):
@@ -788,7 +800,7 @@ def test_candidate_cli_real_receiver_persists_and_acknowledges_before_action(chi
                             candidate_args=doc["args"],
                             extra_env={"PANTHEON_DEV_ENVIRONMENT_LEASE_GUARD_LEASE_ID": doc["guard"]})
     code, output, errors = finish(process, timeout=6)
-    assert (code, errors) == (0, "")
+    assert (code, after_size_line(errors)) == (0, "")
     assert json.loads(doc["output"].read_bytes()) == doc["result"]
     assert action.read_text() == "after-durable-ack"
 
@@ -877,3 +889,18 @@ os.fsync=controlled_fsync
     assert not action.exists()
     assert "after-durable-ack" not in output
     assert "PRIVATE_WRITE_FAILURE_CANARY" not in output + errors
+
+
+@pytest.mark.parametrize("excess", [0, 1])
+def test_sender_reports_script_size_before_sending_even_when_rejected(children, tmp_path, fake_ssh, excess):
+    canary = "PRIVATE_SCRIPT_CANARY_size_line"
+    head = f"exit 0\n# {canary} "
+    script = head + "x" * (sender.MAX_SCRIPT_BYTES + excess - len(head))
+    process = launch_sender(children, tmp_path, fake_ssh, script, seconds=10)
+    code, output, errors = finish(process, timeout=12)
+    assert code == (75 if excess else 0), errors
+    rest = after_size_line(errors)
+    assert errors.startswith(
+        f"[artifact-transport] remote script bytes={len(script)} limit=524288 left={-excess}\n")
+    assert canary not in output + errors
+    assert (json.loads(rest)["failure_stage"] == "transport") if excess else rest == ""

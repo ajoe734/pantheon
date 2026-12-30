@@ -14,11 +14,12 @@
     {"id": "persona-tool-mcp-registration-readback", "owner": "PERSONA-TOOL-DEV-B-20261202", "reason": "depends on persona MCP registration state set by operator decision and later cycles"},
     {"id": "persona-tool-profile-revision-readback", "owner": "PERSONA-TOOL-P1-B-20261201", "reason": "needs persona tool-profile revision evidence produced after the deploy by cycles"},
     {"id": "persona-risk-profile-change", "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123", "reason": "needs operator-named isolated paper Personas (ACCEPTANCE_EXPECTED_PERSONA_IDS); an operator decision"},
-    {"id": "agora-viz-v22-hosted-acceptance", "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207", "reason": "waits for hosted runs to produce per-area evidence for the exact pair, accumulated after the deploy"},
+    {"id": "agora-viz-v22-hosted-acceptance", "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207", "reason": "checks the served pair against exact program evidence and both repository histories; live success on a descendant does not grant program acceptance"},
     {"id": "daily-bars-volume", "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125", "reason": "judges stored days collected after the fix date; depends on the daily bars ledger"},
     {"id": "paper-parked-decision-superseded", "owner": "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209", "reason": "waits for a natural publication retirement and a replacement settlement recorded in a daily ledger"},
     {"id": "paper-ledger-published-positions", "owner": "PAPER-LEDGER-PUBLISH-POSITIONS-20261210", "reason": "compares the runtime ledger file with the telemetry ledger_book and needs at least one open paper position; exits 77 while every account is flat"},
     {"id": "paper-risk-facts-available", "owner": "PAPER-RISK-FACTS-SINGLE-SOURCE-20261210", "reason": "reads the hosted ledger book, official sector list and daily bars through the producer's input builder; unavailable until the release that carries the task and the industry dataset is served"},
-    {"id": "evolution-research-owner-readback", "owner": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104", "reason": "recounts data accumulated by daily sweeps, meetings and research runs against owner reads that only an operator can supply; not answerable at switch time"}
+    {"id": "evolution-research-owner-readback", "owner": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104", "reason": "recounts data accumulated by daily sweeps, meetings and research runs against owner reads that only an operator can supply; not answerable at switch time"},
+    {"id": "source-retention-dry-run", "owner": "SOURCE-RETENTION-PINS-WIRED-20261224", "reason": "reads the retention dry run report of a trading day after 2026-12-24 and the snapshot dual-write mismatch count; depends on the daily retention cycle"}
   ]
 }

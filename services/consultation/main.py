@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -57,6 +58,7 @@ from .meetings import (
     execute_persona_meeting,
     get_meeting_catalogue_view,
     get_meeting_detail_view,
+    is_parked_chair_wait,
     list_meeting_proposals_view,
     list_meetings_view,
     merge_owner_chair_evidence,
@@ -482,6 +484,11 @@ def submit_request(request_id: str) -> ConsultRequest:
 
 @app.post("/api/consult/requests/{request_id}/cancel", response_model=ConsultRequest)
 def cancel_request(request_id: str, req: CancelConsultRequestRequest) -> ConsultRequest:
+    with _REQUEST_COMMAND_LOCK:
+        return _cancel_request(request_id, req)
+
+
+def _cancel_request(request_id: str, req: CancelConsultRequestRequest) -> ConsultRequest:
     request = _get_request_or_404(request_id)
     if request.linked_session_id:
         raise HTTPException(status_code=409, detail="Cannot cancel a request with a linked session")
@@ -881,6 +888,11 @@ def _validate_qualified_consultation(request_id: str, memo: ConsultMemo) -> None
 
 @app.post("/api/consult/memos/{memo_id}/publish", response_model=ConsultMemo)
 def publish_memo(memo_id: str) -> ConsultMemo:
+    with _REQUEST_COMMAND_LOCK:
+        return _publish_memo(memo_id)
+
+
+def _publish_memo(memo_id: str) -> ConsultMemo:
     memo = store.get_memo(memo_id)
     if not memo:
         raise HTTPException(status_code=404, detail="ConsultMemo not found")
@@ -888,6 +900,8 @@ def publish_memo(memo_id: str) -> ConsultMemo:
         return memo
 
     request = _get_request_or_404(memo.request_id)
+    if request.status == ConsultRequestStatus.CANCELLED or request.canceled_at:
+        raise HTTPException(status_code=409, detail="Cannot publish a cancelled request")
     _validate_qualified_consultation(memo.request_id, memo)
 
     memo.status = MemoStatus.PUBLISHED
@@ -1738,10 +1752,14 @@ def _enrich_meeting_detail_failed_chair_reviews(
             act["last_failed_chair_review"] = ref
 
     current_actions = detail.get("actions")
-    if isinstance(current_actions, list):
-        for act in current_actions:
+    for key in ("actions", "in_round_actions", "prior_actions"):
+        if key == "in_round_actions" and detail.get("status") != "closed":
+            continue
+        if not isinstance(detail.get(key), list):
+            continue
+        for act in detail[key]:
             if isinstance(act, dict):
-                _apply_to_item(act, is_issuing=True)
+                _apply_to_item(act, is_issuing=key != "prior_actions")
     synth = detail.get("synthesis")
     if isinstance(synth, dict) and isinstance(synth.get("actions"), list):
         by_id = {
@@ -1758,11 +1776,6 @@ def _enrich_meeting_detail_failed_chair_reviews(
                 act["last_failed_chair_review"] = dict(ref)
             else:
                 act.pop("last_failed_chair_review", None)
-    prior_actions = detail.get("prior_actions")
-    if isinstance(prior_actions, list):
-        for pa in prior_actions:
-            if isinstance(pa, dict):
-                _apply_to_item(pa, is_issuing=False)
     detail["chair_review_readback"] = {"status": "ok", "source": "consultation"}
     return detail
 
@@ -1813,6 +1826,7 @@ def get_persona_meeting_detail(meeting_id: str) -> Dict[str, Any]:
         tenant_id=identity.tenant_id,
         meeting_id=meeting_id,
         workflow_state=workflow_state,
+        executor_snapshot=(identity.actor_type == "service" and identity.actor_id == "consultation-workflow-executor"),
     )
     if detail is None:
         raise HTTPException(status_code=404, detail="Persona meeting not found")
@@ -2006,6 +2020,25 @@ def sync_persona_meeting_from_executor(
         stored_meeting = store.get_meeting(meeting_id)
         if stored_meeting and stored_meeting.get("tenant_id") != identity.tenant_id:
             raise HTTPException(status_code=404, detail="Persona meeting not found")
+        req_obj = store.get_request(meeting_id)
+        if req_obj and (req_obj.status == ConsultRequestStatus.CANCELLED or req_obj.canceled_at):
+            raise HTTPException(status_code=409, detail="Cannot sync a cancelled request")
+        if "resume_wait" in payload:
+            row = workflow_state.get(tenant_id=identity.tenant_id, request_id=meeting_id)
+            if not (
+                req_obj and req_obj.tenant_id == identity.tenant_id
+                and req_obj.consultation_type == "persona_meeting"
+                and req_obj.status == ConsultRequestStatus.FAILED
+                and is_parked_chair_wait(stored_meeting, identity.tenant_id, meeting_id)
+                and row and row["status"] == "leased" and row["phase"] == "waiting_for_evidence"
+                and row["replay_count"] > 0 and row["lease_token"] == payload["resume_wait"]
+                and row["lease_expires_at"] > time.time()
+            ):
+                raise HTTPException(status_code=409, detail="Stale wait recovery")
+            req_obj.status = ConsultRequestStatus.IN_PROGRESS
+            req_obj.completed_at = None
+            store.put_request(req_obj)
+            return {"status": "ok", "meeting_id": meeting_id}
         meeting_data = payload.get("meeting")
         if isinstance(meeting_data, dict):
             if str(meeting_data.get("tenant_id") or identity.tenant_id) != identity.tenant_id:
@@ -2041,8 +2074,9 @@ def sync_persona_meeting_from_executor(
                 store.put_meeting_refusal(ref)
         req_status = payload.get("request_status")
         if req_status:
-            req_obj = store.get_request(meeting_id)
             if req_obj is not None and req_obj.tenant_id == identity.tenant_id:
+                if req_obj.status == ConsultRequestStatus.PUBLISHED and req_status != "published":
+                    raise HTTPException(status_code=409, detail="Cannot reopen a published request")
                 req_obj.status = ConsultRequestStatus(str(req_status))
                 if payload.get("completed_at"):
                     req_obj.completed_at = str(payload["completed_at"])

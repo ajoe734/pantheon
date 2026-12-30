@@ -677,3 +677,98 @@ def test_active_universe_plan_expands_only_finmind_fundamentals_and_preserves_ot
     assert "2330.TWSE" not in parsed_inc["incomplete"]
     assert set(parsed_inc["incomplete"].keys()) == {"2454.TWSE", "1101.TWSE"}
     assert parsed_inc["incomplete"]["2454.TWSE"]["deferred_until"] == "2027-01-21"
+
+
+def test_build_active_universe_job_fanout_reports_phase_timing() -> None:
+    fanout = build_active_universe_job_fanout(
+        [
+            {"symbol": "2330.TW", "tier": "core_universe"},
+            {"symbol": "2317.TWSE", "tier": "candidate_universe"},
+        ],
+        run_date="2026-12-23",
+    )
+    timing = fanout["phase_timing"]
+    for key in ("total_ms", "plan_ms", "gate_ranking_ms"):
+        assert isinstance(timing[key], float)
+        assert timing[key] >= 0.0
+    assert timing["ranking_cache_state"] == "not_applicable"
+    assert timing["ranking_cache_hit"] is None
+    assert timing["gate_ranking_fingerprint_ms"] is None
+    rules_ms = timing["fanout_rules_ms"]
+    assert len(rules_ms) == len(fanout["plan"]["rules"])
+    for row in rules_ms:
+        assert set(row) == {"connector_id", "dataset", "elapsed_ms", "job_count"}
+        assert isinstance(row["elapsed_ms"], float)
+        assert row["elapsed_ms"] >= 0.0
+
+
+def test_filter_source_update_rules_and_fanout_connector_scoping(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion import active_universe as au
+
+    members = [
+        {"symbol": "2330.TW", "tier": "core_universe"},
+        {"symbol": "2317.TWSE", "tier": "candidate_universe"},
+    ]
+    filtered = au.filter_source_update_rules(
+        au.DEFAULT_SOURCE_UPDATE_RULES,
+        connector_ids=["tw-finmind-valuation,tw-finmind-monthly-revenue", " tw-finmind-valuation "],
+    )
+    assert [(r.connector_id, r.dataset) for r in filtered] == [
+        ("tw-finmind-monthly-revenue", "tw_monthly_revenue"),
+        ("tw-finmind-valuation", "tw_valuation_bwibbu"),
+    ]
+
+    def _forbid_ranker(*_args, **_kwargs):
+        raise AssertionError("non-gate connector fanout must not call gate universe ranker")
+
+    monkeypatch.setattr(au, "resolve_finmind_gate_filer_universe", _forbid_ranker)
+    fanout = build_active_universe_job_fanout(
+        members,
+        rules=au.DEFAULT_SOURCE_UPDATE_RULES,
+        connector_ids=["tw-finmind-valuation"],
+        run_date="2026-12-23",
+        market_data_storage_root=tmp_path / "unused_root",
+    )
+    assert [(j["connector_id"], j["dataset"]) for j in fanout["jobs"]] == [
+        ("tw-finmind-valuation", "tw_valuation_bwibbu")
+    ]
+    assert len(fanout["phase_timing"]["fanout_rules_ms"]) == 1
+    assert fanout["phase_timing"]["ranking_cache_state"] == "not_applicable"
+    assert fanout["phase_timing"]["ranking_cache_hit"] is None
+
+
+def test_build_active_universe_job_fanout_computes_gate_rotation_once_per_rule(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from services.source_ingestion import active_universe as au
+
+    calls: list[tuple[str, str]] = []
+    real_plan = au._plan_finmind_gate_rotation
+
+    def _counting_plan(**kwargs):
+        rule = kwargs["rule"]
+        calls.append((rule.connector_id, rule.dataset))
+        return real_plan(**kwargs)
+
+    monkeypatch.setattr(au, "_plan_finmind_gate_rotation", _counting_plan)
+    gate_rules = [
+        r
+        for r in au.DEFAULT_SOURCE_UPDATE_RULES
+        if au.FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(r.connector_id) == r.dataset
+    ]
+    fanout = build_active_universe_job_fanout(
+        [{"symbol": "2330.TW", "tier": "core_universe"}],
+        rules=gate_rules,
+        run_date="2026-12-23",
+        market_data_storage_root=tmp_path / "missing_root",
+    )
+    assert calls == [
+        ("tw-finmind-monthly-revenue", "tw_monthly_revenue"),
+        ("tw-finmind-quarterly-statements", "tw_financial_statement"),
+    ]
+    plan_by_key = {(u["connector_id"], u["dataset"]): u for u in fanout["plan"]["connector_updates"]}
+    for job in fanout["jobs"]:
+        update = plan_by_key[(job["connector_id"], job["dataset"])]
+        assert job["gate_coverage"] == update["gate_coverage"]
+        assert job["symbols"] == update["symbols"]

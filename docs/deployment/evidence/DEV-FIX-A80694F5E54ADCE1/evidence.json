@@ -1,0 +1,21 @@
+{
+  "task_id": "DEV-FIX-A80694F5E54ADCE1",
+  "problem": "state-probe-hardcoded-list-test",
+  "origin_task": "SOURCE-RETENTION-PINS-WIRED-20261224-DEV-4",
+  "resume_point": "After this merges into dev, the origin task syncs dev, reruns test_replay_root_44247825979_* and test_compose_service_header_parsing_and_repo_declarations, then sends its candidate to independent review.",
+  "tested_commit": "11a7c9852954337541471be7bee68ae90303b7c7",
+  "old_assertions": {
+    "run_id_list": "exact set and order of run_stage results over every probe in acceptance/probes",
+    "container_services_seen": "one transport call per container probe, in probe order, to the declared compose service",
+    "expected_container": "exact probe to compose service mapping; every other probe stays runner side",
+    "count_13": "number of container probes, already implied by the expected_container equality"
+  },
+  "new_rule": "Pinned ids and pinned probe to service pairs stay exact. An extra probe is accepted only if acceptance/state_probes.json classifies it with the same owner, it is executable and it declares a service present in docker-compose.yml; in the replay it must skip with exit 77. Any other extra probe fails the exact comparisons.",
+  "release_probe_list": "A new probe that is not classified as a state probe still fails the pinned list.",
+  "verification": [
+    {"command": "python -m pytest -q -n 4 scripts/test_dev_acceptance_stage.py", "result": "498 passed, exit 0"},
+    {"command": "temp export of the task branch plus the acceptance/ changes of 70f7ca5f46; pytest -k 'compose_service_header or replay_root_44247825979' with the origin/dev test file", "result": "2 failed, exit 1"},
+    {"command": "same export and selection with this task's test file", "result": "2 passed, exit 0"}
+  ],
+  "manifest_sync_required": false
+}

@@ -1,0 +1,190 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5",
+  "development_for": "FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228",
+  "register_class": "RC2",
+  "base": "74d384609a3382877b8d7c5e2880b85384eecdcd",
+  "delivery_state": "ready_for_review",
+  "hosted_mutation_performed": false,
+  "upstream_dev_sync": {
+    "previous_approved_head_sha": "d1751e2c0a7972204c9a3737a410a383937b9d13",
+    "previous_ci_failure": {
+      "run_id": 52577222262,
+      "shard_job_id": 162694706110,
+      "service_suites_job_id": 162707596642,
+      "reason": "shared scripts/test_dev_tw_market_refresh.py 600s timeout on Test sweep (shard 1)"
+    },
+    "upstream_prerequisite": {
+      "task_id": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230",
+      "pr": 9506,
+      "merge_commit": "b6dae1fdb11b3a16699f0e53835b6cd2c9bd0942",
+      "status": "done"
+    },
+    "synced_origin_dev_sha": "74d384609a3382877b8d7c5e2880b85384eecdcd",
+    "sync_merge_commit": "ecd12c79365b62989c7744001a7e5f9f31184ce1",
+    "intermediate_sync_merges": [
+      {
+        "origin_dev_sha": "296205e31f1133dfe8048d261037cd99e5ede5fa",
+        "sync_merge_commit": "8b0393ba9d000ea2eeb01d4d65bf61c6f9dc1222"
+      },
+      {
+        "origin_dev_sha": "74d384609a3382877b8d7c5e2880b85384eecdcd",
+        "sync_merge_commit": "ecd12c79365b62989c7744001a7e5f9f31184ce1"
+      }
+    ],
+    "ci_test_inventory_blob": "1798da9207be563ffc6a1c1ebed33cbaf3a673cb",
+    "sweep_split_verified": {
+      "path": "scripts/test_dev_tw_market_refresh.py",
+      "parts": 3,
+      "collected_total": 297,
+      "part_counts": [
+        99,
+        99,
+        99
+      ]
+    },
+    "scoped_artifacts_only": [
+      "services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/09_DEPLOYMENT_AND_ROLLBACK.md",
+      "docs/deployment/evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-DEV-5/evidence.json"
+    ]
+  },
+  "input_evidence": {
+    "rollback_lab": {
+      "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-rollback-20261229T122156Z.json",
+      "sha256": "acccb3514feebb3f37bd04b7f023a5659445cf8d39bf6b8c28ace78d8e918c0f"
+    },
+    "shape_readback": {
+      "path": "~/pantheon-acceptance-evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228-shape-20261229T123404Z.json",
+      "sha256": "bbf80741df2548fc5918eeeaf80823fa94bc9f36526d7e0f033da1fdbda8cac2"
+    }
+  },
+  "pinned_runtime": {
+    "openclaw_image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "isolation": "docker --network none --rm with throwaway container; fictional uuid/invalid broker env only; zero host mounts or real credentials",
+    "source_digests_verified_against_544f6ac57775": {
+      "services/openclaw-gateway-adapter/main.py": "ddfdd34398fbc5f901ab6efb90ee0c55c658ff5a6c38d525729486a28562de1a",
+      "integrations/openclaw/persona_agent_sync.py": "37bb3e0b796ad54490c5e0060192966f22cc1794661e4007bf8ebdbd5b58aa71",
+      "diff_from_544f6ac57775": "empty"
+    }
+  },
+  "historical_provenance": {
+    "legacy_two_server_commit": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
+    "worker_registration_pr_9425_commit": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
+    "next_release_pr_9441_commit": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
+    "failed_deploy_run": 52153219426,
+    "audit_writes": {
+      "upgrade_utc": "2026-12-27T18:59:18.615Z",
+      "upgrade_delta_bytes": 813,
+      "rollback_utc": "2026-12-27T19:55:30.472Z",
+      "rollback_delta_bytes": -297
+    }
+  },
+  "reproduction_and_recovery": {
+    "test_file": "services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+    "runbook": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/09_DEPLOYMENT_AND_ROLLBACK.md",
+    "reproduced_byte_deltas": {
+      "upgrade_from_two_flags_only_to_three_full": 813,
+      "rollback_token_only_env_redacts_worker_token": -297,
+      "counterfactual_both_env_keys_redact_both_refs": -302
+    },
+    "automatic_reconcile_changed": false,
+    "checked_mcp_servers_relaxed": false,
+    "recovery_method": "Under existing agent_registry_lock(), require explicit boolean True (`is True`) for both provenance_verified and code_digests_verified (rejecting False, None, 1, 'false', 'true', 'unknown', {'verified': false}, etc. with provenance_unverified / code_digests_unverified and 0 writes), validate fixed and live release pair objects have exact non-empty trimmed string keys (frontend, backend, pair; None/{}/missing/blank/extra fail with release_pair_unavailable and 0 writes), CAS re-verify raw mcp.servers/agents.list SHA-256, all 7 historical activation flags independently (closing the research-authority any() gap when QUANTLIB_PRICING or RESEARCH_BACKTEST is disabled), exact 3-entry shape against the independent all-enabled historical baseline (2 flags-only + worker differing only in PERSONA_TOOL_BROKER_TOKEN=__OPENCLAW_REDACTED__), and 0 deny-all violations; stage single-field restore of ${PERSONA_TOOL_BROKER_TOKEN} via pinned openclaw config set --strict-json --replace; on any stage set failure or timeout, perform the full locked attributable check on the very first post-failure readback (requiring raw JSON without $include, complete unchanged release pair, pre_agents_sha256, deny_all == 0, all 7 historical flags / independent all-enabled expected builder, and mcp.servers strictly in (previous_servers, staged_servers)) so any concurrent change seen on the first readback halts immediately with rollback_skipped_concurrent_change (rolled_back=False, 1 write) rather than deferring to a second readback, while keeping conditional rollback and pre-write re-verification for stable staged_servers; during reconcile, wrap unmodified ensure_governed_mcp_servers with fail-closed per-stage get/set guards and a guard_refusal latch tracking reconcile_set_attempted and reconcile_set_succeeded. On the very first bad or failed config get for either read target (mcp.servers or agents.list), illegal shape or untrusted state (GovernedMcpShapeError, gateway_mcp_servers_not_object, ambiguous_governed_mcp_prefix, non-dict mcp.servers, non-list agents.list, snapshot mismatch, transient unmanaged-extra, or agents.list/deny-all drift) latches and halts with rollback_skipped_concurrent_change (rolled_back=False, 0 rollback writes), and unavailable/failed/unparseable reads (gateway_mcp_raw_config_unavailable, agents_list_unreadable, RuntimeError, OSError, TimeoutExpired, unexpected path, non-zero exit, empty stdout, or invalid JSON) latch and halt with rollback_skipped_state_unknown (rolled_back=False, 0 rollback writes); once guard_refusal is latched, guarded_reconcile_runner immediately re-raises that exact first RecoveryRefusal at runner entry before any further raw_runner/get/set I/O or classification overwrite (and rejects unexpected non-get/non-set CLI commands with rollback_skipped_state_unknown), never authorizing rollback via a subsequent read even if a custom reconcile_fn catches, retries, or swallows the exception. Allow at most one reconcile set whose payload exactly equals expected from locked staged_servers source only (latching guard_refusal on violation). Attributable rollback runs only when guard_refusal is None and reconcile raises a provably attributable failure (e.g. reconcile set non-zero/timeout/IO error or internal error with no prior bad get), using (staged_servers,) before reconcile set attempt, (staged_servers, expected) only while reconcile set outcome is uncertain, and (expected,) after reconcile set succeeded. Stop writing without overwriting on concurrent change (rollback_skipped_concurrent_change) or unreadable/invalid post-write/pre-rollback state (post_write_state_unknown, post_stage_readback_unavailable, post_reconcile_readback_unavailable, rollback_skipped_state_unknown). Conditional rollback runs and reports rolled_back=True only after verified post-rollback readback of mcp.servers, agents.list, deny-all == 0, and complete release pair; rollback write/timeout/non-zero or post-rollback read failure reports rollback_failed (rolled_back=False). Staged or full entries left on disk may still return HTTP 200 on readback, and a second ensure_governed_mcp_servers call is write-capable if state/activation drifted or aborted at staged.",
+    "refusal_cases_verified": 35,
+    "post_write_fault_cases_verified": 62,
+    "refusal_labels": [
+      "provenance_unverified",
+      "code_digests_unverified",
+      "release_pair_unavailable",
+      "release_pair_mismatch",
+      "raw_config_unavailable",
+      "concurrent_config_change",
+      "governed_set_mismatch",
+      "worker_shape_mismatch",
+      "legacy_entry_mismatch",
+      "activation_policy_mismatch",
+      "deny_all_violation_present",
+      "recovery_write_failed",
+      "recovery_write_timeout",
+      "recovery_stage_readback_mismatch",
+      "post_stage_readback_unavailable",
+      "post_reconcile_readback_unavailable",
+      "post_write_state_unknown",
+      "post_recovery_reconcile_failed",
+      "post_recovery_invariant_violation",
+      "rollback_skipped_concurrent_change",
+      "rollback_skipped_state_unknown",
+      "rollback_failed"
+    ]
+  },
+  "validation": {
+    "ci_test_inventory_split_verification": {
+      "commands": [
+        ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_ci_test_inventory.py",
+        ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        ".venv-pantheon/bin/python3 -c \"from pathlib import Path; import scripts.ci_test_inventory as inv; parts = inv._collect_parts(Path('.'), 'scripts/test_dev_tw_market_refresh.py', 600); print('SWEEP_SPLITS:', inv.SWEEP_SPLITS, 'part_counts:', [len(p) for p in parts], 'total:', sum(len(p) for p in parts), 'unique:', len({n for p in parts for n in p}))\""
+      ],
+      "result": "38 passed in 16.30s (rerun on 74d384609a: 38 passed in 4.34s); test inventory ok; SWEEP_SPLITS: {'scripts/test_dev_tw_market_refresh.py': 3} part_counts: [99, 99, 99] total: 297 unique: 297",
+      "exit_code": 0
+    },
+    "baseline_real_openclaw": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "result": "2 passed in 192.00s (0 skipped) (prior baseline before adding recovery regressions)",
+      "exit_code": 0
+    },
+    "adjacent_mcp_and_adapter": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short integrations/openclaw/test_governed_mcp_registration.py services/openclaw-gateway-adapter/test_main.py -k \"governed_mcp or mcp_servers or readback\"",
+      "result": "61 passed, 144 deselected, 9 warnings in 38.82s",
+      "exit_code": 0
+    },
+    "compose_contract_sync_and_probes": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_persona_tool_mcp_runtime_compose_contract.py integrations/openclaw/test_persona_agent_sync.py acceptance/test_persona_tool_probes.py",
+      "result": "197 passed, 2 warnings in 12.97s (serial rerun; prior concurrent run hit wall-clock timing flake in out-of-scope test_registry_lock_read_only_existing_file_still_shared_across_processes: 0.472 < 0.5)",
+      "exit_code": 0
+    },
+    "full_real_openclaw_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "result": "101 passed, 232 warnings in 398.95s (0:06:38) (0 skipped)",
+      "exit_code": 0
+    },
+    "repo_hygiene_and_guards": {
+      "commands": [
+        "git diff --check origin/dev...HEAD",
+        "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge",
+        "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "git diff --name-only origin/dev...HEAD | python3 scripts/check_staged_generated_files.py",
+        "python3 scripts/check_test_wall_clock.py check"
+      ],
+      "result": "DIFF_CHECK_OK; TRAILERS_OK; production +0/-0, test +1743/-21, docs/evidence +191/-0; Runtime mirror guard exit 0; test wall-clock check: ok",
+      "exit_code": 0
+    }
+  },
+  "residual_findings": [
+    {
+      "test": "integrations/openclaw/test_persona_agent_sync.py::test_registry_lock_read_only_existing_file_still_shared_across_processes",
+      "detail": "Inline _LOCK_CHILD subprocess measures elapsed lock wait with time.monotonic() and asserts float(out.strip()) >= 0.5; failed once with 0.472 under concurrent local CPU load (not tracked in docs/operations/test-wall-clock-baseline/), then passed on serial rerun (197 passed in 12.97s). Left untouched as an out-of-scope shared test."
+    }
+  ],
+  "uncovered_and_limits": [
+    "No hosted dev read/write, grant change, pilot reopen, or deployment was executed by this task.",
+    "Byte deltas alone do not prove the content of hosted fields; live owner execution still requires pre-flight raw-shape, provenance, release-pair, and lease verification.",
+    "Automatic rollback is conditional on guard_refusal being None and locked pre-rollback proof of write-phase attributable state ((staged_servers,) before reconcile set attempt, (staged_servers, expected) while reconcile set outcome is uncertain, (expected,) after reconcile set succeeded) with complete valid unchanged release pair, agents.list, and all 7 historical activation flags; on stage set failure/timeout the very first post-failure readback performs the same full locked check against (previous_servers, staged_servers), and during reconcile any first-read shape error/untrusted state (rollback_skipped_concurrent_change) or unavailable/failed/unparseable get on mcp.servers or agents.list (rollback_skipped_state_unknown) latches and immediately re-raises that first RecoveryRefusal at guarded_reconcile_runner entry on any subsequent retry call before any raw_runner/get/set I/O or classification overwrite (with rolled_back=False and 0 rollback writes).",
+    "Failed or skipped rollback does not guarantee HTTP 503: valid staged or full entries left on disk return HTTP 200 on readback.",
+    "A second ensure_governed_mcp_servers call is write-capable and may write if state or activation drifted or recovery aborted in staged state.",
+    "Separate Governance grant schema digest mismatch and data_entitlement_denied on persona-2448c7053e33ea48da47 remain untouched.",
+    "PR #9490 (DEV-4) and parent task FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228 were not modified.",
+    "Does not prove natural model tool invocation or uptake."
+  ],
+  "runtime_budget": {
+    "new_services": 0,
+    "new_scripts": 0,
+    "new_schedules": 0,
+    "new_apis": 0,
+    "new_persistent_writers": 0,
+    "added_records": 0,
+    "added_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "Isolated disposable container started with --rm and removed on fixture teardown; no host mounts or persistent state."
+  },
+  "manifest_sync_required": false
+}

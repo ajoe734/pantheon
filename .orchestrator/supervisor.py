@@ -233,6 +233,7 @@ from rewrite.worker_recovery import (
     build_lost_lease_receipt,
     capture_worker_recovery_continuation,
     count_lost_worker_recovery_outcome,
+    prune_runtime_worker_recovery_receipts,
     task_has_active_worker_recovery,
     task_has_pending_worker_recovery,
     validate_lost_lease_receipt,
@@ -352,6 +353,9 @@ _RUNTIME_PHASE_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
 
 
 CYCLE_PHASE_METRICS_MAX = 64
+# Upper bound for one ai_status.py child.  A status command that cannot finish
+# (for example because it waits on a lock) must fail, never stall the caller.
+STATUS_COMMAND_TIMEOUT_SECONDS = 120.0
 CYCLE_BATCH_COUNT_MAX = 16
 RUNTIME_PHASE_LAUNCH_INTENT_STALE_DEFAULT_SECONDS = 30.0
 RUNTIME_PHASE_LAUNCH_INTENT_STALE_MAX_SECONDS = 300.0
@@ -362,6 +366,46 @@ AUTO_INTEGRATOR_UNBLOCK_INBOX = unblock_contract.REQUEST_INBOX
 AUTO_INTEGRATOR_UNBLOCK_RECEIPTS = unblock_contract.RECEIPT_ROOT
 AUTO_INTEGRATOR_UNBLOCK_ARCHIVE = ".orchestrator/auto-integrator-unblock-archive"
 AUTO_INTEGRATOR_UNBLOCK_DRAIN_MAX = 32
+
+
+def _run_status_command(
+    argv: list[str], *, cwd: str, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run one status command; report a timeout as an ordinary failure."""
+
+    try:
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=STATUS_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv,
+            124,
+            stdout="",
+            stderr=f"status command timed out after {STATUS_COMMAND_TIMEOUT_SECONDS:g}s",
+        )
+
+
+@contextmanager
+def deferred_dispatch_status_syncs(
+    collected: list[tuple[dict[str, Any], str | None, str | None]],
+):
+    """Collect dispatch status syncs for a caller that owns runtime admission.
+
+    The status child needs that lock too, so the caller must pass ``collected``
+    to ``sync_dispatched_task_status_batch`` only after releasing it.
+    """
+
+    token = _DEFERRED_DISPATCH_STATUS_SYNCS.set(collected)
+    try:
+        yield collected
+    finally:
+        _DEFERRED_DISPATCH_STATUS_SYNCS.reset(token)
 
 
 def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
@@ -2489,7 +2533,7 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                 env["AI_NAME"] = "Human/Ops"
                 env["PANTHEON_LOCAL_HUMAN_OPS"] = "1"
                 env["HUMAN_OPS_REASON"] = f"auto-integrator-behind-unblock:{path.stem}"
-                result = subprocess.run(
+                result = _run_status_command(
                     [
                         sys.executable,
                         str(script),
@@ -2498,8 +2542,6 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         reopen_message,
                     ],
                     cwd=str(status_root),
-                    capture_output=True,
-                    text=True,
                     env=env,
                 )
                 if result.returncode != 0:
@@ -2648,6 +2690,26 @@ def request_delivery_health_refresh(state: dict[str, Any]) -> bool:
     return True
 
 
+def _merge_delivery_health_targets(
+    targets: dict[str, dict[str, Any]],
+    demands: Iterable[Mapping[str, Any]],
+    limit: int,
+) -> None:
+    """Keep first-demand order, including capacity upgrades after the cap."""
+    for raw in demands:
+        if not isinstance(raw, Mapping) or raw.get("scope") != "endpoint":
+            continue
+        endpoint_id = normalize_agent_id(str(raw.get("id") or ""))
+        if not endpoint_id:
+            continue
+        if endpoint_id not in targets:
+            if len(targets) >= limit:
+                continue
+            targets[endpoint_id] = {"scope": "endpoint", "id": endpoint_id}
+        if raw.get("check_capacity"):
+            targets[endpoint_id]["check_capacity"] = True
+
+
 def probe_demanded_delivery_health(
     config: dict[str, Any],
     demands: Iterable[Mapping[str, Any]],
@@ -2657,26 +2719,20 @@ def probe_demanded_delivery_health(
 ) -> list[dict[str, Any]]:
     """Observe only exact endpoints requested by the pure evaluator.
 
-    This is deliberately post-delivery I/O.  A stale lane is fail-closed for
-    the current cycle, but a fresh healthy lane never waits for another
-    provider CLI subprocess before its queue intent is launched.  Account
+    A stale lane stays closed until a fresh observation is committed and
+    queue admission is re-evaluated. Healthy lanes launch first. Account
     capacity is evidenced through the endpoint that made the request; there
     is no separate account probe or old pause-recovery scheduler.
     """
 
     max_refresh = delivery_health_settings(config)["refresh_max_per_cycle"]
-    # Bound distinct endpoints, but merge later requests for an admitted one.
-    requests: dict[str, bool] = {}
-    for raw in demands:
-        if not isinstance(raw, Mapping) or raw.get("scope") != "endpoint":
-            continue
-        endpoint_id = normalize_agent_id(str(raw.get("id") or ""))
-        if endpoint_id and (endpoint_id in requests or len(requests) < max_refresh):
-            requests[endpoint_id] = requests.get(endpoint_id, False) or bool(raw.get("check_capacity"))
+    requests: dict[str, dict[str, Any]] = {}
+    _merge_delivery_health_targets(requests, demands, max_refresh)
 
     health = runtime_delivery_health(state) if state is not None else {}
     observations: list[dict[str, Any]] = []
-    for endpoint_id, check_capacity in requests.items():
+    for endpoint_id, target in requests.items():
+        check_capacity = bool(target.get("check_capacity"))
         provider_id = agent_provider_key(config, endpoint_id)
         account_id = provider_account_id(config, provider_id)
         if not provider_id or not account_id:
@@ -6561,6 +6617,7 @@ def plan_task_assignment_pair(
     preferred_reviewers: list[str] | None = None,
     allowed_reviewers: list[str] | None = None,
     excluded_reviewers: set[str] | None = None,
+    source_authors: set[str] | None = None,
     preserve_in_progress_incumbents: bool = False,
     require_owner_ready: bool = True,
     require_reviewer_ready: bool = True,
@@ -6577,6 +6634,8 @@ def plan_task_assignment_pair(
     reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
     explicit_human_reviewer = reviewer_is_explicit_human_gate(reviewer)
     task_status = str(task.get("status") or "").strip().lower()
+    if source_authors is None:
+        source_authors = _assignment_source_authors(config, task)
     allowed_reviewer_keys = (
         {
             canonical_agent_name(config, name).casefold()
@@ -6657,6 +6716,7 @@ def plan_task_assignment_pair(
                 or reviewer_key in seen_reviewers
                 or reviewer_key == owner_key
                 or reviewer_key in excluded_reviewer_keys
+                or not _source_reviewer_allowed(candidate_reviewer, source_authors)
                 or (
                     allowed_reviewer_keys is not None
                     and reviewer_key not in allowed_reviewer_keys
@@ -6694,9 +6754,17 @@ def status_command_subprocess_context(
     config: dict[str, Any],
     *,
     workspace_path: str | Path | None = None,
+    status_command_runtime: Mapping[str, Any] | None = None,
 ) -> tuple[Path, dict[str, str]]:
+    """Bind the status child to this runtime, or to a worker's issued one."""
+
     status_root = config_path(config, "status_file").parent
-    issued_env = status_command_runtime_env(config)
+    issued_env = status_command_runtime_env(
+        config,
+        {"status_command_runtime": status_command_runtime}
+        if status_command_runtime
+        else None,
+    )
     command_root = Path(str(issued_env["PANTHEON_COMMAND_ROOT"])).resolve()
     env = os.environ.copy()
     # A supervisor launched from an auto-worker shell must not accidentally
@@ -6829,11 +6897,9 @@ def sync_status_pipeline(config: dict[str, Any]) -> bool:
             },
         )
         return False
-    result = subprocess.run(
+    result = _run_status_command(
         [sys.executable, str(script), "recover"],
         cwd=str(config_path(config, "status_file").parent),
-        capture_output=True,
-        text=True,
         env=env,
     )
     if result.returncode == 0:
@@ -6951,7 +7017,7 @@ def sync_dispatched_task_status(
         task_id=mutation["task_id"],
         workspace_path=mutation["workspace_path"],
     )
-    result = subprocess.run(
+    result = _run_status_command(
         [
             sys.executable,
             str(script),
@@ -6960,8 +7026,6 @@ def sync_dispatched_task_status(
             mutation["message"],
         ],
         cwd=str(config_path(config, "status_file").parent),
-        capture_output=True,
-        text=True,
         env=env,
     )
     if result.returncode == 0:
@@ -7076,6 +7140,8 @@ def prepare_dispatched_task_status_mutation(
 def sync_dispatched_task_status_batch(
     config: dict[str, Any],
     deferred: list[tuple[dict[str, Any], str | None, str | None]],
+    *,
+    status_command_runtime: Mapping[str, Any] | None = None,
 ) -> bool:
     """Commit lease-bound dispatch mutations through one ai-status process.
 
@@ -7114,7 +7180,10 @@ def sync_dispatched_task_status_batch(
     if not mutations:
         return False
 
-    script, env = status_command_subprocess_context(config)
+    script, env = status_command_subprocess_context(
+        config,
+        status_command_runtime=status_command_runtime,
+    )
     if not script.exists():
         write_activity_log(
             config,
@@ -7149,7 +7218,7 @@ def sync_dispatched_task_status_batch(
         for env_name in DISPATCH_STATUS_WORKER_ENV_NAMES:
             env.pop(env_name, None)
         env["AI_NAME"] = "Human/Ops"
-        result = subprocess.run(
+        result = _run_status_command(
             [
                 sys.executable,
                 str(script),
@@ -7157,8 +7226,6 @@ def sync_dispatched_task_status_batch(
                 str(payload_path),
             ],
             cwd=str(config_path(config, "status_file").parent),
-            capture_output=True,
-            text=True,
             env=env,
         )
     finally:
@@ -8125,6 +8192,12 @@ def _recover_runtime_phase_reservation(
 
     reservation_token = str(reservation_snapshot.get("token") or "")
     adopted = False
+    if runtime_admission_locked and _DEFERRED_DISPATCH_STATUS_SYNCS.get() is None:
+        # Syncing inline would deadlock: the status child waits for the lock
+        # this process holds.  Refuse before the reservation is consumed.
+        raise RuntimeError(
+            "locked reservation recovery requires deferred_dispatch_status_syncs"
+        )
     lock = (
         nullcontext()
         if runtime_admission_locked
@@ -10890,8 +10963,9 @@ def _has_eligible_cross_family_reviewer_fallback(
         roots=[reviewer, owner, previous_reviewer, previous_owner],
         exclude={reviewer, owner, lost_agent},
     )
+    authors = _assignment_source_authors(config, task)
     for candidate in candidates:
-        if agent_family(candidate) == owner_family:
+        if agent_family(candidate) == owner_family or not _source_reviewer_allowed(candidate, authors):
             continue
         if agent_can_take_task(config, candidate, task, state=state):
             return True
@@ -10994,6 +11068,7 @@ def _persist_task_reassignment_locked(
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
     expected_rejection: Mapping[str, Any] | None = None,
+    landed_owner_replacement: bool = False,
 ) -> bool:
     status = load_status(config)
     if status.get("status_activity_outbox") not in (None, {}, []):
@@ -11039,9 +11114,23 @@ def _persist_task_reassignment_locked(
         # The typed lost-lease receipt uniquely owns assignment mutation while
         # its fence is pending or its reassignment awaits materialization.
         return False
+    if not _source_reviewer_allowed(new_reviewer, _assignment_source_authors(config, task)):
+        return False
+    guarded: Mapping[str, Any] = task
+    if landed_owner_replacement:
+        # The delivery has landed: only its owner moves. Reviewer, binding and
+        # approval audit stay, and identity-pinned acceptance still applies.
+        if (
+            new_reviewer != old_reviewer
+            or old_status != "review_approved"
+            or lifecycle_action is not None
+            or not isinstance(task.get("integration_receipt"), dict)
+        ):
+            return False
+        guarded = {**task, "status": "in_progress"}
     try:
         validate_reassignment_against_acceptance(
-            task,
+            guarded,
             new_owner=new_owner,
             new_reviewer=new_reviewer,
         )
@@ -11749,11 +11838,17 @@ def unavailable_assignment_fallback_refresh_targets(
     for task in status.get("tasks", []) or []:
         if not isinstance(task, dict):
             continue
-        if has_bound_pr_approval(task) or is_non_default_repository_finalization_pending(config, task):
+        if is_non_default_repository_finalization_pending(config, task):
             continue
         task_status = str(task.get("status") or "").strip().lower()
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
+        if has_bound_pr_approval(task):
+            successors = _landed_closeout_successor_candidates(config, task)
+            if successors and assignment_terminal_unavailability(config, state, owner):
+                for candidate in successors:
+                    demand_refresh(candidate)
+            continue
         role = ""
         unavailable_actor = ""
         mapping: dict[str, Any] | None = {}
@@ -12039,7 +12134,7 @@ def _source_owner_pair(
     for require_ready in ((False,) if ready_pairs_tried else (True, False)):
         pair = plan_task_assignment_pair(
             config, task, state=state, owner_candidates=[candidate_owner],
-            allowed_reviewers=allowed, excluded_reviewers=excluded_reviewers,
+            allowed_reviewers=allowed, source_authors=excluded_reviewers,
             require_reviewer_ready=require_ready,
         )
         if pair:
@@ -12049,8 +12144,9 @@ def _source_owner_pair(
 
 def _task_source_authors(
     config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
+    *, allow_unattributed_wip: bool = False,
 ) -> set[str] | None:
-    """Identify task authors at a bound head or on an unfinished owner branch."""
+    """Prove the full range for takeover, or collect exclusions on unfinished work."""
     task_id = task["id"]
     branch = worker_task_branch(config, task_id)
 
@@ -12088,36 +12184,59 @@ def _task_source_authors(
                 # Never infer authors from a newer branch after a rejection.
                 return None
         base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
-        history = git("log", "-z", "--format=%H %P%n%B", *heads, f"^{base}", "--")
         authors = set()
-        for record in history.split("\x00"):
-            if not record:
+        trailer_owners = set()
+        unfinished = allow_unattributed_wip and binding is None
+        for entry in _ai_status_module().task_source_history(source, heads, base):
+            if entry.is_automatic_base_merge(source, base):
                 continue
-            header, _, body = record.partition("\n")
-            commit, *parents = header.split()
-            trailers = _BRANCH_TRAILER_RE.findall(body)
-            if len(parents) > 1 and not trailers:
-                # Attributed resolutions count as source below. Only an
-                # automatic two-parent base refresh can omit trailers. Compare
-                # against Git's automatic merge, not a combined diff (which
-                # hides resolutions matching either parent's version).
-                if len(parents) != 2:
-                    return None
-                git("merge-base", "--is-ancestor", parents[1], base)
-                if git("show", "--remerge-diff", "--format=", "--no-ext-diff",
-                       "--no-textconv", "--ignore-submodules=none", commit, "--"):
-                    return None
+            authors.update(canonical_agent_name(config, name) for name in entry.agents(task_id))
+            if unfinished:
                 continue
-            agents = [value for key, value in trailers if key == "LLM-Agent"]
-            if [value for key, value in trailers if key == "Task-ID"] != [task_id] or len(agents) != 1:
+            agents = entry.values("LLM-Agent")
+            if entry.values("Task-ID") != [task_id] or len(agents) != 1:
                 return None
-            author = canonical_agent_name(config, agents[0])
+            author = canonical_agent_name(config, _ai_status_module().canonical_agent_name(agents[0]))
             if not agent_is_known(config, author):
                 return None
-            authors.add(author)
-        return authors if binding is None or task["owner"] in authors else None
+            trailer_owners.add(author)
+        return authors if binding is None or task["owner"] in trailer_owners else None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
+
+
+def _assignment_source_authors(config: dict[str, Any], task: dict[str, Any]) -> set[str] | None:
+    """Use frozen review evidence or the current unfinished branch.
+
+    Reopened work can advance beyond the rejection. Only the special
+    rejecting-reviewer takeover needs proof at the exact rejected head.
+    """
+    status = task.get("status")
+    if status not in {"review", "in_progress", "blocked"}:
+        return set()
+    try:
+        repo = validate_task_repository_scope(config, task)
+        root = worker_worktree_source_root(config, repository_id=repo)
+    except (ValueError, RuntimeError, OSError):
+        return set()
+    if status == "review":
+        binding = task.get("delivery_binding")
+        if not isinstance(binding, Mapping) or binding.get("kind") != "pull_request":
+            return set()
+        return {name for _, name, _ in _ai_status_module()._task_commit_agents(
+            task["id"], binding, repository_root=root)}
+    if not (root / ".git").exists():
+        return set()
+    return _task_source_authors(config, task, None, allow_unattributed_wip=True)
+
+
+def _source_reviewer_allowed(reviewer: str, authors: set[str] | None) -> bool:
+    if reviewer_is_explicit_human_gate(reviewer):
+        return True
+    if not authors:
+        return authors is not None
+    conflict = _ai_status_module().reviewer_conflicts_with_author
+    return bool(agent_family(reviewer)) and not any(conflict(reviewer, author) for author in authors)
 
 
 def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
@@ -12161,6 +12280,39 @@ def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]
     return not task_has_explicit_recovery_hold({**status, "handoffs": others}, task)
 
 
+def _landed_closeout_successor_candidates(
+    config: dict[str, Any], task: Mapping[str, Any],
+) -> list[str] | None:
+    """Owner fallbacks for a landed card whose owner alone blocks its closeout.
+
+    None unless the recorded owner shares the reviewer's model family, which
+    the closeout's independence check refuses; only another family qualifies.
+    """
+
+    settings = worker_reassignment_settings(config)
+    owner = canonical_agent_name(config, str(task.get("owner") or ""))
+    reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
+    family = agent_family(reviewer)
+    if (
+        not settings.get("enabled", True)
+        or str(task.get("status") or "") != "review_approved"
+        or family is None
+        or agent_family(owner) != family
+        or not rewrite_dev_closeout.awaits_unavailable_owner(task)
+    ):
+        return None
+    return [
+        name
+        for name in reassignment_candidate_order(
+            config,
+            settings.get("owner_fallbacks", {}) or {},
+            roots=[owner],
+            exclude={owner, reviewer},
+        )
+        if agent_family(name) not in (None, family)
+    ]
+
+
 # In-process only: a restart may probe a refused card once more.
 _APPROVED_CLOSEOUT_REFUSALS: dict[tuple[str, str], float] = {}
 APPROVED_CLOSEOUT_PROBE_SECONDS = 600
@@ -12178,6 +12330,10 @@ def reconcile_unavailable_approved_closeouts(
 
     A wait this pass wrote is also released once hosted proof is recorded,
     whether or not the owner has recovered: no other route takes such a card.
+
+    An owner of the reviewer's model family can never close the card here, so
+    it is replaced through the assignment transaction instead. Reviewer and
+    approval stay, and the new owner finalizes through ordinary dispatch.
     """
 
     if not (config.get("paths") or {}).get("status_file"):
@@ -12210,7 +12366,25 @@ def reconcile_unavailable_approved_closeouts(
             root = worker_worktree_source_root(
                 config, repository_id=validate_task_repository_scope(config, task)
             )
-            rewrite_dev_closeout.verify_unavailable_closeout(api, config, task, root, runtime=state)
+            successor = None
+            candidates = _landed_closeout_successor_candidates(config, task)
+            if candidates is not None:
+                pair = plan_task_assignment_pair(
+                    config,
+                    task,
+                    state=state,
+                    owner_candidates=candidates,
+                    preferred_reviewers=[str(task["reviewer"])],
+                    allowed_reviewers=[str(task["reviewer"])],
+                    require_reviewer_ready=False,
+                )
+                if pair is None:
+                    raise ValueError("no available owner outside the reviewer's model family")
+                successor = pair[0]
+            rewrite_dev_closeout.verify_unavailable_closeout(
+                api, config, task, root, runtime=state,
+                **({"successor": successor} if successor else {}),
+            )
             digest = api.task_mutation_cas_digest(task)
             with canonical_task_state_lock_file(
                 config_path(config, "status_file"), shared=False, nonblocking=False
@@ -12223,23 +12397,46 @@ def reconcile_unavailable_approved_closeouts(
                     or api.task_mutation_cas_digest(current) != digest
                 ):
                     continue
-                message = rewrite_dev_closeout.enter_acceptance(
-                    api, config, fresh, current, reason, runtime=state
-                )
-                timestamp = utc_now()
-                event = {
-                    "event_id": "unavailable-owner-closeout-"
-                    + hashlib.sha256(f"{task_id}\0{timestamp}".encode()).hexdigest(),
-                    "ts": timestamp,
-                    "agent": "Orchestrator",
-                    "type": "approved_closeout_owner_unavailable",
-                    "task_id": task_id,
-                    "message": message,
-                }
-                fresh["status_activity_outbox"] = _compose_status_activity_outbox(
-                    None, event
-                )
-                write_status(config, fresh, source="supervisor-unavailable-owner-closeout")
+                if successor:
+                    rewrite_dev_closeout.require_replaceable_owner(api, fresh, current)
+                    message = (
+                        f"Owner reassigned from {owner} to {successor} for closeout after "
+                        f"durable {reason}; {owner} shares the reviewer's model family."
+                    )
+                    if not _persist_task_reassignment_locked(
+                        config,
+                        task_id=task_id,
+                        new_owner=successor,
+                        new_reviewer=str(current["reviewer"]),
+                        message=f"{str(current.get('next') or '').strip()} {message}".strip(),
+                        handoff_from=str(current["reviewer"]),
+                        handoff_to=successor,
+                        resolve_open_handoffs=True,
+                        expected_owner=str(current["owner"]),
+                        expected_reviewer=str(current["reviewer"]),
+                        expected_status="review_approved",
+                        expected_generation=task_generation(current),
+                        landed_owner_replacement=True,
+                    ):
+                        raise ValueError("owner replacement refused")
+                else:
+                    message = rewrite_dev_closeout.enter_acceptance(
+                        api, config, fresh, current, reason, runtime=state
+                    )
+                    timestamp = utc_now()
+                    event = {
+                        "event_id": "unavailable-owner-closeout-"
+                        + hashlib.sha256(f"{task_id}\0{timestamp}".encode()).hexdigest(),
+                        "ts": timestamp,
+                        "agent": "Orchestrator",
+                        "type": "approved_closeout_owner_unavailable",
+                        "task_id": task_id,
+                        "message": message,
+                    }
+                    fresh["status_activity_outbox"] = _compose_status_activity_outbox(
+                        None, event
+                    )
+                    write_status(config, fresh, source="supervisor-unavailable-owner-closeout")
         except (ImportError, OSError, KeyError, TypeError, AttributeError, ValueError,
                 RuntimeError, SystemExit, subprocess.SubprocessError) as exc:
             _APPROVED_CLOSEOUT_REFUSALS[probe_key] = time.monotonic()
@@ -12451,6 +12648,7 @@ def reconcile_unavailable_assignments(
             # After a change of owner, a recovered quota must not make a
             # previous author the reviewer of their own commits.
             binding = task.get("delivery_binding")
+            authors = None
             if (
                 task_generation(task) > 1 and isinstance(binding, Mapping)
                 and binding.get("kind") == "pull_request"
@@ -12459,10 +12657,6 @@ def reconcile_unavailable_assignments(
                 authors = _task_source_authors(config, task, binding)
                 if not authors:
                     continue
-                candidates = [
-                    name for name in candidates if name not in authors
-                    and (len(authors) == 1 or agent_family(name) not in (None, agent_family(owner)))
-                ]
             pair = plan_task_assignment_pair(
                 config,
                 task,
@@ -12471,6 +12665,7 @@ def reconcile_unavailable_assignments(
                 preferred_reviewers=candidates,
                 allowed_reviewers=candidates,
                 excluded_reviewers={reviewer},
+                source_authors=authors,
                 require_owner_ready=False,
             )
         else:
@@ -14395,11 +14590,6 @@ def _worker_recovery_candidate_has_capacity(
     return bool(decision.eligible)
 
 
-_BRANCH_TRAILER_RE = re.compile(
-    r"^(LLM-Agent|Reviewer|Task-ID):[ \t]*(.+?)[ \t]*$", re.MULTILINE
-)
-
-
 def task_branch_incumbent_pair(
     config: dict[str, Any], task: Mapping[str, Any]
 ) -> tuple[str, str] | None:
@@ -14420,21 +14610,16 @@ def task_branch_incumbent_pair(
         base_ref = worker_repository_base_ref(config, repository_id)
         branch = worker_task_branch(config, task_id)
         for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
-            proc = subprocess.run(
-                [
-                    "git", "log", "--no-merges", "--format=%B%x00",
-                    f"{base_ref}..{ref}",
-                ],
-                cwd=source,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
+            try:
+                history = _ai_status_module().task_source_history(source, [ref], base_ref)
+            except subprocess.SubprocessError:
                 continue
-            for body in proc.stdout.split("\x00"):
-                trailers = {k: v for k, v in _BRANCH_TRAILER_RE.findall(body)}
+            for entry in history:
+                if len(entry.parents) > 1:
+                    continue
+                # Advisory role pinning uses the declared pair only. The
+                # planner still checks the full author set before reuse.
+                trailers = dict(entry.trailers)
                 if trailers.get("Task-ID", "").strip() != task_id:
                     continue
                 owner = canonical_agent_name(config, trailers.get("LLM-Agent", ""))
@@ -14458,7 +14643,11 @@ def worker_recovery_assignment_pair(
     settings = worker_reassignment_settings(config)
     owner = canonical_agent_name(config, str(task.get("owner") or ""))
     reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
-    if receipt.get("reason_kind") == "promotion_drained":
+    authors = _assignment_source_authors(config, task)
+    if authors is None and not reviewer_is_explicit_human_gate(reviewer):
+        return None
+    incumbent_allowed = _source_reviewer_allowed(reviewer, authors)
+    if receipt.get("reason_kind") == "promotion_drained" and incumbent_allowed:
         target = reviewer if receipt.get("recovery_role") == "reviewer" else owner
         if owner and reviewer and _worker_recovery_candidate_has_capacity(
             config, state, status, task, owner=owner, reviewer=reviewer, target_agent=target,
@@ -14517,6 +14706,7 @@ def worker_recovery_assignment_pair(
             config,
             task,
             state=state,
+            source_authors=authors,
             owner_candidates=[owner],
             preferred_reviewers=[reviewer],
             allowed_reviewers=[reviewer],
@@ -14544,6 +14734,7 @@ def worker_recovery_assignment_pair(
                 config,
                 task,
                 state=state,
+                source_authors=authors,
                 fixed_owner=owner,
                 preferred_reviewers=[candidate_reviewer],
                 allowed_reviewers=[candidate_reviewer],
@@ -14567,6 +14758,7 @@ def worker_recovery_assignment_pair(
                 config,
                 task,
                 state=state,
+                source_authors=authors,
                 fixed_owner=owner,
                 preferred_reviewers=[reviewer],
                 allowed_reviewers=[reviewer],
@@ -14574,6 +14766,7 @@ def worker_recovery_assignment_pair(
             )
             if (
                 pair is None
+                and incumbent_allowed
                 and not _has_eligible_cross_family_reviewer_fallback(
                     config,
                     state,
@@ -14614,6 +14807,7 @@ def worker_recovery_assignment_pair(
             config,
             task,
             state=state,
+            source_authors=authors,
             owner_candidates=[candidate_owner],
         )
         if pair and _worker_recovery_candidate_has_capacity(
@@ -14633,6 +14827,7 @@ def worker_recovery_assignment_pair(
             config,
             task,
             state=state,
+            source_authors=authors,
             owner_candidates=[owner],
             preferred_reviewers=[reviewer],
             allowed_reviewers=[reviewer],
@@ -18118,6 +18313,30 @@ def commit_delivery_health_observations(
     )
 
 
+def prune_runtime_recovery_receipts(
+    config: dict[str, Any],
+    runtime_snapshot: Mapping[str, Any],
+) -> bool:
+    """Bound runtime recovery receipts in a transaction of their own.
+
+    Like delivery health, this takes part in no worker or queue transition, so
+    a rejected maintenance transition must not discard it.  The snapshot check
+    keeps the usual cycle free of the extra transaction.
+    """
+
+    receipts = runtime_snapshot.get(WORKER_RECOVERY_RECEIPTS_KEY)
+    if not isinstance(receipts, Mapping) or len(receipts) <= MAX_WORKER_RECOVERY_RECEIPTS:
+        return False
+
+    def prune(state: dict[str, Any]) -> bool:
+        status = load_status(config)
+        if not isinstance(status.get("tasks"), list):
+            return False
+        return bool(prune_runtime_worker_recovery_receipts(state, status))
+
+    return bool(_run_reserved_runtime_phase(config, "worker_recovery_receipts", prune))
+
+
 def apply_post_dispatch_maintenance(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -18364,6 +18583,7 @@ def run_once(
             int(ready_dispatch_settings(config).get("max_dispatches_per_tick", 4) or 0),
         )
         queued_health_refresh_demand: list[dict[str, str]] = []
+        launched_count = 0
         # This cache is intentionally scoped to one supervisor cycle.  It
         # provides one exact remote base per repository without creating a
         # second persisted source of truth alongside worker leases.
@@ -18397,8 +18617,82 @@ def run_once(
                     )
                 )
                 process_changed = delivery_changed or process_changed
+                if delivery_outcome.get("launched", False):
+                    launched_count += 1
                 if not delivery_changed or not delivery_outcome.get("launched", False):
                     break
+            # Spend one cycle budget in queue-first order. Merge the plan
+            # before probing so it can upgrade an immediate capacity check.
+            refresh_limit = delivery_health_settings(config)["refresh_max_per_cycle"]
+            health_targets: dict[str, dict[str, Any]] = {}
+            _merge_delivery_health_targets(health_targets, queued_health_refresh_demand, refresh_limit)
+            immediate_count = len(health_targets)
+            _merge_delivery_health_targets(
+                health_targets, dispatch_plan.get("health_refresh_targets", []), refresh_limit
+            )
+            ordered_targets = list(health_targets.values())
+            # When queued work hit expired delivery_health evidence, refresh
+            # and retry launch immediately before slow maintenance so a long
+            # maintenance pass cannot starve healthy lanes past the TTL.
+            if immediate_count:
+                immediate_health_snapshot = _safe_phase(
+                    "load_immediate_health_runtime_snapshot",
+                    load_runtime_state_snapshot,
+                    config,
+                    quiet=quiet,
+                )
+                if not isinstance(immediate_health_snapshot, dict):
+                    immediate_health_snapshot = {}
+                immediate_health_observations = probe_demanded_delivery_health(
+                    config,
+                    ordered_targets[:immediate_count],
+                    quiet=quiet,
+                    state=immediate_health_snapshot,
+                )
+                immediate_health_changed = bool(
+                    _safe_phase(
+                        "apply_immediate_delivery_health_observations",
+                        commit_delivery_health_observations,
+                        config,
+                        immediate_health_observations,
+                    )
+                )
+                changed = immediate_health_changed or changed
+                if (
+                    immediate_health_observations
+                    and launched_count < max_delivery_launches
+                ):
+                    for _retry_index in range(max_delivery_launches - launched_count):
+                        delivery_outcome = {}
+                        delivery_changed = bool(
+                            _safe_phase(
+                                "process_queue_after_health_refresh_reserved",
+                                _run_reserved_runtime_phase,
+                                config,
+                                "process_queue",
+                                lambda state: (
+                                    False
+                                    if watchdog_safe_mode_active(state)
+                                    else process_queue(
+                                        config,
+                                        state,
+                                        delivery_outcome=delivery_outcome,
+                                        health_refresh_demand=[],
+                                        worker_base_snapshots=worker_base_snapshots,
+                                    )
+                                ),
+                                quiet=quiet,
+                                critical=True,
+                            )
+                        )
+                        process_changed = delivery_changed or process_changed
+                        if delivery_outcome.get("launched", False):
+                            launched_count += 1
+                        if (
+                            not delivery_changed
+                            or not delivery_outcome.get("launched", False)
+                        ):
+                            break
         finally:
             _DEFERRED_RECOVERY_PROJECTION_SYNC.reset(recovery_sync_token)
             if delivery_recovery_sync.get("pending"):
@@ -18420,6 +18714,15 @@ def run_once(
         )
         if not isinstance(maintenance_runtime_snapshot, dict):
             maintenance_runtime_snapshot = {}
+        changed = bool(
+            _safe_phase(
+                "prune_runtime_recovery_receipts",
+                prune_runtime_recovery_receipts,
+                config,
+                maintenance_runtime_snapshot,
+                quiet=quiet,
+            )
+        ) or changed
         bridge_runtime_scratch: dict[str, Any] = {}
         bridge_drain_changed = bool(
             _safe_phase(
@@ -18447,12 +18750,6 @@ def run_once(
             THIS_DIR.parent,
             quiet=quiet,
         )
-        delivery_health_observations = probe_demanded_delivery_health(
-            config,
-            [*queued_health_refresh_demand, *dispatch_plan.get("health_refresh_targets", [])],
-            quiet=quiet,
-            state=maintenance_runtime_snapshot,
-        )
         task_state_projection_snapshot = _safe_phase(
             "prefetch_task_state_projection",
             prefetch_task_state_projection,
@@ -18460,27 +18757,6 @@ def run_once(
             maintenance_runtime_snapshot,
             quiet=quiet,
         )
-        # Delivery health is read-only evidence about a provider endpoint: it
-        # takes part in no worker or queue transition, so it must not be
-        # discarded by one.  Committing it in the maintenance phase meant every
-        # rejected transition there -- a queue record the guard could not prove,
-        # a worker whose exact completion event had not landed yet -- also threw
-        # away that cycle's probe results.  Evidence expires after
-        # delivery_health.evidence_ttl_seconds, so a sustained discard rate
-        # expires every lane and the dispatcher then refuses every lane for
-        # HEALTH_REFRESH_REQUIRED, with no worker left to change the state that
-        # would end it.  Commit the observations in their own short transaction
-        # first; the topology reconcile below still runs afterwards and still
-        # sees them, because that phase reloads runtime state.
-        health_changed = bool(
-            _safe_phase(
-                "apply_delivery_health_observations",
-                commit_delivery_health_observations,
-                config,
-                delivery_health_observations,
-            )
-        )
-        changed = health_changed or changed
         maintenance_changed = bool(
             _safe_phase(
                 "apply_post_dispatch_maintenance",
@@ -18490,7 +18766,8 @@ def run_once(
                 lambda state: apply_post_dispatch_maintenance(
                     config,
                     state,
-                    # Already committed above in its own transaction.
+                    # Delivery health is committed in its own short transaction
+                    # outside maintenance so rejected transitions cannot drop it.
                     delivery_health_observations=(),
                     task_state_projection_snapshot=task_state_projection_snapshot,
                     assistant_dev_bridge_snapshot=bridge_snapshot,
@@ -18500,6 +18777,34 @@ def run_once(
             )
         )
         changed = maintenance_changed or changed
+        # Probe any remaining plan-driven targets after slow maintenance so
+        # their evidence TTL starts fresh for the next cycle rather than
+        # expiring during projection prefetch or maintenance.
+        remaining_health_targets = ordered_targets[immediate_count:]
+        if remaining_health_targets:
+            post_maintenance_health_snapshot = _safe_phase(
+                "load_post_maintenance_health_runtime_snapshot",
+                load_runtime_state_snapshot,
+                config,
+                quiet=quiet,
+            )
+            if not isinstance(post_maintenance_health_snapshot, dict):
+                post_maintenance_health_snapshot = {}
+            delivery_health_observations = probe_demanded_delivery_health(
+                config,
+                remaining_health_targets,
+                quiet=quiet,
+                state=post_maintenance_health_snapshot,
+            )
+            health_changed = bool(
+                _safe_phase(
+                    "apply_delivery_health_observations",
+                    commit_delivery_health_observations,
+                    config,
+                    delivery_health_observations,
+                )
+            )
+            changed = health_changed or changed
         prune_changed = bool(
             _safe_phase(
                 "prune_worktrees_reserved",

@@ -1,0 +1,58 @@
+{
+  "task_id": "SOURCE-CHIP-SESSION-TEST-HOLIDAY-CLOCK-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_sha": "526103265ea3a305b6b2620447c28bbd1a0f6a40",
+  "change": "Test-only. Both expected sessions now call resolve_chip_row_session with is_session_day=governed_chip_session_day. No assertion removed, weakened or skipped; no product file changed.",
+  "changed_files": [
+    "services/source_ingestion/tests/test_tw_official_chip_full_market.py",
+    "services/source_ingestion/tests/test_taiwan_official_connectors.py"
+  ],
+  "environment": "Python 3.12.3 temporary venv: requirements.txt, services/source_ingestion/requirements.txt, pytest 9.2.0, time-machine (clock override only, not committed)",
+  "commands": {
+    "A": "services/source_ingestion/tests/test_tw_official_chip_full_market.py::test_run_date_is_not_used_as_row_session_for_full_market_profiles",
+    "B": "services/source_ingestion/tests/test_taiwan_official_connectors.py::test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values",
+    "files": "services/source_ingestion/tests/test_tw_official_chip_full_market.py services/source_ingestion/tests/test_taiwan_official_connectors.py",
+    "clock_plugin": "$TMPDIR/clock/fixed_clock.py: pytest_configure starts time_machine.travel(datetime.fromisoformat(os.environ['FIXED_NOW']), tick=True); it also prints the clock for each test"
+  },
+  "before_fix": {
+    "command": "python -m pytest -q -p no:cacheprovider <files>",
+    "run_at_utc": "2026-12-26T00:05:08Z",
+    "exit_code": 1,
+    "result": "2 failed (A and B), 108 passed, 1 skipped"
+  },
+  "clock_results": [
+    {
+      "case": "real clock, holiday window open (Saturday after the 2026-12-25 closure)",
+      "clock": "2026-12-26T00:06:36Z",
+      "command": "python -m pytest -v -p no:cacheprovider <A> <B>",
+      "exit_code": 0,
+      "result": "2 passed"
+    },
+    {
+      "case": "normal trading day (Wednesday)",
+      "clock": "2026-12-16T12:00:00+08:00",
+      "command": "FIXED_NOW=2026-12-16T12:00:00+08:00 PYTHONPATH=$TMPDIR/clock python -m pytest -v -s -p fixed_clock -p no:cacheprovider <A> <B>",
+      "exit_code": 0,
+      "result": "2 passed"
+    },
+    {
+      "case": "weekend (Saturday)",
+      "clock": "2026-12-19T12:00:00+08:00",
+      "command": "FIXED_NOW=2026-12-19T12:00:00+08:00 PYTHONPATH=$TMPDIR/clock python -m pytest -v -s -p fixed_clock -p no:cacheprovider <A> <B>",
+      "exit_code": 0,
+      "result": "2 passed"
+    }
+  ],
+  "full_files_after_fix": {
+    "command": "python -m pytest -q -p no:cacheprovider <files>",
+    "clock": "real, 2026-12-26",
+    "exit_code": 0,
+    "result": "110 passed, 1 skipped"
+  },
+  "hosted_access": "none",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "services/source_ingestion/connectors/taiwan_official.py defines a local _is_session_day in _stamp_full_market_sessions that repeats the logic of chip_publication_schedule.governed_chip_session_day. Both agree today; a later change to one would not reach the other. Not changed (product file, out of scope)."
+  ]
+}

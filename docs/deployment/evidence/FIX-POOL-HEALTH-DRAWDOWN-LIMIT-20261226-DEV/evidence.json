@@ -1,0 +1,57 @@
+{
+  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV",
+  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+  "root_cause_class": "RC2",
+  "base": "683b8e61733abd977bc06fa86efe31bb0d5cbf5c",
+  "context": {
+    "parent_pr": 9365,
+    "reviewed_candidate": "1c7e59c1879eb6f78a734748439aa5f5ef8b44af",
+    "parent_run": 51912494104,
+    "observations": "Parent evidence reports pool_health_unknown with drawdown_or_drawdown_limit_missing for 23, 23 and 27 rows. The review found lost same-day pre-close facts and unproved retired bindings on upgrade. This task exercises the event source in isolation.",
+    "event_contract": "RuntimeTelemetryEmitter.build_event and bind_event_tenant stamp the paper envelope. PaperRuntime includes metadata.risk_policy_facts on runtime state changes and both performance legs. The reader includes legacy snapshots with missing facts and every policy-bearing event, including heartbeats. Liveness alone supplies no policy evidence."
+  },
+  "interface": {
+    "entrypoint": "_, binding_events = build_postgres_event_reader(dsn)",
+    "call": "binding_events.pool_risk_ladder_events(binding_ids, tenant_id, *, runtime_id, capital_pool_id, expected_event_bindings=None)",
+    "scope": "Supply the verified current and retired runtime binding IDs for one tenant, runtime and capital pool. The reader checks every envelope against this scope and rejects conflicting aliases. The caller owns catalog lineage and cutover verification.",
+    "source_proof": "expected_event_bindings maps every expected snapshot or policy-bearing event ID to its runtime binding ID, independently of the retained query. The exact mapping and full binding set must match. An empty or truncated page, duplicate ID, conflicting payload, timeout or limit cannot return complete.",
+    "retained_only": "Without independent coverage, a successful read returns complete=false, reason=ladder_coverage_unverified and retained_events. Use positive evidence only. Never infer absence from retained rows, construct the expected inventory from them, or carry an old threshold into a new binding.",
+    "verified": "complete=true returns events with original JSON facts and missing values intact, ordered by PostgreSQL created_at, ingested_seq and event_id. This proves source coverage against the supplied inventory only. The projection must still evaluate policy validity and dates.",
+    "bounds": "Shared asyncpg pool, 1 to 4 connections. One read-only repeatable-read cursor per call. Up to 64 bindings, 100 rows per fetch, 5000 events plus an overflow sentinel and 32 MiB of JSON text. Five seconds per database operation and 30 seconds overall with 0.5 seconds of caller grace."
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py",
+      "result": "14 passed, exit 0. PostgreSQL 16 disposable cluster and offline fault injection."
+    },
+    {
+      "command": "timeout 220 python -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_facts_without_recompute.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_runtime_summary_projection.py services/telemetry/test_main_routes.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
+      "result": "416 passed, 188 subtests passed, 3 dependency deprecation warnings, exit 0."
+    },
+    {
+      "scenario": "Isolated replay using HOSTED_ACCOUNTS[:3] and the last three RecordedBookReplay bindings",
+      "result": "Idle and valuation paths each return 23/23/27 rows through 2026-12-24. Switches on Dec 2 and Dec 9 for rt-3b65a843 or Dec 14 for the others. Legacy missing facts remain missing, then six v2.0 observations without limits and fourteen v3.0 observations with limits starting Dec 7. Removing a retired binding fails."
+    },
+    {
+      "scenario": "Same-day read before replacement on Dec 8",
+      "result": "04Z and 06Z reads with the same id/version/digest of the policy survive either insertion order. Removing the earlier event fails coverage. A paired drawdown snapshot and an unavailable policy read keep their distinct event IDs."
+    },
+    {
+      "scenario": "Local EXPLAIN (ANALYZE, BUFFERS) in a second disposable PostgreSQL 16 cluster with 240000 unrelated pnl_snapshot rows and 27 target rows, binding expression btree and payload GIN",
+      "result": "Exact 27-event replay, both indexes used, no sequential scan. Execution time 4.216 ms for this isolated sample, exit 0."
+    }
+  ],
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_tables": 0,
+    "additional_persistent_bytes_per_day": 0,
+    "trigger": "Explicit read only. No startup call in this change."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "heartbeat_retention.py can prune state snapshots after three days and non-permanent events after fourteen days. No independent full pre-retention event inventory was identified in the existing runtime summary. The parent must establish coverage independently or keep the upgrade unverified, including when a same-day earlier read may have been pruned.",
+    "The parent still owns preserving the stored policy before replacement, startup wiring in services/telemetry/main.py near RuntimeSummaryProjectionStore construction, services/telemetry/test_main_routes.py, frozen-base upgrade replay, daily verdicts and hosted acceptance."
+  ],
+  "handoff": "Record this PR's merge SHA in the governed closeout for the parent. Recheck eligibility for the parent integration and exclude contributors from its independent review. No candidate method invoked and no original PR or policy changed."
+}

@@ -142,19 +142,23 @@ def retrieve_institutional(
     limit: int = 10,
     diagnostics: Optional[dict] = None,
     review_required: bool = False,
+    read_only: bool = False,
 ) -> List[RetrievalHit]:
     if limit <= 0:
         return []
     diagnostics = diagnostics if diagnostics is not None else {}
-    store.archive_expired()
+    if not read_only:
+        store.archive_expired()
     groups = hs.tag_groups(subject_anchors=subject_anchors,
                            type_tag=f"type:{knowledge_type}" if knowledge_type else None)
     candidates = _candidates(client, hs.facts_bank(tenant_id), query=query, groups=groups,
                              limit=limit, diagnostics=diagnostics)
     if candidates is None:
+        active_count = len(store.list(active_only=True, read_only=read_only))
         candidates = [SimpleNamespace(id=h.entry.entry_id, score=(h.relevance_score - usefulness_score(h.entry)) / 100)
                       for h in store.retrieve(query=query, knowledge_type=knowledge_type, scope=scope,
-                                              scope_filter=scope_filter, tags=tags, limit=len(store.list()))]
+                                              scope_filter=scope_filter, tags=tags, limit=active_count,
+                                              read_only=read_only)]
     anchors = {hs.parse_subject_anchor(a) for a in subject_anchors} - {None}
     wanted_tags = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
     hits: List[RetrievalHit] = []
@@ -196,11 +200,13 @@ def retrieve_persona(
     limit: int = 10,
     diagnostics: Optional[dict] = None,
     review_required: bool = False,
+    read_only: bool = False,
 ) -> List[PersonaRetrievalHit]:
     if limit <= 0 or not persona_id:
         return []
     diagnostics = diagnostics if diagnostics is not None else {}
-    store.archive_expired()
+    if not read_only:
+        store.archive_expired()
     committee = relevance_scope == "persona_and_committee"
     groups = hs.tag_groups(subject_anchors=subject_anchors,
                            scope_tags=["scope:committee"] if committee else (),
@@ -208,9 +214,11 @@ def retrieve_persona(
     candidates = _candidates(client, hs.persona_bank(tenant_id, persona_id), query=query, groups=groups,
                              limit=limit, diagnostics=diagnostics)
     if candidates is None:
+        active_count = len(store.list(active_only=True, read_only=read_only))
         candidates = [SimpleNamespace(id=h.entry.memory_id, score=(h.relevance_score - usefulness_score(h.entry)) / 100)
                       for h in store.retrieve(persona_id=persona_id, query=query, memory_type=memory_type,
-                                              relevance_scope=relevance_scope, tags=tags, limit=len(store.list()))]
+                                              relevance_scope=relevance_scope, tags=tags, limit=active_count,
+                                              read_only=read_only)]
     anchors = {hs.parse_subject_anchor(a) for a in subject_anchors} - {None}
     wanted_tags = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
     hits: List[PersonaRetrievalHit] = []

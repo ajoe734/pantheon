@@ -111,10 +111,20 @@ class ByteLimitTests(unittest.TestCase):
     def test_listing_and_6a_dataset_over_limit_fail(self) -> None:
         listing = cmb.check_listing(self.rows["listing_allowlist"]["cells"], {"day_bytes": 4_000_001})
         self.assertEqual([r["status"] for r in listing], ["fail", "pass"])
-        flow = cmb.check_dataset("tw_institutional_flow")(self.rows["tw_institutional_flow"]["cells"],
-                                                         {"day_bytes": 400_001})
-        self.assertEqual(flow[0]["status"], "fail")
-        self.assertIn("exceeds", flow[0]["reason"])
+
+    def test_6a_day_limit_boundary_follows_the_design_row(self) -> None:
+        for name in ("tw_institutional_flow", "tw_margin_short_balance"):
+            current = self.rows[name]["cells"]
+            day = cmb.limit(current, 4, r"<=\s*" + cmb._QTY, name)
+            raised = list(current)
+            raised[4] = f"<= {day * 3 / 1_000_000} MB"
+            for label, cells, bound in (("current", current, day), ("raised", raised, day * 3)):
+                with self.subTest(dataset=name, limit=label):
+                    ok = cmb.check_dataset(name)(cells, {"day_bytes": bound})
+                    self.assertEqual(ok[0]["status"], "pass", ok)
+                    over = cmb.check_dataset(name)(cells, {"day_bytes": bound + 1})
+                    self.assertEqual(over[0]["status"], "fail", over)
+                    self.assertIn("exceeds", over[0]["reason"])
 
     def test_oversized_generated_dataset_fails_through_evaluate(self) -> None:
         big = lambda: [[f"{i}", os.urandom(200).hex(), str(hash((i, "n")))] for i in range(6_000)]  # noqa: E731

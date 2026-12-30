@@ -44,6 +44,108 @@ def audit_raw(extra_files=()):
     return "\n".join(out)
 
 
+class StorageAttribution(unittest.TestCase):
+    def probe(self, script, root):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-", str(root)], cwd=mhs.REPO_ROOT,
+            input=script, capture_output=True, text=True, timeout=30, check=True,
+        )
+        self.assertNotIn("private-text", proc.stdout)
+        return json.loads(proc.stdout)
+
+    def test_queue_floor_includes_protected_expired_and_packed_bytes_without_sidecars(self):
+        from services.source_ingestion.distillation_worker import DistillationJobQueue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            path = root / "distill_job_queue.jsonl"
+            queue = DistillationJobQueue(path)
+            with queue._connect() as conn:
+                for i, (status, processed_at, pruned_at) in enumerate([
+                    ("skipped", 4e9, None), ("done", 4e9, None), ("failed", 1, None),
+                    ("leased", None, None), ("done", 1, 2), ("retry_wait", None, None),
+                ]):
+                    conn.execute("INSERT INTO distillation_source_versions VALUES (?, 'd','v',?,1)",
+                                 (str(i), '{"_pruned":true}' if pruned_at else '{"x":"private-text"}'))
+                    conn.execute(
+                        """INSERT INTO distillation_outbox
+                           (job_id,event_id,source_id,source_digest,event_version,idempotency_key,
+                            status,enqueued_at,processed_at,available_at,max_attempts,updated_at,
+                            pruned_at,source_type,skip_reason)
+                           VALUES (?,?,?,'d','v',?,?,1,?,1,3,1,?,'market','source_type=market')""",
+                        (i, i, i, i, status, processed_at, pruned_at),
+                    )
+                for i, resolved in enumerate((None, 1, 4e9)):
+                    conn.execute(
+                        """INSERT INTO distillation_dead_letters
+                           (job_id,event_id,source_id,source_digest,payload_json,attempts,reason,created_at,resolved_at)
+                           VALUES (?,'e','s','d','{}',1,'r',1,?)""", (i, resolved),
+                    )
+            before = path.read_bytes()
+            result = self.probe(mhs.QUEUE_PROBE, path)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(root.iterdir()), [path])
+            self.assertEqual(result["file_bytes"], len(before))
+            self.assertEqual(result["pruned_rows"], 1)
+            self.assertEqual(result["source_payload_bytes"], {
+                "protected": 40, "pruned": 16, "unknown": 0, "expired_unpruned": 20,
+                "unexpired_market_skip": 20, "unexpired_other": 20,
+            })
+            for kind in ("unresolved", "resolved_expired", "resolved_unexpired"):
+                self.assertEqual(result["dead_letters"][kind], {"count": 1, "bytes": 2})
+            if result["allocation"] is not None:
+                self.assertGreater(result["allocation"]["indexes"]["bytes"], 0)
+            with queue._connect() as conn:
+                conn.execute("UPDATE distillation_compaction SET batches=2")
+                self.assertEqual(self.probe(mhs.QUEUE_PROBE, path), {"status": "journal_present"})
+
+    def test_stale_paper_metadata_only_no_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            pending = '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":["private-text"]}'
+            cases = [
+                (pending, pending.replace("private", "another"), "protected_differing_pending"),
+                (pending, None, "protected_pending_absent_target"),
+                (pending, pending, "candidate_identical"),
+                (pending.replace('"private-text"', ''), pending, "candidate_empty_pending"),
+                (pending.replace("v1", "v9"), None, "protected_unverifiable_outbox"),
+                (pending.replace('["private-text"]', '{}'), None, "protected_unverifiable_outbox"),
+                (pending.replace('{', '{"pending": [],'), None, "protected_unverifiable_outbox"),
+                ("{", None, "candidate_corrupt"),
+            ]
+            for i, (body, real, _) in enumerate(cases):
+                name = f"rb-{i}-0123456789ab.json.lifecycle-outbox.json"
+                if real:
+                    (root / name).write_text(real)
+                temp = root / (name + ".abcdef123456.tmp")
+                temp.write_text(body)
+                os.utime(temp, (1, 1))
+            (root / "recent.tmp").write_text(pending)
+            (root / "symlink.tmp").symlink_to(temp)
+            def snapshot():
+                return {p.name: (p.lstat().st_mtime_ns, p.read_bytes()) for p in root.iterdir()}
+            before = snapshot()
+            result = self.probe(mhs.PAPER_PROBE, root)
+            self.assertEqual(before, snapshot())
+            self.assertFalse(result["binding_state_checked"])
+            self.assertCountEqual([f["classification"] for f in result["files"]], [c[2] for c in cases])
+
+    def test_attribution_never_suppresses_red_or_implies_zero_on_failure(self):
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text())
+        raw = audit_raw([("worker", 529 * MB, OLD, "/data/source-ingest/distill_job_queue.jsonl")])
+        original = mhs.build_report(raw, manifest)
+        self.assertEqual(original["storage_attribution"]["distill_queue"]["status"], "not_collected")
+        report = mhs.build_report(raw + '\n@@distill_queue\n{"status":"changed_during_read"}'
+                                  '\n@@paper_temps\n{"status":"ok","files":[{"classification":'
+                                  '"protected_differing_pending"}]}\n@@end', manifest)
+        self.assertEqual(report["findings"], original["findings"])
+        self.assertEqual(report["red_count"], original["red_count"])
+        self.assertEqual(report["storage_attribution"]["paper_temps"]["files"][0]["classification"],
+                         "protected_differing_pending")
+        self.assertEqual(report["storage_attribution"]["distill_queue"]["status"], "changed_during_read")
+        self.assertEqual(mhs._probe_result(["{"]), {"status": "invalid_result"})
+
+
 class AuditReplay(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1763,6 +1865,197 @@ class OpenClawSessions(unittest.TestCase):
         legacy = mhs.build_report("@@time\n%d\n@@end" % NOW, {"entries": []})
         self.assertEqual(legacy["openclaw_sessions"]["unavailable_reason"], "not_collected")
         self.assertEqual(legacy["findings"], [])
+
+
+class SweepLocalTempDriftSafeguards(unittest.TestCase):
+    def test_all_four_drift_slots_enforce_content_and_existing_gates(self):
+        import fcntl
+        import time
+
+        now_ns = time.time_ns()
+        hour_ns = 3600 * 10**9
+        real_bytes = b'{"e0":{"evaluation_id":"e0"},"e5":{"evaluation_id":"e5"}}\n'
+        diff_single = b'{"e0":{"evaluation_id":"e0"},"e3":{"evaluation_id":"e3"}}\n'
+        diff_concat = b'{"e0":{"evaluation_id":"e0"}}\n{"e4":{"evaluation_id":"e4"}}\n'
+        lone_surrogate = b'{"e0":{"v":"\\ud800"}}'
+        deep_nested = ('{"e0":' + ("[" * 260) + ("]" * 260) + "}").encode("utf-8")
+        corrupt = b'{"e0":{"evaluation_id":"e0"'
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for store_name in sorted(mhs._RECONCILIATION_DRIFT_STORES):
+                slots = (
+                    f"{store_name}.tmp",
+                    f".{store_name}.tmp",
+                    f"{store_name}.fallback.tmp",
+                    f"{store_name}.fallbk02.tmp",
+                )
+                for idx, name in enumerate(slots):
+                    drift_dir = root / store_name.replace(".", "_") / f"case_{idx}" / "reconciliation-drift"
+                    drift_dir.mkdir(parents=True)
+                    target = drift_dir / store_name
+                    lock_path = drift_dir / f".{store_name}.lock"
+                    temp = drift_dir / name
+                    target.write_bytes(real_bytes)
+                    lock_path.touch()
+
+                    def age(temp_h: int, real_h: int = 1) -> None:
+                        os.utime(target, ns=(now_ns - real_h * hour_ns, now_ns - real_h * hour_ns))
+                        os.utime(temp, ns=(now_ns - temp_h * hour_ns, now_ns - temp_h * hour_ns))
+
+                    for protected in (diff_single, diff_concat, lone_surrogate, deep_nested):
+                        temp.write_bytes(protected)
+                        age(48)
+                        self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
+                        self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "possible_recovery")
+                        self.assertEqual(temp.read_bytes(), protected)
+
+                    temp.write_bytes(corrupt)
+                    age(1, real_h=0)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "recent")
+                    age(48, real_h=72)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
+                    age(48, real_h=1)
+                    with lock_path.open("r+b") as lock_fh:
+                        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "busy_or_unavailable")
+                    self.assertEqual(mhs.main(["sweep-local", str(target), name]), 0)
+                    self.assertTrue(temp.exists())
+                    self.assertEqual(mhs.main(["sweep-local", str(target), name, "--apply"]), 0)
+                    self.assertFalse(temp.exists())
+
+                    temp.write_bytes(real_bytes)
+                    age(48, real_h=1)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "eligible")
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "removed")
+                    self.assertFalse(temp.exists())
+
+                    temp.symlink_to(target)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "unsafe_identity")
+                    self.assertTrue(temp.is_symlink())
+
+            # Non-store dotless fallback and arbitrary dotless 8-char suffix remain rejected.
+            neg_dir = root / "negative" / "reconciliation-drift"
+            neg_dir.mkdir(parents=True)
+            for target_name, bad_sibling in (
+                ("consumer-worker-state.json", "consumer-worker-state.json.fallback.tmp"),
+                ("drift_evaluations.json", "drift_evaluations.json.ab12_c34.tmp"),
+            ):
+                neg_target = neg_dir / target_name
+                neg_target.write_bytes(real_bytes)
+                (neg_dir / f".{target_name}.lock").touch()
+                neg_temp = neg_dir / bad_sibling
+                neg_temp.write_bytes(corrupt)
+                os.utime(neg_target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+                os.utime(neg_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                self.assertEqual(mhs.sweep_local_temp(neg_target, bad_sibling, apply=False), "unknown_sibling")
+                self.assertEqual(mhs.sweep_local_temp(neg_target, bad_sibling, apply=True), "unknown_sibling")
+                self.assertEqual(neg_temp.read_bytes(), corrupt)
+
+    def test_drift_short_reads_and_premature_eof_preserve_temp(self):
+        import time
+        from unittest.mock import patch
+
+        now_ns = time.time_ns()
+        hour_ns = 3600 * 10**9
+        real_read = os.read
+
+        def _id(path: Path) -> tuple[int, int]:
+            st = path.lstat()
+            return (st.st_dev, st.st_ino)
+
+        def _make_hook(mode_by_id: dict[tuple[int, int], str]):
+            counts: dict[tuple[int, int], int] = {}
+
+            def _hook(fd: int, n: int) -> bytes:
+                try:
+                    st = os.fstat(fd)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = None
+                mode = mode_by_id.get(key) if key is not None else None
+                if mode is None:
+                    return real_read(fd, n)
+                cnt = counts.get(key, 0) + 1
+                counts[key] = cnt
+                if mode == "first_128" and cnt == 1:
+                    return real_read(fd, min(n, 128))
+                if mode == "tail_128" and cnt == 2:
+                    return real_read(fd, min(n, 128))
+                if mode == "eof_first" and cnt == 1:
+                    return b""
+                return real_read(fd, n)
+
+            return _hook
+
+        with tempfile.TemporaryDirectory() as td:
+            drift_dir = Path(td) / "reconciliation-drift"
+            drift_dir.mkdir(parents=True)
+            target = drift_dir / "drift_evaluations.json"
+            lock_path = drift_dir / ".drift_evaluations.json.lock"
+            real_bytes = b'{"e1":{"evaluation_id":"e1"}}\n'
+            small_diff = json.dumps({"e2": {"body": "x" * 200}}).encode("utf-8")
+            large_diff = json.dumps({"e2": {"body": "x" * 5000}}).encode("utf-8")
+            corrupt = b'{"e2":{"body":"' + b"z" * 200
+
+            target.write_bytes(real_bytes)
+            lock_path.touch()
+            os.utime(target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+
+            for temp_name in (
+                "drift_evaluations.json.tmp",
+                "drift_evaluations.json.fallback.tmp",
+                "drift_evaluations.json.fallbk02.tmp",
+            ):
+                temp = drift_dir / temp_name
+                for payload, mode in (
+                    (small_diff, "first_128"),
+                    (large_diff, "tail_128"),
+                    (small_diff, "eof_first"),
+                ):
+                    temp.write_bytes(payload)
+                    os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                    with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                        self.assertEqual(
+                            mhs.sweep_local_temp(target, temp.name, apply=False),
+                            "possible_recovery",
+                        )
+                    with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                        self.assertEqual(
+                            mhs.sweep_local_temp(target, temp.name, apply=True),
+                            "possible_recovery",
+                        )
+                    self.assertEqual(temp.read_bytes(), payload)
+
+                # Premature EOF on byte-identical pair must not remove
+                temp.write_bytes(real_bytes)
+                os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=False),
+                        "possible_recovery",
+                    )
+                with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=True),
+                        "possible_recovery",
+                    )
+                self.assertTrue(temp.exists())
+
+                # Genuinely truncated temp remains eligible/removed even with first-read 128 B cap
+                temp.write_bytes(corrupt)
+                os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=False),
+                        "eligible",
+                    )
+                with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=True),
+                        "removed",
+                    )
+                self.assertFalse(temp.exists())
 
 
 if __name__ == "__main__":

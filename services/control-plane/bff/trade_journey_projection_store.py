@@ -321,7 +321,20 @@ class TradeJourneyProjectionStore:
                     "stage_coverage -> 'trade_decision' ->> 'status' = 'expired' AND "
                     f"lower(btrim(COALESCE({decision} -> 'reason_detail' ->> 'decision_action', {decision} ->> 'side', ''))) = 'hold'"
                 )
-                clauses.append(f"((status IN ('failed', 'partially_filled')) OR (status='expired' AND NOT COALESCE(({expired_hold}), false)) OR (status='completed_with_variance' AND NOT {deferred}))")
+                # Same rule as trade_journeys._is_superseded_expiry: plain string equality, no casts.
+                detail = "d.f -> 'reason_detail'"
+                superseded = (
+                    "stage_coverage -> 'trade_decision' ->> 'status' = 'expired' AND "
+                    "(SELECT CASE WHEN COALESCE(d.f ->> 'reason_code', '') <> '' "
+                    "THEN d.f ->> 'reason_code' = 'superseded_by_publication' "
+                    f"ELSE COALESCE({detail} ->> 'retired_binding_id', '') <> '' "
+                    f"AND jsonb_typeof({detail} -> 'expired_at') = 'string' "
+                    f"AND jsonb_typeof({detail} -> 'retired_at') = 'string' "
+                    f"AND {detail} ->> 'expired_at' <> '' "
+                    f"AND {detail} ->> 'expired_at' = {detail} ->> 'retired_at' END "
+                    f"FROM (SELECT {decision} AS f) d)"
+                )
+                clauses.append(f"((status IN ('failed', 'partially_filled')) OR (status='expired' AND NOT COALESCE(({expired_hold}), false) AND NOT COALESCE(({superseded}), false)) OR (status='completed_with_variance' AND NOT {deferred}))")
             else:
                 raise ValueError("unsupported attention filter")
         if "waiting_human" in filters:

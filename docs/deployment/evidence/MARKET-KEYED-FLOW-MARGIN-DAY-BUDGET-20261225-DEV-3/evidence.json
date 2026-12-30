@@ -1,0 +1,44 @@
+{
+ "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-3",
+ "development_for": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+ "owner": "Claude",
+ "reviewer": "Antigravity2",
+ "base": "c32aaee418 (origin/dev, contains 00bdfb1b4c)",
+ "change": {
+  "file": "docs/operations/storage-manifest.json",
+  "registration": "The existing keyed partition entry (name part-g{generation}.jsonl) already covers these datasets through its pattern but had no per-dataset budget for them. Added two scoped_budgets to it (keyed/tw_institutional_flow, keyed/tw_margin_short_balance); no new top-level or runtime_budgets entry. In its growth_per_day, replaced the earlier 'institutional 0.114 MB, margin 0.038 MB' figures with the full-day estimates.",
+  "draft_source": "proposed_manifest_entry in docs/deployment/evidence/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-2/evidence.json",
+  "differences_from_draft": [
+   "One scoped budget per dataset instead of one combined entry, following the entry's existing layout.",
+   "cleanup states that the repository docker-compose.yml sets SOURCE_INGEST_RETENTION_SWEEP_MODE=dry_run, so expired date partitions are planned but not deleted; the 1.75 GB per dataset total holds only in delete mode. The host setting was not read.",
+   "readers adds services/source_ingestion/research_store/publish.py, which publishes the keyed tree."
+  ]
+ },
+ "bound_proof_check": "Against current source: _MB = 1_000_000; each dataset's budget=1 * _MB line occurs exactly once in services/source_ingestion/daily_bars_store.py; KeyedDatasetStore._write_partition unlinks a part larger than day_budget_bytes and raises DailyBudgetError. check_storage_manifest.py does not validate bound_proof inside scoped_budgets; the two strings were matched by hand with a script assertion.",
+ "sizes": {
+  "status": "ESTIMATE, not measured. No host access by this task.",
+  "tw_institutional_flow_bytes_per_full_day": 500000,
+  "tw_margin_short_balance_bytes_per_full_day": 440000
+ },
+ "verification": [
+  {"command": "python3 scripts/check_storage_manifest.py", "result": "exit 0, passed"},
+  {"command": "python scripts/check_market_data_budget.py (temporary venv with pyarrow)", "result": "exit 0; the first run with the system python3 exited 1 because pyarrow was not installed"}
+ ],
+ "not_done": [
+  "Host read-only measurement of full-day sizes",
+  "Post-deploy backfill dry-run",
+  "Operator-approved backfill --apply",
+  "Per-date readback"
+ ],
+ "resume_point": {
+  "card": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "tracked_by": "original card acceptance items 1 and 5 (this task's brief says 1 and 7; the original card has 6 items and the hosted readback is item 5)",
+  "steps": [
+   "Run measurement_command_for_coordinator from the DEV-2 evidence (read-only, on the host); replace the estimates in the two scoped_budgets with the measured values.",
+   "After deployment, run scripts/backfill_keyed_aux_datasets.py without --apply (dry run).",
+   "With operator approval, run it with --apply.",
+   "Read back each date from the keyed store."
+  ]
+ },
+ "manifest_sync_required": false
+}

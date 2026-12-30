@@ -1,0 +1,144 @@
+{
+  "task_id": "FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "class": "RC1 / Agora release drift",
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/51898632244",
+    "artifact": "acceptance-state-verdict-51898632244-1",
+    "checkout": "f8203388e58821021af6f6dbada7697490b0d4ce",
+    "probe_source": "served-revision",
+    "exit_code": 77,
+    "original_detail": {
+      "overall_status": "pending",
+      "reason": "evidence_for_other_release",
+      "evidence_pair": {
+        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6"
+      },
+      "observed_pair": {
+        "frontend_sha": "6310d7f9a8ca30a764ffc36efdcbef0fa8697c0c",
+        "backend_sha": "a0bdb8a789a662b66ad95e80dfcfcc6f214300d7"
+      },
+      "live_assertions": {
+        "identity_parity": {
+          "status": "passed",
+          "problems": []
+        },
+        "csp_baseline": {
+          "status": "passed",
+          "problems": []
+        },
+        "lazy_bundle": {
+          "status": "passed",
+          "problems": []
+        },
+        "agora_routes_fail_closed": {
+          "status": "passed",
+          "problems": []
+        },
+        "storage_manifest_library_writer": {
+          "status": "passed",
+          "problems": []
+        }
+      },
+      "problems": [],
+      "delivery_states": {
+        "merged": "unknown",
+        "deployed": "unknown",
+        "accepted": "no"
+      }
+    },
+    "public_compare_ahead_by": {
+      "ajoe734/execute-plans": 2,
+      "ajoe734/pantheon": 421
+    }
+  },
+  "contract": [
+    "Exact program acceptance requires the original two revisions and all evidence checks. The runner's is_accepted predicate stays exact.",
+    "Each changed revision needs positive ancestry from its own git history or the fixed public GitHub comparison. Unknown history and divergence fail.",
+    "All 13 areas and the historical observation stay bound to the tested pair. The served pair has its own pair ID. Profile, Registry, plugin graphs, BFF provenance and stage SHAs must agree.",
+    "Only a clean five-assertion live run on a verified successor returns live_passed (0) with accepted=no. Missing inputs or pending evidence skip (77). Blocked evidence and regressions fail (1).",
+    "The served-source stage may omit services/ and the frontend checkout. The wrapper compares the whole canonical plugin graph to the checked-in digest. No workflow change is required."
+  ],
+  "validation": [
+    {
+      "command": "python -m pytest -q scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+      "passed": 197
+    },
+    {
+      "command": "python -m pytest -q -rs --tb=short scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_dev_acceptance_stage.py::test_agora_viz_v22_probe_is_discovered_owned_and_executable scripts/test_dev_acceptance_stage.py::test_agora_viz_v22_probe_skips_without_urls_and_never_claims_acceptance scripts/test_dev_acceptance_stage.py::test_pinned_state_ships_real_agora_entrypoint_inputs scripts/test_dev_acceptance_stage.py::test_state_probe_ids_match_probe_files_with_owner",
+      "passed": 506,
+      "skipped": 1,
+      "skip_reason": "Optional real-checkout build fixture requires execute-plans with node_modules."
+    },
+    {
+      "command": "python -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision",
+      "passed": 42
+    },
+    {
+      "command": "python -m pytest -q scripts/test_branch_ci_postgres_images.py",
+      "passed": 19
+    }
+  ],
+  "read_only_dev_check": {
+    "context": "Local task code extracted with only the wrapper, verifier, program evidence and storage manifest. No .git, services, site packages or frontend checkout. This does not establish deployment or acceptance of this fix.",
+    "command": "ACCEPTANCE_FE_URL=https://app.dev.mvl-cap.tw ACCEPTANCE_BFF_URL=https://api.dev.mvl-cap.tw ACCEPTANCE_BACKEND_SHA=8e207cb9890541d02bb9cd28125c56ef4c1e9519 ACCEPTANCE_FRONTEND_SHA=6d206155fbce7069aab51908f7ae41fb1800357d python3 -S scripts/acceptance/agora-viz-v22-hosted-acceptance",
+    "exit_code": 0,
+    "report": {
+      "schema_version": "pantheon.agora.viz-v22-hosted-acceptance.v1",
+      "task_id": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207",
+      "verified_at": "2026-12-26T10:59:01.807477Z",
+      "overall_status": "live_passed",
+      "evidence_pair": {
+        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6"
+      },
+      "observed_pair": {
+        "frontend_sha": "6d206155fbce7069aab51908f7ae41fb1800357d",
+        "backend_sha": "8e207cb9890541d02bb9cd28125c56ef4c1e9519"
+      },
+      "pair_anchor": {
+        "exact": false,
+        "frontend_sha": true,
+        "backend_sha": true
+      },
+      "delivery_states": {
+        "merged": "yes",
+        "deployed": "yes",
+        "accepted": "no"
+      },
+      "live_assertions": {
+        "identity_parity": {
+          "status": "passed",
+          "problems": []
+        },
+        "csp_baseline": {
+          "status": "passed",
+          "problems": []
+        },
+        "lazy_bundle": {
+          "status": "passed",
+          "problems": []
+        },
+        "agora_routes_fail_closed": {
+          "status": "passed",
+          "problems": []
+        },
+        "storage_manifest_library_writer": {
+          "status": "passed",
+          "problems": []
+        }
+      },
+      "problems": []
+    }
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "growth_bytes_per_day": 0,
+    "cleanup": "No new storage. At most two read-only GitHub comparisons per existing state probe invocation."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": []
+}

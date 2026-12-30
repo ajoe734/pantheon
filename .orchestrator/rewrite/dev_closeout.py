@@ -395,14 +395,16 @@ def _verify_git(api, task, receipt, root):
                  api.normalize_github_repo_slug(repo), "wrong Dev repository")
     api._merged_commit(root, head, merge, label="reviewed head")
     api._merged_commit(root, merge, "origin/dev", label="landed PR")
-    authors = api._task_commit_agents(task["id"], task["delivery_binding"], repository_root=root)
+    authors = api._task_commit_agents(
+        task["id"], task["delivery_binding"], repository_root=root, require_trailer=True)
     reviewer = api.agent_family(task["reviewer"])
     names = [name for _, name, _ in authors]
     if task["owner"] != "Human/Ops":
         names.append(task["owner"])
     # Human-authored changes have no model family. Unknown aliases are not humans.
     _require(reviewer and authors and all(
-        (name == task["owner"] == "Human/Ops") or api.agent_family(name) not in (None, reviewer)
+        (name == task["owner"] == "Human/Ops") or (api.agent_family(name) is not None
+            and not api.reviewer_conflicts_with_author(task["reviewer"], name))
         for name in names), "unverified independent reviewer family")
     _require(gate.review_proof_tag_exists(repository=repo, head_sha=head)
              and gate.inspect_proof_tag(repository=repo, expected_head_sha=head,
@@ -465,8 +467,21 @@ def awaits_unavailable_owner(task):
     return _superseded_wait(task) or holds_proven_wait(task)
 
 
-def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
-    """Slow git and GitHub proof of the landed, independently approved head. No writes."""
+def require_replaceable_owner(api, state, task):
+    """Under the task lock: no open hold or handoff may be swept away by a new owner."""
+    key = task["id"]
+    _require(not api.has_terminal_fact(state, key), "closeout changed")
+    _require(not any(b["task_id"] == key and b["status"] != "resolved"
+                     for b in state.get("blockers", []))
+             and _finalize_only_handoffs(state, task), "outstanding handoff or blocker")
+
+
+def verify_unavailable_closeout(api, live, task, root, *, runtime=None, successor=None):
+    """Slow git and GitHub proof of the landed, independently approved head. No writes.
+
+    ``successor`` is the owner about to replace one of the reviewer's model
+    family. Only the family comparison sees it; every author is still checked.
+    """
     _require(awaits_unavailable_owner(task)
              and (_superseded_wait(task) or holds_proven_wait(task)
                   or not task.get("waiting_for")),
@@ -476,7 +491,8 @@ def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
     _validate_landed_source(api, live, task, owner_unavailable=True)
     _require(task.get("github_review_bridge", {}).get("decision") == "approve",
              "independent approval tag required")
-    _verify_git(api, task, task["integration_receipt"], root)
+    _verify_git(api, {**task, "owner": successor} if successor else task,
+                task["integration_receipt"], root)
     _approval_history(api, task, config_path(live, "activity_log"))
 
 

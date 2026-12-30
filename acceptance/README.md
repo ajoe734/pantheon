@@ -127,6 +127,48 @@ Task: PERSONA-DAY-ACCEPTANCE-PROBE-TRUTHFUL-20261118. Workflow `.github/workflow
   `30 11 * * 1-5` (one run per weekday, no hosted writer).
 - Artifact `persona-day.json`: a few KB (one line per persona report), 30-day retention.
 
+## Regime originals capture and check (`acceptance/regime_capture.py`, `acceptance/regime_hosted.py`)
+
+Task: REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115. The daily persona-day workflow runs the capture without
+`--originals` and uploads only its summary (counts, hashes, versions, fixed codes), so that run is expected to list
+originals as missing. It never passes the original task.
+
+| Original | Source |
+|---|---|
+| `evaluations.json`, `roster.json`, `runs.json` | Saved by the persona controller (`RegimeOriginals`) in the persona container, `/data/bff/regime_originals/<tenant>/<Taipei day>/`, kept 14 days |
+| `strategies.json` | Registry owner: `RegimeStore.list_regimes` rows, exported by the script below. `GET /api/registry/regime/states` returns bare records without `owner_tenant` and is not a substitute |
+| `models.json`, `market.json` | Registry GETs with an existing read identity (`ACCEPTANCE_REGISTRY_URL`, `ACCEPTANCE_REGISTRY_TOKEN`) |
+| `packets.json`, roster personas | BFF GETs with the viewer identity. A redacted page leaves `packets.json` missing |
+
+Coordinator run for one tenant and trading day, on a host already authorized to `docker compose` this stack, after that
+day's daily cycle. It only reads from the services. The directories hold raw records: keep them private, never attach,
+log or upload their contents, and remove them afterwards.
+
+```bash
+TENANT=tenant-dev SESSION=YYYY-MM-DD
+umask 077; WORK=$(mktemp -d)
+docker compose cp "persona:/data/bff/regime_originals/$TENANT/$SESSION" "$WORK/originals"
+python3 -I acceptance/regime_capture.py --print-strategy-export \
+  | docker compose exec -T registry python - "$TENANT" "$SESSION" > "$WORK/originals/strategies.json"
+python3 -I acceptance/regime_capture.py --tenant "$TENANT" --session "$SESSION" \
+  --originals "$WORK/originals" --out "$WORK/capture"
+python3 -m acceptance.regime_hosted "$WORK/capture" --tenant "$TENANT" --session "$SESSION"
+rm -r "$WORK"
+```
+
+- The export uses the registry container's own store settings with a read-only Postgres session and no schema
+  bootstrap. It fails with `registry_store_not_durable` or `registry_read_failed` and leaves an unreadable file,
+  which the capture lists as a gap. It copies rows of the tenant, plus builtin or ownerless rows so they are
+  reported as `strategies.cross_tenant` or `strategies.owner_tenant_missing`; nothing is dropped to make a day pass.
+- The capture reads the viewer and Registry identities from the `ACCEPTANCE_*` environment. Without one, or without
+  permission, the affected original stays missing. Do not create or widen an identity, edit a saved file, or call
+  evaluate to fill a gap.
+- Only checker exit 0 passes. Release identity and Governance approval are verified separately by the original task.
+- `model_history` in the summary gives each stored model's validation status, reason code and history depth in market
+  sessions (`gates.history.value`, or `sessions` * `protocol.cadence_sessions` when no gate ran). Reasons are limited
+  to the shapes `validation.py` writes; exception text after a prefix is dropped and anything else is null. A model
+  refused before registration leaves no entry there; its reason has to come from the fit run's own record.
+
 ## persona-pool-member-rules probe (`acceptance/probes/persona-pool-member-rules`)
 
 Task: BFF-PERSONA-STRATEGY-VISIBILITY-20261119. Read-only release probe. Logs in at `/bff/auth/dev-login` with
@@ -456,3 +498,24 @@ removes the directory at process exit. An explicitly set `BFF_DATA_DIR` is kept 
 removed. `acceptance/test_acceptance_bff_data_dir.py` proves both cases and runs two
 concurrent real imports with the conftest (both pass) and two on one shared directory while
 its SQLite file is held locked past the 10 s busy timeout (both fail with `database is locked`).
+
+## source-retention-dry-run state probe (`acceptance/probes/source-retention-dry-run`)
+
+The probe runs in the source-ingest-scheduler container for SOURCE-RETENTION-PINS-WIRED-20261224.
+It reads `GET /api/source-ingest/retention` and `GET /health` and never calls `/retention/run`.
+
+- Exit 77 skips an unset service URL, a confirmed `retention_never_ran` response or a readable report
+  dated on or before 2026-12-24. A missing or invalid report date, an unreadable report or a failed
+  request exits 1. Dates must be real calendar dates in `YYYY-MM-DD` form.
+- Exit 0 requires a newer report with `last_run_status`, `last_run_mode` and current `mode` all set to
+  `dry_run`. A nonempty `mode_problem` fails the check even if the service fell back to `dry_run`.
+  The probe omits the raw setting from its diagnostic. The warrant step must be `ok`.
+- Each of `daily_bars`, `lineage`, `snapshot_current` and `keyed` must have non-negative integer
+  `would_delete_rows`, `would_delete_partitions` and `would_delete_bytes` and no `blocked`, `refused`
+  or `note` marker. Booleans are invalid. The summary shows the date and counts per store.
+- Both snapshot modes must be `dual`, with `snapshot_current.mismatch_count` equal to integer zero and
+  no `shadow_error`. The in-memory counter covers only the time since the last service restart.
+
+Any failed check exits 1. The isolated tests in `acceptance/test_retention_dry_run.py` exercise the
+readback. SOURCE-RETENTION-ENABLE-ENFORCE-20261226 still needs hosted dry-run and pin evidence
+from the same release.

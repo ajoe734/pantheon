@@ -78,6 +78,13 @@ class SourceWatermark:
         )
 
 
+def release_collector_delivery(delivery: CollectorDelivery | None) -> None:
+    """Abandon an unacknowledged delivery, including when a traceback keeps it alive."""
+    release = getattr(delivery, "release", None)
+    if callable(release):
+        release()
+
+
 @dataclass(frozen=True)
 class IngestBatch:
     records: tuple[SourceRecord, ...] | list[SourceRecord] = field(default_factory=tuple)
@@ -501,7 +508,25 @@ def compact_receipt_payload(payload: Mapping[str, Any]) -> tuple[Mapping[str, An
 
 
 _TAIL_ID_RE = re.compile(rb'"record_id":"((?:[^"\\]|\\.)*)","record_type":"([a-z_]+)"')
-_CREATED_AT_RE = re.compile(rb'"created_at":"([^"]+)"')
+# In sorted receipt payloads this field precedes evidence_refs. A nested
+# created_at must never stand in for a missing receipt timestamp.
+_CREATED_AT_RE = re.compile(rb'^\{"payload":\{(?:"connector_id":"(?:[^"\\]|\\.)*",)?"created_at":"([^"]+)"')
+# fromisoformat alone normalizes malformed offsets such as +00:60.
+_JOURNAL_TIME_RE = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d(?::?[0-5]\d)?)")
+
+
+def _retention_instant(value: str | datetime) -> datetime | None:
+    """Require an explicit zone before using a journal time to authorize deletion."""
+    try:
+        if isinstance(value, str):
+            if not _JOURNAL_TIME_RE.fullmatch(value):
+                return None
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def receipt_retention_days(default: int = DEFAULT_RECEIPT_RETENTION_DAYS) -> int:
@@ -648,10 +673,17 @@ def scan_journal(
     (lineage). Only small non-receipt rows are parsed; memory is bounded by the id sets.
     """
     scan = JournalScan()
-    created: dict[str, str | None] = {}
+    cutoff = _retention_instant(now or datetime.now(timezone.utc)) if retention_days > 0 else None
+    if cutoff is not None:
+        try:
+            cutoff -= timedelta(days=retention_days)
+        except OverflowError:
+            # The window reaches before the earliest representable receipt.
+            cutoff = None
+    expired: set[str] = set()
     watermark_runs: dict[str, str | None] = {}
     frontier_runs: dict[str, str | None] = {}
-    run_state: dict[str, tuple[str, str, str]] = {}
+    run_state: dict[str, tuple[str, datetime | None, str]] = {}
     try:
         handle = path.open("rb")
     except OSError:
@@ -668,8 +700,14 @@ def scan_journal(
                 scan.receipts += 1
                 if len(line) > RECEIPT_LINE_BUDGET_BYTES:
                     scan.oversize_receipt_lines += 1
-                match = _CREATED_AT_RE.search(line, 0, 4096)
-                created[record_id] = match.group(1).decode() if match else None
+                if cutoff is not None:
+                    match = _CREATED_AT_RE.match(line, 0, 4096)
+                    stamp = _retention_instant(match.group(1).decode(errors="replace")) if match else None
+                    # As in replay, the last receipt for this run wins.
+                    if stamp is not None and stamp < cutoff:
+                        expired.add(record_id)
+                    else:
+                        expired.discard(record_id)
                 continue
             if len(line) > 256 * 1024:
                 continue
@@ -683,26 +721,43 @@ def scan_journal(
                 frontier_runs[record_id] = payload.get("ingest_run_id")
             elif record_type == "ingest_run":
                 run_state[record_id] = (
-                    str(payload.get("status") or ""), str(payload.get("started_at") or ""),
+                    str(payload.get("status") or ""), _retention_instant(str(payload.get("started_at") or "")),
                     str(payload.get("connector_id") or ""))
     pinned: set[str] = {str(v) for v in watermark_runs.values() if v}
     pinned.update(str(v) for v in frontier_runs.values() if v)
     pinned.update(str(v) for v in extra_pinned_run_ids if v)
-    newest: dict[str, tuple[str, str]] = {}
+    newest: dict[str, datetime] = {}
     for run_id, (status, started, connector) in run_state.items():
-        if status not in {"completed", "failed", "rejected"}:
+        if status not in {"completed", "failed", "rejected"} or started is None:
             pinned.add(run_id)
-        if connector and (connector not in newest or started >= newest[connector][0]):
-            newest[connector] = (started, run_id)
-    pinned.update(run_id for _, run_id in newest.values())
+        if connector and started is not None and (connector not in newest or started > newest[connector]):
+            newest[connector] = started
+    # Protect every tied latest run, independent of row order or offset spelling.
+    pinned.update(rid for rid, (_, started, connector) in run_state.items() if started == newest.get(connector))
     scan.pinned_ids = frozenset(pinned)
-    if retention_days > 0:
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
-        cutoff_text = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
-        scan.drop_ids = frozenset(
-            rid for rid, stamp in created.items()
-            if stamp and stamp[:19] < cutoff_text and rid not in pinned
-        )
+    expired.difference_update(pinned)
+    scan.drop_ids = frozenset(expired)
+    return scan
+
+
+def scan_oversize_receipts(path: Path) -> JournalScan:
+    """``scan_journal`` for the case where nothing can expire: only over-budget receipt rows matter.
+
+    A row within the line budget needs no rewrite whatever its type, so no such row is parsed
+    (replay parses it anyway). Only ``oversize_receipt_lines`` is filled in.
+    """
+    scan = JournalScan()
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return scan
+    with handle:
+        while line := handle.readline():
+            if len(line) <= RECEIPT_LINE_BUDGET_BYTES or not line.endswith(b"\n"):
+                continue
+            ident = _line_identity(line)
+            if ident is not None and ident[0] == "ingest_receipt":
+                scan.oversize_receipt_lines += 1
     return scan
 
 
@@ -965,6 +1020,7 @@ class JsonlIngestScheduleStore:
 
         One streaming scan decides what changes (receipt rows over the line budget, receipt rows
         past ``retention_days`` that no run, watermark, frontier item or lineage pin references).
+        With nothing to expire the scan looks only at over-budget rows (``scan_oversize_receipts``).
         Nothing to change: the journal is not touched. Otherwise the journal streams to a sibling
         temp file, fsyncs, then atomically replaces the journal. Every state on disk (old file,
         temp file, new file) is a readable journal; a leftover temp from a crash is discarded.
@@ -998,7 +1054,10 @@ class JsonlIngestScheduleStore:
                 self._pin_state = {"resolved": False, "reason": reason, "retention_dropped_nothing": True}
                 stats["pin_source"] = self._pin_state
                 logger.warning("ingest receipt retention drops nothing this run: pin references unresolved (%s)", reason)
-        scan = scan_journal(self.path, retention_days=retention_days, now=now, extra_pinned_run_ids=pins)
+        if retention_days > 0:
+            scan = scan_journal(self.path, retention_days=retention_days, now=now, extra_pinned_run_ids=pins)
+        else:
+            scan = scan_oversize_receipts(self.path)
         stats["bytes_before"] = size
         if not scan.needs_rewrite:
             return stats
@@ -1932,13 +1991,15 @@ class IngestionScheduler:
         )
         self.store.upsert_run(run)
         starting_watermark = self.store.get_watermark(connector_id)
-        last_error: Exception | None = None
+        message = "scheduled ingest failed"
         last_typed_failure: Mapping[str, Any] | None = None
 
-        for attempt in range(1, self.max_attempts + 1):
+        for _ in range(self.max_attempts):
+            pending_delivery = None
             try:
                 fetched = fetch_batch(starting_watermark.value if starting_watermark else None)
                 batch = fetched if isinstance(fetched, IngestBatch) else IngestBatch(records=tuple(fetched))
+                pending_delivery = batch.collector_delivery
                 for record in batch.records:
                     if record.connector_id != connector_id:
                         raise SourceEvidenceError("fetched record connector_id must match job connector")
@@ -1955,7 +2016,6 @@ class IngestionScheduler:
                     if any(r.connector_id != connector_id or r.source_type.value != "market"
                            or r.metadata.get("dataset") != expected_dataset for r in batch.derived_records):
                         raise SourceEvidenceError("derived record connector/type/dataset mismatch")
-                delivery = batch.collector_delivery
                 batch = replace(batch, records=(*batch.derived_records, *batch.records), derived_records=())
                 run.raw_count = len(batch.records)
                 run.normalized_count = sum(1 for record in batch.records if not record.is_rejected)
@@ -1980,7 +2040,20 @@ class IngestionScheduler:
                     rejected_audit_actions.append(audit_action)
                 if run.status == IngestRunStatus.FETCHING:
                     run.transition(IngestRunStatus.NORMALIZING, message="Scheduled source records fetched")
-                if run.raw_count > 0 and run.normalized_count == 0 and run.rejected_count == run.raw_count:
+                all_rejected = run.raw_count > 0 and run.rejected_count == run.raw_count
+                commit_now = not defer_commit and not (pending_delivery is not None and any(
+                    r.source_type != connector.source_type for r in batch.records))
+                # Keep acknowledgement failures retryable. NORMALIZING can
+                # still transition to REJECTED or FAILED on a later attempt.
+                if not all_rejected and commit_now and pending_delivery is not None:
+                    pending_delivery.acknowledge()
+                    pending_delivery = None
+            except Exception as exc:  # noqa: BLE001 - scheduler must DLQ final governed failures.
+                message = str(exc)
+                last_typed_failure = typed_failure_for_exception(exc)
+            else:
+                # Never replay a successful acknowledgement on a storage error.
+                if all_rejected:
                     run.transition(IngestRunStatus.REJECTED, message="Scheduled source records rejected and routed to DLQ")
                     self.store.upsert_run(run)
                     return ScheduledIngestResult(
@@ -1998,8 +2071,7 @@ class IngestionScheduler:
                             "retryable": False,
                         },
                     )
-                if run.status == IngestRunStatus.NORMALIZING:
-                    run.transition(IngestRunStatus.INDEXING, message="Scheduled source records normalized")
+                run.transition(IngestRunStatus.INDEXING, message="Scheduled source records normalized")
                 run.transition(IngestRunStatus.COMPLETED, message="Scheduled source records ready for indexing")
                 self.store.upsert_run(run)
                 watermark = SourceWatermark(
@@ -2011,28 +2083,26 @@ class IngestionScheduler:
                     else str(run.finished_at),
                     last_ingest_run_id=run.ingest_run_id,
                 )
-                if not defer_commit and not (delivery and any(
-                        r.source_type != connector.source_type for r in batch.records)):
-                    if delivery:
-                        delivery.acknowledge()
+                if commit_now:
                     self.store.update_watermark(watermark)
                     self.store.clear_failure_repeat(connector_id)
-                return ScheduledIngestResult(
+                result = ScheduledIngestResult(
                     run=run,
                     watermark=watermark,
                     records=batch.records,
                     dlq_entries=tuple(rejected_dlq_entries),
                     audit_actions=tuple(rejected_audit_actions),
                     frontier_id=frontier_id,
-                    collector_delivery=delivery,
+                    collector_delivery=batch.collector_delivery,
                 )
-            except Exception as exc:  # noqa: BLE001 - scheduler must DLQ final governed failures.
-                last_error = exc
-                last_typed_failure = typed_failure_for_exception(exc)
-                if attempt < self.max_attempts:
-                    continue
+                # Only a fully constructed result can take deferred ownership.
+                pending_delivery = None
+                return result
+            finally:
+                release_collector_delivery(pending_delivery)
+                # Preserve prompt disposal for legacy deliveries without release.
+                fetched = batch = pending_delivery = None
 
-        message = str(last_error or "scheduled ingest failed")
         self.manager.fail_run(run.ingest_run_id, message=message)
         self.store.upsert_run(run)
         trace = TraceContext(

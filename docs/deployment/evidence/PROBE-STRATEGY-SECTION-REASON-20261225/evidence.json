@@ -1,0 +1,68 @@
+{
+  "task_id": "PROBE-STRATEGY-SECTION-REASON-20261225",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "register_class": "WP6.3 empty values presented as data (row with BFF-STRATEGY-PAPER-RESULTS-20261215)",
+  "incident": "Root 51718365344 (2026-12-25): probe reported only paper_results_section_unavailable:strategy-persona-039ad01f8bcd2b4aa466:equity without the response's meta.surfaces.paper_equity_series reason pool_equity_history_binding_mismatch",
+  "scope": "functional evidence only; hosted verification is deferred to the operator acceptance task; no VM or SSH access used; no operator keys read",
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_job": false,
+    "new_writer": false,
+    "new_table": false,
+    "new_route": false,
+    "extra_requests_per_run": 0,
+    "note": "Read-only probe formatting change only; same GET requests and no retries added."
+  },
+  "surface_mapping_confirmed_in_detail_py": {
+    "source": "services/control-plane/bff/strategies/routes/detail.py",
+    "lines": "222-320",
+    "mapping": {
+      "account": [
+        "paper_ledger_facts",
+        "paper_runtime_summary"
+      ],
+      "fills": [
+        "paper_account_history"
+      ],
+      "costs": [
+        "paper_account_history"
+      ],
+      "equity": [
+        "paper_equity_series",
+        "paper_runtime_summary"
+      ]
+    },
+    "fallback_rule": "When a primary surface (paper_ledger_facts or paper_equity_series) is absent and the fallback paper_runtime_summary has status 'ok', the fallback is skipped so an ok surface is never blamed."
+  },
+  "failure_format": {
+    "prefix": "paper_results_section_unavailable:<strategy>:<section>:<detail>",
+    "detail_with_status_and_reason": "<status>:<reason>",
+    "detail_without_status": "<reason>",
+    "detail_with_status_no_reason": "<status>:reason_not_reported",
+    "detail_without_surface_or_reason": "reason_not_reported"
+  },
+  "changed_assertions": [],
+  "verification": {
+    "commands": [
+      "$PANTHEON_PY -m pytest -q acceptance/test_mgmt_strategy_meeting_research_readable.py",
+      "$PANTHEON_PY -m pytest -q services/control-plane/bff/tests/test_strategy_paper_results.py",
+      "test -x acceptance/probes/mgmt-strategy-meeting-research-readable"
+    ],
+    "results": {
+      "acceptance/test_mgmt_strategy_meeting_research_readable.py": "36 passed in 2.13s (32 existing unchanged + 4 new)",
+      "services/control-plane/bff/tests/test_strategy_paper_results.py": "56 passed, 3 warnings in 14.80s",
+      "executable_check": "passed"
+    },
+    "hosted": "not run (functional evidence only; hosted verification performed later by operator acceptance task)"
+  },
+  "acceptance_criteria": {
+    "AC1": "Passed: missing account/fills/costs/equity keeps paper_results_section_unavailable:<strategy>:<section> prefix and appends matching owner surface status and reason from meta.surfaces.",
+    "AC2": "Passed: missing matching surface or missing/empty reason appends reason_not_reported (or <status>:reason_not_reported when status is reported without reason).",
+    "AC3": "Passed: pass/fail/skip outcomes are identical before and after; all 32 existing tests pass unchanged.",
+    "AC4": "Passed: new tests use real recorded shapes (2317 strategy-persona-039ad01f8bcd2b4aa466 with pool_equity_history_binding_mismatch; 0050 strategy-persona-a81b4fd15944698341aa with owner_read_failed:TimeoutError on fills/costs and account/equity; missing meta, ok-only fallback, reason=None, and empty surfaces).",
+    "AC5": "Passed: probe makes the exact same read-only requests with no retry or extra request; asserted in every new test.",
+    "AC6": "Passed: no existing test weakened, edited, or deleted (changed_assertions is empty)."
+  },
+  "residual_findings_outside_scope": []
+}

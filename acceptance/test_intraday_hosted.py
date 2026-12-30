@@ -2294,3 +2294,137 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
         with pytest.raises(probe.Unproven) as exc:
             probe.day_rows(st_obj, sym, day, now)
         assert exc.value.code == want_reason, (tag, exc.value.code)
+
+
+# --- close capture that is not whole board lots: component basis (from 2026-12-22) ---
+# Synthetic figures. Minute total 27,100,000 = official 30,000,000 - components 2,900,000.
+ODD_DAY = "2026-12-22"
+ODD_TOTAL = Decimal(30_000_000)
+ODD_CLOSE = Decimal(28_760_444)  # official total less block volume: still holds odd lots
+ODD_COMPONENTS = (("intraday_odd", 1_112_251), ("afterhours_odd", 21_193),
+                  ("afterhours_fixed", 527_000), ("block", 1_239_556))
+
+
+def _odd_official(*, with_components=True):
+    from services.source_ingestion.intraday_reconcile import ClosingReportRow, VolumeComponent
+
+    day = ODD_DAY
+    sha = lambda tag: hashlib.sha256(f"odd-{tag}".encode()).hexdigest()
+    at = lambda hm: datetime.fromisoformat(f"{day}T{hm}:00+00:00")
+    off_row = OfficialRow(
+        SYMBOL, day, Decimal("100.0"), Decimal("110.0"), Decimal("95.0"), Decimal("104.0"), ODD_TOTAL, at("06:30"),
+        {"path": f"date={day}/official.jsonl", "line": 1, "line_sha256": sha("official"), "source_id": "tw-official"},
+        market="TWSE", market_claims=("TWSE",))
+    close = ClosingReportRow(
+        symbol=SYMBOL, date=day, volume=ODD_CLOSE, market="TWSE", available_at=at("06:49"), captured_at=at("06:49"),
+        ref={"path": f"date={day}/collector.jsonl", "line": 1, "line_sha256": sha("close"),
+             "source_id": "collector:close", "collector_source_id": "collector-tw-twse-price-history",
+             "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261222",
+             "bundle_sha256": "a" * 64, "bundle_run_id": f"close-{day}-1440"},
+        market_claims=("TWSE",), bundle_run_id=f"close-{day}-1440")
+    components = [
+        VolumeComponent(SYMBOL, day, "TWSE", category, Decimal(shares), "shares", at("10:00"),
+                        {"path": f"{day}/c.jsonl", "line": i + 1, "line_sha256": sha(category)})
+        for i, (category, shares) in enumerate(ODD_COMPONENTS)
+    ] if with_components else []
+    return OfficialDaily([off_row], [day], components, closing_reports=[close])
+
+
+def _odd_envelope(fetched):
+    raw_rows = [{"stock_id": SYMBOL, "date": ODD_DAY, "minute": b["bar_start"][11:19], "open": b["open"],
+                 "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]}
+                for b in bars(SYMBOL, ODD_DAY)]
+    return {"dataset": "TaiwanStockKBar", "symbol": SYMBOL, "session_date": ODD_DAY, "fetched_at": fetched,
+            "response_content_hash": _stable_hash({"rows": raw_rows}), "raw_row_count": len(raw_rows),
+            "raw_rows": raw_rows}
+
+
+def _odd_store(root, clock):
+    store = IntradayStore(root, usage_fn=lambda _: SimpleNamespace(free=10**13), clock=lambda: clock)
+    store.put_symbol_day(SYMBOL, ODD_DAY, bars(SYMBOL, ODD_DAY), raw_envelope=_odd_envelope(f"{ODD_DAY}T08:00:00Z"))
+    return store
+
+
+ODD_NOW = datetime.fromisoformat(f"{ODD_DAY}T17:00:00+00:00")
+
+
+def _drop_component_path(vb):
+    vb["components"][0]["ref"].pop("path")
+
+
+def _as_mixed_close_basis(vb):
+    """The pre-change shape: the close capture compared directly, no components."""
+    for key in ("component_available_at", "non_regular_total"):
+        vb.pop(key)
+    vb.update(basis="closing_report_provisional", components=[], comparable_volume=str(ODD_CLOSE))
+
+
+def _without_close_evidence(vb):
+    for key in [k for k in vb if k.startswith("closing_report_")]:
+        vb.pop(key)
+    vb.update(basis="official_total", components=[], comparable_volume=str(ODD_TOTAL))
+    vb.pop("component_available_at")
+
+
+@pytest.mark.parametrize("mutate,want", [
+    (None, None),
+    (_drop_component_path, "missing_native_source_refs"),
+    (lambda vb: vb["components"].pop(), "volume_component_category_missing"),
+    (lambda vb: vb.update(components=[]), "volume_basis_invalid"),
+    (lambda vb: vb.pop("closing_report_ref"), "missing_native_source_refs"),
+    (lambda vb: vb.update(closing_report_volume="28760000"), "volume_basis_invalid"),
+    (lambda vb: vb.update(closing_report_market="TPEX"), "component_market_unbound_or_mismatch"),
+    (_as_mixed_close_basis, "closing_report_volume_not_board_lots"),
+    (_without_close_evidence, "official_minute_contradiction:volume_outside_tolerance"),
+])
+def test_odd_lot_component_basis_needs_its_provenance(tmp_path, mutate, want):
+    store = _odd_store(tmp_path / "s", ODD_NOW)
+    res = reconcile_symbol_day(store, _odd_official(), SYMBOL, ODD_DAY, CFG, clock=lambda: ODD_NOW)
+    assert res.outcome == "pass", (res.reason, res.violations)
+    if mutate is None:
+        assert len(probe.day_rows(store, SYMBOL, ODD_DAY, ODD_NOW)) == 271
+        return
+    path = tmp_path / "s" / probe.RECONCILED_DIR / ODD_DAY / f"{SYMBOL}.json"
+    record = json.loads(path.read_text())
+    mutate(record["source_refs"]["volume_basis"])
+    path.write_text(json.dumps(record))
+    with pytest.raises(probe.Unproven) as exc:
+        probe.day_rows(store, SYMBOL, ODD_DAY, ODD_NOW)
+    assert exc.value.code == want
+
+
+@pytest.mark.parametrize("block,outcome", [(1_239_556, "pass"), (139_556, "fail")])
+def test_odd_lot_one_time_rejudgement_is_verified(tmp_path, monkeypatch, block, outcome):
+    from services.source_ingestion.intraday_reconcile import rejudge_quarantined_symbol_day
+
+    monkeypatch.setattr(__name__ + ".ODD_COMPONENTS", (*ODD_COMPONENTS[:3], ("block", block)))
+    store = _odd_store(tmp_path / "s", ODD_NOW)
+    res = reconcile_symbol_day(store, OfficialDaily([], [ODD_DAY]), SYMBOL, ODD_DAY, CFG, clock=lambda: ODD_NOW)
+    assert res.outcome == "no_official_row"
+    later = ODD_NOW + timedelta(days=1)
+    res = rejudge_quarantined_symbol_day(store, _odd_official(), SYMBOL, ODD_DAY, CFG, clock=lambda: later)
+    assert res.outcome == outcome, (res.reason, res.violations)
+    sessions = probe.check_sessions(tmp_path / "s", later + timedelta(hours=1))
+    assert not sessions["rejected_symbol_days"], sessions["rejected_symbol_days"]
+    assert sessions["sessions"] == ([ODD_DAY] if outcome == "pass" else [])
+
+
+def test_odd_lot_refetch_recovers_a_mixed_basis_quarantine(tmp_path, monkeypatch):
+    """A day quarantined before this change is not re-judged; a later minute re-fetch readmits it."""
+    from services.source_ingestion import intraday_reconcile as recon
+
+    store = _odd_store(tmp_path / "s", ODD_NOW)
+    with monkeypatch.context() as patched:
+        patched.setattr(recon, "SHARES_PER_LOT", Decimal(1))  # reproduces the earlier mixed comparison
+        res = reconcile_symbol_day(store, _odd_official(), SYMBOL, ODD_DAY, CFG, clock=lambda: ODD_NOW)
+    assert res.outcome == "fail" and res.source_refs["volume_basis"]["basis"] == "closing_report_provisional"
+    later = ODD_NOW + timedelta(days=1)
+    fetched = "2026-12-23T08:00:00Z"
+    rows = [{**b, "fetched_at": fetched} for b in bars(SYMBOL, ODD_DAY)]
+    store = IntradayStore(tmp_path / "s", usage_fn=lambda _: SimpleNamespace(free=10**13), clock=lambda: later)
+    res = recon.readmit_after_refetch(store, _odd_official(), SYMBOL, ODD_DAY, rows, CFG,
+                                      raw_envelope=_odd_envelope(fetched), clock=lambda: later)
+    assert res.outcome == "pass", (res.reason, res.violations)
+    sessions = probe.check_sessions(tmp_path / "s", later + timedelta(hours=1))
+    assert not sessions["rejected_symbol_days"], sessions["rejected_symbol_days"]
+    assert sessions["sessions"] == [ODD_DAY]

@@ -308,9 +308,13 @@ def fetch(*, kind: str, artifact_id: str | None = None, expected_digest: str | N
             "run_id": run_id, "attempt": attempt, "kind": kind, "output_dir": str(output_dir), **extra}
 
 
-def _read_regular_file(path: Path, limit: int = 1024 * 1024) -> bytes:
+def _require_regular_file(path: Path) -> None:
     if not path.is_absolute() or path.resolve() != path or path.is_symlink() or not path.is_file():
         raise CaptureError("input file must be a canonical regular file")
+
+
+def _read_regular_file(path: Path, limit: int = 1024 * 1024) -> bytes:
+    _require_regular_file(path)
     raw = path.read_bytes()
     if not raw or len(raw) > limit:
         raise CaptureError("input file size exceeds bound")
@@ -499,14 +503,49 @@ def verify_restore_accepted_baseline_preconditions(
     }
 
 
-def _extract_shell_function(script_text: str, name: str) -> str:
-    marker = f"{name}() {{"
-    start = script_text.index(marker)
-    following = re.search(r"\n[A-Za-z_][A-Za-z_0-9]*\(\) \{", script_text[start:])
-    if following is None:
-        raise CaptureError(f"shell function {name} boundary not found")
-    chunk = script_text[start:start + following.start()]
-    return chunk[:chunk.rindex("\n}\n") + 3]
+# Restore copies these functions out of deploy_nonprod_vm.sh. Each has its own
+# cap, so the script's total length never stops a restore.
+RESTORE_FUNCTION_CAPS = {
+    "memory_llm_bridge_env": 24 * 1024,
+    "with_dev_bff_runtime_env": 24 * 1024,
+    "run_dev_artifact_driver": 24 * 1024,
+}
+SHELL_FUNCTION_START = re.compile(rb"[A-Za-z_][A-Za-z_0-9]*\(\) \{")
+
+
+def _extract_shell_function(script_path: Path, name: str) -> str:
+    """Stream one function out of a shell script without loading the rest of it.
+
+    No bound on the whole file: only this function is capped, at
+    RESTORE_FUNCTION_CAPS[name]. A missing, unterminated or oversized function
+    fails closed with its name.
+    """
+    cap = RESTORE_FUNCTION_CAPS[name]
+    marker = f"{name}() {{".encode()
+    pending = bytearray()  # lines read after the last closing brace
+    body = bytearray()  # the function up to that brace
+    with script_path.open("rb") as stream:
+        for line in stream:
+            if not pending and not body:
+                start = line.find(marker)
+                if start >= 0:
+                    pending += line[start:]
+                continue
+            if SHELL_FUNCTION_START.match(line):
+                if not body:
+                    break
+                return body.decode("utf-8")
+            pending += line
+            if line == b"}\n":
+                body += pending
+                pending.clear()
+                if len(body) > cap:
+                    raise CaptureError(f"shell function {name} exceeds its {cap} byte cap")
+            elif len(body) + len(pending) > cap and not body:
+                raise CaptureError(f"shell function {name} exceeds its {cap} byte cap")
+    if not pending and not body:
+        raise CaptureError(f"shell function {name} not found")
+    raise CaptureError(f"shell function {name} boundary not found")
 
 
 def build_restore_remote_script(
@@ -527,10 +566,10 @@ def build_restore_remote_script(
     effective_artifact_root = ARTIFACT_ROOT if artifact_root is None else artifact_root
     effective_source_repo = (VM_HOME / "pantheon") if vm_source_repo is None else vm_source_repo
     deploy_script_path = repo_root / "scripts" / "deploy_nonprod_vm.sh"
-    deploy_text = _read_regular_file(deploy_script_path, 512 * 1024).decode("utf-8")
-    memory_fn = _extract_shell_function(deploy_text, "memory_llm_bridge_env")
-    runtime_fn = _extract_shell_function(deploy_text, "with_dev_bff_runtime_env")
-    run_driver_fn = _extract_shell_function(deploy_text, "run_dev_artifact_driver")
+    _require_regular_file(deploy_script_path)
+    memory_fn = _extract_shell_function(deploy_script_path, "memory_llm_bridge_env")
+    runtime_fn = _extract_shell_function(deploy_script_path, "with_dev_bff_runtime_env")
+    run_driver_fn = _extract_shell_function(deploy_script_path, "run_dev_artifact_driver")
     # Authenticate the current controller directory while still passing the
     # baseline's original identity controller_sha to the driver CLI.
     run_driver_fn = run_driver_fn.replace(

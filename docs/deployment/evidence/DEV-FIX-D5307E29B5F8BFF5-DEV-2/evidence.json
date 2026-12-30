@@ -1,0 +1,30 @@
+{
+  "task_id": "DEV-FIX-D5307E29B5F8BFF5-DEV-2",
+  "original_task": "DEV-FIX-D5307E29B5F8BFF5",
+  "base": "867b885f964575fce33a3bbcaff2dfbe952a3402",
+  "includes_pr_9335_merge": "92de965a745bebf8d05fe5b01c369243a4fdaf74",
+  "source": {
+    "commit": "ab4e12c5a8cff1222f1645491064b3abaf5f3988",
+    "branch": "task/DEV-FIX-D5307E29B5F8BFF5 (local only, left unchanged)",
+    "source_base": "526103265ea3a305b6b2620447c28bbd1a0f6a40",
+    "files": ["scripts/ai_status.py", "scripts/test_ai_status.py"],
+    "stable_patch_id_source_and_candidate": "1b20237f887b0a629a29b7f73d1e7c2aa3cb1b4e",
+    "writer_check": "Original card was blocked (waiting_for Human/Ops), its branch head was still the source commit, and no git worktree had that branch checked out."
+  },
+  "candidate_code_commit": "c5631a2fb9",
+  "change": [
+    "reviewer_authored_head_message compares review_independence.agent_family instead of agent names; the name-only comparison is removed.",
+    "command_handoff now calls it before admitting the delivery; command_assign already did. The supervisor review dispatch hold calls the same function and so applies the same family rule.",
+    "The refusal names the involved commit SHAs and asks for a reviewer from another model family."
+  ],
+  "not_changed": "dev_closeout.py, supervisor.py, permission and closeout rules, command runtimes, the original card and its branch.",
+  "verification": [
+    "Base 867b885f96 with only the candidate test file, -k same_family_author: failed, 'SystemExit not raised' on the same-family handoff.",
+    "Candidate, python3 -m unittest scripts.test_ai_status: 587 run, 0 failures, 0 errors, 0 skipped, exit 0.",
+    "Candidate, pytest .orchestrator/test_supervisor.py: 506 passed, 212 subtests passed, 0 skipped, exit 0.",
+    "The new regression covers same-family refusal at handoff and reassignment with the commit SHA, another family passing, a later rework round, and commits without an LLM-Agent trailer."
+  ],
+  "environment_note": "Both suites ran with TMPDIR under /var/tmp. An earlier run with TMPDIR under /tmp had 3 errors ('Git probe failed inside git repository context') because an empty /tmp/.git directory exists on the worker host. That directory was not created by this task and was left in place.",
+  "resume": "After independent review and merge, return to DEV-FIX-D5307E29B5F8BFF5 to track loading into the live command runtime. Its acceptance and that of TEMPLATE-SEARCH-RUN-BUDGET-20261224 remain open.",
+  "manifest_sync_required": false
+}

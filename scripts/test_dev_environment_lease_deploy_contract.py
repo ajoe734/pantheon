@@ -20,9 +20,9 @@ if str(SCRIPTS) not in sys.path:
 import dev_environment_lease as lease
 WORKFLOW = ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
 DEPLOY = ROOT / "scripts" / "deploy_nonprod_vm.sh"
-CONTROLLER_SHA = "40b2926c4ef34a780e0cd4ff761de9966fdc1829"
+CONTROLLER_SHA = "6619ff9c08273afc72fbf1984106b488ba9b2741"
 CONTROLLER_SCRIPT_SHA256 = (
-    "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43"
+    "81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6"
 )
 CONTROLLER_WRAPPER_SHA256 = (
     "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
@@ -131,7 +131,6 @@ def test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_mark
     expected = {
         "nonprod-deploy": 2,
         "dev-tw-market-refresh": 3,
-        "agora-hosted-acceptance": 1,
         "agora-viz-v23-hosted-proof": 1,
         "dev-finmind-broker-backfill": 1,
     }
@@ -171,7 +170,6 @@ def test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log() -> 
 
 def test_compensation_and_other_lease_callers_use_the_repaired_controller(tmp_path: Path) -> None:
     for relative in (
-        ".github/workflows/agora-hosted-acceptance.yml",
         ".github/workflows/agora-viz-v23-hosted-proof.yml",
         ".github/workflows/dev-finmind-broker-backfill.yml",
         ".github/workflows/dev-tw-market-refresh.yml",
@@ -876,7 +874,14 @@ def test_dev_deploy_guarded_ssh_terminates_transport_on_deadline(
     )
 
     assert result.returncode == 75
-    error = json.loads(result.stderr.strip())
+    stderr_lines = result.stderr.strip().splitlines()
+    # The transport may report the script size (numbers only) before the record.
+    if stderr_lines and re.fullmatch(
+        r"\[artifact-transport\] remote script bytes=[0-9]+ limit=[0-9]+ left=[0-9]+",
+        stderr_lines[0],
+    ):
+        del stderr_lines[0]
+    error = json.loads("\n".join(stderr_lines))
     assert error["status"] == "error" and error["failure_stage"] == "transport"
     assert error["exit_code"] == 75
     assert pid_file.exists()

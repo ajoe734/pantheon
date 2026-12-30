@@ -1377,3 +1377,362 @@ def test_human_owned_action_references_keep_the_ordinary_contract(meetings_stack
     assert shaped['source_refs'] == action['source_refs']
     assert shaped['next_review'] == action['next_review']
     assert shaped['live_owner_status']['ticket'] == action['live_owner_status']['ticket']
+
+
+@pytest.fixture
+def consultation_meetings_stack(tmp_path, monkeypatch):
+    from services.consultation import main as consultation_main
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", SECRET)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", "")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", "")
+    monkeypatch.delenv("PANTHEON_BFF_AUTH_STUB", raising=False)
+    monkeypatch.setenv("CONSULTATION_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("CONSULTATION_SERVICE_TOKEN", SERVICE_TOKEN)
+    monkeypatch.setenv("PANTHEON_CONSULTATION_API_URL", "http://consultation.real")
+
+    consult_store = ConsultationStore(str(tmp_path / "real_consult"))
+    wf_store = WorkflowStateStore(tmp_path / "real_wf.sqlite3")
+    monkeypatch.setattr(consultation_main, "store", consult_store)
+    monkeypatch.setattr(consultation_main, "workflow_state", wf_store)
+    monkeypatch.setattr(consultation_main, "meeting_provider", None)
+    monkeypatch.setattr(consultation_main, "auto_run_meetings", False)
+    consult_client = TestClient(consultation_main.app)
+
+    upstream_calls: List[Tuple[str, str]] = []
+
+    def bridge_transport(req, timeout=5):
+        u = urlsplit(req.full_url)
+        assert u.hostname == "consultation.real", req.full_url
+        upstream_calls.append((req.method, u.path))
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        path_qs = f"{u.path}?{u.query}" if u.query else u.path
+        resp = consult_client.request(req.method, path_qs, headers=hdrs)
+        if resp.status_code >= 400:
+            raise HTTPError(req.full_url, resp.status_code, "upstream", {}, io.BytesIO(resp.content))
+        res = io.BytesIO(resp.content)
+        res.status = resp.status_code
+        return res
+
+    monkeypatch.setattr("urllib.request.urlopen", bridge_transport)
+    app = build_bff_app()
+    app.include_router(
+        create_meetings_router(
+            extract_identity=extract_identity,
+            require_read_role=require_read_role,
+            require_operator_role=require_operator_role,
+            bff_error=bff_error,
+            utc_now=utc_now,
+        )
+    )
+    bff = TestClient(app)
+    return bff, consult_store, wf_store, upstream_calls
+
+
+def test_real_consultation_to_bff_wait_state_readback_and_visibility(consultation_meetings_stack):
+    from acceptance import meeting_action_followthrough as maf
+
+    bff, consult_store, wf_store, upstream_calls = consultation_meetings_stack
+    live_wait = {
+        "meeting_id": "mtg-e2e-wait-live",
+        "meeting_type": "MT-1",
+        "tenant_id": "tenant-a",
+        "topic": "Pool evolution review for persona-alpha (2026-W52)",
+        "status": "waiting_for_evidence",
+        "chair_persona_id": "persona-alpha",
+        "convened_by": {"kind": "persona", "id": "persona-alpha"},
+        "participants": [
+            {"persona_id": "persona-alpha", "role": "chair", "origin": "institutional"},
+            {"persona_id": "persona-beta", "role": "trading_peer", "origin": "institutional"},
+        ],
+        "round": 2,
+        "rounds": [
+            {"round": 1, "positions": [{"persona_id": "persona-alpha", "label": "A", "summary": "r1"}]},
+            {"round": 2, "positions": [{"persona_id": "persona-beta", "label": "B", "summary": "r2"}]},
+        ],
+        "created_at": "2026-12-29T01:00:00Z",
+        "wait_state": {
+            "status": "waiting",
+            "meeting_id": "mtg-e2e-wait-live",
+            "ticket_id": "rt-action-e2e-wait-1",
+            "assignee": "persona-beta",
+            "question": "Provide turnover breakdown for sensitive check",
+            "deadline_at": "2026-12-30T09:00:00Z",
+            "completed_rounds": [1, 2],
+            "resumed_once": False,
+            "calls_made": 4,
+            "budget_used": {"calls_made": 4, "max_calls": 12},
+            "reason": "INTERNAL_CHAIR_REASON_E2E",
+        },
+    }
+    dead_wait = copy.deepcopy(live_wait)
+    dead_wait["meeting_id"] = "mtg-e2e-wait-dead"
+    dead_wait["created_at"] = "2026-12-29T02:00:00Z"
+    dead_wait["wait_state"]["meeting_id"] = "mtg-e2e-wait-dead"
+    dead_wait["wait_state"]["ticket_id"] = "rt-action-e2e-wait-dead"
+    consult_store.put_meeting(copy.deepcopy(live_wait))
+    consult_store.put_meeting(copy.deepcopy(dead_wait))
+    stored_before = copy.deepcopy(consult_store.get_meeting("mtg-e2e-wait-live"))
+
+    wf_store.ensure_request(tenant_id="tenant-a", request_id="mtg-e2e-wait-dead")
+    for _ in range(3):
+        claim = wf_store.claim_next(tenant_id="tenant-a", lease_owner="w1", lease_seconds=60)
+        assert claim is not None
+        wf_store.block(claim, reason="boom", max_blocked_attempts=3, retry_after_seconds=0)
+
+    expected_ws = {
+        "ticket_id": "rt-action-e2e-wait-1",
+        "assignee": "persona-beta",
+        "question": "Provide turnover breakdown for sensitive check",
+        "deadline_at": "2026-12-30T09:00:00Z",
+    }
+    op_headers = make_headers("op-alice", roles=["operator"], tenant="tenant-a")
+    for base_path in ("/bff/management/meetings", "/bff/meetings"):
+        upstream_calls.clear()
+        rl = bff.get(f"{base_path}?status=waiting_for_evidence&limit=50", headers=op_headers)
+        assert rl.status_code == 200, rl.text
+        lb = rl.json()
+        assert lb["data"]["summary"]["dead_letter_count"] == 1
+        assert [it["meeting_id"] for it in lb["items"]] == ["mtg-e2e-wait-live"]
+        assert lb["items"][0]["wait_state"] == expected_ws
+        assert lb["data"]["items"][0]["wait_state"] == expected_ws
+        # Exactly one meetings list GET + one gate panels GET (no per-row reads).
+        assert [p for m, p in upstream_calls if p == "/api/consult/meetings"] == ["/api/consult/meetings"]
+        assert not any(p.startswith("/api/consult/meetings/mtg-") for _, p in upstream_calls)
+
+        upstream_calls.clear()
+        rd = bff.get(f"{base_path}/mtg-e2e-wait-live", headers=op_headers)
+        assert rd.status_code == 200, rd.text
+        db = rd.json()
+        assert db["wait_state"] == expected_ws
+        assert db["data"]["wait_state"] == expected_ws
+        assert upstream_calls == [("GET", "/api/consult/meetings/mtg-e2e-wait-live")]
+
+        # Dead-lettered meeting hides wait_state and reports execution_failed.
+        rdead = bff.get(f"{base_path}/mtg-e2e-wait-dead", headers=op_headers)
+        assert rdead.status_code == 200
+        assert rdead.json()["effective_status"] == "execution_failed"
+        assert "wait_state" not in rdead.json() and "wait_state" not in rdead.json()["data"]
+
+    # Viewer and trader see no wait_state and no sensitive ticket/question/internal keys.
+    for role, sub, extra in (
+        ("viewer", "viewer-1", None),
+        ("trader", "trader-bob", {"agora_user_id": "trader-bob"}),
+    ):
+        hdrs = make_headers(sub, roles=[role], tenant="tenant-a", extra_claims=extra)
+        vl = bff.get("/bff/meetings?status=waiting_for_evidence&limit=50", headers=hdrs)
+        vd = bff.get("/bff/meetings/mtg-e2e-wait-live", headers=hdrs)
+        assert vl.status_code == 200 and vd.status_code == 200
+        assert "wait_state" not in vl.json()["items"][0]
+        assert "wait_state" not in vd.json() and "wait_state" not in vd.json()["data"]
+        for leaked in ("rt-action-e2e-wait-1", "Provide turnover breakdown", "INTERNAL_CHAIR_REASON_E2E", "budget_used"):
+            assert leaked not in vl.text and leaked not in vd.text
+
+    # Read-only acceptance verifier passes end-to-end against real Consultation->BFF.
+    def _make_fetch(hdrs):
+        def _get(path):
+            if path == "/bff/me":
+                is_op = hdrs is op_headers
+                return {"data": {"operator_id": "op-alice" if is_op else "viewer-1",
+                                 "tenant_id": "tenant-a",
+                                 "roles": ["operator"] if is_op else ["viewer"]}}
+            r = bff.get(path, headers=hdrs)
+            if r.status_code >= 400:
+                raise RuntimeError(f"http_{r.status_code}")
+            return r.json()
+        return _get
+
+    viewer_headers = make_headers("viewer-1", roles=["viewer"], tenant="tenant-a")
+    report = maf.check_wait_evidence_readback(
+        _make_fetch(op_headers),
+        "mtg-e2e-wait-live",
+        expected_scope=("tenant-a", "MT-1", "pool:persona-alpha"),
+        expected_ticket_id="rt-action-e2e-wait-1",
+        viewer_fetch=_make_fetch(viewer_headers),
+        evidence_mode="deterministic_replay",
+    )
+    assert report["passed"] is True and report["verdict"] == "passed", report
+    assert report["viewer_negative"]["wait_state_withheld"] is True
+    assert "Provide turnover breakdown" not in json.dumps(report)
+    assert consult_store.get_meeting("mtg-e2e-wait-live") == stored_before
+
+
+@pytest.fixture
+def round_meeting():
+    import hashlib
+    from services.consultation import meeting_outputs
+
+    mid, source = "mtg-original", "chair-question"
+    identity = json.dumps(["tenant-a", mid, source], separators=(",", ":"))
+    tid = "rt-action-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    assignment = dict(assignee="persona-beta", assignee_kind="persona", acceptance_criterion="Compare both options")
+    receipt = dict(**assignment, source_action_id=source, action_id=tid, ticket_id=tid, state="open",
+                   deliverable="Options by persona-beta", source_refs=["facts:visible"], dispatch_error=None,
+                   downstream=meeting_outputs._action_ticket_downstream(tid), due_at="2026-12-29T03:00:00Z")
+    return dict(meeting_id=mid, tenant_id="tenant-a", meeting_type="MT-1", status="closed",
+                meeting_series={"meeting_type": "MT-1", "subject_ref": "pool:alpha"},
+                created_at="2026-12-29T01:00:00Z", closed_at="2026-12-29T04:00:00Z",
+                wait_state=dict(**assignment, meeting_id=mid, ticket_id=tid, status="timed_out",
+                                resumed_once=True, completed_rounds=[1, 2], question="internal question"),
+                actions=[], prior_actions=[], synthesis={"actions": [], "no_action_reason": f"Waiting on {tid}"},
+                in_round_actions=[receipt], action_decision_frozen=True,
+                case_file_items=[{"item_id": "facts:visible", "excerpt": "Two options"},
+                                 {"item_id": "facts:private", "scope": "persona_private"}])
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_closed_round_readback(consultation_meetings_stack, round_meeting, monkeypatch, resumed):
+    from services.consultation import meeting_outputs, workflow_executor
+
+    bff, store, _, upstream = consultation_meetings_stack
+    m = round_meeting
+    mid = m["meeting_id"]
+    row, = m["in_round_actions"]
+    tid = row["ticket_id"]
+    if resumed:
+        m["wait_state"]["status"] = "resumed"
+        m["prior_actions"] = [dict(row, meeting_id=mid, state="submitted", revision=1)]
+    ticket = dict(row, meeting_id=mid, owner=row["assignee"], state="submitted" if resumed else "open",
+                  revision=int(resumed), evidence_refs=[{"item_id": "facts:private", "excerpt": "hidden"},
+                                                       {"tenant_id": "other", "excerpt": "foreign"}])
+    ref = dict(action_id=tid, origin_meeting_id=mid, reviewing_meeting_id="mtg-next", submitted_revision=1,
+               reason="invalid_review_criterion_or_evidence", detail="criterion_changed")
+    calls = []
+
+    def read(tenant, action_id):
+        calls.append((tenant, action_id))
+        return {"status": "ok", "ticket": ticket}
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", read)
+    monkeypatch.setattr(store, "get_latest_failed_chair_review", lambda **kw: ref)
+    store.put_meeting(copy.deepcopy(m))
+    before = copy.deepcopy(store.get_meeting(mid))
+    base = "/bff/management/meetings"
+    path = f"{base}/{mid}"
+    listed = bff.get(base, headers=make_headers())
+    assert listed.status_code == 200 and "in_round_actions" not in listed.text and not calls
+    assert bff.get(path, headers=make_headers(tenant="other")).status_code == 404 and not calls
+    upstream.clear()
+    detail = bff.get(path, headers=make_headers()).json()
+    assert upstream == [("GET", f"/api/consult/meetings/{mid}")]
+    assert calls == [("tenant-a", tid)]
+    assert detail["in_round_actions"] == detail["data"]["in_round_actions"]
+    projected, = detail["in_round_actions"]
+    assert {k: projected[k] for k in row} == row
+    live = projected["live_owner_status"]["ticket"]
+    assert live["revision"] == int(resumed) and live["state"] == ticket["state"]
+    assert live["evidence_refs"] == []
+    assert projected.get("last_failed_chair_review", {}).get("submitted_revision") == (1 if resumed else None)
+    assert not detail["actions"] and not detail["synthesis"]["actions"]
+    assert "in_round_actions" not in detail["synthesis"] and not detail["prior_actions"]
+    assert "wait_state" not in detail and "wait_state" not in detail["data"]
+    assert "internal question" not in json.dumps(detail)
+    viewer = bff.get(path, headers=make_headers("reader", roles=["viewer"])).json()
+    anon, = viewer["in_round_actions"]
+    assert "persona-beta" not in json.dumps(anon) and "assignee" not in anon
+    assert "owner" not in anon["live_owner_status"]["ticket"]
+    monkeypatch.setattr(workflow_executor, "_api_get", lambda *_: detail)
+    proxy = workflow_executor._HttpMeetingStoreProxy(object(), mid, "trace")
+    assert proxy.get_meeting(mid)["in_round_actions"] == [row]
+    assert store.get_meeting(mid) == before
+
+
+def test_resumed_wait_on_existing_ticket_stays_prior_work(consultation_meetings_stack, round_meeting, monkeypatch):
+    from services.consultation import meeting_outputs
+
+    bff, store, _, _ = consultation_meetings_stack
+    m = round_meeting
+    m.pop("in_round_actions")
+    tid = "rt-action-older"
+    m["wait_state"].update(status="resumed", ticket_id=tid)
+    prior = dict(action_id=tid, ticket_id=tid, meeting_id="mtg-earlier", state="submitted", revision=1)
+    m["prior_actions"] = [prior]
+    store.put_meeting(m)
+    calls = []
+
+    def read(tenant, ticket_id):
+        calls.append((tenant, ticket_id))
+        return {"status": "ok", "ticket": prior}
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", read)
+    detail = bff.get("/bff/management/meetings/" + m["meeting_id"], headers=make_headers()).json()
+    assert calls == [("tenant-a", tid)]
+    assert not detail.get("in_round_actions") and not detail.get("wait_state")
+    action, = detail["prior_actions"]
+    assert (action["meeting_id"], action["ticket_id"]) == ("mtg-earlier", tid)
+
+
+@pytest.mark.parametrize("change", [
+    lambda m: m.pop("in_round_actions"),
+    lambda m: m.pop("wait_state"),
+    lambda m: m["wait_state"].update(tenant_id="other"),
+    lambda m: m["wait_state"].update(meeting_id="other"),
+    lambda m: m["wait_state"].update(ticket_id="older"),
+    lambda m: m["wait_state"].update(resumed_once=False),
+    lambda m: m["wait_state"].update(private=True),
+    lambda m: m["in_round_actions"][0].update(source_action_id="swapped"),
+    lambda m: m["in_round_actions"][0].update(tenant_id="other"),
+    lambda m: m["in_round_actions"][0].update(meeting_id="other"),
+    lambda m: m["in_round_actions"][0].update(dispatch_error="failed"),
+    lambda m: m["in_round_actions"][0].update(action_id="different"),
+    lambda m: m["in_round_actions"][0].pop("deliverable"),
+    lambda m: m["in_round_actions"][0]["downstream"].update(id="older"),
+    lambda m: m["in_round_actions"].append({"ticket_id": "another"}),
+    lambda m: m.update(status="waiting_for_evidence"),
+])
+def test_no_lookup_for_unbound_or_active_wait(round_meeting, change, monkeypatch):
+    from types import SimpleNamespace
+    from services.consultation import meetings, meeting_outputs
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+
+    m = round_meeting
+    change(m)
+    m["prior_actions_source"] = {"status": "ok"}
+    monkeypatch.setattr(meeting_outputs, "read_action_status", lambda *_: pytest.fail("unbound lookup"))
+    view = meetings.get_meeting_detail_view(SimpleNamespace(get_meeting=lambda _: m),
+                                            meeting_id=m["meeting_id"], tenant_id=m["tenant_id"])
+    if m["status"] != "closed":
+        assert view["in_round_actions"] == m["in_round_actions"]
+    result = shape_meeting_detail(view, is_operator=True, caller_user_id="op", snapshot_at="now", tenant_id="tenant-a")
+    assert not result.get("in_round_actions") and not result["data"].get("in_round_actions")
+
+
+@pytest.mark.parametrize("duplicate", ["receipt", "actions", "prior_actions"])
+@pytest.mark.parametrize("outage", ["denied", "unavailable", "wrong_origin"])
+def test_closed_round_reads_once_without_stale_owner_state(
+        consultation_meetings_stack, round_meeting, monkeypatch, duplicate, outage):
+    from services.consultation import meeting_outputs
+
+    bff, store, _, _ = consultation_meetings_stack
+    m = round_meeting
+    row, = m["in_round_actions"]
+    row.update(live_owner_status={"status": "ok", "ticket": {"state": "accepted"}},
+               last_failed_chair_review={"reason": "stale"})
+    if duplicate == "receipt":
+        m["in_round_actions"].append(copy.deepcopy(row))
+    elif duplicate == "actions":
+        m["synthesis"]["actions"] = [row]
+    else:
+        m["prior_actions"] = [row]
+    calls = []
+
+    def read(tenant, tid):
+        calls.append((tenant, tid))
+        if outage == "wrong_origin":
+            return {"status": "ok", "ticket": dict(row, meeting_id="other")}
+        return {"status": outage, "reason": "owner_read_failed"}
+
+    monkeypatch.setattr(meeting_outputs, "read_action_status", read)
+    store.put_meeting(m)
+    detail = bff.get("/bff/management/meetings/" + m["meeting_id"], headers=make_headers()).json()
+    assert calls == [("tenant-a", row["ticket_id"])]
+    assert bool(detail.get("in_round_actions")) == (duplicate == "receipt")
+    if duplicate == "receipt":
+        projected, = detail["in_round_actions"]
+        live = projected["live_owner_status"]
+        assert live["status"] == ("unavailable" if outage == "wrong_origin" else outage)
+        assert "ticket" not in live and "last_failed_chair_review" not in projected
+        assert detail["meta"]["surfaces"]["chair_review_readback"]["status"] == "unavailable"

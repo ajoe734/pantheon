@@ -1,49 +1,53 @@
 name: Persona Owner Contract
 
+# The 39-path pull_request trigger on dev moved to post-approval Branch CI Gate
+# (workflow_call from .github/workflows/branch-ci.yml using the exact same 39
+# patterns in scripts/ci_fast_checks.py:PERSONA_OWNER_CONTRACT_PATHS, gated by
+# the required "Service suites" check on the pinned merged PR tree). Pre-review
+# pushes run only .github/workflows/pr-fast-ci.yml; manual workflow_dispatch
+# remains available both for plain branch runs and exact-head PR merged trees.
+
 on:
-  pull_request:
-    branches: [dev]
-    paths:
-      - services/persona/**
-      - services/capital/**
-      - services/deployment/**
-      - services/governance/**
-      - services/registry/**
-      - services/runtime-manager/**
-      - services/control-plane/governance/**
-      - services/service_token_file.py
-      - services/dev-paper-principal-issuer/**
-      - scripts/*dev_paper_principal*.py
-      - scripts/test_governance_runtime_image.py
-      - scripts/test_dev_deployment_tenant.py
-      - scripts/dev_release_artifacts.py
-      - scripts/test_dev_release_artifacts.py
-      - scripts/dev_release_artifact_driver.py
-      - scripts/test_dev_release_artifact_driver.py
-      - scripts/capture_dev_artifact_baseline.py
-      - scripts/test_capture_dev_artifact_baseline.py
-      - scripts/dev_candidate_receipt.py
-      - scripts/test_dev_candidate_receipt.py
-      - scripts/dev_remote_guarded_exec.py
-      - scripts/dev_remote_watchdog.py
-      - scripts/test_dev_remote_guarded_exec.py
-      - scripts/fetch_dev_artifact_evidence.py
-      - scripts/test_fetch_dev_artifact_evidence.py
-      - scripts/dev_artifact_compensation_evidence.py
-      - scripts/compensate_cross_repo_release.sh
-      - scripts/test_dev_artifact_compensation_evidence.py
-      - scripts/test_deploy_nonprod_artifact_restore.py
-      - scripts/test_nonprod_dev_artifact_workflow.py
-      - scripts/run_dev_paper_baseline_with_diagnostics.sh
-      - scripts/test_dev_paper_release_stimulus.py
-      - docker-compose.yml
-      - docker-compose.control.yml
-      - scripts/deploy_nonprod_vm.sh
-      - .github/workflows/nonprod-deploy.yml
-      - services/control-plane/bff/**
-      - tests/persona_capital_write_owner/**
-      - .github/workflows/persona-owner-contract.yml
+  workflow_call:
+    inputs:
+      expected_head_sha:
+        description: "Exact PR head commit SHA"
+        required: true
+        type: string
+      pr_number:
+        description: "Open dev PR number"
+        required: true
+        type: string
+      base_ref:
+        description: "Base branch to merge PR head into"
+        required: false
+        default: "dev"
+        type: string
+      pinned_base_sha:
+        description: "Pinned base commit SHA from Branch CI Gate prepare-merge"
+        required: true
+        type: string
+      expected_merge_tree:
+        description: "Expected merged tree OID from Branch CI Gate prepare-merge"
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      expected_head_sha:
+        description: "Optional exact PR head commit SHA"
+        required: false
+        default: ""
+        type: string
+      pr_number:
+        description: "Optional open dev PR number to test merged into live base_ref"
+        required: false
+        default: ""
+        type: string
+      base_ref:
+        description: "Base branch for PR merged-tree manual dispatch"
+        required: false
+        default: "dev"
+        type: string
 
 permissions:
   contents: read
@@ -71,10 +75,60 @@ jobs:
       TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/gov_approval_test
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ inputs.pinned_base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ inputs.expected_merge_tree || '' }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT" == "workflow_call" || -n "$PINNED_BASE_SHA" || -n "$EXPECTED_MERGE_TREE" ]]; then
+            python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+              --event workflow_call \
+              --expected-head-sha "$EXPECTED_HEAD_SHA" \
+              --pr-number "$PR_NUMBER" \
+              --base-ref "$BASE_REF" \
+              --github-sha "$HEAD_SHA" \
+              --pinned-base-sha "$PINNED_BASE_SHA" \
+              --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+              --require-pinned-base \
+              --workflow-path .github/workflows/persona-owner-contract.yml
+          elif [[ "$EVENT" == "workflow_dispatch" && -n "$PR_NUMBER" ]]; then
+            python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+              --event "$EVENT" \
+              --expected-head-sha "$EXPECTED_HEAD_SHA" \
+              --pr-number "$PR_NUMBER" \
+              --base-ref "$BASE_REF" \
+              --ref-name "$REF_NAME" \
+              --github-sha "$HEAD_SHA" \
+              --repo "$REPO" \
+              --pin-base \
+              --workflow-path .github/workflows/persona-owner-contract.yml
+          elif [[ "$EVENT" == "workflow_dispatch" && -n "$EXPECTED_HEAD_SHA" ]]; then
+            if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "expected_head_sha must be a full lowercase commit SHA" >&2
+              exit 1
+            fi
+            if [[ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]]; then
+              echo "dispatch head mismatch: expected ${EXPECTED_HEAD_SHA}, got ${HEAD_SHA}" >&2
+              exit 1
+            fi
+            echo "Validated exact manual branch head ${HEAD_SHA}"
+          else
+            echo "Manual workflow_dispatch without PR inputs; running on checked-out ref ${REF_NAME} (${HEAD_SHA})"
+          fi
       - name: Fetch immutable lease controller for compensation fixtures
         run: |
-          git fetch --no-tags --depth=1 origin 40b2926c4ef34a780e0cd4ff761de9966fdc1829
-          git cat-file -e 40b2926c4ef34a780e0cd4ff761de9966fdc1829^{commit}
+          git fetch --no-tags --depth=1 origin 6619ff9c08273afc72fbf1984106b488ba9b2741
+          git cat-file -e 6619ff9c08273afc72fbf1984106b488ba9b2741^{commit}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"

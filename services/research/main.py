@@ -6,6 +6,7 @@ import copy
 import asyncio
 import hashlib
 import heapq
+import http.client
 import json
 import json as _json
 import logging
@@ -48,7 +49,7 @@ from services.registry.strategy_artifact import (
 )
 from services.registry.storage import get_store as get_registry_store
 from services.research.alpha_templates import list_alpha_template_views, summarize_alpha_template_evaluation
-from services.research.alpha_replication.admission import ReplicationAdmissionStore
+from services.research.alpha_replication.admission import AlphaGateReadback, ReplicationAdmissionStore
 from services.research.alpha_replication.queue import AlphaReplicationQueue
 from services.research.experiments import (
     ExperimentRegistryWritebackError,
@@ -1343,7 +1344,7 @@ def _build_alpha_replication_entry(
 def _approved_template_receipts(demands):
     for demand in demands:
         attempts = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
-        for receipt in attempts.values():
+        for attempt_id, receipt in attempts.items():
             if not isinstance(receipt, dict):
                 continue
             reg = receipt.get("registration")
@@ -1352,7 +1353,29 @@ def _approved_template_receipts(demands):
                 continue
             spec_id = str(reg.get("source_strategy_spec_id") or (artifact.get("lineage") or {}).get("source_strategy_spec_id") or "").strip()
             if spec_id:
-                yield spec_id, demand, reg, artifact
+                yield spec_id, demand, attempt_id, receipt
+
+
+def _alpha_registry_reader(tenant_id):
+    """Only exact owner reads, with a shared deadline for this board request."""
+    base = os.getenv("PANTHEON_REGISTRY_URL", "http://registry:8087").rstrip("/")
+    deadline = time.monotonic() + 2.0
+
+    def read(resource, registry_id):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or registry_id in (".", ".."):
+            return {}
+        try:
+            view = _retrain_call(
+                step="read_alpha_gate", service="registry", method="GET", tenant_id=tenant_id,
+                token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", timeout=min(remaining, 1.0),
+                url=f"{base}/api/registry/{resource}/{urllib.parse.quote(registry_id, safe='')}",
+            )
+        except (_RetrainFailure, _OwnerRejection, http.client.IncompleteRead):
+            return {}
+        return view.get("entry") if isinstance(view, dict) else {}
+
+    return read
 
 
 @app.get("/api/research-orchestrator/alpha-replication/entries")
@@ -1382,7 +1405,22 @@ def list_alpha_replication_entries(
         queue_entries.extend(AlphaReplicationQueue(active_dir).list_all())
 
     demands = research_demand_store.list(tenant_id)
-    expected_specs.update(spec for spec, *_ in _approved_template_receipts(demands))
+    templates = list(_approved_template_receipts(demands))
+    expected_specs.update(spec for spec, *_ in templates)
+    # Ambiguous duplicate sources retain their original count and projection,
+    # but cannot supply proof for one another.
+    ambiguous = set()
+    by_spec = {}
+    for spec, demand, attempt, receipt in templates:
+        if spec in by_spec:
+            ambiguous.add(spec)
+        by_spec[spec] = (demand, attempt, receipt)
+    admissions_by_spec = {}
+    for admission in admissions:
+        spec = admission.get("strategy_spec_id")
+        if admissions_by_spec.setdefault(spec, admission) != admission:
+            ambiguous.add(spec)
+    proof = AlphaGateReadback(tenant_id, active_dir, store, _alpha_registry_reader(tenant_id))
 
     queue_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
     for entry in queue_entries:
@@ -1391,7 +1429,10 @@ def list_alpha_replication_entries(
         entry_tenant = str(entry.get("tenant_id") or "").strip()
         entry_spec_id = str(entry.get("strategy_spec_id") or "").strip()
         if entry_tenant == tenant_id and entry_spec_id:
-            queue_by_key[(entry_tenant, entry_spec_id)] = entry
+            key = (entry_tenant, entry_spec_id)
+            if key in queue_by_key and queue_by_key[key] != entry:
+                ambiguous.add(entry_spec_id)
+            queue_by_key[key] = entry
 
     results: List[Dict[str, Any]] = []
     seen_specs: set[str] = set()
@@ -1406,9 +1447,14 @@ def list_alpha_replication_entries(
             continue
         seen_specs.add(spec_id)
         queue_entry = queue_by_key.get((adm_tenant, spec_id))
-        results.append(_build_alpha_replication_entry(admission, queue_entry))
+        row = _build_alpha_replication_entry(admission, queue_entry)
+        if (spec_id not in ambiguous and row["queue_status"] == "completed"
+                and proof.passed(admission, queue_entry, by_spec.get(spec_id))):
+            row["replication_gate"] = {"passed": True}
+        results.append(row)
 
-    for spec_id, demand, reg, artifact in _approved_template_receipts(demands):
+    for spec_id, demand, _, receipt in templates:
+        reg, artifact = receipt["registration"], receipt["artifact"]
         if spec_id in seen_specs:
             continue
         seen_specs.add(spec_id)
@@ -4414,9 +4460,20 @@ def reconcile_persona_research_demands(
     if not persona_id:
         raise HTTPException(status_code=422, detail="persona_id is required")
     rows = research_demand_store.reconcile(tenant_id, persona_id, list(body.get("members") or []))
-    _search_demand_templates(rows)
-    _refresh_collector_query_plan(tenant_id)
-    return {"demands": rows, "count": len(rows)}
+    # The persona cycle reads with ``search: false`` until it has recorded this cycle's discovery. Every
+    # answer after that read, error or not, confirms the hold so the cycle knows it owes the trigger.
+    deferred = body.get("search") is False
+    if not deferred:
+        _search_demand_templates(rows)
+    try:
+        _refresh_collector_query_plan(tenant_id)
+    except Exception as exc:
+        if not deferred:
+            raise
+        raise HTTPException(status_code=getattr(exc, "status_code", 500),
+                            detail=getattr(exc, "detail", "Internal Server Error"),
+                            headers={"X-Template-Search": "deferred"}) from exc
+    return {"demands": rows, "count": len(rows), **({"search": "deferred"} if deferred else {})}
 
 
 @app.post("/api/research/persona-demands/{demand_id}/actions")

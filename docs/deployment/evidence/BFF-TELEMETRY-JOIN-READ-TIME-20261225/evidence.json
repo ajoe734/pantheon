@@ -1,0 +1,32 @@
+{
+  "task_id": "BFF-TELEMETRY-JOIN-READ-TIME-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "evidence_scope": "functional (source and local tests); hosted verification belongs to the operator acceptance task",
+  "manifest_sync_required": false,
+  "change": {
+    "rule": "management_read_models/service.py _pulse_matching_record compares a record with the later of the request snapshot and the receive time of its owner response",
+    "receive_time": "stamp_owner_response() carries it on the response; full precision, because the production utc_now passed to the services is whole seconds",
+    "stamped_reads": ["strategy telemetry summaries (strategy list, detail, paper-results)", "Trading Pulse telemetry summaries", "paper-results pool equity history"],
+    "joined_record_values": "_pulse_performance reads the values of a joined record up to that record's own collected_at, so its metric_at and equity observations are not dropped; with no heartbeat during the request this equals snapshot_at",
+    "no_added": ["owner read", "retry", "cache", "setting", "time tolerance constant"]
+  },
+  "not_changed_by_code_reference": {
+    "monitoring_sessions": "paper_fleet_reconciler.py _open_monitoring_session, _end_monitoring_session and _reap_stale_monitoring_sessions write started_at, ended_at and last_heartbeat_at, never collected_at or last_event_at, so the time comparison of _pulse_matching_record does not apply to the reconciler rows. tests/test_trading_pulse_monitoring_session_scope.py is unchanged and passes.",
+    "drift_reports": "list_paper_live_drift_reports is not a telemetry record and feeds only baseline_comparison; still compared with snapshot_at. Whether its producer can stamp a time during a request was not investigated."
+  },
+  "verification": {
+    "new_tests_on_base_code": "6 failed (test_strategy_paper_results.py, test_bff_b3_trading_pulse.py); base given an unused _owner_received_at name so monkeypatch could set it",
+    "five_scoped_test_files_after": "197 passed, 1 failed; the failure (strategies/test_router_isolation.py::test_hide_retired_personas_without_state_filter_avoids_17_page_scan_over_3400_strategies) also fails on the base code",
+    "related_bff_files": "62 test files matching Trading Pulse, cockpit or strategy routes, run per file on both trees: no failing test name after the change that is absent from the base run. The base run used a git-archive export, so its git-dependent tests fail there and pass in the worktree. 11 files exit non-zero after the change.",
+    "far_future_receive_clock": "same files with the receive clock at 2099-01-01 (cockpit_tenant_read_model excluded, snapshot_freshness run separately: 10 passed): two extra failures in test_cockpit_fanout_cpu.py and test_control_room_cpu_inventory.py under 8-way parallel load; both files pass alone with the real clock (13 passed, 1 skipped)",
+    "no_heartbeat_equality": "strategy list, detail and paper-results for the three accounts recorded 2026-12-15 and Trading Pulse for those and for the rows recorded 2026-11-25 dumped by base and changed code: 4226 lines, no difference"
+  },
+  "changed_existing_tests": [
+    {
+      "test": "tests/test_bff_b3_trading_pulse.py::test_operator_rejects_mismatched_telemetry",
+      "change": "pins the receive clock to SNAP; parametrization and assertions unchanged",
+      "reason": "its future record is collected_at 2027-01-01. With the real receive clock that record stops being later than the owner response on 2027-01-01 and the unchanged test would start failing."
+    }
+  ]
+}

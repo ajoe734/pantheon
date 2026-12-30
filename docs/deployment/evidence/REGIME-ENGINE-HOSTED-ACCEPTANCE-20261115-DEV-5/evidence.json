@@ -1,0 +1,74 @@
+{
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-5",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_commit": "214070b3baeadb434dd6f2ac09e01fa26b97b0b1",
+  "scope": "Read-only capture and gap report, developed and tested offline. No hosted call, approval, evaluation, training or write. Governance approval of the model and all hosted acceptance stay on the original task.",
+  "artifacts_sha256": {
+    "acceptance/regime_capture.py": "dfe551ab61493441e8e2df1fe35787a66e378df4101f967e0144e9f4ea3f1610",
+    "acceptance/test_regime_capture.py": "c0e84008d9aff52ac24aedb6a0f436323cfcff7703413b18ef907457ae77ce80",
+    ".github/workflows/persona-day-acceptance.yml": "18db2b59ea1f61c06933800bc515496941284dadf670a95be4a12264f0a21807"
+  },
+  "commands": {
+    "workflow_step": "timeout 120s python3 -I acceptance/regime_capture.py",
+    "capture_on_authorized_host": "ACCEPTANCE_BFF_URL=... ACCEPTANCE_VIEWER_CLIENT_ID=... ACCEPTANCE_VIEWER_CLIENT_SECRET=... ACCEPTANCE_REGISTRY_URL=... ACCEPTANCE_REGISTRY_TOKEN=... python3 -I acceptance/regime_capture.py --tenant TENANT --session YYYY-MM-DD --originals ORIGINALS_DIR --out NEW_EMPTY_DIR",
+    "verdict": "python -m acceptance.regime_hosted NEW_EMPTY_DIR --tenant TENANT --session YYYY-MM-DD"
+  },
+  "files": {
+    "models": {
+      "source_interface": "Registry GET /api/registry/entries/{registry_id} for the ids in the market state",
+      "available_to_workflow_identity": "no: no Registry URL or read identity is configured",
+      "needs": "ACCEPTANCE_REGISTRY_URL and ACCEPTANCE_REGISTRY_TOKEN, plus a captured market state"
+    },
+    "market": {
+      "source_interface": "Registry GET /api/registry/regime/market-state/TW/{session}",
+      "available_to_workflow_identity": "no: same as models",
+      "needs": "ACCEPTANCE_REGISTRY_URL and ACCEPTANCE_REGISTRY_TOKEN"
+    },
+    "evaluations": {
+      "source_interface": "No read interface. Saved success receipts only.",
+      "available_to_workflow_identity": "no",
+      "can_be_saved_by": "persona_cycle_controller.observe_regime, the existing caller of POST /api/registry/regime/evaluate. It keeps no receipt today, and saving one needs a separate change. Past responses are not recoverable from this capture."
+    },
+    "strategies": {
+      "source_interface": "No HTTP interface keeps owner_tenant.",
+      "available_to_workflow_identity": "no",
+      "can_be_saved_by": "Registry owner export of RegimeStore.list_regimes rows for the tenant, TW and session"
+    },
+    "roster": {
+      "source_interface": "Personas: BFF GET /bff/personas. Jobs: no BFF cron reader.",
+      "available_to_workflow_identity": "personas expected readable (not exercised on hosted); jobs no",
+      "can_be_saved_by": "persona_cycle_controller registrar pass report['jobs'], saved as roster.json {\"jobs\": {...}}"
+    },
+    "runs": {
+      "source_interface": "No BFF cron reader.",
+      "available_to_workflow_identity": "no",
+      "can_be_saved_by": "persona_cycle_controller registrar pass, full cron.runs listing per job (entries, total, hasMore=false)"
+    },
+    "packets": {
+      "source_interface": "BFF GET /bff/ooda/packets, all pages",
+      "available_to_workflow_identity": "expected readable (not exercised on hosted); any redacted reference makes the file missing"
+    }
+  },
+  "model_status": {
+    "hosted": "unknown",
+    "reason": "No hosted read was made by this task. With a Registry read identity the report gives approved, candidate, other or none_visible per model family; otherwise unknown."
+  },
+  "hand_back": "On the original task: after independent review and merge, read the regime-capture.json artifact of persona-day-acceptance for the gap list. Human/Ops supplies the Registry read identity and the originals above from one accepted release pair, runs capture then verdict, and records release identity, provenance, hashes and verdict there. A complete capture is not a pass.",
+  "verification": {
+    "command": "python -m pytest -q acceptance/test_regime_capture.py acceptance/test_regime_hosted.py acceptance/test_persona_day.py",
+    "exit_code": 0,
+    "passed": 226,
+    "skipped": 1,
+    "environment": "temporary venv with pytest, jsonschema, pydantic, fastapi, httpx, pyyaml",
+    "isolated_run": "env -i /usr/bin/python3 -I acceptance/regime_capture.py with no identity: exit 0, complete=false, all seven files listed missing"
+  },
+  "runtime": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "hosted_calls_by_this_task": 0,
+    "growth": "One regime-capture.json of a few KB per existing persona-day run, in the existing artifact with 30-day retention. Raw captures use a temporary directory removed on exit."
+  },
+  "manifest_sync_required": false
+}

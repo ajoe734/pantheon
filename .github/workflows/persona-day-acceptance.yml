@@ -32,6 +32,13 @@ jobs:
         if: always()
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: timeout 120s python3 -I acceptance/pool_risk_snapshot_day.py | tee pool-risk-snapshot-day.json
+      # Capture and gap report only (GET only); it judges nothing and never changes the two verdicts above.
+      # The log and artifact hold counts, hashes, versions and gap codes; captured records are discarded.
+      - name: Regime originals readable (GET only; viewer identity)
+        if: always()
+        continue-on-error: true
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: timeout 120s python3 -I acceptance/regime_capture.py | tee regime-capture.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -39,4 +46,5 @@ jobs:
           path: |
             persona-day.json
             pool-risk-snapshot-day.json
+            regime-capture.json
           retention-days: 30

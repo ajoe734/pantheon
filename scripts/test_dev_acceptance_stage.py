@@ -4,8 +4,8 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
-import stat
 import subprocess
 import sys
 import traceback
@@ -13,6 +13,8 @@ import warnings
 from pathlib import Path
 
 import pytest
+
+from scripts.test_evolution_research_owner_readback import served as owner_server  # noqa: F401
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dev_acceptance_stage as stage  # noqa: E402
@@ -120,7 +122,93 @@ def test_repo_probes_dir_has_no_daily_state_probe():
     assert "probe:persona-day" not in {p["id"] for p in stage.discover_probes(repo_probes)}
 
 
+REPO_ACCEPTANCE = Path(__file__).resolve().parent.parent / "acceptance"
+
+# Every probe the repository had when it was pinned. Only a state probe may be added without editing this.
+PINNED_PROBE_IDS = (
+    "probe:case-file-research-demand-evidence",
+    "probe:case-file-research-evidence",
+    "probe:cockpit-roster-under-concurrent-reads",
+    "probe:daily-bars-volume",
+    "probe:discovery-pipeline",
+    "probe:meeting-action-followthrough",
+    "probe:meeting-review-disposition",
+    "probe:mgmt-evolution-pages-readable",
+    "probe:mgmt-registry-pages-readable",
+    "probe:mgmt-strategy-meeting-research-readable",
+    "probe:paper-corporate-action-quantity",
+    "probe:paper-ledger-carry-across-bindings",
+    "probe:paper-ledger-published-positions",
+    "probe:paper-parked-decision-superseded",
+    "probe:paper-parked-operator-pause",
+    "probe:paper-pool-drawdown-ladder",
+    "probe:paper-producer-functional",
+    "probe:paper-risk-facts-available",
+    "probe:paper-risk-journey",
+    "probe:paper-risk-policy-binding",
+    "probe:persona-member-book-admission",
+    "probe:persona-member-book-official-open",
+    "probe:persona-pool-member-rules",
+    "probe:persona-pool-refill",
+    "probe:persona-research-authority-readback",
+    "probe:persona-risk-profile-change",
+    "probe:persona-tool-capability-request-readback",
+    "probe:persona-tool-gap-intake-readback",
+    "probe:persona-tool-mcp-registration-readback",
+    "probe:persona-tool-profile-revision-readback",
+    "probe:source-retention-dry-run",
+    "probe:trade-journey-parked-expired",
+    "probe:trade-journey-quantity-adjustment",
+    "probe:trade-journey-readable",
+    "probe:trading-pulse-operator",
+)
+PINNED_CONTAINER_PROBES = {
+    "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
+    "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
+    "probe:paper-ledger-published-positions": "paper-fleet-reconciler",
+    "probe:paper-parked-decision-superseded": "paper-signal-producer",
+    "probe:paper-parked-operator-pause": "paper-signal-producer",
+    "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
+    "probe:paper-risk-facts-available": "paper-signal-producer",
+    "probe:daily-bars-volume": "persona",
+    "probe:source-retention-dry-run": "persona",
+    # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
+    "probe:persona-tool-capability-request-readback": "persona",
+    "probe:persona-tool-profile-revision-readback": "persona",
+    "probe:persona-tool-gap-intake-readback": "persona",
+    "probe:persona-tool-mcp-registration-readback": "persona",
+    "probe:persona-research-authority-readback": "research-orchestrator-svc",
+}
+
+
+def _new_state_probes(probes, state):
+    """``{probe id: compose service}`` of state probes added beyond the pinned ones, each checked for legality.
+
+    An addition missing from ``state`` is a release probe: it is not returned, so the exact comparisons fail.
+    """
+    import yaml
+
+    services = yaml.safe_load((REPO_ACCEPTANCE.parent / "docker-compose.yml").read_text())["services"]
+    added = {}
+    for item in probes:
+        name = item["id"].removeprefix("probe:")
+        if item["id"] in PINNED_PROBE_IDS or name not in state:
+            continue
+        assert item["executable"] and item["owner"] == state[name]["owner"], item
+        assert item["compose_service"] in services, item
+        added[item["id"]] = item["compose_service"]
+    return added
+
+
+def _repo_probes():
+    return stage.discover_probes(REPO_ACCEPTANCE / "probes"), stage.load_state_probes(REPO_ACCEPTANCE / "state_probes.json")
+
+
 def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
+    _assert_release_replay(*_repo_probes())
+
+
+def _assert_release_replay(probes, state):
     # identity passed; the persona-day daily probe is not a release probe, so it is not run at all.
     repo_root = Path(__file__).resolve().parent.parent
     stripped_env = {
@@ -139,11 +227,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     container_services_seen = []
 
     def local_container_transport(remote_command, *, stdin_text, env, timeout):
-        for svc in ("source-ingest-scheduler", "paper-fleet-reconciler", "paper-signal-producer",
-                    "persona", "research-orchestrator-svc"):
-            if f"com.docker.compose.service={svc}" in remote_command:
-                container_services_seen.append(svc)
-                break
+        container_services_seen.extend(re.findall(r"com\.docker\.compose\.service=([A-Za-z0-9_.-]+)", remote_command))
         done = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
             input=stdin_text, env=stripped_env, cwd=repo_root,
@@ -151,64 +235,20 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         )
         return done.returncode, done.stdout, done.stderr
 
-    results = stage.run_stage(probes=stage.discover_probes(
-        repo_root / "acceptance" / "probes"), identity=IDENT,
+    results = stage.run_stage(probes=probes, identity=IDENT,
         base_env=stripped_env,
         container_transport=local_container_transport, identity_fn=OK)
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
-    assert [r["id"] for r in results] == [
-        "check:deployed-pair-identity",
-        "probe:case-file-research-demand-evidence",
-        "probe:case-file-research-evidence",
-        "probe:cockpit-roster-under-concurrent-reads",
-        "probe:daily-bars-volume",
-        "probe:discovery-pipeline",
-        "probe:meeting-action-followthrough",
-        "probe:meeting-review-disposition",
-        "probe:mgmt-evolution-pages-readable",
-        "probe:mgmt-registry-pages-readable",
-        "probe:mgmt-strategy-meeting-research-readable",
-        "probe:paper-corporate-action-quantity",
-        "probe:paper-ledger-carry-across-bindings",
-        "probe:paper-ledger-published-positions",
-        "probe:paper-parked-decision-superseded",
-        "probe:paper-parked-operator-pause",
-        "probe:paper-pool-drawdown-ladder",
-        "probe:paper-producer-functional",
-        "probe:paper-risk-facts-available",
-        "probe:paper-risk-journey",
-        "probe:paper-risk-policy-binding",
-        "probe:persona-member-book-admission",
-        "probe:persona-member-book-official-open",
-        "probe:persona-pool-member-rules",
-        "probe:persona-pool-refill",
-        "probe:persona-research-authority-readback",
-        "probe:persona-risk-profile-change",
-        "probe:persona-tool-capability-request-readback",
-        "probe:persona-tool-gap-intake-readback",
-        "probe:persona-tool-mcp-registration-readback",
-        "probe:persona-tool-profile-revision-readback",
-        "probe:trade-journey-parked-expired",
-        "probe:trade-journey-quantity-adjustment",
-        "probe:trade-journey-readable",
-        "probe:trading-pulse-operator",
-    ]
-    assert container_services_seen == [
-        "source-ingest-scheduler",
-        "paper-fleet-reconciler",
-        "paper-fleet-reconciler",
-        "paper-fleet-reconciler",
-        "paper-signal-producer",
-        "paper-signal-producer",
-        "paper-signal-producer",
-        "paper-signal-producer",
-        "research-orchestrator-svc",
-        "persona",
-        "persona",
-        "persona",
-        "persona",
-    ]
+    added = _new_state_probes(probes, state)
+    assert [r["id"] for r in results] == ["check:deployed-pair-identity", *sorted([*PINNED_PROBE_IDS, *added])]
+    # One transport call per container probe, in probe order, each to its declared service.
+    assert container_services_seen == [svc for _, svc in sorted({**PINNED_CONTAINER_PROBES, **added}.items())]
+    for item in results:
+        if item["id"] in added:  # without container inputs a new state probe skips, never passes
+            assert item["status"] == "skipped" and item["exit_code"] == 77, item
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
+                     "probe:daily-bars-volume",
+                     "probe:source-retention-dry-run",
                      "probe:paper-corporate-action-quantity",
                      "probe:paper-ledger-carry-across-bindings",
                      "probe:paper-ledger-published-positions",
@@ -456,9 +496,12 @@ def test_cli_exit_code_is_unchanged_in_all_three_crawl_cases(tmp_path, monkeypat
     for key, value in VIEWER_ENV.items():
         monkeypatch.setenv(key, value)
     manifest = REPLAY_45684275970 if case == "failed" else _manifest([_route("/management/cockpit")], True)
+    monkeypatch.setattr(stage, "_cross_page_check", lambda *a: stage._result(
+        {"id": stage.CROSS_PAGE_ID, "kind": "check", "owner": stage.CROSS_PAGE_OWNER}, "passed"))
+    monkeypatch.setattr(stage, "mint_viewer_token", lambda *a, **kw: TOKEN)
     original = stage.crawl_check
     monkeypatch.setattr(stage, "crawl_check", lambda **kw: original(
-        **kw, minter=lambda *a: TOKEN, runner=_writer(manifest, code=0 if case == "passed" else 1)))
+        **kw, runner=_writer(manifest, code=0 if case == "passed" else 1)))
     out, crawl_out = tmp_path / "v.json", tmp_path / "crawl.json"
     prepared = "failure" if case == "skipped" else "success"
     argv = _cli_argv(tmp_path, out, ["--crawl-frontend-dir", str(_frontend(tmp_path)),
@@ -485,13 +528,101 @@ def test_cli_internal_crawl_error_is_skipped_not_passed(tmp_path, monkeypatch):
     assert verdict["acceptance"] == "pending" and verdict["checks"][-1]["reason"] == "crawl_internal_error"
 
 
-def test_without_crawl_flag_the_release_probe_stage_is_unchanged(tmp_path, monkeypatch):
+def test_cross_page_missing_viewer_without_crawl_is_pending(tmp_path, monkeypatch):
+    monkeypatch.delenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", raising=False)
     _identity_ok(monkeypatch)
     out = tmp_path / "v.json"
     assert stage.main(_cli_argv(tmp_path, out, [])) == 0
     verdict = json.loads(out.read_text())
-    assert verdict["acceptance"] == "passed"
-    assert [c["id"] for c in verdict["checks"]] == ["check:deployed-pair-identity"]
+    assert verdict["acceptance"] == "pending"
+    assert [c["id"] for c in verdict["checks"]] == ["check:deployed-pair-identity", stage.CROSS_PAGE_ID]
+    assert verdict["checks"][-1]["detail"] == "viewer_config_missing"
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_cross_page_post_switch_http_verdict_never_rolls_back(tmp_path, monkeypatch, capsys, mismatch):
+    from scripts.test_probe_management_cross_page_invariants import ENV, TOKEN, PRIVATE, sample, serve
+
+    pages = sample()
+    if mismatch:
+        pages["exposure"]["data"]["summary"]["currency"] = PRIVATE
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    original = stage.crawl_check
+    record = {}
+    monkeypatch.setattr(stage, "crawl_check", lambda **kw: original(
+        **kw, runner=_writer(_manifest([_route("/management/cockpit")], True), record=record)))
+    out, crawl = tmp_path / "verdict.json", tmp_path / "crawl.json"
+    with serve(pages) as (url, calls):
+        args = _cli_argv(tmp_path, out, ["--crawl-frontend-dir", str(_frontend(tmp_path)),
+                                       "--crawl-prepared", "success", "--crawl-out", str(crawl)])
+        for flag in ("--fe-url", "--bff-url"):
+            args[args.index(flag) + 1] = url
+        assert stage.main(args) == 0
+        assert [c for c in calls if c[0] != "GET"] == [("POST", "/bff/auth/dev-login")]
+    assert record["env"]["BFF_AUTH_TOKEN"] == TOKEN
+    verdict = json.loads(out.read_text())
+    cross = verdict["checks"][-2]
+    assert cross["id"] == stage.CROSS_PAGE_ID and "risk" in cross["endpointSeconds"]
+    assert verdict["acceptance"] == cross["status"] == ("failed" if mismatch else "passed")
+    assert verdict["checks"][-1]["status"] == "passed"
+    assert "deployed: `success`" in summary.read_text()
+    if mismatch:
+        assert verdict["failed"][0]["id"] == stage.CROSS_PAGE_ID and "pnl" in summary.read_text()
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err + out.read_text() + summary.read_text() + crawl.read_text()
+    assert all(secret not in combined for secret in (TOKEN, PRIVATE, *ENV.values()))
+
+
+def test_cross_page_identity_failure_prevents_login(monkeypatch):
+    check = stage._cross_page_check(IDENT, [{"id": "check:deployed-pair-identity", "status": "failed"}],
+                                    lambda *a: pytest.fail("login before identity"))
+    assert check["status"] == "skipped" and check["detail"] == "stack_not_verified"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_cross_page_stage_login_timeout_before_shared_deadline(tmp_path, monkeypatch, wrapped):
+    _identity_ok(monkeypatch)
+    for key, value in VIEWER_ENV.items():
+        monkeypatch.setenv(key, value)
+    timeouts = []
+
+    def timeout_login(request, *, timeout):
+        timeouts.append(timeout)
+        error = TimeoutError(VIEWER_ENV["ACCEPTANCE_VIEWER_CLIENT_SECRET"])
+        if wrapped:
+            raise stage.urllib.error.URLError(error)
+        raise error
+
+    monkeypatch.setattr(stage.urllib.request, "urlopen", timeout_login)
+    out = tmp_path / "v.json"
+    assert stage.main(_cli_argv(tmp_path, out, [])) == 0
+    assert timeouts == [10]
+    cross = json.loads(out.read_text())["checks"][-1]
+    assert cross["status"] == "failed" and cross["detail"] == "login.timeout"
+    assert VIEWER_ENV["ACCEPTANCE_VIEWER_CLIENT_SECRET"] not in out.read_text()
+
+
+@pytest.mark.parametrize("payload", [{}, {"access_token": None}])
+def test_cross_page_missing_viewer_token_preserves_crawl_error(monkeypatch, payload):
+    monkeypatch.setattr(stage.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(json.dumps(payload).encode()))
+    with pytest.raises(RuntimeError, match="^no_access_token$"):
+        stage.mint_viewer_token(IDENT["bff_url"], "viewer", "secret")
+
+
+def test_cross_page_warning_alone_has_clean_detail(monkeypatch):
+    import probe_management_cross_page_invariants as cross_page
+    from scripts.test_probe_management_cross_page_invariants import ENV, sample, serve, simulate_read_times
+
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    simulate_read_times(monkeypatch, cross_page, risk=5.1)
+    with serve(sample()) as (url, _):
+        check = stage._cross_page_check({"bff_url": url}, _passing_probe_results(), stage.mint_viewer_token)
+    assert check["status"] == "passed" and check["detail"] == ">5s warning: risk"
 
 
 # --- failed-read detail (ACCEPTANCE-CRAWL-CARRY-FAILED-READS-20261126) ----------------------------
@@ -1069,26 +1200,54 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     assert runner_calls == []
     assert all(r["status"] == "failed" for r in results[1:])
 
+    _assert_repo_declarations(*_repo_probes())
+
+
+def _assert_repo_declarations(probes, state):
     # The hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
-    repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "acceptance" / "probes")}
-    expected_container = {
-        "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
-        "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
-        "probe:paper-ledger-published-positions": "paper-fleet-reconciler",
-        "probe:paper-parked-decision-superseded": "paper-signal-producer",
-        "probe:paper-parked-operator-pause": "paper-signal-producer",
-        "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
-        "probe:paper-risk-facts-available": "paper-signal-producer",
-        "probe:daily-bars-volume": "source-ingest-scheduler",
-        # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
-        "probe:persona-tool-capability-request-readback": "persona",
-        "probe:persona-tool-profile-revision-readback": "persona",
-        "probe:persona-tool-gap-intake-readback": "persona",
-        "probe:persona-tool-mcp-registration-readback": "persona",
-        "probe:persona-research-authority-readback": "research-orchestrator-svc",
-    }
-    assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert sum(1 for p in repo_probes.values() if p.get("compose_service")) == 13
+    found = {p["id"]: p for p in probes}
+    added = _new_state_probes(probes, state)
+    assert sorted(found) == sorted([*PINNED_PROBE_IDS, *added])
+    declared = {pid: p["compose_service"] for pid, p in found.items() if p["compose_service"]}
+    assert declared == {**PINNED_CONTAINER_PROBES, **added}
+
+
+def _with_added_probe(tmp_path, *, service="source-ingest-scheduler", classified=True):
+    """The repository's probes plus one isolated new probe, and the matching classification."""
+    header = f"# acceptance-compose-service: {service}\n" if service else ""
+    probe(tmp_path, "source-new-state", "#!/usr/bin/env python3\n# acceptance-owner: OWN-NEW\n"
+          + header + "raise SystemExit(77)\n")
+    probes, state = _repo_probes()
+    if classified:
+        state = {**state, "source-new-state": {"id": "source-new-state", "owner": "OWN-NEW", "reason": "daily"}}
+    return sorted([*probes, *stage.discover_probes(tmp_path)], key=lambda p: p["id"]), state
+
+
+def test_new_state_probe_with_a_real_compose_service_is_accepted(tmp_path):
+    probes, state = _with_added_probe(tmp_path)
+    _assert_repo_declarations(probes, state)
+    _assert_release_replay(probes, state)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"service": None},
+    {"service": "no-such-service"},
+    {"service": "../bad"},
+    {"classified": False},  # a new release probe needs the pinned list edited
+])
+def test_illegal_new_probe_is_rejected(tmp_path, kwargs):
+    with pytest.raises(AssertionError):
+        _assert_repo_declarations(*_with_added_probe(tmp_path, **kwargs))
+
+
+@pytest.mark.parametrize("probe_id", PINNED_PROBE_IDS)
+def test_removing_or_changing_a_pinned_probe_is_rejected(probe_id):
+    probes, state = _repo_probes()
+    with pytest.raises(AssertionError):
+        _assert_repo_declarations([p for p in probes if p["id"] != probe_id], state)
+    with pytest.raises(AssertionError):
+        _assert_repo_declarations(
+            [{**p, "compose_service": "operator-bff"} if p["id"] == probe_id else p for p in probes], state)
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):
@@ -1474,6 +1633,133 @@ def test_container_timeout_terminates_in_container_probe_and_children_without_di
                 pass
 
 
+_LEDGER_SIGNING_KEY = "test-only-ledger-probe-key"
+
+
+def _assert_ledger_viewer(authorization, tenant):
+    from services.runtime_auth_inbound import validate_request_auth
+
+    context = validate_request_auth(
+        authorization=authorization, required_roles=("viewer",), allow_shared_secret=True,
+        env={"PANTHEON_RUNTIME_AUTH_MODE": "strict", "PANTHEON_RUNTIME_JWT_SECRET": _LEDGER_SIGNING_KEY},
+    )
+    assert context.roles == {"viewer"}
+    assert context.claims["tenant_id"] == tenant == "tenant-dev"
+    assert context.claims["allowed_tenants"] == [tenant]
+    assert context.claims["exp"] - context.claims["iat"] == 120
+
+
+def test_persona_has_source_url_for_state_probes():
+    import yaml
+
+    services = yaml.safe_load((REPO_ACCEPTANCE.parent / "docker-compose.yml").read_text())["services"]
+    assert services["persona"]["environment"]["SOURCE_INGEST_API_URL"] == "${SOURCE_INGEST_API_URL:-http://source-ingest:8097}"
+
+
+@pytest.mark.parametrize("case, status, code", [
+    ("scheduler_paused", "passed", 0),
+    ("persona_absent", "failed", 253),
+    ("no_source_url", "skipped", 77),
+    ("unreadable", "failed", 1),
+    ("malformed", "failed", 1),
+    ("bad_state", "failed", 1),
+])
+def test_source_state_probes_use_steady_persona(tmp_path, case, status, code):
+    """Replay the market refresh pause with real state dispatch, shell selection and stdin bootstrap."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    probes, state = _repo_probes()
+    release, listed = stage.split_probes(probes, state)
+    owners = {
+        "probe:daily-bars-volume": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125",
+        "probe:source-retention-dry-run": "SOURCE-RETENTION-PINS-WIRED-20261224",
+    }
+    assert not any(p["id"] in owners for p in release)
+    targets = [p for p in listed if p["id"] in owners]
+    assert {p["id"]: p["owner"] for p in targets} == owners
+
+    # Only the selected steady service is running. A live scheduler must not rescue a missing persona.
+    running = "source-ingest-scheduler" if case == "persona_absent" else "persona"
+    probe(tmp_path, "docker", """#!/bin/sh
+case "$1" in
+    ps)
+        for arg in "$@"; do
+            if [ "$arg" = "label=com.docker.compose.service=$RUNNING" ]; then
+                echo 'reader|False'
+            fi
+        done ;;
+    exec)
+        [ "$2" = -i ] && [ "$3" = reader ] || exit 99
+        shift 3
+        exec "$@" ;;
+    *) exit 99 ;;
+esac
+""")
+    volume = {"days_over_threshold": 0, "days": [], "examined_days": 60, "stored_days": 60,
+              "unretained_days": 0, "completion_failed": case == "bad_state"}
+    retention = {
+        "last_run_date": "2026-12-28", "last_run_status": "dry_run", "last_run_mode": "dry_run",
+        "mode": "dry_run", "warrant_step": {"status": "ok"},
+        "stores": {name: {"would_delete_rows": 0, "would_delete_partitions": 0, "would_delete_bytes": 0}
+                   for name in ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")},
+    }
+    if case == "malformed":
+        volume = {}
+        retention["last_run_date"] = "invalid"
+    reports = {
+        "/api/source-ingest/health": {"daily_bars": {"volume": volume}},
+        "/api/source-ingest/retention": retention,
+        "/health": {"market_snapshot_store": "dual", "latest_market_snapshot_journal": {
+            "store_mode": "dual", "snapshot_current": {"mismatch_count": int(case == "bad_state")}}},
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_request(self, *args):
+            requests.append((self.command, self.path, self.headers.get("Authorization")))
+
+        def do_GET(self):
+            self.send_response(503 if case == "unreadable" else 200)
+            self.end_headers()
+            self.wfile.write(json.dumps(reports.get(self.path)).encode())
+
+    calls = []
+
+    def transport(command, *, stdin_text, env, timeout):
+        calls.append((json.loads(stdin_text)["probe_rel_path"], env, timeout))
+        done = subprocess.run(["/bin/sh", "-c", command], input=stdin_text, cwd=tmp_path, env=container_env,
+                              capture_output=True, text=True, timeout=30)
+        return done.returncode, done.stdout, done.stderr
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        container_env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNING": running}
+        if case != "no_source_url":
+            container_env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            outcome = stage.run_state(state_probes=targets, fe_url="fe", bff_url="bff", fetch=_served(),
+                                      base_env={}, container_transport=transport)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert calls == [(f"acceptance/probes/{p['id'].removeprefix('probe:')}", {}, 300) for p in targets]
+    rows = outcome["results"][1:]
+    assert [(r["id"], r["status"], r["exit_code"]) for r in rows] == [(pid, status, code) for pid in owners], rows
+    assert outcome["status"] == ("pending" if code == 77 else status)
+    if case == "persona_absent":
+        assert all(r["reason"] == "probe_container_unavailable" for r in rows)
+    if case == "bad_state":
+        assert "completion FAILED" in rows[0]["detail"]
+        assert "mismatch_count is 1" in rows[1]["detail"]
+    paths = [] if case in ("persona_absent", "no_source_url") else list(reports)
+    if case == "unreadable":
+        paths.remove("/health")
+    assert requests == [("GET", path, None) for path in paths]
+
+
 def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names(tmp_path):
     """End-to-end proof that daily-bars-volume and paper-parked-decision-superseded work with their real
     compose container env names (SOURCE_INGEST_API_URL; PANTHEON_TELEMETRY_API_URL + PANTHEON_TELEMETRY_SERVICE_TOKEN
@@ -1523,7 +1809,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}"
     try:
-        # 1. daily-bars-volume streamed on stdin with source-ingest-scheduler's SOURCE_INGEST_API_URL
+        # 1. daily-bars-volume streamed on stdin with persona's SOURCE_INGEST_API_URL
         dbv_path = repo_root / "acceptance" / "probes" / "daily-bars-volume"
         _, dbv_stdin = stage._probe_exec_plan(dbv_path, dbv_path.read_text(encoding="utf-8"))
         dbv_run = subprocess.run(
@@ -1582,6 +1868,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
         # verifies stdin streaming preserves len(sys.argv)==1 and reads PANTHEON_PERFORMANCE_STATE_ROOT / URLs.
         led_path = repo_root / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
         _, led_stdin = stage._probe_exec_plan(led_path, led_path.read_text(encoding="utf-8"))
+        seen_requests.clear()
         led_run = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
             input=led_stdin, cwd=fake_ws,
@@ -1590,6 +1877,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
                 "PANTHEON_PERFORMANCE_STATE_ROOT": str(tmp_path),
                 "PANTHEON_RUNTIME_MANAGER_URL": base_url,
                 "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
+                "PANTHEON_RUNTIME_JWT_SECRET": _LEDGER_SIGNING_KEY,
                 "PANTHEON_TELEMETRY_URL": base_url,
                 "PANTHEON_TELEMETRY_SERVICE_TOKEN": "telemetry-service-internal",
                 "PANTHEON_TENANT_ID": "tenant-dev",
@@ -1600,8 +1888,9 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
         # NOT exit 77 "paper_account_read_only_inputs_unavailable".
         assert led_run.returncode == 1, led_run.stdout + led_run.stderr
         assert json.loads(led_run.stdout) == {"status": "failed", "code": "paper_account_ledger_audit_failed"}
-        assert any(path == "/api/runtime-bindings" and auth == "Bearer runtime-control-internal" and tid == "tenant-dev"
-                   for path, auth, tid in seen_requests)
+        [(path, auth, tenant)] = seen_requests
+        assert path == "/api/runtime-bindings"
+        _assert_ledger_viewer(auth, tenant)
     finally:
         server.shutdown()
         server.server_close()
@@ -1824,6 +2113,7 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
         "PATH": os.environ.get("PATH", ""),
         "PANTHEON_RUNTIME_MANAGER_URL": base_url,
         "PANTHEON_RUNTIME_MANAGER_TOKEN": rm_token,
+        "PANTHEON_RUNTIME_JWT_SECRET": _LEDGER_SIGNING_KEY,
         "PANTHEON_TELEMETRY_URL": base_url,
         "PANTHEON_TELEMETRY_SERVICE_TOKEN": tel_token,
         "PANTHEON_TENANT_ID": "tenant-dev",
@@ -1862,6 +2152,8 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
             ("GET", "/api/telemetry/paper-accounts/rt-3252fa75/history", "binding_id=rb-8d0d3156"),
             ("GET", "/api/telemetry/paper-accounts/rt-ad81501b/history", "binding_id=rb-4da67abc"),
         ]
+        _assert_ledger_viewer(*seen_requests[0][3:])
+        assert [request[3:] for request in seen_requests[1:]] == [(f"Bearer {tel_token}", "tenant-dev")] * 3
 
         # 2. One active current binding with retired predecessor and failed terminal sibling passes and reports active.
         server_state["catalog"] = list(active_bindings) + [active_failed_sibling]
@@ -12925,7 +13217,8 @@ def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
 
 @pytest.mark.parametrize("bad", ["revision", "frontend", "backend", "changed", "unreadable", "owner", "path",
                                  "no_url", "no_capture", "ssh_failed", "partial", "other_tenant", "mid_capture",
-                                 "partial_pair", "ok"])
+                                 "partial_pair", "ok", "collect", "wrong_origin", "no_token", "shared",
+                                 "recount_failed", "empty_success", "inconsistent", "denied"])
 def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, monkeypatch):
     import base64
     root = Path(stage.__file__).resolve().parents[1]
@@ -12939,6 +13232,18 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
     env.update({stage.OWNER_CAPTURE: "/private-capture.json", stage.OWNER_TENANT: "private-tenant",
                 "GITHUB_SHA": "c" * 40, "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-secret",
                 "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer"})
+    env.update(EVOLUTION_RECOUNT_OWNER_URL="http://evolution:8093",
+               EVOLUTION_RECOUNT_POSTMORTEMS_URL="http://postmortems:8091")
+    if bad == "collect":
+        del env[stage.OWNER_CAPTURE]
+        env.update(RESEARCH_OWNER_READ_URL="http://research-orchestrator-svc:8101",
+                   RESEARCH_OWNER_READ_TOKEN="private-research")
+    if bad == "wrong_origin":
+        env["EVOLUTION_RECOUNT_OWNER_URL"] += "@other"
+    if bad == "no_token":
+        del env["EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"]
+    if bad == "shared":
+        env["EVOLUTION_RECOUNT_OWNER_TOKEN"] = env["EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"]
     if bad in ("frontend", "backend"):
         env.update(ACCEPTANCE_BACKEND_SHA=SHA_A, ACCEPTANCE_FRONTEND_SHA=SHA_B)
         env["ACCEPTANCE_" + bad.upper() + "_SHA"] = "c" * 40
@@ -12951,11 +13256,22 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         del env[stage.OWNER_CAPTURE]
     claims = base64.urlsafe_b64encode(b'{"tenant_id":"private-tenant"}').decode()
     monkeypatch.setattr(stage, "mint_viewer_token", lambda *_: f"h.{claims}.s")
-    calls, paths, received = [], [], []
+    calls, received = [], []
     payload = json.dumps({k: {"tenant_id": "private-tenant"} for k in ("tasks", "runs", "entries")})
 
     def transport(command, *, stdin_text, env, timeout):
         calls.append((command, stdin_text, env))
+        if len(calls) == 2:
+            if bad == "recount_failed":
+                raise OSError("sensitive-capture-content")
+            if bad == "empty_success":
+                return 0, "sensitive-capture-content", "sensitive-capture-content"
+            items = {k: {"status": "passed"} for k in ("AC1", "AC2", "AC3", "AC4", "AC6")}
+            if bad in ("denied", "inconsistent"):
+                items["AC3"] = {"status": "missing", "codes": ["http_read_failed"]}
+            return int(bad == "denied"), json.dumps({
+                "schema": "pantheon.evolution-research-owner-readback.v1", "items": items,
+            }), "sensitive-capture-content"
         if bad == "ssh_failed":
             raise OSError("sensitive-capture-content")
         if bad == "partial":
@@ -12968,16 +13284,10 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         received.append(received_env)
         if Path(argv[-1]).name == "other":
             assert not stage.PRIVATE_INPUTS.intersection(received_env)
-            assert not any(p.exists() for p in paths)
             return 0, ""
         assert argv[1:4] == ["-I", "-S", "-B"]
         assert received_env["ACCEPTANCE_BACKEND_SHA"] == SHA_A
         assert received_env["ACCEPTANCE_FRONTEND_SHA"] == SHA_B
-        if "RESEARCH_ALPHA_OWNER_EXPORT" in received_env:
-            file = Path(received_env["RESEARCH_ALPHA_OWNER_EXPORT"])
-            assert stat.S_IMODE(file.stat().st_mode) == 0o600
-            assert file.read_text() == payload
-            paths.append(file)
         # Even a successful process cannot attest to reads the stage withheld.
         return 0, " ".join(received_env.values())
 
@@ -13000,27 +13310,88 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         container_transport=transport, prepare_owner_inputs=True)
     verdict = stage.build_state_verdict(outcome, state={}, run={})
     assert "private-" not in json.dumps(verdict) and "sensitive-capture-content" not in json.dumps(verdict)
-    assert all(str(p) not in json.dumps(verdict) and not p.exists() for p in paths)
-    assert verdict["acceptance"] == ("passed" if bad == "ok" else
+    success = bad in ("ok", "collect")
+    assert verdict["acceptance"] == ("passed" if success else
                                      "pending" if bad in ("changed", "unreadable") else "failed")
-    assert verdict["probes"][0]["status"] == ("passed" if bad == "ok" else "failed")
-    inputs = stage.PRIVATE_INPUTS.intersection(received[0])
-    assert not {stage.OWNER_TENANT, stage.OWNER_CAPTURE} & inputs
-    assert bool(calls) == (bad in ("ok", "no_url", "ssh_failed", "partial", "other_tenant", "mid_capture"))
+    row = verdict["probes"][0]
+    assert row["status"] == ("passed" if success else "failed")
+    assert all(not stage.PRIVATE_INPUTS.intersection(e) for e in received)
+    recount = success or bad in ("recount_failed", "empty_success", "inconsistent", "denied")
+    assert len(received) == (1 if recount else 2)
+    assert len(calls) == (2 if recount else int(bad in ("ssh_failed", "partial", "other_tenant", "mid_capture")))
     if calls:
-        (command, stdin_text, transport_env), = calls
-        assert not transport_env and stdin_text == "/private-capture.json\n"
+        command, stdin_text, transport_env = calls[0]
+        assert not transport_env and stdin_text == ("private-research\n" if bad == "collect" else "/private-capture.json\n")
         assert "TOKEN" not in command and "private-secret" not in command
         assert "--served-pair " + SHA_A + " " + SHA_B in command
-    if bad == "ok":
-        assert inputs == set(stage.OWNER_INPUTS)
-    elif bad == "no_url":
-        assert not any(k.endswith("_TOKEN") for k in inputs)
+    if recount:
+        command, stdin_text, transport_env = calls[1]
+        assert not transport_env and "private-" not in command
+        assert "service=operator-bff" in command and SHA_A in command
+        private, export = json.loads(stdin_text)
+        assert private == {**{k: env[k] for k in stage.OWNER_INPUTS[1:]},
+                           "ACCEPTANCE_BFF_URL": "http://127.0.0.1:8001",
+                           "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+                           "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-secret"}
+        assert payload == export
+        if bad == "denied":
+            assert "http_read_failed" in row["detail"]
+        elif not success:
+            assert row["reason"] == "owner_recount_unavailable"
     elif bad in ("no_capture", "ssh_failed", "partial", "other_tenant"):
-        assert inputs == set(stage.OWNER_INPUTS[1:])
-        assert verdict["probes"][0]["reason"].startswith("owner_capture_")
+        assert row["reason"].startswith("owner_capture_")
+    elif bad in ("no_url", "no_token", "shared", "wrong_origin"):
+        assert row["reason"].startswith("owner_")
     else:
-        assert not inputs and verdict["probes"][0]["reason"].startswith("input_")
+        assert row["reason"].startswith("input_")
+
+
+@pytest.mark.parametrize("key", list(stage.OWNER_ORIGINS))
+def test_prepared_owner_grants_require_exact_origins_and_distinct_bearers(key):
+    env = {**stage.OWNER_ORIGINS, "ACCEPTANCE_VIEWER_CLIENT_SECRET": "viewer-secret"}
+    env.update({k.replace("_URL", "_TOKEN"): "read-" + k for k in stage.OWNER_ORIGINS})
+    assert not stage._owner_config_error(env)
+    assert stage._owner_config_error({**env, key: env[key] + "/write"}) == "owner_origin_invalid"
+    token = key.replace("_URL", "_TOKEN")
+    other = "EVOLUTION_RECOUNT_OWNER_TOKEN" if key == stage.OWNER_READ_URL else stage.OWNER_READ_TOKEN
+    for unsafe in ("", "  ", "viewer-secret", "read\nextra", env[other]):
+        assert stage._owner_config_error({**env, token: unsafe})
+
+
+def test_loopback_replay_cannot_select_runner_for_hosted_or_mixed_origins():
+    base = "http://127.0.0.1:8070"
+    pair = {"fe_url": base, "bff_url": base}
+    env = {"EVOLUTION_RECOUNT_OWNER_URL": base + "/evo"}
+    assert stage._local_owner_recount(pair, env)
+    assert not stage._local_owner_recount(pair, dict(env, GITHUB_ACTIONS="true"))
+    assert not stage._local_owner_recount(IDENT, env)
+    assert not stage._local_owner_recount(pair, dict(env, EVOLUTION_RECOUNT_POSTMORTEMS_URL=base + "@other"))
+    assert not stage._local_owner_recount(pair, dict(env, EVOLUTION_RECOUNT_OWNER_URL="http://evolution:8093"))
+
+
+def test_owner_bootstrap_runs_real_served_probe_and_rejects_wrong_image(owner_server, tmp_path):
+    world, url = owner_server
+    root = Path(stage.__file__).resolve().parents[1]
+    bootstrap = stage.OWNER_BOOTSTRAP.replace("/workspace/", str(root) + "/")
+    export = world.export(tmp_path / "fixture.json").read_text()
+    private = {"ACCEPTANCE_BFF_URL": url, "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+               "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-viewer",
+               "EVOLUTION_RECOUNT_OWNER_URL": url + "/evo", "EVOLUTION_RECOUNT_OWNER_TOKEN": "private-evo",
+               "EVOLUTION_RECOUNT_POSTMORTEMS_URL": url + "/pm", "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN": "private-pm"}
+
+    def run(sha):
+        return subprocess.run([sys.executable, "-I", "-S", "-B", "-c", bootstrap, sha],
+                              input=json.dumps([private, export]), env={"GIT_SHA": world.backend_sha},
+                              capture_output=True, text=True, timeout=30)
+
+    assert run("c" * 40).returncode == 2 and not world.calls
+    result = run(world.backend_sha)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "private-" not in result.stdout + result.stderr
+    assert json.loads(result.stdout)["items"]["AC3"]["counts"]["auto_total"] == 7
+    assert [path for method, path in world.calls if method != "GET"] == ["/bff/auth/dev-login"]
+    assert ("GET", "/evo/api/evolution/proposals") in world.calls
+    assert ("GET", "/pm/api/postmortems") in world.calls
 
 
 def test_owner_capture_is_collected_by_the_served_builder_with_a_stdin_only_read_token(monkeypatch):

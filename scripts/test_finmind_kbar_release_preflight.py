@@ -173,7 +173,7 @@ json_str() {
 
 record_event() {
   local kind="$1"
-  printf '{"event":%s}\\n' "$(json_str "${kind}")" >> "${EVENTS_FILE}"
+  printf '{"event":%s,"targets":%s}\\n' "$(json_str "${kind}")" "$(json_str "${2:-}")" >> "${EVENTS_FILE}"
 }
 
 case "${1:-}" in
@@ -206,6 +206,8 @@ case "${1:-}" in
         ;;
       up)
         env_parts=()
+        force=false
+        [[ " $* " == *" --force-recreate "* ]] && force=true
         for k in PANTHEON_EXTERNAL_EGRESS PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS FINMIND_API_TOKEN SOURCE_INGEST_BOUNDED_CONNECTOR_ID; do
           if [[ -n "${!k+x}" ]]; then
             env_parts+=("$(json_str "${k}"):$(json_str "${!k}")")
@@ -215,10 +217,10 @@ case "${1:-}" in
         for p in "${env_parts[@]}"; do
           joined="${joined:+${joined},}${p}"
         done
-        printf '{"event":"compose_up","env":{%s}}\\n' "${joined}" >> "${EVENTS_FILE}"
+        printf '{"event":"compose_up","force_recreate":%s,"env":{%s}}\\n' "${force}" "${joined}" >> "${EVENTS_FILE}"
         ;;
       build|rm)
-        record_event "compose_${sub}"
+        record_event "compose_${sub}" "$*"
         ;;
       config)
         if [[ " $* " == *" --format "* && " $* " == *" json "* ]]; then
@@ -226,7 +228,7 @@ case "${1:-}" in
         fi
         ;;
       *)
-        record_event compose_other
+        record_event compose_other "$*"
         ;;
     esac
     ;;
@@ -282,6 +284,14 @@ case "${1:-}" in
     ;;
   exec)
     shift
+    if [[ "$*" == *" posture apply" ]]; then
+      printf '{"event":"posture_apply","cid":%s,"env":%s}\\n' "$(json_str "$2")" "$(cat)" >> "${EVENTS_FILE}"
+      exit 0
+    fi
+    if [[ "$*" == *" posture clear" ]]; then
+      printf '{"event":"posture_clear","cid":%s}\\n' "$(json_str "$2")" >> "${EVENTS_FILE}"
+      exit "${STUB_POSTURE_CLEAR_RC:-0}"
+    fi
     printf '{"event":"docker_exec","cmd":%s}\\n' "$(json_str "$*")" >> "${EVENTS_FILE}"
     if [[ "$*" == *"controller_token"* ]]; then
       printf '%s\\n' "${CTRL_TOK}"
@@ -295,8 +305,8 @@ case "${1:-}" in
       record_event docker_other
     fi
     ;;
-  stop|start|rm)
-    record_event "docker_${1}"
+  stop|start|rm|restart|kill)
+    record_event "docker_${1}" "$*"
     ;;
   *)
     record_event docker_other
@@ -426,6 +436,23 @@ def _events(events_file: Path) -> list[dict]:
     if not events_file.exists():
         return []
     return [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _posture_events(events: list[dict]) -> list[dict]:
+    """The bounded posture applies and clears, in order. The serving source-ingest is never stopped or recreated."""
+    assert [e for e in events if e["event"] == "compose_up"] == []
+    for event in events:
+        if event["event"] in ("docker_stop", "docker_rm", "docker_restart", "docker_kill", "compose_rm", "compose_other"):
+            assert not {"source-ingest", "cid-source-ingest"} & set(event["targets"].split()), event
+    found = [e for e in events if e["event"] in ("posture_apply", "posture_clear")]
+    names = [e["event"] for e in found]
+    assert names == (["posture_apply", "posture_clear"] * len(names))[: len(names)]
+    assert all(e["cid"] == "cid-source-ingest" for e in found)
+    for applied in found[::2]:
+        assert applied["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+        assert applied["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ALLOWED_HOSTS
+        assert applied["env"]["FINMIND_API_TOKEN"] == "finmind-secret-token-9999"
+    return found
 
 
 _GUARDED_EXEC_FN_CACHE: str | None = None
@@ -745,11 +772,11 @@ def test_run_script_failures_formal_entrypoint_restores_steady(
         assert expected_snippet in outcome["detail"]
         assert "finmind-secret-token-9999" not in json.dumps(outcome)
         assert "stub-controller-token-xyz" not in json.dumps(outcome)
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 4
-    assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
-    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 4
+    assert posture_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert posture_events[1]["event"] == "posture_clear"
+    assert posture_events[3]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -799,12 +826,30 @@ def test_complete_managed_version_executes_real_kbar_preflight_and_run_end_to_en
     paths = [r["path"] for r in srv.requests]
     assert "/api/source-ingest/active-universe/schedule" in paths
     assert "/api/source-ingest/run-scheduled" in paths
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
-    assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ALLOWED_HOSTS
-    assert up_events[0]["env"]["FINMIND_API_TOKEN"] == "finmind-secret-token-9999"
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert posture_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ALLOWED_HOSTS
+    assert posture_events[0]["env"]["FINMIND_API_TOKEN"] == "finmind-secret-token-9999"
+    assert posture_events[1]["event"] == "posture_clear"
+
+
+def test_failed_posture_clear_force_recreates_source_ingest_back_to_egress_deny(tmp_path: Path) -> None:
+    managed = _prepare_managed_dir(tmp_path, include_preflight=True, include_run=True)
+    bin_dir, events_file = _install_docker_stub(tmp_path, symbols="2330,2317")
+    with _StubSourceIngestServer(complete_kbar_flow=True) as srv:
+        proc, _ = _run_refresh_entrypoint(
+            tmp_path, managed, srv.port, bin_dir,
+            non_blocking=True, extra_env={"STUB_POSTURE_CLEAR_RC": "1"},
+        )
+    assert proc.returncode == 0, proc.stderr
+    events = _events(events_file)
+    names = [e["event"] for e in events]
+    recreated = [e for e in events if e["event"] == "compose_up"]
+    assert len(recreated) == 1 and recreated[0]["force_recreate"] is True
+    assert names.index("posture_clear") < names.index("compose_up")
+    assert recreated[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    assert recreated[0]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ""
 
 
 def test_missing_credential_still_skips_before_preflight_even_when_scripts_absent(tmp_path: Path) -> None:
@@ -912,10 +957,10 @@ def test_scripts_dir_permission_lost_after_preflight_fails_in_run_and_restores_s
         assert outcome["dataset"] == DATASET
         assert "EACCES" in outcome["detail"]
         assert "EACCES" in outcome["log"]
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 4
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
-    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 4
+    assert posture_events[1]["event"] == "posture_clear"
+    assert posture_events[3]["event"] == "posture_clear"
 
 
 def test_scripts_dir_not_a_directory_fails_closed_with_enotdir(tmp_path: Path) -> None:
@@ -984,9 +1029,9 @@ def test_run_script_identity_mismatch_formal_entrypoint_restores_steady(tmp_path
     assert "invalid identity" in out_blk["detail"]
     assert out_blk["log"].strip() != ""
     assert "/api/source-ingest/run-scheduled" not in [r["path"] for r in srv.requests]
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -1162,9 +1207,9 @@ def test_run_non_utf8_bytes_formal_entrypoint_restores_steady(tmp_path: Path) ->
     dumped = json.dumps(out_nb)
     assert "finmind-secret-token-9999" not in dumped
     assert "stub-controller-token-xyz" not in dumped
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -1248,9 +1293,9 @@ def test_run_completed_receipt_contradiction_formal_entrypoint_restores_steady(t
     assert "invalid completed count" in out_blk["detail"]
     assert "ran=0" in out_blk["detail"]
     assert out_blk["log"].strip() != ""
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -1328,9 +1373,9 @@ def test_non_finite_json_values_rejected_on_run_formal_entrypoint(tmp_path: Path
     assert out_blk["reason"] == "kbar_1m_run_invalid_receipt"
     assert "non-finite" in out_blk["detail"]
     assert "non-finite" in out_blk["log"]
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -1436,9 +1481,9 @@ def test_oversized_run_outputs_stay_bounded_redacted_and_write_outcome(
     dumped = json.dumps(outcome)
     assert "finmind-secret-token-9999" not in dumped
     assert "stub-controller-token-xyz" not in dumped
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -1636,9 +1681,9 @@ def test_run_skipped_contradictory_error_fields_formal_entrypoint_restores_stead
     assert "finmind-secret-token-9999" not in dumped
     assert "stub-controller-token-xyz" not in dumped
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -1770,9 +1815,9 @@ def test_run_duplicate_json_keys_formal_entrypoint_restores_steady(tmp_path: Pat
     assert "finmind-secret-token-9999" not in dumped
     assert "stub-controller-token-xyz" not in dumped
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -1892,9 +1937,9 @@ def test_run_failed_exit_requests_made_formal_entrypoint(
         assert "requests_made" not in outcome
     assert outcome["log"].strip() != ""
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2029,9 +2074,9 @@ def test_run_illegal_json_control_whitespace_formal_entrypoint_restores_steady(t
     assert "stub-controller-token-xyz" not in dumped
     assert "Bearer tok" not in dumped
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2083,9 +2128,9 @@ def test_run_nonzero_exit_illegal_control_whitespace_formal_entrypoint(tmp_path:
     assert "requests_made" not in out_blk
     assert out_blk["log"].strip() != ""
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2111,9 +2156,9 @@ def test_valid_rfc8259_whitespace_around_preflight_and_run_json_succeeds(tmp_pat
     assert out_blk["enqueued"] == 1
     assert out_blk["ran"] == 1
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2167,9 +2212,9 @@ def test_run_completed_preserves_validated_fields_and_requests_made_after_28_met
     assert "finmind-secret-token-9999" not in dumped
     assert "Bearer tok" not in dumped
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2202,7 +2247,7 @@ def test_preflight_and_run_preserve_priority_fields_preceded_by_35_meta_keys(tmp
     assert out_a_blk["status"] == "completed"
     assert out_a_blk["session_date"] == "2026-12-09"
     assert any(r["path"] == "/api/source-ingest/run-scheduled" for r in srv_a.requests)
-    assert len([e for e in _events(events_a) if e["event"] == "compose_up"]) == 2
+    assert len(_posture_events(_events(events_a))) == 2
 
     run_failed_payload: dict[str, object] = {f"m{i:02d}": f"v{i:02d}" for i in range(1, 36)}
     run_failed_payload.update({
@@ -2243,9 +2288,9 @@ def test_preflight_and_run_preserve_priority_fields_preceded_by_35_meta_keys(tmp
     assert sum(1 for k in out_b_blk if k.startswith("m")) <= 24
     assert len([k for k in out_b_blk if k != "log"]) <= 32
     events = _events(events_b)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2627,14 +2672,14 @@ def test_run_conflicting_or_invalid_exit_code_formal_entrypoint(
     assert "stub-controller-token-xyz" not in dumped
     assert "Bearer tok" not in dumped
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
+    posture_events = _posture_events(events)
     if bounded_runtime_run:
-        assert len(up_events) == 1
-        assert up_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+        assert len(posture_events) == 1
+        assert posture_events[0]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
         assert (state_dir / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
     else:
-        assert len(up_events) == 2
-        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert len(posture_events) == 2
+        assert posture_events[1]["event"] == "posture_clear"
         assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2688,13 +2733,13 @@ def test_preflight_absent_or_zero_exit_code_with_real_run_completes(
     assert out_blk["ran"] == 1
     assert len([r for r in srv.requests if r["path"] == "/api/source-ingest/run-scheduled"]) == 1
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
+    posture_events = _posture_events(events)
     if bounded_runtime_run:
-        assert len(up_events) == 1
+        assert len(posture_events) == 1
         assert (blk_state / f"pantheon-bounded-runtime-{TEST_REFRESH_RUN_ID}" / "state.env").is_file()
     else:
-        assert len(up_events) == 2
-        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        assert len(posture_events) == 2
+        assert posture_events[1]["event"] == "posture_clear"
         assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2785,9 +2830,9 @@ def test_run_absent_or_zero_exit_code_formal_entrypoint_restores_steady(
     assert out_blk["connector_id"] == CONNECTOR_ID
     assert out_blk["dataset"] == DATASET
     events = _events(events_file)
-    up_events = [e for e in events if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(events)
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
     assert len([e for e in events if e["event"] == "docker_start"]) == 1
 
 
@@ -2994,9 +3039,9 @@ def test_multibyte_emoji_and_control_run_failure_respects_utf8_and_json_byte_bou
     assert len(json.dumps(out_blk["log"])) - 2 <= 4096
     assert len(json.dumps(out_blk["detail"])) - 2 <= 512
     assert len(json.dumps(out_blk["reason"])) - 2 <= 240
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize("target_mode", ["preflight", "run"])
@@ -3128,9 +3173,9 @@ def test_run_failed_with_lone_surrogate_detail_preserves_diagnostics_and_restore
     assert "invalid UTF-8" in out_blk["log"]
     assert "provider_402_quota_stop" in out_blk["log"]
     assert "HTTP 402: upstream" in out_blk["log"]
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 2
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 2
+    assert posture_events[1]["event"] == "posture_clear"
 
 
 def test_run_completed_with_lone_surrogate_reason_fails_closed_instead_of_completed(tmp_path: Path) -> None:
@@ -3166,10 +3211,10 @@ def test_run_completed_with_lone_surrogate_reason_fails_closed_instead_of_comple
         assert "invalid UTF-8" in outcome["detail"]
         assert 0 < len(outcome["log"].encode("utf-8")) <= 4096
         assert "invalid UTF-8" in outcome["log"]
-    up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-    assert len(up_events) == 4
-    assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
-    assert up_events[3]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    posture_events = _posture_events(_events(events_file))
+    assert len(posture_events) == 4
+    assert posture_events[1]["event"] == "posture_clear"
+    assert posture_events[3]["event"] == "posture_clear"
 
 
 @pytest.mark.parametrize(
@@ -3279,9 +3324,9 @@ def test_other_lone_and_reversed_surrogates_formal_entrypoint(
     if target_mode == "preflight":
         assert [e for e in _events(events_file) if e["event"] != "resolve_symbols"] == []
     else:
-        up_events = [e for e in _events(events_file) if e["event"] == "compose_up"]
-        assert len(up_events) == 2
-        assert up_events[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+        posture_events = _posture_events(_events(events_file))
+        assert len(posture_events) == 2
+        assert posture_events[1]["event"] == "posture_clear"
 
 
 def test_valid_paired_emoji_surrogate_escapes_are_preserved(tmp_path: Path) -> None:
@@ -3363,18 +3408,18 @@ def test_valid_paired_emoji_surrogate_escapes_are_preserved(tmp_path: Path) -> N
     assert o_fail_blk["detail"] == "HTTP 402: upstream 🚀"
     assert o_fail_blk["requests_made"] == 2
     assert "HTTP 402: upstream 🚀" in o_fail_blk["log"]
-    fail_up = [e for e in _events(fail_events) if e["event"] == "compose_up"]
-    assert len(fail_up) == 2
-    assert fail_up[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    fail_posture = _posture_events(_events(fail_events))
+    assert len(fail_posture) == 2
+    assert fail_posture[1]["event"] == "posture_clear"
 
     assert p_ok_blk.returncode == 0
     assert o_ok_blk is not None
     assert o_ok_blk["status"] == "completed"
     assert o_ok_blk["reason"] == "refreshed 🚀"
     assert o_ok_blk["log"] == ""
-    ok_up = [e for e in _events(ok_events) if e["event"] == "compose_up"]
-    assert len(ok_up) == 2
-    assert ok_up[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+    ok_posture = _posture_events(_events(ok_events))
+    assert len(ok_posture) == 2
+    assert ok_posture[1]["event"] == "posture_clear"
 
 
 # --- INTRADAY-KBAR-MISSED-SESSION-20261224 -------------------------------------------------------

@@ -579,7 +579,9 @@ class Stage0WorkflowTriggerContractTests(unittest.TestCase):
     def test_branch_ci_keeps_all_required_dev_checks_on_dev_pull_requests(self) -> None:
         doc = _parse_workflow_yaml_stdlib(self.BRANCH_CI_WORKFLOW.read_text(encoding="utf-8"))
         triggers = _workflow_triggers(doc)
-        self.assertIn("dev", (triggers.get("pull_request") or {}).get("branches") or [])
+        dispatch_inputs = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
+        self.assertIn("expected_head_sha", dispatch_inputs)
+        self.assertIn("pr_number", dispatch_inputs)
         self.assertIn("dev", (triggers.get("push") or {}).get("branches") or [])
         names_by_id = {jid: str(job.get("name") or "") for jid, job in (doc.get("jobs") or {}).items()}
         required_check_names = {

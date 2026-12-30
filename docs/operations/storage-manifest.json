@@ -6303,8 +6303,8 @@
    "bound_status": "unreviewed",
    "cap": "none verified in code",
    "cleanup": "none found by the static inventory",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 adds partial index source_evidence_page_idx (evidence_tenant_id, append_id DESC) WHERE record_type='evidence_item': ~3.0 MB for 43000 rows (table total ~41 MB in the local measurement), built in ~0.08 s, one extra index entry per evidence write; SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201 adds two concurrent lookup indexes that lazy write dedupe reads instead of replaying the table at start. (1) source_evidence_dedupe_pystr_tenant_lookup_idx (record_type, Python str(key).strip(), Python str(tenant).strip(), append_id DESC) over every row: cadence one index entry per owner write (maintained by PostgreSQL in the same statement, no job), hosted-scale count one entry per row (158,968 rows in the 2026-11-30 hosted mix), size 12.0 MB measured locally for those rows (~79 B per row), growth ~0.47 MB a day at ~6,000 rows a day, first build once over the whole table on the first start after deploy by CREATE INDEX CONCURRENTLY IF NOT EXISTS (0.59 s locally at hosted scale, SHARE UPDATE EXCLUSIVE, writers not blocked), later starts only read pg_index. (2) source_evidence_dedupe_nontext_lookup_idx (record_type, append_id DESC) partial WHERE the stored key or tenant is a float or an object/array: 0 rows locally and expected 0 hosted (writers emit string keys), 8 KB empty, 0.61 s first build (one table scan), growth only with such rows. Cap and cleanup: both indexes are derived from and bounded by the table rows; an index entry is removed by PostgreSQL when its row is deleted or updated (vacuum reclaims), so they follow the table's cap and retention, which stay with this entry's RC3 WP3.1 owner (bound_status unchanged); DROP INDEX CONCURRENTLY removes either without data loss, and an invalid build is dropped and rebuilt on the next start; DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202 adds nullable change_xid xid8 (no default/backfill, 8 data B per newly written row plus tuple overhead) in every existing _upsert, and concurrent partial source_evidence_change_xid_idx (evidence_tenant_id, change_xid) WHERE record_type=source_record. One entry/source row, maintained in the owner statement, no job or new cadence. Legacy NULL shape 434176 B/58422 rows (~7.43 B/row); all-distinct markers 2392064 B/58422 rows (~40.94 B/source row), 23748608 B/584220 at 10x. First full-owner concurrent build locally 0.094s at 201858 total/58422 source rows; 2241-byte upsert payload, 200 timed no-op writes after 20 warmups, p50/p95 before 2.756/3.725ms and after 3.631/4.810ms. Index shares table retention: deleted/updated tuples reclaimed by PostgreSQL vacuum, invalid build concurrently dropped/rebuilt at next start. The table remains uncapped and RC3 WP3.1 status is unchanged. Details and first/warm startup comparison in task evidence.",
-   "growth_per_day": "Coordinator-supplied 2026-12-02 hosted inflow: about 16000 total rows/day, including 4900 source_record/day. Marker data up to 128000 B/day (8 B/written row, excluding tuple overhead); partial index about 200628 B/day at the measured distinct-marker 40.94 B/source row. Whole table/payload growth remains unmeasured/unbounded; these increments do not close RC3 WP3.1.",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 adds partial index source_evidence_page_idx (evidence_tenant_id, append_id DESC) WHERE record_type='evidence_item': ~3.0 MB for 43000 rows (table total ~41 MB in the local measurement), built in ~0.08 s, one extra index entry per evidence write; SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201 adds two concurrent lookup indexes that lazy write dedupe reads instead of replaying the table at start. (1) source_evidence_dedupe_pystr_tenant_lookup_idx (record_type, Python str(key).strip(), Python str(tenant).strip(), append_id DESC) over every row: cadence one index entry per owner write (maintained by PostgreSQL in the same statement, no job), hosted-scale count one entry per row (158,968 rows in the 2026-11-30 hosted mix), size 12.0 MB measured locally for those rows (~79 B per row), growth ~0.47 MB a day at ~6,000 rows a day, first build once over the whole table on the first start after deploy by CREATE INDEX CONCURRENTLY IF NOT EXISTS (0.59 s locally at hosted scale, SHARE UPDATE EXCLUSIVE, writers not blocked), later starts only read pg_index. (2) source_evidence_dedupe_nontext_lookup_idx (record_type, append_id DESC) partial WHERE the stored key or tenant is a float or an object/array: 0 rows locally and expected 0 hosted (writers emit string keys), 8 KB empty, 0.61 s first build (one table scan), growth only with such rows. Cap and cleanup: both indexes are derived from and bounded by the table rows; an index entry is removed by PostgreSQL when its row is deleted or updated (vacuum reclaims), so they follow the table's cap and retention, which stay with this entry's RC3 WP3.1 owner (bound_status unchanged); DROP INDEX CONCURRENTLY removes either without data loss, and an invalid build is dropped and rebuilt on the next start; DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202 adds nullable change_xid xid8 (no default/backfill, 8 data B per newly written row plus tuple overhead) in every existing _upsert, and concurrent partial source_evidence_change_xid_idx (evidence_tenant_id, change_xid) WHERE record_type=source_record. One entry/source row, maintained in the owner statement, no job or new cadence. Legacy NULL shape 434176 B/58422 rows (~7.43 B/row); all-distinct markers 2392064 B/58422 rows (~40.94 B/source row), 23748608 B/584220 at 10x. First full-owner concurrent build locally 0.094s at 201858 total/58422 source rows; 2241-byte upsert payload, 200 timed no-op writes after 20 warmups, p50/p95 before 2.756/3.725ms and after 3.631/4.810ms. Index shares table retention: deleted/updated tuples reclaimed by PostgreSQL vacuum, invalid build concurrently dropped/rebuilt at next start. The table remains uncapped and RC3 WP3.1 status is unchanged. Details and first/warm startup comparison in task evidence. SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225 adds the IMMUTABLE function source_evidence_rank_key_v1 and four concurrent indexes that latest-record reads use instead of reading every source row: source_evidence_rank_v1_idx, source_evidence_rank_run_v1_idx, source_evidence_rank_symbol_v1_idx (one entry per source_record row each) and the partial source_evidence_rank_irregular_v1_idx (rows SQL cannot rank; expected 0). Maintained by PostgreSQL in the writing statement, no job. Local 139000-row measurement: 55975936 B for the four (~403 B per source row), first build 45 s once on the first start after deploy (CREATE INDEX CONCURRENTLY, writers not blocked), about +0.23 ms per inserted row. A failed build fails that start; the invalid index is dropped and rebuilt on the next one. Entries are reclaimed with their rows; no cap of their own.",
+   "growth_per_day": "Coordinator-supplied 2026-12-02 hosted inflow: about 16000 total rows/day, including 4900 source_record/day. Marker data up to 128000 B/day (8 B/written row, excluding tuple overhead); partial index about 200628 B/day at the measured distinct-marker 40.94 B/source row. Whole table/payload growth remains unmeasured/unbounded; these increments do not close RC3 WP3.1. Rank indexes: about 2.0 MB/day at 4900 source_record/day (403 B per row, local measurement).",
    "kind": "schema_table",
    "name": "source_ingest.source_evidence",
    "owner": "schema:source_ingest",
@@ -6456,7 +6456,7 @@
    "cap": "per-day partition bytes = section 6A budget of each dataset (declared in KEYED_DATASETS.day_budget_bytes; write refused above it); total = budget x retention_days (tw_broker_top: 6 MB x about 500 sessions in 750 calendar days <= 3.0 GB; tw_trading_suspension: 500 KB x 2555 d; tw_trading_holidays: 50 KB x 2555 d; tw_market_status_capture: 512 KB x 2555 d), plus evidence-pinned exceptions",
    "cleanup": "retention_days declared per dataset (2555/750/250/180/365 d, macro none; tw_broker_top retention_days=750 calendar days; survivorship auxiliary datasets retention_days=2555 calendar days matching daily_bars); read by SOURCE-RETENTION-SWEEPER-20261118-R2 with existing pin protection; superseded generation file deleted after each manifest swap; inline survivorship_summary replaced atomically inside keyed/<dataset>/_manifest/date=YYYY-MM-DD.json and removed with the partition",
    "growth_driver": "RESEARCH-STORE-CONTENT-DIGESTS-20261217 adds 76 B per current file entry (235,600 B at 3,100 files) at generation publication or authenticated v1 summary migration under the writer lock. One digest per retained part. The keyed writer replaces one record per key per date partition. Unchanged v2 replays write zero bytes.",
-   "growth_per_day": "measured on hosted-shaped rows (SOURCE-DATASETS-KEYED-WRITE-20261119, SOURCE-BROKER-TOP-KEYED-SIDE-20261127, SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 evidence): institutional 0.114 MB, margin 0.038 MB, broker_top whole market (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): compact rows, 2.15 MB gzip at 2,000 symbols x 20 buy + 20 sell (80,000 rows, 51 MB uncompressed) and 2.62 MB at 2,600 symbols, <= 6 MB/day section 6A budget, key (symbol, trade_date, side, rank), broker_branch 0.175 MB, community 0.075 MB, ssf 0.012 MB, index 0.001 MB each; survivorship aux keyed datasets (official 2024-2026 fixtures + 502-session status captures): tw_trading_suspension ~0-2 KB/day steady-state (~0.58 MiB / 115 dates total; 305 B-82.2 KB gzip part, 833 B-33.7 KB manifest+summary), tw_trading_holidays ~0.17 KB/day amortized (~0.17 MiB / 74 dates total; 1.3-1.7 KB gzip part, 672-936 B manifest+summary), tw_market_status_capture ~1.3-19.9 KB/trading day (~0.61 MiB at 30 non_traded/day up to ~9.5 MiB / 502 days at 2,000 non_traded/day; 0.6-4.6 KB gzip part, 0.7-15.3 KB manifest+summary)",
+   "growth_per_day": "measured on hosted-shaped rows (SOURCE-DATASETS-KEYED-WRITE-20261119, SOURCE-BROKER-TOP-KEYED-SIDE-20261127, SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 evidence): institutional about 0.5 MB and margin about 0.44 MB per full TWSE plus TPEx day (MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225 estimates, not measured; see scoped_budgets), broker_top whole market (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): compact rows, 2.15 MB gzip at 2,000 symbols x 20 buy + 20 sell (80,000 rows, 51 MB uncompressed) and 2.62 MB at 2,600 symbols, <= 6 MB/day section 6A budget, key (symbol, trade_date, side, rank), broker_branch 0.175 MB, community 0.075 MB, ssf 0.012 MB, index 0.001 MB each; survivorship aux keyed datasets (official 2024-2026 fixtures + 502-session status captures): tw_trading_suspension ~0-2 KB/day steady-state (~0.58 MiB / 115 dates total; 305 B-82.2 KB gzip part, 833 B-33.7 KB manifest+summary), tw_trading_holidays ~0.17 KB/day amortized (~0.17 MiB / 74 dates total; 1.3-1.7 KB gzip part, 672-936 B manifest+summary), tw_market_status_capture ~1.3-19.9 KB/trading day (~0.61 MiB at 30 non_traded/day up to ~9.5 MiB / 502 days at 2,000 non_traded/day; 0.6-4.6 KB gzip part, 0.7-15.3 KB manifest+summary)",
    "kind": "jsonl",
    "name": "part-g{generation}.jsonl",
    "owner": "source_ingestion",
@@ -6551,6 +6551,56 @@
      },
      "kind": "jsonl",
      "growth_driver": "One record per (venue, trade_date) key; unchanged re-runs write 0 bytes."
+    },
+    {
+     "name": "keyed/tw_institutional_flow partitions (official TWSE + TPEx daily rows)",
+     "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+     "owner": "market-data domain / source_ingestion",
+     "writer": "services/source_ingestion/market_data_storage.py MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records; scripts/backfill_keyed_aux_datasets.py --apply (operator-approved step of the original card, not run yet)",
+     "register_class": "RC2",
+     "bound_status": "bounded",
+     "kind": "jsonl",
+     "cadence": "Existing official and collector ingest runs; one date partition per trading day. No new process, job, writer or cadence.",
+     "count_at_hosted_scale": "One part file and one _manifest/date=YYYY-MM-DD.json per trading day; about 2,200 rows per full TWSE plus TPEx day (original card estimate from the 2026-12-23 normalized rows, not measured from a full keyed partition).",
+     "size": "ESTIMATE, not measured: about 500,000 B gzip per full day (original card, scaled from partial hosted keyed partitions of 2026-12-25).",
+     "growth_per_day": "ESTIMATE, not measured: about 0.5 MB per trading day.",
+     "growth_driver": "One record per (symbol, trade_date, investor_class) key; unchanged re-deliveries write nothing.",
+     "cap": "day_budget_bytes=1,000,000 B gzip per date partition (the larger partition is not published; dual mode reports it in storage_refs.keyed_rejections, keyed_only mode raises). retention_days=2555 calendar days; at about 1,750 trading partitions the design total is <= 1.75 GB, excluding manifests and pin-kept partitions, and holds only when the retention sweeper runs in delete mode.",
+     "cleanup": "KeyedDatasetStore removes the superseded part-g*.jsonl.gz after each manifest swap. services/source_ingestion/retention.py plans deletion of partitions older than 2555 days with pin protection; it deletes only with SOURCE_INGEST_RETENTION_SWEEP_MODE=delete, and docker-compose.yml sets dry_run, so no date partition is expired under that setting.",
+     "readers": [
+      "services/research/regime/features.py",
+      "services/source_ingestion/feature_catalogue.py",
+      "services/source_ingestion/research_store/publish.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "optional=(\"symbol\", \"investor_class\"), budget=1 * _MB,"
+     }
+    },
+    {
+     "name": "keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)",
+     "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+     "owner": "market-data domain / source_ingestion",
+     "writer": "services/source_ingestion/market_data_storage.py MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records; scripts/backfill_keyed_aux_datasets.py --apply (operator-approved step of the original card, not run yet)",
+     "register_class": "RC2",
+     "bound_status": "bounded",
+     "kind": "jsonl",
+     "cadence": "Existing official and collector ingest runs; one date partition per trading day. No new process, job, writer or cadence.",
+     "count_at_hosted_scale": "One part file and one _manifest/date=YYYY-MM-DD.json per trading day; about 2,250 rows per full TWSE plus TPEx day (original card estimate from the 2026-12-23 normalized rows, not measured from a full keyed partition).",
+     "size": "ESTIMATE, not measured: about 440,000 B gzip per full day (original card, scaled from partial hosted keyed partitions of 2026-12-25).",
+     "growth_per_day": "ESTIMATE, not measured: about 0.44 MB per trading day.",
+     "growth_driver": "One record per (symbol, trade_date) key; unchanged re-deliveries write nothing.",
+     "cap": "day_budget_bytes=1,000,000 B gzip per date partition (the larger partition is not published; dual mode reports it in storage_refs.keyed_rejections, keyed_only mode raises). retention_days=2555 calendar days; at about 1,750 trading partitions the design total is <= 1.75 GB, excluding manifests and pin-kept partitions, and holds only when the retention sweeper runs in delete mode.",
+     "cleanup": "KeyedDatasetStore removes the superseded part-g*.jsonl.gz after each manifest swap. services/source_ingestion/retention.py plans deletion of partitions older than 2555 days with pin protection; it deletes only with SOURCE_INGEST_RETENTION_SWEEP_MODE=delete, and docker-compose.yml sets dry_run, so no date partition is expired under that setting.",
+     "readers": [
+      "services/research/regime/features.py",
+      "services/source_ingestion/feature_catalogue.py",
+      "services/source_ingestion/research_store/publish.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "optional=(\"symbol\",), budget=1 * _MB,"
+     }
     }
    ],
    "task": "SOURCE-DATASETS-KEYED-WRITE-20261119"
@@ -7674,13 +7724,13 @@
     "services/source_ingestion/runtime.py _InstrumentAuthoritySummary.load (the pre-/readyz instrument authority warm-up and every later run-file authority computation)"
    ],
    "register_class": "RC2",
-   "task": "SOURCE-INGEST-COLD-START-BOUNDED-20261130",
-   "cadence": "rewritten atomically (temp file in the same directory + os.replace) at the end of a run-file authority computation that read at least one date directory or saw one disappear: the cold-start warm-up and social pulls that need authority; an unchanged store writes nothing",
-   "cap": "One entry per normalized/tw_price_daily/date=* in run-file mode. Each run contributes its relative name, size and SHA-256. Estimate 100 B per file or 888,100 B for 8,881 files plus about 5 B per symbol per date in the shared symbol table index.",
-   "size_per_day": "About 12 KB per new trading date (2,400 symbols) plus about 100 B per new run file. RESEARCH-STORE-CONTENT-DIGESTS-20261217 replaces inode and mtime with SHA-256.",
+   "task": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-4",
+   "cadence": "atomic rewrite after an authority computation that read a new or changed date directory, saw one disappear, or confirmed a new file identity",
+   "cap": "One entry per normalized/tw_price_daily/date=* in run-file mode; one record (name, size, SHA-256, mtime_ns, ctime_ns, inode) of about 150 B per run file, about 1.3 MB at 8881 files, plus about 5 B per symbol per date.",
+   "size_per_day": "about 12 KB per new trading date (2400 symbols) plus about 150 B per new run file",
    "growth": "with the stored run-file dates, never with the number of restarts",
-   "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe (the next start does one full read and rewrites it)",
-   "validity": "reused for a date directory only when its run files are exactly the recorded signatures; a missing, unreadable, corrupt (schema, root, index) or foreign summary falls back to the full read and logs source_ingest_summary_fallback with the reason",
+   "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe",
+   "validity": "a file hash is reused only for unchanged size, mtime_ns, ctime_ns and inode; a date entry only for unchanged names, sizes and hashes; missing, unreadable, corrupt or foreign summaries fall back to the full read",
    "bound_proof": {
     "file": "services/source_ingestion/runtime.py",
     "contains": "summary.retain({name for name, _ in scan_dirs})"
@@ -8640,7 +8690,7 @@
    "owner": "market-data domain cb4f6795 / source_ingestion research_store",
    "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
    "register_class": "RC3",
-   "writer": "services/source_ingestion/research_store/publish.py publish(), through GcsBackend; not wired to any scheduler, compose or hosted job in this task; the bucket does not exist (operator decision, phase P1)",
+   "writer": "services/source_ingestion/research_store/publish.py publish(), through GcsBackend; not wired to any scheduler, compose or hosted job; bucket pantheon-prod-20260902-research-store exists since 2026-12-25 and holds one version, published by hand",
    "bound_status": "planned",
    "cadence": "planned: at most one publish per hour and only when content changed; an unchanged store writes nothing",
    "count_at_hosted_scale": "first import about 60,000 objects (59,747 files measured on hosted 2026-12-17, plus about 45 dataset lists and 1 version manifest) and 18.87 GB",
@@ -8651,7 +8701,7 @@
    "readers": [
     "planned: the materializer of RESEARCH-STORE-PINNED-READ-CACHE-20261217"
    ],
-   "measured": "synthetic local run at 10% scale, evidence docs/deployment/evidence/RESEARCH-STORE-PUBLISH-VERSIONS-20261217/evidence.json"
+   "measured": "hosted first import 2026-12-25: 59,547 content objects, 40 dataset lists, 1 version manifest of 163,847 B and 1 verification record of 209 B; 64,448 files and 19,452,238,839 B in 41 datasets, 60 minutes. Earlier synthetic local run at 10% scale: docs/deployment/evidence/RESEARCH-STORE-PUBLISH-VERSIONS-20261217/evidence.json"
   },
   {
    "name": "research store verification records: verified/<family>/<version_id>.json",
@@ -8933,6 +8983,52 @@
    },
    "readers": [
     "OpenClaw Gateway"
+   ]
+  },
+  {
+   "name": "source-ingest runtime posture files (/tmp/pantheon-source-ingest-posture/posture.json, applied.json)",
+   "kind": "container_private_files",
+   "owner": "source_ingestion",
+   "task": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "runtime_posture_client (run by scripts/deploy_nonprod_vm.sh through docker exec) writes posture.json; the RuntimePosture thread of source-ingest writes applied.json",
+   "cadence": "one apply and one clear per bounded refresh window (a few per day, event driven; no new job); applied.json is also written once at process start",
+   "count_at_hosted_scale": "at most 2 files in the one source-ingest container",
+   "size": "posture.json under 4 KiB (five keys; it holds the FinMind token of a FinMind run, mode 0600); applied.json under 128 bytes",
+   "growth_driver": "none: fixed names, replaced atomically",
+   "growth_per_day": "0 net",
+   "cap": "RUNTIME_POSTURE_KEYS allows five keys; one posture.json and one applied.json",
+   "cleanup": "posture.json is removed by every restore, after RUNTIME_POSTURE_TTL_SECONDS (6 h) by the watcher, and with the container on recreate",
+   "bound_proof": {
+    "file": "services/source_ingestion/runtime.py",
+    "contains": "self.posture_path.unlink(missing_ok=True)"
+   },
+   "readers": [
+    "source-ingest"
+   ]
+  },
+  {
+   "name": "regime acceptance originals (/data/bff/regime_originals/<tenant>/<Taipei day>/{evaluations,roster,runs}.json)",
+   "kind": "container_private_files",
+   "owner": "persona",
+   "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "RegimeOriginals in persona_cycle_controller.py, on the bff-data volume next to the OODA packet store; replaced whole (atomic), only when the content changes",
+   "cadence": "no new job. evaluations.json: at most 2 writes per tenant and day (the day's first two successful evaluate calls). roster.json: when the registrar's jobs change, normally once per tenant and day. runs.json: when a read job listing differs, normally once per new cron run and job",
+   "count_at_hosted_scale": "1 tenant, 3 personas and jobs: 3 files per day, 2 receipts, 3 roster rows, up to 100 run entries per job; at most 42 files in the 14-day window",
+   "size": "local one-persona, one-strategy, two-run sample: evaluations 924 B, runs 241 B, roster 41 B (not hosted). Estimate at hosted scale: receipts grow with the response's per-strategy skipped list (about 90 B per strategy, 90 KB for 2 x 500), runs up to about 1 KB per entry (300 KB for 3 x 100)",
+   "growth_driver": "one directory per tenant and Taipei day with a cron run",
+   "growth_per_day": "estimate at most about 400 KB per tenant, about 6 MB over 14 days; not measured on hosted",
+   "cap": "ORIGINALS_RECEIPTS_PER_DAY = 2; ORIGINALS_MAX_FILE_BYTES = 4 MiB (a larger file is not kept); ORIGINALS_MAX_TOTAL_BYTES = 64 MiB for the whole directory, plus one file while it is being written",
+   "cleanup": "every write removes day directories older than ORIGINALS_RETENTION_DAYS = 14, then the oldest days until the total cap holds; a stopped controller writes and removes nothing",
+   "bound_proof": {
+    "file": "services/persona/persona_cycle_controller.py",
+    "contains": "if day.name >= oldest_kept and total <= ORIGINALS_MAX_TOTAL_BYTES:"
+   },
+   "readers": [
+    "acceptance/regime_capture.py --originals, after a read-only copy out of the persona container"
    ]
   }
  ]

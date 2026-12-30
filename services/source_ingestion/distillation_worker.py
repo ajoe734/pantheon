@@ -17,6 +17,7 @@ Invariants:
 
 from __future__ import annotations
 
+import base64
 import copy
 import dataclasses
 import hashlib
@@ -25,6 +26,7 @@ import os
 import sqlite3
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -409,6 +411,68 @@ def source_version_digest_matches(source: SourceRecord, digest: str) -> bool:
     return _legacy_raw_refs_source_version_digest(source) == digest
 
 
+# Only completed market skips use this representation. Keep the fields used
+# by SQL scope checks visible and preserve the exact first observation.
+_PACKED_MARKET = "_market_zlib_v1"
+_MAX_PACKED_INPUT = 256 * 1024
+
+
+def _unpack_snapshot(text: str) -> str:
+    if _PACKED_MARKET not in text:
+        return text
+    try:
+        envelope = json.loads(text)
+        if _PACKED_MARKET not in envelope:
+            return text
+        if len(text) > _MAX_PACKED_INPUT:
+            raise ValueError
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(base64.b64decode(envelope[_PACKED_MARKET], validate=True),
+                                 _MAX_PACKED_INPUT + 1)
+        if len(raw) > _MAX_PACKED_INPUT or not decoder.eof or decoder.unused_data:
+            raise ValueError
+        source = json.loads(raw)
+        if (source["source_type"] != "market" or envelope["source_type"] != "market"
+                or source["metadata"].get("tenant_id") != envelope["metadata"].get("tenant_id")):
+            raise ValueError
+        return raw.decode("utf-8")
+    except (KeyError, AttributeError, TypeError, ValueError, zlib.error) as exc:
+        raise DistillationError("invalid packed market snapshot") from exc
+
+
+def _pack_market_skip(connection: sqlite3.Connection, row: sqlite3.Row) -> None:
+    """Bound CPU and memory to one small, exclusively terminal snapshot."""
+    key = (row["source_id"], row["source_digest"])
+    snapshot = connection.execute(
+        """SELECT payload_json FROM distillation_source_versions
+            WHERE source_id = ? AND source_digest = ?
+              AND event_version = 'source_record.normalized.v1'
+              AND length(CAST(payload_json AS BLOB)) BETWEEN 1024 AND ?
+              AND NOT EXISTS (SELECT 1 FROM distillation_outbox
+                               WHERE source_id = ? AND source_digest = ? AND job_id <> ?)""",
+        (*key, _MAX_PACKED_INPUT, *key, row["job_id"]),
+    ).fetchone()
+    if snapshot is None:
+        return
+    text = snapshot[0]
+    source = json.loads(text)
+    if (source.get("source_type") != "market" or source.get("source_id") != row["source_id"]
+            or source.get("status") != "normalized" or _PACKED_MARKET in source
+            or not source_version_digest_matches(SourceRecord.from_dict(source), row["source_digest"])):
+        return
+    raw = text.encode("utf-8")
+    packed = _canonical_json({
+        _PACKED_MARKET: base64.b64encode(zlib.compress(raw, level=1)).decode("ascii"),
+        "source_type": "market",
+        "metadata": {"tenant_id": source["metadata"].get("tenant_id")},
+    })
+    if len(packed) < len(raw) and _unpack_snapshot(packed) == text:
+        connection.execute(
+            """UPDATE distillation_source_versions SET payload_json = ?
+                WHERE source_id = ? AND source_digest = ?""", (packed, *key),
+        )
+
+
 def _same_version_identity(
     *,
     stored_payload_json: str,
@@ -423,6 +487,7 @@ def _same_version_identity(
     the version already committed rather than failing admission.
     """
 
+    stored_payload_json = _unpack_snapshot(stored_payload_json)
     if stored_payload_json == incoming_payload_json:
         return True
     if not versioned:
@@ -1466,7 +1531,7 @@ class DistillationJobQueue:
                     for version_row in version_rows:
                         try:
                             stored = SourceRecord.from_dict(
-                                json.loads(str(version_row["payload_json"]))
+                                json.loads(_unpack_snapshot(str(version_row["payload_json"])))
                             )
                         except Exception:
                             continue
@@ -1516,7 +1581,7 @@ class DistillationJobQueue:
             ).fetchone()
         if row is None or str(row["payload_json"]) == PRUNED_PAYLOAD_JSON:
             return None
-        payload = json.loads(str(row["payload_json"]))
+        payload = json.loads(_unpack_snapshot(str(row["payload_json"])))
         return SourceRecord.from_dict(payload)
 
     def version_count(self, source_id: str) -> int:
@@ -2155,6 +2220,9 @@ class DistillationJobQueue:
                         job_id,
                     ),
                 )
+                if (status == DistillationJobStatus.SKIPPED and skip_reason == MARKET_SOURCE_SKIP_REASON
+                        and row["source_type"] == "market" and row["pruned_at"] is None):
+                    _pack_market_skip(connection, row)
                 inbox_status = {
                     DistillationJobStatus.DONE: "applied",
                     DistillationJobStatus.SKIPPED: "skipped",
@@ -2407,6 +2475,19 @@ class DistillationJobQueue:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 current = self._select_job(connection, existing.job_id)
+                if current["status"] == "skipped" and current["source_type"] == "market":
+                    # Restore the exact JSON before exposing live work to any reader.
+                    key = (current["source_id"], current["source_digest"])
+                    text = connection.execute(
+                        "SELECT payload_json FROM distillation_source_versions "
+                        "WHERE source_id = ? AND source_digest = ?", key,
+                    ).fetchone()[0]
+                    original = _unpack_snapshot(text)
+                    if original != text:
+                        connection.execute(
+                            "UPDATE distillation_source_versions SET payload_json = ? "
+                            "WHERE source_id = ? AND source_digest = ?", (original, *key),
+                        )
                 connection.execute(
                     """
                     UPDATE distillation_outbox

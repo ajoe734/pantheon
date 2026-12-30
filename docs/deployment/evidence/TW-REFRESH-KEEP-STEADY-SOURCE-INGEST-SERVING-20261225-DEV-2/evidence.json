@@ -1,0 +1,48 @@
+{
+  "task_id": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV-2",
+  "origin_task_id": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "base": "origin/dev a0bdb8a789a662b66ad95e80dfcfcc6f214300d7 (contains #9311, merge 00bdfb1b4c)",
+  "delivery": [
+    "acceptance/tw_refresh_continuity.py",
+    "acceptance/test_tw_refresh_continuity.py"
+  ],
+  "contracts_compared": {
+    "deploy_nonprod_vm_steady_check": "The steady check restores the recorded posture and may force-recreate source-ingest when the posture cannot be cleared or the container is not the steady one; the observer reports that as container_replaced. Its JWT readback (fetch_finmind_source_records) is the pattern reused here: a 120 s source_ingest_reader token minted inside the container.",
+    "workflow_bounded_runtime_result": "bounded_runtime carries enter_recreates, restore_recreates, memory and host facts written at the end of the run. It cannot show a refused, slow or invalid read in the middle of the run, so it does not replace the sample series.",
+    "management_router_read_contract": "GET /api/source-ingest/management/discovery-summary needs a tenant-scoped bearer token; sections that exceed the owner's 2 s budget answer 200 with reason read_time_budget_exceeded, counted here as timeout."
+  },
+  "observation_contract": {
+    "interval_seconds": 15,
+    "request_timeout_seconds": 3,
+    "docker_ps_and_inspect_timeout_seconds": 3,
+    "docker_exec_timeout_seconds": 8,
+    "max_duration_seconds": 14400,
+    "max_samples": 961,
+    "missing_sample_rule": "two consecutive sample starts more than 22.5 s apart inside the window",
+    "window": "from the last sample completed before refresh start to the first sample started after restore completion; both must exist",
+    "pass_rule": "every window sample reads ok with one unchanged container ID and StartedAt and no sample is missing",
+    "output": "stdout only: times, result kind, HTTP status, degraded section count, 12-hex hash of the container ID, StartedAt"
+  },
+  "resume_on_origin_task": [
+    "Deploy dev with the origin card's delivery, then start observe before one full Dev Taiwan Market Daily Refresh run: scripts/dev_vm_ssh.sh exec 'python3 - observe --duration-seconds 14400' < acceptance/tw_refresh_continuity.py > observation.jsonl",
+    "Take --refresh-started-at from the start of the first 'Execute bounded ...' step that was not skipped and --restore-completed-at from the completion of 'Verify and restore steady source-ingest posture'.",
+    "Stop observe once a sample after that completion is printed, run: python3 acceptance/tw_refresh_continuity.py evaluate --refresh-started-at <t> --restore-completed-at <t> < observation.jsonl",
+    "Separately read the next Dev State Probes run overlapping a refresh for summary_read_failed in probe:discovery-pipeline; this tool does not cover that acceptance item."
+  ],
+  "limitations": [
+    "Not run against the hosted dev VM; no host login, deploy or refresh was done by this task.",
+    "The GET goes to 127.0.0.1 inside the container, so it does not exercise the Docker network path the BFF uses.",
+    "A refusal or slowdown shorter than the 15 s interval that does not restart the container can fall between samples.",
+    "Sample times are VM clock and the window bounds are GitHub Actions clock; no skew correction is applied.",
+    "Each sample starts one short-lived Python process inside source-ingest; its memory counts toward that container's cgroup, including memory.peak."
+  ],
+  "writers": [],
+  "manifest_sync_required": false,
+  "verification": {
+    "command": "python -m pytest -q -p no:cacheprovider acceptance/test_tw_refresh_continuity.py",
+    "result": "26 passed",
+    "also": "observe streamed on stdin with no docker on PATH emitted observation_error and exited 0"
+  }
+}

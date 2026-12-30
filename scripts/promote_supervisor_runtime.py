@@ -1287,6 +1287,33 @@ def verify_incumbent_drain_capability(incumbent: Mapping[str, Any], identity: Ma
             raise RuntimeError("incumbent workers or reservations lack promotion drain capability; let them finish before first activation")
 
 
+def _flush_adopted_dispatch_syncs(
+    config: Mapping[str, Any],
+    pending: list[tuple[dict[str, Any], str | None, str | None]],
+    result: dict[str, Any],
+) -> None:
+    """Sync adopted dispatches once; the caller must not hold runtime admission.
+
+    Never raises: a failed status sync must not interrupt cutover or rollback.
+    """
+
+    while pending:
+        event, run_id, workspace_path = pending.pop(0)
+        record = {"task_id": event.get("task_id"), "run_id": run_id, "synced": False}
+        try:
+            # The lease was issued to the incumbent's command runtime, and the
+            # status command only accepts it from that same runtime.
+            worker = runtime_state.load_runtime_state(dict(config))["workers"].get(run_id) or {}
+            record["synced"] = supervisor.sync_dispatched_task_status_batch(
+                dict(config),
+                [(event, run_id, workspace_path)],
+                status_command_runtime=worker.get("status_command_runtime"),
+            )
+        except Exception as exc:
+            record["error"] = f"{type(exc).__name__}: {exc}"
+        result.setdefault("adopted_dispatch_syncs", []).append(record)
+
+
 def _replace_supervisor_locked(
     repo_root: Path,
     *,
@@ -1368,12 +1395,14 @@ def _replace_supervisor_locked(
     admission_lock = runtime_state.runtime_state_lock(rendered)
     admission_lock_entered = False
     fence_epoch = None
+    adopted_syncs: list[tuple[dict[str, Any], str | None, str | None]] = []
 
     def readback_without_admission(config, runtime_identity, pid):
         nonlocal admission_lock, admission_lock_entered
         admission_lock.__exit__(None, None, None)
         admission_lock_entered = False
         try:
+            _flush_adopted_dispatch_syncs(config, adopted_syncs, result)
             return verify_promotion_health(config, runtime_identity, pid,
                                            timeout_seconds=health_timeout)
         finally:
@@ -1416,11 +1445,12 @@ def _replace_supervisor_locked(
 
         if incumbent:
             try:
-                result["writer_drain"] = qualify_and_drain_incumbent_writers(
-                    incumbent,
-                    timeout_seconds=termination_timeout,
-                    recover_stopped_reservations=True,
-                )
+                with supervisor.deferred_dispatch_status_syncs(adopted_syncs):
+                    result["writer_drain"] = qualify_and_drain_incumbent_writers(
+                        incumbent,
+                        timeout_seconds=termination_timeout,
+                        recover_stopped_reservations=True,
+                    )
             except Exception as drain_exc:
                 if stopped_pid is not None:
                     try:
@@ -1628,6 +1658,9 @@ def _replace_supervisor_locked(
     finally:
         if admission_lock_entered:
             admission_lock.__exit__(None, None, None)
+        # Paths that never reached a readback still owe the adopted syncs.
+        if incumbent:
+            _flush_adopted_dispatch_syncs(incumbent, adopted_syncs, result)
     _write_evidence(evidence_path, result)
     return result
 

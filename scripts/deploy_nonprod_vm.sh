@@ -1045,6 +1045,14 @@ ssh_bash() {
   command_prefix+=" PANTHEON_DEV_BFF_CORS_ORIGINS=$(shell_quote "${DEV_BFF_CORS_ORIGINS:-}")"
   command_prefix+=" PANTHEON_DEV_PAPER_EXPRESSION_LAYER=$(shell_quote "$PANTHEON_DEV_PAPER_EXPRESSION_LAYER")"
   command_prefix+=" PANTHEON_DEV_EVOLUTION_AUTO_CONSUMER_ENABLED=$(shell_quote "$DEV_EVOLUTION_AUTO_CONSUMER_ENABLED")"
+  if [[ "${DEPLOY_ENV}" == dev ]]; then
+    # Keep missing read grants empty. Neither service can use the BFF or writer credential here.
+    command_prefix+=" EVOLUTION_READ_AUTH_TOKEN=$(shell_quote "${EVOLUTION_READ_AUTH_TOKEN:-}")"
+    command_prefix+=" PANTHEON_POSTMORTEMS_JWT_SECRET=$(shell_quote "${PANTHEON_POSTMORTEMS_JWT_SECRET:-}")"
+    command_prefix+=" PANTHEON_POSTMORTEMS_JWT_ISSUER=$(shell_quote "${PANTHEON_POSTMORTEMS_JWT_ISSUER:-}")"
+    command_prefix+=" PANTHEON_POSTMORTEMS_JWT_AUDIENCE=$(shell_quote "${PANTHEON_POSTMORTEMS_JWT_AUDIENCE:-}")"
+    command_prefix+=" POSTMORTEMS_DEFAULT_TENANT_ID=$(shell_quote "${POSTMORTEMS_DEFAULT_TENANT_ID:-}")"
+  fi
   command_prefix+=" PANTHEON_DEV_L2_EXTRACTION_ENABLED=$(shell_quote "$DEV_L2_EXTRACTION_ENABLED")"
   command_prefix+=" PANTHEON_DEV_L2_EXTRACTION_DAILY_CALL_CAP=$(shell_quote "$DEV_L2_EXTRACTION_DAILY_CALL_CAP")"
   command_prefix+=" PANTHEON_DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED=$(shell_quote "$DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED")"
@@ -1847,6 +1855,12 @@ verify_bounded_source_refresh_readback() {
   readback_err_file="$(mktemp)"
   if ! FINMIND_SOURCE_RECORDS_PATH="${finmind_records_file}" \
     BOUNDED_REFRESH_VERDICT_PATH="${readback_verdict_file}" \
+    BOUNDED_REFRESH_PENDING_OLDER_SESSION="${BOUNDED_REFRESH_PENDING_OLDER_SESSION:-false}" \
+    BOUNDED_REFRESH_PENDING_RUN_DATE="${BOUNDED_REFRESH_PENDING_RUN_DATE:-}" \
+    BOUNDED_REFRESH_PENDING_FRONTIER_ID="${BOUNDED_REFRESH_PENDING_FRONTIER_ID:-}" \
+    BOUNDED_REFRESH_PREFLIGHT_REASON="${BOUNDED_REFRESH_PREFLIGHT_REASON:-}" \
+    BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE="${BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE:-}" \
+    BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID="${BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID:-}" \
     TW_REFRESH_SHARED_HELPERS_PY="$(emit_taiwan_refresh_shared_helpers)" \
     python3 - \
     "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" \
@@ -1862,7 +1876,7 @@ import os
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from services.execution.market_snapshot_admission import (
@@ -1929,7 +1943,8 @@ if not candidates:
 receipt = max(candidates, key=lambda item: timestamp(item.get("finished_at") or item.get("created_at")))
 run_id = str(receipt["ingest_run_id"])
 
-connectors = load(readback_path).get("connectors") or []
+readback_doc = load(readback_path)
+connectors = readback_doc.get("connectors") or []
 connector = next(
     (item for item in connectors if isinstance(item, dict) and item.get("connector_id") == connector_id),
     None,
@@ -1969,6 +1984,7 @@ if expected_dataset and (profile is not None or connector_id == "tw-taifex-futur
             f"{actual_dataset!r} != {expected_dataset!r}"
         )
 chip_verdict = None
+pending_drain_verdict = None
 if profile is not None:
     expected_schema = profile["schema_hash"]
     actual_schema = provenance.get("schema_hash") or record_metadata.get("schema_hash")
@@ -2068,22 +2084,59 @@ if profile is not None:
             or provenance.get("trade_date")
         )
         run_session = str(run_session_raw or "").strip()[:10]
-        if run_session and run_session != expected_session.isoformat():
-            raise SystemExit(
-                f"bounded FinMind fundamentals session {run_session!r} != requested session {expected_session.isoformat()!r} for {connector_id}"
-            )
-        if expected_dataset == "tw_valuation_bwibbu":
-            effective_session = record_date or run_session
-            if effective_session != expected_session.isoformat():
-                raise SystemExit(
-                    f"bounded FinMind fundamentals session {effective_session!r} != requested session {expected_session.isoformat()!r} for {connector_id}"
-                )
+        pf_id = os.environ.get("BOUNDED_REFRESH_PENDING_FRONTIER_ID", "").strip()
+        rf_id = str(receipt.get("frontier_id") or "").strip()
+        if pf_id and rf_id and rf_id != pf_id:
+            raise SystemExit(f"bounded FinMind fundamentals receipt frontier_id {rf_id!r} != pending frontier_id {pf_id!r} for {connector_id}")
+        bmap = readback_doc.get("frontier_backlog_by_connector")
+        b_ok, rem_bl = isinstance(bmap, dict), None
+        if b_ok:
+            raw_bl = bmap.get(connector_id)
+            if raw_bl is None: rem_bl = 0
+            elif isinstance(raw_bl, bool): b_ok = False
+            else:
+                try: rem_bl = int(raw_bl)
+                except (TypeError, ValueError): b_ok = False
+        if (os.environ.get("BOUNDED_REFRESH_PENDING_OLDER_SESSION", "").strip().lower() == "true"
+                and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements")
+                and expected_dataset in ("tw_monthly_revenue", "tw_financial_statement")):
+            pr_raw = os.environ.get("BOUNDED_REFRESH_PENDING_RUN_DATE", "").strip()[:10]
+            try: pr_day = date.fromisoformat(pr_raw)
+            except ValueError as exc: raise SystemExit(f"invalid pending frontier run_date {pr_raw!r} for {connector_id}") from exc
+            if pr_day >= expected_session:
+                raise SystemExit(f"pending frontier run_date {pr_raw!r} is not older than expected session {expected_session.isoformat()!r} for {connector_id}")
+            if run_session != pr_raw:
+                raise SystemExit(f"bounded FinMind fundamentals drained pending session {run_session!r} != pending frontier run_date {pr_raw!r} for {connector_id}")
+            p_ends = tuple(d.isoformat() for d in expected_finmind_fundamental_period_ends(expected_dataset, pr_day))
+            if record_date not in p_ends:
+                raise SystemExit(f"bounded FinMind fundamentals drained pending period_end {record_date!r} not in expected {p_ends!r} for pending session {pr_raw!r} ({connector_id})")
+            pf_rsn = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_REASON", "").strip()
+            pf_day = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE", "").strip()[:10]
+            pf_src = os.environ.get("BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID", "").strip()
+            cur_fresh = pf_rsn == "pending_frontier_page" and pf_day == expected_session.isoformat() and bool(pf_src) and record_date in expected_period_ends
+            vp = os.environ.get("BOUNDED_REFRESH_VERDICT_PATH", "").strip()
+            v = dict(connector_id=connector_id, dataset=expected_dataset, drained_frontier_id=pf_id or None, drained_run_date=pr_raw, expected_session=expected_session.isoformat(), preflight_source_id=pf_src, current_period_already_fresh=cur_fresh, pending_page_drained=True, remaining_frontier_backlog=rem_bl, ingest_run_id=run_id, source_id=source_id)
+            if cur_fresh and b_ok and rem_bl == 0:
+                pending_drain_verdict = {**v, "status": "completed", "reason": "older_pending_page_drained_current_period_already_fresh"}
+                if vp: Path(vp).write_text(json.dumps(pending_drain_verdict, sort_keys=True) + "\n", encoding="utf-8")
+            else:
+                if not b_ok: fr, fd = "older_pending_page_drained_backlog_unverified", f"post-run frontier_backlog_by_connector missing or invalid for {connector_id}"
+                elif rem_bl != 0: fr, fd = "older_pending_page_drained_backlog_remaining", f"older pending page drained for {connector_id} but remaining_frontier_backlog={rem_bl} != 0"
+                elif record_date not in expected_period_ends: fr, fd = "older_pending_page_drained_prior_period_current_session_incomplete", f"older pending page drained prior period_end {record_date!r} not in current expected {expected_period_ends!r} for {connector_id}; current session {expected_session.isoformat()!r} incomplete"
+                else: fr, fd = "older_pending_page_drained_current_session_incomplete", f"older pending page drained for {connector_id} without verified fresh proof for current session {expected_session.isoformat()!r} (preflight_reason={pf_rsn!r}, preflight_session_date={pf_day!r})"
+                if vp: Path(vp).write_text(json.dumps({**v, "status": "failed", "reason": fr, "preflight_reason": pf_rsn, "preflight_session_date": pf_day}, sort_keys=True) + "\n", encoding="utf-8")
+                raise SystemExit(fd)
         else:
-            if record_date not in expected_period_ends:
-                raise SystemExit(
-                    f"bounded FinMind fundamentals period_end {record_date!r} not in expected {expected_period_ends!r} "
-                    f"for session {expected_session.isoformat()!r} ({connector_id})"
-                )
+            if run_session and run_session != expected_session.isoformat():
+                raise SystemExit(f"bounded FinMind fundamentals session {run_session!r} != requested session {expected_session.isoformat()!r} for {connector_id}")
+            if expected_dataset == "tw_valuation_bwibbu":
+                eff = record_date or run_session
+                if eff != expected_session.isoformat():
+                    raise SystemExit(f"bounded FinMind fundamentals session {eff!r} != requested session {expected_session.isoformat()!r} for {connector_id}")
+            elif record_date not in expected_period_ends:
+                raise SystemExit(f"bounded FinMind fundamentals period_end {record_date!r} not in expected {expected_period_ends!r} for session {expected_session.isoformat()!r} ({connector_id})")
+            if pf_id and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements") and (not b_ok or rem_bl != 0):
+                raise SystemExit(f"bounded FinMind fundamentals same-session pending drain left unresolved backlog ({rem_bl!r}) for {connector_id}")
     else:
         taipei = started.astimezone(timezone(timedelta(hours=8)))
         cursor = taipei.date() if taipei.time() >= _time(13, 30) else taipei.date() - timedelta(days=1)
@@ -2304,6 +2357,14 @@ for requested_symbol in spot_symbols:
 if chip_verdict is not None and chip_verdict.status == "not_yet_published":
     print(chip_verdict.detail, file=sys.stderr)
     print("::notice::" + chip_verdict.detail)
+    raise SystemExit(0)
+if pending_drain_verdict is not None:
+    print(
+        "bounded source refresh drained older pending page within 1-page cap; current period verified fresh "
+        f"connector={connector_id} run={run_id} drained_run_date={pending_drain_verdict['drained_run_date']} "
+        f"expected_session={pending_drain_verdict['expected_session']} "
+        f"remaining_backlog={pending_drain_verdict['remaining_frontier_backlog']}"
+    )
     raise SystemExit(0)
 print(
     "bounded source refresh accepted "
@@ -2904,7 +2965,7 @@ api_url = os.environ.get("SOURCE_INGEST_API_URL", "http://127.0.0.1:18097")
 
 
 def _urlopen_waiting_for_source_ingest(request):
-    # source-ingest may still be warming up after its one recreate of the run: wait for it
+    # source-ingest may still be warming up (a deploy or a restore may have started it): wait for it
     # (bounded: attempts x (10s call + pause)) instead of failing on one 3 second call.
     import http.client
     import time
@@ -3354,6 +3415,48 @@ if connector_id in CHIP_CONNECTORS:
                 covered_symbols=covered_syms,
                 missing_symbols=missing_syms,
             )
+    if {"tw-finmind-monthly-revenue":"tw_monthly_revenue","tw-finmind-quarterly-statements":"tw_financial_statement"}.get(connector_id) == bounded_dataset:
+        bmap = (readback_payload or {}).get("frontier_backlog_by_connector")
+        b_cnt = int(bmap.get(connector_id) or 0) if isinstance(bmap, dict) else 0
+        if b_cnt > 0:
+            try:
+                f_items = []
+                for fs in ("queued", "retry", "running"):
+                    with _urlopen_waiting_for_source_ingest(urllib.request.Request(f"{api_url}/api/source-ingest/frontier?status={fs}", headers={"Accept": "application/json"})) as r:
+                        fp = json.loads(r.read().decode("utf-8"))
+                    if not isinstance(fp, dict) or not isinstance(fp.get("frontier"), list): raise ValueError(f"frontier response missing list for status={fs}")
+                    f_items.extend(fp["frontier"])
+            except Exception as exc:
+                emit("error", reason="frontier_lookup_failed", detail=str(exc), connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
+            due_ids, fut_ids, blk_ids = [], [], []
+            for it in f_items:
+                if not isinstance(it, dict) or it.get("connector_id") != connector_id: continue
+                st = str(it.get("status") or "")
+                if st not in {"queued", "retry", "running"}: continue
+                jp = it.get("job_parameters") if isinstance(it.get("job_parameters"), dict) else {}
+                if str(jp.get("dataset") or "").strip() not in ("", bounded_dataset): continue
+                fid = str(it.get("frontier_id") or "")
+                av_dt, av_ok = None, True
+                av_raw = str(it.get("available_at") or "").strip()
+                if av_raw:
+                    try:
+                        av_dt = datetime.fromisoformat(av_raw.replace("Z", "+00:00"))
+                        av_dt = (av_dt.replace(tzinfo=timezone.utc) if av_dt.tzinfo is None else av_dt).astimezone(timezone.utc)
+                    except ValueError: av_ok = False
+                ir_d, ir_ok = None, True
+                ir_raw = str(jp.get("run_date") or jp.get("date") or "").strip()[:10]
+                if ir_raw:
+                    try: ir_d = date.fromisoformat(ir_raw)
+                    except ValueError: ir_ok = False
+                if not av_ok or not ir_ok or st == "running": blk_ids.append(fid)
+                elif st in {"queued", "retry"} and (av_dt is None or av_dt <= now_u) and (ir_d is None or ir_d <= session_date): due_ids.append(fid)
+                elif st == "queued" and int(it.get("attempts") or 0) == 0 and not it.get("last_error") and ((av_dt is not None and av_dt > now_u) or (ir_d is not None and ir_d > session_date)): fut_ids.append(fid)
+                else: blk_ids.append(fid)
+            be = dict(connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date), checked_at=now_u.isoformat())
+            if blk_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=blk_ids, backlog_count=b_cnt, **be)
+            if due_ids: emit("proceed", reason="pending_frontier_page", pending_frontier_ids=due_ids, source_id=source_id, **be)
+            if not fut_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=[], backlog_count=b_cnt, **be)
+            emit("noop", reason="already_fresh", source_id=source_id, deferred_future_frontier_ids=fut_ids, **be)
     emit(
         "noop",
         reason="already_fresh",
@@ -3457,8 +3560,8 @@ wait_for_source_ingest_restore_readiness() {
 }
 
 # TW-REFRESH-BOUNDED-ENTER-READINESS-20261130 (run 46323645365):
-# A bounded runtime stops the steady controller before recreating source-ingest, so
-# the /readyz heartbeat goes stale during cold start: a 503 whose only failing
+# A bounded runtime stops the steady controller, so the /readyz heartbeat goes stale
+# (also during a cold start when restore had to recreate source-ingest): a 503 whose only failing
 # dependency is source_freshness with controller_stale=true counts as ready; every
 # other 503 or non-JSON answer fails. Prints "ready" or "controller_stale".
 source_ingest_readyz_failure_summary() {
@@ -3577,6 +3680,14 @@ wait_for_bounded_source_ingest_readiness() {
   done
 }
 
+# Drops the bounded posture (status 3 = an image without one).
+source_ingest_runtime_posture_clear() {
+  local rc=0
+  [[ -n "${1:-}" ]] || return 0
+  docker exec -i "$1" sh -c 'test -e "${SOURCE_INGEST_RUNTIME_POSTURE_DIR:-/nonexistent}/applied.json" || exit 3; exec python3 -c "from services.source_ingestion.runtime import runtime_posture_client as c; raise SystemExit(c(\"$1\"))"' posture clear >/dev/null || rc=$?
+  (( rc == 0 || rc == 3 ))
+}
+
 manage_source_ingest_refresh_runtime() {
   local env_path="$1" action="$2" img_id="$3" arg="${4:-}"
   python3 - "${env_path}" "${action}" "${img_id}" "${arg}" <<'PY'
@@ -3602,7 +3713,8 @@ if action == "bounded":
         env["SOURCE_INGEST_BOUNDED_DATASET"] = bounded_dataset
     # A supplied FINMIND_API_TOKEN overrides the recorded one for this window only;
     # restore rebuilds the recorded pre-environment.
-    if os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation", "tw-finmind-kbar-1m"):
+    needs_finmind_token = os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation", "tw-finmind-kbar-1m")
+    if needs_finmind_token:
         finmind_token = os.environ.get("FINMIND_API_TOKEN") or ""
         if not finmind_token:
             raise SystemExit("FINMIND_API_TOKEN is required for the FinMind bounded refresh")
@@ -3630,6 +3742,60 @@ elif action == "restore":
     restored_env.update({k: env[k] for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in restored_env})
 # "up --no-build" trusts image names and a stale tag can point at a rejected build:
 # pin source-ingest to the recorded running image ID, which must exist locally.
+POSTURE_SH = ('test -e "${SOURCE_INGEST_RUNTIME_POSTURE_DIR:-/nonexistent}/applied.json" || exit 3; '
+              'exec python3 -c "from services.source_ingestion.runtime import runtime_posture_client as c; raise SystemExit(c(\\"$1\\"))"')
+
+def running_container():
+    cid = subprocess.check_output(cmd + ["ps", "-q", "source-ingest"], text=True).strip()
+    if not cid:
+        return "", ""
+    image = subprocess.check_output(["docker", "inspect", "--format", "{{.Image}}", cid], text=True).strip()
+    return cid, image
+
+def posture(cid, operation, payload=""):
+    return subprocess.run(["docker", "exec", "-i", cid, "sh", "-c", POSTURE_SH, "posture", operation],
+                          input=payload, text=True, stdout=subprocess.DEVNULL).returncode
+
+def container_env(cid):
+    return json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .Config.Env}}", cid], text=True).strip())
+
+def intended_env():
+    # Compare against the intended restored environment: pre env with only the
+    # restore-controlled keys replaced; image/other env invariants stay strict.
+    # SOURCE_INGEST_CONTROLLER_MODE is only passed to the scheduler service in
+    # docker-compose.yml, never the source-ingest container, so it is expected
+    # only when the recorded pre-environment carried it. Egress keys stay strict.
+    pre_keys = {x.split("=", 1)[0] for x in pre_list}
+    intended = {x for x in pre_list if x.split("=", 1)[0] not in controlled}
+    return intended | {f"{k}={env[k]}" for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in pre_keys}
+
+# Never recreated or stopped: the serving process takes the run's posture.
+if action == "bounded":
+    cid, current_img = running_container()
+    if not cid:
+        raise SystemExit("source-ingest container not found")
+    if current_img != expected_img:
+        raise SystemExit(f"source-ingest container image ID {current_img} != expected {expected_img}")
+    keys = ["PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_MAX_RECORDS"]
+    if needs_finmind_token:
+        keys.append("FINMIND_API_TOKEN")
+    if arg:
+        keys.append("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS")
+    rc = posture(cid, "apply", json.dumps({k: env[k] for k in keys if k in env}))
+    if rc != 0:
+        raise SystemExit(f"source-ingest did not accept the bounded posture (status {rc}); not recreating it")
+    raise SystemExit(0)
+
+# Restore: drop the posture; recreate only a container that is not the steady one.
+force = []
+cid, current_img = running_container()
+if cid:
+    if posture(cid, "clear") not in (0, 3):
+        force = ["--force-recreate"]
+    elif current_img == expected_img and set(container_env(cid)) == intended_env():
+        health = subprocess.check_output(["docker", "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", cid], text=True).strip()
+        if health != "unhealthy":
+            raise SystemExit(0)
 if expected_img:
     import atexit, shutil, tempfile
     pin_dir = tempfile.mkdtemp(prefix="source-ingest-pin-")
@@ -3639,15 +3805,14 @@ if expected_img:
         os.chmod(pin_file, 0o600)
         json.dump({"services": {"source-ingest": {"image": expected_img, "pull_policy": "never"}}}, f)
     cmd += ["-f", pin_file]
-    if action == "restore":
-        env_file = os.path.join(pin_dir, "source-ingest-env.yml")
-        with open(env_file, "w", encoding="utf-8") as f:
-            os.chmod(env_file, 0o600)
-            # !override is already used by repository Compose files. $$ protects
-            # captured literal dollars (including secrets) from interpolation.
-            literal_env = {k: v.replace("$", "$$") for k, v in restored_env.items()}
-            f.write("services:\n  source-ingest:\n    environment: !override " + json.dumps(literal_env) + "\n")
-        cmd += ["-f", env_file]
+    env_file = os.path.join(pin_dir, "source-ingest-env.yml")
+    with open(env_file, "w", encoding="utf-8") as f:
+        os.chmod(env_file, 0o600)
+        # !override is already used by repository Compose files. $$ protects
+        # captured literal dollars (including secrets) from interpolation.
+        literal_env = {k: v.replace("$", "$$") for k, v in restored_env.items()}
+        f.write("services:\n  source-ingest:\n    environment: !override " + json.dumps(literal_env) + "\n")
+    cmd += ["-f", env_file]
     try:
         model = json.loads(subprocess.check_output(cmd + ["config", "--format", "json", "source-ingest"], env=env, text=True))
         ref = (model["services"]["source-ingest"].get("image") or "pantheon-source-ingest")
@@ -3657,28 +3822,20 @@ if expected_img:
         raise SystemExit("source-ingest compose image reference could not be resolved; not recreating") from None
     if resolved != expected_img:
         raise SystemExit(f"source-ingest compose image {ref} resolves to {resolved} != recorded running image {expected_img}; not recreating")
-subprocess.run(cmd + ["up", "-d", "--no-deps", "--no-build", "source-ingest"], env=env, check=True)
+subprocess.run(cmd + ["up", "-d", "--no-deps", "--no-build", *force, "source-ingest"], env=env, check=True)
 cid = subprocess.check_output(cmd + ["ps", "-q", "source-ingest"], text=True).strip()
 if not cid:
     raise SystemExit("source-ingest container not found")
 current_img = subprocess.check_output(["docker", "inspect", "--format", "{{.Image}}", cid], text=True).strip()
 if current_img != expected_img:
     raise SystemExit(f"source-ingest container image ID {current_img} != expected {expected_img}")
-if action == "restore":
-    post_list = json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .Config.Env}}", cid], text=True).strip())
-    # Compare against the intended restored environment: pre env with only the
-    # restore-controlled keys replaced; image/other env invariants stay strict.
-    intended = {x for x in pre_list if x.split("=", 1)[0] not in controlled}
-    # SOURCE_INGEST_CONTROLLER_MODE is only passed to the scheduler service in
-    # docker-compose.yml, never the source-ingest container, so it is expected
-    # only when the recorded pre-environment carried it. Egress keys stay strict.
-    pre_keys = {x.split("=", 1)[0] for x in pre_list}
-    intended |= {f"{k}={env[k]}" for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in pre_keys}
-    if set(intended) != set(post_list):
-        # Report only key names, including keys whose value changed; never values.
-        added = sorted({x.split("=", 1)[0] for x in set(post_list) - intended})
-        removed = sorted({x.split("=", 1)[0] for x in intended - set(post_list)})
-        raise SystemExit(f"restored container env mismatch: added={added}, removed={removed}")
+post_list = container_env(cid)
+intended = intended_env()
+if set(intended) != set(post_list):
+    # Report only key names, including keys whose value changed; never values.
+    added = sorted({x.split("=", 1)[0] for x in set(post_list) - intended})
+    removed = sorted({x.split("=", 1)[0] for x in intended - set(post_list)})
+    raise SystemExit(f"restored container env mismatch: added={added}, removed={removed}")
 PY
   local runtime_rc=$?
   (( runtime_rc == 0 )) || return "${runtime_rc}"
@@ -4083,11 +4240,16 @@ PREPARE_OFFICIAL_CASH_PENDING_PY
     return 0
   fi
 
-  local desired_state_json=""
+  BOUNDED_REFRESH_PENDING_OLDER_SESSION="false"
+  BOUNDED_REFRESH_PENDING_RUN_DATE=""
+  BOUNDED_REFRESH_PENDING_FRONTIER_ID=""
+  local schedule_meta_file="" prepare_rc=0 desired_state_json=""
+  schedule_meta_file="$(mktemp)"
   desired_state_json="$(
     SOURCE_INGEST_API_URL="${api_url}" \
     SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
     SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}" \
+    BOUNDED_PREPARE_SCHEDULE_META_PATH="${schedule_meta_file}" \
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
       python3 - "${connector_id}" "${dataset}" "${active_symbols_csv}" <<'PREPARE_DATASET_PY'
 import json
@@ -4096,7 +4258,7 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import replace as dataclass_replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from services.source_ingestion.active_universe import (
@@ -4409,45 +4571,57 @@ schedule_resp = request_json(
         "enqueue": True,
     },
 )
-enqueued_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
-if enqueued_items:
-    matched_item = next(
-        (
-            item
-            for item in enqueued_items
-            if isinstance(item, dict)
-            and item.get("connector_id") == connector_id
-            and (item.get("job_parameters") or {}).get("dataset") == dataset
-            and (is_finmind or list((item.get("job_parameters") or {}).get("contracts") or []) == contracts)
-        ),
-        None,
-    )
-    if not matched_item:
-        raise SystemExit(
-            f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}"
-        )
-    if is_finmind:
-        enqueued_symbols = {
-            str(sym).strip()
-            for item in enqueued_items
-            if isinstance(item, dict)
-            and item.get("connector_id") == connector_id
-            and (item.get("job_parameters") or {}).get("dataset") == dataset
-            for sym in (
-                (item.get("job_parameters") or {}).get("symbols")
-                or (item.get("job_parameters") or {}).get("contracts")
-                or []
-            )
-        }
-        uncovered = [sym for sym in contracts if sym not in enqueued_symbols]
-        if uncovered:
-            raise SystemExit(
-                f"Active-universe schedule did not cover full FinMind universe; missing={uncovered}"
-            )
-
+sm_path = os.environ.get("BOUNDED_PREPARE_SCHEDULE_META_PATH", "").strip()
+enq_st = str(schedule_resp.get("enqueue_status") or "").strip()
+if enq_st == "pending_frontier_exists":
+    if not (is_fund and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements")):
+        raise SystemExit(f"Unexpected pending_frontier_exists for {connector_id}:{dataset}: {schedule_resp}")
+    mp = next((it for it in (schedule_resp.get("pending_frontier") or []) if isinstance(it, dict) and it.get("connector_id") == connector_id and str((it.get("job_parameters") or {}).get("dataset") or "").strip() in ("", dataset) and it.get("status") in ("queued", "retry")), None)
+    if mp is None: raise SystemExit(f"pending_frontier_exists missing runnable item for {connector_id}:{dataset}: {schedule_resp}")
+    av_raw = str(mp.get("available_at") or "").strip()
+    if av_raw:
+        try: av_dt = datetime.fromisoformat(av_raw.replace("Z", "+00:00"))
+        except ValueError as exc: raise SystemExit(f"Invalid pending frontier available_at: {av_raw!r}") from exc
+        if (av_dt.replace(tzinfo=timezone.utc) if av_dt.tzinfo is None else av_dt).astimezone(timezone.utc) > _now:
+            raise SystemExit(f"Pending frontier {mp.get('frontier_id')} is not yet due: {av_raw!r}")
+    jp = mp.get("job_parameters") or {}
+    ex_rd = str(jp.get("run_date") or jp.get("date") or "").strip()[:10]
+    if not ex_rd: raise SystemExit(f"Pending frontier {mp.get('frontier_id')} is missing run_date")
+    try: date.fromisoformat(ex_rd)
+    except ValueError as exc: raise SystemExit(f"Pending frontier {mp.get('frontier_id')} has invalid run_date: {ex_rd!r}") from exc
+    if ex_rd > run_date: raise SystemExit(f"Pending frontier {mp.get('frontier_id')} targets future session {ex_rd!r} > {run_date!r}")
+    if sm_path: Path(sm_path).write_text(json.dumps({"enqueue_status": "pending_frontier_exists", "deferred_older_session": ex_rd < run_date, "existing_frontier_id": mp.get("frontier_id"), "existing_run_date": ex_rd, "requested_run_date": run_date}, sort_keys=True), encoding="utf-8")
+else:
+    enq_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
+    if enq_items:
+        mi = next((it for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset and (is_finmind or list((it.get("job_parameters") or {}).get("contracts") or []) == contracts)), None)
+        if not mi: raise SystemExit(f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}")
+        if is_finmind:
+            es = {str(s).strip() for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset for s in ((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}
+            unc = [s for s in contracts if s not in es]
+            if unc: raise SystemExit(f"Active-universe schedule did not cover full FinMind universe; missing={unc}")
+    if sm_path: Path(sm_path).write_text(json.dumps({"enqueue_status": enq_st or "enqueued", "deferred_older_session": False, "requested_run_date": run_date}, sort_keys=True), encoding="utf-8")
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY
-  )" || error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
+  )" || prepare_rc=$?
+  if (( prepare_rc != 0 )); then
+    rm -f "${schedule_meta_file}"
+    error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
+  fi
+  if [[ -s "${schedule_meta_file}" ]]; then
+    local pending_meta="" p_def="" p_date="" p_fid=""
+    pending_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("deferred_older_session") else "false"); print(str(d.get("existing_run_date") or "").strip()); print(str(d.get("existing_frontier_id") or "").strip())' "${schedule_meta_file}" 2>/dev/null || true)"
+    { IFS= read -r p_def; IFS= read -r p_date; IFS= read -r p_fid; } <<< "${pending_meta}" || true
+    if [[ -n "${p_fid}" ]]; then
+      BOUNDED_REFRESH_PENDING_FRONTIER_ID="${p_fid}"
+    fi
+    if [[ "${p_def}" == "true" ]]; then
+      BOUNDED_REFRESH_PENDING_OLDER_SESSION="true"
+      BOUNDED_REFRESH_PENDING_RUN_DATE="${p_date}"
+      info "draining older pending frontier ${p_fid} (run_date=${p_date}) within 1-page cap for ${connector_id}; current session deferred to next round"
+    fi
+  fi
+  rm -f "${schedule_meta_file}"
 
   [[ -n "${desired_state_json}" ]] || error "bounded source refresh dataset preparation produced empty desired_state payload for ${connector_id}"
   printf '%s\n' "${desired_state_json}" \
@@ -5369,8 +5543,8 @@ except Exception:
 # ---------------------------------------------------------------------------------------------
 # TW-REFRESH-ONE-BOUNDED-RUNTIME-PER-RUN-20261120:
 # One bounded runtime per refresh run: the first profile records the steady posture,
-# stops the steady controller and recreates source-ingest once (run-wide egress; token
-# only with a FinMind profile). Later profiles reuse it; the steady check restores once.
+# stops the steady controller and applies the posture to the serving source-ingest once
+# (run-wide egress; token only with a FinMind profile). Later profiles reuse it; the steady check restores once.
 # BOUNDED_RUNTIME_STATE_ROOT is for tests only.
 # ---------------------------------------------------------------------------------------------
 bounded_runtime_state_dir() {
@@ -5499,6 +5673,10 @@ bounded_runtime_retire_if_not_in_place() {
     retire_reason="restored_in_place"
   fi
   [[ -n "${retire_reason}" ]] || return 1
+  if ! source_ingest_runtime_posture_clear "${cid}"; then
+    info "bounded runtime record ${dir} looks ${retire_reason} but the bounded posture could not be dropped; restoring it as recorded"
+    return 1
+  fi
   steady_posture_problem
   if [[ -n "${reason}" ]]; then
     info "bounded runtime record ${dir} looks ${retire_reason} but the steady posture is not healthy (${reason}); restoring it as recorded"
@@ -5526,7 +5704,7 @@ print(json.dumps({"retired": {"current_image": a[3], "phase": a[1], "reason": a[
 # BOUNDED_RUNTIME_SUMMARY_JSON and, on failure, BOUNDED_RUNTIME_RESTORE_FAILED_PART.
 # The state directory is removed only on success.
 bounded_runtime_restore_from_state() {
-  local dir="$1" restore_rc=0 cid current_image="" parts=() sched_cid sched_mode readiness_rc=0 reason="" waited_cids=" "
+  local dir="$1" restore_rc=0 restore_recreates=0 cid current_image="" parts=() sched_cid sched_mode readiness_rc=0 reason="" waited_cids=" "
   BOUNDED_RUNTIME_SUMMARY_JSON=""; BOUNDED_RUNTIME_RETIRE_REASON=""; BOUNDED_RUNTIME_RESTORE_FAILED_PART=""
   [[ -s "${dir}/state.env" && -s "${dir}/pre_env.json" ]] || { info "bounded runtime state ${dir} is incomplete; refusing unverified restore" >&2; BOUNDED_RUNTIME_RESTORE_FAILED_PART="record_incomplete"; return 1; }
   cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
@@ -5551,6 +5729,9 @@ bounded_runtime_restore_from_state() {
   else
     SOURCE_INGEST_RESTORE_CONTROLLER_MODE="${BR_CONTROLLER_MODE:-reconcile_only}" \
       manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" defer_ready || readiness_rc=$?
+    local restored_cid
+    restored_cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
+    [[ "${restored_cid}" == "${cid}" ]] || restore_recreates=1
     # Image/env/recreate failures are final; readiness is awaited only after the steady scheduler is up.
     if (( readiness_rc != 0 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
@@ -5590,8 +5771,8 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' 2>/dev/null || 
   fi
   BOUNDED_RUNTIME_SUMMARY_JSON="$(python3 -c 'import json,sys
 a=sys.argv[1:]
-print(json.dumps({"enter_recreates": int(a[0] or 0), "restore_recreates": 1, "memory_peak_bytes": int(a[1]) if a[1].isdigit() else None, "memory_limit_bytes": int(a[2]) if a[2].isdigit() else None, "oom_killed": a[3] == "true", "hosts": a[4], "finmind_token": a[5] == "true"}, sort_keys=True))' \
-    "${BR_ENTER_COUNT}" "${BR_PEAK_BYTES}" "${BR_LIMIT_BYTES}" "${BR_OOM}" "${BR_HOSTS}" "${BR_FINMIND}")"
+print(json.dumps({"enter_count": int(a[0] or 0), "enter_recreates": 0, "restore_recreates": int(a[6]), "memory_peak_bytes": int(a[1]) if a[1].isdigit() else None, "memory_limit_bytes": int(a[2]) if a[2].isdigit() else None, "oom_killed": a[3] == "true", "hosts": a[4], "finmind_token": a[5] == "true"}, sort_keys=True))' \
+    "${BR_ENTER_COUNT}" "${BR_PEAK_BYTES}" "${BR_LIMIT_BYTES}" "${BR_OOM}" "${BR_HOSTS}" "${BR_FINMIND}" "${restore_recreates}")"
   if (( restore_rc == 0 )); then
     rm -rf "${dir}"
   else
@@ -5661,6 +5842,10 @@ steady_posture_problem() {
     fi
     if [[ -n "${hl}" && "${hl}" != "healthy" ]]; then reason="${s}_${hl}"; return 0; fi
   done
+  c="$(docker compose -p pantheon -f docker-compose.yml ps --status running -q source-ingest 2>/dev/null | head -n1 || true)"
+  if [[ "$(docker exec "${c}" sh -c 'test -e "${SOURCE_INGEST_RUNTIME_POSTURE_DIR:-/nonexistent}/posture.json" && echo bounded_posture_present' 2>/dev/null || true)" == "bounded_posture_present" ]]; then
+    reason="bounded_posture_present"; return 0
+  fi
   c="$(docker compose -p pantheon -f docker-compose.yml ps --status running -q source-ingest-scheduler 2>/dev/null | head -n1 || true)"
   md="$(docker inspect --format '{{json .Config.Env}}' "${c}" 2>/dev/null | python3 -c 'import json,sys
 try:
@@ -5937,6 +6122,9 @@ OUTCOME_PY
   else
     preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
   fi
+  BOUNDED_REFRESH_PREFLIGHT_REASON=""
+  BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE=""
+  BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID=""
   preflight_status="$(printf '%s' "${preflight_output}" | python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("status") or "")')"
 
   case "${preflight_status}" in
@@ -5967,6 +6155,9 @@ OUTCOME_PY
       return 1
       ;;
     proceed)
+      local preflight_meta=""
+      preflight_meta="$(printf '%s' "${preflight_output}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(str(d.get("reason") or "").strip()); print(str(d.get("session_date") or "").strip()); print(str(d.get("source_id") or "").strip())' 2>/dev/null || true)"
+      { IFS= read -r BOUNDED_REFRESH_PREFLIGHT_REASON; IFS= read -r BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE; IFS= read -r BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID; } <<< "${preflight_meta}" || true
       info "bounded source refresh preflight passed; proceeding with refresh"
       ;;
     *)
@@ -6115,7 +6306,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       fi
     fi
     if [[ "${BOUNDED_RUN_MODE:-false}" == "true" ]]; then
-      # One bounded runtime per run: the profile ends here without recreating source-ingest. Only its own
+      # One bounded runtime per run: the profile ends here and the bounded posture stays applied. Only its own
       # one-shot containers go; the single steady restore is the run's steady check.
       (( ${#bounded_containers[@]} )) && docker rm -f "${bounded_containers[@]}" >/dev/null 2>&1 || true
       remove_source_ingest_compose_leftovers
@@ -6200,7 +6391,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     (( ${#steady_ids[@]} )) && docker stop "${steady_ids[@]}" >/dev/null
     steady_stopped_at="$(date +%s)"
     if [[ "${BOUNDED_RUN_MODE}" == "true" ]]; then
-      # The one recreate into the bounded runtime of this run: egress is exactly the union of the
+      # The one entry into the bounded runtime of this run (the serving container is not recreated): egress is exactly the union of the
       # hosts of the run's profiles and the FinMind token is carried only when the run has a FinMind profile.
       PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS="${PANTHEON_BOUNDED_RUNTIME_HOSTS}" \
       PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN="${PANTHEON_BOUNDED_RUNTIME_FINMIND:-false}" \
@@ -6210,7 +6401,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       manage_source_ingest_refresh_runtime "${steady_env}" "bounded" "${running_image_id}" "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}"
     fi
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null || true)"
-    [[ -n "${cid}" ]] || error "running source-ingest container not found after bounded runtime recreation"
+    [[ -n "${cid}" ]] || error "running source-ingest container not found after entering the bounded runtime"
     lease_wait=$(( steady_lease_seconds + 1 - ($(date +%s) - steady_stopped_at) ))
     if (( steady_lease_seconds > 0 && lease_wait > 0 )); then
       info "waiting ${lease_wait}s for the stopped steady source controller lease to expire"
@@ -6224,7 +6415,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       info "bounded runtime of run ${PANTHEON_REFRESH_RUN_ID} entered once: hosts=${PANTHEON_BOUNDED_RUNTIME_HOSTS} finmind_token=${PANTHEON_BOUNDED_RUNTIME_FINMIND:-false}"
     fi
   else
-    # Already inside the run's bounded runtime: no stop, no recreate, no lease wait. Wait for its health.
+    # Already inside the run's bounded runtime: no stop, no second entry, no lease wait. Wait for its health.
     wait_for_bounded_source_ingest_readiness \
       || error "source-ingest of the bounded runtime did not report ready (bounded_runtime_not_ready)"
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null || true)"
@@ -6296,7 +6487,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     finmind_symbol_count="$(printf '%s' "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | sort -u | wc -l | tr -d ' ')"
     finmind_batch_count=$(( (finmind_symbol_count + 24) / 25 ))
     (( finmind_batch_count >= 1 )) || finmind_batch_count=1
-    # Stay within the recreated source-ingest API cap or the API rejects the run with HTTP 400;
+    # Stay within the source-ingest API cap or the API rejects the run with HTTP 400;
     # read the real cap from the running container (Compose default 2).
     local api_cap
     api_cap="$(docker exec "${cid}" printenv SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY 2>/dev/null | tr -d '[:space:]' || true)"
@@ -6339,7 +6530,10 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     return 0
   fi
   if [[ -n "${BOUNDED_REFRESH_READBACK_OUTCOME_JSON:-}" ]]; then
-    write_bounded_refresh_outcome "not_yet_published" "not_yet_published" "${BOUNDED_REFRESH_READBACK_OUTCOME_JSON}"
+    local outcome_status="not_yet_published" outcome_reason="not_yet_published"
+    outcome_status="$(printf '%s' "${BOUNDED_REFRESH_READBACK_OUTCOME_JSON}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); s=str(d.get("status") or "").strip(); print(s if s in ("not_yet_published","completed") else "not_yet_published")' 2>/dev/null || echo not_yet_published)"
+    outcome_reason="$(printf '%s' "${BOUNDED_REFRESH_READBACK_OUTCOME_JSON}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(str(d.get("reason") or d.get("status") or "not_yet_published").strip())' 2>/dev/null || echo not_yet_published)"
+    write_bounded_refresh_outcome "${outcome_status}" "${outcome_reason}" "${BOUNDED_REFRESH_READBACK_OUTCOME_JSON}"
     rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
     return 0
   fi
@@ -8692,6 +8886,11 @@ with_dev_bff_runtime_env() {
   PANTHEON_BFF_CORS_ORIGINS="${PANTHEON_DEV_BFF_CORS_ORIGINS}" \
   PANTHEON_PAPER_EXPRESSION_LAYER="${PANTHEON_DEV_PAPER_EXPRESSION_LAYER}" \
   EVOLUTION_AUTO_CONSUMER_ENABLED="${PANTHEON_DEV_EVOLUTION_AUTO_CONSUMER_ENABLED:-false}" \
+  EVOLUTION_READ_AUTH_TOKEN="${EVOLUTION_READ_AUTH_TOKEN:-}" \
+  PANTHEON_POSTMORTEMS_JWT_SECRET="${PANTHEON_POSTMORTEMS_JWT_SECRET:-}" \
+  PANTHEON_POSTMORTEMS_JWT_ISSUER="${PANTHEON_POSTMORTEMS_JWT_ISSUER:-}" \
+  PANTHEON_POSTMORTEMS_JWT_AUDIENCE="${PANTHEON_POSTMORTEMS_JWT_AUDIENCE:-}" \
+  POSTMORTEMS_DEFAULT_TENANT_ID="${POSTMORTEMS_DEFAULT_TENANT_ID:-}" \
   PANTHEON_L2_EXTRACTION_ENABLED="${PANTHEON_DEV_L2_EXTRACTION_ENABLED:-false}" \
   PANTHEON_L2_EXTRACTION_DAILY_CALL_CAP="${PANTHEON_DEV_L2_EXTRACTION_DAILY_CALL_CAP:-400}" \
   ALPHA_REPLICATION_CARD_ADMISSION_ENABLED="${PANTHEON_DEV_ALPHA_REPLICATION_CARD_ADMISSION_ENABLED:-false}" \

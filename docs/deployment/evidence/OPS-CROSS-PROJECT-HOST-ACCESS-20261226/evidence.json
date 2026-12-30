@@ -1,0 +1,21 @@
+{
+  "task_id": "OPS-CROSS-PROJECT-HOST-ACCESS-20261226",
+  "scope": "Documentation only. No programmatic enforcement was added. No other project host was accessed.",
+  "source": "Canonical task brief, generation 3",
+  "verification": [
+    {
+      "file": "AGENTS.md",
+      "result": "The final section matches the task heading, introduction and four bullets byte for byte. Removing the section and its separating blank line restores the original file.",
+      "base_blob": "1ed4cbe57d03e2c34e751bec1ea11faa281b3faf",
+      "candidate_blob": "a8cdd13e73c618a8814dcae4995d816784f540b5"
+    },
+    {
+      "file": "AI_COLLABORATION_GUIDE.md",
+      "result": "The exact pointer appears once at the end of section 0, immediately before section 1. Removing the paragraph and its separating blank line restores the original file.",
+      "base_blob": "035f179e9a1109f238b3776459942c5ccf05b55d",
+      "candidate_blob": "d8305e14dad7cf98d763f400ae7f0c8132290ed9"
+    }
+  ],
+  "diff_check": "git diff --check origin/dev HEAD passed for the documentation changes. The two documents have 11 added lines and zero deletions.",
+  "delivery_requirement": "Antigravity must independently review the same PR head that passes required checks and merges into dev."
+}

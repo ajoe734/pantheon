@@ -496,14 +496,12 @@ def test_build_restore_remote_script_exports_all_shell_and_runtime_vars_and_exec
     import shutil
 
     repo_root = Path(f.__file__).resolve().parents[1]
-    deploy_text = (repo_root / "scripts" / "deploy_nonprod_vm.sh").read_text(encoding="utf-8")
-
     # 1. Static parity check: every uppercase variable expanded without `:-` in
     #    memory_llm_bridge_env, with_dev_bff_runtime_env, and run_dev_artifact_driver
     #    must be exported by build_restore_remote_script (except the runtime guard FD).
     referenced_vars: set[str] = set()
     for fn_name in ("memory_llm_bridge_env", "with_dev_bff_runtime_env", "run_dev_artifact_driver"):
-        fn_text = f._extract_shell_function(deploy_text, fn_name)
+        fn_text = f._extract_shell_function(repo_root / "scripts" / "deploy_nonprod_vm.sh", fn_name)
         for match in re.finditer(r"\$\{([A-Z][A-Z0-9_]*)\}", fn_text):
             referenced_vars.add(match.group(1))
 
@@ -703,3 +701,50 @@ print(json.dumps({{"schema_version": "pantheon.dev-artifact-readback.v1", "opera
     assert rec_env["MEMORY_LLM_BRIDGE_ENABLED"] == "false"
 
 
+
+
+def _restore_script(repo_root):
+    identity = {name: "a" * 40 for name in (
+        "controller_sha", "candidate_backend_sha", "candidate_frontend_sha",
+        "previous_backend_sha", "previous_frontend_sha")}
+    identity.update(candidate_id="b" * 64, run_id="43718489118", attempt="1")
+    return f.build_restore_remote_script(
+        repo_root=repo_root, current_controller_sha="d" * 40,
+        implementations={name: b"# x\n" for name in f.IMPLEMENTATIONS},
+        identity=identity, manifest_path="/tmp/manifest.json", manifest_sha256="1" * 64,
+        candidate_image_manifest_path="/tmp/candidate.json",
+        candidate_image_manifest_sha256="2" * 64, compose_file="/tmp/docker-compose.yml",
+        env={"HOME": "/home/restore"})
+
+
+def _deploy_script_copy(tmp_path, transform):
+    real = Path(f.__file__).resolve().with_name("deploy_nonprod_vm.sh").read_bytes()
+    repo_root = tmp_path.resolve() / "repo"
+    (repo_root / "scripts").mkdir(parents=True)
+    (repo_root / "scripts" / "deploy_nonprod_vm.sh").write_bytes(transform(real))
+    return repo_root
+
+
+def test_restore_ignores_total_deploy_script_length(tmp_path):
+    filler = b"# unrelated deploy growth\n" * 8000  # about 200 KiB on each side
+    repo_root = _deploy_script_copy(tmp_path, lambda raw: filler + raw + filler)
+    path = repo_root / "scripts" / "deploy_nonprod_vm.sh"
+    assert path.stat().st_size > 600 * 1024
+    assert _restore_script(repo_root) == _restore_script(Path(f.__file__).resolve().parents[1])
+
+
+@pytest.mark.parametrize("name", sorted(f.RESTORE_FUNCTION_CAPS))
+def test_restore_rejects_function_above_its_cap(tmp_path, name):
+    marker = f"{name}() {{\n".encode()
+    padding = b"  : padding\n" * (f.RESTORE_FUNCTION_CAPS[name] // 12 + 1)
+    repo_root = _deploy_script_copy(tmp_path, lambda raw: raw.replace(marker, marker + padding, 1))
+    with pytest.raises(f.CaptureError, match=f"shell function {name} exceeds"):
+        _restore_script(repo_root)
+
+
+@pytest.mark.parametrize("name", sorted(f.RESTORE_FUNCTION_CAPS))
+def test_restore_rejects_missing_function(tmp_path, name):
+    repo_root = _deploy_script_copy(
+        tmp_path, lambda raw: raw.replace(f"{name}() {{".encode(), b"renamed_away() {", 1))
+    with pytest.raises(f.CaptureError, match=f"shell function {name} not found"):
+        _restore_script(repo_root)

@@ -250,7 +250,9 @@ def test_december_14_audit_fails_for_one_completion_and_four_real_memory_refusal
             "parameters": {"action_type": "template_search", "demand_id": did},
             "status": "completed" if n == 73 else "failed", "template_search": search,
         }
-        demands.append({"demand_id": did, "status": "open", "discovery": {"template_search": search}})
+        demands.append({"demand_id": did, "status": "open",
+                        "created_at": "2026-12-13T10:00:00Z", "expires_at": "2027-01-12T10:00:00Z",
+                        "discovery": {"template_search": search}})
     errors = audit(day, runs, demands)["errors"]
     refused = {f"d{n}" for n in range(74, 78)}
     assert {err["memory_refusal"] for err in errors if "memory_refusal" in err} == refused
@@ -265,11 +267,157 @@ def test_failed_search_is_not_masked_by_a_later_completion(reason):
                        "rejection": {"detail": "template_search_unavailable:" + reason}},
             "ok": {"parameters": params, "status": "completed",
                    "template_search": {"run_at": "2026-12-14T12:00:00Z", "reason": "search_completed"}}}
-    report = audit(date(2026, 12, 14), runs, [{"demand_id": "d", "status": "open"},
-                                            {"demand_id": "missing", "status": "open"}])
+    report = audit(date(2026, 12, 14), runs, [
+        {"demand_id": "d", "status": "open",
+         "created_at": "2026-12-13T10:00:00Z", "expires_at": "2027-01-12T10:00:00Z"},
+        {"demand_id": "missing", "status": "open",
+         "created_at": "2026-12-13T10:00:00Z", "expires_at": "2027-01-12T10:00:00Z"},
+    ])
     assert {"no_completed_search": "missing"} in report["errors"]
     assert len(report["errors"]) == 2
     assert any(err.get("reason", "").endswith(reason) for err in report["errors"])
+
+
+def _completed_run(demand_id, run_at):
+    return {
+        "parameters": {"action_type": "template_search", "demand_id": demand_id},
+        "status": "completed",
+        "template_search": {"run_at": run_at, "reason": "run_budget_exhausted"},
+    }
+
+
+def test_demand_created_after_day_is_not_due():
+    later_id = "rd-49da96dd116b34d280f6"
+    runs = {"rrun-ok": _completed_run("d-ok", "2026-12-23T10:05:00Z")}
+    demands = [
+        {"demand_id": "d-ok", "status": "open",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": None},
+        {"demand_id": later_id, "status": "open",
+         "created_at": "2026-12-24T10:10:32Z", "expires_at": "2027-01-23T10:10:32Z",
+         "satisfied_at": None},
+    ]
+    report = audit(date(2026, 12, 23), runs, demands)
+    assert report["errors"] == []
+    assert report["due_demands"] == ["d-ok"]
+    assert report["not_due"] == {later_id: "created_on_or_after_day"}
+    assert "D+1" in report["due_rule_leniency"]
+    assert "closes on D without a run on D" in report["due_rule_leniency"]
+
+
+def test_closed_demands_that_were_open_during_day_are_still_due():
+    runs = {"rrun-ok": _completed_run("d-ok", "2026-12-23T10:05:00Z")}
+    demands = [
+        {"demand_id": "d-ok", "status": "open",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": None},
+        {"demand_id": "d-expired", "status": "expired",
+         "created_at": "2026-11-24T10:00:00Z", "expires_at": "2026-12-24T10:00:00Z",
+         "satisfied_at": None},
+        {"demand_id": "d-satisfied", "status": "satisfied",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": "2026-12-24T12:00:00Z"},
+        # Intentionally stale status="open" to verify satisfied_at overrides expires_at and status is ignored.
+        {"demand_id": "d-satisfied-on-day", "status": "open",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": "2026-12-23T15:00:00Z"},
+    ]
+    report = audit(date(2026, 12, 23), runs, demands)
+    assert report["due_demands"] == ["d-expired", "d-ok", "d-satisfied"]
+    assert report["not_due"] == {"d-satisfied-on-day": "closed_before_day_end_without_run"}
+    assert {"no_completed_search": "d-expired"} in report["errors"]
+    assert {"no_completed_search": "d-satisfied"} in report["errors"]
+    assert len(report["errors"]) == 2
+
+
+def test_demand_expiring_on_day_is_due_iff_it_has_a_run_on_day():
+    # Completed run on expiry day (rd-975bb89106f1c696a680 case).
+    did_ok = "rd-975bb89106f1c696a680"
+    runs_ok = {"rrun-20261222-104": _completed_run(did_ok, "2026-12-22T10:05:00Z")}
+    demands_ok = [
+        {"demand_id": did_ok, "status": "expired",
+         "created_at": "2026-11-22T13:39:48Z", "expires_at": "2026-12-22T13:39:48Z",
+         "satisfied_at": None},
+    ]
+    report_ok = audit(date(2026, 12, 22), runs_ok, demands_ok)
+    assert report_ok["errors"] == []
+    assert report_ok["due_demands"] == [did_ok]
+    assert report_ok["not_due"] == {}
+
+    # Memory refusal on expiry day (rd-796e24e24bf2055d3c42 case).
+    did_refused = "rd-796e24e24bf2055d3c42"
+    refusal = "template_search_unavailable:market_evaluation_over_memory:1098907648+671088640:1610612736"
+    runs_refused = {
+        "rrun-20261224-112": {
+            "parameters": {"action_type": "template_search", "demand_id": did_refused},
+            "status": "failed",
+            "template_search": {"run_at": "2026-12-24T10:06:30Z", "reason": refusal},
+        },
+    }
+    demands_refused = [
+        {"demand_id": did_refused, "status": "expired",
+         "created_at": "2026-11-24T10:08:37Z", "expires_at": "2026-12-24T10:08:37Z",
+         "satisfied_at": None},
+    ]
+    report_refused = audit(date(2026, 12, 24), runs_refused, demands_refused)
+    assert report_refused["due_demands"] == [did_refused]
+    assert report_refused["not_due"] == {}
+    assert {"no_completed_search": did_refused} in report_refused["errors"]
+    assert any(err.get("memory_refusal") == did_refused for err in report_refused["errors"])
+
+    # Expiring on day without any run on that day is not due.
+    runs_no_run = {"rrun-ok": _completed_run("d-ok", "2026-12-24T10:05:00Z")}
+    demands_no_run = [
+        {"demand_id": "d-ok", "status": "open",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": None},
+        {"demand_id": "d-expired-no-run", "status": "expired",
+         "created_at": "2026-11-24T10:08:37Z", "expires_at": "2026-12-24T10:08:37Z",
+         "satisfied_at": None},
+    ]
+    report_no_run = audit(date(2026, 12, 24), runs_no_run, demands_no_run)
+    assert report_no_run["errors"] == []
+    assert "d-expired-no-run" not in report_no_run["due_demands"]
+    assert report_no_run["not_due"] == {"d-expired-no-run": "closed_before_day_end_without_run"}
+
+
+def test_demand_created_on_day_before_cycle_is_due_next_day():
+    demands = [
+        {"demand_id": "d-ok", "status": "open",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": None},
+        {"demand_id": "d-morning", "status": "open",
+         "created_at": "2026-12-23T08:30:00Z", "expires_at": "2027-01-22T08:30:00Z",
+         "satisfied_at": None},
+    ]
+    report_d = audit(date(2026, 12, 23), {"rrun-ok": _completed_run("d-ok", "2026-12-23T10:05:00Z")}, demands)
+    assert report_d["errors"] == []
+    assert report_d["due_demands"] == ["d-ok"]
+    assert report_d["not_due"] == {"d-morning": "created_on_or_after_day"}
+
+    report_next = audit(date(2026, 12, 24), {"rrun-ok": _completed_run("d-ok", "2026-12-24T10:05:00Z")}, demands)
+    assert report_next["due_demands"] == ["d-morning", "d-ok"]
+    assert report_next["not_due"] == {}
+    assert report_next["errors"] == [{"no_completed_search": "d-morning"}]
+
+
+def test_undated_demand_reports_error_without_status_fallback():
+    runs = {"rrun-ok": _completed_run("d-ok", "2026-12-23T10:05:00Z")}
+    demands = [
+        {"demand_id": "d-ok", "status": "open",
+         "created_at": "2026-12-10T10:00:00Z", "expires_at": "2027-01-09T10:00:00Z",
+         "satisfied_at": None},
+        {"demand_id": "d-no-created", "status": "open",
+         "expires_at": "2027-01-22T00:00:00Z"},
+        {"demand_id": "d-no-close", "status": "open",
+         "created_at": "2026-12-10T00:00:00Z"},
+    ]
+    report = audit(date(2026, 12, 23), runs, demands)
+    assert {"undated_demand": "d-no-created"} in report["errors"]
+    assert {"undated_demand": "d-no-close"} in report["errors"]
+    assert not any("no_completed_search" in err for err in report["errors"] if isinstance(err, dict))
+    assert report["due_demands"] == ["d-ok"]
+    assert report["not_due"] == {}
 
 
 def test_timing_probe_reports_the_evaluations_of_each_run(pair):

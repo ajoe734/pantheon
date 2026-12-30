@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_dev_sha": "f8203388e58821021af6f6dbada7697490b0d4ce",
+  "tested_head": "e669bf1f4d",
+  "scope": "functional only; no VM, SSH or hosted access; no hosted write",
+  "manifest_sync_required": false,
+  "delivered_in_this_pr": [
+    "scripts/test_deploy_nonprod_vm.py: remove MAX_DEPLOY_SCRIPT_BYTES and the whole-file test_deploy_script_keeps_size_headroom from #9274; the two-bound test on dev replaces it (acceptance 3)",
+    "this evidence file"
+  ],
+  "already_on_dev": {
+    "#9309 (-DEV-2)": "restore read without a whole-file limit, 24576 B cap per function, and the numbers-only transport size line",
+    "#9292 (-DEV)": "test_dev_environment_lease_deploy_contract.py accepts the size line; this PR does not change that file",
+    "#9318 (-DEV-3)": "scripts/test_deploy_script_size_bounds.py and the branch-ci.yml 'Deploy script size bounds gate' step"
+  },
+  "merge_resolution": "branch-ci.yml taken from dev; this branch's duplicate two-bound test was dropped in favour of dev's test_deploy_script_size_bounds.py. All other earlier code on this branch is identical to dev.",
+  "headroom_on_tested_head": {
+    "deploy_script_bytes": 515916,
+    "restore": {
+      "cap": 24576,
+      "memory_llm_bridge_env": {
+        "bytes": 1265,
+        "left": 23311
+      },
+      "with_dev_bff_runtime_env": {
+        "bytes": 7822,
+        "left": 16754
+      },
+      "run_dev_artifact_driver": {
+        "bytes": 9345,
+        "left": 15231
+      }
+    },
+    "transport": {
+      "limit": 524288,
+      "prefix_allowance": 49152,
+      "total": 483129,
+      "left": 41159
+    }
+  },
+  "prefix_allowance_basis": {
+    "allowance_bytes": 49152,
+    "method": "ssh_bash root command_prefix construction evaluated with synthetic values (recorded by -DEV-3; not rerun here); no real value read",
+    "96B_other_512B_credential_like_bytes": 39119,
+    "limits": "No hosted measurement yet; hosted acceptance reads the transport size line."
+  },
+  "whole_file_check_replaced": {
+    "removed": "MAX_DEPLOY_SCRIPT_BYTES = 504 * 1024 (180 B left on this base)",
+    "no_reader_bound_by_whole_size": "git grep of non-test Python for deploy_nonprod_vm.sh on the tested head: finmind_broker_backfill.py and validate_loop_worker_manifest_matrix.py read it without a size limit; fetch_dev_artifact_evidence.py streams three capped functions; the other matches are comments. The transport measures the materialized remote script, not this file."
+  },
+  "changed_assertions": [
+    "test_deploy_nonprod_vm.py: whole-file size assertion removed, replaced by the two-bound test as acceptance 3 allows"
+  ],
+  "verification": {
+    "environment": "clean clone of the tested head (--no-hardlinks, checkout under umask 022), temporary venv",
+    "affected_tests": {
+      "files": [
+        "test_deploy_script_size_bounds.py",
+        "test_deploy_nonprod_vm.py",
+        "test_fetch_dev_artifact_evidence.py",
+        "test_dev_remote_guarded_exec.py",
+        "test_deploy_nonprod_artifact_restore.py",
+        "test_dev_environment_lease_deploy_contract.py"
+      ],
+      "result": "959 passed, 6 skipped, 2 failed, exit 1 (pytest -n 6, run under the worker umask 0077)",
+      "failures": "test_destinations_are_canonical_private_and_never_overwritten[baseline-public|candidate-public]: under umask 0077 mkdir(0o755) yields 0700, so the directory is not public. Both fail the same way on base f8203388e5 under 0077.",
+      "rerun": "under umask 022: test_fetch_dev_artifact_evidence.py 126 passed, exit 0"
+    },
+    "size_bounds": "test_deploy_script_size_bounds.py: 6 passed, exit 0 (includes pass at 8192 B left and fail at 8191 B for all four bounds, and differing transport limits)",
+    "ci_contract": "ci_test_inventory.py check ok; check_test_wall_clock.py check ok; inventory, gate-selection, sandbox, postgres-image, docs-only and component-boundary tests: 157 passed, exit 0"
+  },
+  "residuals": [
+    "The size line is visible in deploy Root logs; the restore CLI and baseline capture capture transport output, so their successful runs do not show it.",
+    "Design only, not done: moving the restore functions out of the REMOTE heredoc and installing the remote program from the pinned controller.",
+    "RC1 WP1.6 problem-register row is outside this task's artifacts and was not edited."
+  ],
+  "hosted_acceptance": "pending; performed by the coordinator (acceptance 7)"
+}

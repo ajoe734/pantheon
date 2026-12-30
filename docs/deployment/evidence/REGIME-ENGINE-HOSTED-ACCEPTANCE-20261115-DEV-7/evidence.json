@@ -1,0 +1,56 @@
+{
+ "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7",
+ "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+ "kind": "source and local tests only; no deploy, no host write, no new identity, not hosted evidence",
+ "base": "origin/dev 25f4d49a47, then origin/dev f80c105d6a merged (unrelated collector change)",
+ "delivered": {
+  "evaluations.json": "list of {tenant_id, request_id, response}; only for HTTP 200 with response.sets; the day's first two, in call order",
+  "roster.json": "{\"jobs\": {persona_id: job_id}} from the registrar pass report, per tenant",
+  "runs.json": "{job_id: cron.runs response as read}; a job is kept only when one page from offset 0 has hasMore false and total equal to the entry count. A read that fails or is incomplete withdraws that job's earlier listing; an idle job is not read and keeps the listing read before",
+  "request_id_source": "Neither the evaluate request body nor the Registry response has a request id. The controller's http_transport now sends an X-Request-Id header (the convention of ensure_agent) on POST and the receipt quotes that value. No id sent means no receipt."
+ },
+ "container_path": "persona service, volume bff-data: /data/bff/regime_originals/<tenant>/<Taipei date of the cron run>/ (the directory beside PANTHEON_BFF_OODA_PACKET_STORE)",
+ "hand_back": "On REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115, after review, merge and deploy by its own process: after a trading day's daily cycle, copy that day's directory out of the persona container read-only (for example docker compose cp persona:/data/bff/regime_originals/<tenant>/<date> <dir>), then run python3 -I acceptance/regime_capture.py --originals <dir> --session <date> --tenant <tenant> --out <new dir>, then acceptance.regime_hosted on the output. strategies.json still has to be added to <dir> from the Registry owner.",
+ "runtime_budget": {
+  "name": "regime acceptance originals (/data/bff/regime_originals/<tenant>/<Taipei day>/{evaluations,roster,runs}.json)",
+  "kind": "container_private_files",
+  "owner": "persona",
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7",
+  "register_class": "RC2",
+  "bound_status": "bounded",
+  "writer": "RegimeOriginals in persona_cycle_controller.py, on the bff-data volume next to the OODA packet store; replaced whole (atomic), only when the content changes",
+  "cadence": "no new job. evaluations.json: at most 2 writes per tenant and day (the day's first two successful evaluate calls). roster.json: when the registrar's jobs change, normally once per tenant and day. runs.json: when a read job listing differs, normally once per new cron run and job",
+  "count_at_hosted_scale": "1 tenant, 3 personas and jobs: 3 files per day, 2 receipts, 3 roster rows, up to 100 run entries per job; at most 42 files in the 14-day window",
+  "size": "local one-persona, one-strategy, two-run sample: evaluations 924 B, runs 241 B, roster 41 B (not hosted). Estimate at hosted scale: receipts grow with the response's per-strategy skipped list (about 90 B per strategy, 90 KB for 2 x 500), runs up to about 1 KB per entry (300 KB for 3 x 100)",
+  "growth_driver": "one directory per tenant and Taipei day with a cron run",
+  "growth_per_day": "estimate at most about 400 KB per tenant, about 6 MB over 14 days; not measured on hosted",
+  "cap": "ORIGINALS_RECEIPTS_PER_DAY = 2; ORIGINALS_MAX_FILE_BYTES = 4 MiB (a larger file is not kept); ORIGINALS_MAX_TOTAL_BYTES = 64 MiB for the whole directory, plus one file while it is being written",
+  "cleanup": "every write removes day directories older than ORIGINALS_RETENTION_DAYS = 14, then the oldest days until the total cap holds; a stopped controller writes and removes nothing",
+  "bound_proof": {
+   "file": "services/persona/persona_cycle_controller.py",
+   "contains": "if day.name >= oldest_kept and total <= ORIGINALS_MAX_TOTAL_BYTES:"
+  },
+  "readers": [
+   "acceptance/regime_capture.py --originals, after a read-only copy out of the persona container"
+  ]
+ },
+ "manifest_sync_required": false,
+ "verification": {
+  "environment": "throwaway venv: repository and persona requirements plus pytest, numpy, pandas, scipy, statsmodels, scikit-learn, ruptures, httpx",
+  "results": [
+   "services/persona/test_regime_originals.py: 13 passed",
+   "acceptance/test_regime_capture.py, acceptance/test_regime_hosted.py, services/persona/test_regime_reference_removal.py, services/persona/test_persona_cycle_controller.py: 375 passed, 1 failed, 1 error; the failure was the missing ruptures package and the error a corrupted npm cache, and each of the two passed alone after installing ruptures and using an empty npm cache",
+   "other controller-dependent tests (persona, knowledge/test_case_file, acceptance/test_persona_day, owner-port compose contract): 663 passed, 2 skipped",
+   "scripts/check_storage_manifest.py: passed"
+  ],
+  "not_run": "services/search, services/research demand integration, control-plane persona and BFF tests, openclaw adapter and consultation tests that mention the controller; CI on the PR"
+ },
+ "residual": [
+  "strategies.json is not produced (the controller does not hold owner_tenant rows). The strategies, models, market and packets masking or read gaps are out of scope.",
+  "request_id is a caller-side identifier: the Registry neither echoes nor logs it, so it cannot be cross-checked server side.",
+  "The controller reads one cron.runs page of 100. Once a job has more runs than that, runs.json no longer includes it, and capture does not by itself flag the missing job (regime_hosted rejects it as incomplete_roster).",
+  "The Gateway page's total and offset fields are assumed from the checker's contract and the adapter passing results through; not observed on hosted.",
+  "The checker needs two receipts, so a day with only one evaluate call saves one and does not pass. A persona removed during a day can leave its job in that day's runs.json.",
+  "Files are mode 0600 and hold cron run entries verbatim; keep extracted copies off shared or uploaded paths."
+ ]
+}

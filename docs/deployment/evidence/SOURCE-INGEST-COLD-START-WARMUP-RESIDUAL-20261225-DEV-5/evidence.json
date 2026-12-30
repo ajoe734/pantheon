@@ -1,0 +1,67 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-5",
+  "mother_task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "origin/dev fbaca458a1",
+  "production_code_changed": false,
+  "hosted_behavior_claimed": false,
+  "manifest_sync_required": false,
+  "runtime_writes_added": "none; the command reads the receipt directory and prints to stdout",
+  "data_statement": "All inputs used here are synthetic: hand-built log lines and two real local process starts of services.source_ingestion.main over a two-date fixture. No hosted or deployment-image result.",
+  "command": "python3 -I acceptance/source_ingest_cold_start.py RECEIPTS --image-id sha256:<image> [--revision <sha>]  (receipt layout and capture commands: module docstring; exit 0 only for passed)",
+  "verification": {
+    "environment": "shared development host, temporary venv from dependencies/locks/services-source_ingestion.txt, throwaway local postgres:16-alpine container (stopped afterwards)",
+    "results": [
+      "test_cold_start_construction_stages + test_cold_start_stage_bounds + test_cold_start_warmup_scaling + test_schedule_store_load_bound + acceptance/test_source_ingest_cold_start, with SOURCE_INGEST_TEST_POSTGRES_DSN: 199 passed, 1 skipped (object tenants cannot parent evidence items in either mode)",
+      "acceptance/test_source_ingest_cold_start.py alone: 80 passed (includes python3 -I subprocess runs of the command with --revision: exit 0 passed, exit 1 failed)",
+      "scripts/ci_test_inventory.py check: ok"
+    ],
+    "not_run": "the rest of services/source_ingestion (no production file changed); CI runs it"
+  },
+  "double_count_counterexample": "one start logs both a runtime and an app_ready total; test_runtime_and_app_ready_of_one_start_are_not_two_starts counts it as one start and returns unproven",
+  "criteria": {
+    "app_ready_total_s_max": 90.0,
+    "rss_mb_max": 3200.0,
+    "rss_basis": "highest rss_mb or rss_before_mb in the start's stage and total lines; the mother task's 'about 3.2 GB' taken as 3200 in the log's unit (MiB), the stricter reading",
+    "second_start": "every judged start after the earliest must load a non-empty summary with at least one hit; hashed_bytes or hashed_files > 0 fails with files_read 0 and is unproven with files_read > 0",
+    "judged_set": "every start of --image-id, two or more, all of which must meet the thresholds; other images are listed apart"
+  },
+  "brief_checklist": {
+    "read_only_judge_with_image_and_two_start_identities": "done (offline)",
+    "three_stage_time_and_cost_fields_runtime_vs_app_ready": "done: starts[].stages, starts[].totals, starts[].summary",
+    "before_and_after_versions_listed_apart": "done: versions[]; the pre-change hosted or deployment-image measurement itself is still the coordinator's",
+    "time_and_rss_thresholds_both_sides": "done",
+    "summary_hits_and_hashed_bytes_of_both_starts": "done",
+    "missing_repeated_mixed_invalid_runtime_only_never_pass": "done",
+    "output_shape_and_existing_cold_start_tests": "done, see verification",
+    "no_new_schedule_persistent_write_or_deploy_gate": "done",
+    "independent_review_and_ci": "pending on this candidate"
+  },
+  "residual_stage_costs_by_code_reading_and_existing_tests": {
+    "schedule_store": "full journal replay; grows with stored runs and receipts. Not bounded. Compose keeps receipt retention days at 0 (deletion needs a separate decision).",
+    "warm_latest_record": "PostgreSQL: paged rank-column scan plus winners by key; time grows with source_record rows, and the first read after a write rescans. JSONL: all records are listed. Not bounded.",
+    "warm_instrument_authority": "stats every run file and parses the summary; grows with file count. A v2 summary, volume copy or restore hashes all bytes once.",
+    "readiness": "unchanged; the existing readyz 503 and snapshot guard tests ran in the batch above",
+    "earlier_offline_numbers": "DEV, DEV-3 and DEV-4 evidence files; not re-measured here"
+  },
+  "limits": [
+    "An app_ready line does not prove /readyz 200: a warm-up that fails outside a stage context (controller readback caches remained unset) is swallowed and logs no stage error. The coordinator should read /readyz with each start.",
+    "RSS is sampled at stage boundaries, not peak.",
+    "The check cannot tell that a start was left out of the receipts.",
+    "The source-ingest image carries no git revision label, so revision is the coordinator's deployment record; image_id is what docker reports."
+  ],
+  "return_to": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225: after merge the coordinator captures identity.json and startup.log for two starts of one image (each log before the next recreate, as recreate drops it), runs the command, reads /readyz, and adds the pre-change deployment-image measurement. Stage bounds and receipt retention stay open there.",
+  "review_round_1": {
+    "reviewer": "Antigravity2",
+    "reviewed_head": "3ef1eb9aa7",
+    "verdict": "reopen",
+    "findings_addressed": {
+      "1_unchecked_stages_and_counters": "elapsed_s and RSS checked on every stage; cost counters must be non-negative integers; summary_hit_dates > date_dirs rejected",
+      "2_start_binding": "both totals bound to started_at; every startup line needs a docker timestamp within this start; runtime age/time must not exceed app_ready; empty stage and unknown scope rejected",
+      "3_rehash_false_pass": "hashed_files or hashed_bytes counts as hashing; zero date_dirs or zero summary hits is unproven",
+      "4_identity_and_versions": "identity values stripped; unparseable started_at named; versions[].judged matches starts[].judged",
+      "5_regressions": "counterexamples and CLI subprocess tests added; schedule store load bound test added to the batch"
+    }
+  }
+}

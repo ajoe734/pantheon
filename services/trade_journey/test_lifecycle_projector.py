@@ -4300,3 +4300,24 @@ def test_at_target_no_trade_postgres_bff_roundtrip_and_idempotent_replay(
     finally:
         with psycopg.connect(relational_postgres_dsn) as conn, conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+@pytest.mark.parametrize(
+    "decision_status,reason_code,projected",
+    [
+        ("expired_no_price", "superseded_by_publication", "superseded_by_publication"),
+        ("expired_no_price", "target_session_not_reconciled_by_expiry", "target_session_not_reconciled_by_expiry"),
+        ("expired_no_price", "held_past_discovery_window", "held_past_discovery_window"),
+        ("pending_settlement", "pending_settlement", None),
+    ],
+)
+def test_projector_keeps_producer_reason_code_of_expired_decision(decision_status, reason_code, projected):
+    record = lifecycle_rows()[1]
+    event = record["payload"]
+    assert event["event_type"] == "trade_decision"
+    event["metadata"] = {**event.get("metadata", {}), "decision_status": decision_status, "reason_code": reason_code}
+    [row] = RelationalLifecycleProjector._journey_events({
+        **record, "event": event, "identity": RelationalLifecycleProjector._identity(event),
+        "sequence_no": event["metadata"]["sequence_no"], "source_mode": "live", "accepted_live": True,
+    })
+    assert row.get("reason_code") == projected

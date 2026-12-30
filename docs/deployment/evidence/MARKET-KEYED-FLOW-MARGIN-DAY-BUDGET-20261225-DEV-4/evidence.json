@@ -1,0 +1,31 @@
+{
+  "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-4",
+  "development_for": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "base": "a0bdb8a789 (origin/dev)",
+  "change": {
+    "scripts/backfill_keyed_aux_datasets.py": [
+      "For tw_institutional_flow and tw_margin_short_balance, each dates[] entry gains stored_check: stored keyed records against the run files, by formal key and content_hash, taken before the merge. It gives expected, stored, missing, mismatched and extra counts per connector, sample keys, conflicting duplicate keys, reasons and a complete flag. projected_* keeps meaning what --apply would publish.",
+      "dates[] also lists stored partitions and run directories that have no usable run-file row.",
+      "New --verify flag: read-only, flow and margin only, rejected together with --apply, exit 1 unless every date of each dataset is complete."
+    ],
+    "apply_path": "Write loop unchanged. A damaged stored partition that --apply would write still raises; one on a date it does not write is reported."
+  },
+  "readback_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --verify",
+  "limits": [
+    "Complete is relative to normalized/. A trading date, or one exchange's batch, that never reached normalized/ is not detected: there is no calendar or required-source rule here. Compare by_connector per date when reading the result.",
+    "stored_check in an --apply report is the state before that run's writes; run --verify afterwards.",
+    "A run row for which no key can be formed makes its run-directory date incomplete even after a backfill.",
+    "Extra stored keys are reported and do not make a date incomplete."
+  ],
+  "verification": [
+    {"command": "python -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py scripts/test_backfill_keyed_aux_datasets.py (temporary venv: pytest, pyarrow, fastapi, httpx, pydantic, jsonschema)", "result": "88 passed"},
+    {"command": "the new tests run against the unchanged tool at a0bdb8a789", "result": "16 failed, 7 passed: the old report has no stored comparison and no --verify"}
+  ],
+  "not_done": [
+    "No hosted access: measured day sizes, approved --apply and per-date readback stay with the original card."
+  ],
+  "resume_point": "After merge and deployment, the original card runs the dry run, the operator-approved --apply, then readback_command.",
+  "manifest_sync_required": false
+}

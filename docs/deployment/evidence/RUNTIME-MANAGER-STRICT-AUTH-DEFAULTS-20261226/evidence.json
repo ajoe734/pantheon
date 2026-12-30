@@ -1,0 +1,68 @@
+{
+  "task_id": "RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC4 auth boundary. Source and isolated verification only. Builds on #9373 and #9391. The paper clients already refresh headers per request. Both files remained unchanged, including the RC3-owned reconciler.",
+  "behavior": [
+    "Compose defaults runtime-manager and Deployment to strict. Direct runtime-manager script startup also selects strict when the mode is missing or blank. Shared inbound defaults for other applications are unchanged.",
+    "On dev each JWT field resolves service-specific, BFF, then dev BFF. The execution stack uses explicit execution-plane settings. No default manager bearer or Deployment service token is passed. The two paper clients retain explicit rotating-file support.",
+    "With no credentials the shared resolver emits neither a default token nor a token assembled from actor and role. Explicit test overrides still require an accepting verifier. No RBAC, MFA, live or canary switches changed."
+  ],
+  "validation": [
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings --show-capture=no scripts/test_current_l12_compose_wiring.py services/openclaw-gateway-adapter/test_compose_activation.py services/reconciliation-drift/tests/test_reconciliation_drift_compose_activation.py services/test_runtime_auth.py services/runtime-manager/test_stage_promotion_compose.py tests/integration/test_product_functional_compose_contract.py services/execution/lean_runtime/test_runtime_identity.py",
+      "passed": 39,
+      "subtests_passed": 6,
+      "skipped": 0,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings --show-capture=no services/test_runtime_auth.py services/runtime-manager/ services/execution/lean_runtime/test_runtime_identity.py services/telemetry/test_lineage_write_path.py services/test_structured_token_mfa_suffix.py",
+      "passed": 280,
+      "subtests_passed": 9,
+      "skipped": 0,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings --show-capture=no services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_runtime.py",
+      "passed": 528,
+      "subtests_passed": 141,
+      "skipped": 2,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings --show-capture=no services/openclaw-gateway-adapter/test_live_gate_adapter.py services/openclaw-gateway-adapter/test_paper_broker_adapter.py services/monitor-agent/test_monitor_agent.py services/control-plane/bff/agora/test_operational_readiness.py services/deployment/test_outbox_consumer_worker.py::TestAuthorityHeaderContract services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/trade_journey/test_hosted_lifecycle_stimulus.py services/runtime-manager/test_deploy_authority.py services/deployment/test_service.py::test_deployment_owner_jwt_key_selection_http_matrix",
+      "passed": 218,
+      "subtests_passed": 0,
+      "skipped": 0,
+      "exit": 0
+    },
+    {
+      "method": "docker compose --env-file /dev/null -f <file> --profile '*' config --format json in a clean environment with an inert source-ingest URL and test tenant. Parsed in memory with ephemeral signing inputs. Used resolve_runtime_manager_auth + validate_request_auth per environment, deployment_auth_headers + authenticate_tenant for both Deployment clients.",
+      "result": "No-key dev rendered 13 unconfigured runtime clients. DEV_BFF only, BFF overriding dev and distinct service keys each verified 13 runtime clients and two Deployment callers. Execution-only override verified four clients. Unsigned tokens rejected, issued lifetime 120s. Both Compose files also passed config -q.",
+      "exit": 0
+    },
+    {
+      "method": "Run standalone main.py via runpy with Flask.run mocked, a disposable binding store and an ephemeral signing key. Flask test client GET /api/runtime-fleet/desired-state?stage=paper with no auth mode supplied.",
+      "result": "401 for legacy and actor:operator. Both paper identities returned 200, 401 on replay at exactly +120 seconds, then 200 with a newly signed request. services/test_runtime_auth.py also captures both actual paper request paths using an HTTP double.",
+      "exit": 0
+    }
+  ],
+  "notes": "Test batches overlap. Two Redis-backed leader tests skipped in the paper batch. No hosted checks, deployment, order submission or real credentials. CI and independent review are separate gates.",
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Existing request cadence. In-memory signing only.",
+    "additional_hosted_objects": 0,
+    "additional_hosted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No retained state. Headers discarded after requests."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "RC4 follow-up for standalone scripts/run_ep4_governed_acceptance.py, scripts/seed_tj_e2e_012_hosted_scenarios.py and scripts/smoke_test_{single,dual}_vm.sh. Their own static defaults are incompatible with strict auth. scripts/materialize_exec_env_from_secret_manager.py and scripts/run_ep5_canary_readiness.py also reference the old token setting. No hosted actions taken.",
+    "Carry forward #9373 smoke_honest_stack.py deploy payload gap for fixture owner. Signing does not supply missing strategy_id, approval_decision_id or sponsor_persona_id.",
+    "services/telemetry/main.py still documents a static runtime token default. Imports of the shared inbound validator outside Compose and the standalone entrypoint still require explicit strict configuration."
+  ]
+}

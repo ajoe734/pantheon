@@ -1,0 +1,90 @@
+{
+  "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-10",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "scope": "Deterministic offline reproduction and source regression only. No hosted access or change to the original candidate.",
+  "baseline": "544f6ac577759b6f4340c981adb50e749844af6a",
+  "context": [
+    "RC2 regime evaluation, REGIME-EVALUATE-HOSTED-INPUTS-AND-MEMORY-20261119 (#7636). The earlier disconnect and input issues do not identify the stage of a later timeout.",
+    "RC3 WP3.4 REGISTRY-REGIME-EVALUATE-BOUNDED-SQL-READ-20261126 (#7900) bounds Registry reads. The query, selection rules and transport deadline remain unchanged.",
+    "PR #9351 (f393f43e8122830e827b88e06913344cfa84309a) supplies capture and checker behavior on this base."
+  ],
+  "reproduction": {
+    "entry_points": [
+      "observe_regime with a failing transport",
+      "PersonaCycleController.consume_run with http_transport and a failing urlopen, reading back the persisted packet and evaluations.json"
+    ],
+    "previous_reason": "registry_unavailable:TimeoutError",
+    "cases": [
+      {
+        "timeout": "evaluate",
+        "reason": "registry_unavailable:TimeoutError:evaluate",
+        "requests": 1,
+        "receipts": 0,
+        "packet_delta_bytes": 27
+      },
+      {
+        "timeout": "active",
+        "reason": "registry_unavailable:TimeoutError:active",
+        "requests": 2,
+        "receipts": 1,
+        "packet_delta_bytes": 21
+      },
+      {
+        "timeout": "market-state",
+        "reason": "registry_unavailable:TimeoutError:market-state",
+        "requests": 3,
+        "receipts": 1,
+        "packet_delta_bytes": 39
+      }
+    ],
+    "invariants": [
+      "Only one evaluate POST. A successful identified evaluation is saved once with its original request ID, tenant, day and response even if a later GET times out.",
+      "Timeout on the second distinct strategy discards the first active record. Requested and evaluated sessions stay distinct. Failures leave unavailable status and no reference.",
+      "ConnectionError keeps the original reason at every call. A TimeoutError in the receipt sink leaves a successful observation intact. HTTP refusals and invalid or missing active records retain their existing handling."
+    ]
+  },
+  "readers": [
+    "Persona cycle regime, observe_bundle.regime and regime_interpretation.regime_unavailable_reason carry the same reason. The prompt carries one copy. No URL, header, request ID, body, strategy path or exception message is interpolated.",
+    "tool_experience and evaluation/attribution/decomposition treat the reason as text. Meeting triggers and mental models use state and records. acceptance/regime_hosted checks matching observations and references. No literal comparison with the old timeout reason was found in runtime code."
+  ],
+  "runtime_budget": {
+    "new_requests": 0,
+    "retries_added": 0,
+    "new_writers": 0,
+    "new_jobs": 0,
+    "timeout_seconds": 20,
+    "packet": "Existing daily packet per persona. The three allowed ASCII suffixes add 7 to 13 bytes per reason, 21 to 39 bytes across the three persisted copies. With three daily cycles this adds at most 117 bytes/day for those fields. One prompt copy remains under the 65536-byte turn budget in the fixture. Local fixture packet records were 22417, 22411 and 22429 bytes respectively. These are local samples, not hosted measurements.",
+    "packet_cleanup": "List bound 64, defaults 30 days and 1000 records. Existing compaction and write-time pruning deduplicate by packet ID and retain replay watermarks.",
+    "originals": "No change to RegimeOriginals or its contents. Existing manifest estimate for one tenant and three personas is three files/day, roughly 400 KB/day, at most two receipts per tenant/day. File cap 4 MiB, total 64 MiB, 14 days. On write, prune expired days then oldest days to the cap."
+  },
+  "manifest_sync_required": false,
+  "verification": [
+    {
+      "command": "python -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/persona/test_persona_cycle_controller.py services/persona/test_regime_originals.py -k 'observe_regime_transport_failure or cycle_regime_timeout or receipt_sink_timeout'",
+      "before": "7 failed only on the missing stage, 5 passed (exit 1). Receipt counts already matched.",
+      "after": "12 passed (exit 0)"
+    },
+    {
+      "command": "timeout 240 python -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/persona/test_cron_ooda_closure.py services/memory/test_mental_models.py services/persona/test_meeting_triggers.py services/evaluation/tests/test_outlier_attribution.py",
+      "result": "114 passed (exit 0)"
+    },
+    {
+      "command": "timeout 720 python -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/persona/test_persona_cycle_controller.py services/persona/test_regime_originals.py acceptance/test_regime_capture.py acceptance/test_regime_hosted.py",
+      "result": "497 passed (exit 0)"
+    },
+    {
+      "check": "Read back the three local packet files and compare byte counts with just the suffix removed. Empty pool replay with a successful evaluation and either successful or timed-out market-state GET.",
+      "result": "Three reason copies per packet. Empty pool produced no_pool_strategies or the market-state timeout respectively, one receipt and no reference in both cases (exit 0)."
+    }
+  ],
+  "handoff": {
+    "merge": "Track the reviewed PR head and merge on dev through the task delivery binding.",
+    "release_identity": null,
+    "hosted_verification": "Not run. No inference about the 2026-12-28 timeout stage or governance approval.",
+    "resume": "The original task retains exact accepted release identity, governed training and validation originals, paper approval, stored state and readback, full packet/reference checks and the seven originals under acceptance/README.md, Regime originals capture and check."
+  },
+  "residual_findings": [
+    "The existing storage manifest estimates about 10 KB per daily packet. Local single-persona packet records already exceed that estimate before the suffix (22390 bytes after removing it). Recheck the RC3 packet size estimate against hosted data separately. The record-count and age bounds are unchanged."
+  ],
+  "verification_scope": "Both suites ran against the task changes on the baseline above, before refreshing dev for PR admission. No live requests."
+}

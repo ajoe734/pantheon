@@ -31,6 +31,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from functools import partial
@@ -80,10 +81,12 @@ from services.control_plane.bff.core.owner_reads import (
     authorization,
     cached_owner_call,
     capture_narrow_port_unavailable,
+    cockpit_read_reuse,
     management_read_deadline,
     referenced_personas_only,
     remaining_management_read_budget,
     request_read_scope,
+    reusable_read_snapshot,
     selected_tenant,
     shared_persona_directory_list,
     verified_caller_tenant,
@@ -129,6 +132,7 @@ from services.control_plane.bff.management_read_models.trading_performance impor
 from services.control_plane.bff.ports.persona_training import OwnerReadUnconfiguredError
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source
+from services.execution.market_snapshot_admission import TAIPEI_TZ
 from services.control_plane.bff.core.display_names import _persona_label
 
 
@@ -255,8 +259,84 @@ def _cockpit_shared_telemetry_summaries(store: Any) -> Any:
     """
     return cached_owner_call(
         ("cockpit_req_telemetry_summaries", id(store), selected_tenant.get()),
-        lambda: store.list_telemetry_summaries(),
+        lambda: stamp_owner_response(store.list_telemetry_summaries()),
     )
+
+
+def _shared_fleet_cycle_health(
+    read_store: Any,
+    tenant_id: str,
+    persona_ids: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Bounded in-memory single-flight coalescing for fleet daily-cycle health reads.
+
+    Avoids duplicate multi-MB OODA packet store reads across concurrent
+    cockpit (today) and persona-fleet requests. Failed owner reads are never
+    retained in the snapshot pool.
+    """
+    from services.control_plane.bff.personas.cycle_views import (
+        read_fleet_cycle_health,
+        unavailable_health,
+    )
+
+    clean_ids = [str(pid or "").strip() for pid in persona_ids if str(pid or "").strip()]
+    if not clean_ids:
+        return {}
+    if read_store is None or not cockpit_read_reuse.get() or not authorization.get():
+        return read_fleet_cycle_health(read_store, tenant_id, clean_ids)
+    try:
+        store_ref = weakref.ref(read_store)
+    except TypeError:
+        return read_fleet_cycle_health(read_store, tenant_id, clean_ids)
+    sorted_ids = tuple(sorted(set(clean_ids)))
+
+    def _load() -> Any:
+        raw = read_fleet_cycle_health(read_store, tenant_id, list(sorted_ids))
+        if raw and all(
+            isinstance(v, dict) and v.get("failure_reason") == "cycle_owner_unavailable"
+            for v in raw.values()
+        ):
+            return "unavailable"
+        return raw
+
+    result = reusable_read_snapshot(
+        ("fleet_cycle_health", store_ref, str(tenant_id or "").strip(), sorted_ids),
+        _load,
+    )
+    if result == "unavailable":
+        return {pid: unavailable_health("cycle_owner_unavailable") for pid in clean_ids}
+    return {
+        pid: dict(result[pid]) if isinstance(result.get(pid), dict) else unavailable_health("no_valid_daily_cycle_packet")
+        for pid in clean_ids
+    }
+
+
+class _OwnerList(list):
+    received_at: str
+
+
+class _OwnerDict(dict):
+    received_at: str
+
+
+def _owner_received_at() -> str:
+    # Full precision: a whole-second clock would refuse a record written earlier in the same second.
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def stamp_owner_response(response: Any) -> Any:
+    """Carry the moment an owner response was received along with its records.
+
+    Call it on the value the owner just returned. Other values pass unchanged.
+    """
+    if isinstance(response, list):
+        stamped: Any = _OwnerList(response)
+    elif isinstance(response, dict):
+        stamped = _OwnerDict(response)
+    else:
+        return response
+    stamped.received_at = _owner_received_at()
+    return stamped
 
 
 class _HumanInboxContributorDegraded(Exception):
@@ -2128,9 +2208,14 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
 
 
 def _pulse_matching_record(
-    record: Dict[str, Any], binding: Dict[str, Any], snap: str, *, monitoring_session: bool = False
+    record: Dict[str, Any], binding: Dict[str, Any], snap: str, *,
+    received_at: Optional[str] = None, monitoring_session: bool = False
 ) -> bool:
-    """A runtime name alone cannot prove the binding, tenant or business period."""
+    """A runtime name alone cannot prove the binding, tenant or business period.
+
+    ``received_at`` is when the record's owner response arrived. A record
+    written after the request snapshot but before that moment is current.
+    """
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if _trading_pulse_binding_id(record) != bid:
         return False
@@ -2145,7 +2230,8 @@ def _pulse_matching_record(
     start = binding.get("activated_at") or binding.get("created_at")
     if at and _parse_time(at) == _parse_time(None):
         return False
-    return not (at and (_parse_time(at) > _parse_time(snap) or (start and _parse_time(at) < _parse_time(start))))
+    latest = max(_parse_time(snap), _parse_time(received_at))
+    return not (at and (_parse_time(at) > latest or (start and _parse_time(at) < _parse_time(start))))
 
 
 def _pulse_portfolio_pnl_currency(
@@ -2200,6 +2286,9 @@ def _pulse_portfolio_pnl_currency(
 
 def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap: str) -> None:
     raw = raw or {}
+    # A joined record may be newer than the snapshot; its own values are as current as it is.
+    collected = raw.get("collected_at") or raw.get("last_event_at")
+    values_until = collected if _parse_time(collected) > _parse_time(snap) else snap
     metrics = _trading_pulse_metric_map(row)
     reasons = {}
     ledger_count = _pulse_number(raw.get("ledger_fill_count"))
@@ -2221,7 +2310,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         if metric_binding and metric_binding != row.get("runtime_binding_id"):
             metrics[metric] = None
             reason = "binding_mismatch"
-        elif at and _parse_time(at) > _parse_time(snap):
+        elif at and _parse_time(at) > _parse_time(values_until):
             metrics[metric] = None
             reason = "outside_snapshot"
         if raw.get(f"{metric}_status") in {"insufficient_samples", "zero_variance", "unknown", "unavailable", "no_fills"}:
@@ -2265,7 +2354,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
             "capital_pool_id": row.get("capital_pool_id"),
         },
         raw,
-        snapshot_at=snap,
+        snapshot_at=values_until,
     )
     if ledger_perf["has_valued_sample"]:
         if metrics.get("pnl") is None and ledger_perf["pnl"] is not None:
@@ -2355,13 +2444,14 @@ def _pulse_telemetry_index(telemetry_summaries: List[Any]) -> Dict[Tuple[str, st
 
 
 def _pulse_binding_telemetry(
-    binding: Dict[str, Any], index: Dict[Tuple[str, str, Any], Dict[str, Any]], snap: str
+    binding: Dict[str, Any], index: Dict[Tuple[str, str, Any], Dict[str, Any]], snap: str,
+    received_at: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """The one binding/staleness join Trading Pulse and the strategy list share."""
     runtime_id = str(binding.get("runtime_id") or binding.get("id") or "")
     binding_id = str(binding.get("runtime_binding_id") or binding.get("binding_id") or binding.get("id") or "")
     raw = index.get((runtime_id, binding_id, binding.get("tenant_id")))
-    if raw is not None and not _pulse_matching_record(raw, binding, snap):
+    if raw is not None and not _pulse_matching_record(raw, binding, snap, received_at=received_at):
         return None
     return raw
 
@@ -2404,7 +2494,8 @@ def read_strategy_telemetry(store: Any, *, raise_errors: bool = False) -> Option
         if raise_errors:
             raise
         return None
-    return list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
+    return stamp_owner_response(
+        list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else [])
 
 
 def read_strategy_runtime_truth_inputs(store: Any) -> Tuple[Optional[List[Any]], List[Any]]:
@@ -2455,7 +2546,8 @@ def select_strategy_paper_account(
 
 def select_binding_summary(binding: Dict[str, Any], telemetry: List[Any], snapshot_at: str) -> Optional[Dict[str, Any]]:
     """The strategy list's binding/telemetry join for one binding (no metric projection)."""
-    return _pulse_binding_telemetry(binding, _pulse_telemetry_index(telemetry), snapshot_at)
+    return _pulse_binding_telemetry(
+        binding, _pulse_telemetry_index(telemetry), snapshot_at, getattr(telemetry, "received_at", None))
 
 
 def read_strategy_runtime_truth(
@@ -2484,12 +2576,13 @@ def read_strategy_runtime_truth(
     if admitted is None:
         return {"status": "unavailable", "reason": scope_reason, "by_strategy": {}}
     index = _pulse_telemetry_index(telemetry)
+    received_at = getattr(telemetry, "received_at", None)
     by_strategy: Dict[str, Dict[str, Any]] = {}
     for binding in admitted:
         sid = binding.get("strategy_id")
         if not isinstance(sid, str) or not sid.strip():
             continue
-        raw = _pulse_binding_telemetry(binding, index, snapshot_at)
+        raw = _pulse_binding_telemetry(binding, index, snapshot_at, received_at)
         row: Dict[str, Any] = {
             "runtime_binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or ""),
             "runtime_id": _trading_pulse_runtime_id(binding),
@@ -2578,6 +2671,7 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
 
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups = {}
+    comparable = []
     for row in rows:
         ctx = row["performance_context"]
         if ctx.get("source_status") != "available":
@@ -2593,9 +2687,37 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             )
             ctx["metric_reasons"].setdefault("pnl_comparison", reason)
             continue
-        group = groups.setdefault(key, {"stage": key[0], "currency": key[1], "period_start_at": key[2],
-            "period_end_at": key[3], "as_of": key[3], "pnl_definition": key[4], "value": None,
+        comparable.append((row, key))
+
+    # Cumulative ledger P&L is inception-to-date, so start times and last-fill
+    # times differ per persona without making the totals incomparable. Open books
+    # must share a Taipei valuation day; a flat book's total no longer moves.
+    def _open_day(row: Dict[str, Any], key: Tuple[Any, ...]) -> Optional[str]:
+        value, cash = _pulse_number(row.get("portfolio_value")), _pulse_number(row.get("cash"))
+        if value is not None and cash is not None and abs(value - cash) < 1e-6:
+            return None
+        return _parse_time(key[3]).astimezone(TAIPEI_TZ).date().isoformat()
+
+    latest_open_day: Dict[Tuple[Any, ...], str] = {}
+    for row, key in comparable:
+        day = _open_day(row, key) if key[4] == "fill_cash_ledger_mark_to_market" else None
+        if day:
+            cohort = (key[0], key[1], key[4])
+            latest_open_day[cohort] = max(day, latest_open_day.get(cohort, day))
+
+    for row, key in comparable:
+        stage, currency, start_at, end_at, definition = key
+        group_key = key
+        if definition == "fill_cash_ledger_mark_to_market":
+            cohort = (stage, currency, definition)
+            group_key = (*cohort, _open_day(row, key) or latest_open_day.get(cohort))
+        group = groups.setdefault(group_key, {"stage": stage, "currency": currency, "period_start_at": start_at,
+            "period_end_at": end_at, "as_of": end_at, "pnl_definition": definition, "value": None,
             "covered_persona_ids": set(), "eligible_persona_ids": set(), "covered_runtime_count": 0})
+        if _parse_time(start_at) < _parse_time(group["period_start_at"]):
+            group["period_start_at"] = start_at
+        if _parse_time(end_at) > _parse_time(group["period_end_at"]):
+            group["period_end_at"] = group["as_of"] = end_at
         group["eligible_persona_ids"].add(row["persona_id"])
         value = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
         if value is not None:
@@ -4776,12 +4898,30 @@ class ManagementService:
     # 4. Trading Pulse & Rankings
     # -----------------------------------------------------------------------
     @request_read_scope()
-    @read_model_snapshot
     def _get_trading_pulse_sources(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
+        # Coalesce by underlying read store (not ManagementService instance) so
+        # concurrent cockpit and trading-pulse reads share one fanout.
+        store = self._resolve_store()
+        if store is not None and cockpit_read_reuse.get() and authorization.get():
+            try:
+                store_ref = weakref.ref(store)
+            except TypeError:
+                store_ref = None
+            if store_ref is not None:
+                return reusable_read_snapshot(
+                    ("trading_pulse_sources", store_ref, bool(include_outcomes)),
+                    lambda: self._compute_trading_pulse_sources(
+                        store=store, snapshot_at=snapshot_at, include_outcomes=include_outcomes,
+                    ),
+                )
+        return self._compute_trading_pulse_sources(
+            store=store, snapshot_at=snapshot_at, include_outcomes=include_outcomes,
+        )
+
+    def _compute_trading_pulse_sources(self, *, store: Any, snapshot_at: Optional[str] = None, include_outcomes: bool = True) -> Dict[str, Any]:
         # Borrow only inputs independent of telemetry heartbeats. No runtime
         # row, metric, health, freshness or aggregate is retained here.
         snap = snapshot_at or self._utc_now()
-        store = self._resolve_store()
 
         runtime_bindings: List[Dict[str, Any]] = []
         monitoring_sessions: List[Dict[str, Any]] = []
@@ -4899,6 +5039,7 @@ class ManagementService:
         enriched = sources["enriched"]
         batch_rollbacks = sources["batch_rollbacks"]
         rollbacks_by_runtime = sources["rollbacks_by_runtime"]
+        telemetry_received_at = getattr(telemetry_summaries, "received_at", None)
         if isinstance(telemetry_summaries, dict):
             telemetry_summaries = list(telemetry_summaries.values())
         telemetry_by_binding = _pulse_telemetry_index(telemetry_summaries or [])
@@ -4917,7 +5058,7 @@ class ManagementService:
                 or binding.get("id")
                 or ""
             )
-            raw = _pulse_binding_telemetry(binding, telemetry_by_binding, snap)
+            raw = _pulse_binding_telemetry(binding, telemetry_by_binding, snap, telemetry_received_at)
             session = monitoring_by_binding_id.get(binding_id)
             if session and not _pulse_matching_record(session, binding, snap, monitoring_session=True):
                 session = None
@@ -6321,9 +6462,7 @@ class ManagementService:
             ooda_port = getattr(ooda_mgmt, "ooda", None) if ooda_mgmt is not None else None
             if ooda_port is not None and tenant_id:
                 try:
-                    from services.control_plane.bff.personas.cycle_views import read_fleet_cycle_health
-
-                    cycle_map = read_fleet_cycle_health(store, tenant_id, persona_ids)
+                    cycle_map = _shared_fleet_cycle_health(store, tenant_id, persona_ids)
                     if cycle_map and all(
                         isinstance(v, dict) and v.get("failure_reason") == "cycle_owner_unavailable"
                         for v in cycle_map.values()
@@ -7123,6 +7262,7 @@ class ManagementService:
     # -----------------------------------------------------------------------
     # 9. Risk Radar
     # -----------------------------------------------------------------------
+    @request_read_scope()
     def get_risk_radar(
         self,
         persona_id: Optional[str] = None,
@@ -7147,71 +7287,62 @@ class ManagementService:
         direct_rows: List[Dict[str, Any]] = []
 
         if store is not None:
+            batch_readers: Dict[str, Callable[[], Any]] = {}
             if hasattr(store, "list_risk_radar_rows"):
-                try:
-                    direct_rows = list(store.list_risk_radar_rows() or [])
-                except Exception:
-                    direct_rows = []
+                batch_readers["direct_rows"] = lambda: list(store.list_risk_radar_rows() or [])
+            if hasattr(store, "list_runtime_bindings"):
+                batch_readers["runtime_bindings"] = lambda: list(store.list_runtime_bindings(include_market_persona_defaults=True) or [])
+            elif hasattr(store, "list_runtimes"):
+                batch_readers["runtime_bindings"] = lambda: list(store.list_runtimes() or [])
+            if hasattr(store, "list_deployment_plans"):
+                batch_readers["deployment_plans"] = lambda: list(store.list_deployment_plans() or [])
+            elif hasattr(store, "list_plans"):
+                batch_readers["deployment_plans"] = lambda: list(store.list_plans() or [])
+            if hasattr(store, "list_bindings"):
+                batch_readers["bindings"] = lambda: list(store.list_bindings(include_market_persona_defaults=True) or [])
+            elif hasattr(store, "list_persona_capital_bindings"):
+                batch_readers["bindings"] = lambda: list(store.list_persona_capital_bindings() or [])
+            if hasattr(store, "list_capital_pools"):
+                batch_readers["capital_pools"] = lambda: list(store.list_capital_pools(include_market_persona_defaults=True) or [])
+            if hasattr(store, "list_personas"):
+                batch_readers["personas"] = lambda: list(store.list_personas(clean_tenant or None) or [])
+            elif hasattr(store, "list_persona_records"):
+                batch_readers["personas"] = lambda: list(store.list_persona_records(clean_tenant or None) or [])
+            if hasattr(store, "list_telemetry_summaries"):
+                batch_readers["telemetry_summaries"] = lambda: list(store.list_telemetry_summaries() or [])
 
-            try:
-                if hasattr(store, "list_runtime_bindings"):
-                    runtime_bindings = list(store.list_runtime_bindings(include_market_persona_defaults=True) or [])
-                elif hasattr(store, "list_runtimes"):
-                    runtime_bindings = list(store.list_runtimes() or [])
-            except Exception:
-                runtime_bindings = []
+            reads = _pulse_read_batch(batch_readers) if batch_readers else {}
 
-            try:
-                if hasattr(store, "list_deployment_plans"):
-                    deployment_plans = list(store.list_deployment_plans() or [])
-                elif hasattr(store, "list_plans"):
-                    deployment_plans = list(store.list_plans() or [])
-            except Exception:
-                deployment_plans = []
+            def _batch_list(key: str) -> List[Dict[str, Any]]:
+                ok, val = reads.get(key, (False, None))
+                return val if ok and isinstance(val, list) else []
 
-            try:
-                if hasattr(store, "list_bindings"):
-                    bindings = list(store.list_bindings(include_market_persona_defaults=True) or [])
-                elif hasattr(store, "list_persona_capital_bindings"):
-                    bindings = list(store.list_persona_capital_bindings() or [])
-            except Exception:
-                bindings = []
+            direct_rows = _batch_list("direct_rows")
+            runtime_bindings = _batch_list("runtime_bindings")
+            deployment_plans = _batch_list("deployment_plans")
+            bindings = _batch_list("bindings")
+            capital_pools = _batch_list("capital_pools")
+            personas = _batch_list("personas")
+            telemetry_ok, telemetry_val = reads.get("telemetry_summaries", (False, None))
+            telemetry_list_loaded = bool(hasattr(store, "list_telemetry_summaries") and telemetry_ok)
+            if telemetry_ok and isinstance(telemetry_val, list):
+                for s in telemetry_val:
+                    if isinstance(s, dict):
+                        rid = _management_record_id(s, "runtime_id", "runtimeId", "execution_runtime_id", "id")
+                        if rid:
+                            telemetry_by_runtime_id[rid] = s
 
-            try:
-                if hasattr(store, "list_capital_pools"):
-                    capital_pools = list(store.list_capital_pools(include_market_persona_defaults=True) or [])
-            except Exception:
-                capital_pools = []
-
-            try:
-                if hasattr(store, "list_personas"):
-                    personas = list(store.list_personas(clean_tenant or None) or [])
-                elif hasattr(store, "list_persona_records"):
-                    personas = list(store.list_persona_records(clean_tenant or None) or [])
-            except Exception:
-                personas = []
-
-            try:
-                if hasattr(store, "list_telemetry_summaries"):
-                    summaries = list(store.list_telemetry_summaries() or [])
-                    for s in summaries:
-                        if isinstance(s, dict):
-                            rid = _management_record_id(s, "runtime_id", "runtimeId", "execution_runtime_id", "id")
-                            if rid:
-                                telemetry_by_runtime_id[rid] = s
-            except Exception:
-                pass
-
-            for rb in runtime_bindings:
-                rid = _management_record_id(rb, "runtime_id", "id", "binding_id")
-                if rid and rid not in telemetry_by_runtime_id:
-                    try:
-                        if hasattr(store, "get_telemetry_summary"):
-                            t = store.get_telemetry_summary(rid)
-                            if isinstance(t, dict):
-                                telemetry_by_runtime_id[rid] = t
-                    except Exception:
-                        pass
+            if not (telemetry_list_loaded and _is_unpatched_port_method(store, "get_telemetry_summary")):
+                for rb in runtime_bindings:
+                    rid = _management_record_id(rb, "runtime_id", "id", "binding_id")
+                    if rid and rid not in telemetry_by_runtime_id:
+                        try:
+                            if hasattr(store, "get_telemetry_summary"):
+                                t = store.get_telemetry_summary(rid)
+                                if isinstance(t, dict):
+                                    telemetry_by_runtime_id[rid] = t
+                        except Exception:
+                            pass
 
         plans_by_id = {
             _management_record_id(p, "plan_id", "id"): p

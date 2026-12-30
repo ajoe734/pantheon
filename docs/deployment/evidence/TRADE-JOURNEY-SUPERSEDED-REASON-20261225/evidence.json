@@ -1,0 +1,94 @@
+{
+ "task_id": "TRADE-JOURNEY-SUPERSEDED-REASON-20261225",
+ "owner": "Claude2",
+ "reviewer": "Antigravity2",
+ "recorded_on": "2026-12-25",
+ "scope_of_proof": "functional only; no VM, SSH or hosted call was made by the owner",
+ "rule": [
+  "a non-empty reason_code on the projected expire event wins",
+  "without it: superseded only when reason_detail.retired_binding_id is present and expired_at and retired_at are non-empty identical strings"
+ ],
+ "decision_expiry_writers_of_retired_binding_id": {
+  "search": "grep -rn retired_binding_id services --include=*.py (tests excluded)",
+  "superseded": {
+   "where": "services/execution/lean_runtime/intraday_settlement.py supersede_pending_decision",
+   "expired_at": "retired_at itself",
+   "rule": "matches"
+  },
+  "excluded": [
+   {
+    "where": "services/execution/lean_runtime/paper_signal_producer.py retired release context (about line 3105), used by the ordinary no-price expiry",
+    "expired_at": "observation clock",
+    "rule": "strings differ"
+   },
+   {
+    "where": "services/execution/lean_runtime/paper_signal_producer.py same context on corporate_action_halt, corporate_action_non_cash_share_unsupported, corporate_action_converted_to_zero",
+    "expired_at": "observation clock",
+    "rule": "strings differ"
+   },
+   {
+    "where": "services/execution/lean_runtime/paper_signal_producer.py held_past_discovery_window (about line 3686)",
+    "expired_at": "observation clock",
+    "rule": "strings differ"
+   }
+  ],
+  "other_hits_not_expiry_writers": "retirement proof reads in paper_signal_producer.py, services/telemetry/runtime_summary.py and bff/pm12/service.py",
+  "correction_to_original_item": "retired_binding_id alone is not exclusive to supersede_pending_decision; the coordinator revised the rule on 2026-12-25"
+ },
+ "coordinator_hosted_check": "read-only, 2026-12-25 05:3xZ: all 12 expired_no_price decision events carrying retired_binding_id (2026-11-16..12-15) are superseded_by_publication with identical expired_at and retired_at",
+ "behaviour": {
+  "projector": "keeps metadata.reason_code on expired_no_price decision events",
+  "outcome": "superseded_by_publication, next_step null, adds target_open_before_retirement when both times exist",
+  "timeline": "recorded producer reason shown verbatim; rows without one get the inferred reason. Newly projected held_past_* , operator_paused and corporate_action_* expiries now show their own reason on the timeline while outcome stays target_session_not_reconciled_by_expiry",
+  "attention": "superseded expiry excluded from attention=attention in _journey_where; attention endpoint already omits terminal journeys"
+ },
+ "cockpit": {
+  "attention_counts": "no change: the cockpit attention section does not query trade journeys",
+  "trading_pulse_latest_outcome": {
+   "when": "a superseded journey is the latest one for a binding",
+   "before": {
+    "reason": "target_session_not_reconciled_by_expiry",
+    "reason_code": "target_session_not_reconciled_by_expiry"
+   },
+   "after": {
+    "reason": "superseded_by_publication",
+    "reason_code": "superseded_by_publication"
+   },
+   "basis": "_pulse_latest_outcome copies outcome.reason_code"
+  }
+ },
+ "probe": {
+  "other_reasons": "expire_event_reason also accepts the named non-superseded producer reasons, because the projector now passes them to the timeline; outcome and next_step checks for those are unchanged, unknown reasons still fail",
+  "recent_scan": "status=expired, include_probe=false, last 30 days, list rows only, at most 5 pages of 200",
+  "limitation": "list rows carry no projected reason_code, so the scan applies the time-pair rule or the answered superseded code",
+  "risk": "more than 1000 non-probe expired journeys in 30 days fails with page bound exceeded"
+ },
+ "runtime_budget": {
+  "new_jobs": 0,
+  "new_writers": 0,
+  "new_tables": 0,
+  "reprojection": false,
+  "bff_reads_per_list_or_detail": "unchanged; the attention filter adds a correlated subquery inside the existing statement",
+  "probe_added_list_pages_max": 5,
+  "manifest_sync_required": false
+ },
+ "tests": {
+  "new": "services/control-plane/bff/tests/test_trade_journey_superseded_expiry.py (real retirement_producer chain, real pre-cutover expiry, recorded hosted tj_f16478e6 rows, Postgres filter, probe)",
+  "results": [
+   "bff/tests/test_trade_journey_*.py: 155 passed, 2 skipped",
+   "services/trade_journey/test_*.py: 649 passed, 50 skipped, 1 failed",
+   "test_paper_signal_producer.py -k 'retire or superse or r2 or root33': 47 passed",
+   "cockpit overview and trading pulse files: 129 passed",
+   "bff management cockpit and remaining test_cockpit_*.py files: all passed, run file by file"
+  ],
+  "known_failure": "test_lifecycle_projector_compose.py::test_rendered_compose_operator_bff_readiness_with_postgres_reader raises 'Postgres DSN is required'; same on a clean export of origin/dev",
+  "existing_assertions_changed": "none"
+ },
+ "hosted_acceptance": {
+  "status": "pending",
+  "required": [
+   "probe:trade-journey-parked-expired passes in the release acceptance verdict",
+   "read-only GET of tj_2125230b and tj_f16478e6 shows superseded_by_publication, next_step null, same on the timeline expire item"
+  ]
+ }
+}

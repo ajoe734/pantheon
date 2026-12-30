@@ -1,0 +1,37 @@
+{
+  "task_id": "DEV-FIX-D5307E29B5F8BFF5",
+  "original_task": "TEMPLATE-SEARCH-RUN-BUDGET-20261224",
+  "verified_head": "ffb152528d4cad98d37cf6670e0e43d25d561b82",
+  "dev_base": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+  "delivery": {
+    "code_delivered_by": "DEV-FIX-D5307E29B5F8BFF5-DEV-2, PR #9340, merge 6a10c8756e",
+    "source_commit_on_this_branch": "ab4e12c5a8cff1222f1645491064b3abaf5f3988",
+    "this_delivery": "Evidence only. After merging origin/dev the tree was identical to dev before this file was added.",
+    "name_based_tests": "The two .orchestrator/test_supervisor.py cases that blocked this task were updated by DEV-FIX-D5307E29B5F8BFF5-DEV."
+  },
+  "verification": [
+    "Reproduction: scripts/ai_status.py from 526103265e with the current test file, -k same_family_author: exit 1, 'SystemExit not raised'.",
+    "ffb152528d, pytest scripts/test_ai_status.py: 587 passed, 479 subtests passed, exit 0.",
+    "ffb152528d, pytest .orchestrator/test_supervisor.py: 506 passed, 212 subtests passed, exit 0.",
+    "ffb152528d, pytest scripts/test_ai_status.py -k 'same_family or reviewer_authored': 3 passed, 584 deselected.",
+    "Command runtime 6a10c8756e, scripts/test_ai_status.py -k 'same_family or reviewer_authored': 3 passed, 584 deselected, exit 0."
+  ],
+  "live_runtime": {
+    "runtime_sha": "6a10c8756e573406f98aa1c43a630f113fc5da76",
+    "proof": "coordination-root/.orchestrator/watchdog-state.json reports expected_root, active_root and worker_runner_roots on this runtime with split_from_expected=false. The live supervisor config points to the same runtime.",
+    "matching_blobs": "scripts/ai_status.py, .orchestrator/review_independence.py and .orchestrator/supervisor.py are identical in the runtime, 6a10c8756e and dev base."
+  },
+  "not_verified": "No same-family handoff was attempted against the live task board.",
+  "environment_note": "Suites ran with TMPDIR under /var/tmp, following the DEV-2 note about an empty /tmp/.git on the worker host.",
+  "resume": "Acceptance of TEMPLATE-SEARCH-RUN-BUDGET-20261224, including re-review and host checks, stays with that task.",
+  "manifest_sync_required": false,
+  "ci_timeout_51911287834": {
+    "head": "e7c70596971e699809f3ee0598188b7ec95faf10",
+    "job": "160503035094 (Smoke acceptance, attempt 1)",
+    "observed": "Step 20 was stopped by its 15 minute limit (07:34:55Z to 07:50:00Z). The log has no test case or traceback: suite output is buffered to files and printed only after all slots finish. No failing case, DDL or other cause can be read from it.",
+    "comparison": "Successful runs 51911571097, 51909820793 and 51906898832 finished the same step in 3 to 5 minutes. The branch differed from its dev base b96ac25e1c only by this evidence file.",
+    "local_replay": "Step 20 script at e7c7059697 with a per-suite 480s limit: 19 suites exit 0; lean_runtime reached the limit while other slots ran. The lean_runtime command run alone: 1967 passed, 14 skipped, 176 subtests passed in 378.84s, exit 0.",
+    "cause": "Unknown. The hang or slowdown was not reproduced as a test failure and the responsible CI suite cannot be identified.",
+    "follow_up": "Not changed here (outside task artifacts): per-suite time limits or streaming logs in .github/workflows/branch-ci.yml step 20 would name the slow suite next time."
+  }
+}

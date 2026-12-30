@@ -1,0 +1,24 @@
+{
+  "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV",
+  "development_for": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "22098b2d3b (origin/dev)",
+  "changes": [
+    "scripts/test_check_market_data_budget.py: the hardcoded tw_institutional_flow 400_001 over-limit case is replaced by a boundary test for tw_institutional_flow and tw_margin_short_balance. The limit is read from the section 6A design row the checker enforces, for the current row and for a row raised to 3x; limit passes, limit+1 fails.",
+    "services/source_ingestion/chip_publication_schedule.py: removed FULL_MARKET_CHIP_DAILY_MB_BOUND (git grep found no reference other than its definition)."
+  ],
+  "interpretation": "Acceptance says the over-limit value is derived from the current manifest limit. The limit enforced by check_dataset is the SD section 6A table row, so the test reads that row; no storage-manifest entry is read.",
+  "not_changed": [
+    "daily_bars_store.py, storage-manifest.json and the SD document; new limit values belong to the original card",
+    "the lineage row 400_001 case in the same test file (a different store, its limit is not being raised)"
+  ],
+  "manifest_sync_required": false,
+  "verification": [
+    {"command": "python -m pytest -q scripts/test_check_market_data_budget.py", "result": "22 passed, 6 subtests passed"},
+    {"command": "python scripts/check_market_data_budget.py --output $TMPDIR/budget.json", "result": "exit 0"},
+    {"command": "python -m pytest -q services/source_ingestion/tests/{test_chip_publication_schedule,test_tw_official_chip_full_market,test_chip_readback_published_session_freshness}.py", "result": "128 passed"},
+    {"command": "python -m pytest -q, one file per run, for the other services tests that import chip_publication_schedule", "result": "controller_worker_dlq_backlog 26 passed; source_freshness_newest_valid_receipt 36 passed; source_observed_from_runs 55 passed; tw_margin_session_chain_wired 11 passed; taiwan_official_connectors 91 passed, 1 skipped; finmind_fundamentals_gate_coverage 28 passed (214s; an earlier run with a 150s bound timed out)"}
+  ],
+  "resume_point": "After this merges, MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225 uses these two files as delivered and resumes: raise the KEYED_DATASETS budgets and the section 6A rows."
+}

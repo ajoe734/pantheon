@@ -1,0 +1,54 @@
+{
+  "task_id": "DEV-FIX-1D109FF0178900FF",
+  "problem": "approved-closeout-owner-family",
+  "original_task": "TEMPLATE-SEARCH-RUN-BUDGET-20261224",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "dev@5b480b47f671e5564801f9a756b6766972884f7a",
+  "reproduction": {
+    "first_refusal": "unverified independent reviewer family",
+    "isolated_test": "test_closeout_check_still_refuses_an_owner_of_the_reviewer_family",
+    "live_read_only": "Central activity log records approved_closeout_owner_unavailable_refused with this message for the original task, repeatedly on 2026-12-25.",
+    "cause": "_verify_git compares the recorded owner (Antigravity) as well as every commit author (Claude2, Claude) with the reviewer family (Antigravity2).",
+    "second_barrier": "The assignment transaction refuses any change while a PR approval is bound (has_bound_pr_approval)."
+  },
+  "change": [
+    "When the owner is terminally out of quota or auth and shares the reviewer family, the closeout pass picks an available owner of another family from owner_fallbacks and reassigns through _persist_task_reassignment_locked. Reviewer, delivery and review bindings, receipt and approval audit stay.",
+    "All other closeout checks run first, unchanged; only the family comparison is given the successor in place of the outgoing owner. _verify_git and task_contract.py are not edited.",
+    "Open blockers, non-finalize handoffs, holds, in-flight workers, revoked approval, same-family commit authors and identity-pinned acceptance still refuse.",
+    "The approval freeze is lifted only for this path: landed receipt, status review_approved, unchanged reviewer.",
+    "Health probes are demanded for the successor lanes; a cold lane would otherwise never qualify.",
+    "The new owner finalizes through the ordinary owned_finalize_dispatch."
+  ],
+  "verification": {
+    "command": "pytest .orchestrator/rewrite .orchestrator/test_supervisor.py .orchestrator/test_health_worker_progress.py scripts/test_supervisor_runtime_health.py -n 8, governance env variables unset",
+    "branch": "1705 passed, 6 failed, 38 skipped",
+    "dev_base": "1691 passed, 6 failed, 38 skipped",
+    "new_failures": 0,
+    "preexisting_failures": [
+      ".orchestrator/rewrite/test_task_contract.py::HandoffExactHeadFetchTests::test_absent_head_is_fetched_without_moving_anything",
+      ".orchestrator/rewrite/test_task_contract.py::HandoffExactHeadFetchTests::test_present_head_runs_no_fetch",
+      ".orchestrator/rewrite/test_task_contract.py::HandoffWorkspaceGitRootAdmissionTests::test_handoff_rejects_stale_pr_head_with_invalid_trailers",
+      ".orchestrator/rewrite/test_task_contract.py::HandoffWorkspaceGitRootAdmissionTests::test_handoff_valid_normal_operator_path_with_integration_path",
+      ".orchestrator/rewrite/test_task_contract.py::HandoffWorkspaceGitRootAdmissionTests::test_handoff_valid_normal_worker_path_with_leased_workspace",
+      ".orchestrator/test_supervisor.py::RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart"
+    ],
+    "new_suite": "14 passed, also alone",
+    "diff_budget": "exit 0; production +134/-23, test +234"
+  },
+  "limits": [
+    "Isolated boards only. No live board, state file, config or original candidate was changed; the runtime has not been promoted.",
+    "The successor's done was not run end to end; the test checks the reassignment-chain gate and the single finalize dispatch.",
+    "The new test module is not listed in .github/workflows/branch-ci.yml, which is outside this task's artifacts."
+  ],
+  "resume_on_original": {
+    "after": "merge and runtime promotion",
+    "confirm": [
+      "A task_reassigned event moves the owner from Antigravity to another family (live fallbacks give Claude first) with reviewer Antigravity2 and the review binding unchanged.",
+      "The successor receives owned_finalize_dispatch and done reads back as completed.",
+      "Head commit fb2c33236 has LLM-Agent Antigravity, so the new hop is the chain the done gate needs."
+    ],
+    "stays_with_original": "storage-manifest sync and hosted acceptance. The card declares no hosted completion track, so done does not wait for the hosted criterion."
+  },
+  "manifest_sync_required": false
+}

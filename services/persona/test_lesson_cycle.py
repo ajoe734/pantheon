@@ -212,11 +212,85 @@ def test_summary_makes_blocked_steps_visible():
 
 
 def _endorsed(n=1, **over):
-    return candidate(n, review_state="endorsed", scope="Runtime reconciliation", **over)
+    return candidate(n, review_state="endorsed", scope="Runtime reconciliation", reflection_version="v1",
+                     receipt={"action": "endorse", "audit_receipt_id": "decision-1"}, **over)
+
+
+MISSING_REVIEW = (422, {"detail": {"error": "merge_failed", "message": "risk_review_missing: no review"}})
+
+
+@pytest.mark.parametrize("verdict,expected", [
+    ("approve", ["merge", "risk-review", "merge"]),
+    ("reject", ["merge", "risk-review"]),
+])
+def test_endorsed_review_never_reendorses_or_loops_even_if_retry_still_lacks_evidence(verdict, expected):
+    memory, turn = Memory([_endorsed()], endorse=MISSING_REVIEW), risk(verdict)
+    result, = cycle(memory, turn).govern(PERSONA)["results"]
+    assert [pid for pid, _ in turn.asked] == [RISK_PERSONA_ID]
+    posts = [(path.split("/")[-1], body) for method, path, _, body in memory.calls if method == "POST"]
+    assert [route for route, _ in posts] == expected
+    assert posts[1][1] == {"verdict": verdict}
+    assert result["step"] == "merge" and result["review_id"] == "rv-lc-1"
+    if verdict == "approve":
+        assert result["status"] == "merge_waiting" and "risk_review_missing" in result["reason"]
+    else:
+        assert result["status"] == "rejected" and result["reason"] == "ok"
+
+
+@pytest.mark.parametrize("code,error,message", [
+    (503, "merge_failed", "risk_review_missing"),
+    (422, "governance_approval_missing", "risk_review_missing"),
+    (422, "merge_failed", "supporting_episodes_missing"),
+    (422, "merge_failed", "risk_review_invalid: risk_review_missing"),
+    (422, "merge_failed", "risk_review_missing_other"),
+    (422, "merge_failed", None),
+])
+def test_only_the_specific_missing_review_error_allows_a_risk_turn(code, error, message):
+    memory = Memory([_endorsed()], endorse=(code, {"detail": {"error": error, "message": message}}))
+    turn = risk()
+    result, = cycle(memory, turn).govern(PERSONA)["results"]
+    assert result["status"] == "merge_waiting" and not turn.asked
+    assert [path.split("/")[-1] for method, path, *_ in memory.calls if method == "POST"] == ["merge"]
+
+
+@pytest.mark.parametrize("reply", [(403, {}), (201, {}), (201, {"review_id": "r", "verdict": "reject"})])
+def test_endorsed_approval_requires_a_recorded_verdict_before_retry(reply):
+    memory = Memory([_endorsed()], endorse=MISSING_REVIEW)
+
+    def http(method, url, headers, body):
+        response = memory(method, url, headers, body)
+        return reply if url.endswith("/risk-review") else response
+
+    result, = cycle(http, risk()).govern(PERSONA)["results"]
+    assert result["status"] == "risk_review_not_recorded"
+    assert [path.split("/")[-1] for method, path, *_ in memory.calls if method == "POST"] == ["merge", "risk-review"]
+
+
+def test_endorsed_and_proposed_share_the_same_risk_budget():
+    proposed = [candidate(i) for i in range(MAX_REVIEWS_PER_CYCLE - 1)]
+    memory = Memory([*proposed, _endorsed(7), _endorsed(8), candidate(9)], endorse=MISSING_REVIEW)
+    turn = risk("reject")
+    governance = cycle(memory, turn).govern(PERSONA)
+    assert len(turn.asked) == MAX_REVIEWS_PER_CYCLE
+    reviewed, waiting, deferred = governance["results"][-3:]
+    assert reviewed["status"] == "rejected" and reviewed["review_id"] == "rv-lc-7"
+    assert waiting["status"] == "merge_waiting" and waiting["reason"] == "review_budget_exhausted"
+    assert deferred["status"] == "deferred" and deferred["reason"] == "review_budget_exhausted"
+    assert pending_lesson_count(governance) == 1
+
+
+def test_approved_retries_count_towards_the_merge_cap(monkeypatch):
+    monkeypatch.setattr("services.persona.lesson_cycle.MAX_MERGES_PER_CYCLE", 3)
+    memory, turn = Memory([_endorsed(1), _endorsed(2), _endorsed(3)], endorse=MISSING_REVIEW), risk()
+    _, last, deferred = cycle(memory, turn).govern(PERSONA)["results"]
+    assert len(turn.asked) == 2
+    assert len([path for _, path, *_ in memory.calls if path.endswith("/merge")]) == 3
+    assert last["reason"] == deferred["reason"] == "merge_budget_exhausted"
+    assert last["review_id"] == "rv-lc-2" and "review_id" not in deferred
 
 
 def test_endorsed_paper_lesson_is_merged_by_the_owner_route_with_a_read_only_approval_role():
-    memory, turn = Memory([_endorsed()], endorse=(200, {"review_state": "merged"})), risk()
+    memory, turn = Memory([_endorsed()], endorse=(200, {**_endorsed(), "review_state": "merged"})), risk()
     governance = cycle(memory, turn).govern(PERSONA)
     assert governance["results"] == [{"lesson_candidate_id": "lc-1", "step": "merge", "status": "merged"}]
     (_method, path, headers, body), = [c for c in memory.calls if c[0] == "POST"]
@@ -235,8 +309,9 @@ def test_endorsed_paper_lesson_is_merged_by_the_owner_route_with_a_read_only_app
     ({"target_env": "live"}, "not_paper_target"),
 ])
 def test_expired_canary_and_live_endorsed_lessons_are_never_sent_to_merge(over, reason):
-    memory = Memory([_endorsed(**over)])
-    governance = cycle(memory, risk()).govern(PERSONA)
+    memory, turn = Memory([_endorsed(**over)]), risk()
+    governance = cycle(memory, turn).govern(PERSONA)
+    assert not turn.asked
     assert [c for c in memory.calls if c[0] == "POST"] == []
     summary = lesson_summary({"lesson_governance": governance})
     assert summary["endorsed_waiting_reasons"] == [{"lesson_candidate_id": "lc-1", "reason": reason}]
@@ -360,3 +435,13 @@ def test_hosted_15_candidate_snapshot_separates_11_expired_from_4_live_human_wai
     assert waiting["human_endorsement_required_count"] == 4
     assert set(waiting["human_endorsement_candidate_ids"]) == live_ids
     assert expired_ids.isdisjoint(waiting["human_endorsement_candidate_ids"])
+
+@pytest.mark.parametrize("field", ["lesson_candidate_id", "tenant_id", "persona_id", "reflection_version",
+                                   "receipt", "target_env"])
+def test_merge_response_must_identify_the_original_endorsement(field):
+    response = {**_endorsed(), "review_state": "merged", field: "other"}
+    memory, turn = Memory([_endorsed()], endorse=(200, response)), risk()
+    result, = cycle(memory, turn).govern(PERSONA)["results"]
+    assert result["status"] == "merge_waiting"
+    assert result["reason"] == "merge_response_mismatch:" + field
+    assert not turn.asked

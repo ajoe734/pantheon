@@ -233,7 +233,7 @@ def _tool_capabilities(cycle: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "v3_tool_search": _capability(_SEARCH <= allowed, search_used, bool(targets & native_cited)),
         "research_child": _capability("sessions_spawn" in allowed, _positive(use.get("child_announce")),
-                                      _positive(use.get("child_completion"))
+                                      _positive(use.get("child_spawn")) and _positive(use.get("child_completion"))
                                       and _positive(use.get("child_artifact_readback_ok"))),
         _SEGMENT: _capability(_SEGMENT in allowed, _positive(use.get("read_action_evidence_segment_ok")),
                               _SEGMENT in cited),

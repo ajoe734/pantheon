@@ -121,6 +121,22 @@ _ALIASES = {
     "moderate": "medium",
 }
 
+# Time-series families of the built-in alpha template catalog (a test pins the two together).
+TEMPLATE_LIBRARIES = {
+    "kbar": ("qlib_alpha158", "alpha101"),
+    "momentum": ("qlib_alpha158", "alpha101"),
+    "reversal": ("qlib_alpha158", "alpha101"),
+    "volatility": ("qlib_alpha158",),
+    "volume": ("qlib_alpha158", "alpha101"),
+}
+TEMPLATE_FAMILIES = frozenset(TEMPLATE_LIBRARIES)
+# Only whole hints. Both time-series libraries have volume templates consuming daily bar volume.
+_HINT_FAMILIES = {
+    "tw_price_daily.volume": "volume",
+    **{family: family for family in TEMPLATE_FAMILIES},
+    **{spelling: "reversal" for spelling in ("mean_reversion", "mean reversion", "mean-reversion")},
+}
+
 
 @dataclass(frozen=True)
 class PersonaStrategyProfile:
@@ -250,6 +266,7 @@ class StrategyCandidate:
     execution_mode_hint: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     declared_strategy_families: tuple[str, ...] = field(default_factory=tuple)
+    hinted_strategy_families: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -740,6 +757,7 @@ class PersonaStrategyDiscoveryService:
                 "candidate_execution_mode_hint": candidate.execution_mode_hint,
                 "negative_memory_match": candidate.metadata.get("negative_memory_match"),
                 "declared_strategy_families": list(candidate.declared_strategy_families),
+                "hinted_strategy_families": list(candidate.hinted_strategy_families),
             },
         )
 
@@ -837,6 +855,7 @@ def _candidate_from_seed(seed: StrategySpecSeed | Mapping[str, Any]) -> Strategy
         execution_mode_hint=_optional_text(metadata.get("execution_mode_hint")),
         metadata=metadata,
         declared_strategy_families=declared_families,
+        hinted_strategy_families=_hinted_template_families(raw.get("feature_hints")),
     )
 
 
@@ -948,6 +967,7 @@ def _candidate_from_strategy_spec(spec: Mapping[str, Any]) -> StrategyCandidate:
         execution_mode_hint=_optional_text(execution_profile.get("execution_mode_hint")),
         metadata=metadata,
         declared_strategy_families=declared_families,
+        hinted_strategy_families=_hinted_template_families(metadata.get("feature_hints")),
     )
 
 
@@ -1311,6 +1331,17 @@ def _declared_families(values: Any) -> tuple[str, ...]:
     return _unique_strings(tokens)
 
 
+def _hinted_template_families(hints: Any) -> tuple[str, ...]:
+    """Families named by whole feature hints, for records that declare no family.
+
+    Only letter case and outer whitespace are normalized before the lookup. A hint is never split,
+    stripped of characters or matched in part; titles and hypotheses are never read.
+    """
+    values = (hints,) if isinstance(hints, str) else hints if isinstance(hints, (list, tuple)) else ()
+    names = (_HINT_FAMILIES.get(value.strip().lower()) for value in values if isinstance(value, str))
+    return _unique_strings([name for name in names if name])
+
+
 def _stable_tokens(values: Any) -> tuple[str, ...]:
     tokens: list[str] = []
     for value in _flatten_strings(values):
@@ -1441,6 +1472,58 @@ def _is_test_or_provisioning(candidate: StrategyCandidate, raw: Mapping[str, Any
     return any("is_real=false" in note.lower() or "not_market_evidence" in note.lower() for note in notes)
 
 
+def match_request_families(metadata: Any) -> list[str]:
+    """Use the exact bounded family list Research receives for both prioritization and handoff."""
+    meta = _mapping(metadata)
+    families: set[str] = set()
+    # Declared families win; catalog-named feature hints only fill in for a record that declares none.
+    for key in ("declared_strategy_families", "hinted_strategy_families"):
+        items = meta.get(key)
+        if isinstance(items, str):
+            items = (items,)
+        elif not isinstance(items, (list, tuple, set)):
+            items = ()
+        families = {item.strip().lower() for item in items if isinstance(item, str) and item.strip()}
+        if families:
+            break
+    # The template catalog files mean-reversion signals under "reversal".
+    families = {"reversal" if family == "mean_reversion" else family for family in families}
+    return sorted(families)[:8]
+
+
+def _prioritize_open_requests(matches: list[PersonaStrategyMatch], demand: Mapping[str, Any]) -> None:
+    """Reorder only refused and actionable ticket slots, preserving score order within each group.
+
+    A refusal spent no trial. Research reopens it only on a changed nonempty family list.
+    Library availability here is a catalog check only. Research owns live template eligibility.
+    """
+    search = _mapping(_mapping(demand.get("discovery")).get("template_search"))
+    evaluations = _mapping(search.get("match_evaluations"))
+    if not any(_mapping(e).get("status") == "no_eligible_template" for e in evaluations.values()):
+        return
+    tried = {str(f).lower() for f in demand.get("tried_families") or []}
+    slots, actionable, refused = [], [], []
+    for index, match in enumerate(matches):
+        if match.recommended_action.type != "create_research_ticket":
+            continue
+        outcome = _mapping(evaluations.get(match.match_id))
+        if outcome and outcome.get("status") != "no_eligible_template":
+            continue
+        families = match_request_families(match.metadata)
+        changed = set(families) != set(outcome.get("families") or [])
+        if changed and any(family not in tried and f"template:{library}:{family}" not in tried
+                           for family in families for library in TEMPLATE_LIBRARIES.get(family, ())):
+            actionable.append(match)
+        elif outcome:
+            refused.append(match)
+        else:
+            continue
+        slots.append(index)
+    if refused and actionable:
+        for index, match in zip(slots, actionable + refused):
+            matches[index] = match.with_rank(matches[index].rank)
+
+
 def discover_for_demand(
     persona: Persona | Mapping[str, Any],
     demand: Mapping[str, Any],
@@ -1500,8 +1583,9 @@ def discover_for_demand(
     scored = PersonaStrategyDiscoveryService()._rank_candidates(
         profile, kept, timestamp=created_at or _utc_now(),
         discovery_session_id=discovery_session_id, include_blocked=True)
-    usable = [m for m in scored if m.status != "ignored"][:max(0, max_matches)]
-    matches = [m.to_dict() for m in usable]
+    usable = [m for m in scored if m.status != "ignored"]
+    _prioritize_open_requests(usable, demand)
+    matches = [m.to_dict() for m in usable[:max(0, max_matches)]]
     reason = None
     if not matches:
         if not considered:

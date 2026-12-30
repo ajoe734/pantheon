@@ -41,6 +41,13 @@ MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
 FAILED_CHAIR_REVIEW_REASON = "invalid_review_criterion_or_evidence"
 MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS = 200
 _SAFE_REVIEW_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+WAIT_STATE_TICKET_ID_MAX_CHARS = 256
+WAIT_STATE_ASSIGNEE_MAX_CHARS = 256
+WAIT_STATE_QUESTION_MAX_CHARS = 500
+WAIT_STATE_DEADLINE_MAX_CHARS = 64
+_WAIT_NON_ACTIVE_EXECUTION_STATUSES = frozenset(
+    {"dead_letter", "failed", "cancelled", "canceled"}
+)
 
 # Failure-only reuse, independent of the cockpit's short healthy-read reuse.
 _INBOX_MEETING_SNAPSHOTS = ReadSnapshots(
@@ -673,6 +680,162 @@ def _execution_fields(raw: Mapping[str, Any]) -> Dict[str, Any]:
     return {"execution_state": es_out, "effective_status": effective}
 
 
+def _parse_wait_deadline_iso(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    clean = value.strip()
+    if (
+        not clean
+        or len(clean) > WAIT_STATE_DEADLINE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in clean)
+        or ("T" not in clean and " " not in clean)
+    ):
+        return None
+    try:
+        parsed = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return clean
+
+
+def _project_safe_wait_state(
+    raw: Mapping[str, Any],
+    *,
+    is_operator: bool,
+    caller_user_id: Optional[str],
+    tenant_id: Optional[str] = None,
+    require_full_checkpoint: bool = False,
+) -> Optional[Dict[str, str]]:
+    del caller_user_id
+    if not is_operator:
+        return None
+    if (
+        tenant_id
+        and raw.get("tenant_id")
+        and str(raw["tenant_id"]).strip() != str(tenant_id).strip()
+    ):
+        return None
+    meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
+    if not meeting_id:
+        return None
+    if str(raw.get("status") or "").strip().lower() != "waiting_for_evidence":
+        return None
+    exec_fields = _execution_fields(raw)
+    if str(exec_fields["effective_status"] or "").strip().lower() != "waiting_for_evidence":
+        return None
+    es = exec_fields["execution_state"]
+    if isinstance(es, Mapping):
+        if str(es.get("status") or "").strip().lower() in _WAIT_NON_ACTIVE_EXECUTION_STATUSES:
+            return None
+    round_no = raw.get("round")
+    if type(round_no) is not int or round_no != 2:
+        return None
+    if any(
+        raw.get(k)
+        for k in (
+            "closed_at",
+            "canceled_at",
+            "cancelled_at",
+            "outcome",
+            "action_decision_frozen",
+            "evidence_cutoff",
+        )
+    ):
+        return None
+    raw_synth = raw.get("synthesis")
+    if raw_synth is not None and not isinstance(raw_synth, Mapping):
+        return None
+    if isinstance(raw_synth, Mapping) and raw_synth.get("outcome"):
+        return None
+    raw_minutes = raw.get("minutes")
+    if raw_minutes is not None and not isinstance(raw_minutes, Mapping):
+        return None
+    if isinstance(raw_minutes, Mapping) and raw_minutes.get("memo_id"):
+        return None
+    if require_full_checkpoint or "rounds" in raw:
+        rounds = raw.get("rounds")
+        if not (
+            isinstance(rounds, list)
+            and len(rounds) == 2
+            and all(
+                isinstance(r, Mapping)
+                and type(r.get("round")) is int
+                and r.get("round") == n
+                and isinstance(r.get("positions"), list)
+                and len(r["positions"]) > 0
+                for n, r in enumerate(rounds, 1)
+            )
+        ):
+            return None
+    wait = raw.get("wait_state")
+    if not isinstance(wait, Mapping) or _is_private_memory_item(wait):
+        return None
+    eff_tenant = str(tenant_id or raw.get("tenant_id") or "").strip()
+    if wait.get("tenant_id") is not None:
+        wait_tenant = str(wait.get("tenant_id") or "").strip()
+        if not wait_tenant or not eff_tenant or wait_tenant != eff_tenant:
+            return None
+    if wait.get("resumed_at"):
+        return None
+    if require_full_checkpoint:
+        if (
+            wait.get("meeting_id") != meeting_id
+            or wait.get("status") != "waiting"
+            or wait.get("resumed_once") is not False
+            or wait.get("completed_rounds") != [1, 2]
+        ):
+            return None
+    else:
+        if "meeting_id" in wait and wait.get("meeting_id") != meeting_id:
+            return None
+        if "status" in wait and wait.get("status") != "waiting":
+            return None
+        if "resumed_once" in wait and wait.get("resumed_once") is not False:
+            return None
+        if "completed_rounds" in wait and wait.get("completed_rounds") != [1, 2]:
+            return None
+    raw_tid = wait.get("ticket_id")
+    if not isinstance(raw_tid, str):
+        return None
+    tid = raw_tid.strip()
+    if (
+        not tid
+        or len(tid) > WAIT_STATE_TICKET_ID_MAX_CHARS
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in tid)
+    ):
+        return None
+    raw_assignee = wait.get("assignee")
+    if not isinstance(raw_assignee, str):
+        return None
+    assignee = raw_assignee.strip()
+    if (
+        not assignee
+        or len(assignee) > WAIT_STATE_ASSIGNEE_MAX_CHARS
+        or any(ord(ch) < 0x20 for ch in assignee)
+    ):
+        return None
+    raw_question = wait.get("question")
+    if not isinstance(raw_question, str):
+        return None
+    q_clean = raw_question.strip()
+    if not q_clean:
+        return None
+    question = q_clean[:WAIT_STATE_QUESTION_MAX_CHARS].rstrip()
+    if not question:
+        return None
+    deadline_at = _parse_wait_deadline_iso(wait.get("deadline_at"))
+    if deadline_at is None:
+        return None
+    return {
+        "ticket_id": tid,
+        "assignee": assignee,
+        "question": question,
+        "deadline_at": deadline_at,
+    }
+
+
 def _resolve_meeting_review_cause(raw: Mapping[str, Any]) -> Optional[str]:
     """Return the stored specific synthesis review cause when present, or 'unknown' on legacy REVIEW rows."""
     synth = raw.get("synthesis") if isinstance(raw.get("synthesis"), Mapping) else {}
@@ -928,6 +1091,7 @@ def shape_meeting_list_item(
     *,
     is_operator: bool,
     caller_user_id: Optional[str],
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
     meeting_trader_id = _extract_trader_id(raw)
@@ -951,6 +1115,15 @@ def shape_meeting_list_item(
     ]
     shaped = _strip_private_fields(dict(raw)) or {}
     shaped.pop("conclusion_counts", None)
+    shaped.pop("wait_state", None)
+    shaped.pop("in_round_actions", None)
+    wait_state = _project_safe_wait_state(
+        raw,
+        is_operator=is_operator,
+        caller_user_id=caller_user_id,
+        tenant_id=tenant_id,
+        require_full_checkpoint=False,
+    )
     if not _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
@@ -992,6 +1165,8 @@ def shape_meeting_list_item(
         **_execution_fields(raw),
         "href": f"/management/meetings/{quote(meeting_id, safe='')}" if meeting_id else None,
     })
+    if wait_state is not None:
+        shaped["wait_state"] = wait_state
     return shaped
 
 
@@ -1002,6 +1177,7 @@ def shape_meeting_list(
     caller_user_id: Optional[str],
     snapshot_at: str,
     limit: int = 50,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     owner_summary = owner_payload.get("summary") if isinstance(owner_payload.get("summary"), Mapping) else {}
     try:
@@ -1011,7 +1187,12 @@ def shape_meeting_list(
     raw_items = owner_payload.get("items") if isinstance(owner_payload.get("items"), list) else []
     next_cursor = owner_payload.get("next_cursor")
     items = [
-        shape_meeting_list_item(item, is_operator=is_operator, caller_user_id=caller_user_id)
+        shape_meeting_list_item(
+            item,
+            is_operator=is_operator,
+            caller_user_id=caller_user_id,
+            tenant_id=tenant_id,
+        )
         for item in raw_items
         if isinstance(item, Mapping)
     ]
@@ -1396,6 +1577,7 @@ def shape_meeting_detail(
     review_cause = _resolve_meeting_review_cause(raw)
     operator_review = _normalize_operator_review(raw.get("operator_review"), default_cause=review_cause)
     synthesis: Dict[str, Any] = _strip_private_fields(dict(raw_synthesis)) or {}
+    synthesis.pop("in_round_actions", None)
     synthesis.update({
         "proposals": shaped_proposals,
         "tally": raw_synthesis.get("tally"),
@@ -1448,7 +1630,22 @@ def shape_meeting_detail(
     action_fields.setdefault("actions", [])
     action_fields.setdefault("prior_actions", [])
     action_fields.setdefault("participant_capabilities", [])
-    has_actions = bool(action_fields["actions"] or action_fields["prior_actions"])
+    # Only Consultation's enriched detail proves an issued round-two ticket.
+    # Older owners also return raw executor checkpoints, including active waits.
+    receipts = raw.get("in_round_actions")
+    wait = raw.get("wait_state")
+    if (raw.get("status") == "closed" and raw.get("tenant_id")
+            and (not tenant_id or tenant_id == raw["tenant_id"])
+            and isinstance(wait, Mapping) and not _is_private_memory_item(wait)
+            and wait.get("status") in ("resumed", "timed_out") and wait.get("resumed_once") is True
+            and wait.get("meeting_id") == meeting_id and wait.get("tenant_id", raw["tenant_id"]) == raw["tenant_id"]
+            and isinstance(receipts, list) and len(receipts) == 1 and isinstance(receipts[0], Mapping)):
+        row = receipts[0]
+        tid = row.get("ticket_id")
+        if (isinstance(tid, str) and tid and tid == row.get("action_id") == wait.get("ticket_id")
+                and isinstance(row.get("live_owner_status"), Mapping)):
+            action_fields["in_round_actions"] = visible_action_data(receipts)
+    has_actions = any(action_fields.get(key) for key in ("actions", "prior_actions", "in_round_actions"))
     action_fields.setdefault("action_read", {
         "status": "unavailable" if has_actions else "not_recorded", "source": "consultation",
         "reason": "live_action_owner_status_not_recorded" if has_actions else "meeting_actions_not_recorded",
@@ -1562,16 +1759,14 @@ def shape_meeting_detail(
             if isinstance(visible_ref, dict) and shape_failed_chair_review_ref(visible_ref) is not None:
                 act["last_failed_chair_review"] = visible_ref
 
-    if isinstance(action_fields["actions"], list):
-        for act in action_fields["actions"]:
+    for key in ("actions", "in_round_actions", "prior_actions"):
+        if not isinstance(action_fields.get(key), list):
+            continue
+        for act in action_fields[key]:
             if isinstance(act, dict):
-                _reconcile_action_failed_review(act, is_issuing=True)
-        if "actions" in synthesis:
-            synthesis["actions"] = action_fields["actions"]
-    if isinstance(action_fields["prior_actions"], list):
-        for pa in action_fields["prior_actions"]:
-            if isinstance(pa, dict):
-                _reconcile_action_failed_review(pa, is_issuing=False)
+                _reconcile_action_failed_review(act, is_issuing=key != "prior_actions")
+    if "actions" in synthesis and isinstance(action_fields["actions"], list):
+        synthesis["actions"] = action_fields["actions"]
 
     # 6. Writebacks: never expose private memory text, only ids/status
     raw_writebacks = raw.get("writebacks") if isinstance(raw.get("writebacks"), list) else []
@@ -1653,6 +1848,15 @@ def shape_meeting_detail(
         "created_at": raw.get("created_at"),
         "closed_at": raw.get("closed_at"),
     }
+    wait_state = _project_safe_wait_state(
+        raw,
+        is_operator=is_operator,
+        caller_user_id=caller_user_id,
+        tenant_id=tenant_id,
+        require_full_checkpoint=True,
+    )
+    if wait_state is not None:
+        detail["wait_state"] = wait_state
     if agora_records is not None:
         detail["agora_records"] = agora_records
     if _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
@@ -2714,16 +2918,32 @@ def _inbox_owner_budget():
     # Both owners inherit this one absolute deadline. Parallel reads can use
     # the former two 40% phases together, leaving 20% for inbox projection.
     from services.control_plane.bff.governance.service import human_inbox_surface_timeout_seconds
-    allowance = human_inbox_surface_timeout_seconds() * 0.8
-    deadline = time.monotonic() + allowance
+    cap = human_inbox_surface_timeout_seconds()
+    started = time.monotonic()
+    deadline = started + cap * 0.8
+    # Split the remaining allowance between projection and snapshot/assembly.
+    projection_deadline = started + cap * 0.9
     parent_deadline = management_read_deadline.get()
     if parent_deadline is not None:
         deadline = min(deadline, parent_deadline)
+        projection_deadline = min(projection_deadline, parent_deadline)
     token = management_read_deadline.set(deadline)
     try:
-        yield
+        yield projection_deadline
     finally:
         management_read_deadline.reset(token)
+
+
+def _submit_inbox_work(executor, slots, work):
+    if not slots.acquire(blocking=False):
+        return None
+    try:
+        future = submit_owner_read(executor, work)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _: slots.release())
+    return future
 
 
 def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -2747,15 +2967,12 @@ def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, 
         if remaining_management_read_budget() <= 0:
             reads[name] = {"status": "unavailable", "reason": f"read_timeout:{name}"}
             continue
-        if not _INBOX_CONSULTATION_SLOTS.acquire(blocking=False):
+        future = _submit_inbox_work(
+            _INBOX_CONSULTATION_EXECUTOR, _INBOX_CONSULTATION_SLOTS, lambda name=name: read(name),
+        )
+        if future is None:
             reads[name] = {"status": "unavailable", "reason": f"owner_read_capacity_exhausted:{name}"}
             continue
-        try:
-            future = submit_owner_read(_INBOX_CONSULTATION_EXECUTOR, lambda name=name: read(name))
-        except BaseException:
-            _INBOX_CONSULTATION_SLOTS.release()
-            raise
-        future.add_done_callback(lambda _future, slots=_INBOX_CONSULTATION_SLOTS: slots.release())
         futures[name] = future
     if futures:
         done, _ = wait(futures.values(), timeout=remaining_management_read_budget())
@@ -2806,6 +3023,26 @@ def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, 
     }
 
 
+def _submit_inbox_consultation_projection(results, snapshot_at, deadline):
+    """Bound projection (including persona resolution) independently of Research."""
+    def project():
+        rows = project_human_inbox_meeting_items(
+            snapshot_at=snapshot_at,
+            meetings=(results.get("list_meetings") or {}).get("items") or [],
+            proposals=(results.get("list_proposals") or {}).get("items") or [],
+            catalogue=results.get("get_catalogue") or {},
+        )
+        if remaining_management_read_budget() <= 0:
+            raise TimeoutError("Consultation projection deadline exceeded")
+        return rows
+
+    token = management_read_deadline.set(deadline)
+    try:
+        return _submit_inbox_work(_INBOX_CONSULTATION_EXECUTOR, _INBOX_CONSULTATION_SLOTS, project)
+    finally:
+        management_read_deadline.reset(token)
+
+
 def read_human_inbox_meeting_items(
     snapshot_at: str,
     *,
@@ -2833,64 +3070,88 @@ def read_human_inbox_meeting_items(
     research_configured = bool(resolve_orchestrator_base_url())
     surfaces: Dict[str, Any] = {}
     items: List[Dict[str, Any]] = []
-    # A partial owner failure must not hide work from a different owner.
-    with _inbox_owner_budget():
-        def read_research() -> Dict[str, Any]:
+    projected = {}
+    research_read = threading.Event()
+    with _inbox_owner_budget() as projection_deadline:
+        def read_research():
             page = ResearchServiceClient().list_research_ticket_page(human_actionable=True, page_size=100)
             if remaining_management_read_budget() <= 0:
                 raise TimeoutError("Research owner read deadline exceeded")
-            return page
+            # Keep the admitted slot through projection. A ready page must not
+            # have to compete for capacity again after the other owner returns.
+            research_read.set()
+            rows = _human_input_ticket_items(
+                page, tenant_id=eff_tenant, snapshot_at=snapshot_at, identity=identity,
+            )
+            if time.monotonic() >= projection_deadline:
+                raise TimeoutError("Research projection deadline exceeded")
+            return rows, page["page_info"]
 
         research_future = None
         if not research_configured:
             surfaces["research"] = {"status": "unavailable", "reason": "research_owner_unconfigured"}
         elif remaining_management_read_budget() <= 0:
             surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
-        elif not _INBOX_RESEARCH_SLOTS.acquire(blocking=False):
-            surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
         else:
-            try:
-                research_future = submit_owner_read(_INBOX_RESEARCH_EXECUTOR, read_research)
-            except BaseException:
-                _INBOX_RESEARCH_SLOTS.release()
-                raise
-            research_future.add_done_callback(lambda _future, slots=_INBOX_RESEARCH_SLOTS: slots.release())
+            research_future = _submit_inbox_work(_INBOX_RESEARCH_EXECUTOR, _INBOX_RESEARCH_SLOTS, read_research)
+            if research_future is None:
+                surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
 
         results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
-        consultation_items = project_human_inbox_meeting_items(
-            snapshot_at=snapshot_at,
-            meetings=(results.get("list_meetings") or {}).get("items") or [],
-            proposals=(results.get("list_proposals") or {}).get("items") or [],
-            catalogue=results.get("get_catalogue") or {},
-        )
-        consultation_items, surfaces["consultation"] = _inbox_owner_last_good(
-            "consultation", eff_tenant, identity, consultation_items, surfaces["consultation"],
-        )
-        items.extend(consultation_items)
-        research_items = []
+        consultation_future = None
+        if results:
+            consultation_future = _submit_inbox_consultation_projection(results, snapshot_at, projection_deadline)
+            if consultation_future is None:
+                surfaces["consultation"].update(
+                    status="unavailable", reason="owner_read_capacity_exhausted:project_human_inbox_meeting_items",
+                )
+
         if research_future is not None:
             try:
                 done, _ = wait((research_future,), timeout=remaining_management_read_budget())
-                if research_future not in done:
-                    research_future.cancel()
+                if not done and not research_read.is_set():
                     raise TimeoutError("Research owner read deadline exceeded")
-                page = research_future.result()
-                research_items = _human_input_ticket_items(
-                    page, tenant_id=eff_tenant, snapshot_at=snapshot_at, identity=identity)
+                projected["research"], page_info = research_future.result(
+                    timeout=max(0.0, projection_deadline - time.monotonic()),
+                )
                 surfaces["research"] = {
-                    "status": "degraded" if page["page_info"].get("next_page_token") else "ok",
-                    "reason": "owner_page_has_more" if page["page_info"].get("next_page_token") else None,
-                    "page_info": page["page_info"],
+                    "status": "degraded" if page_info.get("next_page_token") else "ok",
+                    "reason": "owner_page_has_more" if page_info.get("next_page_token") else None,
+                    "page_info": page_info,
                     "href": "/api/v1/research/tickets?meeting_linked=true&human_actionable=true&page_size=100"}
             except ResearchCommandError as exc:
                 surfaces["research"] = {"status": "denied" if exc.status_code in (401, 403) else "unavailable",
                                         "reason": str(exc), "status_code": exc.status_code}
             except TimeoutError:
-                surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
-        research_items, surfaces["research"] = _inbox_owner_last_good(
-            "research", eff_tenant, identity, research_items, surfaces["research"],
+                research_future.cancel()
+                phase = "human_input_ticket_items" if research_read.is_set() else "list_research_ticket_page"
+                surfaces["research"] = {"status": "unavailable", "reason": f"read_timeout:{phase}"}
+            except Exception:
+                phase = "projection_error:human_input_ticket_items" if research_read.is_set() else "read_error:list_research_ticket_page"
+                surfaces["research"] = {"status": "unavailable", "reason": phase}
+
+        if consultation_future is not None:
+            try:
+                projected["consultation"] = consultation_future.result(
+                    timeout=max(0.0, projection_deadline - time.monotonic()),
+                )
+            except TimeoutError:
+                consultation_future.cancel()
+                surfaces["consultation"].update(
+                    status="unavailable", reason="read_timeout:project_human_inbox_meeting_items",
+                )
+            except Exception:
+                surfaces["consultation"].update(
+                    status="unavailable", reason="projection_error:project_human_inbox_meeting_items",
+                )
+
+    # Workers never publish snapshots. A late projection cannot overwrite a
+    # newer success, repopulate a denied scope or mutate the returned rows.
+    for owner in ("consultation", "research"):
+        rows, surfaces[owner] = _inbox_owner_last_good(
+            owner, eff_tenant, identity, projected.get(owner, []), surfaces[owner],
         )
-        items.extend(research_items)
+        items.extend(rows)
     return items, _inbox_meetings_surface(snapshot_at, surfaces)
 
 

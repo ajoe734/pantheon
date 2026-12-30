@@ -1,0 +1,99 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-3", "mother_task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225", "owner": "Claude",
+  "reviewer": "Antigravity2", "production_code_changed": true, "manifest_sync_required": false, "hosted_behavior_claimed": false,
+  "data_statement": "All data is synthetic, measured on a shared development host against a throwaway local PostgreSQL 16 container. These are not hosted or deployment-image results.",
+  "change": {
+    "pg_path": "warm-up and readback scan the rank columns in keyset pages, keep only the current winner per connector and read the winners in full by record_id. Cache key is a revision aggregate (row count, sum of append_id, sum of xmin), so inserts, updates and deletes by any writer are seen. Query failures raise.",
+    "removed": [
+      "_sync_and_list_source_records and its append_id/count cursor state (full payload load and silent fallback to it)",
+      "the lazy add_source_record mirror into repo._source_records / _source_records_by_tenant"
+    ],
+    "jsonl_path": "unchanged behaviour"
+  },
+  "full_load_readers": {
+    "replaced": [
+      "runtime latest-record selection (warm_latest_record, registry, controller readback): paged rank scan plus by-key reads",
+      "runtime._controller_readback_payload source_record_count: count from the validated scan (PostgreSQL), list_source_records otherwise"
+    ],
+    "not_changed_query_the_owner_on_demand_and_retain_nothing": [
+      "runtime.collector_market_record_from_partition: list_source_records(tenant_id), a transient tenant-wide load",
+      "routers/management.py research seed listing: list_source_records(tenant_id)",
+      "routers/ingest_operations.py GET source-records without connector_id: returns the tenant's records by contract",
+      "pg_store.read_source_records_page non-PostgreSQL branch: JSONL / in-memory only", "services/search (main.py, index_pipeline.py): a different service and repository"
+    ],
+    "startup_facts": "runtime._evidence_repository_startup_facts reports len(repo._source_records) right after construction; 0 in lazy mode before and after",
+    "stale_reference_outside_artifacts": "test_cold_start_construction_stages.py: a comment names _sync_and_list_source_records; its manual bench-evidence-open 'sync' mode runs its own copy of the old SQL load"
+  },
+  "rewritten_assertions": [
+    {
+      "file": "test_source_registry_read_cost.py",
+      "why": "The harness answered the replaced MAX/COUNT, delta and full-load SQL. It now answers revision, keyset page and by-key reads and fails on anything else. 'First read 0 scans' became 'one rank scan, two winners read by key' (nothing is preloaded to reuse). 'One delta query after an external append' became 'exactly one rescan'. Steady reads still assert no rescan, no payload read and no receipt re-sort; field parity and freshness assertions are unchanged."
+    },
+    {
+      "file": "test_cold_start_warmup_scaling.py",
+      "why": "'every stored source_id is returned by the full load' became source_record_count equals the stored rows; the fake psycopg serves the new statements. The PostgreSQL measurement now uses a real server because the fake decodes every row for every statement."
+    },
+    {"file": "test_controller_worker.py", "why": "'no full SELECT on first readback' became 'one scan at warm-up, none for the unchanged table'."},
+    {"file": "test_source_observed_from_runs.py", "why": "guards and spies moved from the removed method to the scan and latest-record methods."}
+  ],
+  "tradeoff": "The old code applied appended rows incrementally; now the first read after any source_record write rescans the rank columns. At 32000 synthetic rows that read took about 1.23 s against 0.015 s before. Reads of an unchanged table cost one revision aggregate (about 0.018 s at 32000 rows), which still grows with row count, as the old count query did.",
+  "measurement": {
+    "command": "SOURCE_INGEST_TEST_POSTGRES_DSN=<throwaway> python -c 'from services.source_ingestion.tests import test_cold_start_warmup_scaling as t; t.measure([2000, 8000, 32000], [], repeats=3)'",
+    "before": "origin/dev runtime.py and pg_store.py with this branch's measurement file", "after": "this branch",
+    "fields": "seconds: warm_latest_record stage, median of 3; traced_retained/peak: Python allocations in the stage (excludes libpq buffers, which rss_delta partly shows)",
+    "results_before": [
+      {
+        "backend": "jsonl", "source_records": 2000, "seconds_median": 0.0035, "seconds_samples": [0.0035, 0.0036, 0.0035], "rss_delta_mb_median": 0.0, "traced_retained_mb": 0.09,
+        "traced_peak_mb": 0.09
+      },
+      {
+        "backend": "postgres", "source_records": 2000, "seconds_median": 0.081, "seconds_samples": [0.102, 0.081, 0.0807], "rss_delta_mb_median": 6.1, "traced_retained_mb": 4.14,
+        "traced_peak_mb": 6.03, "steady_read_seconds_median": 0.0032, "read_after_write_seconds_median": 0.0031
+      },
+      {
+        "backend": "jsonl", "source_records": 8000, "seconds_median": 0.014, "seconds_samples": [0.0149, 0.0136, 0.014], "rss_delta_mb_median": 0.1, "traced_retained_mb": 0.37,
+        "traced_peak_mb": 0.38
+      },
+      {
+        "backend": "postgres", "source_records": 8000, "seconds_median": 0.3621, "seconds_samples": [0.3621, 0.3806, 0.3557], "rss_delta_mb_median": 25.1,
+        "traced_retained_mb": 16.22, "traced_peak_mb": 24.13, "steady_read_seconds_median": 0.0054, "read_after_write_seconds_median": 0.0055
+      },
+      {
+        "backend": "jsonl", "source_records": 32000, "seconds_median": 0.0563, "seconds_samples": [0.0563, 0.0551, 0.0663], "rss_delta_mb_median": 0.8, "traced_retained_mb": 1.47,
+        "traced_peak_mb": 1.51
+      },
+      {
+        "backend": "postgres", "source_records": 32000, "seconds_median": 1.7506, "seconds_samples": [1.5561, 1.7506, 1.758], "rss_delta_mb_median": 103.2,
+        "traced_retained_mb": 64.73, "traced_peak_mb": 96.79, "steady_read_seconds_median": 0.0158, "read_after_write_seconds_median": 0.0154
+      }
+    ],
+    "results_after": [
+      {
+        "backend": "jsonl", "source_records": 2000, "seconds_median": 0.004, "seconds_samples": [0.0075, 0.004, 0.0039], "rss_delta_mb_median": 0.0, "traced_retained_mb": 0.09,
+        "traced_peak_mb": 0.09
+      },
+      {
+        "backend": "postgres", "source_records": 2000, "seconds_median": 0.1033, "seconds_samples": [0.1211, 0.1025, 0.1033], "rss_delta_mb_median": 2.7, "traced_retained_mb": 0.19,
+        "traced_peak_mb": 3.08, "steady_read_seconds_median": 0.0029, "read_after_write_seconds_median": 0.0906
+      },
+      {
+        "backend": "jsonl", "source_records": 8000, "seconds_median": 0.0134, "seconds_samples": [0.0132, 0.0141, 0.0134], "rss_delta_mb_median": 0.1, "traced_retained_mb": 0.37,
+        "traced_peak_mb": 0.38
+      },
+      {
+        "backend": "postgres", "source_records": 8000, "seconds_median": 0.3367, "seconds_samples": [0.3151, 0.3613, 0.3367], "rss_delta_mb_median": 2.9, "traced_retained_mb": 0.19,
+        "traced_peak_mb": 3.09, "steady_read_seconds_median": 0.0063, "read_after_write_seconds_median": 0.3779
+      },
+      {
+        "backend": "jsonl", "source_records": 32000, "seconds_median": 0.0544, "seconds_samples": [0.0544, 0.054, 0.0781], "rss_delta_mb_median": 0.8, "traced_retained_mb": 1.47,
+        "traced_peak_mb": 1.51
+      },
+      {
+        "backend": "postgres", "source_records": 32000, "seconds_median": 1.3177, "seconds_samples": [1.4343, 1.2861, 1.3177], "rss_delta_mb_median": 3.0,
+        "traced_retained_mb": 0.19, "traced_peak_mb": 3.09, "steady_read_seconds_median": 0.0184, "read_after_write_seconds_median": 1.2333
+      }
+    ]
+  },
+  "not_measured": ["hosted startup seconds and RSS (mother task)", "real record sizes; synthetic rows are small", "concurrent writers during a scan under load"],
+  "return_to": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225: hosted startup seconds and RSS acceptance; check the post-write rescan cost against the hosted source_record count and write rate."
+}

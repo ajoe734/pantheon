@@ -1,0 +1,243 @@
+{
+ "data": {
+  "journey_id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6",
+  "tenant_id": "tenant-dev",
+  "environment": "paper",
+  "status": "expired",
+  "current_stage": "trade_decision",
+  "severity": "info",
+  "persona_id": "persona-6507750312870d03a241",
+  "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466",
+  "strategy_version": null,
+  "artifact_id": "artifact-persona-pool-039ad01f8bcd2b4aa466-v12",
+  "candidate_id": null,
+  "decision_id": "dec-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-353e6df969375dc37b2bf293",
+  "capital_pool_id": "pool-persona-paper-039ad01f8bcd2b4aa466",
+  "runtime_id": "rt-3252fa75",
+  "symbol": "2317.TWSE",
+  "side": "buy",
+  "quantity": 71,
+  "price": null,
+  "order_id": null,
+  "client_order_id": null,
+  "broker_order_id": null,
+  "filled_quantity": null,
+  "quantity_adjustment": null,
+  "persona_name": "澄川｜2317 台股 Paper 學習 R2",
+  "persona_is_probe": false,
+  "outcome": {
+   "kind": "expired",
+   "reason_code": "target_session_not_reconciled_by_expiry",
+   "reason_detail": {
+    "expired_at": "2026-12-14T10:03:25Z",
+    "expires_at": "2026-12-16T08:55:00+08:00",
+    "retired_at": "2026-12-14T10:03:25Z",
+    "target_day": "2026-12-15",
+    "decision_day": "2026-12-14",
+    "retired_binding_id": "rb-8d0d3156c98a40f58a3ebacdd4cd73ca",
+    "replacement_binding_id": "rb-37140a3325844712be5f795d764d6c69",
+    "decision_action": "buy"
+   }
+  },
+  "next_step": {
+   "action_needed": "review_market_data_refresh",
+   "href": "/data-sources"
+  },
+  "created_at": "2026-12-14T06:49:53.000000Z",
+  "updated_at": "2026-12-14T10:03:25.000000Z",
+  "terminal_at": "2026-12-14T10:03:25.000000Z",
+  "stage_elapsed_seconds": 928603,
+  "total_elapsed_seconds": 940215,
+  "flags": {
+   "waiting_human": false,
+   "blocked": false,
+   "rejected": false,
+   "mismatch": false,
+   "orphan": false,
+   "stalled": false
+  },
+  "completeness": {
+   "missing_stages": [
+    "research_rationale",
+    "strategy_candidate",
+    "candidate_evaluation",
+    "promotion_decision",
+    "capital_binding",
+    "deployment_runtime"
+   ],
+   "complete": false
+  },
+  "read_state": "formal",
+  "revision": 2812073,
+  "identifiers": {
+   "plan_id": [
+    "plan-persona-pool-039ad01f8bcd2b4aa466-v12"
+   ],
+   "signal_id": [
+    "sig-353e6df969375dc37b2bf29317b37378"
+   ],
+   "binding_id": [
+    "rb-8d0d3156c98a40f58a3ebacdd4cd73ca"
+   ],
+   "persona_id": [
+    "persona-6507750312870d03a241"
+   ],
+   "runtime_id": [
+    "rt-3252fa75"
+   ],
+   "artifact_id": [
+    "artifact-persona-pool-039ad01f8bcd2b4aa466-v12"
+   ],
+   "decision_id": [
+    "dec-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-353e6df969375dc37b2bf293"
+   ],
+   "strategy_id": [
+    "strategy-persona-039ad01f8bcd2b4aa466"
+   ],
+   "capital_pool_id": [
+    "pool-persona-paper-039ad01f8bcd2b4aa466"
+   ],
+   "artifact_version": [
+    "1.12.0"
+   ],
+   "persona_capital_binding_id": [
+    "pcb-persona-paper-039ad01f8bcd2b4aa466"
+   ]
+  },
+  "stages": {
+   "trade_decision": {
+    "status": "expired",
+    "updated_at": "2026-12-14T10:03:25.000000Z",
+    "revision": 2
+   }
+  },
+  "stage_events": {
+   "trade_decision": {
+    "side": "buy",
+    "stage": "trade_decision",
+    "run_id": "run-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-353e6df969375dc37b2bf293",
+    "source": "canonical_telemetry_live",
+    "symbol": "2317.TWSE",
+    "plan_id": "plan-persona-pool-039ad01f8bcd2b4aa466-v12",
+    "event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8",
+    "quantity": 71,
+    "sequence": 201,
+    "trace_id": "f16478e6-aa28-593f-aa88-08b23f8195e6",
+    "signal_id": "sig-353e6df969375dc37b2bf29317b37378",
+    "tenant_id": "tenant-dev",
+    "binding_id": "rb-8d0d3156c98a40f58a3ebacdd4cd73ca",
+    "event_type": "trade_decision",
+    "expires_at": "2026-12-16T08:55:00+08:00",
+    "journey_id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6",
+    "persona_id": "persona-6507750312870d03a241",
+    "runtime_id": "rt-3252fa75",
+    "target_day": "2026-12-15",
+    "artifact_id": "artifact-persona-pool-039ad01f8bcd2b4aa466-v12",
+    "decision_id": "dec-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-353e6df969375dc37b2bf293",
+    "environment": "paper",
+    "loop_run_id": "lr-run-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-353e6df969375dc37b2bf293",
+    "occurred_at": "2026-12-14T10:03:25.000000Z",
+    "recorded_at": "2026-12-14T10:04:26.314679Z",
+    "sequence_no": 201,
+    "source_mode": "live",
+    "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466",
+    "decision_day": "2026-12-14",
+    "stage_status": "expired",
+    "accepted_live": true,
+    "reason_detail": {
+     "expired_at": "2026-12-14T10:03:25Z",
+     "expires_at": "2026-12-16T08:55:00+08:00",
+     "retired_at": "2026-12-14T10:03:25Z",
+     "target_day": "2026-12-15",
+     "decision_day": "2026-12-14",
+     "retired_binding_id": "rb-8d0d3156c98a40f58a3ebacdd4cd73ca",
+     "replacement_binding_id": "rb-37140a3325844712be5f795d764d6c69"
+    },
+    "source_offset": 14523181,
+    "capital_pool_id": "pool-persona-paper-039ad01f8bcd2b4aa466",
+    "decision_status": "expired_no_price",
+    "artifact_version": "1.12.0",
+    "causal_parent_id": "3b26a953-1656-599e-8b89-682938b29b73",
+    "canonical_event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8",
+    "source_sequence_no": 2,
+    "correlation_envelope": {
+     "event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8",
+     "producer": "execution.paper_runtime",
+     "trace_id": "f16478e6-aa28-593f-aa88-08b23f8195e6",
+     "tenant_id": "tenant-dev",
+     "event_time": "2026-12-14T10:03:25Z",
+     "journey_id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6",
+     "environment": "paper",
+     "received_at": "2026-12-14T10:03:25Z",
+     "correlation_id": "f16478e6-aa28-593f-aa88-08b23f8195e6",
+     "schema_version": "trade-journey-envelope/1",
+     "producer_revision": 1,
+     "causation_event_id": "3b26a953-1656-599e-8b89-682938b29b73"
+    },
+    "execution_target_bar_start": "2026-12-15T09:00:00+08:00",
+    "persona_capital_binding_id": "pcb-persona-paper-039ad01f8bcd2b4aa466",
+    "status": "expired",
+    "event_sequence": 2,
+    "evidence_refs": [],
+    "source_event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8"
+   }
+  },
+  "graph_edges": [],
+  "diagnostics": [
+   {
+    "code": "clock_drift",
+    "event_ids": [
+     "44b64766-956e-58b1-9644-e3ecd97cbdf8:trade_decision"
+    ],
+    "max_abs_seconds": 61.290428,
+    "threshold_seconds": 5
+   },
+   {
+    "code": "upstream_lineage_unlinked",
+    "stages": [
+     "research_rationale",
+     "strategy_candidate",
+     "candidate_evaluation",
+     "promotion_decision",
+     "capital_binding",
+     "deployment_runtime"
+    ],
+    "attention": false
+   }
+  ],
+  "event_count": 1
+ },
+ "meta": {
+  "snapshot_at": "2026-12-25T04:00:08Z",
+  "read_state": "formal",
+  "freshness": {
+   "materializer_revision": 2812131,
+   "rebuild_status": "postgres_projection_reader",
+   "source_watermarks": {
+    "postgres": "14807706"
+   },
+   "projection_schema_version": "pantheon.trade-journey-projection.v1",
+   "generation": 2812131,
+   "projector_owned": true,
+   "projection_mode": "live",
+   "truth_level": "canonical_live",
+   "accepted_live": true,
+   "controller": {
+    "controller_id": "canonical-lifecycle-projector",
+    "checkpoint": 14807706,
+    "source_high_watermark": 14807706,
+    "backlog": 0,
+    "generation": 2812131,
+    "deployment_sha": "c2498aeae7031a1f0f845d72ab5639d0fe9d42fd",
+    "mode": "live",
+    "status": "ready",
+    "accepted_live": true,
+    "last_poll_at": "2026-12-25T03:59:58.930274Z",
+    "last_successful_publish_at": "2026-12-25T03:59:58.930274Z",
+    "last_live_success_at": "2026-12-25T03:59:58.930274Z",
+    "last_error": null,
+    "quarantine_count": 0
+   }
+  }
+ }
+}

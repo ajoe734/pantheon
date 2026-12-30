@@ -1,0 +1,59 @@
+{
+  "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-4",
+  "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "scope": "manual collector-host entry for the DEV-2 volume-component reports; no fetch-policy, spider, connector, schedule, install, deploy or hosted write",
+  "delivered": {
+    "runner": "CollectorRunner.run_volume_components: same enabled and auto-pause checks as run_source, the existing price-history spider's collect_volume_components with symbols_filter, one BundleWriter bundle with run_id prefix volume-components- or none",
+    "cli": "python -m collector_stack.cli run --source collector-tw-twse-price-history --volume-components --symbols 2330,0050 --start-date D --end-date D"
+  },
+  "behaviour": [
+    "no symbol list, no date or too many dates for max_requests_per_run: refused with no request",
+    "current fetch-policy.json: all four paths refused, no bundle, non-zero exit",
+    "a bad report, an access block or no row for any requested symbol: no bundle, non-zero exit",
+    "requested symbols without any row are listed in missing_symbols",
+    "bundles/index.json gets the components bundle; status.json and the price source run state are not written by the run"
+  ],
+  "known_effects_for_parent": [
+    "hosted health: while a consumed components bundle is the newest index entry, observed_from_collector_status reports collector_complete_time_mismatch and collector_complete_run_mismatch (degraded), because host status still names the price run. Seen in the offline runner-to-connector pull; by code reading it lasts until a newer price bundle. A fix belongs in the connector, which is outside this task",
+    "the connector pull needs a status.json on the host, which a price run writes; a host that has only run components has none",
+    "an access block in a components run is not recorded, so it does not count towards auto-pause and Retry-After is not kept",
+    "the collector accepts a symbol list of any length; Pantheon stores only its first 200 intraday symbols, but the raw bundle cache keeps the whole bundle",
+    "bundles/index.json is rewritten without a lock, as for every source; run outside the price-capture timers"
+  ],
+  "offline_measurement": {
+    "method": "test excerpt reports (real 2026-12-22 rows of 2330 and 0050, synthetic total rows) -> runner -> CollectorBundleAdapter.pull -> MarketDataStorageWriter in a temporary directory",
+    "rows_per_symbol_per_day": 4,
+    "two_symbols": {"rows": 8, "collector_bundle_bytes": 18012, "items_jsonl_bytes": 6842, "manifest_json_bytes": 4080, "pantheon_raw_bytes": 39220, "pantheon_normalized_bytes": 27630},
+    "one_symbol": {"2330": {"rows": 4, "collector_bundle_bytes": 9762, "pantheon_bytes": 34227}, "0050": {"rows": 4, "collector_bundle_bytes": 8987, "pantheon_bytes": 33444}}
+  },
+  "runtime_budget": {
+    "cadence": "manual only; no timer or schedule added. 4 requests per requested date, at least 5 s apart",
+    "size_per_fetch": "for the 200-symbol intraday cap, scaled from two symbols: at most 800 rows, about 1.8 MB on the collector host and 6.7 MB in Pantheon. Not a hard bound: a symbol with more block trades is larger. Report responses are the full market regardless of the list (331,738 bytes for 2026-12-22 as measured by DEV-2)",
+    "growth_per_day": "zero until run; once per trading day at 200 symbols about 1.8 MB collector and 6.7 MB Pantheon, about 1.6 GB per 244 trading days",
+    "cap": "rows: at most 4 per requested symbol and date; each report response is refused above 8 MiB. Pantheon: no byte cap and no retention for this dataset",
+    "cleanup": "collector host: existing prune for this archive source (pack after 30 days, delete packed bundles after 730 days; unpacked bundles stay). Pantheon normalized/, raw/ JSONL and raw bundle cache: there is still no removal mechanism"
+  },
+  "manifest_sync_required": true,
+  "proposed_manifest_entries": [
+    {"owner": "source-ingest", "kind": "append-only run files", "pattern": "normalized|raw/**/tw_price_daily_volume_components/date=*/*.jsonl", "bound_status": "unbounded", "bound_proof": "none: no retention or cap in code"},
+    {"owner": "source-ingest", "kind": "verified raw bundle cache", "pattern": "raw/collector-tw-twse-price-history/tw_price_daily/date=*/bundle-volume-components-*/", "bound_status": "unbounded", "bound_proof": "none"},
+    {"owner": "collector host", "kind": "bundles", "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/", "bound_status": "age-bounded once packed", "bound_proof": "deploy/collector/collector_stack/bundle.py prune_bundles, archive_retention_days=730"}
+  ],
+  "verification": {
+    "passed": [
+      "pytest -n 8 deploy/collector/tests: 625 passed, 9 skipped",
+      "pytest -n 4 services/source_ingestion/tests/test_intraday_volume_*.py: 54 passed, 5 skipped"
+    ],
+    "not_counted": "a first run without jsonschema installed had one failure in each batch (ModuleNotFoundError, also on unchanged HEAD); both batches were rerun after installing it",
+    "hosted": "not run"
+  },
+  "remaining_on_parent": [
+    "add the four paths to the fetch policy",
+    "register the storage-manifest entries and decide retention for the Pantheon copies",
+    "decide how hosted health treats a components bundle (see known_effects_for_parent)",
+    "operator-approved collector install; re-fetch from 2026-12-22 and do the hosted read-back"
+  ],
+  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225"
+}

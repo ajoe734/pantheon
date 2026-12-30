@@ -105,13 +105,396 @@ def _citations(refs: Any, known: set) -> dict:
 _DECISION_REASON_MAX = 4000
 
 
-def _decision_reason(d: Mapping[str, Any]) -> dict:
-    """The meeting_action record's own recorded reason, verbatim; nothing derived or truncated."""
-    if d.get("kind") != "meeting_action":
-        return {}
+def _bounded_reason(d: Mapping[str, Any]) -> dict:
     reason = d.get("reason")
-    ok = isinstance(reason, str) and reason.strip() and len(reason) <= _DECISION_REASON_MAX
+    ok = isinstance(reason, str) and bool(reason.strip()) and len(reason) <= _DECISION_REASON_MAX
     return {"reason": reason if ok else None}
+
+
+def _single_owner_persona(packet: Mapping[str, Any]) -> Optional[str]:
+    tenant_id = packet.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip() or tenant_id != tenant_id.strip():
+        return None
+    raw = packet.get("persona_ids")
+    if not isinstance(raw, (list, tuple)) or len(raw) != 1:
+        return None
+    persona_id = raw[0]
+    if not isinstance(persona_id, str) or not persona_id.strip() or persona_id != persona_id.strip():
+        return None
+    decide = packet.get("decide")
+    if decide is not None:
+        if not isinstance(decide, Mapping):
+            return None
+        for key in ("sponsor_persona_id", "persona_id"):
+            val = decide.get(key)
+            if val is not None and (not isinstance(val, str) or val != persona_id):
+                return None
+        d_tenant = decide.get("tenant_id")
+        if d_tenant is not None and (not isinstance(d_tenant, str) or d_tenant != tenant_id):
+            return None
+    cycle = packet.get("persona_cycle")
+    if isinstance(cycle, Mapping):
+        for scope_map in (cycle, cycle.get("observe_bundle")):
+            if scope_map is None:
+                continue
+            if not isinstance(scope_map, Mapping):
+                return None
+            s_persona = scope_map.get("persona_id")
+            if s_persona is not None and (not isinstance(s_persona, str) or s_persona != persona_id):
+                return None
+            s_tenant = scope_map.get("tenant_id")
+            if s_tenant is not None and (not isinstance(s_tenant, str) or s_tenant != tenant_id):
+                return None
+    return persona_id
+
+
+def _reason_item_private(item: Mapping[str, Any]) -> bool:
+    if _private(item):
+        return True
+    priv = item.get("private")
+    if priv is not None and priv is not False:
+        return True
+    vis = item.get("visibility")
+    return vis is not None and (not isinstance(vis, str) or vis.strip().lower() in _PRIVATE_SCOPES)
+
+
+def _human_personal_result_accepted(sf: Mapping[str, Any], item_owner: str) -> bool:
+    review = sf.get("review_decision")
+    if not isinstance(review, Mapping) or review.get("decision") != "accept":
+        return False
+    if any(not isinstance(review.get(k), str) or not review[k].strip()
+           for k in ("reviewed_by", "reason", "review_source")):
+        return False
+    return review["reviewed_by"].strip() != item_owner
+
+
+_CASE_FILE_GROUPS = frozenset({"facts", "similar_history", "lessons", "evidence"})
+_TICKET_STATES = frozenset({"open", "in_progress", "returned"})
+_RESULT_STATES = frozenset({"submitted", "accepted"})
+_ASSIGNEE_KINDS = frozenset({"persona", "human"})
+_PERSONA_SCOPE_KEYS = ("persona_id", "owner_persona_id", "sponsor_persona_id", "accountable_persona_id")
+
+
+def _nonblank_id(val: Any) -> Optional[str]:
+    return val if isinstance(val, str) and bool(val) and val.strip() == val else None
+
+
+def _item_subject_ref(raw_item: Mapping[str, Any], sf: Optional[Mapping[str, Any]]) -> tuple[bool, Optional[str]]:
+    in_sf = sf is not None and "subject_ref" in sf
+    in_raw = "subject_ref" in raw_item
+    if in_sf and in_raw and raw_item["subject_ref"] != sf["subject_ref"]:
+        return False, None
+    sref = sf["subject_ref"] if in_sf else (raw_item["subject_ref"] if in_raw else None)
+    if sref is not None and not isinstance(sref, str):
+        return False, None
+    return True, sref
+
+
+def _item_scope_ok(
+    raw_item: Mapping[str, Any],
+    sf: Any,
+    *,
+    tenant_id: str,
+    owner_persona_id: str,
+) -> bool:
+    if sf is not None and not isinstance(sf, Mapping):
+        return False
+    containers = (raw_item, sf) if sf is not None else (raw_item,)
+    for container in containers:
+        if _reason_item_private(container):
+            return False
+        tenant = container.get("tenant_id")
+        if tenant is not None and (not isinstance(tenant, str) or tenant != tenant_id):
+            return False
+        for key in _PERSONA_SCOPE_KEYS:
+            val = container.get(key)
+            if val is not None and (not isinstance(val, str) or val != owner_persona_id):
+                return False
+    return True
+
+
+def _action_fact_fields(
+    sf: Any,
+    sref: Optional[str],
+    *,
+    group_name: str,
+    source_owner: str,
+    source_id: str,
+    allowed_states: frozenset[str],
+    allowed_kinds: frozenset[str],
+) -> Optional[tuple[str, str, str, str, Optional[str]]]:
+    if group_name != "facts" or source_owner != "research-svc" or not isinstance(sf, Mapping):
+        return None
+    if sf.get("ticket_id") != source_id:
+        return None
+    state = sf.get("state")
+    item_owner = _nonblank_id(sf.get("owner"))
+    assignee_kind = sf.get("assignee_kind")
+    valid_sref = _nonblank_id(sref)
+    if (not isinstance(state, str) or state not in allowed_states
+            or item_owner is None
+            or not isinstance(assignee_kind, str) or assignee_kind not in allowed_kinds
+            or valid_sref is None):
+        return None
+    if "assignee" in sf and sf["assignee"] != item_owner:
+        return None
+    if "review_status" in sf and sf["review_status"] != state:
+        return None
+    if "accepted" in sf and sf["accepted"] is not (state == "accepted"):
+        return None
+    if "awaiting_chair_review" in sf and sf["awaiting_chair_review"] is not (state == "submitted"):
+        return None
+    mtype = sf.get("meeting_type")
+    if mtype is not None and not isinstance(mtype, str):
+        return None
+    return state, item_owner, assignee_kind, valid_sref, mtype
+
+
+def _ticket_attribution_ok(
+    sf: Any,
+    sref: Optional[str],
+    *,
+    group_name: str,
+    source_owner: str,
+    source_id: str,
+    owner_persona_id: str,
+) -> bool:
+    parsed = _action_fact_fields(
+        sf, sref,
+        group_name=group_name,
+        source_owner=source_owner,
+        source_id=source_id,
+        allowed_states=_TICKET_STATES,
+        allowed_kinds=frozenset({"persona"}),
+    )
+    if parsed is None:
+        return False
+    _, item_owner, _, valid_sref, mtype = parsed
+    if item_owner != owner_persona_id:
+        return False
+    if valid_sref.startswith("persona:") and valid_sref != f"persona:{owner_persona_id}":
+        return False
+    if valid_sref.startswith("pool:") and mtype not in {None, "MT-1"}:
+        return False
+    return True
+
+
+def _result_attribution_ok(
+    sf: Any,
+    sref: Optional[str],
+    *,
+    group_name: str,
+    source_owner: str,
+    source_id: str,
+    owner_persona_id: str,
+) -> bool:
+    parsed = _action_fact_fields(
+        sf, sref,
+        group_name=group_name,
+        source_owner=source_owner,
+        source_id=source_id,
+        allowed_states=_RESULT_STATES,
+        allowed_kinds=_ASSIGNEE_KINDS,
+    )
+    if parsed is None:
+        return False
+    state, item_owner, assignee_kind, valid_sref, mtype = parsed
+    if valid_sref == f"pool:{owner_persona_id}":
+        return mtype in {None, "MT-1"}
+    if valid_sref == f"persona:{owner_persona_id}":
+        if assignee_kind == "human":
+            return mtype == "MT-2" and state == "accepted" and _human_personal_result_accepted(sf, item_owner)
+        return mtype in {"MT-1", "MT-2", "MT-4"} and item_owner == owner_persona_id
+    return False
+
+
+def _bound_case_file_result_state(
+    raw_case: Any,
+    proj_case: Any,
+    *,
+    cid: str,
+    tenant_id: Any,
+    owner_persona_id: Optional[str],
+) -> Optional[tuple[str, frozenset[str], frozenset[str]]]:
+    """Verify one bound case file in one pass: (digest, visible_ok, verified_results)."""
+    if (not isinstance(tenant_id, str) or not tenant_id.strip() or owner_persona_id is None
+            or not isinstance(raw_case, Mapping) or not isinstance(proj_case, Mapping)):
+        return None
+    subject = raw_case.get("subject")
+    if (not isinstance(subject, Mapping)
+            or subject.get("tenant_id") != tenant_id
+            or subject.get("persona_id") != owner_persona_id
+            or proj_case.get("persona_id") != owner_persona_id):
+        return None
+    raw_digest = raw_case.get("digest")
+    if not isinstance(raw_digest, str) or not raw_digest.strip() or proj_case.get("digest") != raw_digest:
+        return None
+    from services.knowledge.case_file import _digest as _case_file_digest
+    expected = _case_file_digest({k: v for k, v in raw_case.items() if k not in {"case_file_id", "digest"}})
+    if raw_digest != expected or cid != f"casefile-{expected[:24]}":
+        return None
+    raw_groups = raw_case.get("groups")
+    proj_groups = proj_case.get("groups")
+    if not isinstance(raw_groups, Mapping) or not isinstance(proj_groups, Mapping):
+        return None
+
+    seen: set[str] = set()
+    disallowed: set[str] = set()
+    visible_ok: set[str] = set()
+    verified_results: set[str] = set()
+    for group_name, raw_group in raw_groups.items():
+        if not isinstance(raw_group, Mapping) or not isinstance(raw_group.get("items"), list):
+            continue
+        proj_group = proj_groups.get(group_name)
+        proj_by_id = (
+            {i["item_id"]: i for i in (proj_group.get("items") or [])
+             if isinstance(i, Mapping) and isinstance(i.get("item_id"), str)}
+            if isinstance(proj_group, Mapping) else {}
+        )
+        raw_status = raw_group.get("status")
+        group_ok = (
+            group_name in _CASE_FILE_GROUPS
+            and isinstance(raw_status, str)
+            and raw_status in {"ok", "partial"}
+        )
+        for raw_item in raw_group["items"]:
+            if not isinstance(raw_item, Mapping):
+                continue
+            item_id = raw_item.get("item_id")
+            if not isinstance(item_id, str) or not item_id:
+                continue
+            if item_id in seen:
+                disallowed.add(item_id)
+                continue
+            seen.add(item_id)
+            sf = raw_item.get("subject_fields")
+            kind = _nonblank_id(raw_item.get("kind"))
+            source_owner = _nonblank_id(raw_item.get("source_owner"))
+            source_id = _nonblank_id(raw_item.get("source_id"))
+            sref_ok, sref = _item_subject_ref(raw_item, sf if isinstance(sf, Mapping) else None)
+            if (not group_ok
+                    or raw_item.get("group") != group_name
+                    or kind is None or ":" in kind
+                    or source_owner is None
+                    or source_id is None
+                    or item_id != f"{group_name}:{kind}:{source_id}"
+                    or not _item_scope_ok(raw_item, sf, tenant_id=tenant_id, owner_persona_id=owner_persona_id)
+                    or not sref_ok):
+                disallowed.add(item_id)
+                continue
+            proj_item = proj_by_id.get(item_id)
+            if proj_item is None:
+                continue
+            excerpt = raw_item.get("excerpt")
+            proj_excerpt = proj_item.get("excerpt")
+            if (not isinstance(excerpt, str) or not excerpt.strip()
+                    or not isinstance(proj_excerpt, str) or not proj_excerpt.strip()):
+                disallowed.add(item_id)
+                continue
+            if kind == "meeting_action_result":
+                if _result_attribution_ok(
+                    sf, sref,
+                    group_name=group_name,
+                    source_owner=source_owner,
+                    source_id=source_id,
+                    owner_persona_id=owner_persona_id,
+                ):
+                    visible_ok.add(item_id)
+                    verified_results.add(item_id)
+                else:
+                    disallowed.add(item_id)
+            elif kind == "meeting_action_ticket":
+                if _ticket_attribution_ok(
+                    sf, sref,
+                    group_name=group_name,
+                    source_owner=source_owner,
+                    source_id=source_id,
+                    owner_persona_id=owner_persona_id,
+                ):
+                    visible_ok.add(item_id)
+                else:
+                    disallowed.add(item_id)
+            elif (sref is None or (bool(sref.strip()) and (
+                    sref in {f"persona:{owner_persona_id}", f"pool:{owner_persona_id}"}
+                    or not sref.startswith(("persona:", "pool:"))))):
+                visible_ok.add(item_id)
+            else:
+                disallowed.add(item_id)
+
+    if disallowed:
+        visible_ok -= disallowed
+        verified_results -= disallowed
+    return raw_digest, frozenset(visible_ok), frozenset(verified_results)
+
+
+def _no_action_cites_meeting_action_result(
+    d: Mapping[str, Any],
+    *,
+    cycle: Mapping[str, Any],
+    bound_cases: Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]],
+    tenant_id: Any,
+    owner_persona_id: Optional[str],
+) -> bool:
+    if (owner_persona_id is None
+            or d.get("kind") != "no_action"
+            or d.get("status") != "no_action"
+            or cycle.get("failure_reason")
+            or _reason_item_private(d)):
+        return False
+    d_tenant = d.get("tenant_id")
+    if d_tenant is not None and (not isinstance(d_tenant, str) or d_tenant != tenant_id):
+        return False
+    for key in ("persona_id", "sponsor_persona_id", "owner_persona_id", "accountable_persona_id", "owner"):
+        val = d.get(key)
+        if val is not None and (not isinstance(val, str) or val != owner_persona_id):
+            return False
+    if d.get("case_file_scope") != "cycle":
+        return False
+    cid = d.get("case_file_id")
+    state = bound_cases.get(cid) if isinstance(cid, str) and cid else None
+    if state is None:
+        return False
+    raw_digest, visible_ok, verified_results = state
+    d_digest = d.get("case_file_digest")
+    if not isinstance(d_digest, str) or d_digest != raw_digest:
+        return False
+    header = cycle.get("case_file")
+    if header is not None:
+        if (not isinstance(header, Mapping)
+                or header.get("case_file_id") != cid
+                or header.get("digest") != raw_digest
+                or (header.get("scope") is not None and header.get("scope") != "cycle")):
+            return False
+    refs = d.get("cited_case_file_item_ids")
+    if not isinstance(refs, list) or not refs:
+        return False
+    if not all(isinstance(r, str) and r in visible_ok for r in refs):
+        return False
+    return any(r in verified_results for r in refs)
+
+
+def _decision_reason(
+    d: Mapping[str, Any],
+    *,
+    cycle: Optional[Mapping[str, Any]] = None,
+    bound_cases: Optional[Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]]] = None,
+    tenant_id: Any = None,
+    owner_persona_id: Optional[str] = None,
+) -> dict:
+    """The decision record's own recorded reason, verbatim; nothing derived or truncated."""
+    kind = d.get("kind")
+    if kind == "meeting_action":
+        return _bounded_reason(d)
+    if (kind == "no_action" and cycle is not None and bound_cases is not None
+            and _no_action_cites_meeting_action_result(
+                d,
+                cycle=cycle,
+                bound_cases=bound_cases,
+                tenant_id=tenant_id,
+                owner_persona_id=owner_persona_id,
+            )):
+        return _bounded_reason(d)
+    return {}
 
 
 def project_packet(packet: Mapping[str, Any]) -> dict:
@@ -125,17 +508,45 @@ def project_packet(packet: Mapping[str, Any]) -> dict:
     tenant, personas = packet.get("tenant_id"), frozenset(packet.get("persona_ids") or [])
     views = {cid: project_case_file(c, tenant_id=tenant, private_persona_ids=personas) for cid, c in cases.items()}
     out = []
+    projected_by_id: dict[str, dict[str, Any]] = {}
     for cid, view in views.items():
         if view["status"] == "ok" and view["case_file"]["case_file_id"] == cid:
             out.append(view["case_file"])
+            projected_by_id[cid] = view["case_file"]
     if not out:
         return unavailable_case("case_file_invalid")
     known = {i["item_id"] for c in out for g in c["groups"].values() for i in g["items"]}
-    decisions = [{"kind": d.get("kind"), "status": d.get("status"), "case_file_id": d.get("case_file_id"),
-                  "case_file_scope": d.get("case_file_scope"),
-                  "none_applicable_reason": d.get("none_applicable_reason"), **_decision_reason(d),
-                  **_citations(d.get("cited_case_file_item_ids"), known)}
-                 for d in cycle.get("decisions") or [] if isinstance(d, Mapping)]
+    owner_persona_id = _single_owner_persona(packet)
+    bound_cases: dict[str, Optional[tuple[str, frozenset[str], frozenset[str]]]] = {}
+    decisions = []
+    for d in cycle.get("decisions") or []:
+        if not isinstance(d, Mapping):
+            continue
+        if d.get("kind") == "no_action":
+            cid = d.get("case_file_id")
+            if isinstance(cid, str) and cid and cid not in bound_cases:
+                bound_cases[cid] = (
+                    _bound_case_file_result_state(
+                        cases.get(cid),
+                        projected_by_id.get(cid),
+                        cid=cid,
+                        tenant_id=tenant,
+                        owner_persona_id=owner_persona_id,
+                    )
+                    if cid in projected_by_id
+                    else None
+                )
+        decisions.append({"kind": d.get("kind"), "status": d.get("status"), "case_file_id": d.get("case_file_id"),
+                          "case_file_scope": d.get("case_file_scope"),
+                          "none_applicable_reason": d.get("none_applicable_reason"),
+                          **_decision_reason(
+                              d,
+                              cycle=cycle,
+                              bound_cases=bound_cases,
+                              tenant_id=tenant,
+                              owner_persona_id=owner_persona_id,
+                          ),
+                          **_citations(d.get("cited_case_file_item_ids"), known)})
     return {"status": "ok", "reason": None, "case_files": out, "decisions": decisions}
 
 
@@ -533,7 +944,10 @@ def project_meeting(
         **{
             k: v
             for k, v in merged.items()
-            if k not in {"case_file", "case_file_items", "pre_read", "rounds", "synthesis", "rejected_positions"}
+            # Consultation's internal wait_state can arrive on either the list row or the detail.
+            if k not in {
+                "case_file", "case_file_items", "pre_read", "rounds", "synthesis", "rejected_positions", "wait_state",
+            }
         },
         "session_id": meeting_id,
         "meeting_id": meeting_id,

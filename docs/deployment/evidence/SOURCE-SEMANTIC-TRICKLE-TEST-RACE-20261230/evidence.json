@@ -1,0 +1,36 @@
+{
+  "task": "SOURCE-SEMANTIC-TRICKLE-TEST-RACE-20261230",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "class": "RC1 WP1.4 / Required check that fails under CI load (market-data owner)",
+  "node": "services/source_ingestion/tests/test_semantic_extraction.py::TestSemanticExtractionClientBoundedFailures::test_loopback_http_error_trickle_deadline_timeout",
+  "incident": {
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52590188861/job/162731320183",
+    "attempt": 1,
+    "receipt": "CI-SWEEP-SPLIT-TW-REFRESH-TEST-20261230-52590188861-sweep-smoke-20261229T191753Z.json",
+    "failure": "Smoke acceptance saw AssertionError: [] in the source ingestion tests. The replay demonstrates a possible ordering. The CI log contains no thread trace."
+  },
+  "base": "44893e242c8d6c12f4efdc8f917957ab6142597f",
+  "base_test_blob": "f3f262ac93ab26733cfa2dce8193ee14ca279880",
+  "test_blob": "dc540b2bb2421d0c0e0f1d03d3f169f0a5dfead7",
+  "loopback_audit": {
+    "error_trickle": "Joining serve_forever and closing ThreadingHTTPServer can leave daemon handlers running. The handler now signals after appending its count. The test requires the signal within 10 seconds before inspecting the list. The 0.05 s injected deadline, zero retries, abstention, TIMEOUT and fewer than 20 bytes assertions are unchanged.",
+    "slow_trickle": "HTTPServer handles the request on the serving thread. shutdown waits for this thread to leave the serving loop after the append.",
+    "keepalive_and_chunked": "Neither reads a handler-owned result after shutdown. The keepalive test itself sets the release event."
+  },
+  "controlled_replay": {
+    "method": "Load each test file with runpy and wrap _trickle_in_lockstep using pytest.MonkeyPatch. After the real helper returns, hold its return value behind an Event before append. Run the actual test method, then release in finally and wait for process_request_thread to exit. For the fixed case only, release upon entering handler_done.wait after confirming the list is still empty.",
+    "base": "3/3 failed with AssertionError: [] before release. All three lists became [5] after release.",
+    "fixed": "3/3 passed. Each list was [] at wait entry and [5] after release.",
+    "withheld_until_failure": "1/1 failed as expected at the 10 s bound with 'trickle handler did not record the byte count'. The list became [5] after release."
+  },
+  "local_validation": {
+    "environment": "Python 3.12.3, pytest 9.2.0, scripts/dev/provision_python_distribution.py --venv-dir in a task temporary directory",
+    "guard": "python3 scripts/check_test_wall_clock.py check exited 0",
+    "command": "for i in $(seq 1 25); do timeout 60 \"$py\" -m pytest -q services/source_ingestion/tests/test_semantic_extraction.py || exit $?; done",
+    "result": "25 consecutive fresh processes exited 0. Each ran 40 tests, all passed (1000 total)."
+  },
+  "ci_requirement": "Verify Branch CI Gate for the exact PR head after independent approval, including Smoke acceptance and Service suites.",
+  "product_source_changed": false,
+  "residual_findings": []
+}

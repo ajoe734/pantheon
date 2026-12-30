@@ -1,0 +1,30 @@
+{
+  "task_id": "DEV-FIX-4B33C8343228940C",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_on": "2026-12-25",
+  "base": "origin/dev 25f4d49a47",
+  "problem_class": "delivered-script-request-settlement",
+  "original_task": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 (keeps its delivery and external acceptance; neither it nor its candidate is touched here)",
+  "reconnect_location": "After merge and command-runtime promotion, the Supervisor resubmits the original card: include the delivered test file, resume=true, cleared 1-17a291c7b357.",
+  "proof_level": "functional only (local pytest). Not promoted, not run against the live board or command runtime.",
+  "change": "dev_plan._artifacts computes _delivered_scope once, before the path loop, and skips only the new-file grant name rules (_check_new_file / _check_new_file_execute_plans) for fully proven delivered files. Delivered files are still removed from the card before writer checks. _SCRIPT_CONTROLS is unchanged.",
+  "behavior_note": "The exemption covers every name rule, not only scripts/: a delivered test under .orchestrator/ or a sensitive service directory can also settle a request. It gains no write scope. The former test_delivered_return_does_not_bypass_the_control_script_fence asserted the old refusal and is replaced by test_delivered_return_settles_a_control_named_script_test.",
+  "before": {
+    "command": "pytest .orchestrator/rewrite/test_dev_plan.py -k 'control_named or delivery_does_not' with origin/dev dev_plan.py",
+    "result": "5 failed, 14 passed; refusals were 'cannot expand operational scripts or dispatch controls' (3), 'cannot expand repository or deployment controls' (1), 'cannot expand sensitive service controls' (1). The 14 passing are refusal guards."
+  },
+  "after": {
+    "dev_plan": "pytest .orchestrator/rewrite/test_dev_plan.py: 729 passed, 37 skipped",
+    "other_callers": "pytest test_dev_closeout_owner_family.py test_scope_request_reassigned.py scripts/test_ai_status.py: 621 passed, 479 subtests passed",
+    "skipped_note": "Board adapter cases skip without DEV_PLAN_BOARD_DIR, so the installed Supervisor adapter path was not exercised."
+  },
+  "changed_files": [
+    ".orchestrator/rewrite/dev_plan.py",
+    ".orchestrator/rewrite/test_dev_plan.py",
+    "docs/deployment/evidence/DEV-FIX-4B33C8343228940C/evidence.json"
+  ],
+  "runtime_budget": "No recurring job, emitter or persistent writer added or changed",
+  "manifest_sync_required": false,
+  "delivery_state": "awaiting independent review and CI; not merged, not promoted"
+}

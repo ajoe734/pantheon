@@ -83,6 +83,15 @@ class PostmortemStatus(str, Enum):
     PUBLISHED = "published"
 
 
+# The only forward step allowed from each status. A published postmortem is terminal;
+# published -> published is an idempotent replay, every other move is out of order.
+POSTMORTEM_NEXT_STATUS = {
+    PostmortemStatus.DRAFT.value: PostmortemStatus.REVIEW.value,
+    PostmortemStatus.REVIEW.value: PostmortemStatus.APPROVED.value,
+    PostmortemStatus.APPROVED.value: PostmortemStatus.PUBLISHED.value,
+}
+
+
 # ---------------------------------------------------------------------------
 # IncidentCase
 # ---------------------------------------------------------------------------
@@ -93,6 +102,29 @@ class IncidentError(ValueError):
 
 class IncidentConcurrencyError(IncidentError):
     """Raised when a guarded mutation loses a durable compare-and-set race."""
+
+
+class PostmortemTransitionError(IncidentError):
+    """Raised when a postmortem status change skips or reverses the lifecycle."""
+
+
+def check_postmortem_transition(current: str, new_status: str) -> None:
+    """Raise unless ``current`` -> ``new_status`` is the next step or a publish replay."""
+    try:
+        PostmortemStatus(new_status)
+    except ValueError:
+        raise IncidentError(f"Invalid postmortem status: {new_status!r}")
+    published = PostmortemStatus.PUBLISHED.value
+    if current == published:
+        if new_status != published:
+            raise PostmortemTransitionError(
+                f"Postmortem is published and cannot transition to {new_status}"
+            )
+    elif POSTMORTEM_NEXT_STATUS.get(current) != new_status:
+        raise PostmortemTransitionError(
+            f"Postmortem cannot transition from {current} to {new_status}; "
+            f"the only allowed next status is {POSTMORTEM_NEXT_STATUS.get(current)}"
+        )
 
 
 def _serialized_store_read(method):
@@ -369,8 +401,8 @@ class Postmortem:
     published_event_id: Optional[str] = None
     linked_evolution_decision_id: Optional[str] = None  # set after EVO-003
 
-    # Owning tenant, stamped at write time from the verified caller. Records written before
-    # tenant stamping carry None and are never returned by a tenant-scoped read.
+    # The verified writer stamps ownership. Legacy rows stay unstamped even
+    # when a default-tenant page explicitly includes them.
     tenant_id: Optional[str] = None
 
     def __post_init__(self) -> None:
@@ -582,6 +614,16 @@ def is_infrastructure_postmortem(pm: Any) -> bool:
     return is_infrastructure_health_incident(shim) or is_monitor_agent_finding_incident(shim)
 
 
+def _postmortem_tenant_visible(
+    row_tenant: Optional[str], tenant_id: Optional[str], legacy_default_tenant_id: Optional[str],
+) -> bool:
+    if tenant_id is None:
+        return legacy_default_tenant_id is None  # Preserve existing unscoped reads.
+    if row_tenant is not None:
+        return row_tenant == tenant_id
+    return tenant_id == legacy_default_tenant_id and bool(tenant_id.strip())
+
+
 def page_postmortem_index(
     index_rows: Any,
     *,
@@ -592,10 +634,14 @@ def page_postmortem_index(
     offset: int = 0,
     limit: Optional[int] = None,
     tenant_id: Optional[str] = None,
+    legacy_default_tenant_id: Optional[str] = None,
+    matcher: Optional[Any] = None,
 ) -> tuple:
     """Filter, count and page narrow postmortem index rows (dicts).
 
-    With ``tenant_id`` only rows stamped with exactly that tenant are visible (unstamped rows never are).
+    Scoped reads require an exact stamp by default. Pass the configured
+    ``legacy_default_tenant_id`` to include unstamped rows only for that tenant.
+    Passing the option without a caller tenant returns no rows.
 
     Returns ``(page_rows, total, hidden_infrastructure_count)`` where ``total``
     counts the visible rows exactly. Rows only need the fields the filters and
@@ -605,7 +651,9 @@ def page_postmortem_index(
     visible: list = []
     hidden = 0
     for row in index_rows:
-        if tenant_id is not None and row.get("tenant_id") != tenant_id:
+        if not _postmortem_tenant_visible(row.get("tenant_id"), tenant_id, legacy_default_tenant_id):
+            continue
+        if matcher is not None and not matcher(row):
             continue
         if incident_id and row.get("incident_id") != incident_id:
             continue
@@ -918,10 +966,8 @@ class IncidentStore:
         self._loaded_mtime_ns: Optional[int] = None
         self._thread_lock = threading.RLock()
         self._write_guard_depth = 0
-        if path and path.exists():
-            self._load(path)
-            self._loaded_mtime_ns = path.stat().st_mtime_ns
         if path:
+            # Guard entry loads the initial snapshot and its mtime together.
             with self._write_guard():
                 pass
 
@@ -1889,16 +1935,15 @@ class IncidentStore:
         limit: Optional[int] = None,
         q_sql_needle: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        legacy_default_tenant_id: Optional[str] = None,
     ) -> tuple:
         """``(page_postmortems, total, hidden_infrastructure_count)``, exact."""
         self._refresh_from_disk()
         rows = [pm.to_dict() for pm in self._postmortems.values()]
-        if matcher is not None:
-            rows = [r for r in rows if matcher(r)]
         page, total, hidden = page_postmortem_index(
             rows, incident_id=incident_id, binding_id=binding_id, statuses=statuses,
             hide_infrastructure=hide_infrastructure, offset=offset, limit=limit,
-            tenant_id=tenant_id,
+            tenant_id=tenant_id, legacy_default_tenant_id=legacy_default_tenant_id, matcher=matcher,
         )
         return [self._postmortems[r["postmortem_id"]] for r in page], total, hidden
 
@@ -1996,7 +2041,13 @@ class IncidentStore:
         published_event_id: Optional[str] = None,
         expected_snapshot: Optional[Mapping[str, Any]] = None,
         expected_incident_snapshot: Optional[Mapping[str, Any]] = None,
+        timeline_entry: Optional[Mapping[str, Any]] = None,
     ) -> Postmortem:
+        """Move a Postmortem one lifecycle step.
+
+        ``timeline_entry`` records who made the change; it is stored on the record's
+        timeline in the same compare-and-set write as the new status.
+        """
         pm = self.require_postmortem(postmortem_id)
         if expected_snapshot is not None and pm.to_dict() != dict(expected_snapshot):
             raise IncidentConcurrencyError(
@@ -2012,16 +2063,9 @@ class IncidentStore:
                 "Parent IncidentCase changed concurrently before postmortem status transition: "
                 f"{pm.incident_id}"
             )
-        try:
-            PostmortemStatus(new_status)
-        except ValueError:
-            raise IncidentError(f"Invalid postmortem status: {new_status!r}")
+        check_postmortem_transition(pm.status, new_status)
 
         if pm.status == PostmortemStatus.PUBLISHED.value:
-            if new_status != PostmortemStatus.PUBLISHED.value:
-                raise IncidentError(
-                    f"Postmortem is published and cannot transition to {new_status}"
-                )
             if published_event_id and published_event_id != pm.published_event_id:
                 raise IncidentError(
                     "Published Postmortem cannot be republished with a different event identity"
@@ -2037,6 +2081,8 @@ class IncidentStore:
             updates["published_at"] = published_at or _utc_now()
             if published_event_id:
                 updates["published_event_id"] = published_event_id
+        if timeline_entry is not None:
+            updates["timeline"] = [*pm.timeline, dict(timeline_entry)]
 
         updated = Postmortem(**{**pm.to_dict(), **updates})
         errors = validate_postmortem(updated)

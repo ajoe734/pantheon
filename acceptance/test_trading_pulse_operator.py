@@ -6,6 +6,7 @@ import importlib.util
 from importlib.machinery import SourceFileLoader
 import io
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -172,15 +173,16 @@ def test_current_binding_observation_needs_no_predecessor_lineage_and_equal_dupl
         raw["ledger_book"]["account_facts"]["cash"] - raw["initial_cash"], 6)
 
 
-def test_recovered_economic_starts_remain_separate_groups_and_zero_is_not_missing():
+def test_recovered_economic_starts_share_one_ledger_subtotal_and_zero_is_not_missing():
     raw = lineage_ledger_fixture()
     one = ledger_pnl_facts(raw, "binding_3")
     raw["quarter_equity_observations"][-1]["period_start_at"] = "2026-11-11T00:00:00Z"
     two = ledger_pnl_facts(raw, "binding_3")
     groups = pnl_groups([{"raw": r, "stage": "paper", "binding_id": "binding_3", "persona_id": p}
                          for p, r in (("p1", one), ("p2", two))])
-    assert len(groups) == 2
-    assert all(g["covered_persona_count"] == 1 and g["eligible_persona_count"] == 2 for g in groups)
+    group, = groups
+    assert (group["period_start_at"], group["value"]) == (one["pnl_period_start_at"], one["pnl"] + two["pnl"])
+    assert group["covered_persona_count"] == group["eligible_persona_count"] == 2
     raw["pnl"] = 0
     assert ledger_pnl_facts(raw, "binding_3") is raw
     raw.pop("pnl")
@@ -1303,3 +1305,168 @@ def test_facts_helpers_share_single_last_valued_sample_rule_across_callers():
     assert pnl_scope(no_sample, "paper", bid) is None
     assert pnl_groups([{"persona_id": "p1", "stage": "paper", "binding_id": bid, "raw": no_sample}]) == []
     assert fill_rate_facts(no_sample, "0050.TWSE")["fill_rate_state"] == "stale"
+
+
+def _book(pid, pnl, start, end, *, cash=None, stage="paper", currency="TWD",
+          definition="fill_cash_ledger_mark_to_market"):
+    raw = {"runtime_id": "r-" + pid, "binding_id": "b-" + pid, "pnl": pnl, "pnl_currency": currency,
+           "pnl_period_start_at": start, "pnl_at": end, "pnl_definition": definition,
+           "initial_cash": 100000.0, "cash": 100000.0 + pnl if cash is None else cash}
+    return {"raw": raw, "stage": stage, "binding_id": "b-" + pid, "persona_id": pid}
+
+
+def _oracle_and_bff_groups(facts):
+    from services.control_plane.bff.management_read_models import service as bff
+
+    rows = [{"persona_id": f["persona_id"], "deployment_stage": f["stage"],
+             "portfolio_value": 100000.0 + f["raw"]["pnl"], "cash": f["raw"]["cash"],
+             "telemetry_summary": {"metrics": {"pnl": f["raw"]["pnl"]}},
+             "performance_context": {"source_status": "available", "metric_reasons": {},
+                                     **{k: f["raw"][k] for k in ("pnl_currency", "pnl_period_start_at",
+                                                                  "pnl_at", "pnl_definition")}}}
+            for f in facts]
+    fields = ("stage", "currency", "period_start_at", "period_end_at", "as_of", "pnl_definition",
+              "value", "covered_persona_count", "eligible_persona_count")
+    project = lambda groups: sorted((tuple(g[f] for f in fields) for g in groups), key=repr)
+    oracle = pnl_groups(facts)
+    assert project(oracle) == project(bff._pulse_pnl_groups(rows))
+    return oracle
+
+
+def test_flat_books_with_different_windows_form_one_subtotal_matching_bff():
+    groups = _oracle_and_bff_groups([
+        _book("p1", 16661.59, "2026-11-10T07:01:46Z", "2026-12-24T05:30:00Z"),
+        _book("p2", 1905.28, "2026-11-12T01:00:03Z", "2026-12-23T05:29:58Z"),
+        _book("p3", -588.75, "2026-11-18T02:10:00Z", "2026-12-18T05:00:00Z"),
+    ])
+    group, = groups
+    assert group["value"] == pytest.approx(17978.12)
+    assert (group["period_start_at"], group["as_of"]) == ("2026-11-10T07:01:46Z", "2026-12-24T05:30:00Z")
+
+
+def test_open_books_group_by_taipei_mark_day_and_keep_scope_separation():
+    start = "2026-11-10T07:01:46Z"
+    groups = _oracle_and_bff_groups([
+        # 17:00Z is already the next Taipei day, shared with p2.
+        _book("p1", 1.0, start, "2026-12-23T17:00:00Z", cash=50000.0),
+        _book("p2", 2.0, start, "2026-12-24T05:30:00Z", cash=50000.0),
+        _book("p3", 4.0, start, "2026-12-23T05:30:00Z", cash=50000.0),
+        _book("p4", 8.0, start, "2026-12-01T05:30:00Z"),  # flat: joins the latest open day
+        _book("p5", 16.0, start, "2026-12-24T05:30:00Z", currency="USD"),
+        _book("p6", 32.0, start, "2026-12-24T05:30:00Z", stage="live"),
+        _book("p7", 64.0, start, "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
+        _book("p8", 128.0, "2026-11-11T00:00:00Z", "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
+    ])
+    assert sorted(g["value"] for g in groups) == [4.0, 11.0, 16.0, 32.0, 64.0, 128.0]
+
+
+def test_only_the_reconciling_ledger_sample_supplies_cash_for_the_open_book_day():
+    start, early, late = "2026-11-10T07:01:46Z", "2026-12-23T05:30:00Z", "2026-12-24T05:30:00Z"
+
+    def sample(book, cash, **patch):
+        raw = book["raw"]
+        return {"status": "known", "binding_id": book["binding_id"], "runtime_id": raw["runtime_id"],
+                "as_of": raw["pnl_at"], "valuation_method": "fill_cash_ledger_mark_to_market",
+                "initial_cash": 100000.0, "pnl": raw["pnl"], "equity": 100000.0 + raw["pnl"],
+                "cash": cash, **patch}
+
+    other = _book("p1", 1.0, start, early, cash=50000.0)
+    open_book = _book("p2", 2.0, start, late, cash=50000.0)
+    # Each decoy claims an all-cash book; none is the reconciling ledger sample.
+    other["raw"]["quarter_equity_observations"] = [
+        sample(other, 100001.0, valuation_method="net_ledger_pnl"),
+        sample(other, 100001.0, binding_id="foreign"),
+        sample(other, 100009.0, pnl=9.0, equity=100009.0),
+        sample(other, 50000.0),
+        sample(other, 100001.0, equity=1.0),
+    ]
+    assert sorted(g["value"] for g in pnl_groups([other, open_book])) == [1.0, 2.0]
+    # With no reconciling sample the raw owner fields decide.
+    other["raw"].update(cash=100001.0, quarter_equity_observations=[
+        sample(other, 50000.0, valuation_method="net_ledger_pnl")])
+    group, = pnl_groups([other, open_book])
+    assert group["value"] == 3.0
+
+
+def test_pnl_groups_member_runtime_ids_reproduces_root_52054260720_and_preserves_legacy_default():
+    root_rows = (
+        ("p1", "rt-3252fa75", -588.75, "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z"),
+        ("p2", "rt-ad81501b", 1905.276509249985, "2026-11-10T07:01:48Z", "2026-12-07T23:35:59Z"),
+        ("p3", "rt-3b65a843", 16661.588125, "2026-11-10T07:01:46Z", "2026-12-17T23:35:23Z"),
+    )
+    assert math.isclose(sum(r[2] for r in root_rows), 17978.114634249985, rel_tol=0, abs_tol=1e-12)
+    facts = []
+    for pid, rid, pnl, start, end in root_rows:
+        fact = _book(pid, pnl, start, end)
+        fact["raw"]["runtime_id"] = rid
+        facts.append(fact)
+
+    default_group, = _oracle_and_bff_groups(facts)
+    assert "member_runtime_ids" not in default_group
+
+    with_members, = pnl_groups(facts, include_members=True)
+    assert with_members["period"] == "2026-11-10T07:01:46Z"
+    assert with_members["period_start_at"] == "2026-11-10T07:01:46Z"
+    assert with_members["period_end_at"] == "2026-12-17T23:35:23Z"
+    assert with_members["as_of"] == "2026-12-17T23:35:23Z"
+    assert with_members["value"] == pytest.approx(17978.114634249985, rel=0, abs=1e-12)
+    assert with_members["covered_persona_count"] == 3
+    assert with_members["eligible_persona_count"] == 3
+    assert with_members["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+
+    # Reversed order and duplicate runtime_id still yield unique sorted member_runtime_ids;
+    # top-level fact["runtime_id"] takes precedence when raw omits runtime_id.
+    reversed_with_dup = []
+    for fact in reversed(facts):
+        no_raw_rid = copy.deepcopy(fact)
+        rid = no_raw_rid["raw"].pop("runtime_id")
+        no_raw_rid["runtime_id"] = rid
+        reversed_with_dup.append(no_raw_rid)
+    dup = copy.deepcopy(reversed_with_dup[0])
+    dup["raw"]["pnl"] = 0.0
+    reversed_with_dup.append(dup)
+    deduped, = pnl_groups(reversed_with_dup, include_members=True)
+    assert deduped["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+
+
+def test_pnl_groups_member_runtime_ids_includes_scoped_missing_pnl_member_without_inflating_coverage():
+    b1 = _book("p1", 100.0, "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z")
+    b2 = _book("p2", 200.0, "2026-11-10T07:01:48Z", "2026-12-17T23:35:23Z")
+    b3 = _book("p3", None, "2026-11-09T00:00:00Z", "2026-12-10T00:00:00Z", cash=100000.0)
+    b3["raw"].update(portfolio_value=100000.0)
+    b4_stale = _book("p4", 500.0, "2026-11-01T00:00:00Z", "2026-12-17T23:35:23Z")
+    b4_stale["raw"]["staleness"] = {"is_stale": True}
+    facts = [b1, b2, b3, b4_stale]
+
+    default_group, = pnl_groups(facts)
+    assert "member_runtime_ids" not in default_group
+
+    group, = pnl_groups(facts, include_members=True)
+    assert group["member_runtime_ids"] == ["r-p1", "r-p2", "r-p3"]
+    assert group["period_start_at"] == "2026-11-09T00:00:00Z"
+    assert group["period_end_at"] == "2026-12-17T23:35:23Z"
+    assert group["value"] == pytest.approx(300.0)
+    assert group["covered_persona_count"] == 2
+    assert group["eligible_persona_count"] == 4
+
+
+def test_pnl_groups_member_runtime_ids_respects_open_day_scope_and_omits_non_ledger_groups():
+    start = "2026-11-10T07:01:46Z"
+    facts = [
+        _book("p1", 1.0, start, "2026-12-23T17:00:00Z", cash=50000.0),
+        _book("p2", 2.0, start, "2026-12-24T05:30:00Z", cash=50000.0),
+        _book("p3", 4.0, start, "2026-12-23T05:30:00Z", cash=50000.0),
+        _book("p4", 8.0, start, "2026-12-01T05:30:00Z"),
+        _book("p5", 16.0, start, "2026-12-24T05:30:00Z", currency="USD"),
+        _book("p6", 32.0, start, "2026-12-24T05:30:00Z", stage="live"),
+        _book("p7", 64.0, start, "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
+        _book("p8", 128.0, "2026-11-11T00:00:00Z", "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
+    ]
+    groups = pnl_groups(facts, include_members=True)
+    by_value = {g["value"]: g for g in groups}
+    assert by_value[11.0]["member_runtime_ids"] == ["r-p1", "r-p2", "r-p4"]
+    assert by_value[4.0]["member_runtime_ids"] == ["r-p3"]
+    assert by_value[16.0]["member_runtime_ids"] == ["r-p5"]
+    assert by_value[32.0]["member_runtime_ids"] == ["r-p6"]
+    assert "member_runtime_ids" not in by_value[64.0]
+    assert "member_runtime_ids" not in by_value[128.0]

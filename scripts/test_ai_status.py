@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import weakref
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13313,6 +13314,183 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             ):
                 return ai_status.collect_done_delivery_metadata(task, actor)
 
+    def _reviewer_roundtrip(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        task = {
+            "id": "REG-002", "owner": "Claude2", "reviewer": "Codex",
+            "status": "in_progress", "generation": 1,
+        }
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps({
+            "version": 2, "workers": {}, "queue": {"events": {}},
+        }))
+        pairs = [("Claude", "Antigravity"), ("Antigravity2", "Claude"), ("Antigravity", "Codex")]
+        with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
+            for hour, (owner, reviewer) in enumerate(pairs, start=6):
+                timestamp = f"2026-11-18T0{hour}:00:00Z"
+                with mock.patch.object(ai_status, "iso_now", return_value=timestamp):
+                    ai_status.command_assign(state, ["REG-002", owner, reviewer])
+        self.assertEqual((task["owner"], task["reviewer"], task["generation"]), (*pairs[-1], 4))
+        events = [json.loads(line) for line in self._test_log_file.read_text().splitlines()]
+        self.assertEqual(len(events), 3)
+        return state, events
+
+    def _check_roundtrip_delivery(
+        self, state: dict[str, Any], events: list[dict[str, Any]], *,
+        failure: str | None = None, owner: str = "Claude2",
+        commit_date: str = "2026-11-18T05:00:00Z", hops: int = 3,
+        reviewer_hops: int | None = None,
+    ) -> None:
+        """Replay identical audit bytes through both commands, then split archive/tail."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, base, head = self._owner_trailer_repo(tmpdir, [
+                f"REG-002: change\n\nTask-ID: REG-002\nLLM-Agent: {owner}\nReviewer: Codex"
+            ], commit_date=commit_date, author=owner)
+            binding = {
+                "kind": "pull_request", "pr": 37, "base": "dev", "base_sha": base,
+                "head_sha": head, "head_branch": "task/REG-002", "required_merge_method": "MERGE",
+                "evidence_manifest": {"path": "docs/evidence/REG-002/evidence.json", "blob_sha": "a" * 40},
+            }
+            config = ai_status.load_config()
+            config["coordination"] = {"repositories": {"pantheon": {"local_path": str(repo)}}}
+            log = Path(tmpdir) / "ai-activity-log.jsonl"
+            log.write_text("".join(json.dumps(event) + "\n" for event in events))
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log),
+                mock.patch.object(ai_status, "load_config", return_value=config),
+                mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+                mock.patch.object(ai_status, "current_actor", return_value="Antigravity"),
+                mock.patch.object(ai_status, "resolve_handoff_delivery_binding", return_value=binding),
+                mock.patch.dict(os.environ, {"TASK_REQUIRE_MERGED_PR": "false"}),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                for rotated in ((False, True) if events else (False,)):
+                    if rotated:
+                        with (
+                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 1),
+                        ):
+                            self.assertIsNotNone(_rotate_activity_log_for_test(log))
+                    with self.subTest(entry="handoff", rotated=rotated):
+                        board = deepcopy(state)
+                        args = ["REG-002", "Codex", "Review"]
+                        if failure:
+                            with self.assertRaisesRegex(SystemExit, f"commit {head}.*no audited"):
+                                _command_handoff(board, args)
+                        else:
+                            _command_handoff(board, args)
+                            self.assertEqual(board["tasks"][0]["status"], "review")
+                    with self.subTest(entry="done", rotated=rotated):
+                        board = deepcopy(state)
+                        board["tasks"][0].update(
+                            status="review_approved", delivery_binding=binding,
+                            review_file=binding["evidence_manifest"]["path"],
+                        )
+                        if failure:
+                            with self.assertRaisesRegex(SystemExit, failure):
+                                _command_done(board, ["REG-002", "Finalize"])
+                        else:
+                            _command_done(board, ["REG-002", "Finalize"])
+                            archived = board[ai_status.STATUS_ARCHIVE_OUTBOX_KEY]["snapshots"][0]["task"]
+                            self.assertEqual(archived["status"], "done")
+                            self.assertEqual(archived["delivery"]["commit"], head)
+                            if not hops:
+                                self.assertNotIn("commit_owner_reassignment", archived["delivery"])
+                                self.assertNotIn("commit_reviewer_reassignment", archived["delivery"])
+                                continue
+                            proof = archived["delivery"]["commit_owner_reassignment"]
+                            self.assertEqual(proof["hops"], hops)
+                            if reviewer_hops == 0:
+                                self.assertNotIn("reviewer_hops", proof)
+                            else:
+                                self.assertEqual(proof["reviewer_hops"], reviewer_hops or hops)
+
+    def test_reviewer_roundtrip_at_handoff_and_done(self) -> None:
+        state, events = self._reviewer_roundtrip()
+        self._check_roundtrip_delivery(state, events)
+        self._check_roundtrip_delivery(state, [], owner="Antigravity", hops=0)
+        self._check_roundtrip_delivery(state, [], failure="requires an exact canonical audited")
+        # The same candidate reviewer is current at handoff. Only the last
+        # two hops can explain Claude's commit after the first assignment.
+        after_first = "2026-11-18T06:30:00Z"
+        self._check_roundtrip_delivery(state, events, owner="Claude", commit_date=after_first, hops=2)
+        self._check_roundtrip_delivery(
+            state, events, commit_date=after_first, failure="latest audited owner reassignment",
+        )
+
+    def test_reviewer_roundtrip_rejects_incomplete_or_ambiguous_audit(self) -> None:
+        state, (first, middle, last) = self._reviewer_roundtrip()
+        owner_failure = "latest audited owner reassignment"
+        reviewer_failure = "reviewer continuity"
+
+        def replace_hop(event, **changes):
+            fields = {key: event[key] for key in (
+                "old_owner", "new_owner", "old_reviewer", "new_reviewer", "old_generation",
+            )}
+            fields.update(timestamp=event["ts"], new_generation=event["generation"])
+            return audited_reassignment_event(**{**fields, **changes})
+
+        cases = [
+            ("missing", [first, last], owner_failure),
+            ("tampered", [first, dict(middle, message="altered"), last], owner_failure),
+            ("forged", [first, dict(middle, agent="Codex"), last], owner_failure),
+            ("tie", [first, replace_hop(middle, timestamp=first["ts"]), last], "ordering is ambiguous"),
+            ("gap", [first, replace_hop(middle, old_reviewer="Codex"), last], reviewer_failure),
+            ("wrong end", [first, middle, replace_hop(last, new_reviewer="Claude2")], reviewer_failure),
+            ("wrong owner", [first, middle, replace_hop(last, new_owner="Claude2")], owner_failure),
+        ]
+        for case, events, failure in cases:
+            with self.subTest(case=case):
+                self._check_roundtrip_delivery(state, events, failure=failure)
+
+    def test_reviewer_roundtrip_cannot_skip_first_mismatched_change(self) -> None:
+        state, _ = self._reviewer_roundtrip()
+        # The owner changes first, leaving Codex in place. A disconnected
+        # reviewer event must not be discarded to find a later Codex cycle.
+        for case, failure in (
+            ("valid", None), ("disconnected", "reviewer continuity"),
+            ("tie", "ordering is ambiguous"), ("missing", "reviewer continuity"),
+            ("bad digest", "reviewer continuity"),
+        ):
+            with self.subTest(case=case):
+                hops = [
+                    ("06:00", "Claude2", "Claude", "Codex", "Codex"),
+                    ("06:00" if case == "tie" else "06:30", "Claude", "Claude", "Codex", "Antigravity"),
+                    ("07:00", "Claude", "Antigravity2", "Antigravity", "Claude"),
+                    ("08:00", "Antigravity2", "Antigravity", "Claude", "Codex"),
+                ]
+                if case == "disconnected":
+                    hops.insert(1, ("06:15", "Claude", "Claude", "Claude2", "Codex"))
+                events = [
+                    audited_reassignment_event(
+                        old_owner=old, new_owner=new, old_reviewer=before, new_reviewer=after,
+                        timestamp=f"2026-11-18T{time}:00Z", old_generation=i, new_generation=i + 1,
+                    )
+                    for i, (time, old, new, before, after) in enumerate(hops, 1)
+                ]
+                state["tasks"][0]["generation"] = len(events) + 1
+                if case == "missing":
+                    del events[1]
+                if case == "bad digest":
+                    events[1]["event_id"] = "supervisor-task-reassigned-" + "0" * 64
+                self._check_roundtrip_delivery(state, events, failure=failure)
+
+    def test_reviewer_roundtrip_without_reviewer_changes_requires_matching_role(self) -> None:
+        state, events = self._reviewer_roundtrip()
+        for reviewer in ("Codex", "Codex2"):
+            with self.subTest(reviewer=reviewer):
+                unchanged = [
+                    audited_reassignment_event(
+                        old_owner=e["old_owner"], new_owner=e["new_owner"],
+                        old_reviewer=reviewer, new_reviewer=reviewer, timestamp=e["ts"],
+                        old_generation=e["old_generation"], new_generation=e["generation"],
+                    ) for e in events
+                ]
+                self._check_roundtrip_delivery(
+                    state, unchanged, reviewer_hops=0,
+                    failure=None if reviewer == "Codex" else "reviewer continuity",
+                )
+
     def test_collect_done_accepts_combined_owner_and_reviewer_swap(self) -> None:
         """The case that used to force a Human/Ops `reconcile_merged_done`.
 
@@ -13544,6 +13722,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         tmpdir: str,
         messages: list[str],
         commit_date: str = "2026-11-18T05:00:00Z",
+        *, author: str = "Claude2",
     ) -> tuple[Path, str, str]:
         repo = Path(tmpdir) / "repo"
         repo.mkdir()
@@ -13552,7 +13731,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
         git("init", "-q")
-        ident = ("-c", "user.name=Claude2", "-c", "user.email=c2@t")
+        ident = ("-c", f"user.name={author}", "-c", "user.email=c2@t")
         env = {**os.environ, "GIT_COMMITTER_DATE": commit_date, "GIT_AUTHOR_DATE": commit_date}
 
         def commit(message: str) -> None:
@@ -13566,6 +13745,109 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         for message in messages:
             commit(message)
         return repo, base, git("rev-parse", "HEAD")
+
+    def test_owner_audit_uses_last_trailers_and_skips_range_merges(self):
+        repo, base, mine = self._owner_trailer_repo(str(self._test_root), [
+            "work\n\nTask-ID: OTHER\nTask-ID: REG-002\nLLM-Agent: Claude\nLLM-Agent: Codex2",
+        ])
+
+        def git(*args):
+            return ai_status.run_git_command(
+                ["-c", "user.name=test", "-c", "user.email=test@example.org", *args], cwd=repo)
+
+        git("checkout", "-b", "other", base)
+        git("commit", "--allow-empty", "-m", "other\n\nTask-ID: REG-002\nTask-ID: OTHER\nLLM-Agent: Claude")
+        git("checkout", "--detach", mine)
+        git("merge", "--no-ff", "other", "-m", "merge\n\nTask-ID: REG-002\nLLM-Agent: Antigravity")
+        head = git("rev-parse", "HEAD")
+        binding = dict(head_sha=head, base_sha=base)
+
+        def authors(**kwargs):
+            return [(sha, name) for sha, name, _ in ai_status._task_commit_agents(
+                "REG-002", binding, repository_root=repo, **kwargs)]
+
+        self.assertEqual(authors(trailers_only=True), [(mine, "Codex2")])
+        with mock.patch.object(ai_status.Path, "cwd", return_value=repo):
+            ai_status.reject_owner_trailer_mismatch_at_handoff(dict(id="REG-002", owner="Codex2"), binding)
+        self.assertIn((head, "Antigravity"), authors())
+        self.assertIn((mine, "Claude"), authors())
+        del binding["base_sha"]
+        self.assertEqual(authors(trailers_only=True), [(head, "Antigravity")])
+
+    def test_imported_worker_excludes_family_without_granting_owner_authority(self):
+        self._assert_worker_family_excluded(merge=False)
+
+    def test_unlabelled_resolution_excludes_family_at_handoff_and_approval(self):
+        self._assert_worker_family_excluded(merge=True)
+
+    def _assert_worker_family_excluded(self, *, merge):
+        task_id = "REG-002"
+        repo, base, _ = self._owner_trailer_repo(str(self._test_root), [])
+        config = ai_status.load_config()
+        config["coordination"] = {"repositories": {"pantheon": {"local_path": str(repo)}}}
+        task = dict(id=task_id, owner="Codex2", reviewer="Antigravity2", status="in_progress")
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        binding = {
+            "kind": "pull_request", "pr": 9459, "base": "dev", "base_sha": base,
+            "head_branch": f"task/{task_id}", "required_merge_method": "MERGE",
+            "evidence_manifest": {"path": "docs/evidence.json", "blob_sha": "a" * 40},
+        }
+
+        def commit(author, trailer="LLM-Agent: Codex2"):
+            subprocess.run([
+                "git", "-c", "user.name=Claude", "-c", "user.email=claude-agent@pantheon.local",
+                "commit", "-q", "--allow-empty", "--author", author, "-m",
+                f"{task_id}: import\n\nTask-ID: {task_id}\n{trailer}\nReviewer: Antigravity2",
+            ], cwd=repo, check=True)
+            binding["head_sha"] = ai_status.run_git_command(["rev-parse", "HEAD"], cwd=repo)
+            return {name for _, name, _ in ai_status._task_commit_agents(
+                task_id, binding, repository_root=repo)}
+
+        for unknown in ("Antigravity <human@example.org>", "Unknown <antigravity-agent@pantheon.local>",
+                        "CodexCustom <codexcustom-agent@pantheon.local>"):
+            self.assertEqual(commit(unknown), {"Codex2"})
+        worker = "Antigravity <antigravity-agent@pantheon.local>"
+        if merge:
+            def git(*args):
+                return ai_status.run_git_command(
+                    ["-c", "user.name=test", "-c", "user.email=test@example.org", *args], cwd=repo)
+
+            git("checkout", "-b", "dev", base)
+            git("commit", "--allow-empty", "-m", "advance base")
+            binding["base_sha"] = git("rev-parse", "HEAD")
+            git("checkout", "--detach", binding["head_sha"])
+            git("merge", "--no-commit", "dev")
+            (repo / "resolution").write_text("manual change")
+            git("add", "resolution")
+            git("commit", "--author", worker, "-m", "merge dev")
+            binding["head_sha"] = git("rev-parse", "HEAD")
+        else:
+            self.assertEqual(commit(worker), {"Codex2", "Antigravity"})
+        head = binding["head_sha"]
+        with (mock.patch.object(ai_status, "load_config", return_value=config),
+              mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+              mock.patch.object(ai_status, "current_actor", return_value="Codex2"),
+              mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                                return_value={"delivery_binding": binding})):
+            ai_status.reject_owner_trailer_mismatch_at_handoff(task, binding)
+            with self.assertRaisesRegex(SystemExit, "LLM-Agent: Codex2"):
+                ai_status.reject_owner_trailer_mismatch_at_handoff(
+                    dict(task, owner="Antigravity"), binding)
+            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Antigravity2 .*{head}"):
+                ai_status.command_handoff(state, [task_id, "Antigravity2", "Review"])
+            self.assertEqual(task["status"], "in_progress")
+            for command in ("approve", "done", "reconcile_merged_done"):
+                status = "review" if command == "approve" else "review_approved"
+                frozen = dict(task, status=status, delivery_binding=binding)
+                actor = task["owner"] if command == "done" else task["reviewer"]
+                with mock.patch.object(ai_status, "current_actor", return_value=actor):
+                    with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Antigravity2 .*{head}"):
+                        ai_status.prepare_external_mutation_preflight(command, frozen, [task_id, "Proceed"])
+        # Worker evidence alone excludes review but cannot supply an ownership trailer.
+        binding["base_sha"] = head
+        self.assertEqual(commit(worker, ""), {"Antigravity"})
+        self.assertEqual(ai_status._task_commit_agents(
+            task_id, binding, repository_root=repo, trailers_only=True), [])
 
     def test_reviewer_authored_head_local_assign_uses_registered_source_and_exact_task(self):
         task_id = "AGORA-VIZ-R2-ACCEPTANCE-IDENTITY-BE-20261212"
@@ -13600,7 +13882,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"PANTHEON_LOCAL_HUMAN_OPS": "1", "ORCH_RUN_ID": ""}),
             mock.patch.object(ai_status, "append_log") as audit,
         ):
-            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Claude2 authored {sha}"):
+            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Claude2 is in the claude model family, which authored {sha}"):
                 ai_status.command_assign(state, [task_id, "Codex", "Claude2"])
             self.assertEqual(state, before)
             audit.assert_not_called()
@@ -13619,6 +13901,97 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             task["delivery_binding"]["head_sha"] = "f" * 40
             ai_status.command_assign(state, [task_id, "Codex", "Claude2"])
             self.assertEqual(task["waiting_for"], "Human/Ops")
+
+    def test_same_family_author_is_refused_at_handoff_and_reassignment(self):
+        task_id = "REG-002"
+
+        def message(part: str, agent: str | None) -> str:
+            trailer = f"LLM-Agent: {agent}\n" if agent else ""
+            return f"{task_id}: {part}\n\n{trailer}Task-ID: {task_id}\nReviewer: Claude2"
+
+        repo, base, head = self._owner_trailer_repo(
+            str(self._test_root), [message("deliver", "Claude")]
+        )
+        binding = {
+            "kind": "pull_request", "pr": 1, "base": "dev", "base_sha": base,
+            "head_sha": head, "head_branch": f"task/{task_id}", "required_merge_method": "MERGE",
+            "evidence_manifest": {"path": "docs/evidence.json", "blob_sha": "a" * 40},
+        }
+        task = {
+            "id": task_id, "generation": 1, "owner": "Claude", "reviewer": "Claude2",
+            "status": "in_progress",
+        }
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps({
+            "version": 2, "workers": {}, "queue": {"events": {}},
+        }))
+        config = ai_status.load_config()
+        config["coordination"] = {"repositories": {"pantheon": {"local_path": str(repo)}}}
+        refusal = rf"reviewer_authored_head: Claude2 .*{head}.*another model family"
+
+        def handoff(delivery: dict, reviewer: str) -> None:
+            with (
+                mock.patch.object(ai_status, "current_actor", return_value="Claude"),
+                mock.patch.object(
+                    ai_status, "consume_external_mutation_preflight",
+                    return_value={"delivery_binding": delivery},
+                ),
+                mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+            ):
+                ai_status.command_handoff(state, [task_id, reviewer, "Review"])
+
+        def assign(reviewer: str) -> None:
+            with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
+                ai_status.command_assign(state, [task_id, "Claude", reviewer])
+
+        def reopen() -> None:
+            with (
+                mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"),
+                mock.patch.object(ai_status, "consume_external_mutation_preflight", return_value={}),
+            ):
+                ai_status.command_reopen(state, [task_id, "Rework"])
+
+        with (
+            mock.patch.object(ai_status, "load_config", return_value=config),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            before = deepcopy(state)
+            with self.assertRaisesRegex(SystemExit, f"Cannot hand off {task_id}: {refusal}"):
+                handoff(binding, "Claude2")
+            self.assertEqual(state, before)
+
+            # Another family reviews the same head; switching back is refused.
+            assign("Codex")
+            handoff(binding, "Codex")
+            self.assertEqual(state["tasks"][0]["status"], "review")
+            before = deepcopy(state)
+            with self.assertRaisesRegex(SystemExit, f"Cannot reassign task {task_id}: {refusal}"):
+                assign("Claude2")
+            self.assertEqual(state, before)
+            assign("Antigravity")
+            self.assertEqual(state["tasks"][0]["reviewer"], "Antigravity")
+
+            # A later round keeps the earlier authorship in the frozen range.
+            reopen()
+            next_head = subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                 "--allow-empty", "-m", message("evidence", None)],
+                cwd=repo, check=True,
+            ) and ai_status.run_git_command(["rev-parse", "HEAD"], cwd=repo)
+            later = {**binding, "head_sha": next_head}
+            assign("Claude2")
+            with self.assertRaisesRegex(SystemExit, "reviewer_authored_head: Claude2"):
+                handoff(later, "Claude2")
+            assign("Antigravity2")
+            handoff(later, "Antigravity2")
+            self.assertEqual(state["tasks"][0]["status"], "review")
+
+            # Commits without an LLM-Agent trailer (human work) stay eligible.
+            reopen()
+            assign("Claude2")
+            handoff({**binding, "base_sha": head, "head_sha": next_head}, "Claude2")
+            self.assertEqual(state["tasks"][0]["status"], "review")
 
     def test_handoff_rejects_owner_trailer_replay_taifex_shape(self) -> None:
         # Real shape: PR 7554, author Claude2, `LLM-Agent: Claude`, owner never changed
@@ -13842,6 +14215,116 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         }
         event["event_id"] = "ai-status-event-" + ai_status._canonical_json_sha256(event)
         return event
+
+    def _archive_audit_rows(self, *events):
+        with self._test_log_file.open("a", encoding="utf-8") as log:
+            for event in events:
+                log.write(json.dumps(event) + "\n")
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            self.assertIsNotNone(_rotate_activity_log_for_test(self._test_log_file))
+
+    def test_assignment_audits_release_unrelated_rows_and_read_through_live_tail(self):
+        class Event(dict):
+            pass
+
+        first = self._first_assignment_event()
+        tied = self._legacy_first_assignment_event(timestamp=first["ts"], new_reviewer="Codex")
+        later = self._first_assignment_event(timestamp="2026-08-19T00:00:00Z")
+        forged = dict(first, ts="2026-08-01T00:00:00Z")
+        hop = self._owner_reassignment_event()
+        self._archive_audit_rows({"type": "note"}, later, forged, hop)
+        self._archive_audit_rows(first, dict(hop, message="tampered"))
+        with self._test_log_file.open("a") as log:
+            log.write(json.dumps(tied) + "\n")
+        kwargs = dict(source="test", unavailable_message="unavailable")
+        for reader in (ai_status._audited_reassignment_events, ai_status._audited_initial_reviewer_assignment):
+            with self.subTest(reader=reader.__name__):
+                unrelated = None
+                reached_tail = False
+
+                def decode(line):
+                    nonlocal unrelated, reached_tail
+                    row = Event(common.strict_activity_json_loads(line))
+                    if row.get("type") == "note":
+                        unrelated = weakref.ref(row)
+                    if row == tied:
+                        reached_tail = True
+                        self.assertIsNotNone(unrelated)
+                        self.assertIsNone(unrelated(), "still holding the first archive's note")
+                    return row
+
+                with mock.patch.object(ai_status, "strict_activity_json_loads", decode):
+                    result = reader("REG-002", **kwargs)
+                self.assertTrue(reached_tail)
+                if reader is ai_status._audited_reassignment_events:
+                    self.assertEqual([row["event_id"] for _, row in result], [hop["event_id"]])
+                else:
+                    self.assertEqual(result[1], first)
+
+    def test_assignment_audits_fail_on_late_parse_or_read_error(self):
+        self._archive_audit_rows(self._first_assignment_event(), self._owner_reassignment_event())
+        tail = self._test_log_file.read_bytes()
+        for reader in (ai_status._audited_reassignment_events, ai_status._audited_initial_reviewer_assignment):
+            with self.subTest(reader=reader.__name__):
+                kwargs = dict(source="test", unavailable_message="audit unavailable")
+                for bad in (b'{bad}\n', b'{"nested":{"k":1,"k":2}}\n'):
+                    self._test_log_file.write_bytes(tail + bad)
+                    with self.assertRaises(ValueError):
+                        reader("REG-002", **kwargs)
+                self._test_log_file.write_bytes(tail)
+                for error in (FileNotFoundError(), RuntimeError()):
+                    with (
+                        mock.patch.object(ai_status, "read_regular_file_bytes", side_effect=error),
+                        self.assertRaisesRegex(SystemExit, "audit unavailable"),
+                    ):
+                        reader("REG-002", **kwargs)
+
+    def test_handoff_shares_only_complete_audit_between_trailers_within_one_call(self):
+        hop = audited_reassignment_event(
+            old_owner="Claude", new_owner="Claude2", old_reviewer="Codex", new_reviewer="Codex",
+            timestamp="2026-11-18T06:00:00Z",
+        )
+        self._archive_audit_rows(hop)
+        task = dict(id="REG-002", owner="Claude2", reviewer="Codex", status="in_progress")
+        repo, base, head = self._owner_trailer_repo(str(self._test_root), [
+            f"REG-002: change {i}\n\nTask-ID: REG-002\nLLM-Agent: {owner}\nReviewer: Antigravity"
+            for i, owner in enumerate(["Claude"] * 9 + ["Claude2"] * 2)
+        ])
+        binding = {
+            "kind": "pull_request", "base_sha": base, "head_sha": head,
+            "evidence_manifest": {"path": "docs/evidence/REG-002/evidence.json"},
+        }
+
+        def handoff():
+            board = dict(tasks=[dict(task)], handoffs=[], blockers=[])
+            ai_status.command_handoff(board, ["REG-002", "Codex", "Review"])
+            self.assertEqual(board["tasks"][0]["status"], "review")
+
+        with (
+            mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+            mock.patch.object(ai_status, "current_actor", return_value="Claude2"),
+            mock.patch.object(ai_status, "consume_external_mutation_preflight",
+                              return_value={ai_status.DELIVERY_BINDING_KEY: binding}),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch.object(ai_status, "_activity_events_across_sources",
+                              wraps=ai_status._activity_events_across_sources) as scans,
+            mock.patch.object(ai_status, "_verified_done_owner_reassignment",
+                              wraps=ai_status._verified_done_owner_reassignment) as verify,
+        ):
+            # Unknown reviewer history falls through to the independent owner checks.
+            handoff()
+            scans.assert_called_once()
+            self.assertEqual(verify.call_count, 9)
+            with (
+                mock.patch.object(ai_status, "read_regular_file_bytes", side_effect=FileNotFoundError),
+                self.assertRaisesRegex(SystemExit, "no audited"),
+            ):
+                handoff()
+            # Neither the previous handoff nor the partial reviewer read supplied proof.
+            self.assertEqual(scans.call_count, 3)
 
     def test_done_reviewer_reassignment_accepts_audited_first_assignment(self) -> None:
         for agent in ("Orchestrator", "Human/Ops"):

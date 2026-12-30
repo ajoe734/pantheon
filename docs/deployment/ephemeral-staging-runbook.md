@@ -71,8 +71,237 @@ bash -n scripts/deploy/staging_provision.sh scripts/deploy/staging_ops.sh script
 1. **Provisioned GCP Staging Foundation & GitHub `staging` Environment (2026-10-25)**:
    - Project `pantheon-stg-20260902` (`58603439583`, billing `017011-E5B441-28904B` active) has VPC `pantheon-staging`, subnet `pantheon-staging-asia-east1` (`10.71.0.0/24`), firewall rules `pantheon-staging-iap-ssh` (`35.235.240.0/20` -> `pantheon-iap`) and `pantheon-staging-https` (`tcp:80,443` -> `pantheon-https`), WIF pool/provider `pantheon-github-pool`/`pantheon-github-provider`, deployer SA `pantheon-stg-github-deploy@pantheon-stg-20260902.iam.gserviceaccount.com`, runtime SA `pantheon-stg-runtime@pantheon-stg-20260902.iam.gserviceaccount.com`, Artifact Registry `pantheon-releases`, private regional GCS artifact store `gs://pantheon-stg-20260902-release-artifacts` (`ASIA-EAST1`, public access prevention `enforced`, uniform bucket-level access `true`, versioning `true`, bucket-only `roles/storage.objectViewer` for staging + prod CI deployers, zero objects/secrets uploaded), instance template `pantheon-stg-template-20261024`, and GitHub `staging` Environment variables including `STAGING_RUNTIME_SERVICE_ACCOUNT` configured (evidence `/tmp/pantheon-launch-resume-20261025/cloud-1554/summary.json`, `/tmp/pantheon-launch-resume-20261025/cloud-1554/artifact-store/summary.json`, and `/tmp/pantheon-launch-resume-20261025/cloud-1554/github-environment-variables-full-after.json`).
 2. **Remaining Hosted Prerequisites (`external_wait`)**:
-   - Wait for `DEV-SIX-AREA-HOSTED-CLOSEOUT-20261002` (`Root01a11`) to produce a genuinely `dev_verified` release manifest and populate the sanitized non-production snapshot `pantheon-stg-sanitized-seed-20261024`.
+   - Use a genuinely `dev_verified` release manifest and a freshly verified seed from the procedure below.
    - Execute two consecutive live ephemeral staging releases starting from zero staging resources, passing all live verification gates, and destroying all owned VM/disks/IP resources with verified zero lingering inventory.
+
+### Refresh the sanitized seed before a rehearsal
+
+Use [the seed builder](../../scripts/deploy/staging_build_sanitized_seed.py) on demand.
+The snapshot name uses the build date in UTC and a new positive revision. Never
+extend an old seed by changing its metadata. Treat the interval from `created_at`
+to `created_at + retention_days` as half-open. Choose 1 through 7 days and leave
+time for the entire rehearsal. The shared metadata validator checks the range
+only. Check age before every dispatch, including reuse.
+
+**Offline rehearsal** needs Python 3 and no credentials. It uses a built-in
+fixture and creates a new private directory. Keep the three files only for
+inspection and remove them with the scratch workspace. Live mode cannot import
+this fixture.
+
+```bash
+set -euo pipefail
+builder=scripts/deploy/staging_build_sanitized_seed.py
+name="pantheon-stg-sanitized-seed-$(date -u +%Y%m%d)-v1"
+scratch=$(mktemp -d)
+python3 "$builder" --dry-run --snapshot-name "$name" --retention-days 7 --output "$scratch/seed"
+cat "$scratch/seed/sanitized/snapshot-metadata.json"
+```
+
+**Authorized refresh only.** Live commands read Dev and create billable staging
+resources. Use an isolated operator session with IAP access on Dev and Staging,
+OS Login on Staging, noninteractive sudo, permission to read the staging Postgres
+secret, and scoped staging GCE create/list/delete permissions. Do not enable OS
+Login on Dev, and do not grant the builder VM a service account.
+Do not run during a staging release. Confirm the [current Dev identity](vm-dev-staging-prod-management-plan.md#31-dev),
+the staging project `pantheon-stg-20260902` and zone `asia-east1-b`. The source
+is fixed to the pinned Dev instance, `pantheon-postgres-1`, local Unix socket,
+database `pantheon` and read-only transactions. No DSN, arbitrary host, file
+or source snapshot can be supplied.
+
+The builder creates its temporary Staging VM with `enable-oslogin=TRUE` and
+`block-project-ssh-keys=TRUE`, reads back the VM identity and metadata before
+its first SSH connection (stopping and cleaning up on any missing or mismatched
+value, or unexpected `ssh-keys`/`sshKeys` VM metadata), passes
+`--tunnel-through-iap` and `--ssh-key-expire-after=30m` on every Staging
+`gcloud compute ssh` call, and compares `pantheon-stg-20260902`
+`commonInstanceMetadata` before and after every run (including failure and
+exception paths) without modifying project metadata.
+
+On Dev (`pantheon-dev-20260902` / `pantheon-dev-deploy`), the builder **never**
+calls `gcloud compute ssh` and **never** passes `--ssh-key-expire-after`,
+because either can register or update keys in metadata. Every Dev connection
+(`dev_schema` preview, schema digest verification, and read-only sample export)
+uses the same single hardened path: system `ssh` with `-F /dev/null`,
+`BatchMode=yes`, `IdentitiesOnly=yes`, `StrictHostKeyChecking=yes`,
+`GlobalKnownHostsFile=/dev/null`, `HostKeyAlias=35.194.154.62`, `CheckHostIP=no`,
+`ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`, `ControlMaster=no`,
+`ControlPath=none`, a transient `0600` pinned `known_hosts` file (written inside
+a temporary directory and removed on exit), and
+`ProxyCommand="gcloud --project=pantheon-dev-20260902 --quiet compute start-iap-tunnel pantheon-dev-deploy 22 --listen-on-stdin --zone=asia-east1-b"`.
+Host identity is verified twice: against the caller-supplied pinned public host
+key(s) matching GitHub variable `DEV_DEPLOY_SSH_KNOWN_HOSTS` (never
+`ssh-keyscan`) and inside the SSH session via GCE metadata (`project/project-id`,
+`instance/name`, and `instance/id`). Immediately before and after **each** Dev
+SSH call (including failure paths), the builder snapshots and compares Dev VM
+metadata (`fingerprint` and items) and Dev project `commonInstanceMetadata`
+(`fingerprint` and items) and fails closed if either changes.
+
+Caller-supplied Dev SSH inputs (via environment variables or matching CLI flags
+for `--live`):
+- `DEV_DEPLOY_SSH_USER` (`--dev-ssh-user`): required when Dev OS Login is
+  disabled; when Dev OS Login is enabled, must match a Linux POSIX account if
+  supplied (otherwise the primary Linux account is used).
+- `DEV_DEPLOY_SSH_KEY_FILE` (`--dev-ssh-key-file`): absolute path to a regular,
+  non-symlink, owner-only (`0600`/`0400`) private key file whose public key is
+  **already registered and unexpired** on Dev. Missing, expired, or mismatched
+  keys stop immediately; the builder never auto-registers keys.
+- `DEV_DEPLOY_SSH_KNOWN_HOSTS` or `DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE`
+  (`--dev-known-hosts-file`): pinned OpenSSH public host key(s) for
+  `35.194.154.62` (exact entries matching GitHub variable
+  `DEV_DEPLOY_SSH_KNOWN_HOSTS`; wildcards, negated patterns, `@revoked`, and
+  `@cert-authority` lines are rejected; when both env text and file are
+  supplied, their extracted pinned entries must match).
+
+How the builder verifies the existing Dev SSH key before calling `ssh`:
+- Before **each** Dev SSH connection, the builder re-validates the key file
+  (`O_NOFOLLOW`, regular, non-empty, owner-only permissions), stages a
+  transient `0600` private copy inside a temporary directory (removed on exit)
+  that is passed directly to `ssh -i`, and verifies the derived public key
+  still matches the initially resolved key so mid-run key replacement stops
+  immediately. Expiration checks use full-precision UTC sampled after reading
+  the remote metadata or OS Login profile and immediately before connecting.
+- When effective Dev OS Login is **disabled** or unset (`enable-oslogin` on VM
+  takes precedence; otherwise project `commonInstanceMetadata`, defaulting to
+  disabled): checks effective `ssh-keys` metadata (VM `ssh-keys`, plus project
+  `ssh-keys` unless VM `block-project-ssh-keys` is `true`) for the exact
+  `DEV_DEPLOY_SSH_USER` and public key blob. For `google-ssh` entries, parses
+  `expireOn` and requires it to be strictly in the future; stops without
+  connecting if missing, malformed, or expired.
+- When effective Dev OS Login is **enabled**: calls read-only
+  `gcloud compute os-login describe-profile --project=pantheon-dev-20260902 --format=json`
+  and requires the exact public key blob to be present and unexpired
+  (`expirationTimeUsec` absent or strictly in the future) plus a matching Linux
+  POSIX account, still connecting via `start-iap-tunnel` + system `ssh` with
+  zero key registration or metadata writes.
+
+Required operator permissions (no credentials stored in this repository):
+- **Staging (`pantheon-stg-20260902`)**: IAP tunnel access
+  (`roles/iap.tunnelResourceAccessor`), OS Login admin
+  (`roles/compute.osAdminLogin`, required for noninteractive `sudo -n`), scoped
+  GCE create/list/delete/describe for instances, disks, and snapshots plus
+  read-only `compute.projects.get` (`gcloud compute project-info describe`;
+  do not grant `compute.projects.setCommonInstanceMetadata`), and Secret Manager
+  accessor (`roles/secretmanager.secretAccessor`) for
+  `pantheon-stg-postgres-password` or `pantheon-staging-postgres-password`.
+  No `iam.serviceAccounts.actAs` is required because the builder VM uses
+  `--no-service-account`.
+- **Dev (`pantheon-dev-20260902`)**: read-only `compute.instances.get`
+  (`gcloud compute instances describe`), read-only `compute.projects.get`
+  (`gcloud compute project-info describe`), IAP tunnel access
+  (`roles/iap.tunnelResourceAccessor`), an existing registered unexpired SSH key
+  with `sudo -n docker exec` for read-only `pg_dump`/`psql`, and (only if Dev
+  OS Login is enabled) read-only `compute.os-login describe-profile` access. Do
+  not grant `compute.projects.setCommonInstanceMetadata` or
+  `compute.instances.setMetadata`. The builder never writes Dev metadata and
+  never enables OS Login on Dev.
+
+On Staging, OS Login stores ephemeral SSH keys on the operator's personal OS
+Login profile (not in staging project metadata) with a 30-minute expiry
+(`--ssh-key-expire-after=30m`) refreshed on each Staging SSH call. Isolate the
+SSH key used for Staging builds (use a dedicated isolated key/session rather
+than reusing a shared operator key): if the same public key is already
+registered on the OS Login profile, `gcloud` updates that existing key's
+expiration timestamp, which can shorten a shared key's lifetime. Expired keys
+are rejected automatically; to inspect or remove residual Staging OS Login keys
+early, check `gcloud compute os-login ssh-keys list` and match the exact
+isolated key fingerprint before deleting so no shared key is removed, then
+verify staging project metadata remained clean:
+
+```bash
+gcloud compute os-login ssh-keys list
+gcloud compute os-login ssh-keys remove --key=<fingerprint-or-key-file>
+gcloud compute project-info describe --project=pantheon-stg-20260902 --format='yaml(commonInstanceMetadata)'
+```
+
+1. Read the GitHub `staging` Environment image and the pinned Dev host keys
+   before exporting the schema. The builder defaults to
+   `postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685`
+   (Debian/glibc). Both `STAGING_POSTGRES_IMAGE` and `--postgres-image`, when
+   supplied, must match this exact pin. Neither overrides the other. Stop if
+   the variable is missing, empty or different. Bootstrap falls back to Alpine
+   when the variable is absent or empty. Restoring a physical PostgreSQL data
+   directory across musl and glibc risks a collation mismatch.
+
+   ```bash
+   STAGING_POSTGRES_IMAGE=$(gh api repos/ajoe734/pantheon/environments/staging/variables/STAGING_POSTGRES_IMAGE --jq '.value')
+   DEV_DEPLOY_SSH_KNOWN_HOSTS=$(gh api repos/ajoe734/pantheon/environments/dev/variables/DEV_DEPLOY_SSH_KNOWN_HOSTS --jq '.value')
+   export STAGING_POSTGRES_IMAGE DEV_DEPLOY_SSH_KNOWN_HOSTS
+   export DEV_DEPLOY_SSH_USER="<existing-registered-dev-ssh-user>"
+   export DEV_DEPLOY_SSH_KEY_FILE="<absolute-path-to-existing-0600-key-file>"
+   ```
+
+   Review the schema-only SQL on a protected workstation before authorizing its
+   SHA-256. The following read-only export uses the builder's Dev IAP+SSH path,
+   pinned host key, key registration/expiry check, before/after Dev metadata
+   fingerprint checks, and normalizes the random pg_dump restrict key. Inspect
+   for executable code, foreign references, sensitive defaults and credentials.
+   Reject unsafe SQL. Keep the reviewed digest independently and discard the
+   protected scratch copy after review. Do not derive approval from the live
+   build's own output.
+
+   ```bash
+   umask 077
+   python3 -c 'from scripts.deploy.staging_build_sanitized_seed import dev_schema; import sys; sys.stdout.buffer.write(dev_schema())' > "$scratch/dev-schema.sql"
+   sha256sum "$scratch/dev-schema.sql"
+   ```
+
+2. Set `REVIEWED_SCHEMA_SHA256` to the approved `sha256:<64 lowercase hex>`.
+   Use the exact `STAGING_POSTGRES_PASSWORD_GSM_NAME` and Postgres image from
+   the GitHub `staging` Environment. The allowed secret names are
+   `pantheon-stg-postgres-password` and `pantheon-staging-postgres-password`.
+   Postgres reads the isolated password from VM tmpfs at initialization.
+   The disk contains the PostgreSQL authentication verifier. Refresh the seed
+   after any rotation. No raw password goes into the snapshot or command line.
+
+   ```bash
+   python3 "$builder" --live --snapshot-name "$name" --retention-days 7 \
+     --postgres-image "${STAGING_POSTGRES_IMAGE:?}" \
+     --schema-sha256 "${REVIEWED_SCHEMA_SHA256:?}" \
+     --password-secret "${STAGING_POSTGRES_PASSWORD_GSM_NAME:?}" \
+     --dev-ssh-user "${DEV_DEPLOY_SSH_USER:?}" \
+     --dev-ssh-key-file "${DEV_DEPLOY_SSH_KEY_FILE:?}"
+   gcloud compute snapshots describe "$name" --project=pantheon-stg-20260902 \
+     --format='yaml(id,name,status,sourceDiskId,creationTimestamp,labels)'
+   ```
+
+   The only row sample is up to 20 Dev telemetry cursors and timestamps.
+   Event identifiers are derived from the cursor, the event type is fixed,
+   and payloads are empty. Every other application relation must read back
+   empty. The builder checks the pinned DDL bytes, restores that DDL, compares
+   the full catalog and recomputes the canonical table digest from Postgres.
+   `schema_migration_sha256` identifies the seed DDL. The release manifest's
+   `migration_set_sha256` independently identifies the forward migration set.
+   The cleanly stopped 100 GB ext4 disk has `postgres/` and
+   `sanitized/snapshot-metadata.json` at its root, as expected by
+   the `--source-snapshot` restore in `staging_provision.sh`, bootstrap and the pre-start collector.
+
+3. Only after exit 0, `dry_run=false`, matching name, `READY`, fresh expiry and
+   verified temporary cleanup, update and read back the **staging Environment**
+   variable. Keep the previous name for rollback only while still valid.
+   This does not dispatch a release.
+
+   ```bash
+   gh variable set STAGING_SANITIZED_SNAPSHOT --repo ajoe734/pantheon --env staging --body "$name"
+   gh variable get STAGING_SANITIZED_SNAPSHOT --repo ajoe734/pantheon --env staging
+   ```
+
+**Limits and recovery.** Each invocation uses one e2-standard-2 VM, one ephemeral
+IP and two pd-balanced disks (20 GB boot and 100 GB data). The boot disk
+serializes builds. Exit cleanup checks the build label and resource IDs before
+deleting temporary resources. The existing orphan sweeper can discover them
+after two hours. On failure, leave the variable unchanged. Use the printed
+`seed_build` token with `gcloud compute instances list`, `disks list` and
+`snapshots list` in the staging project (`--filter=labels.seed_build=TOKEN`).
+Check IDs and ownership before recovering failed cleanup. Never delete by
+name alone. A collision requires a new revision or resolution of the prior build.
+
+At rest allow at most two seed snapshots including the predecessor, each from
+a 100 GB disk. Growth is zero on idle days and at most one such snapshot per
+successful refresh. **Expiry labels do not delete snapshots.** After cutover
+and when no release uses the old snapshot, the operator must remove the
+superseded snapshot, and remove every retained seed by its expiry. Confirm the
+exact ID, name, staging project and release references before deletion. Recheck
+inventory afterwards. The builder never prunes prior snapshots.
 
 ## Accepted image runtime wiring
 
@@ -96,4 +325,4 @@ Bootstrap renders only the accepted FE `pantheon.fe.public-runtime-config.v1` fi
 
 Required hosted inputs (public isolated Identity config, supplied by the operator after GCP auth; no fallback, bootstrap fails closed with `PUBLIC_IDENTITY_CONFIG_MISSING`): `STAGING_PUBLIC_GCP_IDENTITY_API_KEY`, `STAGING_PUBLIC_GCP_IDENTITY_PROJECT_ID`, `STAGING_PUBLIC_GCP_IDENTITY_AUTH_DOMAIN`; optional `STAGING_PUBLIC_GCP_IDENTITY_ISSUER`, `STAGING_PUBLIC_GCP_IDENTITY_AUDIENCE`.
 
-Collector image contract: `pantheon-staging-collect-gates` does not require custom `org.pantheon.*` image labels. Migration/compatibility identity is proven from the exact manifest, `migration-spec.json` hash match, live catalog (every non-system app schema, schema-qualified) before/after, and old-app-new-schema and backup-restore observations. The product has no `schema_migrations` table: forward migration applies the versioned SQL from the release manifest's `backend.commit` (`services/trade_journey/migrations/*.sql`, fetched/archived from `manifest["backend"]["commit"]`, rendered and verified against `manifest["migration_set_sha256"]` by `prod_preflight.py migration render` during bundle assembly, and installed at `/var/lib/pantheon-staging-root/state/migration-material/`); the set digest is sha256 of sorted `<file-sha256>  <name>\n` lines and must equal the manifest `migration_set_sha256`. Sanitized data covers only the real tables `telemetry_events`, `loop_controller_records`, `trade_journey_action_ledger`; backup/restore also archives the durable owner stores `bff`, `runtime`, `governance`, `product` from a single consistent frozen copy and compares catalog hash, row counts and file manifest. Acknowledged owner state is proven through each owner's native store, whatever backend it selects: the collector writes `stg-ack-<release_id>` via the governance approval-decision store (PostgreSQL or JSON per `GOVERNANCE_STORE_BACKEND`, at the container's configured path) and the BFF session-lifecycle store inside the running containers, recreates the owner, reads the record back, and checks the restored owner-store archive for file-backed records. An unused JSON directory of a PG-backed owner may be empty; runtime-manager state files, when present at their configured `/data/runtime` paths, must be valid JSON.
+Collector image contract: `pantheon-staging-collect-gates` does not require custom `org.pantheon.*` image labels. Migration/compatibility identity is proven from the exact manifest, `migration-spec.json` hash match, live catalog (every non-system app schema, schema-qualified) before/after, and old-app-new-schema and backup-restore observations. The product has no `schema_migrations` table: forward migration applies the versioned SQL from the release manifest's `backend.commit` (`services/trade_journey/migrations/*.sql`, fetched/archived from `manifest["backend"]["commit"]`, rendered and verified against `manifest["migration_set_sha256"]` by `prod_preflight.py migration render` during bundle assembly, and installed at `/var/lib/pantheon-staging-root/state/migration-material/`); the set digest is sha256 of sorted `<file-sha256>  <name>\n` lines and must equal the manifest `migration_set_sha256`. Seed validation covers all catalog relations including empty tables; backup/restore also archives the durable owner stores `bff`, `runtime`, `governance`, `product` from a single consistent frozen copy and compares catalog hash, row counts and file manifest. Acknowledged owner state is proven through each owner's native store, whatever backend it selects: the collector writes `stg-ack-<release_id>` via the governance approval-decision store (PostgreSQL or JSON per `GOVERNANCE_STORE_BACKEND`, at the container's configured path) and the BFF session-lifecycle store inside the running containers, recreates the owner, reads the record back, and checks the restored owner-store archive for file-backed records. An unused JSON directory of a PG-backed owner may be empty; runtime-manager state files, when present at their configured `/data/runtime` paths, must be valid JSON.

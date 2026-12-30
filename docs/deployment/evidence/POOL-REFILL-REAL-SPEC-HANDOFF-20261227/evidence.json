@@ -1,0 +1,178 @@
+{
+  "task_id": "POOL-REFILL-REAL-SPEC-HANDOFF-20261227",
+  "register_attachment": {
+    "class": "RC2 WP2.1 strategy discovery",
+    "source": "docs/operations/problem-register.md:1498,1501",
+    "continues": [
+      "POOL-REFILL-MATCH-REGISTRATION-20261222",
+      "#9374"
+    ]
+  },
+  "base": "8ba7cd39a3099002d0f6af443b167ede4493b725",
+  "scope": "Demand discovery and ticket family projection only. No change to service principals, tenant filtering, thresholds, hard blockers, admission, trial counts, registration proof, probes or #9396 resource controls.",
+  "hosted_read_only": {
+    "when_utc": "2026-12-26 21:37-21:43",
+    "bff_version_only": "f393f43e8122830e827b88e06913344cfa84309a",
+    "method": "Read on pantheon-dev-deploy via SSH with a 48 s outer deadline for the registry and 30 s for the demand file. python -B via stdin in running containers. No hosted mutations, trade, reconciliation or acceptance run.",
+    "registry": "One tenant-dev HttpPoolCyclePorts.read_strategy_specs page window from persona. Filter by exact strategy ids in the test fixture. Extract metadata.feature_hints and declared families only.",
+    "window": {
+      "specs_seen": 2000,
+      "pages": 40,
+      "bytes": 10272889,
+      "seconds": 18.651,
+      "partial": true,
+      "stop_reason": "page_cap",
+      "resumed": false,
+      "max_pages": 40,
+      "page_size": 50,
+      "budget_seconds": 30.0
+    },
+    "nonempty_hints_in_window": 107,
+    "specs": [
+      {
+        "strategy_id": "strat-collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911-68fc94100256",
+        "hints": [
+          "tw_monthly_revenue.yoy",
+          "tw_monthly_revenue.mom",
+          "tw_monthly_revenue.revenue"
+        ],
+        "declared": []
+      },
+      {
+        "strategy_id": "strat-collector:collector-news-rss:news-udn-9902955:ff0275d51627-8687857763ed",
+        "hints": [
+          "tw_price_daily.close",
+          "tw_price_daily.volume",
+          "tw_community_attention.attention_zscore",
+          "tw_industry_classification.industry_code",
+          "tw_monthly_revenue.yoy"
+        ],
+        "declared": []
+      },
+      {
+        "strategy_id": "strat-collector:collector-news-rss:news-udn-9909307:036baec87257-15a2843b7bc7",
+        "hints": [
+          "tw_monthly_revenue.mom",
+          "tw_monthly_revenue.yoy",
+          "tw_quarterly_statements.eps"
+        ],
+        "declared": []
+      }
+    ],
+    "history": "Read research-orchestrator-svc /data/research-orchestrator/research_demands.json once per snapshot under an 8 MiB limit. Filter tenant-dev and these three demand ids. Join last_run.match_requests to template_search.match_evaluations by match_id. All nine scores 49, requests with empty families, terminal no_eligible_template with no_registered_template_for_families and old nonempty text tokens. No declared family. The running persona image lacked hinted_strategy_families. Replaying these hints on the origin/dev baseline returned no family for all three.",
+    "demands": [
+      {
+        "persona_id": "persona-2448c7053e33ea48da47",
+        "demand_id": "rd-c5d1213ec240f1a19c65",
+        "cycles": 14,
+        "attempts": 13,
+        "matches_in_spec_order": [
+          "psm-fe0dbb455b934e60",
+          "psm-5a89426f64882f5b",
+          "psm-f4b6e3a44f99dac7"
+        ],
+        "reopened_locally": "psm-5a89426f64882f5b"
+      },
+      {
+        "persona_id": "persona-6507750312870d03a241",
+        "demand_id": "rd-4ce801eb63a859cb49ec",
+        "cycles": 14,
+        "attempts": 17,
+        "matches_in_spec_order": [
+          "psm-b663150ddd77a404",
+          "psm-3563eda473e8bfa9",
+          "psm-93bac85ccd109501"
+        ],
+        "reopened_locally": "psm-3563eda473e8bfa9"
+      },
+      {
+        "persona_id": "persona-ee7112a829d38b9135ac",
+        "demand_id": "rd-274954370399a74a80d6",
+        "cycles": 9,
+        "attempts": 18,
+        "matches_in_spec_order": [
+          "psm-2ac65bd94b4e9c1b",
+          "psm-618934c32b372e08",
+          "psm-715beef0aadcd7e7"
+        ],
+        "reopened_locally": "psm-618934c32b372e08"
+      }
+    ],
+    "offline_replay": "For each actual match verify _stable_match_id using its persona and strategy id. Pass the three captured hint arrays through _candidate_from_strategy_spec, PoolAutonomyCycle._match_requests, _reopen_refused_matches and _pending_match_requests against copies of the actual evaluations. Exactly one volume request (UDN 9902955) per demand became pending. The other two refusals stayed terminal. This checks request eligibility only."
+  },
+  "selection": "Match whole tw_price_daily.volume after case and outer whitespace normalization. Both qlib_alpha158 and alpha101 time-series catalogs use tw_price_volume.volume in volume templates. This is a family hint only. No dataset substitution. Explicit declarations take precedence even when unsupported. Before top three, stable partition only no_eligible_template and new or changed supported ticket slots. Respect the eight-family projection, bare tried names and exhausted library-specific families. Research still decides live eligibility and assigns attempts.",
+  "gate_replay": "Local integration uses the recorded TWSE bars, registered qlib_alpha158:CORR5, SharedReplicationGate and TemplateCandidateRegistrar with in-process owners. The rejection runs the actual backtest. The success case supplies the existing recorded protocol fixture through the gate, then checks Registry and the approval decision. It demonstrates registration wiring, not profitability or hosted approval. Rediscovery with a different family preserves both outcomes and spends no additional trial.",
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_writer": false,
+    "new_fields": false,
+    "cadence": "Existing daily pool cycle per open demand. Three primary demands of four open tenant-dev demands at read time. Six rows in the 3256331 B file. No additional polling or runtime registry reads.",
+    "proposed_manifest_entries": [
+      {
+        "owner": "research",
+        "kind": "JSON file",
+        "pattern": "/data/research-orchestrator/research_demands.json",
+        "writer": "ResearchDemandStore.record_discovery and record_template_search",
+        "bound_proof": "DEMAND_DISCOVERY_MAX_MATCHES=3, PoolAutonomyCycle.MATCH_REQUEST_LIMIT=8, match_request_families <=8 names, MATCH_EVALUATION_LIMIT=16, DEMAND_TTL=30 days, CLOSED_COMPACT_AFTER=60 days.",
+        "size_and_growth": "On each primary demand the standalone indented request array changed from 723 to 743 B in replay (+60 B total once). Replaced each cycle with zero cumulative request growth. Up to 3 distinct new ticket actions/demand/day, ~419-429 B/action locally, ~5.2 KB/day at 4 demands if all rotate. Existing successful actions deduplicate by match and action. No new search budget. Existing search budget 10 new trials per demand per daily run, 600 s start limit, about 1.2 MB/day at 4 demands per existing manifest, plus reuse and registration.",
+        "cap_and_cleanup": "Latest requests overwrite, oldest evaluations drop above 16. Search attempts once per template per demand (171 time-series templates in current catalog). Closed demands compact heavy attempt bodies 60 days after expiry. Readable actions and rows remain, with no whole-file byte cap or deletion verified."
+      },
+      {
+        "owner": "research",
+        "kind": "PostgreSQL",
+        "pattern": "research.research_tickets",
+        "writer": "ResearchWriteOwner.create_research_ticket",
+        "bound_proof": "PoolAutonomyCycle._discover receipts and HttpPoolCyclePorts.execute_match_action deterministic ticket id and GET before create. At most three matched tickets per demand per daily discovery.",
+        "size_and_growth": "Local fixture 781-791 B per ticket JSON before database overhead. At four open demands up to 12 new matched tickets/day (~9.5 KB payload) if all slots rotate. Zero duplicate tickets for unchanged successful actions.",
+        "cap_and_cleanup": "No change to ticket lifecycle. Existing audit tickets retained, no verified table-wide cap or automatic purge."
+      }
+    ]
+  },
+  "residual_findings": [
+    "Existing cumulative receipt and ticket retention has no verified global size limit. Track under RC3 WP3.1 with serialized manifest sync. No manifest edit in this task.",
+    "RC1 required-check timing, problem-register.md:1205. The refresh suite timeout remains unclassified. TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 already owns the file. No workflow, refresh, gate or timeout changes here."
+  ],
+  "ci_return_20261227": {
+    "pr": 9406,
+    "returned_head": "b6416a24b82bb19f55ade33ac719434af812f70c",
+    "returned_base": "9a8d2ecedcae8c84c2b2c44abf0e6e1e475c3a36",
+    "actions": "Run 52014040536 job 160836254512 step 5, shard 1 of 3. 331 files passed. Only scripts/test_dev_tw_market_refresh.py timed out at 600.0 s. The runner replaces captured output on timeout. No failing test node or assertion was reported.",
+    "controls": "The same file passed all 297 tests in job 160833149427 (#9400, 522.5 s) and job 160834218901 (#9407, 456.6 s). Their heads, the returned base and head, and the refreshed candidate have identical blobs for that test, deploy_nonprod_vm.sh, ci_test_inventory.py, branch-ci.yml and dev-tw-market-refresh.yml. Timing alone cannot establish the cause.",
+    "local_comparison": {
+      "setup": "Separate git archives and provisioned Python 3.12 environments for returned_base and returned_head, running concurrently on the same worker. Initial 85 s setup deadlines expired before pytest started. Provisioning succeeded on retry.",
+      "command": "timeout -k 10 600 python -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_dev_tw_market_refresh.py --durations=5",
+      "base": "00:06:18 to 00:16:18 UTC, exit 124",
+      "head": "00:06:19 to 00:16:19 UTC, exit 124",
+      "result": "Both timed out on 2026-12-27 with no assertion reported before termination. Neither counts as passed. The symptom reproduces without this patch. Full shard verification belongs to the new GitHub Actions run."
+    },
+    "refresh_base": "12f4d53d93e8fc4f1eb62736ee25de59b824197f",
+    "tested_source": "7fbb518aabc57e3fed0d062266f367926af07a4c",
+    "composition": "Includes #9396 from dev. No further product changes from the returned head. The fourth-ticket test now runs a one-trial search with qlib_alpha158:CORR5, checks that only the promoted match owns the trial and compares all three refusal records including the displaced one.",
+    "offline_comparison": "Reused the captured hints, persona ids and nine match ids above with two refusal fixtures (empty families and the legacy token actual). For each persona and fixture, the returned base kept three refusals. The refreshed candidate made only the listed UDN 9902955 volume match pending and retained both other refusals. Both runs exited 0. No new hosted reads or writes.",
+    "focused_replay": [
+      "timeout -k 15 720 python -m pytest -q services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py --tb=short --disable-warnings --durations=5 (163 passed, 230.58 s, exit 0)",
+      "timeout -k 15 720 python -m pytest -q services/control-plane/persona/test_persona_strategy_discovery.py services/research/tests/test_research_demand.py services/research/tests/test_persona_demand_routes_auth.py services/research/tests/test_template_match_receipts.py --tb=short --disable-warnings --durations=4 (87 passed, 197.30 s, exit 0)",
+      "timeout -k 15 300 python -m pytest -q services/research/tests/test_template_demand_search.py -k 'reopened_refusal or newly_supplied_family or search_in_flight or scored_seed_match or match_that_fails or match_without_a_registered' --tb=short --disable-warnings (16 passed, 110 deselected, 17.50 s, exit 0)"
+    ]
+  },
+  "verification": {
+    "interpreter": "Checkout provisioned under mktemp -d with scripts/dev/provision_python_distribution.py --venv-dir. All commands below used its python. Exit 0 on each.",
+    "batches": [
+      {
+        "command": "timeout 540 python -m pytest -q services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py --tb=short --disable-warnings --durations=4",
+        "passed": 163
+      },
+      {
+        "command": "timeout 540 python -m pytest -q services/control-plane/persona/test_persona_strategy_discovery.py services/research/tests/test_research_demand.py services/research/tests/test_persona_demand_routes_auth.py services/research/tests/test_template_match_receipts.py --tb=short --disable-warnings --durations=4",
+        "passed": 87
+      },
+      {
+        "command": "timeout 180 python -m pytest -q services/research/tests/test_template_demand_search.py -k 'reopened_refusal or newly_supplied_family or search_in_flight or scored_seed_match or match_that_fails or match_without_a_registered' --tb=short --disable-warnings",
+        "passed": 16,
+        "deselected": 110
+      }
+    ],
+    "superseded_batch": "Combined 270 s run reached timeout (124). Only terminal split runs counted.",
+    "observations": "The three higher-score tickets had one unchanged refused catalog family and two absent families. After search the lower-score fourth ticket entered the three, and no successful action repeated. Exhausting both volume libraries or declaring carry blocked priority. Original no-match, hard block, tenant and role tests passed."
+  }
+}

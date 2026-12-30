@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,9 +28,16 @@ from .backfill import (
     two_year_range,
 )
 from .bundle import pack_bundles, prune_bundles, utc_iso
-from .config import DEFAULT_POLICY_PATH, load_collector_config
+from .config import DEFAULT_POLICY_PATH, CollectorConfig, CollectorConfigError, load_collector_config
 from .privacy import AuthorHasher
-from .runner import CollectorRunner
+from .runner import (
+    VOLUME_COMPONENTS_RUN_PREFIX,
+    VOLUME_COMPONENTS_SOURCE,
+    CollectorRunner,
+    parse_volume_component_symbols,
+    validate_volume_component_run_id,
+)
+from .spiders import TWSE_VOLUME_COMPONENT_REPORTS
 
 
 CLOSE_CAPTURE_LOCK = Path("state") / "close-capture.lock"
@@ -90,6 +98,52 @@ def _add_range_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--trading-days", type=int, default=None, help="Last N trading days instead of a start date")
 
 
+def _run_volume_components(parser: argparse.ArgumentParser, args: argparse.Namespace,
+                           config: CollectorConfig) -> int:
+    if args.source != VOLUME_COMPONENTS_SOURCE:
+        parser.error(f"--volume-components is only supported for {VOLUME_COMPONENTS_SOURCE}")
+    symbols, problem = parse_volume_component_symbols(
+        [s.strip() for s in (args.symbols or "").split(",") if s.strip()]
+    )
+    if problem == "invalid_symbol_list":
+        parser.error("--volume-components received invalid --symbols; no request was made")
+    if not symbols:
+        parser.error("--volume-components requires --symbols; the whole market is never collected")
+    if args.start_month or args.end_month or not (args.start_date or args.trading_days):
+        parser.error("--volume-components requires --start-date or --trading-days")
+    try:
+        dates = resolve_dates(start_date=args.start_date, end_date=args.end_date,
+                              trading_days=args.trading_days, now_iso=utc_iso())
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not dates:
+        parser.error("no trading date in the requested range")
+    cap = config.get_source(args.source).max_requests_per_run
+    requests = len(dates) * len(TWSE_VOLUME_COMPONENT_REPORTS)
+    if requests > cap:
+        parser.error(f"{requests} report requests exceed max_requests_per_run={cap}; no request was made")
+    run_id = args.run_id or _utcnow().strftime(f"{VOLUME_COMPONENTS_RUN_PREFIX}%Y%m%dT%H%M%SZ")
+    try:
+        validate_volume_component_run_id(run_id)
+    except CollectorConfigError as exc:
+        parser.error(str(exc))
+    runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
+    outcome = runner.run_volume_components(run_id=run_id, dates=dates, symbols_filter=symbols)
+    rows = [json.loads(line) for line in outcome.bundle.items_path.read_text(encoding="utf-8").splitlines()]
+    print(json.dumps({
+        "source_id": outcome.source_id,
+        "run_id": outcome.run_id,
+        "status": outcome.status,
+        "dates": dates,
+        "bundle_dates": sorted({str(row["trade_date"]) for row in rows if row.get("trade_date")}),
+        "items": len(rows),
+        "missing_symbols": sorted(set(symbols) - {row["symbol"] for row in rows}),
+        "bundle_dir": str(outcome.bundle.bundle_dir),
+        "bundle_sha256": outcome.bundle.manifest["bundle_sha256"],
+    }, indent=2, sort_keys=True))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="collector_stack",
@@ -118,6 +172,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p = sub.add_parser("run", help="Run one collector source and write a bundle")
     run_p.add_argument("--source", required=True, help="Source ID from fetch-policy.json")
     run_p.add_argument("--run-id", default=None, help="Explicit run ID (defaults to UTC timestamp)")
+    run_p.add_argument(
+        "--volume-components", action="store_true",
+        help="One-off run of the TWSE odd-lot, fixed-price and block volume reports (needs --symbols and dates)",
+    )
+    run_p.add_argument("--symbols", default=None, help="Comma-separated minute-bar symbols for --volume-components")
 
     _add_range_args(run_p)
     bf = sub.add_parser(
@@ -213,8 +272,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 unpacked_retained_count=len(pruned.unpacked_retained),
                 unpacked_retained_paths=[str(p) for p in pruned.unpacked_retained[:50]],
             )
+        if pruned.damaged:
+            report.update(status="damaged_evidence_kept", damaged_paths=[str(p) for p in pruned.damaged[:50]])
         print(json.dumps(report, indent=2))
-        return 0
+        return 2 if pruned.damaged else 0
 
     if args.command == "pack-bundles":
         packed = pack_bundles(
@@ -287,7 +348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if result.get("ok") else 2
 
     if args.command == "capture-close":
-        from .runner import capture_post_close_suspension, capture_same_day_close
+        from .runner import capture_post_close_suspension, capture_same_day_close, capture_volume_components
 
         try:
             now_dt = (
@@ -299,7 +360,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(exc))
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
+        tick_start = time.monotonic()  # ``now_dt`` names this moment
         runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
+        runner.tick_clock_start = tick_start  # a price refusal is dated from when it arrived
         with _close_capture_running(args.root_dir):
             result = capture_same_day_close(runner, now=now_dt)
             # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: same tick, same process, after the price close.
@@ -317,10 +380,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "sources": {},
                 }
                 suspension_retry = True
+            try:
+                components = capture_volume_components(runner, now=now_dt, clock_start=tick_start)
+                components_payload = components.to_dict()
+                components_retry = components.retry_needed
+            except Exception as exc:  # noqa: BLE001 - same rule as above
+                components_payload = {"trade_date": result.trade_date, "state": f"failed:{type(exc).__name__}",
+                                      "sources": {}}
+                components_retry = True
         payload = result.to_dict()
         payload["post_close_suspension"] = suspension_payload
+        if components_payload["state"] not in {"outside_window", "not_trading_day"}:
+            payload["volume_components"] = components_payload
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 2 if result.retry_needed or suspension_retry else 0
+        return 2 if result.retry_needed or suspension_retry or components_retry else 0
 
     if args.command == "backfill":
         now_iso = utc_iso()
@@ -356,6 +429,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_backfill(runner, args.source, dates)
         print(json.dumps({"plan": plan, "result": result.to_dict()}, indent=2, sort_keys=True))
         return 0 if result.complete else 2
+
+    if args.command == "run" and args.volume_components:
+        return _run_volume_components(parser, args, config)
+    if args.command == "run" and args.symbols is not None:
+        parser.error("--symbols is only used with --volume-components")
 
     if args.command == "run":
         hasher = AuthorHasher.from_file(args.salt_file)

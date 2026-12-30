@@ -1131,7 +1131,11 @@ def test_no_intents_is_not_zero_percent_and_real_zero_pnl_is_preserved():
 
 
 @pytest.mark.parametrize("change", [{"binding_id": "old"}, {"tenant_id": "other"}, {"deployment_stage": "live"}, {"collected_at": "2027-01-01T00:00:00Z"}])
-def test_operator_rejects_mismatched_telemetry(change):
+def test_operator_rejects_mismatched_telemetry(change, monkeypatch):
+    # The owner answers at the snapshot, so the 2027 record stays in the future after 2027.
+    from services.control_plane.bff.management_read_models import service as management_service
+
+    monkeypatch.setattr(management_service, "_owner_received_at", lambda: SNAP)
     store = _OperatorStore()
     store.records[0].update(change)
     rows = {r["persona_id"]: r for r in _operator_pulse(store)["data"]["runtime_rows"]}
@@ -1784,3 +1788,149 @@ if __name__ == "__main__":
                           for surface in ("get_trading_pulse", "get_trading_pulse_rankings")}, ensure_ascii=False))
     finally:
         selected_tenant.reset(token)
+
+
+# --- BFF-TELEMETRY-JOIN-READ-TIME-20261225 ----------------------------------
+# A heartbeat written while the request runs is newer than snapshot_at and older
+# than the telemetry response that carries it.
+
+
+def _receive_owner_responses_at(monkeypatch, moment):
+    from services.control_plane.bff.management_read_models import service as management_service
+
+    monkeypatch.setattr(management_service, "_owner_received_at", lambda: moment)
+
+
+@pytest.mark.parametrize("received,kept", [
+    ("2026-11-22T12:00:00.900000Z", True),  # same second, whole-second clocks would drop it
+    ("2026-11-22T12:00:02Z", True),
+    ("2026-11-22T12:00:00.500000Z", False),  # written after its own response
+])
+def test_pulse_joins_a_record_written_during_the_request(monkeypatch, received, kept):
+    written = "2026-11-22T12:00:00.700000Z"
+    store = _OperatorStore()
+    store.records[0].update(collected_at=written, last_event_at=written, pnl_at=written, drawdown_at=written)
+    _receive_owner_responses_at(monkeypatch, received)
+    data = _operator_pulse(store)["data"]
+    row = {r["persona_id"]: r for r in data["runtime_rows"]}["p1"]
+    if not kept:
+        assert row["telemetry_summary"] is None and row["total_trades"] is None
+        return
+    assert row["telemetry_summary"]["collected_at"] == written
+    assert row["telemetry_summary"]["metrics"]["pnl"] == -168.085 and row["total_trades"] == 1
+    context = row["performance_context"]
+    assert "pnl" not in context["metric_reasons"] and context["source_status"] == "available"
+    # the response still describes the moment the request started
+    assert context["snapshot_at"] == SNAP
+
+
+def test_pulse_and_strategy_keep_ledger_values_written_during_the_request(monkeypatch):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+    from services.control_plane.bff.management_read_models.service import read_strategy_runtime_truth_inputs
+    from services.control_plane.bff.tests.test_trading_performance_ledger_book import _replay_flat_book
+
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    newest = raw["quarter_equity_observations"][-1]["as_of"]
+    raw["collected_at"] = raw["last_event_at"] = newest
+    started = "2026-12-12T02:02:59Z"
+    assert started < newest
+    store = _OperatorStore()
+    store.people = [dict(store.people[0], tenant_id=raw["tenant_id"])]
+    store.bindings = [dict(
+        store.bindings[0], tenant_id=raw["tenant_id"], strategy_id="s1",
+        id=raw["binding_id"], binding_id=raw["binding_id"],
+        runtime_id=raw["runtime_id"], capital_pool_id=raw["capital_pool_id"],
+    )]
+    store.records = [raw]
+    _receive_owner_responses_at(monkeypatch, "2026-12-12T02:03:30Z")
+    token = selected_tenant.set(raw["tenant_id"])
+    try:
+        pulse = ManagementService(read_store=store).get_trading_pulse(snapshot_at=started)["data"]
+        strategy = read_strategy_runtime_truth(
+            store, started, prefetched_inputs=read_strategy_runtime_truth_inputs(store))["by_strategy"]["s1"]
+    finally:
+        selected_tenant.reset(token)
+    row, = pulse["runtime_rows"]
+    assert row["telemetry_summary"]["metrics"]["pnl"] == strategy["pnl"] == 195
+    assert row["performance_context"]["valuation_status"] == "current"
+    assert strategy["metricsAsOf"] == "2026-12-12T02:03:00Z" and strategy["metricsReason"] is None
+
+
+def _ledger_pnl_row(persona, pnl, start_at, pnl_at, *, gross=0.0):
+    return {
+        "persona_id": persona, "deployment_stage": "paper", "pnl": pnl,
+        "portfolio_value": 1000.0 + gross, "cash": 1000.0,
+        "telemetry_summary": {"metrics": {"pnl": pnl}},
+        "performance_context": {
+            "source_status": "available", "pnl_currency": "TWD", "metric_reasons": {},
+            "pnl_period_start_at": start_at, "pnl_at": pnl_at,
+            "pnl_definition": "fill_cash_ledger_mark_to_market",
+        },
+    }
+
+
+def test_flat_ledger_books_with_different_windows_share_one_subtotal():
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    group, = _pulse_pnl_groups([
+        _ledger_pnl_row("a", 16661.59, "2026-11-01T01:00:00Z", "2026-12-24T05:30:01Z"),
+        _ledger_pnl_row("b", 1905.28, "2026-11-01T01:00:07Z", "2026-12-25T05:30:00Z"),
+        _ledger_pnl_row("c", -588.75, "2026-11-03T01:00:00Z", "2026-12-23T05:30:00Z"),
+    ])
+    assert group["value"] == pytest.approx(17978.12)
+    assert (group["covered_persona_count"], group["eligible_persona_count"]) == (3, 3)
+    assert group["period_start_at"] == "2026-11-01T01:00:00Z"
+    assert group["as_of"] == "2026-12-25T05:30:00Z"
+
+
+def test_open_ledger_books_valued_on_different_days_are_not_summed():
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    groups = _pulse_pnl_groups([
+        _ledger_pnl_row("a", 10.0, "2026-11-01T01:00:00Z", "2026-12-24T05:30:00Z", gross=50.0),
+        _ledger_pnl_row("b", 5.0, "2026-11-01T01:00:00Z", "2026-12-25T05:30:00Z", gross=50.0),
+    ])
+    assert sorted(g["value"] for g in groups) == [5.0, 10.0]
+
+
+def test_open_ledger_books_use_the_taipei_day_not_the_utc_day():
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    group, = _pulse_pnl_groups([
+        _ledger_pnl_row("a", 10.0, "2026-11-01T01:00:00Z", "2026-12-24T17:00:00Z", gross=50.0),
+        _ledger_pnl_row("b", 5.0, "2026-11-01T01:00:00Z", "2026-12-25T05:30:00Z", gross=50.0),
+    ])
+    assert group["value"] == 15.0
+
+
+def test_ledger_subtotals_keep_definitions_and_stages_apart_in_any_input_order():
+    from itertools import permutations
+
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    at = "2026-12-25T05:30:00Z"
+    rows = [
+        _ledger_pnl_row("a", 10.0, "2026-11-01T01:00:00Z", "2026-12-24T05:30:00Z", gross=50.0),
+        _ledger_pnl_row("b", 5.0, "2026-11-02T01:00:00Z", at, gross=50.0),
+        _ledger_pnl_row("c", 2.0, "2026-11-03T01:00:00Z", "2026-12-23T05:30:00Z"),
+        _ledger_pnl_row("d", 100.0, "2026-11-01T01:00:00Z", at),
+        _ledger_pnl_row("e", 1000.0, "2026-11-01T01:00:00Z", at),
+    ]
+    rows[3]["performance_context"]["pnl_definition"] = "net_ledger_pnl"
+    rows[4]["deployment_stage"] = "live"
+
+    def shape(ordered):
+        return sorted(
+            (g["stage"], g["pnl_definition"], g["value"], g["period_start_at"], g["as_of"])
+            for g in _pulse_pnl_groups(ordered)
+        )
+
+    expected = shape(rows)
+    # The flat book "c" joins the latest open day.
+    assert [group[:3] for group in expected] == [
+        ("live", "fill_cash_ledger_mark_to_market", 1000.0),
+        ("paper", "fill_cash_ledger_mark_to_market", 7.0),
+        ("paper", "fill_cash_ledger_mark_to_market", 10.0),
+        ("paper", "net_ledger_pnl", 100.0),
+    ]
+    assert all(shape(list(order)) == expected for order in permutations(rows))

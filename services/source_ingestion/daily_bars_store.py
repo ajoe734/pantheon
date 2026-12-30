@@ -1924,11 +1924,13 @@ KEYED_DATASETS: dict[str, DatasetKeyDeclaration] = {d.dataset: d for d in (
           budget=10_000, readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
     _decl("tw_institutional_flow", ("symbol", "trade_date", "investor_class"),
           (_OFFICIAL_SYMBOL_ALIASES, _DATE_ALIASES, ("investor_class", "institution", "investor_type")),
-          optional=("symbol", "investor_class"), budget=int(0.3 * _MB),
+          # MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: a full TWSE plus TPEx day is about 0.5 MB (flow) and
+          # 0.44 MB (margin) gzip (original card estimate); at least 1.5x of that, see design section 6A.
+          optional=("symbol", "investor_class"), budget=1 * _MB,
           fallback=_MARKET_FALLBACK, key_version=SYMBOL_FIRST_KEY_VERSION,
           readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
     _decl("tw_margin_short_balance", ("symbol", "trade_date"), (_OFFICIAL_SYMBOL_ALIASES, _DATE_ALIASES),
-          optional=("symbol",), budget=int(0.2 * _MB),
+          optional=("symbol",), budget=1 * _MB,
           fallback=_MARKET_FALLBACK, key_version=SYMBOL_FIRST_KEY_VERSION,
           readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
     _decl("tw_broker_top", ("symbol", "trade_date", "side", "rank"),
@@ -2693,6 +2695,10 @@ class KeyedDatasetStore:
 class DailyBudgetError(KeyedDatasetError):
     def __init__(self, dataset: str, partition: str, size: int, limit: int) -> None:
         super().__init__(f"{dataset} partition {partition} is {size} bytes, over the section 6A budget of {limit} bytes; nothing was published")
+        self.dataset, self.partition, self.size, self.limit = dataset, partition, size, limit
+
+    def rejection(self) -> dict[str, Any]:
+        return {"dataset": self.dataset, "partition": self.partition, "bytes": self.size, "day_budget_bytes": self.limit}
 
 
 def _repair_keyed_broker_top_if_needed(root: str | Path) -> dict[str, Any] | None:

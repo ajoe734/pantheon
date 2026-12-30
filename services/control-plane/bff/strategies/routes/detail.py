@@ -169,6 +169,7 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
         ctx.ensure_strategy_exists(strategy_id)
         snapshot_at = ctx.utc_now()
         from services.control_plane.bff.core import owner_reads
+        from services.control_plane.bff.management_read_models.service import stamp_owner_response
         from services.control_plane.bff.personas.service import (
             _PERSONA_FLEET_READ_EXECUTOR as executor,
         )
@@ -233,7 +234,8 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                 # is known, the summary is whatever telemetry returned.
                 history_f = _start(lambda: owner_reads.telemetry_paper_account_history(
                     account_ref["runtime_id"], account_ref["binding_id"]))
-                equity_f = _start(lambda: owner_reads.telemetry_pool_equity_history(account_ref["runtime_id"]))
+                equity_f = _start(lambda: stamp_owner_response(
+                    [owner_reads.telemetry_pool_equity_history(account_ref["runtime_id"])]))
                 try:
                     history, history_error = _join(history_f), None
                 except Exception as exc:  # noqa: BLE001 - owner refusal, timeout or transport
@@ -241,7 +243,8 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                 equity_history: Optional[Dict[str, Any]] = None
                 equity_error: Optional[str] = None
                 try:
-                    equity_history = _join(equity_f)
+                    equity_response = _join(equity_f)
+                    equity_history = equity_response[0]
                     if not isinstance(equity_history.get("pool_equity_history"), list):
                         equity_history, equity_error = None, "pool_equity_history_missing"
                 except Exception as exc:  # noqa: BLE001
@@ -263,7 +266,7 @@ def build_detail_router(ctx: StrategyRouteContext) -> APIRouter:
                     # list and the same account pool as the summary, or it is not used.
                     try:
                         same_binding = ctx.select_binding_summary(
-                            selection["binding"], [equity_history], snapshot_at) is not None
+                            selection["binding"], equity_response, snapshot_at) is not None
                     except Exception:  # noqa: BLE001
                         same_binding = False
                     if not same_binding or equity_history.get("capital_pool_id") != summary.get("capital_pool_id"):

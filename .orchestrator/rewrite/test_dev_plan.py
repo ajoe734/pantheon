@@ -1103,6 +1103,7 @@ def dispatch_fixture(journal):
         "task_state_store": dict(mode="authoritative", event_log=str(journal)),
         "agents": {lane: dict(id=lane, display_name=owner, provider=lane, max_parallel=2)},
         "providers": {lane: dict(delivery_mode={"Codex": "codex", "Codex2": "codex",
+                                                "Antigravity": "antigravity",
                                                 "Antigravity2": "antigravity"}[owner], account="fixture")},
         "ready_dispatcher": dict(enabled=True, max_concurrent_workers=2, max_dispatches_per_tick=2,
                                  max_concurrent_per_account={"fixture": 2}, worker_os_duplicate_guard=False,
@@ -1449,7 +1450,7 @@ def test_external_board_resumes_once(sandbox, monkeypatch, tmp_path, case):
     ("missing_proof", "active or unverified return"),
     ("stale_proof", "each current blocker"),
     ("pending", "active or unverified return"),
-    ("scope", "active or unverified return"),
+    ("scope", "active or unverified return|missing original scope request"),
     ("generation", "active or unverified return"),
     ("late_receipt", "active or unverified return"),
 ])
@@ -1662,26 +1663,38 @@ def manager(monkeypatch):
     return board
 
 
-@pytest.fixture
-def returned_scope(sandbox, monkeypatch):
-    """#9104 shape, with a real consumed queue event and one subsequent request."""
-    key = "AGORA-PLATFORM-SOURCES-LOADER-20261221"
-    files = ["services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
-             "services/source_ingestion/tests/test_steady_tick_overhead.py"]
-    task = row(key, generation=1, status="in_progress", target_repo="pantheon",
-               artifacts=["pantheon:services/source_ingestion/controller_worker.py",
-                          f"docs/deployment/evidence/{key}/evidence.json"],
-               review_notes_zh=["Retain earlier review findings"])
+@pytest.fixture(params=[9104, 9453])
+def returned_scope(sandbox, monkeypatch, request):
+    """A consumed return and one later owner request, with or without a formal PR review."""
+    if request.param == 9453:
+        key = "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2"
+        files = ["services/source_ingestion/tests/test_finmind_broker_backfill.py",
+                 "services/source_ingestion/tests/test_taifex_openapi_response_forms.py"]
+        reopened_by = "Codex2"
+        task = row(key, owner="Antigravity", reviewer=reopened_by,
+                   artifacts=["pantheon:services/source_ingestion/finmind_broker_backfill.py",
+                              "pantheon:services/source_ingestion/connectors/taiwan_official.py"],
+                   github_review_bridge=return_bridge(pr=9453, actor=reopened_by, head_branch=f"task/{key}"))
+    else:
+        key = "AGORA-PLATFORM-SOURCES-LOADER-20261221"
+        files = ["services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
+                 "services/source_ingestion/tests/test_steady_tick_overhead.py"]
+        reopened_by = "Human/Ops"
+        task = row(key, artifacts=["pantheon:services/source_ingestion/controller_worker.py"])
+    task["artifacts"].append(f"docs/deployment/evidence/{key}/evidence.json")
+    task.update(generation=1, status="in_progress", target_repo="pantheon",
+                review_notes_zh=["Retain earlier review findings"])
     task["review_requeue_intent"] = api.new_review_requeue_intent(
-        key, 1, task["owner"], task["reviewer"], "Human/Ops", "CI failed", "2026-12-17T07:58:00Z")
+        key, 1, task["owner"], task["reviewer"], reopened_by, "CI failed", "2026-12-17T07:58:00Z")
     handoffs = [{"task_id": key, "from": actor, "to": recipient, "status": "done"}
-                for actor, recipient in [("Codex", "Antigravity"), ("Antigravity", "Codex")]]
+                for actor, recipient in [(task["owner"], task["reviewer"]), (task["reviewer"], task["owner"])]]
     journal = sandbox(task, handoffs=handoffs)
     queued = materialize_return(journal, monkeypatch)
     monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
     for path in files:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).touch()
+    subprocess.run(["git", "add", "--", *files], check=True, timeout=10)
     with monkeypatch.context() as owner, transaction() as (state, _):
         owner.setenv("AI_NAME", task["owner"])
         owner.setattr(api, "iso_now", lambda: "2026-12-17T08:00:00Z")
@@ -1690,7 +1703,9 @@ def returned_scope(sandbox, monkeypatch):
     before = store.load_snapshot(journal)["state"]
     receipt = before["tasks"][0]["review_requeue_intent"]
     assert receipt["status"] == "materialized" and receipt["queue_event_id"] == queued["event_id"]
-    assert before["handoffs"] == handoffs and before["blockers"][0]["requested_artifacts"] == files
+    issue, = before["blockers"]
+    assert before["handoffs"] == handoffs and issue["requested_artifacts"] == files
+    assert issue["task_generation"] == receipt["task_generation"] == 1
     return journal, before, files
 
 
@@ -1718,17 +1733,22 @@ def test_returned_scope_transaction(returned_scope, monkeypatch):
     assert event["expected_sha256"] == digest and event["result_sha256"] == api.task_mutation_cas_digest(saved)
     assert event["changes"]["review_requeue_intent"] == [receipt, None]
     assert event["changes"]["generation"] == [1, 2]
+    assert "github_review_bridge" not in event["changes"] and "scope_deliveries" not in event
+    with pytest.raises(SystemExit, match="cannot done"):
+        api.validate_task_lifecycle_transition(saved, "done")
     assert [e["review_requeue_intent"] for e in history if e["type"] == "review_requeue_materialized"] == [receipt]
     assert any(e["state"]["tasks"] == [source] for e in store.load_events(journal))
     refused(journal, changes, expected_sha256=digest, resolve_scope=True)
     queued = assert_one_launch(journal, monkeypatch)
     assert queued["task_generation"] == 2 and set(files) <= set(queued["target_files"])
     assert not queued.get("review_requeue_intent_id") and queued["event_key"] != receipt["event_key"]
+    assert [e["type"] for e in api.load_logs()].count("dev_plan_revised") == 1
 
 
 @pytest.mark.parametrize("deny", [
     "pending", "review_decision_intent", "operator_pause", "lease", "partial", "prose",
     "wrong_owner", "wrong_generation", "handoff", "second_blocker", "writer",
+    "wrong_return_generation", "missing_generation", "cross_repo", "missing_file", "unrequested",
 ])
 def test_returned_scope_refuses_unsafe_resume(returned_scope, sandbox, deny):
     _, before, files = returned_scope
@@ -1754,6 +1774,18 @@ def test_returned_scope_refuses_unsafe_resume(returned_scope, sandbox, deny):
         receipt["owner"] = "Codex2"
     elif deny == "wrong_generation":
         issue["task_generation"] = 2
+    elif deny == "wrong_return_generation":
+        receipt["task_generation"] = 2
+    elif deny == "missing_generation":
+        del issue["task_generation"]
+    elif deny == "cross_repo":
+        files = [files[0], "execute-plans:src/test_extra.py"]
+        issue["requested_artifacts"] = files
+    elif deny == "missing_file":
+        Path(files[-1]).unlink()
+    elif deny == "unrequested":
+        Path("test_extra.py").touch()
+        files = [*files, "test_extra.py"]
     elif deny == "handoff":
         before["handoffs"][0]["status"] = "pending"
     elif deny == "second_blocker":
@@ -1776,6 +1808,9 @@ def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path):
     plan = dict(id=key, include=files, resume=True, next="Repair both tests", reason="Admit omitted tests",
                 cleared={"1-" + digest(before["blockers"][0])[:12]: "Both requested tests verified"})
     expected = {key: revision(before, key)}
+    if source.get("github_review_bridge"):
+        assert_board_return_denial(board, tmp_path, journal, before, expected, plan)
+        return
     # Only the observed external adapter is expected to refuse nonempty include.
     adapter = hashlib.sha256(Path(recovery_evidence.__file__).read_bytes()).hexdigest()
     if adapter == "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6":
@@ -2796,10 +2831,14 @@ def merged_child(key="consumer-DEV-2", **changes):
     return child | dict(status="done", terminal_outcome="completed", development_for="consumer") | changes
 
 
-def settlement(sandbox, monkeypatch, *children, additions=(AGENT_SYNC, AGENT_SYNC_TEST), peers=None, requested_at=None):
-    """Archive the children through the native outbox, after the parent's request."""
-    original = ["integrations/openclaw/broker_reader.py"]
-    task, issue, changes = engineering_request(monkeypatch, original, list(additions))
+def settlement(sandbox, monkeypatch, *children, additions=(AGENT_SYNC, AGENT_SYNC_TEST), peers=None, requested_at=None,
+               original=("integrations/openclaw/broker_reader.py",), held=()):
+    """Archive the children through the native outbox, after the parent's request.
+
+    ``held`` names files the request repeats although the card already owns them.
+    """
+    task, issue, changes = engineering_request(monkeypatch, list(original), list(additions))
+    issue["requested_artifacts"] = [*held, *additions]
     issue["created_at"] = requested_at or "2026-01-01T00:00:00Z"
     if peers is None:
         peers = [row("open-writer", artifacts=[AGENT_SYNC, AGENT_SYNC_TEST])]
@@ -2943,6 +2982,338 @@ def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
     store.append_state_commit(journal, state, source="isolated-test")
     api.STATUS_FILE.write_text(json.dumps(state))
     refused(journal, changes, resolve_scope=True)
+
+
+# ---------------------------------------------------------------------------
+# delivered-script-request-settlement
+# ---------------------------------------------------------------------------
+
+RELEASE_TEST = "scripts/test_release_manifest.py"
+
+
+def control_child(*paths, **changes):
+    child = merged_child()
+    child["artifacts"] = [*paths, child["review_file"]]
+    return child | changes
+
+
+@pytest.mark.parametrize("path", [
+    RELEASE_TEST, "scripts/test_supervisor_restart.py", ".orchestrator/rewrite/test_dev_plan.py",
+    "services/broker/test_main.py",
+])
+def test_merged_child_settles_control_named_request(sandbox, monkeypatch, path):
+    journal, task, changes = settlement(sandbox, monkeypatch, control_child(path), additions=[path], peers=[])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    current = saved["tasks"][0]
+    assert current["artifacts"] == task["artifacts"] and "artifacts" not in event["changes"]
+    assert current["status"] == "in_progress" and saved["blockers"][0]["status"] == "resolved"
+    assert [d["path"] for d in event["scope_deliveries"]] == [path]
+
+
+@pytest.mark.parametrize("case", ["no_child", "unreviewed", "operator_accepted", "early", "other_parent",
+                                  "other_repository", "other_file", "background"])
+def test_control_named_request_needs_a_qualified_child(sandbox, monkeypatch, case):
+    child = control_child(RELEASE_TEST)
+    if case == "unreviewed":
+        del child["review_binding"]
+    elif case == "operator_accepted":
+        child["operator_acceptance"] = {"pr": 37}
+    elif case == "early":
+        child["integration_receipt"]["observed_at"] = "2025-12-31T23:59:59Z"
+    elif case == "other_parent":
+        child["development_for"] = "another"
+    elif case == "other_repository":
+        child["integration_receipt"]["repository"] = "another/project"
+    elif case == "other_file":
+        child = control_child("scripts/test_release_other.py")
+    children = [] if case == "no_child" else [child]
+    journal, _, changes = settlement(sandbox, monkeypatch, *children, additions=[RELEASE_TEST], peers=[])
+    refused(journal, changes, resolve_scope=case != "background")
+
+
+@pytest.mark.parametrize("path", [
+    "ai-status.json", "scripts/release.pem", "docs/deployment/evidence/consumer-DEV-2/evidence.json",
+    "scripts/test_release_*.py", "execute-plans:scripts/test_release_manifest.py",
+])
+def test_delivery_does_not_relax_path_checks(sandbox, monkeypatch, path):
+    journal, _, changes = settlement(sandbox, monkeypatch, control_child(path), additions=[path], peers=[])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_delivery_does_not_relax_the_symlink_check(sandbox, monkeypatch):
+    journal, task, changes = settlement(sandbox, monkeypatch, control_child(RELEASE_TEST),
+                                        additions=[RELEASE_TEST], peers=[])
+    Path(RELEASE_TEST).unlink()
+    Path(RELEASE_TEST).symlink_to(api.STATUS_ROOT / task["artifacts"][0])
+    refused(journal, changes, resolve_scope=True)
+
+
+# ---------------------------------------------------------------------------
+# scope-request-already-held-files
+# ---------------------------------------------------------------------------
+
+BUDGET_TEST = "scripts/test_check_market_data_budget.py"
+CHIP = "services/source_ingestion/chip_publication_schedule.py"
+BUDGET_CARD = ("pantheon:services/source_ingestion/daily_bars_store.py", "pantheon:" + BUDGET_TEST)
+
+
+@pytest.mark.parametrize("original,held", [
+    (BUDGET_CARD, BUDGET_TEST),
+    (BUDGET_CARD, "pantheon:" + BUDGET_TEST),
+    ((BUDGET_CARD[0], BUDGET_TEST), "pantheon:" + BUDGET_TEST),
+], ids=["prefixed-card-bare-request", "same-spelling", "bare-card-prefixed-request"])
+def test_held_file_in_request_does_not_block_resume(sandbox, monkeypatch, original, held):
+    journal, task, changes = settlement(sandbox, monkeypatch, control_child(CHIP), additions=[CHIP],
+                                        peers=[], original=original, held=[held])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    current = saved["tasks"][0]
+    assert current["artifacts"] == task["artifacts"] and current["status"] == "in_progress"
+    assert saved["blockers"][0]["status"] == "resolved"
+    assert [d["path"] for d in event["scope_deliveries"]] == [CHIP]
+
+
+def test_held_file_beside_a_new_file_grants_only_the_new_file(sandbox, monkeypatch):
+    extra = "tests/test_extra.py"
+    _, task, changes = settlement(sandbox, monkeypatch, control_child(CHIP), additions=[CHIP, extra],
+                                  peers=[], original=BUDGET_CARD, held=[BUDGET_TEST])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert state["tasks"][0]["artifacts"] == task["artifacts"] + [extra]
+        assert [d["path"] for d in events[0]["scope_deliveries"]] == [CHIP]
+
+
+@pytest.mark.parametrize("additions,held", [
+    ([CHIP, "src/program.py"], [BUDGET_TEST]),
+    ([CHIP, "scripts/ai_status.py"], [BUDGET_TEST]),
+    ([CHIP], ["execute-plans:" + BUDGET_TEST]),
+    ([CHIP], [BUDGET_TEST, "pantheon:" + BUDGET_TEST]),
+    ([CHIP], ["./" + BUDGET_TEST]),
+    ([CHIP], ["scripts/test_other_budget.py"]),
+], ids=["unproven", "control", "other-repository", "duplicate-spelling", "unnormalized", "not-held"])
+def test_held_file_does_not_relax_the_rest_of_the_request(sandbox, monkeypatch, additions, held):
+    journal, _, changes = settlement(sandbox, monkeypatch, control_child(CHIP), additions=additions,
+                                     peers=[], original=BUDGET_CARD, held=held)
+    # The request alone carries the held spelling; the plan never adds it.
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("additions", [[], ["tests/test_extra.py"]], ids=["nothing", "unrequested"])
+def test_request_of_only_held_files_stays_refused(sandbox, monkeypatch, additions):
+    task, issue, changes = engineering_request(monkeypatch, list(BUDGET_CARD), [BUDGET_TEST])
+    for path in additions:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).touch()
+    changes = {"artifacts": [*BUDGET_CARD, *additions], "next": "Resume"}
+    refused(sandbox(task, blockers=[issue]), changes, resolve_scope=True)
+
+
+# ---------------------------------------------------------------------------
+# returned-review-delivered-scope
+# ---------------------------------------------------------------------------
+
+def return_bridge(**changes):
+    """The record a native reviewer reopen keeps on the card."""
+    head = "d" * 40
+    bridge = dict(mode="pull_request_review", decision="reopen", actor="Antigravity",
+                repository="ajoe734/pantheon", base="dev", head_branch="task/consumer", head_sha=head,
+                pr=9280, github_review_id=6503344216, intent_nonce="effa724b",
+                review_proof_ref=f"refs/tags/pantheon-review/reopen/{head}",
+                recorded_at="2026-12-17T07:57:58Z") | changes
+    # An ellipsis leaves the field out of the record altogether.
+    return {key: value for key, value in bridge.items() if value is not ...}
+
+
+def returned_delivery(sandbox, monkeypatch, *, additions=(AGENT_SYNC,), bridge=None, child=None, fields=None,
+                      record=None):
+    """A consumed formal return, a later native request, then the child's merge."""
+    original = ["integrations/openclaw/broker_reader.py"]
+    _, _, changes = engineering_request(monkeypatch, original, list(additions))
+    task = row("consumer", status="in_progress", artifacts=original,
+               github_review_bridge=return_bridge(**(bridge or {})))
+    task["review_requeue_intent"] = api.new_review_requeue_intent(
+        "consumer", 1, task["owner"], task["reviewer"], "Antigravity", "CI failed", "2026-12-17T07:58:00Z")
+    handoffs = [{"task_id": "consumer", "from": actor, "to": recipient, "status": "done"}
+                for actor, recipient in [("Codex", "Antigravity"), ("Antigravity", "Codex")]]
+    journal = sandbox(task, handoffs=handoffs)
+    materialize_return(journal, monkeypatch)
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", task["owner"])
+        owner.setattr(api, "iso_now", lambda: "2026-12-17T08:00:00Z")
+        api.command_blocker(state, ["consumer", "Need the file", "Human/Ops", "artifact-contract", *additions])
+        api.sync_all(state, refresh_views=False)
+    state = store.load_snapshot(journal)["state"]
+    state["tasks"][0].update(fields or {})
+    state["tasks"][0]["review_requeue_intent"].update(record or {})
+    state["tasks"].append(merged_child() if child is None else child)
+    store.append_state_commit(journal, state, source="isolated-test")
+    api.STATUS_FILE.write_text(json.dumps(state))
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q",
+                    "--allow-empty", "-m", "archive base"], check=True, timeout=10)
+    with transaction() as (state, _):
+        api.archive_terminal_task_from_state(state, api.get_task(state, "consumer-DEV-2"))
+        api.sync_all(state, refresh_views=False)
+    return journal, store.load_snapshot(journal)["state"], changes | {"next": "Sync dev"}
+
+
+def test_delivered_return_resumes_without_new_scope(sandbox, monkeypatch):
+    journal, before, changes = returned_delivery(sandbox, monkeypatch)
+    source, = before["tasks"]
+    history = api.load_logs()
+    digest = api.task_mutation_cas_digest(source)
+    with transaction() as (state, events):
+        revise(state, changes, expected_sha256=digest, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    after = store.load_snapshot(journal)["state"]
+    saved, = after["tasks"]
+    expected = source | dict(status="in_progress", generation=2, next="Sync dev",
+                             last_update=saved["last_update"])
+    receipt = expected.pop("review_requeue_intent")
+    expected.pop("waiting_for")
+    # Same files and reopen record. No approval, so review starts over.
+    assert saved == expected and after["handoffs"] == before["handoffs"]
+    assert after["blockers"][0]["status"] == "resolved"
+    assert event["changes"]["review_requeue_intent"] == [receipt, None]
+    assert "github_review_bridge" not in event["changes"]
+    assert [d["path"] for d in event["scope_deliveries"]] == [AGENT_SYNC]
+    assert api.load_logs()[:-1] == history
+    with pytest.raises(SystemExit, match="cannot done"):
+        api.validate_task_lifecycle_transition(saved, "done")
+    for _ in range(3):
+        refused(journal, changes, expected_sha256=digest, resolve_scope=True)
+    queued = assert_one_launch(journal, monkeypatch)
+    assert queued["task_generation"] == 2 and AGENT_SYNC not in queued["target_files"]
+    assert [e["type"] for e in api.load_logs()].count("dev_plan_revised") == 1
+
+
+def test_external_board_delivered_return(sandbox, monkeypatch, tmp_path):
+    """The installed adapter still refuses this card before the native editor runs."""
+    # Build the board first: the adapter directory has its own supervisor module.
+    journal, before, _ = returned_delivery(sandbox, monkeypatch)
+    board = manager(monkeypatch)
+    from plan import digest, revision
+
+    plan = dict(id="consumer", include=[AGENT_SYNC], resume=True, next="Sync dev", reason="Child delivered it",
+                cleared={"1-" + digest(before["blockers"][0])[:12]: "Child merge verified"})
+    assert_board_return_denial(board, tmp_path, journal, before, {"consumer": revision(before, "consumer")}, plan)
+
+
+def assert_board_return_denial(board, tmp_path, journal, before, expected, plan):
+    import plan as adapter
+
+    if hashlib.sha256(Path(adapter.__file__).read_bytes()).hexdigest() not in {
+        "acf63b13e14b2f7b9f1351c13ba5c40572132977b7a0e0873ebd79567e7f9a72",
+        "79fdc14f46fea16545f764a418b699d8bdce9d723ffba0f7385a30a73e8a74f2",
+    }:
+        pytest.skip("adapter changed; verify returned-review resume against it")
+    issue, = before["blockers"]
+    assert issue["requested_artifacts"] == plan["include"]
+    assert issue["task_generation"] == before["tasks"][0]["review_requeue_intent"]["task_generation"]
+    history = api.load_logs()
+    with pytest.raises(ValueError, match="missing original scope request") as denial:
+        board.commit(config(tmp_path), expected, [plan])
+    frames = [frame.name for frame in denial.traceback]
+    assert frames[-3:] == ["prepare", "check_dev_resume", "require"]
+    assert "apply_dev_plan" not in frames and "apply_contract" not in frames
+    assert store.load_snapshot(journal)["state"] == before and api.load_logs() == history
+
+
+def test_delivered_return_rejects_unrequested_test(sandbox, monkeypatch):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch)
+    Path("test_extra.py").touch()
+    changes["artifacts"].append("test_extra.py")
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_delivered_return_grants_only_requested_existing_test(sandbox, monkeypatch):
+    test = "tests/test_extra.py"
+    journal, before, changes = returned_delivery(sandbox, monkeypatch, additions=[AGENT_SYNC, test])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    saved, = store.load_snapshot(journal)["state"]["tasks"]
+    assert saved["artifacts"] == before["tasks"][0]["artifacts"] + [test]
+    assert [d["path"] for d in event["scope_deliveries"]] == [AGENT_SYNC]
+    queued = assert_one_launch(journal, monkeypatch)
+    assert test in queued["target_files"] and AGENT_SYNC not in queued["target_files"]
+
+
+def test_returned_review_cannot_expand_to_non_test(sandbox, monkeypatch):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=["docs/operations/storage-manifest.json"])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_returned_review_requires_assigned_reviewer_for_new_tests(sandbox, monkeypatch):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=["tests/test_extra.py"],
+                                            bridge={"actor": "Claude"}, record={"reopened_by": "Claude"})
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("bridge", [
+    dict(mode="anchor"), dict(decision="approve"), dict(repository="ajoe734/execute-plans"),
+    dict(base="master"), dict(head_branch="task/other"), dict(head_sha="e" * 40), dict(head_sha=None),
+    dict(pr=0), dict(pr=True), dict(actor="Claude"), dict(intent_nonce=""), dict(recorded_at="2026-12-17T07:58:01Z"),
+])
+def test_delivered_return_requires_the_matching_reopen_record(sandbox, monkeypatch, bridge):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, bridge=bridge)
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("bridge, reopened_by", [
+    (dict(base=...), "Antigravity"),
+    (dict(pr=..., pr_number=9280), "Antigravity"),
+    (dict(github_review_id=...), "Antigravity"),
+    (dict(github_review_id=None), "Antigravity"),
+    (dict(github_review_id=0), "Antigravity"),
+    (dict(github_review_id="6503344216"), "Antigravity"),
+    (dict(actor=""), ""),
+    (dict(actor=None), None),
+    (dict(actor="Codex"), "Codex"),
+], ids=["no-base", "legacy-pr", "no-review-id", "null-review-id", "zero-review-id",
+        "text-review-id", "empty-actor", "null-actor", "owner-actor"])
+def test_delivered_return_rejects_an_incomplete_reopen_record(sandbox, monkeypatch, bridge, reopened_by):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, bridge=bridge,
+                                            record={"reopened_by": reopened_by})
+    with transaction() as (state, events):
+        with pytest.raises(ValueError, match="returned review bridge"):
+            revise(state, changes, resolve_scope=True)
+        assert events == []
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_delivered_return_settles_a_control_named_script_test(sandbox, monkeypatch):
+    control = "scripts/test_dev_environment_lease_deploy_contract.py"
+    journal, before, changes = returned_delivery(sandbox, monkeypatch, additions=(control,),
+                                                 child=control_child(control))
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert [d["path"] for d in events[0]["scope_deliveries"]] == [control]
+        assert state["tasks"][0]["artifacts"] == before["tasks"][0]["artifacts"]
+        assert state["tasks"][0]["status"] == "in_progress"
+
+
+@pytest.mark.parametrize("case", ["unreviewed", "early", "manual_hold", "operator_pause",
+                                  "review_file", "delivery_binding", "background"])
+def test_delivered_return_keeps_existing_fences(sandbox, monkeypatch, case):
+    child = merged_child()
+    fields = {}
+    if case == "unreviewed":
+        del child["review_binding"]
+    elif case == "early":
+        child["integration_receipt"]["observed_at"] = "2026-12-17T07:59:59Z"
+    elif case != "background":
+        fields[case] = {"held": True}
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, child=child, fields=fields)
+    refused(journal, changes, resolve_scope=case != "background")
 
 
 # ---------------------------------------------------------------------------

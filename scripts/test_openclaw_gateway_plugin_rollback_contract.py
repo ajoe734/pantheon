@@ -7,12 +7,13 @@ every config.patch ("Config write would flatten $include-owned config at <root>"
 
 Static tier (always): compose startup never persists plugin config, strips legacy
 persisted config, deletes the legacy overlay file, never points OPENCLAW_CONFIG_PATH at
-an $include overlay, keeps staging/production compose files free of the plugin wiring.
+an $include overlay, sets the MCP idle time without owning mcp.servers, keeps staging/production compose files free of the plugin wiring.
 Docker tier (when PANTHEON_GATEWAY_TEST_IMAGE is set, e.g. a built
 integrations/openclaw/gateway image): candidate startup on a fresh volume, then the
 "previous" image (same image with the plugin dir hidden by a tmpfs) on the same volume
 must validate and become ready. The real gateway must also accept the consult-agent
 config.patch while the plugin is loaded, and the agent must survive restart + rollback.
+The MCP idle time must leave the adapter's mcp.servers alone and be safe to roll back.
 PANTHEON_GATEWAY_TEST_PLUGIN_DIR (optional) bind-mounts a built plugin dir over
 PLUGIN_DIR for an image built before the plugin was baked in.
 """
@@ -91,6 +92,11 @@ class StaticContract(unittest.TestCase):
         self.assertIsNone(patch["plugins"]["entries"][PLUGIN])
         self.assertTrue(patch["gateway"]["http"]["endpoints"]["responses"]["enabled"])
 
+    def test_base_patch_ends_idle_mcp_helpers_and_leaves_servers_to_the_adapter(self):
+        patch = json.loads(env_of()["PANTHEON_OPENCLAW_BASE_PATCH"])
+        self.assertEqual(patch["mcp"]["sessionIdleTtlMs"], 60000, "0 would disable the idle cleanup")
+        self.assertNotIn("servers", patch["mcp"], "the adapter owns mcp.servers; a patch key would overwrite it")
+
     def test_staging_and_production_compose_do_not_wire_the_plugin(self):
         for f in ROOT.glob("docker-compose*.yml"):
             if f.name == "docker-compose.yml":
@@ -113,8 +119,10 @@ class RollbackAgainstVolume(unittest.TestCase):
         docker("run", "--rm", "--user", "root", "-v", f"{self.vol}:/v", "--entrypoint", "chown", IMAGE, "-R", "node:node", "/v")
         self.addCleanup(lambda: docker("volume", "rm", "-f", self.vol, check=False))
 
-    def run_startup(self, *, token, tail, previous=False, detach_name=None):
+    def run_startup(self, *, token, tail, previous=False, detach_name=None, base_patch=None):
         env = env_of()
+        if base_patch is not None:
+            env["PANTHEON_OPENCLAW_BASE_PATCH"] = base_patch
         env["PERSONA_TOOL_BROKER_TOKEN"] = token
         env["OPENCLAW_GATEWAY_TOKEN"] = "gw-test-token"
         env["PANTHEON_OPENCLAW_ISOLATED_MODEL_BATCH"] = ""  # raw compose value is an unresolved ${...:-}
@@ -182,6 +190,40 @@ class RollbackAgainstVolume(unittest.TestCase):
         v = docker("exec", name, "sh", "-c", "cd /app && node dist/index.js config validate")
         self.assertIn("Config valid", v.stdout)
 
+
+    # ---- MCP idle time -----------------------------------------------------------------------------
+    def replace_mcp_servers(self, servers):
+        # the write persona_agent_sync.ensure_governed_mcp_servers makes
+        docker("run", "--rm", *label_args("openclaw-rollback"), "-v", f"{self.vol}:/home/node/.openclaw",
+               "--entrypoint", "node", IMAGE, "/app/dist/index.js", "config", "set", "mcp.servers",
+               json.dumps(servers), "--strict-json", "--replace")
+
+    def mcp_config(self):
+        return json.loads(self.read_config())["mcp"]
+
+    def test_mcp_idle_time_keeps_registered_servers_and_is_rollback_safe(self):
+        servers = {
+            "pantheon-seeded": {"command": "node", "args": ["/app/seeded.js"], "env": {"SEEDED": "1"}},
+            "operator-other": {"command": "true"},
+        }
+        self.replace_mcp_servers(servers)
+        self.assertNotIn("sessionIdleTtlMs", self.mcp_config())
+
+        out = self.run_startup(token="tok", tail="node dist/index.js config validate").stdout
+        self.assertIn("Config valid", out)
+        self.assertEqual(self.mcp_config(), {"servers": servers, "sessionIdleTtlMs": 60000})
+
+        replaced = {"operator-other": servers["operator-other"]}
+        self.replace_mcp_servers(replaced)
+        self.assertEqual(self.mcp_config(), {"servers": replaced, "sessionIdleTtlMs": 60000})
+
+        previous = json.loads(env_of()["PANTHEON_OPENCLAW_BASE_PATCH"])
+        del previous["mcp"]
+        out = self.run_startup(token="tok", tail="node dist/index.js config validate",
+                               base_patch=json.dumps(previous)).stdout
+        self.assertIn("Config valid", out)
+        # a merge patch without the key keeps the persisted value; the config above proves it stays valid
+        self.assertEqual(self.mcp_config(), {"servers": replaced, "sessionIdleTtlMs": 60000})
 
     # ---- real gateway config behaviour (not a fake gateway_call) ----------------------------------
     CALL = r"""

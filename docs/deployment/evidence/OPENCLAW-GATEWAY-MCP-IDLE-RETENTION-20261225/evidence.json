@@ -1,0 +1,273 @@
+{
+  "task_id": "OPENCLAW-GATEWAY-MCP-IDLE-RETENTION-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "date_utc": "2026-12-25",
+  "base_sha": "8dfcabbe24194f258467f2dc5edeabfcf7856662",
+  "code_head_sha": "757210dc2adb9b3825cec79b74496887c05b1855",
+  "change": "PANTHEON_OPENCLAW_BASE_PATCH sets mcp.sessionIdleTtlMs=60000 (no mcp.servers key). Startup still runs one config patch. mem_limit, adapter and plugin code unchanged.",
+  "pinned_image": {
+    "upstream": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "test_image": "pantheon-openclaw-gateway-mcpidle-test:2026.7.1",
+    "build": "BUILDX_CONFIG=$TMPDIR/buildx docker build -f integrations/openclaw/gateway/Dockerfile -t pantheon-openclaw-gateway-mcpidle-test:2026.7.1 .",
+    "removed_after_run": true
+  },
+  "docker_tier": {
+    "command": "PANTHEON_GATEWAY_TEST_IMAGE=pantheon-openclaw-gateway-mcpidle-test:2026.7.1 python3 scripts/test_openclaw_gateway_plugin_rollback_contract.py",
+    "ran": 11,
+    "passed": 10,
+    "failed": 1,
+    "exit_code": 1,
+    "new_tests_passed": [
+      "StaticContract.test_base_patch_ends_idle_mcp_helpers_and_leaves_servers_to_the_adapter",
+      "RollbackAgainstVolume.test_mcp_idle_time_keeps_registered_servers_and_is_rollback_safe"
+    ],
+    "proved": [
+      "Existing mcp.servers entries are unchanged after candidate startup; config validates with sessionIdleTtlMs=60000.",
+      "config set mcp.servers <json> --strict-json --replace keeps sessionIdleTtlMs=60000.",
+      "The previous base patch (current patch without the mcp key) on that volume gives a valid config; the persisted 60000 remains."
+    ],
+    "failure": {
+      "test": "RollbackAgainstVolume.test_legacy_persisted_config_is_normalised_then_rollback_becomes_ready",
+      "error": "seed_legacy: Config validation failed: plugins.load.paths: plugin path not found: /opt/pantheon/plugins/pantheon-persona-tools",
+      "pre_existing": "Same failure running this test from origin/dev 8dfcabbe24 (git archive copy, same image). It fails while seeding, before any compose startup."
+    }
+  },
+  "measurement": {
+    "kind": "recorded measurement, not a CI test; no model call; container network none",
+    "container": "python3 scripts/disposable_container.py openclaw-mcp-idle 2 -d --name mcpidle-measure-20261225 --network none --entrypoint sleep pantheon-openclaw-gateway-mcpidle-test:2026.7.1 3600",
+    "steps": [
+      "docker cp stub.js and measure.mjs to the container /tmp",
+      "docker exec: apply the compose PANTHEON_OPENCLAW_BASE_PATCH with 'node dist/index.js config patch --stdin'; 'config validate'; 'config get mcp --json' -> {\"sessionIdleTtlMs\":60000}",
+      "docker exec -w /app mcpidle-measure-20261225 node /tmp/measure.mjs",
+      "docker rm -f -v mcpidle-measure-20261225"
+    ],
+    "runtime_module": "/app/dist/agent-bundle-mcp-runtime-DGeRg_-o.js (getOrCreateSessionMcpRuntime, acquireLease)",
+    "setup": "Two session runtimes, each with two stub stdio MCP servers. 'leased' holds one lease until t=201s; 'idle' holds none.",
+    "results": {
+      "idle_helpers_gone": "between t=111s (2 alive) and t=121s (0 alive), within 150s",
+      "leased_helpers": "2 alive at t=201s with the lease held (longer than the 60s idle time); gone between t=231s and t=241s after release"
+    },
+    "samples": [
+      {
+        "utc": "2026-12-25T14:21:33.460Z",
+        "t_s": 1,
+        "event": "both runtimes started",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:21:43.464Z",
+        "t_s": 11,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:21:53.467Z",
+        "t_s": 21,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:22:03.474Z",
+        "t_s": 31,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:22:13.481Z",
+        "t_s": 41,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:22:23.483Z",
+        "t_s": 51,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:22:33.484Z",
+        "t_s": 61,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:22:43.488Z",
+        "t_s": 71,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:22:53.496Z",
+        "t_s": 81,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:23:03.497Z",
+        "t_s": 91,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:23:13.500Z",
+        "t_s": 101,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:23:23.501Z",
+        "t_s": 111,
+        "event": "sample",
+        "idle": 2,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:23:33.502Z",
+        "t_s": 121,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:23:43.506Z",
+        "t_s": 131,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:23:53.509Z",
+        "t_s": 141,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:03.512Z",
+        "t_s": 151,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:13.514Z",
+        "t_s": 161,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:23.521Z",
+        "t_s": 171,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:33.522Z",
+        "t_s": 181,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:43.524Z",
+        "t_s": 191,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:53.530Z",
+        "t_s": 201,
+        "event": "before lease release",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:24:53.531Z",
+        "t_s": 201,
+        "event": "lease released",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:25:03.537Z",
+        "t_s": 211,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:25:13.547Z",
+        "t_s": 221,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:25:23.555Z",
+        "t_s": 231,
+        "event": "sample",
+        "idle": 0,
+        "leased": 2
+      },
+      {
+        "utc": "2026-12-25T14:25:33.556Z",
+        "t_s": 241,
+        "event": "sample",
+        "idle": 0,
+        "leased": 0
+      },
+      {
+        "utc": "2026-12-25T14:25:33.557Z",
+        "t_s": 241,
+        "event": "end; cached sessions=[]",
+        "idle": 0,
+        "leased": 0
+      }
+    ],
+    "stub_js": "require(\"readline\").createInterface({input: process.stdin}).on(\"line\", (l) => {\n  const m = JSON.parse(l);\n  if (m.id === undefined) return;\n  const result = m.method === \"initialize\"\n    ? {protocolVersion: m.params.protocolVersion, capabilities: {tools: {}}, serverInfo: {name: \"stub\", version: \"1\"}}\n    : m.method === \"tools/list\" ? {tools: [{name: \"ping\", inputSchema: {type: \"object\"}}]} : {};\n  process.stdout.write(JSON.stringify({jsonrpc: \"2.0\", id: m.id, result}) + \"\\n\");\n}).on(\"close\", () => process.exit(0));\n",
+    "measure_mjs": "import fs from \"node:fs\";\nimport {a as getOrCreate, o as manager} from \"/app/dist/agent-bundle-mcp-runtime-DGeRg_-o.js\";\nconst base = JSON.parse(fs.readFileSync(\"/home/node/.openclaw/openclaw.json\", \"utf8\"));\nconst helpers = (tag) => fs.readdirSync(\"/proc\").filter((p) => /^\\d+$/.test(p)).filter((p) => {\n  try { const a = fs.readFileSync(`/proc/${p}/cmdline`, \"utf8\").split(\"\\0\"); return a[1] === \"/tmp/stub.js\" && a[2] === tag; } catch { return false; }\n}).length;\nconst start = Date.now();\nconst log = (event) => console.log(JSON.stringify({utc: new Date().toISOString(), t_s: Math.round((Date.now() - start) / 1000), event, idle: helpers(\"idle\"), leased: helpers(\"leased\")}));\nconst open = async (tag) => {\n  const servers = Object.fromEntries([\"one\", \"two\"].map((n) => [`${tag}-${n}`, {command: \"node\", args: [\"/tmp/stub.js\", tag]}]));\n  const cfg = {...base, mcp: {...base.mcp, servers}};\n  const runtime = await getOrCreate({sessionId: tag, sessionKey: tag, workspaceDir: `/tmp/ws-${tag}`, cfg});\n  await runtime.getCatalog();\n  runtime.markUsed();\n  return runtime;\n};\nconsole.log(JSON.stringify({sessionIdleTtlMs: base.mcp.sessionIdleTtlMs}));\nconst leased = await open(\"leased\");\nconst release = leased.acquireLease();\nawait open(\"idle\");\nlog(\"both runtimes started\");\nlet released = false;\nconst timer = setInterval(async () => {\n  const t = (Date.now() - start) / 1000;\n  if (!released && t >= 200) { released = true; log(\"before lease release\"); release(); log(\"lease released\"); return; }\n  log(\"sample\");\n  if (t >= 300 || (released && helpers(\"leased\") === 0)) { clearInterval(timer); log(`end; cached sessions=${JSON.stringify(manager().listSessionIds())}`); process.exit(0); }\n}, 10000);\n"
+  },
+  "runtime_budget": {
+    "helpers_per_run": "One process per enabled stdio MCP server in the session runtime. Governed servers in the repo: 2 (pantheon-market-data-mcp, pantheon-research-authority-mcp). Hosted registration was not read.",
+    "run_rate": "Not measured (hosted not read).",
+    "before": {
+      "idle_retention": "600s plus sweep, about 10-11 min (OpenClaw default)",
+      "observed_2026_12_25": "about 48 idle helpers, about 500 MB (about 10 MB each); 13 processes killed at the 1280 MiB limit (from the task brief)"
+    },
+    "after": {
+      "idle_retention": "60s plus sweep, about 1-2 min",
+      "estimate": "At the same run rate idle helpers scale with retention: about 5-10 processes, about 50-100 MB. An estimate, not a hosted measurement."
+    },
+    "how_they_end": "The OpenClaw sweep disposes a session runtime with no active lease once idle for sessionIdleTtlMs, closing its stdio helpers. A leased runtime is kept.",
+    "new_writer_job_file_table_queue_or_cache": false
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "The legacy-seed Docker test above already fails on origin/dev with the pinned image, so its rollback-readiness assertions do not run.",
+    "Rolling back the release does not remove the persisted mcp.sessionIdleTtlMs from the volume; returning to the 10 min default needs an explicit config unset or a patch with null.",
+    "A session reused after more than about 1-2 min idle starts its helpers again; that startup cost was not measured.",
+    "Eight ocrb-* volumes dated 2026-11-17/18 remain on this dev host; they predate this task and were left untouched."
+  ],
+  "hosted_acceptance": "Coordinator-owned after deployment; hosted was not read or written.",
+  "dev_merge": {
+    "merged_dev_sha": "c32aaee418080d6884ed39d8afca68ff0b8a0bef",
+    "merge_commit": "f8a8763ef7f5cbebede1ceef3ba1fcffdf8bf39c",
+    "overlap": "dev added SOURCE_INGEST_RUNTIME_POSTURE_DIR to another docker-compose.yml service; the gateway service and the test file are unchanged by dev.",
+    "rerun": "python3 scripts/test_openclaw_gateway_plugin_rollback_contract.py: 11 ran, 6 static passed, 5 Docker skipped. The Docker tier and measurement were run before the merge and not repeated."
+  }
+}
