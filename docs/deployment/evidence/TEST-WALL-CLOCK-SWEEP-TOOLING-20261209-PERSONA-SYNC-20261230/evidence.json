@@ -1,0 +1,49 @@
+{
+  "task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209-PERSONA-SYNC-20261230",
+  "class": "RC1",
+  "baseline": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "test": "integrations/openclaw/test_trading_persona_agent_adapter.py",
+  "tested_blob": "9fbf1786c2a6588b7ccc97d13bee485f476ba537",
+  "pair": "python3 -m pytest -q integrations/openclaw/test_trading_persona_agent_adapter.py -k 'concurrent_persona_syncs or standalone_cli_reconcile'",
+  "before": {
+    "ordinary": "2 passed, exit 0",
+    "forced_serial": "2 passed, exit 0. A temporary pytest fixture wrapped Thread.start only for this module's run, run_cli and run_http targets. Each start joined that thread and verified it had stopped before returning. The second start saw one finished run (HTTP pair) or one finished run_cli (mixed pair)."
+  },
+  "proof": {
+    "entry_points": "Two TestClient POSTs to /api/openclaw-adapter/agents/persona/ensure, or scripts/openclaw-sync-persona-agents.py reconcile followed by the same POST. The two callers run in one process. The separate cross-process lock test remains in test_persona_agent_sync.py.",
+    "sequence": ["locked", "snapshot-a", "blocked", "write-persona-a", "released", "acquired", "locked", "write-persona-b", "released"],
+    "contention": "Pause after reading the first new agent before its policy write. Require a failed nonblocking acquire on the real RLock and BlockingIOError on a separate open of the registry file. Record each real flock after it returns and check the descriptor against the configured file. The 30 s waits only guard against hangs.",
+    "readback": "Both calls must succeed for their own persona. Check exactly two unique stored IDs and re-read each via readback_agent_tool_profile with the full five-tool allow list and exec security deny."
+  },
+  "isolated_controls": [
+    {
+      "injection": "In memory, insert resume.set() and a.result(timeout=guard) immediately before submitting b. Leave the event expectation unchanged.",
+      "result": "2 failed, exit 1 at the event assertion. Both wrote and released in sequence without blocked or acquired."
+    },
+    {
+      "injection": "In a temporary pytest fixture replace agent_registry_lock with contextlib.nullcontext in both persona_agent_sync and adapter_main.",
+      "result": "2 failed, exit 1 at the event assertion. Both traces began with snapshot-a instead of locked."
+    },
+    {
+      "injection": "Run without either mutation in a fresh pytest process.",
+      "result": "2 passed, exit 0. All six control teardowns found no new live threads and reacquired the thread lock and any existing registry file lock nonblocking."
+    }
+  ],
+  "validation": [
+    {
+      "command": "python3 -m pytest -q integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_agent_sync.py scripts/test_check_test_wall_clock.py --tb=short --disable-warnings",
+      "result": "111 passed, 5 warnings, exit 0"
+    },
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check",
+      "result": "test wall-clock check: ok, exit 0"
+    },
+    {
+      "command": "Repeat the pair with a temporary parametrized autouse fixture (range(10)), rejecting IPv4/IPv6 connects and checking thread and lock cleanup after each case.",
+      "result": "20 passed, exit 0. An earlier invalid repetition harness reused collected pytest items and lost fixture arguments (KeyError env). Those runs are excluded."
+    }
+  ],
+  "isolation": "Temporary HOME, provisioned Python environment and plugins under the worker TMPDIR. Fake OpenClaw runner and Memory transport. Per-test workspaces, registry lock and governance sidecar under tmp_path. Executor shutdown joins workers before patches unwind. Worker scratch is removed at dispatch teardown.",
+  "runtime": "Test and evidence only. No hosted writer, job, permission, lock policy or baseline changes.",
+  "residual_findings": []
+}
