@@ -14,7 +14,7 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "frozen_review_base_dev_sha": "c36743aa0a3d4c3b087d7f5ed2930ddbacfa7e78",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -191,7 +191,7 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "base_dev_sha": "c36743aa0a3d4c3b087d7f5ed2930ddbacfa7e78",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -362,6 +362,11 @@
    "final_single_command": {
     "tested_head": "e5b9de72ce411ca7ddf2907b352a4030577286c2 (later commits change this file only)",
     "market_refresh": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_dev_tw_market_refresh.py: exit 0, 581 passed in 576.01s (wall 580s, limit 600s), host load average 7-15; the margin is 24s and earlier attempts at load 12-34 timed out"
+   },
+   "after_last_dev_merge": {
+    "scope": "dev added source_ingestion/scheduler.py receipt changes after the final single-command run",
+    "affected_tests": "market refresh -k 'r8 or r13 or r15 or r18 or r19': 59 passed; adapter + receipt snapshot: 159 passed; full market chip: 113 passed; controller worker: 275 passed",
+    "not_rerun": "the whole market refresh suite and deploy tests on this merge"
    }
   }
  }
