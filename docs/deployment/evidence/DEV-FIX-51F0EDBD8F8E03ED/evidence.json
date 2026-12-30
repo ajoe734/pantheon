@@ -1,9 +1,9 @@
 {
   "task_id": "DEV-FIX-51F0EDBD8F8E03ED",
-  "owner": "Antigravity",
+  "owner": "Claude2",
   "reviewer": "Codex2",
   "problem_class": "same-task-wip-blocks-native-worktree-lease",
-  "baseline": "f07190f9f7 (origin/dev merged)",
+  "baseline": "5084c45818 (origin/dev merged)",
   "scope": "Development tooling and tests only. Temporary Git repositories and state; no live workspace, service, queue or source task was touched.",
   "original_task": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 keeps its delivery and external acceptance. This repair does not replace either.",
   "resume_location": "prepare_worker_workspace -> _same_owner_reopen_wip_may_resume -> _exited_owner_resume_refusal, on the original card's next owned_in_progress_dispatch after this code is in the promoted Supervisor runtime.",
@@ -15,15 +15,14 @@
     "The lease binding check is shared with the scope-amendment proof instead of duplicated."
   ],
   "validation": {
-    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 93 passed, 117 deselected, 60 subtests passed in 60.06s, exit 0 (round 20)",
-    "recovery_currentbase": "test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests (solo, post-fix): 117 passed, 93 deselected, 448 subtests passed in 244.35s, exit 0 (round 20)",
-    "focused_post_fix": "test_malformed_records_refuse_or_are_ignored_without_raising + test_linked_lease_occupancy_cross_layer_run_evidence_and_future_release_refuse + test_cleanup_protects_resumable_holders_and_vanished_versioned_lease: 3 passed, 207 deselected, 31 subtests passed in 14.95s, exit 0 (round 20)",
-    "recovery_and_storage": "test_host_storage.py + test_worker_recovery.py: 36 passed, 112 subtests passed in 9.93s, exit 0 (round 20)",
-    "supervisor": "Worktree/Workspace/OrphanUnmerged/BriefHygiene: 50 passed, 468 deselected, 27 subtests passed in 36.57s, exit 0; restart test: 1 passed, 517 deselected in 15.59s, exit 0 (both mktemp -d /var/tmp TMPDIR, round 20)",
+    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 94 passed, 62 subtests passed, exit 0 (round 21, after origin/dev merge)",
+    "recovery_currentbase": "test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests: 122 passed, 470 subtests passed, exit 0 (round 21)",
+    "recovery_and_storage": "test_host_storage.py + test_worker_recovery.py: 36 passed, 112 subtests passed, exit 0 (round 21)",
+    "supervisor": "from repository root, TMPDIR=mktemp -d /var/tmp: Worktree/Workspace/OrphanUnmerged/BriefHygiene 50 passed, 27 subtests passed; restart owner test 1 passed, exit 0 (round 21)",
+    "baseline_reproduction": "round 21 regressions run over the bb1c021650 worker_workspace.py: 22 failures across the six new tests; all pass on the candidate.",
     "shared_quota": "31 passed (first round, not rerun)",
     "dev_plan": "765 passed, 38 skipped (first round, not rerun)",
-    "known_failure": "None in product/tooling code. Under dispatched TMPDIR (/tmp/pantheon-worker-temp), RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fails with OSError EROFS writing fake_worker_evidence.json; same test passes under /var/tmp TMPDIR. Same-head CI remains required.",
-    "diff_budget": "see handoff; diff_budget exit 0 (evidence compacted below 400-line cap)"
+    "ci": "Same-head CI is required and not yet run for this candidate. The reviewer's restart-test exit 1 was under the dispatched TMPDIR (sandbox EROFS); it is not counted as passed there."
   },
   "manifest_sync_required": true,
   "runtime_budget": {
@@ -65,7 +64,8 @@
     "An old delivery or worker record that never gained release or exit proof now also blocks a clean or rebuilt owner checkout until it is reconciled.",
     "An unsynced -vN checkout at the leased path is still adopted when it has commits on top of the leased branch (established dev behaviour, OPS-WORKER-RESUME-001). This does not fully meet the round 13 request to refuse every unsynced -vN.",
     "A checkout renamed with plain mv (not git worktree move) looks like a deleted one. Its private gitdir is still removed only when the index equals HEAD and nothing holds it; unstaged files stay wherever they were moved.",
-    "A process that refers only to the moved directory is found through the registration refusal, not through the process scan."
+    "A process that refers only to the moved directory is found through the registration refusal, not through the process scan.",
+    "Stable verification ends with a last identity read; a change between it and the lease write or forced removal is not detectable without a lock."
   ],
   "review_round_2": {"reviewed_head": "0fb60e14d610", "fixes": ["Lease branch must equal the checked-out branch. Any unreleased delivery lease of this task without an exited record for that run refuses; exit evidence is bound to the leasing run; wip_resume only proves never-launched when the event never had a run.", "The live-process check also covers the linked worktree's private git directory. A safety refusal on an owner dispatch is terminal: no index repair, scratch cleanup or launch. 'Resume does not apply' still reaches the ordinary refresh.", "Git redirect environment variables and assume-unchanged/skip-worktree entries refuse. Scope, branch, index, content, processes and git state form one snapshot, re-verified immediately before the lease is written.", "Archive reuse and new archives pass the same integrity check as recovery quarantine and must equal current WIP; otherwise rebuild or refuse. WIP hashing is streamed and bounded by the per-file and total archive limits."], "new_regressions": "8 tests in RecoveryCurrentbaseDeliveryTests; all 8 fail on the reviewed implementation"},
   "review_round_3": {"reviewed_head": "de359fe31065", "fixes": ["An owner in_progress dispatch with real dirt and a lease or review-requeue record is a resume decision: a refusal no longer falls back to index repair or launch. Scratch-only dirt, dirt with neither, and other dispatch reasons keep the ordinary cleanup. A clean tree is also refused for a live process, index lock, unmerged entry or unfinished git operation.", "Never-launched needs a queue record with no launch or requeue trace. Exit proof needs the named run (lease_owner/run_id, else retry or approval parent when not requeued) to own an exited worker record; conflicting names refuse. A run_id-only unreleased record counts as unreleased.", "Git paths are read as raw bytes and never rewritten; a path containing a backslash is outside every artifact.", "Archive reuse checks manifest structure and compares checksum, deleted and untracked sets with the checkout; otherwise rebuild.", "Old blobs count against the per-file limit; owner-WIP patches are streamed into the remaining total budget; a new archive that fails verification is deleted."], "new_regressions": "8 tests in RecoveryCurrentbaseDeliveryTests; all 8 fail on the reviewed implementation", "validation": {"test_worker_workspace": "134 passed, 42 subtests passed, exit 0", "recovery_group": "test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed, exit 0", "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1", "not_rerun": "shared_quota and dev_plan"}},
@@ -158,5 +158,16 @@
       }
     ],
     "retained_obligations": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 retains its delivery and external acceptance. manifest_sync_required=true and runtime_budget/proposed_manifest_entry retained untouched; docs/operations/storage-manifest.json not modified."
+  },
+  "review_round_21": {
+    "reviewed_head": "bb1c021650a1b88075201fbe41b587486c225973",
+    "fixes": [
+      "Finding 1: _stable_read/_checkout_stamp wrap the owner-WIP snapshot and the disposal archive comparison: HEAD, index entries and every dirty path identity (ctime included) plus writers, index.lock and git operations are rechecked after the last read.",
+      "Finding 2: a skipped duplicate wake (task_already_active, no lease trace) holds nothing; its holder must be shown exited by its worker record or by the delivery that leased it.",
+      "Finding 3: a lease naming a run or carrying unreleased, future or misordered lease times is occupied; an exit record naming another run proves nothing; _runtime_leases separates explicit null from absent for prepare and cleanup.",
+      "Finding 4: every existing cleanup candidate, terminal or missing row included, must be on the branch its registration and lease name; archived symlinks are verified in the archive itself.",
+      "Finding 5: quarantine reverifies the published archive before restoring or unlinking; currentbase checkout uses --no-overwrite-ignore and the already_recovered retry requires no writer and only the staged in-scope patch.",
+      "Removed the cleanup's separate git-state and pre-archive checks in favour of _check_checkout_clean_state."
+    ]
   }
 }
