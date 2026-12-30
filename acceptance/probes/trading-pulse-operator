@@ -43,11 +43,14 @@ class Unverifiable(RuntimeError):
 
 
 
-def same(a, b):
+def same(a, b, *, carried=False):
+    """carried amounts use a fixed precision that does not grow with their size."""
     if a is None or b is None:
         return a is b
     na, nb = number(a), number(b)
-    return math.isclose(na, nb, abs_tol=1e-6) if na is not None and nb is not None else a == b
+    if na is None or nb is None:
+        return a == b
+    return math.isclose(na, nb, rel_tol=0 if carried else 1e-9, abs_tol=1e-6)
 
 
 def source(fetch, path):
@@ -75,9 +78,9 @@ def pnl_group_failures(actual_groups, wanted, facts):
         wanted_group = expected_groups.get(signature(group))
         if wanted_group is None:
             continue
-        if not same(group.get("value"), wanted_group["value"]):
-            failures.append("pnl_group_value_mismatch")
         is_stale_group = wanted_group.get("source_status") == "stale"
+        if not same(group.get("value"), wanted_group["value"], carried=is_stale_group):
+            failures.append("pnl_group_value_mismatch")
         if any(type(group.get(f)) is not int or group.get(f) != wanted_group[f]
                for f in ("covered_persona_count", "eligible_persona_count")):
             failures.append("pnl_group_denominator_mismatch")
@@ -161,7 +164,7 @@ def carried_entry_failures(entry, book, tenant, binding):
             claims.append(("equity", book["equity"]))
         for field, expected_value in claims:
             actual = number(record.get(field))
-            if actual is None or not math.isclose(actual, expected_value, rel_tol=1e-9, abs_tol=1e-5):
+            if actual is None or not math.isclose(actual, expected_value, rel_tol=0, abs_tol=1e-5):
                 failures.append("carried_row_book_mismatch")
     if "fill_count" in entry and (type(entry.get("fill_count")) is not int
                                   or entry.get("fill_count") != book["fill_count"]):
@@ -350,7 +353,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             value = raw.get(metric)
             if metric == "avg_slippage_bps" and value is None:
                 value = raw.get("avg_slippage")
-            if not same(metrics.get(metric), value):
+            historical_pnl = metric == "pnl" and source_stale(raw, binding_id=key[1], binding=binding)
+            if not same(metrics.get(metric), value, carried=historical_pnl):
                 failures.append("metric_mismatch:" + metric)
         details = raw.get("fill_rate_details")
         if isinstance(details, dict):
@@ -485,7 +489,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                  and wanted[0]["covered_runtime_count"] == len(expected) else None)
         claims = [summary["total_pnl"]] if "total_pnl" in summary else []
         claims += [c.get("value") for c in pulse.get("cards") or [] if c.get("card_id") == "pnl"]
-        if not all(same(claim, total) for claim in claims):
+        if not all(same(claim, total, carried=True) for claim in claims):
             failures.append("carried_total_pnl_mismatch")
     # Coverage is a metric-specific count over the same independently read fleet.
     for metric, coverage in (summary.get("metric_coverage") or {}).items():
@@ -602,7 +606,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 failures.append("inline_last_fill_mismatch")
         # Unranked history still states the independently read amount and currency.
         amount = book["pnl"] if book is not None else raw_by_key[key].get("pnl")
-        if (book is not None or "pnl" in entry) and not same(entry.get("pnl"), amount):
+        if (book is not None or "pnl" in entry) and not same(entry.get("pnl"), amount, carried=book is not None):
             failures.append("inline_pnl_mismatch")
         exp_curr = book["currency"] if book is not None else currency[key]
         for container in (entry, entry.get("performance_context") or {}, entry.get("telemetry_summary") or {}):

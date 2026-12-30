@@ -383,8 +383,22 @@ def _claims_equal(record, keys, expected):
     if not isinstance(record, dict):
         return True
     return all((actual := number(record[key])) is not None
-               and math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-5)
+               and math.isclose(actual, expected, rel_tol=0, abs_tol=1e-5)
                for key in keys if record.get(key) is not None)
+
+
+def _owned_by_book(record, runtime, tenant, bindings, account_ids):
+    """True when every identity and stage claim a record supplies is this paper book's."""
+    if not isinstance(record, dict):
+        return False
+    for keys, owned in ((("tenant_id",), {tenant}), (("runtime_id",), {runtime}),
+                        (("binding_id", "runtime_binding_id", "pnl_binding_id"), bindings),
+                        (("capital_pool_id", "paper_account_id"), account_ids)):
+        for key in keys:
+            value = record.get(key)
+            if value not in (None, "") and not (isinstance(value, str) and value in owned):
+                return False
+    return _stage_claims(record) in (set(), {"paper"})
 
 
 def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids, end):
@@ -395,16 +409,7 @@ def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids, end):
     the telemetry writer always does; quote refs carry none.
     """
     def mine(record):
-        if not isinstance(record, dict):
-            return False
-        for keys, owned in ((("tenant_id",), {tenant}), (("runtime_id",), {runtime}),
-                            (("binding_id", "runtime_binding_id"), bindings),
-                            (("capital_pool_id", "paper_account_id"), account_ids)):
-            for key in keys:
-                value = record.get(key)
-                if value not in (None, "") and not (isinstance(value, str) and value in owned):
-                    return False
-        return _stage_claims(record) in (set(), {"paper"})
+        return _owned_by_book(record, runtime, tenant, bindings, account_ids)
 
     def own(records):
         return [r for r in records or [] if mine(r)]
@@ -542,6 +547,13 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     # The owner serves this counter as never below the fills its book holds.
     if raw.get("executed_trade_count") not in (None, covered):
         return None
+    # The identity list may be absent or truncated, but cannot name more fills than the book.
+    counted_ids = raw.get("_counted_fill_ids")
+    if counted_ids is not None and (
+            not isinstance(counted_ids, list)
+            or not all(isinstance(i, str) and i.strip() for i in counted_ids)
+            or len(set(counted_ids)) > covered):
+        return None
 
     booked_at = _time(book.get("event_time"))
     if booked_at is None:
@@ -643,7 +655,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
                 or obs.get("mark_refs") != []
                 or type(obs.get("fill_count")) is not int or obs.get("fill_count") != covered
                 or capital is None or capital <= 0 or equity is None or pnl is None
-                or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
+                or not math.isclose(equity, capital + pnl, rel_tol=0, abs_tol=1e-5)):
             return None
         for key in ("currency", "pnl_currency"):
             val = obs.get(key)
@@ -665,13 +677,19 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         for key, expected_val, tol in scalar_checks:
             if raw.get(key) is not None:
                 actual_val = number(raw[key])
-                if actual_val is None or not math.isclose(actual_val, expected_val, rel_tol=1e-9, abs_tol=tol):
+                if actual_val is None or not math.isclose(actual_val, expected_val, rel_tol=0, abs_tol=tol):
                     return None
         fills = raw.get("ledger_fill_count", raw.get("total_trades"))
         if fills is not None and (number(fills) is None or number(fills) != covered):
             return None
         values.append((start, capital, equity, pnl, method))
     if any(value != values[0] for value in values[1:]):
+        return None
+    # An explicit foreign identity or other stage on a proving record contradicts the book.
+    if not all(_owned_by_book(record, runtime, tenant, obs_allowed, account_ids)
+               for record in (book, account, facts, raw.get("metrics"), raw.get("account_facts"),
+                              raw.get("last_fill"), *latest)
+               if isinstance(record, dict)):
         return None
     # Claims above can contradict the currency; only this book's evidence can prove it.
     evidence = _book_currency_evidence(raw, runtime, tenant, obs_allowed, account_ids, end)
@@ -681,14 +699,14 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     _, capital, equity, pnl, _ = values[0]
     book_cash, book_initial = number(facts.get("cash")), number(facts.get("initial_cash"))
     if (book_cash is None or book_initial is None
-            or not math.isclose(book_initial, capital, rel_tol=1e-9, abs_tol=1e-5)
-            or not math.isclose(book_cash, equity, rel_tol=1e-9, abs_tol=1e-5)):
+            or not math.isclose(book_initial, capital, rel_tol=0, abs_tol=1e-5)
+            or not math.isclose(book_cash, equity, rel_tol=0, abs_tol=1e-5)):
         return None
     realized, costs = number(facts.get("realized_pnl")), number(facts.get("total_costs"))
     if any(facts.get(key) is not None and number(facts[key]) is None for key in ("realized_pnl", "total_costs")):
         return None
     if realized is not None and costs is not None and not math.isclose(
-            realized - costs, pnl, rel_tol=1e-9, abs_tol=1e-5):
+            realized - costs, pnl, rel_tol=0, abs_tol=1e-5):
         return None
     # A book with no fills has traded nothing: no last fill, gain or cost.
     if covered == 0 and (filled_at is not None

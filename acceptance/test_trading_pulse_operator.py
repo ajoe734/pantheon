@@ -2535,6 +2535,21 @@ PAUSED_SOURCE_MUTATIONS = {
     "book_holds_positions": lambda b, r, o: r["ledger_book"].update(positions=[{"symbol": "2330.TWSE"}]),
     "valuation_failure": lambda b, r, o: r.update(
         _valuation_failure={"code": "marks_unavailable", "at": "2026-12-08T00:00:00Z"}),
+    "book_cash_below_absolute_precision": lambda b, r, o: r["ledger_book"]["account_facts"].update(
+        cash=r["ledger_book"]["account_facts"]["cash"] + 0.00009),
+    "counted_fill_ids_exceed_book": lambda b, r, o: r.update(
+        _counted_fill_total=o["fill_count"],
+        _counted_fill_ids=[f"fill-{i}" for i in range(o["fill_count"] + 1)]),
+    "counted_fill_ids_not_a_list": lambda b, r, o: r.update(_counted_fill_ids="fill-1"),
+    "obs_foreign_runtime_binding_id": lambda b, r, o: o.update(runtime_binding_id="foreign"),
+    "obs_foreign_pnl_binding_id": lambda b, r, o: o.update(pnl_binding_id="foreign"),
+    "book_deployment_stage_live": lambda b, r, o: r["ledger_book"].update(deployment_stage="live"),
+    "book_foreign_runtime_binding_id": lambda b, r, o: r["ledger_book"].update(runtime_binding_id="foreign"),
+    "facts_deployment_mode_live": lambda b, r, o: r["ledger_book"]["account_facts"].update(deployment_mode="live"),
+    "facts_foreign_binding_id": lambda b, r, o: r["ledger_book"]["account_facts"].update(binding_id="foreign"),
+    "account_foreign_binding_id": lambda b, r, o: r["ledger_book"]["paper_account"].update(binding_id="foreign"),
+    "raw_metrics_foreign_runtime": lambda b, r, o: r.setdefault("metrics", {}).update(runtime_id="foreign"),
+    "last_fill_deployment_stage_live": lambda b, r, o: r["last_fill"].update(deployment_stage="live"),
 }
 # A conflicting binding claim is refused as unverifiable before any aggregate check.
 del PAUSED_SOURCE_MUTATIONS["conflicting_raw_runtime_binding_id"]
@@ -3072,3 +3087,53 @@ def test_formal_witness_keeps_unresolved_row_currency_in_portfolio(served, chang
     assert honest["passed"], honest
     narrowed = serve({"pnl_currency": "TWD", "pnl_currency_status": "single_currency", "pnl_currency_reason": None})
     assert "portfolio_pnl_currency_mismatch" in narrowed["failed"], narrowed
+
+
+@pytest.mark.parametrize("claim", [
+    lambda b, r, o: r.update(_counted_fill_ids=[f"fill-{i}" for i in range(o["fill_count"])]),
+    lambda b, r, o: r.update(_counted_fill_ids=["fill-1"]),
+    lambda b, r, o: r.update(_counted_fill_ids=["fill-1"] * (o["fill_count"] + 1)),
+    lambda b, r, o: o.update(runtime_binding_id=o["binding_id"], deployment_stage="paper"),
+    lambda b, r, o: r["ledger_book"].update(deployment_stage="paper_running", runtime_binding_id=r["binding_id"]),
+    lambda b, r, o: r["ledger_book"]["account_facts"].update(cash=round(o["equity"], 6)),
+])
+def test_formal_witness_keeps_three_members_for_consistent_book_claims(claim):
+    people, bindings, raws = paused_three_row_world()
+    claim(*_qinghe(bindings, raws))
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+def scale_qinghe_principal(raws, capital=100000000.0):
+    """The same book and gain on a much larger principal."""
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    obs = raw["quarter_equity_observations"][0]
+    equity = capital + obs["pnl"]
+    obs.update(initial_cash=capital, equity=equity)
+    raw["ledger_cash"] = equity
+    raw["ledger_book"]["account_facts"].update(initial_cash=capital, cash=equity)
+
+
+@pytest.mark.parametrize("delta,members", [(0.0, 3), (0.05, 2)])
+def test_book_cash_precision_does_not_grow_with_principal(delta, members):
+    people, bindings, raws = paused_three_row_world()
+    scale_qinghe_principal(raws)
+    raws[_PAUSED_ROOT_ROWS[1][2]]["ledger_book"]["account_facts"]["cash"] += delta
+    facts = [{"persona_id": b["persona_id"], "runtime_id": b["runtime_id"], "stage": "paper",
+              "binding_id": b["binding_id"], "binding": b,
+              "raw": ledger_pnl_facts(raws[b["runtime_id"]], b["binding_id"], binding=b)} for b in bindings]
+    group, = pnl_groups(facts)
+    assert group["covered_persona_count"] == members
+
+
+@pytest.mark.parametrize("served,code", [
+    ("pulse", "pnl_group_value_mismatch"), ("rankings", "rankings_pnl_group_value_mismatch"),
+])
+def test_formal_witness_holds_carried_subtotal_to_absolute_precision(served, code):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    world[served]["summary"]["pnl_groups"][0]["value"] += 0.000015
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert code in report["failed"], report
