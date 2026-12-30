@@ -1342,12 +1342,18 @@ def build_postgres_event_reader(
                         order_sql, binding_ids, identity["tenant_id"], order_event_ids, order_instants,
                         timeout=5.0,
                     )
+                    order_total = None
                     while page := await order_cursor.fetch(100, timeout=5.0):
                         for row in page:
-                            if row["total"] > 5000 or len(anchors) >= 5000:
+                            if order_total is None:
+                                order_total = row["total"]
+                            if order_total > 5000 or len(anchors) >= 5000:
                                 return {"complete": False, "reason": "ladder_row_limit"}
-                            if row["ordinal"] != len(anchors) + 1:
+                            if row["total"] != order_total or row["ordinal"] != len(anchors) + 1:
                                 return {"complete": False, "reason": "ladder_page_gap"}
+                            eid = row["event_id"]
+                            if not isinstance(eid, str) or not eid.strip() or eid in named_events:
+                                return {"complete": False, "reason": "ladder_duplicate_or_invalid_event_id"}
                             # A named read that cannot be checked proves no order, and hides what it was.
                             if row["payload"] is None:
                                 return {"complete": False, "reason": "ladder_byte_limit"}
@@ -1375,6 +1381,8 @@ def build_postgres_event_reader(
                             anchors.append({"event": event, "event_id": row["event_id"], "created_at": event["created_at"],
                                             "ingested_seq": row["ingested_seq"], "event_type": row["event_type"],
                                             "binding_id": bid, "omissible": omissible})
+                    if order_total is not None and len(anchors) != order_total:
+                        return {"complete": False, "reason": "ladder_page_gap"}
                 cursor = await conn.cursor(
                     sql, binding_ids, identity["tenant_id"], list(named_events), used, timeout=5.0)
                 while True:

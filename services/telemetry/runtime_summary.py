@@ -1312,6 +1312,38 @@ def _bound_account_series(current: dict[str, Any], *, event_at: Optional[datetim
                             if (at := _strict_rfc3339(row.get("as_of"))[1]) is None or at >= floor]
 
 
+def _quarter_observation(
+    event: dict[str, Any], event_time: str, event_boundary_at: Optional[datetime],
+) -> Optional[dict[str, Any]]:
+    """The quarter equity fact this event gives the projection, without the identity it is filed under."""
+    kind = event.get("event_type")
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    metrics = event.get("metrics") if isinstance(event.get("metrics"), dict) else {}
+    observation = None
+    if kind == "pnl_snapshot" and metadata.get("derived_from_threshold_evaluation") is not True:
+        observation = quarter_equity_observation(
+            metrics, metadata,
+            as_of=event.get("pnl_as_of") or metrics.get("pnl_as_of") or metadata.get("valuation_as_of"),
+        )
+        if observation["status"] == "unknown" and not observation.get("as_of"):
+            # Date an admission failure without inventing a valuation
+            # time or letting undated legacy data poison every quarter.
+            observation["as_of"] = event_time
+    perf = metadata.get("performance_telemetry")
+    if kind in _STATE_CARRIER_EVENT_TYPES and isinstance(perf, dict):
+        if perf.get("status") in ("marks_unavailable", "invalid_ledger", "invalid_drawdown_series"):
+            _, attempted_at = _strict_rfc3339(perf.get("attempted_at"))
+            attempted_at = attempted_at or event_boundary_at
+            if attempted_at is not None and event_boundary_at is not None:
+                attempted_at = min(attempted_at, event_boundary_at)
+            observation = {
+                "schema_version": "quarter_equity.v1", "status": "unknown",
+                "reason": perf["status"],
+                "as_of": attempted_at.isoformat().replace("+00:00", "Z") if attempted_at else event_time,
+            }
+    return observation
+
+
 def _order_execution_observations(event: dict[str, Any]) -> list[dict[str, Any]]:
     """Retain facts, not event-level fill rates or process-local counters."""
     kind = event.get("event_type")
@@ -1992,29 +2024,7 @@ class RuntimeSummaryProjectionStore:
             # A heartbeat or rolling-window eviction must not erase an earlier
             # quarterly decline. Conflicts at the same boundary are retained so
             # the consumer can fail closed rather than pick arrival order.
-            observation = None
-            if event_type == "pnl_snapshot" and not is_derived_metric_echo:
-                observation = quarter_equity_observation(
-                    metrics, metadata,
-                    as_of=event.get("pnl_as_of") or metrics.get("pnl_as_of")
-                    or metadata.get("valuation_as_of"),
-                )
-                if observation["status"] == "unknown" and not observation.get("as_of"):
-                    # Date an admission failure without inventing a valuation
-                    # time or letting undated legacy data poison every quarter.
-                    observation["as_of"] = event_time
-            perf_observation = metadata.get("performance_telemetry")
-            if event_type in _STATE_CARRIER_EVENT_TYPES and isinstance(perf_observation, dict):
-                if perf_observation.get("status") in ("marks_unavailable", "invalid_ledger", "invalid_drawdown_series"):
-                    _, attempted_at = _strict_rfc3339(perf_observation.get("attempted_at"))
-                    attempted_at = attempted_at or event_boundary_at
-                    if attempted_at is not None and event_boundary_at is not None:
-                        attempted_at = min(attempted_at, event_boundary_at)
-                    observation = {
-                        "schema_version": "quarter_equity.v1", "status": "unknown",
-                        "reason": perf_observation["status"],
-                        "as_of": attempted_at.isoformat().replace("+00:00", "Z") if attempted_at else event_time,
-                    }
+            observation = _quarter_observation(event, event_time, event_boundary_at)
             if observation is not None:
                 observation.update({"runtime_id": runtime_id, "binding_id": binding_id,
                                     "event_id": event.get("event_id")})

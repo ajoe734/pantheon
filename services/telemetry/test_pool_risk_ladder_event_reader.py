@@ -14,6 +14,7 @@ import pytest
 from scripts.disposable_container import PostgresUnavailable, postgres_container
 from services.telemetry import main
 from services.telemetry import pool_risk_snapshot as prs
+from services.telemetry import runtime_summary
 from services.telemetry import test_pool_risk_snapshot as snap
 from services.telemetry import test_runtime_summary_facts_without_recompute as replay
 from services.telemetry.ingest_svc import build_postgres_event_reader
@@ -2211,37 +2212,107 @@ def test_r57_a_lost_metric_source_is_not_complete(postgres, tmp_path, monkeypatc
     "pnl", "drawdown", "sharpe_ratio", "avg_slippage_bps", "total_trades", "retired",
     "quarter_equity_observations", "order_execution_observations",
 ])
-@pytest.mark.parametrize("fault", [None, "gone", "time", "binding", "id"])
-def test_r57_each_named_source_is_matched_by_id_time_and_binding(key, fault):
+@pytest.mark.parametrize("fault", [None, "gone", "time", "binding", "id", "value", "empty", "long"])
+def test_r57_each_named_source_is_matched_by_id_time_binding_and_value(key, fault):
     at, as_of = "2026-12-08T04:00:00Z", "2026-12-08T03:00:00Z"
     event = dict(event_id="e", event_type="pnl_snapshot", binding_id="b", created_at=at, metadata={}, metrics={})
     if key in prs._NAMED_METRICS:
         event["metrics"][key] = 1
         event[f"{key}_as_of"] = as_of
-        source = {f"{key}_event_id": "e", f"{key}_at": as_of, f"{key}_binding_id": "b"}
+        source = {key: 1, f"{key}_event_id": "e", f"{key}_at": as_of, f"{key}_binding_id": "b"}
     elif key == "retired":
         event.update(event_type="runtime_retired", metadata={"retired_at": as_of})
         source = dict(retired_event_id="e", retired_at=as_of, retired_binding_id="b")
+    elif key == "quarter_equity_observations":
+        event["pnl_as_of"] = as_of
+        row = runtime_summary._quarter_observation(event, at, runtime_summary._strict_rfc3339(at)[1])
+        source = {key: [dict(row, event_id="e", binding_id="b")]}
     else:
-        if key == "quarter_equity_observations":
-            event["pnl_as_of"] = as_of
-        else:
-            event.update(event_type="order_submitted", metadata={"order_submitted_at": as_of})
-        source = {key: [dict(event_id="e", as_of=as_of, binding_id="b")]}
+        event.update(event_type="order_submitted", metadata={"order_submitted_at": as_of},
+                     metrics={"order_quantity": 2})
+        source = {key: runtime_summary._order_execution_observations(event)}
     stored = dict(binding_id="b", **source)
-    row = stored[key][0] if key in stored else stored
-    time_key = "as_of" if key in stored else "retired_at" if key == "retired" else f"{key}_at"
+    series = key.endswith("_observations")
+    row = stored[key][0] if series else stored
+    time_key = "as_of" if series else "retired_at" if key == "retired" else f"{key}_at"
+    binding_key = "binding_id" if series else f"{key}_binding_id" if key != "retired" else "retired_binding_id"
     if fault == "gone":
         event["event_id"] = "other"
     elif fault == "time":
-        row[time_key] = at if key != "order_execution_observations" else "2026-12-08T02:00:00Z"
+        row[time_key] = "2026-12-08T02:00:00Z"
     elif fault == "binding":
         event["binding_id"] = "c"
     elif fault == "id":
-        row["event_id" if key in stored else f"{key}_event_id"] = None
+        row["event_id" if series else f"{key}_event_id"] = None
+    elif fault in ("empty", "long"):
+        row[binding_key] = "" if fault == "empty" else "b" * 65
+    elif fault == "value":
+        if key == "retired":
+            event["event_type"] = "heartbeat"
+        elif key in prs._NAMED_METRICS:
+            event["metrics"][key] = 2
+        elif key.startswith("order"):
+            event["metrics"]["order_quantity"] = 3
+        else:
+            event["metadata"]["valuation_method"] = "fill_cash_ledger_mark_to_market"
     refused = prs._named_event_unproven(stored, [event], [])
     # An id that was never written names nothing to look up, so it stays refused.
     assert refused is bool(fault) or (fault == "id" and key == "retired")
+
+
+def test_r57_a_lost_order_quantity_does_not_leave_its_submission_proven():
+    event = dict(event_id="e", event_type="paper_fill_simulated", binding_id="b",
+                 created_at="2026-12-08T03:00:00Z", metadata={"order_submitted_at": "2026-12-08T02:00:00Z"},
+                 metrics={"order_quantity": 2, "fill_quantity": 2})
+    stored = {"binding_id": "b",
+              "order_execution_observations": runtime_summary._order_execution_observations(event)}
+    assert len(stored["order_execution_observations"]) == 2
+    assert not prs._named_event_unproven(stored, [event], [])
+    del event["metrics"]["order_quantity"]
+    assert prs._named_event_unproven(stored, [event], [])
+
+
+@pytest.mark.parametrize("total, fills, value, refused", [
+    (3, 3, 2, False), (3, 3, 3, False), (3, 3, 4, True), (5, 3, 5, False), (5, 3, 4, True),
+])
+def test_r57_the_fill_counter_only_bounds_the_total_it_raised(total, fills, value, refused):
+    at = "2026-12-08T04:00:00Z"
+    event = dict(event_id="e", event_type="pnl_snapshot", binding_id="b", created_at=at,
+                 metrics={"total_trades": value})
+    stored = dict(binding_id="b", total_trades=total, executed_trade_count=fills,
+                  total_trades_event_id="e", total_trades_at=at, total_trades_binding_id="b")
+    assert prs._named_event_unproven(stored, [event], []) is refused
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("source", ["drawdown", "sharpe_ratio", "avg_slippage_bps", "total_trades"])
+def test_r57_a_rewritten_metric_source_is_not_complete(postgres, tmp_path, monkeypatch, start, source):
+    """The read keeps its id, kind, binding and time, but lost its ladder and states another value."""
+    older, _, early = _r57_case(source)
+    rewritten = copy.deepcopy(early)
+    rewritten["metadata"].pop("risk_policy_facts")
+    metric = "drawdown_pct" if source == "drawdown" else source
+    rewritten["metrics"][metric] = 0.9 if source == "drawdown" else 2
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    altered = [rewritten, *older[1:]]
+    _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, altered, older)
+
+
+@pytest.mark.parametrize("fault", ["short", "total", "duplicate"])
+def test_r57_a_broken_by_name_page_is_never_complete(fake_reader, fault):
+    read, _, _, _, cursor = fake_reader
+    events = _history(0, True)
+    named = [dict(row, total=2, bytes=1) for row in _rows(events)[:2]]
+    if fault == "total":
+        named[1]["total"] = 3
+    elif fault == "duplicate":
+        named[1] = dict(named[0], ordinal=2)
+    pages = [named[:1], []] if fault == "short" else [named, []]
+    cursor.fetch.side_effect = [*pages, _rows(events), []]
+    result = read(**_scope(events), order_event_ids=[e["event_id"] for e in events[:2]])
+    reason = "ladder_duplicate_or_invalid_event_id" if fault == "duplicate" else "ladder_page_gap"
+    assert result == {"complete": False, "reason": reason}
 
 
 def test_r57_more_names_than_can_be_read_are_never_proven():
