@@ -4647,19 +4647,15 @@ def _quarantine_recovery_worktree(
                     # left if authority moved or anyone is in the checkout.
                     if authority_refusal is not None and authority_refusal():
                         return False, "recovery_authority_changed_after_publication", binding
-                    try:
-                        _scan_process_users((
-                            str(worktree_path.resolve()),
-                            str(Path(_index_git(
-                                worktree_path, "rev-parse", "--absolute-git-dir",
-                            ).strip()).resolve()),
-                        ), prefix="checkout")
-                    except (OSError, RuntimeError):
-                        return False, "recovery_checkout_in_use", binding
                     if not as_restored(remaining_untracked[position:]):
                         return False, "recovery_checkout_changed_before_removal", binding
                     if _tree_stamp(archive_dir) != sealed[1]:
                         return False, "recovery_archive_changed_after_publication", binding
+                    # Last: git operations, locks and processes, per removal.
+                    try:
+                        _check_checkout_clean_state(worktree_path, include_leases=False)
+                    except (OSError, RuntimeError):
+                        return False, "recovery_checkout_in_use", binding
                     if not _remove_archived_source(
                         worktree_path / rel_path, holding,
                         checksums[rel_path], file_modes[rel_path],
@@ -4989,6 +4985,10 @@ def prepare_worker_workspace(
         cannot hide a later change to the lease or activity.
         """
         card = _card_authority(config, workspace_task_id)
+        return (*memory_binding(), card)
+
+    def memory_binding() -> tuple[Any, ...]:
+        """The part of the binding held in memory: cheap enough to read last."""
         current = _runtime_leases(state)
         lease = None if current is None else current.get(workspace_task_id)
         queue = _layer(_layer(state.get("queue")).get("events"))
@@ -4996,7 +4996,6 @@ def prepare_worker_workspace(
         return copy.deepcopy((
             current is None, lease, [queue.get(str(item)) for item in ids if item],
             _activity_touching(state, workspace_task_id, judged_path),
-            card,
         ))
 
     approved_binding = lease_binding()
@@ -5063,14 +5062,25 @@ def prepare_worker_workspace(
     def action_refusal() -> str | None:
         """The last look before anything is moved, written or handed over.
 
-        Run after every slow check. Card, lease, activity and writers are read
-        first, then processes; then the checkout and archive must still be the
-        approved ones, and the lease is read once more.
+        Card, lease, activity and writers are read before the slow checkout
+        look and again after it; that second card read takes time too, so the
+        checkout is looked at once more and memory is read last.
         """
         try:
             before = _checkout_stamp(worktree_path)
-            if refusal := handover_refusal() or competing_writer():
+        except (OSError, RuntimeError, ValueError) as exc:
+            return str(exc)
+        for _ in range(2):
+            if refusal := handover_refusal() or competing_writer() or checkout_moved(before):
                 return refusal
+        # Nothing slow is left: the linked records, lease and writers as of now.
+        if memory_binding() != approved_binding[:-1]:
+            return "lease_changed_before_handover"
+        return competing_writer()
+
+    def checkout_moved(before: tuple[Any, ...]) -> str | None:
+        """Processes, git state and the approved checkout and archive, as of now."""
+        try:
             _check_checkout_clean_state(worktree_path, include_leases=True)
             validate_worker_workspace_binding(repo_root, worktree_path, expected_branch=branch)
             if approved_identity is not None and checkout_identity() != approved_identity:
@@ -5081,8 +5091,6 @@ def prepare_worker_workspace(
                 return "owner_wip_archive_changed_before_handover"
         except (OSError, RuntimeError, ValueError) as exc:
             return str(exc)
-        if _layer(_runtime_leases(state)).get(workspace_task_id) != approved_binding[1]:
-            return "lease_changed_before_handover"
         return None
 
     if request.reason == REASON_REVIEW_READY:
@@ -7047,22 +7055,19 @@ def _cleanup_registered_worker_worktrees(
             return "worktree_changed_before_remove" if lease_changed() else None
 
         def moved_at_last() -> str | None:
-            """After the last slow look: memory, the lease and file identities."""
+            """The checkout again after the last card read, then memory."""
+            if refusal := changed_since_verification():
+                return refusal
             activity = _cleanup_activity_protection(
                 config, state, task_id=task_ref or "",
                 lease=_layer(leased) if workspace_id is not None else {}, wt_path=wt_path,
             )
             if activity is not None:
                 return activity[1]
-            try:
-                if _seal(wt_path, archive_dir) != sealed:
-                    return "worktree_changed_before_remove"
-            except (OSError, RuntimeError) as exc:
-                return str(exc)
             return "worktree_changed_before_remove" if lease_changed() else None
 
         # Reading the cards takes time, and so does looking at the checkout: do
-        # both, then both again, and end on a look that waits for neither.
+        # both, then both again, and end on the checkout without a card read.
         refusal = (
             changed_since_verification()
             or judged_again()

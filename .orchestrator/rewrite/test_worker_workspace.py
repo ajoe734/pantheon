@@ -12,6 +12,7 @@ import fcntl
 import copy
 import os
 import sys
+import itertools
 import json
 import shutil
 import stat
@@ -167,7 +168,7 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
         }
 
     def test_each_removal_needs_authority_and_no_live_writer(self) -> None:
-        for change in ("writer", "authority"):
+        for change in ("writer", "authority", "MERGE_HEAD", "index.lock"):
             with self.subTest(change):
                 self.doCleanups()
                 self.setUp()
@@ -187,6 +188,9 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                         )
                         self.addCleanup(holder.communicate)
                         holder.stdout.readline()
+                    elif len(removed) == 1 and change in ("MERGE_HEAD", "index.lock"):
+                        gitdir = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+                        (gitdir / change).write_text(self.base_sha + "\n")
                     return result
 
                 def authority(change=change):
@@ -2230,15 +2234,14 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
     def test_missing_lease_rebound_during_the_judgement_is_kept(self) -> None:
         for rebound in (True, False):
             with self.subTest(rebound=rebound):
-                fixture, task, state, workspace = self._cleanup_fixture(
-                    status="in_progress" if rebound else "done",
-                )
+                # A finished card, so only the rebound lease can keep the row.
+                fixture, task, state, workspace = self._cleanup_fixture(status="done")
                 (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
                 leases = state["worker_worktrees"]["leases"]
                 leases[task["id"]] = dict(
                     leases[task["id"]], path=str(workspace.parent / "vanished"),
                 )
-                replacement = dict(leases[task["id"]], path=str(workspace))
+                replacement = dict(leases[task["id"]], path=str(workspace), active=True)
 
                 def apply(rebound=rebound, leases=leases, task=task, replacement=replacement):
                     if rebound:
@@ -2302,36 +2305,42 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                 self.assertIn(task["id"], state["worker_worktrees"]["leases"])
 
     def test_checkout_changed_while_the_final_card_is_read_is_kept(self) -> None:
-        for leased in (True, False):
-            for change in ("rewritten", "added", "writer"):
-                with self.subTest(change, leased=leased):
-                    if leased:
-                        fixture, _, state, workspace = self._cleanup_fixture()
-                        (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+        for call, leased, change in itertools.product(
+            (2, 3), (True, False), ("rewritten", "added", "writer", "MERGE_HEAD", "index.lock"),
+        ):
+            with self.subTest(change, leased=leased, call=call):
+                if leased:
+                    fixture, _, state, workspace = self._cleanup_fixture()
+                    (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                else:
+                    fixture, _, state, workspace = self._unleased(status="done")
+
+                def apply(change=change, fixture=fixture, workspace=workspace):
+                    if change == "writer":
+                        holder = subprocess.Popen(
+                            [sys.executable, "-c", "import sys; print(flush=True); sys.stdin.read()"],
+                            cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        )
+                        self.addCleanup(holder.communicate)
+                        holder.stdout.readline()
+                    elif change in ("MERGE_HEAD", "index.lock"):
+                        gitdir = Path(fixture._git(workspace, "rev-parse", "--absolute-git-dir").strip())
+                        (gitdir / change).write_text(
+                            fixture._git(workspace, "rev-parse", "HEAD").strip() + "\n",
+                        )
                     else:
-                        fixture, _, state, workspace = self._unleased(status="done")
+                        name = "draft.txt" if change == "rewritten" else "late.txt"
+                        (workspace / name).write_text("newer draft\n", encoding="utf-8")
 
-                    def apply(change=change, workspace=workspace):
-                        if change == "writer":
-                            holder = subprocess.Popen(
-                                [sys.executable, "-c", "import sys; print(flush=True); sys.stdin.read()"],
-                                cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            )
-                            self.addCleanup(holder.communicate)
-                            holder.stdout.readline()
-                        else:
-                            name = "draft.txt" if change == "rewritten" else "late.txt"
-                            (workspace / name).write_text("newer draft\n", encoding="utf-8")
-
-                    leases = copy.deepcopy(state["worker_worktrees"]["leases"])
-                    patcher, seen = self._after("load_status", 2, apply)
-                    with patcher:
-                        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state) \
-                            if leased else self._prune(fixture, state)
-                    self.assertGreaterEqual(len(seen), 2)
-                    self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
-                    self.assertTrue((workspace / "draft.txt").exists())
-                    self.assertEqual(state["worker_worktrees"]["leases"], leases)
+                leases = copy.deepcopy(state["worker_worktrees"]["leases"])
+                patcher, seen = self._after("load_status", call, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state) \
+                        if leased else self._prune(fixture, state)
+                self.assertGreaterEqual(len(seen), call)
+                self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                self.assertTrue((workspace / "draft.txt").exists())
+                self.assertEqual(state["worker_worktrees"]["leases"], leases)
 
     def test_cleanup_refuses_null_delivery_without_raising(self) -> None:
         fixture, _, state, workspace = self._cleanup_fixture()
@@ -7300,6 +7309,53 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     self.assertEqual(
                         state["worker_worktrees"]["leases"][self.task_id], changed[-1],
                     )
+
+    def test_activity_appearing_during_any_checkout_look_is_not_leased(self) -> None:
+        real = worker_workspace._check_checkout_clean_state
+
+        def worker(state):
+            state["workers"]["run-9"] = self._worker("run-9", status="running")
+
+        def delivery(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "started", "intent": {"task_id": self.task_id},
+            }
+
+        def other_lease(state):
+            leases = state["worker_worktrees"]["leases"]
+            leases["OTHER"] = {"task_id": "OTHER", "path": leases[self.task_id]["path"]}
+
+        for change in (worker, delivery, other_lease):
+            call, reached = 0, True
+            while reached:
+                call += 1
+                holder: list = []
+                calls: list = []
+                changed: list = []
+
+                def check(path, change=change, call=call, holder=holder,
+                          calls=calls, changed=changed, **kwargs):
+                    if holder:
+                        calls.append(1)
+                        if len(calls) == call:
+                            change(holder[0])
+                            changed.append(dict(
+                                holder[0]["worker_worktrees"]["leases"][self.task_id],
+                            ))
+                    return real(path, **kwargs)
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check):
+                    launches, _, state = self._planned_exit_resume(holder.append, lease_kept=False)
+                reached = bool(changed)
+                with self.subTest(change.__name__, call=call):
+                    if reached:
+                        self.assertEqual(launches, [])
+                        self.assertEqual(
+                            state["worker_worktrees"]["leases"][self.task_id], changed[0],
+                        )
+                        self.assertIn("evt-0", state["queue"]["events"])
+                    else:
+                        self.assertGreater(call, 2)
 
     def test_contradicting_run_identity_and_null_records_refuse(self) -> None:
         def lease(**fields):
