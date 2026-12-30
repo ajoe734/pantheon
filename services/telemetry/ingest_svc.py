@@ -1210,6 +1210,7 @@ def build_postgres_event_reader(
     async def _ladder_snapshot(
         binding_ids: list[str], identity: dict[str, str], expected: dict[str, str] | None,
         order_event_ids: list[str], order_instants: list[datetime],
+        order_attempt: datetime | None, order_trace: str | None,
     ) -> dict[str, Any]:
         # Include legacy snapshots without facts and both valuation legs. A heartbeat
         # counts when it carries policy or account facts; a plain one witnesses nothing.
@@ -1329,6 +1330,37 @@ def build_postgres_event_reader(
             WINDOW ordered AS (ORDER BY created_at, ingested_seq, event_id)
             ORDER BY created_at, ingested_seq, event_id
         """
+        # The read that gave an older writer its latest valuation attempt or trace id can be a plain
+        # one the history leaves out, stored at another time: find it by the value, earliest first.
+        attempt_sql = f"""
+            SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
+            CROSS JOIN LATERAL (
+                SELECT event_id, created_at, ingested_seq,
+                       COALESCE(NULLIF(payload->'metadata'->'performance_telemetry'->>'attempted_at', ''),
+                                payload->'metadata'->'performance_telemetry'->'diagnostic'->>'attempted_at')
+                           AS attempted
+                FROM {table}
+                WHERE {owned} AND event_type IN ('heartbeat', 'runtime_state_snapshot')
+                  AND payload->'metadata' ? 'performance_telemetry' AND created_at >= $3
+                  AND (created_at = $3 OR left(COALESCE(
+                           NULLIF(payload->'metadata'->'performance_telemetry'->>'attempted_at', ''),
+                           payload->'metadata'->'performance_telemetry'->'diagnostic'->>'attempted_at'), 10)
+                       = ANY($4::text[]))
+                ORDER BY ingested_seq
+                LIMIT 5001
+            ) probe
+            ORDER BY ingested_seq
+        """
+        trace_sql = f"""
+            SELECT probe.event_id FROM unnest($1::text[]) AS ids(bid)
+            CROSS JOIN LATERAL (
+                SELECT event_id FROM {table}
+                WHERE {owned} AND (btrim(payload->>'trace_id') = $3
+                                   OR btrim(payload->'correlation_envelope'->>'trace_id') = $3)
+                ORDER BY ingested_seq
+                LIMIT 4
+            ) probe
+        """
         pool = await _get_pool(5.0)
         anchors: list[dict[str, Any]] = []
         named_events: dict[str, dict[str, Any]] = {}
@@ -1340,6 +1372,25 @@ def build_postgres_event_reader(
         unnamed = 0  # history ids the named cursor did not already return
         async with pool.acquire(timeout=5.0) as conn:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
+                if order_event_ids and order_attempt is not None:
+                    # A stated time can carry any offset, so its date is within a day of the instant's.
+                    days = [(order_attempt + timedelta(days=n)).date().isoformat() for n in (-1, 0, 1)]
+                    sources: list[str] = []
+                    for row in await conn.fetch(
+                            attempt_sql, binding_ids, identity["tenant_id"], order_attempt, days, timeout=5.0):
+                        stated = str(row["attempted"] or "").replace("Z", "+00:00")
+                        try:
+                            at = datetime.fromisoformat(stated)
+                        except ValueError:
+                            at = None
+                        at = min(at, row["created_at"]) if at is not None and at.tzinfo else row["created_at"]
+                        if at == order_attempt and len(sources) < 4:
+                            sources.append(row["event_id"])
+                    order_event_ids = sorted({*order_event_ids, *sources})
+                if order_event_ids and order_trace:
+                    found = await conn.fetch(
+                        trace_sql, binding_ids, identity["tenant_id"], order_trace, timeout=5.0)
+                    order_event_ids = sorted({*order_event_ids, *(row["event_id"] for row in found)})
                 if order_event_ids:
                     order_cursor = await conn.cursor(
                         order_sql, binding_ids, identity["tenant_id"], order_event_ids, order_instants,
@@ -1443,6 +1494,7 @@ def build_postgres_event_reader(
         binding_ids: list[str], tenant_id: str, *, runtime_id: str, capital_pool_id: str,
         expected_event_bindings: Mapping[str, str] | None = None,
         order_event_ids: Sequence[str] = (), order_instants: Sequence[str] = (),
+        order_attempt: str | None = None, order_trace: str | None = None,
     ) -> dict[str, Any]:
         """Read paper policy evidence for an independently verified binding lineage.
 
@@ -1472,9 +1524,11 @@ def build_postgres_event_reader(
             return {"complete": False, "reason": "ladder_invalid_coverage"}
         try:
             instants = [datetime.fromisoformat(v.replace("Z", "+00:00")) for v in order_instants]
+            attempt = datetime.fromisoformat(order_attempt.replace("Z", "+00:00")) if order_attempt else None
             loop = _ensure_loop()
             future = asyncio.run_coroutine_threadsafe(asyncio.wait_for(_ladder_snapshot(
-                list(binding_ids), identity, expected, list(order_event_ids), instants), 30.0), loop)
+                list(binding_ids), identity, expected, list(order_event_ids), instants,
+                attempt, order_trace), 30.0), loop)
             try:
                 return future.result(timeout=30.5)
             except concurrent.futures.TimeoutError:

@@ -1721,6 +1721,14 @@ def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str
             sorted({v for v in instants if isinstance(v, str) and _parse(v) is not None}))
 
 
+def ladder_order_values(stored: Mapping[str, Any]) -> dict[str, str]:
+    """Values of the older writer whose source read the history can leave out, to ask the reader for."""
+    marks = _older_binding_marks(stored)
+    attempt, trace = marks.get("attempt"), marks.get("trace")
+    return {**({"order_attempt": attempt} if _parse(attempt) is not None else {}),
+            **({"order_trace": trace} if isinstance(trace, str) and trace else {})}
+
+
 def _facts_digest(facts: Any) -> str:
     """A bounded fingerprint of a source's facts; ``1`` and ``1.0`` are the same number."""
     def plain(value: Any) -> Any:
@@ -1955,16 +1963,40 @@ def _older_binding_bounds(stored: Mapping[str, Any]) -> Optional[Sequence[Any]]:
     return stored.get(NAMED_BOUNDS_KEY) if noted else _binding_bounds(stored)
 
 
+# What the older writer keeps of a binding from the first read that states it until a rollover.
+_STICKY_KEYS = ("trace_id", "correlation_envelope", "connectivity_status", "broker_status", "queue_lag_ms",
+                "event_delivery_lag_ms", "reported_health_summary", "runtime_package", "member_virtual_books",
+                "ledger_book", "ledger_fill_count", "_valuation_attempt_at", "_valuation_margins",
+                "_marks_by_symbol", "_corporate_actions_seen")
+_MAX_OLDER_QUOTES = 256
+
+
+def _quote_times(summary: Mapping[str, Any]) -> dict[str, Any]:
+    marks = summary.get("_marks_by_symbol")
+    return {str(k): v.get("as_of") for k, v in marks.items() if isinstance(v, Mapping)} \
+        if isinstance(marks, Mapping) else {}
+
+
 def _older_marks(summary: Mapping[str, Any]) -> dict[str, Any]:
     """What the older writer kept of its binding that this writer later advances or clears."""
     fills = summary.get("ledger_fill_count")
     lineage = summary.get("paper_account_lineage_binding_ids")
+    switch = summary.get("_binding_switch")
+    held = switch.get("held") if isinstance(switch, Mapping) else None
+    quotes = _quote_times(summary)
+    actions = summary.get("_corporate_actions_seen")
     return {
         "attempt": _bounded_ladder_text(summary.get("_valuation_attempt_at"), _MAX_POLICY_OBSERVED_AT_BYTES),
         "fills": fills if isinstance(fills, int) else None,
         "lineage": [b for v in lineage[-64:] if (b := _bounded_ladder_text(v, _MAX_LADDER_BINDING_ID_BYTES))]
         if isinstance(lineage, list) else None,
         "traced": bool(summary.get("trace_id")),
+        # A lifecycle identity names its own source; any other trace id needs a read that states it.
+        "trace": None if summary.get("last_lifecycle_identity") else
+        _bounded_ladder_text(summary.get("trace_id"), _MAX_NAMED_EVENT_ID_BYTES),
+        "kept": [k for k in _STICKY_KEYS if k in summary or k in (held or {})],
+        "quotes": quotes if len(quotes) <= _MAX_OLDER_QUOTES else None,
+        "actions": list(actions) if isinstance(actions, Mapping) else [],
     }
 
 
@@ -1976,48 +2008,36 @@ def _older_binding_marks(stored: Mapping[str, Any]) -> Mapping[str, Any]:
     return bounds[4] if len(bounds) > 4 else {}
 
 
-def _telemetry_attempt(ev: Mapping[str, Any]) -> Optional[datetime]:
-    """The valuation attempt instant either writer records from a state read's telemetry."""
+def _read_alone(ev: Mapping[str, Any]) -> Mapping[str, Any]:
+    """What the projection keeps of ``ev`` read on its own: the older writer's rules for one read."""
     from services.telemetry import runtime_summary  # it imports this module
 
-    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-    perf = meta.get("performance_telemetry")
-    if ev.get("event_type") not in runtime_summary._STATE_CARRIER_EVENT_TYPES or not isinstance(perf, Mapping):
-        return None
-    diag = perf.get("diagnostic") if isinstance(perf.get("diagnostic"), Mapping) else {}
-    at = runtime_summary._strict_rfc3339(ev.get("created_at"))[1]
-    attempted = runtime_summary._strict_rfc3339(perf.get("attempted_at") or diag.get("attempted_at"))[1]
-    return min(attempted, at) if attempted and at else attempted or at
+    store = runtime_summary.RuntimeSummaryProjectionStore()  # no path: nothing is persisted
+    probe = {"deployment_stage": "paper", "tenant_id": "probe", "runtime_id": "probe", **ev}
+    store.project_event(json.loads(json.dumps(probe, default=str)))
+    return next(iter(store._summaries.values()), {})
 
 
-def _attempt_unread(marks: Mapping[str, Any], binding: Any, found: Iterable[tuple[Any, ...]]) -> bool:
-    """Whether the older writer's latest valuation attempt instant has no source left.
+def _value_unread(marks: Mapping[str, Any], binding: Any, found: Iterable[tuple[Any, ...]]) -> bool:
+    """Whether the older writer's latest valuation attempt or trace id has no source left.
 
-    A state read's telemetry gives it, or the quotes of a valuation snapshot; ``found`` starts
+    Only a read that would itself have set the value shows it; ``found`` starts
     ``(time, kind, binding, event)``.
     """
-    held = _parse(marks.get("attempt"))
-    return held is not None and not any(
-        seen[2] == binding and (
-            _telemetry_attempt(seen[3]) == held
-            or (seen[1] in ("pnl_snapshot", "drawdown_snapshot") and _parse(seen[0]) == held
-                and isinstance((seen[3].get("metadata") or {}).get("mark_refs"), list)))
-        for seen in found)
-
-
-def _reported_fill_counts(ev: Mapping[str, Any]) -> list[int]:
-    """The ledger fill counts the older writer takes the maximum of from ``ev``."""
-    from services.telemetry import runtime_summary  # it imports this module
-
-    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-    sources: list[Any] = []
-    if ev.get("event_type") in runtime_summary._STATE_CARRIER_EVENT_TYPES:
-        sources = [meta.get("account_facts"), meta.get("performance_telemetry")]
-    elif ev.get("event_type") in ("pnl_snapshot", "drawdown_snapshot") \
-            and meta.get("derived_from_threshold_evaluation") is not True:
-        sources = [ev.get("metrics")]
-    return [count for source in sources if isinstance(source, Mapping)
-            and type(count := source.get("fill_count")) is int and count >= 0]
+    attempt, trace = _parse(marks.get("attempt")), marks.get("trace")
+    if attempt is None and not trace:
+        return False
+    for seen in found:
+        if seen[2] != binding:
+            continue
+        alone = _read_alone(seen[3])
+        if attempt is not None and _parse(alone.get("_valuation_attempt_at")) == attempt:
+            attempt = None
+        if trace and alone.get("trace_id") == trace:
+            trace = None
+        if attempt is None and not trace:
+            return False
+    return True
 
 
 def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[Any, ...]]) -> bool:
@@ -2031,6 +2051,31 @@ def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[A
         return False
     read = {_parse(seen[0]) for seen in found if seen[2] == bounds[0]}
     return any(end is not None and _parse(end) not in read for end in bounds[1:3])
+
+
+def _left_value_missing(marks: Mapping[str, Any], alone: Mapping[str, Any]) -> bool:
+    """Whether a value ``alone`` states is one the older file would still hold and does not."""
+    kept = marks.get("kept")
+    if kept is not None and any(k in alone and k not in kept for k in _STICKY_KEYS):
+        return True
+    attempt, held = _parse(alone.get("_valuation_attempt_at")), _parse(marks.get("attempt"))
+    if attempt is not None and (held is None or attempt > held):
+        return True
+    fills = alone.get("ledger_fill_count")
+    if isinstance(fills, int) and (marks.get("fills") is None or fills > marks["fills"]):
+        return True
+    if alone.get("trace_id") and marks.get("traced") is False:
+        return True
+    quotes = marks.get("quotes")
+    if quotes is not None:
+        for symbol, at in _quote_times(alone).items():
+            older = _parse(quotes.get(symbol))
+            if older is None or (_parse(at) is not None and _parse(at) > older):
+                return True
+    actions = marks.get("actions")
+    # A full list drops the oldest actions.
+    return actions is not None and len(actions) < 256 \
+        and any(a not in actions for a in alone.get("_corporate_actions_seen") or ())
 
 
 def _left_trace_missing(
@@ -2050,12 +2095,7 @@ def _left_trace_missing(
     created, kind = ev.get("created_at"), ev.get("event_type")
     boundary = runtime_summary._strict_rfc3339(created)[1]
     marks = _older_binding_marks(stored)
-    attempt, held_attempt = _telemetry_attempt(ev), _parse(marks.get("attempt"))
-    if attempt is not None and (held_attempt is None or attempt > held_attempt):
-        return True
-    if any(marks.get("fills") is None or count > marks["fills"] for count in _reported_fill_counts(ev)):
-        return True
-    if str(ev.get("trace_id") or "").strip() and marks.get("traced") is False:
+    if _left_value_missing(marks, _read_alone(ev)):
         return True
     # A retirement stays for its binding; a later one only replaces its id.
     if kind == "runtime_retired" and not any(entry[4:5] == ["retired"] for entry in named):
@@ -2202,7 +2242,7 @@ def _named_event_unproven(
     older_names = len(stored.get(NAMED_EVENTS_KEY) or []) if noted else len(required)
     if bounds:
         read = _older_writer_readable(stored, found, required[:older_names], bounds, _bounds_arrival_id(stored))
-        if _binding_end_unread(bounds, read) or _attempt_unread(_older_binding_marks(stored), bounds[0], read):
+        if _binding_end_unread(bounds, read) or _value_unread(_older_binding_marks(stored), bounds[0], read):
             return True
     for index, (event_id, at, kind, binding, *source) in enumerate(required):
         if event_id not in found:

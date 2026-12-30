@@ -3272,3 +3272,102 @@ def test_r66_a_running_maximum_the_older_file_lacks_shows_it_was_not_read(event_
     event.update(extra)
     stored = {prs.HEARTBEAT_SEEN_KEY: "", prs.NAMED_BOUNDS_KEY: ["b", None, None, None, marks]}
     assert prs._left_trace_missing(stored, [], event, ["b", None, None]) is unread
+
+
+_R67_QUOTE = {"symbol": "2330", "price": 100.0, "as_of": "2026-12-08T03:00:00Z", "source_ref": "source-ingest://q/r67"}
+
+
+@pytest.mark.parametrize("continue_first", [False, True])
+@pytest.mark.parametrize("meta", [
+    {"mark_refs": []}, {"mark_refs": [{}]},
+    {"mark_refs": [_R67_QUOTE], "derived_from_threshold_evaluation": True},
+], ids=["empty", "invalid", "echo"])
+def test_r67_a_snapshot_that_set_no_attempt_is_not_its_source(postgres, tmp_path, monkeypatch, meta, continue_first):
+    older, continued, early = _r63_case("latest", "read")
+    other = _r66_event(early, "other", "drawdown_snapshot")
+    other["metadata"] = copy.deepcopy(meta)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    listed = [e for e in by_time if e is not early]
+    kept = sorted([other, *listed], key=lambda e: e["created_at"])
+    arrived = [other, older[1]]
+    if continue_first:
+        _project(path, continued)
+    else:
+        for _ in range(2):
+            _upgrade(path, kept, postgres(arrived), kept, _through(older))
+        _project(path, continued)
+    _r66_refused_then_proven(
+        postgres, tmp_path, monkeypatch, path=path, history=history, by_time=by_time, listed=listed,
+        kept=kept, inventory=kept, arrived=[*arrived, *continued])
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("kind", ["envelope_trace", "other_trace", "corporate_action", "quote"])
+def test_r67_an_unnamed_read_that_contradicts_the_older_file_shows_no_end(
+    postgres, tmp_path, monkeypatch, kind, start,
+):
+    older, continued, early = _r63_case("first", "read")
+    listed_other = kind != "corporate_action"
+    if kind in ("envelope_trace", "other_trace"):
+        other = _r66_event(early, "other", "runtime_state_snapshot")
+        other["metadata"] = {"account_facts": early["metadata"]["account_facts"]}
+        if kind == "envelope_trace":
+            other["correlation_envelope"] = {"trace_id": "trace-a"}
+        else:
+            early["trace_id"], other["trace_id"] = "abc", "xyz"
+    elif kind == "corporate_action":
+        other = _r66_event(early, "other", "paper_corporate_action_adjusted")
+        other["metadata"] = dict(replay.PublishedSplitMarks.action, ledger_fill_count=3)
+    else:
+        other = _r66_event(early, "other", "drawdown_snapshot")
+        other["metadata"] = {"mark_refs": [_R67_QUOTE]}
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    listed = [e for e in by_time if e is not early]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    kept = sorted([other, *listed], key=lambda e: e["created_at"])
+    _r66_refused_then_proven(
+        postgres, tmp_path, monkeypatch, path=path, history=history, by_time=by_time, listed=listed,
+        kept=kept, inventory=kept if listed_other else listed,
+        arrived=[other, *(e for e in history if e is not early)])
+
+
+@pytest.mark.parametrize("stated", ["attempted_at", "diagnostic", "offset", "same_instant"])
+def test_r67_the_plain_read_that_states_the_attempt_is_fetched(postgres, tmp_path, monkeypatch, stated):
+    """A plain heartbeat stored at 04Z gave the older writer an attempt time it states itself."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r67-{stated}"
+    reads = [snap._r49_read("idle", rt, d) for d in days]
+    last = reads[-1]
+    last["metadata"].pop("performance_telemetry", None)
+
+    def beat(name, hour, metadata):
+        out = _r66_event(last, f"{rt}-{name}", "heartbeat", hour=hour)
+        out["metadata"] = metadata
+        return out
+
+    at = f"{days[-1]}T11:59:59+08:00" if stated == "offset" else f"{days[-1]}T03:59:59Z"
+    perf = {"status": "unchanged", "attempted_at": at}
+    if stated == "diagnostic":
+        perf = {"diagnostic": perf}
+    source_beat = beat("attempt", "04", {"performance_telemetry": perf})
+    extra = [source_beat, beat("plain", "05", {})]
+    if stated == "same_instant":
+        extra.insert(0, beat("twin", "04", {}))
+    history = sorted([*reads, *extra], key=lambda e: e["created_at"])
+    fresh = _fresh(tmp_path, history)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, history)
+    database = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, history, database, reads, _through(history))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, history, passes=True)

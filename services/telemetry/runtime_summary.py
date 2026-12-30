@@ -3210,7 +3210,8 @@ class RuntimeSummaryProjectionStore:
                 if expected_event_bindings is not None:
                     ids, instants = _pool_risk_snapshot.ladder_order_anchors(snapshot)
                     if ids:
-                        order = {"order_event_ids": ids, "order_instants": instants}
+                        order = {"order_event_ids": ids, "order_instants": instants,
+                                 **_pool_risk_snapshot.ladder_order_values(snapshot)}
                 try:
                     result = ladder_reader(
                         list(binding_ids),
