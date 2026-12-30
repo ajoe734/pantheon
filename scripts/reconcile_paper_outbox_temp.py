@@ -234,10 +234,20 @@ def _build_file_applied_checker(
                     "status": "error",
                     "reason": f"invalid positive applied proof for {eid!r}: {proof_err}",
                 }
+            if "proof_ref" in entry:
+                raw_pref = entry["proof_ref"]
+                if not isinstance(raw_pref, str) or not raw_pref.strip() or raw_pref != raw_pref.strip():
+                    return {
+                        "status": "error",
+                        "reason": f"invalid proof_ref for {eid!r}: {raw_pref!r}",
+                    }
+                proof_ref = raw_pref
+            else:
+                proof_ref = f"applied_events_file:{eid}"
             return {
                 "status": "applied",
                 "source": "applied_events_file",
-                "proof_ref": str(entry.get("proof_ref") or f"applied_events_file:{eid}"),
+                "proof_ref": proof_ref,
                 "event": entry,
                 **({"payload_sha256": entry["payload_sha256"]} if "payload_sha256" in entry else {}),
             }

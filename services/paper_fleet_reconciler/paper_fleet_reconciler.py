@@ -3892,6 +3892,10 @@ def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[st
         psha = entry["payload_sha256"]
         if not isinstance(psha, str) or not psha or psha != psha.strip():
             return (False, f"proof entry has invalid payload_sha256: {psha!r}")
+    if "proof_ref" in entry:
+        pref = entry["proof_ref"]
+        if not isinstance(pref, str) or not pref.strip() or pref != pref.strip():
+            return (False, f"proof entry has invalid proof_ref: {pref!r}")
     return (True, None)
 
 
@@ -4036,13 +4040,51 @@ def _verify_applied_event_result(
                 None,
             )
 
-    source = str(result.get("source") or "telemetry")
+    if "source" in result and result["source"] is not None:
+        raw_source = result["source"]
+        if not isinstance(raw_source, str) or not raw_source.strip() or raw_source != raw_source.strip():
+            return ("error", f"invalid applied event proof source: {raw_source!r}", None)
+        source = raw_source
+    else:
+        source = "telemetry"
+    has_outer_pref = "proof_ref" in result
+    has_nested_pref = (event_obj is not result) and ("proof_ref" in event_obj)
+    outer_pref: Optional[str] = None
+    nested_pref: Optional[str] = None
+    if has_outer_pref:
+        raw_outer_pref = result["proof_ref"]
+        if (
+            not isinstance(raw_outer_pref, str)
+            or not raw_outer_pref.strip()
+            or raw_outer_pref != raw_outer_pref.strip()
+        ):
+            return ("error", f"invalid outer proof_ref: {raw_outer_pref!r}", None)
+        outer_pref = raw_outer_pref
+    if has_nested_pref:
+        raw_nested_pref = event_obj["proof_ref"]
+        if (
+            not isinstance(raw_nested_pref, str)
+            or not raw_nested_pref.strip()
+            or raw_nested_pref != raw_nested_pref.strip()
+        ):
+            return ("error", f"invalid nested proof_ref: {raw_nested_pref!r}", None)
+        nested_pref = raw_nested_pref
+    if has_outer_pref and has_nested_pref and outer_pref != nested_pref:
+        return (
+            "mismatch",
+            "contradictory outer and nested proof_ref in applied event proof",
+            None,
+        )
     disposition = (
         "already_applied_by_proof"
         if source == "applied_events_file"
         else "already_applied_in_telemetry"
     )
-    proof_ref = str(result.get("proof_ref") or f"{source}:{expected_eid}")
+    proof_ref = (
+        outer_pref
+        if has_outer_pref
+        else (nested_pref if has_nested_pref else f"{source}:{expected_eid}")
+    )
     return (disposition, proof_ref, source)
 
 
@@ -4653,6 +4695,9 @@ def _verify_pending_receipt_before_unlink(
     receipt_path: Path,
     expected_sig: tuple[int, int, int, int, int, int],
     expected_sha256: str,
+    *,
+    temp_path: Optional[Path] = None,
+    target_path: Optional[Path] = None,
 ) -> tuple[bool, Optional[str]]:
     if PaperFleetReconciler._lstat_file_state(receipt_path) != ("regular", expected_sig):
         return (False, "receipt file identity changed")
@@ -4668,9 +4713,42 @@ def _verify_pending_receipt_before_unlink(
             False,
             f"receipt failed pending_unlink identity/sha256 check (status={inspected['status']})",
         )
+    if temp_path is not None and target_path is not None:
+        ok_rec_schema, rec_schema_err = _validate_reconciliation_receipt(
+            inspected["payload"],
+            temp_path=temp_path,
+            target_path=target_path,
+            allowed_unlink_statuses={"pending_unlink"},
+        )
+        if not ok_rec_schema:
+            return (
+                False,
+                f"receipt failed audit validation before unlink: {rec_schema_err}",
+            )
     if PaperFleetReconciler._lstat_file_state(receipt_path) != ("regular", expected_sig):
         return (False, "receipt file identity drifted during verification")
     return (True, None)
+
+
+def _check_pre_unlink_fast_identities(
+    *,
+    temp_path: Path,
+    target_path: Path,
+    receipt_path: Path,
+    expected_temp_sig: tuple[int, int, int, int, int, int],
+    expected_target_sig: tuple[int, int, int, int, int, int],
+    expected_receipt_sig: tuple[int, int, int, int, int, int],
+    held_locks: List[tuple[Path, int, tuple[int, int, int, int, int, int]]],
+) -> tuple[bool, Optional[str], Optional[str]]:
+    if not _check_target_locks_intact(target_path, held_locks):
+        return (False, "target_lock_changed", "target lock file changed during pre-unlink verification")
+    if PaperFleetReconciler._lstat_file_state(target_path) != ("regular", expected_target_sig):
+        return (False, "target_changed_before_unlink", "target file identity changed during pre-unlink verification")
+    if PaperFleetReconciler._lstat_file_state(receipt_path) != ("regular", expected_receipt_sig):
+        return (False, "receipt_changed_before_unlink", "receipt file identity changed during pre-unlink verification")
+    if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", expected_temp_sig):
+        return (False, "temp_changed_before_unlink", "temp file identity changed during pre-unlink verification")
+    return (True, None, None)
 
 
 def _verify_pre_unlink_state(
@@ -4700,19 +4778,21 @@ def _verify_pre_unlink_state(
         receipt_path,
         expected_receipt_sig,
         expected_receipt_sha256,
+        temp_path=temp_path,
+        target_path=target_path,
     )
     if not ok_rec:
         return (False, "receipt_changed_before_unlink", rec_err)
     # Immediate post-verification recheck with zero file reads between here and os.unlink.
-    if not _check_target_locks_intact(target_path, held_locks):
-        return (False, "target_lock_changed", "target lock file changed during pre-unlink verification")
-    if PaperFleetReconciler._lstat_file_state(target_path) != ("regular", expected_target_sig):
-        return (False, "target_changed_before_unlink", "target file identity changed during pre-unlink verification")
-    if PaperFleetReconciler._lstat_file_state(receipt_path) != ("regular", expected_receipt_sig):
-        return (False, "receipt_changed_before_unlink", "receipt file identity changed during pre-unlink verification")
-    if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", expected_temp_sig):
-        return (False, "temp_changed_before_unlink", "temp file identity changed during pre-unlink verification")
-    return (True, None, None)
+    return _check_pre_unlink_fast_identities(
+        temp_path=temp_path,
+        target_path=target_path,
+        receipt_path=receipt_path,
+        expected_temp_sig=expected_temp_sig,
+        expected_target_sig=expected_target_sig,
+        expected_receipt_sig=expected_receipt_sig,
+        held_locks=held_locks,
+    )
 
 
 def _refresh_binding_protection(
@@ -4842,8 +4922,45 @@ def _publish_receipt_no_clobber(
         owned_inode = (st.st_dev, st.st_ino)
         _write_all_bytes(staging_fd, data)
         os.fsync(staging_fd)
+        post_fsync_st = os.fstat(staging_fd)
+        if (
+            not stat.S_ISREG(post_fsync_st.st_mode)
+            or (post_fsync_st.st_dev, post_fsync_st.st_ino) != owned_inode
+            or post_fsync_st.st_size != len(data)
+        ):
+            return (
+                False,
+                "receipt_write_failed",
+                "owned receipt staging file failed post-fsync identity/size check",
+                None,
+                None,
+            )
+        expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
         os.close(staging_fd)
         staging_fd = -1
+        verified_staging = _inspect_receipt(staging_path)
+        if (
+            verified_staging["status"] != "ok"
+            or verified_staging["sha256"] != expected_sha
+            or verified_staging["stat_sig"] != expected_staging_sig
+            or owned_inode is None
+            or (verified_staging["stat_sig"][0], verified_staging["stat_sig"][1]) != owned_inode
+        ):
+            return (
+                False,
+                "receipt_write_failed",
+                "owned receipt staging file failed pre-publish content/sha256 verification",
+                None,
+                None,
+            )
+        if PaperFleetReconciler._lstat_file_state(staging_path) != ("regular", expected_staging_sig):
+            return (
+                False,
+                "receipt_write_failed",
+                "owned receipt staging file identity changed before publish",
+                None,
+                None,
+            )
         try:
             os.link(staging_path, receipt_path)
         except FileExistsError:
@@ -4944,6 +5061,21 @@ def _finalize_receipt_conditional(
             expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
             os.close(staging_fd)
             staging_fd = -1
+            verified_staging = _inspect_receipt(staging_path)
+            if (
+                verified_staging["status"] != "ok"
+                or verified_staging["sha256"] != expected_final_sha
+                or verified_staging["stat_sig"] != expected_staging_sig
+                or owned_inode is None
+                or (verified_staging["stat_sig"][0], verified_staging["stat_sig"][1]) != owned_inode
+                or not isinstance(verified_staging["payload"], Mapping)
+                or verified_staging["payload"].get("unlink_status") != "unlinked"
+            ):
+                return (
+                    False,
+                    "receipt_finalize_failed",
+                    "owned receipt staging file failed pre-replace content/sha256 verification",
+                )
             if PaperFleetReconciler._lstat_file_state(receipt_path) != ("regular", expected_pending_sig):
                 return (
                     False,
@@ -4969,7 +5101,13 @@ def _finalize_receipt_conditional(
                 _unlink_owned_staging_file(staging_path, owned_inode)
 
     inspected = _inspect_receipt(receipt_path)
-    if inspected["status"] != "ok" or inspected["sha256"] != expected_final_sha:
+    if (
+        inspected["status"] != "ok"
+        or inspected["sha256"] != expected_final_sha
+        or inspected["stat_sig"] is None
+        or owned_inode is None
+        or (inspected["stat_sig"][0], inspected["stat_sig"][1]) != owned_inode
+    ):
         return (False, "receipt_finalize_failed", "receipt finalize read-back verification failed")
     return (True, None, None)
 
@@ -5148,7 +5286,7 @@ def _validate_reconciliation_receipt(
     for pk, pv in proof_refs.items():
         if not isinstance(pk, str) or not pk.strip() or pk != pk.strip():
             return (False, "receipt event_summary.proof_refs contains invalid key")
-        if not isinstance(pv, str) or not pv.strip():
+        if not isinstance(pv, str) or not pv.strip() or pv != pv.strip():
             return (False, f"receipt event_summary.proof_refs[{pk!r}] must be a non-empty string")
     if set(proof_refs.keys()) != applied_ids:
         return (False, "receipt event_summary.proof_refs keys must match already_applied_event_ids")
@@ -5269,6 +5407,17 @@ def apply_paper_outbox_temp_reconciliation(
                 updated = deepcopy(existing_receipt)
                 updated["unlink_status"] = "unlinked"
                 updated["unlinked_at"] = _iso_now()
+                ok_upd, upd_err = _validate_reconciliation_receipt(
+                    updated,
+                    temp_path=temp_path,
+                    target_path=target_path,
+                    allowed_unlink_statuses={"unlinked"},
+                )
+                if not ok_upd:
+                    return _blocked(
+                        "receipt_path_conflict",
+                        f"updated receipt failed audit validation before finalize: {upd_err}",
+                    )
                 ok_w, w_code, w_err = _finalize_receipt_conditional(
                     receipt_path,
                     updated,
@@ -5475,6 +5624,24 @@ def apply_paper_outbox_temp_reconciliation(
                         )
                 if _before_unlink_hook is not None:
                     _before_unlink_hook()
+                ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
+                    temp_path=temp_path,
+                    target_path=target_path,
+                    receipt_path=receipt_path,
+                    expected_temp_sig=pre_temp_sig,
+                    expected_target_sig=pre_target_sig,
+                    expected_target_sha256=rec_target_after["sha256"],
+                    expected_receipt_sig=existing_receipt_sig,
+                    expected_receipt_sha256=existing_receipt_sha256,
+                    held_locks=held_locks,
+                )
+                if not ok_pre:
+                    return _blocked(
+                        pre_code or "target_changed_before_unlink",
+                        pre_err or "pre-unlink verification failed; receipt left as pending_unlink",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
                 if protection_state_provider is not None:
                     ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
                         target_path.name,
@@ -5499,24 +5666,22 @@ def apply_paper_outbox_temp_reconciliation(
                             **extra_prot,
                         )
                     refreshed_resume_protection = fresh_prot
-                ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
-                    temp_path=temp_path,
-                    target_path=target_path,
-                    receipt_path=receipt_path,
-                    expected_temp_sig=pre_temp_sig,
-                    expected_target_sig=pre_target_sig,
-                    expected_target_sha256=rec_target_after["sha256"],
-                    expected_receipt_sig=existing_receipt_sig,
-                    expected_receipt_sha256=existing_receipt_sha256,
-                    held_locks=held_locks,
-                )
-                if not ok_pre:
-                    return _blocked(
-                        pre_code or "target_changed_before_unlink",
-                        pre_err or "pre-unlink verification failed; receipt left as pending_unlink",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
+                    ok_fast, fast_code, fast_err = _check_pre_unlink_fast_identities(
+                        temp_path=temp_path,
+                        target_path=target_path,
+                        receipt_path=receipt_path,
+                        expected_temp_sig=pre_temp_sig,
+                        expected_target_sig=pre_target_sig,
+                        expected_receipt_sig=existing_receipt_sig,
+                        held_locks=held_locks,
                     )
+                    if not ok_fast:
+                        return _blocked(
+                            fast_code or "target_changed_before_unlink",
+                            fast_err or "state changed during pre-unlink resume protection refresh",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                        )
                 os.unlink(temp_path)
                 _fsync_dir(target_path.parent)
             except OSError as exc:
@@ -5529,6 +5694,19 @@ def apply_paper_outbox_temp_reconciliation(
         updated["unlink_status"] = "unlinked"
         updated["unlinked_at"] = _iso_now()
         updated["resumed_from_pending_unlink"] = True
+        ok_upd, upd_err = _validate_reconciliation_receipt(
+            updated,
+            temp_path=temp_path,
+            target_path=target_path,
+            allowed_unlink_statuses={"unlinked"},
+        )
+        if not ok_upd:
+            return _blocked(
+                "receipt_finalize_failed",
+                f"resumed receipt failed audit validation before finalize: {upd_err}",
+                receipt_path=str(receipt_path),
+                unlink_status="unlinked_receipt_pending",
+            )
         ok_w, _w_code, w_err = _finalize_receipt_conditional(
             receipt_path,
             updated,
@@ -5589,6 +5767,24 @@ def apply_paper_outbox_temp_reconciliation(
     pending_receipt_sig: Optional[tuple[int, int, int, int, int, int]] = None
     pending_receipt_sha256: Optional[str] = None
     refreshed_pre_unlink_protection: Optional[Dict[str, Any]] = None
+
+    def _build_pending_receipt() -> Dict[str, Any]:
+        return {
+            "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+            "operator_authorization": auth_text,
+            "reconciled_at": _iso_now(),
+            "action": plan["action"],
+            "temp_path": str(temp_path),
+            "target_path": str(target_path),
+            "age_seconds": plan["age_seconds"],
+            "binding_protection": plan["binding_protection"],
+            "temp_before": plan["temp_before"],
+            "target_before": plan["target_before"],
+            "target_after": plan["target_after"],
+            "event_summary": plan["event_summary"],
+            "unlink_status": "pending_unlink",
+            "unlinked_at": None,
+        }
 
     with atomic_write_guard(target_path, blocking=False) as acquired:
         if not acquired:
@@ -5665,6 +5861,19 @@ def apply_paper_outbox_temp_reconciliation(
                         f"receipt already exists at {receipt_path}",
                     )
 
+            candidate_receipt = _build_pending_receipt()
+            ok_cand, cand_err = _validate_reconciliation_receipt(
+                candidate_receipt,
+                temp_path=temp_path,
+                target_path=target_path,
+                allowed_unlink_statuses={"pending_unlink"},
+            )
+            if not ok_cand:
+                return _blocked(
+                    "receipt_validation_failed",
+                    f"constructed receipt failed audit validation before apply: {cand_err}",
+                )
+
             expected_target_sig = pre_target_sig
             if plan["action"] == "merge_and_unlink":
                 if merged_text is None:
@@ -5703,6 +5912,19 @@ def apply_paper_outbox_temp_reconciliation(
                     expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
                     os.close(staging_fd)
                     staging_fd = -1
+                    verified_staging = parse_strict_paper_outbox_file(staging_path)
+                    if (
+                        verified_staging["status"] != "ok"
+                        or verified_staging["bytes"] != len(merged_bytes)
+                        or verified_staging["sha256"] != plan["target_after"]["sha256"]
+                        or verified_staging["stat_sig"] != expected_staging_sig
+                        or owned_staging_inode is None
+                        or (verified_staging["stat_sig"][0], verified_staging["stat_sig"][1]) != owned_staging_inode
+                    ):
+                        return _blocked(
+                            "staging_changed_before_replace",
+                            "owned staging file failed pre-replace content/sha256 verification",
+                        )
                     if protection_state_provider is not None:
                         ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
                             target_path.name,
@@ -5774,22 +5996,18 @@ def apply_paper_outbox_temp_reconciliation(
                     )
                 expected_target_sig = post_target["stat_sig"]
 
-            pending_receipt = {
-                "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
-                "operator_authorization": auth_text,
-                "reconciled_at": _iso_now(),
-                "action": plan["action"],
-                "temp_path": str(temp_path),
-                "target_path": str(target_path),
-                "age_seconds": plan["age_seconds"],
-                "binding_protection": plan["binding_protection"],
-                "temp_before": plan["temp_before"],
-                "target_before": plan["target_before"],
-                "target_after": plan["target_after"],
-                "event_summary": plan["event_summary"],
-                "unlink_status": "pending_unlink",
-                "unlinked_at": None,
-            }
+            pending_receipt = _build_pending_receipt()
+            ok_pend, pend_err = _validate_reconciliation_receipt(
+                pending_receipt,
+                temp_path=temp_path,
+                target_path=target_path,
+                allowed_unlink_statuses={"pending_unlink"},
+            )
+            if not ok_pend:
+                return _blocked(
+                    "receipt_validation_failed",
+                    f"constructed receipt failed audit validation before publish: {pend_err}",
+                )
             ok_w, pub_code, pub_err, pending_receipt_sig, pending_receipt_sha256 = _publish_receipt_no_clobber(
                 receipt_path,
                 pending_receipt,
@@ -5802,6 +6020,25 @@ def apply_paper_outbox_temp_reconciliation(
 
             if _before_unlink_hook is not None:
                 _before_unlink_hook()
+
+            ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
+                temp_path=temp_path,
+                target_path=target_path,
+                receipt_path=receipt_path,
+                expected_temp_sig=pre_temp_sig,
+                expected_target_sig=expected_target_sig,
+                expected_target_sha256=plan["target_after"]["sha256"],
+                expected_receipt_sig=pending_receipt_sig,
+                expected_receipt_sha256=pending_receipt_sha256,
+                held_locks=held_locks,
+            )
+            if not ok_pre:
+                return _blocked(
+                    pre_code or "target_changed_before_unlink",
+                    pre_err or "pre-unlink verification failed; receipt left as pending_unlink",
+                    receipt_path=str(receipt_path),
+                    unlink_status="pending_unlink",
+                )
 
             if protection_state_provider is not None:
                 ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
@@ -5827,25 +6064,22 @@ def apply_paper_outbox_temp_reconciliation(
                         **extra_prot,
                     )
                 refreshed_pre_unlink_protection = fresh_prot
-
-            ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
-                temp_path=temp_path,
-                target_path=target_path,
-                receipt_path=receipt_path,
-                expected_temp_sig=pre_temp_sig,
-                expected_target_sig=expected_target_sig,
-                expected_target_sha256=plan["target_after"]["sha256"],
-                expected_receipt_sig=pending_receipt_sig,
-                expected_receipt_sha256=pending_receipt_sha256,
-                held_locks=held_locks,
-            )
-            if not ok_pre:
-                return _blocked(
-                    pre_code or "target_changed_before_unlink",
-                    pre_err or "pre-unlink verification failed; receipt left as pending_unlink",
-                    receipt_path=str(receipt_path),
-                    unlink_status="pending_unlink",
+                ok_fast, fast_code, fast_err = _check_pre_unlink_fast_identities(
+                    temp_path=temp_path,
+                    target_path=target_path,
+                    receipt_path=receipt_path,
+                    expected_temp_sig=pre_temp_sig,
+                    expected_target_sig=expected_target_sig,
+                    expected_receipt_sig=pending_receipt_sig,
+                    held_locks=held_locks,
                 )
+                if not ok_fast:
+                    return _blocked(
+                        fast_code or "target_changed_before_unlink",
+                        fast_err or "state changed during pre-unlink protection refresh",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
 
             try:
                 os.unlink(temp_path)
@@ -5868,6 +6102,19 @@ def apply_paper_outbox_temp_reconciliation(
         final_receipt["binding_protection"] = refreshed_pre_unlink_protection
     final_receipt["unlink_status"] = "unlinked"
     final_receipt["unlinked_at"] = _iso_now()
+    ok_fin_val, fin_val_err = _validate_reconciliation_receipt(
+        final_receipt,
+        temp_path=temp_path,
+        target_path=target_path,
+        allowed_unlink_statuses={"unlinked"},
+    )
+    if not ok_fin_val:
+        return _blocked(
+            "receipt_finalize_failed",
+            f"final receipt failed audit validation before finalize: {fin_val_err}",
+            receipt_path=str(receipt_path),
+            unlink_status="unlinked_receipt_pending",
+        )
     ok_final, _final_code, final_err = _finalize_receipt_conditional(
         receipt_path,
         final_receipt,

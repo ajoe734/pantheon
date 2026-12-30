@@ -7731,6 +7731,320 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertTrue(temp.exists())
             self.assertEqual(json.loads(r_resume.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
 
+    def test_r4_findings_1_to_3_unit_regressions(self) -> None:
+        from copy import deepcopy
+        import hashlib
+
+        import paper_fleet_reconciler as pfr
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 90_000 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            bid = "retired-r4-all"
+            target = root / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.r4000001.tmp"
+            ev1 = self._make_event_record(note="base")
+            target_state = self._seed_outbox(target, [ev1])
+            orig_t1 = target.read_bytes()
+            ev2 = self._make_event_record(note="extra", prior=target_state["pending"][0])
+            # Add a unique target-only pending event on an independent journey BEFORE creating temp
+            # (LifecycleTelemetryOutbox(target) sweeps stale temp siblings on init).
+            unique_note = "target-unique-note-r4"
+            ev_tgt = self._make_event_record(note=unique_note)
+            target_with_unique = self._seed_outbox(target, [ev1, ev_tgt])
+            temp_state = self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            orig_target = target.read_bytes()
+            orig_temp = temp.read_bytes()
+            desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet = {"workers": []}
+
+            # Finding 1: same-length os.pwrite 1-byte mutation during staging fsync aborts
+            # before os.replace (merge) and before os.link / os.replace (receipt publish/finalize).
+            orig_fsync = os.fsync
+
+            def _make_pwrite_fsync(scan_dir: Path, needle: bytes):
+                armed = {"done": False}
+
+                def _fn(fd: int) -> None:
+                    if not armed["done"]:
+                        armed["done"] = True
+                        st_info = os.fstat(fd)
+                        for cand in scan_dir.iterdir():
+                            try:
+                                cst = os.lstat(cand)
+                            except OSError:
+                                continue
+                            if (cst.st_dev, cst.st_ino) == (st_info.st_dev, st_info.st_ino):
+                                pos = cand.read_bytes().find(needle)
+                                self.assertGreaterEqual(pos, 0)
+                                os.pwrite(fd, b"Q", pos)
+                                break
+                    orig_fsync(fd)
+
+                return _fn
+
+            r_merge = Path(rd) / "r4-f1-merge.receipt.json"
+            with patch.object(pfr.os, "fsync", side_effect=_make_pwrite_fsync(root, unique_note.encode("utf-8"))):
+                res_m = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=r_merge,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_m["status"], "blocked")
+            self.assertIn("staging_changed_before_replace", res_m["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), orig_target)
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertFalse(r_merge.exists())
+
+            sample_rec = {
+                "schema_version": "paper_outbox_temp_reconciliation_receipt.v1",
+                "operator_authorization": "op-auth",
+                "reconciled_at": "2026-12-30T06:22:37Z",
+                "action": "unlink_only_all_accounted",
+                "temp_path": str(temp),
+                "target_path": str(target),
+                "age_seconds": 90_000,
+                "binding_protection": {
+                    "eligible": True,
+                    "status": "verified_retired",
+                    "binding_id": bid,
+                    "state_filename": pfr._binding_state_filename(bid),
+                },
+                "temp_before": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest()},
+                "target_before": {"bytes": len(orig_target), "sha256": hashlib.sha256(orig_target).hexdigest()},
+                "target_after": {"bytes": len(orig_target), "sha256": hashlib.sha256(orig_target).hexdigest(), "pending_count": 2},
+                "event_summary": {
+                    "temp_pending_count": 2,
+                    "target_pending_count": 2,
+                    "already_in_target_count": 2,
+                    "already_applied_in_telemetry_count": 0,
+                    "already_applied_by_proof_count": 0,
+                    "merged_count": 0,
+                    "blocked_count": 0,
+                    "already_in_target_event_ids": [r["event_id"] for r in target_with_unique["pending"]],
+                    "already_applied_event_ids": [],
+                    "merged_event_ids": [],
+                    "proof_refs": {},
+                },
+                "unlink_status": "pending_unlink",
+                "unlinked_at": None,
+            }
+            r_pub = Path(rd) / "r4-f1-pub.receipt.json"
+            with patch.object(pfr.os, "fsync", side_effect=_make_pwrite_fsync(Path(rd), b"op-auth")):
+                ok_p, pub_code, _pub_err, _psig, _psha = pfr._publish_receipt_no_clobber(r_pub, sample_rec)
+            self.assertFalse(ok_p)
+            self.assertEqual(pub_code, "receipt_write_failed")
+            self.assertFalse(r_pub.exists())
+
+            orig_pub_bytes = (json.dumps(sample_rec, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            r_pub.write_bytes(orig_pub_bytes)
+            r_pub_sig = pfr.PaperFleetReconciler._lstat_file_state(r_pub)[1]
+            self.assertIsNotNone(r_pub_sig)
+            fin_rec = deepcopy(sample_rec)
+            fin_rec["unlink_status"] = "unlinked"
+            fin_rec["unlinked_at"] = "2026-12-30T06:25:00Z"
+            with patch.object(pfr.os, "fsync", side_effect=_make_pwrite_fsync(Path(rd), b"op-auth")):
+                ok_f, fin_code, _fin_err = pfr._finalize_receipt_conditional(
+                    r_pub, fin_rec, r_pub_sig, hashlib.sha256(orig_pub_bytes).hexdigest()
+                )
+            self.assertFalse(ok_f)
+            self.assertEqual(fin_code, "receipt_finalize_failed")
+            self.assertEqual(r_pub.read_bytes(), orig_pub_bytes)
+
+            # Finding 2: mutation during post-read protection_state_provider aborts before unlink
+            # on both first apply and pending_unlink resume, leaving temp and pending_unlink intact.
+            target.write_bytes(orig_t1)
+            merged_bytes = json.dumps(temp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            lock_path = target.with_name(f"{target.name}.lock")
+            for mutate_kind, expected_code in (
+                ("target", "target_changed_before_unlink"),
+                ("temp", "temp_changed_before_unlink"),
+                ("receipt", "receipt_changed_before_unlink"),
+                ("lock", "target_lock_changed"),
+            ):
+                # First-apply check (mutate on 4th provider call: after plan/guard, before-replace, and post-read).
+                target.write_bytes(orig_t1)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                r_first = Path(rd) / f"r4-f2-first-{mutate_kind}.receipt.json"
+                calls = {"n": 0}
+
+                def _provider_first(_kind: str = mutate_kind, _rp: Path = r_first, _c: Dict[str, int] = calls) -> Dict[str, Any]:
+                    _c["n"] += 1
+                    # Call 1: under-guard, Call 2: pre-replace, Call 3: post-read pre-unlink.
+                    if _c["n"] == 3:
+                        if _kind == "target":
+                            target.write_bytes(merged_bytes + b"\n")
+                        elif _kind == "temp":
+                            temp.write_bytes(orig_temp + b"\n")
+                            os.utime(temp, ns=(old_ns, old_ns))
+                        elif _kind == "receipt":
+                            _rp.write_bytes(b'{"tampered":true}\n')
+                        elif _kind == "lock":
+                            lock_path.write_text("", encoding="utf-8")
+                    return {"desired_state": desired, "fleet_state": fleet}
+
+                res_f2 = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=r_first,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                    protection_state_provider=_provider_first,
+                )
+                self.assertEqual(res_f2["status"], "blocked", f"first/{mutate_kind}")
+                self.assertIn(expected_code, res_f2["blocking_reasons"], f"first/{mutate_kind}")
+                self.assertTrue(temp.exists(), f"first/{mutate_kind}")
+                self.assertEqual(res_f2.get("unlink_status"), "pending_unlink", f"first/{mutate_kind}")
+                if lock_path.exists():
+                    lock_path.unlink()
+
+                # Resume check (mutate on 2nd provider call: post-read pre-unlink).
+                target.write_bytes(merged_bytes)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                r_res = Path(rd) / f"r4-f2-res-{mutate_kind}.receipt.json"
+                res_rec = {
+                    "schema_version": "paper_outbox_temp_reconciliation_receipt.v1",
+                    "operator_authorization": "op-auth",
+                    "reconciled_at": "2026-12-30T06:22:37Z",
+                    "action": "merge_and_unlink",
+                    "temp_path": str(temp),
+                    "target_path": str(target),
+                    "age_seconds": 90_000,
+                    "binding_protection": {
+                        "eligible": True,
+                        "status": "verified_retired",
+                        "binding_id": bid,
+                        "state_filename": pfr._binding_state_filename(bid),
+                    },
+                    "temp_before": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest()},
+                    "target_before": {"bytes": len(orig_t1), "sha256": hashlib.sha256(orig_t1).hexdigest()},
+                    "target_after": {"bytes": len(merged_bytes), "sha256": hashlib.sha256(merged_bytes).hexdigest(), "pending_count": 2},
+                    "event_summary": {
+                        "temp_pending_count": 2,
+                        "target_pending_count": 1,
+                        "already_in_target_count": 1,
+                        "already_applied_in_telemetry_count": 0,
+                        "already_applied_by_proof_count": 0,
+                        "merged_count": 1,
+                        "blocked_count": 0,
+                        "already_in_target_event_ids": [ev1[0]["event_id"]],
+                        "already_applied_event_ids": [],
+                        "merged_event_ids": [ev2[0]["event_id"]],
+                        "proof_refs": {},
+                    },
+                    "unlink_status": "pending_unlink",
+                    "unlinked_at": None,
+                }
+                r_res.write_text(json.dumps(res_rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                rcalls = {"n": 0}
+
+                def _provider_res(_kind: str = mutate_kind, _rp: Path = r_res, _c: Dict[str, int] = rcalls) -> Dict[str, Any]:
+                    _c["n"] += 1
+                    # Call 1: under-guard, Call 2: post-read pre-unlink.
+                    if _c["n"] == 2:
+                        if _kind == "target":
+                            target.write_bytes(merged_bytes + b"\n")
+                        elif _kind == "temp":
+                            temp.write_bytes(orig_temp + b"\n")
+                            os.utime(temp, ns=(old_ns, old_ns))
+                        elif _kind == "receipt":
+                            _rp.write_bytes(b'{"tampered":true}\n')
+                        elif _kind == "lock":
+                            lock_path.write_text("", encoding="utf-8")
+                    return {"desired_state": desired, "fleet_state": fleet}
+
+                res_r2 = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=r_res,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                    protection_state_provider=_provider_res,
+                )
+                self.assertEqual(res_r2["status"], "blocked", f"resume/{mutate_kind}")
+                self.assertIn(expected_code, res_r2["blocking_reasons"], f"resume/{mutate_kind}")
+                self.assertTrue(temp.exists(), f"resume/{mutate_kind}")
+                self.assertEqual(res_r2.get("unlink_status"), "pending_unlink", f"resume/{mutate_kind}")
+                if lock_path.exists():
+                    lock_path.unlink()
+
+            # Finding 3: invalid proof_ref/source and receipt_validation_failed gate before mutation.
+            temp_rec = {
+                "admission_no": 1,
+                "journey_id": ev1[1],
+                "event_id": ev1[0]["event_id"],
+                "sequence_no": ev1[2]["sequence_no"],
+                "payload": ev1[0],
+            }
+            for bad_pref in ("   ", "", None, 42, " padded "):
+                self.assertFalse(
+                    pfr.validate_positive_applied_event_proof(
+                        {"event_id": ev1[0]["event_id"], "status": "applied", "proof_ref": bad_pref}
+                    )[0],
+                    repr(bad_pref),
+                )
+                self.assertEqual(
+                    pfr._verify_applied_event_result(
+                        temp_rec,
+                        {"event_id": ev1[0]["event_id"], "status": "applied", "proof_ref": bad_pref},
+                    )[0],
+                    "error",
+                    repr(bad_pref),
+                )
+            self.assertEqual(
+                pfr._verify_applied_event_result(
+                    temp_rec,
+                    {"event_id": ev1[0]["event_id"], "status": "applied", "source": "   "},
+                )[0],
+                "error",
+            )
+            self.assertEqual(
+                pfr._verify_applied_event_result(
+                    temp_rec,
+                    {
+                        "event_id": ev1[0]["event_id"],
+                        "status": "applied",
+                        "proof_ref": "outer:1",
+                        "event": {"event_id": ev1[0]["event_id"], "status": "applied", "proof_ref": "inner:2"},
+                    },
+                )[0],
+                "mismatch",
+            )
+
+            # apply_paper_outbox_temp_reconciliation fails closed before target write if newly
+            # constructed pending_receipt fails _validate_reconciliation_receipt.
+            target.write_bytes(orig_t1)
+            temp.write_bytes(orig_temp)
+            os.utime(temp, ns=(old_ns, old_ns))
+            r_val = Path(rd) / "r4-f3-val.receipt.json"
+            with patch.object(pfr, "_validate_reconciliation_receipt", return_value=(False, "forced invalid")):
+                res_val = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=r_val,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_val["status"], "blocked")
+            self.assertIn("receipt_validation_failed", res_val["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), orig_t1)
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertFalse(r_val.exists())
+
 
 if __name__ == "__main__":
     import sys

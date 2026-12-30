@@ -2088,6 +2088,337 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertIn("receipt_path_conflict", res_strip_absent["blocking_reasons"])
             self.assertEqual(json.loads(r_strip.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
 
+    def test_pr9532_r4_finding1_pwrite_staging_same_len_aborts_before_replace(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r4-f1"
+            temp, target, target_state, _temp_state = self._build_binding_files(root, bid)
+            orig_temp = temp.read_bytes()
+
+            # Add a unique pending event on an independent journey to target (not present in temp)
+            # so temp's ev2 on ev1's journey remains cleanly mergeable via merge_and_unlink.
+            unique_note = "unique-target-only-event-payload"
+            ev_tgt = _make_event(note=unique_note)
+            target_with_unique = deepcopy(target_state)
+            target_with_unique["pending"].append(
+                {
+                    "admission_no": target_with_unique["next_admission_no"],
+                    "journey_id": ev_tgt[1],
+                    "event_id": ev_tgt[0]["event_id"],
+                    "sequence_no": ev_tgt[2]["sequence_no"],
+                    "payload": ev_tgt[0],
+                }
+            )
+            target_with_unique["next_admission_no"] += 1
+            target_with_unique["chains"][ev_tgt[1]] = ev_tgt[2]
+            orig_target = json.dumps(target_with_unique, sort_keys=True, allow_nan=False).encode("utf-8")
+            target.write_bytes(orig_target)
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            receipt_path = meta / "r4-f1.receipt.json"
+
+            # Same-length 1-byte os.pwrite inside the unique target note during first staging fsync.
+            needle = unique_note.encode("utf-8")
+            orig_fsync = os.fsync
+            armed = {"done": False}
+
+            def _fsync_with_pwrite_flip(fd: int) -> None:
+                if not armed["done"]:
+                    armed["done"] = True
+                    st_info = os.fstat(fd)
+                    # Find our staging file matching this inode and locate the note byte offset.
+                    for cand in root.iterdir():
+                        try:
+                            cst = os.lstat(cand)
+                        except OSError:
+                            continue
+                        if (cst.st_dev, cst.st_ino) == (st_info.st_dev, st_info.st_ino):
+                            data = cand.read_bytes()
+                            pos = data.find(needle)
+                            self.assertGreaterEqual(pos, 0)
+                            os.pwrite(fd, b"X", pos)
+                            break
+                orig_fsync(fd)
+
+            with patch.object(pfr.os, "fsync", side_effect=_fsync_with_pwrite_flip):
+                rc, out = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(receipt_path),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(out["status"], "blocked")
+            self.assertIn("staging_changed_before_replace", out["results"][0]["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), orig_target)
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertFalse(receipt_path.exists())
+            staging_leftovers = [
+                p for p in root.iterdir()
+                if p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")
+            ]
+            self.assertEqual(staging_leftovers, [])
+
+            # Receipt finalize staging 1-byte same-length os.pwrite during fsync aborts before os.replace.
+            fin_receipt = meta / "r4-f1-fin.receipt.json"
+            fin_obj = {
+                "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                "operator_authorization": OP_AUTH,
+                "reconciled_at": "2026-12-30T06:22:37Z",
+                "action": "unlink_only_all_accounted",
+                "temp_path": str(temp),
+                "target_path": str(target),
+                "age_seconds": HOSTED_AGE_SECONDS,
+                "binding_protection": {
+                    "eligible": True,
+                    "status": "verified_retired",
+                    "binding_id": bid,
+                    "state_filename": _binding_state_filename(bid),
+                },
+                "temp_before": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest()},
+                "target_before": {"bytes": len(orig_target), "sha256": hashlib.sha256(orig_target).hexdigest()},
+                "target_after": {"bytes": len(orig_target), "sha256": hashlib.sha256(orig_target).hexdigest(), "pending_count": 2},
+                "event_summary": {
+                    "temp_pending_count": 2,
+                    "target_pending_count": 2,
+                    "already_in_target_count": 2,
+                    "already_applied_in_telemetry_count": 0,
+                    "already_applied_by_proof_count": 0,
+                    "merged_count": 0,
+                    "blocked_count": 0,
+                    "already_in_target_event_ids": [r["event_id"] for r in target_with_unique["pending"]],
+                    "already_applied_event_ids": [],
+                    "merged_event_ids": [],
+                    "proof_refs": {},
+                },
+                "unlink_status": "pending_unlink",
+                "unlinked_at": None,
+            }
+            orig_fin_bytes = (json.dumps(fin_obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            fin_receipt.write_bytes(orig_fin_bytes)
+            fin_sig = pfr.PaperFleetReconciler._lstat_file_state(fin_receipt)[1]
+            self.assertIsNotNone(fin_sig)
+            updated_fin = deepcopy(fin_obj)
+            updated_fin["unlink_status"] = "unlinked"
+            updated_fin["unlinked_at"] = "2026-12-30T06:25:00Z"
+
+            fin_armed = {"done": False}
+            auth_needle = OP_AUTH.encode("utf-8")
+
+            def _fsync_receipt_pwrite(fd: int) -> None:
+                if not fin_armed["done"]:
+                    fin_armed["done"] = True
+                    st_info = os.fstat(fd)
+                    for cand in meta.iterdir():
+                        try:
+                            cst = os.lstat(cand)
+                        except OSError:
+                            continue
+                        if (cst.st_dev, cst.st_ino) == (st_info.st_dev, st_info.st_ino):
+                            data = cand.read_bytes()
+                            pos = data.find(auth_needle)
+                            self.assertGreaterEqual(pos, 0)
+                            os.pwrite(fd, b"Z", pos)
+                            break
+                orig_fsync(fd)
+
+            with patch.object(pfr.os, "fsync", side_effect=_fsync_receipt_pwrite):
+                ok_fin, fin_code, _fin_err = pfr._finalize_receipt_conditional(
+                    fin_receipt,
+                    updated_fin,
+                    fin_sig,
+                    hashlib.sha256(orig_fin_bytes).hexdigest(),
+                )
+            self.assertFalse(ok_fin)
+            self.assertEqual(fin_code, "receipt_finalize_failed")
+            self.assertEqual(fin_receipt.read_bytes(), orig_fin_bytes)
+            rec_leftovers = [
+                p for p in meta.iterdir()
+                if p.name.startswith(f".{fin_receipt.name}.") and p.name.endswith(".tmp")
+            ]
+            self.assertEqual(rec_leftovers, [])
+
+    def test_pr9532_r4_finding2_17mb_retired_to_paused_during_target_reread_before_unlink(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r4-f2"
+            temp, target, _target_state, _temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            receipt_path = meta / "r4-f2.receipt.json"
+
+            orig_verify_target = pfr._verify_target_before_unlink
+            flipped = {"done": False}
+
+            def _verify_then_pause(*args: Any, **kwargs: Any):
+                res = orig_verify_target(*args, **kwargs)
+                if not flipped["done"]:
+                    flipped["done"] = True
+                    self._write_json(
+                        desired_file,
+                        {"bindings": [], "excluded": [{"binding_id": bid, "status": "paused"}]},
+                    )
+                return res
+
+            # 1. First apply: retired -> paused during _verify_target_before_unlink must preserve temp & pending_unlink.
+            with patch.object(pfr, "_verify_target_before_unlink", side_effect=_verify_then_pause):
+                rc1, out1 = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(receipt_path),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc1, 1)
+            self.assertEqual(out1["status"], "blocked")
+            self.assertIn("protected_paused_binding", out1["results"][0]["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            rec1 = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec1["unlink_status"], "pending_unlink")
+
+            # 2. Resume pending_unlink: same retired -> paused flip during _verify_target_before_unlink must preserve temp & pending_unlink.
+            self._write_json(
+                desired_file,
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            flipped["done"] = False
+            with patch.object(pfr, "_verify_target_before_unlink", side_effect=_verify_then_pause):
+                rc2, out2 = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(receipt_path),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(out2["status"], "blocked")
+            self.assertIn("protected_paused_binding", out2["results"][0]["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            rec2 = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec2["unlink_status"], "pending_unlink")
+
+    def test_pr9532_r4_finding3_applied_events_whitespace_proof_ref_and_rerun(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r4-f3"
+            temp, target, _target_state, temp_state = self._build_binding_files(root, bid)
+            orig_temp = temp.read_bytes()
+            ev1_rec, ev2_rec = temp_state["pending"][0], temp_state["pending"][1]
+            target_acked = deepcopy(temp_state)
+            target_acked["pending"] = []
+            target.write_text(json.dumps(target_acked, sort_keys=True), encoding="utf-8")
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            # Reject whitespace-only, empty, non-string, and surrounding-whitespace proof_ref values.
+            for idx, bad_ref in enumerate(("   ", "", None, 123, "  ref  ")):
+                proof_file = self._write_json(
+                    meta / f"bad-ref-{idx}.json",
+                    {
+                        "complete": True,
+                        "events": [
+                            {"event_id": ev1_rec["event_id"], "status": "applied"},
+                            {"event_id": ev2_rec["event_id"], "status": "applied", "proof_ref": bad_ref},
+                        ],
+                    },
+                )
+                rpath = meta / f"bad-ref-{idx}.receipt.json"
+                rc, out = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rpath),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(proof_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc, 1, repr(bad_ref))
+                self.assertIn("input_load_error", out["blocking_reasons"], repr(bad_ref))
+                self.assertTrue(temp.exists(), repr(bad_ref))
+                self.assertEqual(temp.read_bytes(), orig_temp, repr(bad_ref))
+                self.assertFalse(rpath.exists(), repr(bad_ref))
+
+            # Positive case: valid stripped proof_ref applies cleanly and exact-args rerun succeeds idempotently.
+            good_proof = self._write_json(
+                meta / "good-ref.json",
+                {
+                    "complete": True,
+                    "events": [
+                        {"event_id": ev1_rec["event_id"], "status": "applied"},
+                        {"event_id": ev2_rec["event_id"], "status": "applied", "proof_ref": "audit:ev2"},
+                    ],
+                },
+            )
+            good_receipt = meta / "good-ref.receipt.json"
+            cli_args = [
+                "--state-root", str(root),
+                "--temp-path", str(temp),
+                "--apply",
+                "--operator-authorization", OP_AUTH,
+                "--receipt-path", str(good_receipt),
+                "--desired-state-file", str(desired_file),
+                "--fleet-state-file", str(fleet_file),
+                "--applied-events-file", str(good_proof),
+                "--now-epoch", str(FIXED_NOW_EPOCH),
+            ]
+            rc_ok, out_ok = _run_cli(cli_args)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            rec_data = json.loads(good_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(rec_data["event_summary"]["proof_refs"][ev2_rec["event_id"]], "audit:ev2")
+
+            rc_rerun, out_rerun = _run_cli(cli_args)
+            self.assertEqual(rc_rerun, 0)
+            self.assertEqual(out_rerun["results"][0]["status"], "already_reconciled")
+
 
 if __name__ == "__main__":
     unittest.main()
