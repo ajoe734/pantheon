@@ -2977,6 +2977,122 @@ def test_hosted_shape_growth_bound_and_rollback_with_previous_worker_mode(
 
 
 
+@pytest.mark.parametrize(
+    "symbol, fields, expected",
+    [
+        ("AAPL.US", {"reject_reason": "single_name_limit"}, "single_name_limit"),
+        ("0050.TW", {"metadata": {"reject_reason": "insufficient_cash"}}, "insufficient_cash"),
+        ("2317.TW", {}, "hold_signal"),
+        ("AAPL.US", {"metadata": {"reject_reason": "  "}}, "hold_signal"),
+    ],
+)
+def test_executor_hold_reason_reaches_order_submission(symbol, fields, expected):
+    from services.execution.lean_runtime.executor import execute
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    events = []
+    execute(
+        {
+            "signal_id": IDENTITY["signal_id"],
+            "symbol": symbol,
+            "action": "HOLD",
+            "direction": "LONG",
+            "quantity": 0,
+            "quantity_type": "SHARES",
+            **fields,
+        },
+        PaperExecutionAlgorithm(event_sink=events.append),
+    )
+    (order,) = events
+    assert order.event_type == "paper_order_simulated"
+    assert order.metadata["noop_reason"] == expected
+    if expected != "hold_signal":
+        assert order.metadata["reject_reason"] == expected
+    (stage,) = LifecycleProjector._journey_events(
+        {
+            "event": order.to_dict(),
+            "identity": {**IDENTITY, "journey_id": "tj-hold"},
+            "source_mode": "live",
+            "sequence_no": 3,
+        }
+    )
+    assert stage["reason_code"] == expected
+    assert stage["stage_status"] == "skipped"
+    assert stage["submitted_to_broker"] is False
+    assert stage["quantity"] == 0
+
+
+@pytest.mark.parametrize(
+    "top_level, metadata, expected",
+    [
+        ({"reject_reason": "single_name_limit"}, {"reason_code": "hold_signal"}, "single_name_limit"),
+        ({}, {"reject_reason": "insufficient_cash", "reason_code": "long_cash"}, "insufficient_cash"),
+        ({"reject_reason": " "}, {"reject_reason": "turnover_limit"}, "turnover_limit"),
+        ({}, {"filter_reason": "missing_inputs"}, "missing_inputs"),
+        ({}, {"reason_code": "candidates_unavailable"}, "candidates_unavailable"),
+        ({}, {"reason_code": "no_feasible_instrument"}, "no_feasible_instrument"),
+        ({}, {"reason_code": "already_at_target"}, "already_at_target"),
+        ({}, {"reason_code": "flat_view"}, "hold_signal"),
+        ({}, {"reason_code": "long_cash"}, "hold_signal"),
+        (
+            {},
+            {"noop_reason": "exit_long_without_position", "reason_code": "close_leg"},
+            "exit_long_without_position",
+        ),
+        ({}, {}, "hold_signal"),
+    ],
+)
+def test_legacy_hold_reason_in_projected_no_order_journey(top_level, metadata, expected):
+    rows = lifecycle_rows()[:3]
+    for row in rows:
+        for key in ("client_order_id", "order_id", "reconciliation_id"):
+            row["payload"]["metadata"].pop(key)
+    rows[2]["event_type"] = "paper_order_simulated"
+    rows[2]["payload"].update(
+        event_type="paper_order_simulated",
+        submitted_to_broker=False,
+        metrics={"action": "hold_signal_noop", "fill_quantity": 0},
+        **top_level,
+    )
+    rows[2]["payload"]["metadata"].update(
+        noop_reason="hold_signal", decision_status="no_order", order_status="not_submitted"
+    )
+    rows[2]["payload"]["metadata"].update(metadata)
+    store = _RecordingRelationalStore()
+    result = RelationalLifecycleProjector(store, clock=lambda: NOW).project_records(
+        rows, mode="live", source_high_watermark=3
+    )
+    assert result.accepted == 3
+    mutation = store.mutations[-1]
+    assert mutation.journeys[0].status == "no_order"
+    stage = next(s for s in mutation.stages if s.stage_name == "order_submission")
+    assert stage.contract_fields["reason_code"] == expected
+    assert stage.contract_fields["order_status"] == "not_submitted"
+
+
+def test_no_order_trade_decision_prefers_rejection_over_hold():
+    decision = {
+        "event_id": _uuid(2),
+        "event_type": "trade_decision",
+        "created_at": NOW,
+        "metadata": {
+            "decision_status": "no_order",
+            "reason_code": "hold_signal",
+            "reject_reason": "turnover_limit",
+        },
+    }
+    (stage,) = LifecycleProjector._journey_events(
+        {
+            "event": decision,
+            "identity": {**IDENTITY, "journey_id": "tj-hold"},
+            "source_mode": "live",
+            "sequence_no": 2,
+        }
+    )
+    assert stage["reason_code"] == "turnover_limit"
+    assert stage["decision_status"] == "no_order"
+
+
 def test_rejection_keeps_producer_reason_not_expression_code() -> None:
     from services.trade_journey.lifecycle_projector import LifecycleProjector
 
