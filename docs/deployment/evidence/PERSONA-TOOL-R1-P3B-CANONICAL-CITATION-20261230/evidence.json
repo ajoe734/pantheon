@@ -3,7 +3,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "register_class": "RC2 WP2.3 Persona tool R1 (docs/operations/problem-register.md lines 1536 and 1542; #8196/#8268 P3-B; residual reported from #9557; #9553 integrated)",
-  "base_commit": "98d6cfe6bdf0a947fee40028ffb8114086f89616",
+  "base_commit": "a6082024be519f8e1d0e86485c3c7783afd41fe6",
   "linked_reference": {
     "reported_from": "PR #9557",
     "integrated_prerequisite": "PR #9553 (PERSONA-TOOL-R1-SNAPSHOT-CITATION-20261230)",
@@ -13,19 +13,20 @@
   "source_sha256": {
     "services/persona/tool_experience.py": {
       "before": "32d84094e0f63d84aa97f539c809e46e38231e0a8432b0a69966cf2d63e5212a",
-      "after": "e93320cc3a4343de67a6f2413ad5df04cf249cf8c7354b6e56105741bf9f51f8"
+      "r2_7e894ede87": "e93320cc3a4343de67a6f2413ad5df04cf249cf8c7354b6e56105741bf9f51f8",
+      "after": "83579077d0db30996bb4c6e39f61504d471bfb1e4e5b1fa0310d705300af3f76"
     },
     "services/persona/test_tool_experience.py": {
-      "after": "8b88dc2655b6ec14537dba8f3ae1a8d6aca03af11ffaf41e0bfd5c6f46d88f28"
+      "after": "91f4752835a9dbdf9e1c46860591d30fa01bbe111e5ccb29bc83c33f474a954a"
     },
     "services/persona/persona_cycle_controller.py": {
-      "unchanged": "16b7be2064941a2233fb555fd9edca8fe38f9ad3b5a5c4958f52b258b7562e44"
+      "unchanged": "dd039f09711f32adb2f4724d45021da9b805d78bf1eb543fa595837486716fae"
     },
     "integrations/openclaw/persona_ooda_runtime.py": {
       "unchanged": "db11509a1d53da035f47509f01812f6a0e45991e393b042cca3b49eed9bb796b"
     }
   },
-  "summary_of_fix": "Updated evaluate_tool_experience_decisions in services/persona/tool_experience.py with minimal helpers (_valid_shown_canonical_ref and _contains_exact_ref_token) reusing the persona_memory:<id> canonical_ref contract of persona_cycle_controller._shown_tool_experience_refs. Removed fallback synthesis of persona_memory:{memory_id}, removed matching against raw memory_id/source_event_id/source_refs/substring, enforced exact string equality on parameters.tool_experience_ref/experience_ref, evidence_refs, and case_file_item_ids, enforced full identifier-token boundaries in reason (rejecting prefix/suffix extensions while preserving natural-language punctuation and CJK prose), and attributed tool_experience_disposition/tool_experience_reason strictly to the item targeted by parameters.tool_experience_ref/experience_ref. Review r2 fix: evaluate the P0 capability snapshot drift-reread guard against each item's resolved candidate_disposition (covering both explicit 'adopted' and implicit default 'adopted' when an item excludes another item's explicit disposition) while preserving confounded 'ignored' semantics and compacted this manifest below the 400-line diff_budget cap.",
+  "summary_of_fix": "Updated evaluate_tool_experience_decisions in services/persona/tool_experience.py with minimal helpers (_valid_shown_canonical_ref and _contains_exact_ref_token) reusing the persona_memory:<id> canonical_ref contract of persona_cycle_controller._shown_tool_experience_refs and importing PACKET_LIST_BOUND (64) from integrations.openclaw.persona_ooda_runtime. Removed fallback synthesis of persona_memory:{memory_id}, removed matching against raw memory_id/source_event_id/source_refs/substring, enforced exact string equality on parameters.tool_experience_ref/experience_ref, evidence_refs, and case_file_item_ids, enforced full identifier-token boundaries in reason (rejecting prefix/suffix extensions while preserving natural-language punctuation and CJK prose), and attributed tool_experience_disposition/tool_experience_reason strictly to the item targeted by parameters.tool_experience_ref/experience_ref. Review r2 fix: evaluate the P0 capability snapshot drift-reread guard against each item's resolved candidate_disposition (covering both explicit 'adopted' and implicit default 'adopted') while preserving confounded 'ignored' semantics. Review r3 fix: return [] when observed_experiences is not a Sequence (or is str/bytes), is empty, or exceeds PACKET_LIST_BOUND (64), matching bound_observe elision and persona_cycle_controller._shown_tool_experience_refs without modifying controller or prompts.",
   "isolated_reproduction_before_after": {
     "method": "Self-contained PersonaCycleController.consume_run harness (0 memory hits, 1 shown tool experience with nested source_refs ['persona_memory:pmem-inner', 'work:w-0'], synthetic no_action citing a valid pool fact, evidence_refs=[], parameters.tool_experience_disposition='retested', 1 ref inserted per row; longer appends '77' to canonical_ref), plus mixed A/B drift-reread cases (A non-drifted with parameters.tool_experience_ref=A and disposition='adopted', B drifted in evidence_refs, with and without persona_capability_snapshot call). No external fixture files, temp references, or hosted data used.",
     "repro_script_sha256": "cc6c5ef90810f98d4455f8060b02be6055b64157e97200e8741367882f1168de",
@@ -86,20 +87,36 @@
       "Mixed A + drifted confounded B without snapshot reread -> B ignored, snapshot_drift_respected=true; A retains disposition."
     ]
   },
+  "elided_list_bound_verification": {
+    "r3_finding": "PR #9559 head 7e894ede87950ee11c6cace440d79a8c48278355 (and origin/dev) did not exclude > PACKET_LIST_BOUND (65) entries in evaluate_tool_experience_decisions, even though bound_observe elides the list into tool_experiences_elided and _shown_tool_experience_refs returns set(). With 65 distinct pmem-000..pmem-064 entries, prompt omitted persona_memory:pmem-000 yet parameters.tool_experience_ref, experience_ref, evidence_refs, and reason closed with 65 decisions (pmem-000 cited_in_proposals=true/retested).",
+    "before_r3_7e894ede87": {
+      "count_64_control": "has_elided=false, has_ref0=true, advisory_cuts=null; all 5 surfaces closed with 64 decisions (dec0 cited=true, disposition=retested)",
+      "count_65_non_case_surfaces": "has_elided=true, has_ref0=false, advisory_cuts=null; tool_experience_ref, experience_ref, evidence_refs, reason wrongly closed with 65 decisions (dec0 cited=true, disposition=retested)",
+      "count_65_case_file_item_ids": "has_elided=true, has_ref0=false; rejected observing / case_file_citation_invalid, 0 decisions"
+    },
+    "after_r3_fix": {
+      "count_64_control": "has_elided=false, has_ref0=true, advisory_cuts=null; all 5 surfaces closed with 64 decisions (pmem-000 cited=true/retested, pmem-001..pmem-063 cited=false/not_referenced, 0 credited tools/native targets)",
+      "count_65_non_case_surfaces": "has_elided=true, has_ref0=false; tool_experience_ref, experience_ref, evidence_refs, reason closed with 0 decisions ([]), 0 credited tools/native targets",
+      "count_65_case_file_item_ids": "has_elided=true, has_ref0=false; rejected observing / case_file_citation_invalid, 0 decisions, 0 credited tools/native targets"
+    },
+    "tests_added": [
+      "test_evaluate_tool_experience_decisions_elided_over_packet_list_bound (64 vs 65 across all 5 surfaces plus non-Sequence/str/bytes)",
+      "test_consume_run_tool_experience_packet_list_bound_64_vs_65 (10 parametrized consume_run cases capturing exact prompt)"
+    ]
+  },
   "validation": {
     "environment": "Checkout-scoped .venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON.",
     "commands": [
-      "repro_p3b_matrix.py before origin/dev (exit 0): wrong_matches=7, matched_canonical=4, case_rejected=2, max_credited=0; mixed no_reread.b=stale_unverified_ignored(respected=false), with_reread.b=adopted(respected=true)",
-      "repro_p3b_matrix.py before 7c5693e3d3 (exit 0): wrong_matches=0; regression confirmed mixed no_reread.b=adopted(respected=false)",
-      "repro_p3b_matrix.py after (exit 0): wrong_matches=0, matched_canonical=4, case_rejected=2, max_credited=0; mixed no_reread.b=stale_unverified_ignored(respected=false), with_reread.b=adopted(respected=true); A preserved",
-      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py (exit 0): 225 passed, 2 skipped in 121.54s (reason-padded_left/right valid token boundaries)",
-      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'tool_experience or citation or advisory' (exit 0): 53 passed, 213 deselected in 56.72s",
-      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k 'p3c' (exit 0): 4 passed, 38 deselected in 24.46s",
-      ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py (exit 0): 53 passed in 13.83s",
+      "inline 64/65 consume_run repro before r3 fix (exit 0): count=64 all 5 closed/64/retested; count=65 non-case 4 closed/65/retested (has_elided=true, has_ref0=false); case_file_item_ids rejected",
+      "inline 64/65 consume_run repro after r3 fix (exit 0): count=64 all 5 closed/64/retested; count=65 non-case 4 closed/0 decisions (has_elided=true, has_ref0=false); case_file_item_ids rejected",
+      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py (exit 0): 236 passed, 2 skipped in 98.57s",
+      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'tool_experience or citation or advisory' (exit 0): 53 passed, 222 deselected, 1 warning in 48.88s",
+      ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k 'p3c' (exit 0): 4 passed, 38 deselected, 1 warning in 12.84s",
+      ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py (exit 0): 53 passed in 10.72s",
       ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check (exit 0): test wall-clock check: ok",
       ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check (exit 0): test inventory ok",
-      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD (evidence manifest 121 lines vs 400-line cap; gate verified on committed HEAD)",
-      "git diff --check origin/dev (exit 0): clean"
+      "git diff --check origin/dev (exit 0): clean",
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD (verified post-commit; evidence manifest 138 lines <= 400 cap)"
     ]
   },
   "runtime_budget": {

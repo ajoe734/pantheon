@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 import pytest
 import uvicorn
 
-from integrations.openclaw.persona_ooda_runtime import PersonaOodaTurn
+from integrations.openclaw.persona_ooda_runtime import PACKET_LIST_BOUND, PersonaOodaTurn
 from services.memory import main as memory_main
 from services.memory.institutional_memory_store import InstitutionalMemoryStore
 from services.memory.learn_feedback_writeback import (
@@ -7480,6 +7480,7 @@ def _run_isolated_consume_run_citation_case(
     experiences: list[dict[str, Any]],
     build_proposals: Any,
     extra_calls: Sequence[Mapping[str, Any]] = (),
+    captured_prompts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run a self-contained PersonaCycleController.consume_run with 0 memory hits and synthetic proposals."""
     persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
@@ -7557,6 +7558,8 @@ def _run_isolated_consume_run_citation_case(
     broker = _IsoBroker()
 
     def _turn_runner(persona_id, prompt, session_user=None, **kwargs):
+        if captured_prompts is not None:
+            captured_prompts.append(prompt)
         case_obj = json.loads(prompt.split("\n")[-1])
         real_id = next(
             it["item_id"]
@@ -7833,3 +7836,121 @@ def test_consume_run_mixed_citation_drift_reread_with_and_without_snapshot(
         assert by_id["pmem-mix-b"]["snapshot_drift_respected"] is False
         assert by_id["pmem-mix-b"]["reason"] != a_reason
         assert "re-read" in by_id["pmem-mix-b"]["reason"]
+
+
+def test_evaluate_tool_experience_decisions_elided_over_packet_list_bound() -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    target_ref = "persona_memory:pmem-000"
+    surfaces = ("tool_experience_ref", "experience_ref", "evidence_refs", "reason", "case_file_item_ids")
+
+    def _proposal_for(surface: str) -> SimpleNamespace:
+        if surface == "reason":
+            return _make_proposal(reason=f"Retest: {target_ref}.")
+        if surface in ("tool_experience_ref", "experience_ref"):
+            return _make_proposal(parameters={surface: target_ref, "tool_experience_disposition": "retested"})
+        if surface == "evidence_refs":
+            return _make_proposal(evidence_refs=[target_ref])
+        return _make_proposal(case_file_item_ids=[target_ref])
+
+    at_bound = [
+        _make_citation_exp(memory_id=f"pmem-{i:03d}", source_event_id=f"evt-te-{i:03d}")
+        for i in range(PACKET_LIST_BOUND)
+    ]
+    over_bound = [
+        *at_bound,
+        _make_citation_exp(
+            memory_id=f"pmem-{PACKET_LIST_BOUND:03d}",
+            source_event_id=f"evt-te-{PACKET_LIST_BOUND:03d}",
+        ),
+    ]
+
+    for surface in surfaces:
+        output = SimpleNamespace(proposals=[_proposal_for(surface)])
+        decs_at = evaluate_tool_experience_decisions(at_bound, output, {})
+        assert len(decs_at) == PACKET_LIST_BOUND
+        assert decs_at[0]["memory_id"] == "pmem-000"
+        assert decs_at[0]["cited_in_proposals"] is True
+        assert decs_at[0]["disposition"] == "retested"
+        assert all(
+            d["cited_in_proposals"] is False and d["disposition"] == "not_referenced"
+            for d in decs_at[1:]
+        )
+        assert evaluate_tool_experience_decisions(over_bound, output, {}) == []
+
+    for invalid in (None, "persona_memory:pmem-000", b"persona_memory:pmem-000", {}):
+        assert evaluate_tool_experience_decisions(invalid, SimpleNamespace(proposals=[_proposal_for("reason")]), {}) == []  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("count", [PACKET_LIST_BOUND, PACKET_LIST_BOUND + 1])
+@pytest.mark.parametrize(
+    "surface",
+    ["tool_experience_ref", "experience_ref", "evidence_refs", "reason", "case_file_item_ids"],
+)
+def test_consume_run_tool_experience_packet_list_bound_64_vs_65(
+    tmp_path: Path,
+    count: int,
+    surface: str,
+) -> None:
+    experiences = [
+        _make_citation_exp(memory_id=f"pmem-{i:03d}", source_event_id=f"evt-te-{i:03d}")
+        for i in range(count)
+    ]
+    target_ref = "persona_memory:pmem-000"
+    captured_prompts: list[str] = []
+
+    def _build(real_id: str) -> list[dict[str, Any]]:
+        prop: dict[str, Any] = {
+            "evidence_refs": [],
+            "kind": "no_action",
+            "parameters": {"tool_experience_disposition": "retested"},
+            "case_file_item_ids": [real_id],
+            "reason": "No other work.",
+        }
+        if surface == "reason":
+            prop["reason"] = f"Retest: {target_ref}."
+        elif surface in ("tool_experience_ref", "experience_ref"):
+            prop["parameters"][surface] = target_ref
+        elif surface in ("evidence_refs", "case_file_item_ids"):
+            prop[surface] = [target_ref]
+        return [prop]
+
+    pkt = _run_isolated_consume_run_citation_case(
+        tmp_path,
+        experiences=experiences,
+        build_proposals=_build,
+        captured_prompts=captured_prompts,
+    )
+    assert len(captured_prompts) == 1
+    prompt = captured_prompts[0]
+    cycle = pkt["persona_cycle"]
+    tu = cycle.get("tool_use") or {}
+    assert (tu.get("cited_tools") or []) == []
+    assert (tu.get("cited_native_targets") or []) == []
+
+    if count == PACKET_LIST_BOUND:
+        assert "tool_experiences_elided" not in prompt
+        assert target_ref in prompt
+        assert not cycle.get("advisory_cuts")
+        assert pkt["status"] == "closed"
+        assert cycle.get("failure_reason") is None
+        decs = cycle.get("tool_experience_decisions") or []
+        assert len(decs) == PACKET_LIST_BOUND
+        assert decs[0]["memory_id"] == "pmem-000"
+        assert decs[0]["cited_in_proposals"] is True
+        assert decs[0]["disposition"] == "retested"
+        assert all(
+            d["cited_in_proposals"] is False and d["disposition"] == "not_referenced"
+            for d in decs[1:]
+        )
+    else:
+        assert "tool_experiences_elided" in prompt
+        assert target_ref not in prompt
+        if surface == "case_file_item_ids":
+            assert pkt["status"] == "observing"
+            assert cycle.get("failure_reason") == "case_file_citation_invalid"
+            assert not cycle.get("tool_experience_decisions")
+        else:
+            assert pkt["status"] == "closed"
+            assert cycle.get("failure_reason") is None
+            assert cycle.get("tool_experience_decisions") == []

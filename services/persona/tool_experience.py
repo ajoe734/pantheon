@@ -48,6 +48,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from integrations.openclaw.persona_ooda_runtime import PACKET_LIST_BOUND
 from services.persona.tool_usage_measurements import (
     FAILURE_OUTCOME_CATEGORIES,
     FORBIDDEN_RECEIPT_SOURCE_KINDS,
@@ -3529,7 +3530,12 @@ def evaluate_tool_experience_decisions(
     tool_use: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Record how the Persona adopted, ignored, or retested each loaded tool experience."""
-    if not observed_experiences:
+    if (
+        not isinstance(observed_experiences, Sequence)
+        or isinstance(observed_experiences, (str, bytes))
+        or not observed_experiences
+        or len(observed_experiences) > PACKET_LIST_BOUND
+    ):
         return []
     tu = tool_use if isinstance(tool_use, Mapping) else {}
     reread_snapshot_performed = bool(tu.get("capability_snapshot_ids"))
