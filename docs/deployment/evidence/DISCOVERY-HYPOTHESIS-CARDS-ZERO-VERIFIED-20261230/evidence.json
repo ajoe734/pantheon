@@ -1,0 +1,243 @@
+{
+  "task": "DISCOVERY-HYPOTHESIS-CARDS-ZERO-VERIFIED-20261230",
+  "baseline": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/52831551821",
+    "job": 163542282266,
+    "artifact": 18275231388,
+    "zip_sha256": "68603479053bd69f302897359586f3cd1440b4d7caed30a25d854ca3afe57e0a",
+    "probe_revision": "35489d829db1e31364a4560eac2bc4a34f44c324",
+    "verdict_generated_at": "2026-12-30T20:23:12Z",
+    "probe": "probe:discovery-pipeline",
+    "only_failed_stage_in_probe": "hypothesis_cards:no_verified_hypothesis_card_last_24h",
+    "values": {
+      "calls_per_source": 1.426,
+      "calls_per_source_basis": "extraction",
+      "calls_per_source_status": "measured",
+      "calls_today": 184,
+      "cap": 400,
+      "cards_today": 0,
+      "closed_last_24h_by_reason": {
+        "hypothesis_extraction_failed": 8,
+        "hypothesis_extraction_unavailable": 1,
+        "hypothesis_needs_data": 44,
+        "hypothesis_not_expressible": 27,
+        "hypothesis_rejected": 2,
+        "l2_admission_denied": 4,
+        "l2_extraction_attempts_exhausted": 3,
+        "l2_irrelevant": 146,
+        "no_hypothesis": 42,
+        "no_hypothesis_not_called": 132
+      },
+      "compile_calls": 32,
+      "distinct_sources": 129,
+      "drafts_last_24h": 0,
+      "extraction_calls_per_source": 1.178,
+      "release_switched_at": "2026-12-30T19:41:26Z",
+      "ritual_events_since_switch": 0,
+      "unsent_calls_today": 1,
+      "verified_last_24h": 0
+    }
+  },
+  "read_only_reconstruction": {
+    "as_of_proxy": "2026-12-30T20:19:31Z",
+    "window": "24 hours ending at the dead-letter check time reported in the same probe. The exact board fetch instant is unavailable.",
+    "method": [
+      "Read hosted dev SQLite files with mode=ro and PRAGMA query_only. Select skipped news rows by processed_at within the tenant window in distillation_outbox. All three requested codes were news.",
+      "Join ledger cards on source_id and source_digest = digest. Join compile_outcomes on hypothesis_compiler.card_key(card). All 71 compiler closures matched both stores. No retained card for the eight JSON failures.",
+      "Compare ledger events by source and time. 70 of these sources have a card event in the window. One prior card from 2026-12-29T07:15:37Z had a deferred attempt and a refusal at 2026-12-30T00:16:01Z."
+    ],
+    "counts": {
+      "hypothesis_extraction_failed": 8,
+      "hypothesis_not_expressible": 27,
+      "hypothesis_needs_data": 44
+    },
+    "distinct_sources": 79,
+    "first_target_close": "2026-12-30T00:15:44Z",
+    "last_target_close": "2026-12-30T15:25:22Z",
+    "reconciliation": "All target counts match. The later live queue held 145 l2_irrelevant. Ledger events confirmed 146 and a source-specific lookup in distillation_skip_blocks found the archived 2026-12-29T21:18:26Z row, reconciling the difference."
+  },
+  "diagnosis": "184 calls today include 32 compile calls. The 24-hour closure counts cover queue versions, not calls. 39 cards stopped before proposal. The 32 proposals split into 5 unmet requirements and 27 refusals. No factor rule reached draft creation. The probe counts draft-backed cards with claim_status ok, so retained extraction cards alone cannot satisfy it.",
+  "hypothesis_needs_data": {
+    "real_rejection": 44,
+    "system_misjudgment": 0,
+    "card_declared_before_proposal": {
+      "US_equity_fundamentals": 1,
+      "ai_infrastructure_demand_expectations": 1,
+      "ai_material_shortage_events": 1,
+      "bond_etf_classification": 1,
+      "breach_disclosure_timestamps": 1,
+      "container_shipping_route_conditions": 1,
+      "corporate_overseas_capex": 1,
+      "cross_border_portfolio_flows_and_comparable_yields": 1,
+      "cuba_shipping_risk_events": 1,
+      "cybersecurity_catalyst_calendar": 1,
+      "cybersecurity_disclosures": 1,
+      "cybersecurity_incident_disclosure_timestamps": 1,
+      "dividend_fx_elections": 1,
+      "etf_holdings": 1,
+      "export_control_exposure": 1,
+      "fund_holdings_option_positions_and_distributions": 1,
+      "global_ai_investment": 1,
+      "luxury_home_transactions": 1,
+      "memory_market_fundamentals": 1,
+      "news_publication_timestamps": 1,
+      "policy_event_dates": 1,
+      "production_yield_and_green_power_costs": 1,
+      "reclaimed_water_contract_start_dates": 1,
+      "red_sea_transits_and_port_congestion": 1,
+      "robotics_certification_events": 1,
+      "segment_financials": 1,
+      "stainless_steel_transaction_prices": 1,
+      "taichung_project_exposure": 1,
+      "taifex_tx_overnight_returns": 1,
+      "us_ai_investor_sentiment": 1,
+      "us_capex_and_policy_events": 1,
+      "us_earnings_and_fed_policy": 1,
+      "us_equity_index_returns": 1,
+      "us_market_history": 1,
+      "us_tech_returns": 1,
+      "us_treasury_yields": 2,
+      "usdjpy_intraday_quotes_and_liquidity": 1,
+      "voucher_program_dates": 1
+    },
+    "model_declared_at_proposal": {
+      "tw_corporate_announcements": 2,
+      "tw_corporate_disclosure_events": 1,
+      "tw_index_5m": 1,
+      "us_cuba_escalation_news_events": 1
+    },
+    "scope": "All explicit signal and idea inputs resolved. Each missing requirement is separate and absent from the governed catalogue. These are observed demand labels, not verified vendor datasets. Intraday stock prices cannot replace intraday index levels, and a news article is not a governed announcement series."
+  },
+  "hypothesis_not_expressible": {
+    "model_declared_not_expressible": 27,
+    "validator_refusals": 0,
+    "method": "One primary reason per model refusal from stored reason and rule sketch. Secondary constraints can overlap. Times identify queue rows without reproducing article text.",
+    "groups": [
+      {
+        "primary_reason": "Fixed reporting periods or calendar alignment unavailable",
+        "count": 10,
+        "processed_at": [
+          "2026-12-30T00:16:01Z",
+          "2026-12-30T03:32:44Z",
+          "2026-12-30T04:30:24Z",
+          "2026-12-30T05:28:53Z",
+          "2026-12-30T05:31:09Z",
+          "2026-12-30T08:38:44Z",
+          "2026-12-30T08:47:20Z",
+          "2026-12-30T13:32:57Z",
+          "2026-12-30T14:35:17Z",
+          "2026-12-30T14:37:57Z"
+        ]
+      },
+      {
+        "primary_reason": "Event date or calendar anchor unavailable",
+        "count": 7,
+        "processed_at": [
+          "2026-12-30T09:41:21Z",
+          "2026-12-30T09:42:22Z",
+          "2026-12-30T10:47:22Z",
+          "2026-12-30T12:27:05Z",
+          "2026-12-30T12:38:54Z",
+          "2026-12-30T13:29:02Z",
+          "2026-12-30T13:33:16Z"
+        ]
+      },
+      {
+        "primary_reason": "Market-wide volume aggregation and matched sessions unavailable",
+        "count": 2,
+        "processed_at": [
+          "2026-12-30T02:20:04Z",
+          "2026-12-30T03:28:00Z"
+        ]
+      },
+      {
+        "primary_reason": "Intraday attribution or session matching requires end-of-day information",
+        "count": 2,
+        "processed_at": [
+          "2026-12-30T07:43:43Z",
+          "2026-12-30T10:56:31Z"
+        ]
+      },
+      {
+        "primary_reason": "No technology industry membership mapping for the screen",
+        "count": 1,
+        "processed_at": [
+          "2026-12-30T03:18:17Z"
+        ]
+      },
+      {
+        "primary_reason": "Two purchase schedules and portfolio cost bases required",
+        "count": 1,
+        "processed_at": [
+          "2026-12-30T04:20:15Z"
+        ]
+      },
+      {
+        "primary_reason": "Observational comparison without an entry rule",
+        "count": 2,
+        "processed_at": [
+          "2026-12-30T06:19:07Z",
+          "2026-12-30T08:45:18Z"
+        ]
+      },
+      {
+        "primary_reason": "Named ETF pair aggregation and retrospective swing-low timing",
+        "count": 1,
+        "processed_at": [
+          "2026-12-30T07:34:21Z"
+        ]
+      },
+      {
+        "primary_reason": "Expanding historical quantile cannot be replaced with a rolling quantile",
+        "count": 1,
+        "processed_at": [
+          "2026-12-30T09:35:43Z"
+        ]
+      }
+    ],
+    "real_rejection": 27,
+    "incorrect_rejection_proven": 0,
+    "system_misjudgment": {
+      "processed_at": "2026-12-30T07:34:21Z",
+      "count_with_demonstrably_false_rationale": 1,
+      "evidence": "The proposer said the two ETFs were unidentified. Only universe named 00946 and 00962 among the compiler inputs. Citations and predictions also named both but are excluded from the top-level prompt projection.",
+      "fix": "Pass universe inside the JSON card and require preservation of the sample and benchmark. It remains untrusted text and confers no market authority.",
+      "disposition": "The same row independently requires fixed-pair aggregation and entry at a swing low known only later. Preserve the refusal. No evidence any of the 27 could become a valid draft solely through this correction."
+    }
+  },
+  "hypothesis_extraction_failed": {
+    "invalid_schema/OPENCLAW_TOOL_ARGS_INVALID_JSON": 8,
+    "real_rejection_of_unusable_output": 8,
+    "verified_system_misjudgment": 0,
+    "limit": "All eight queue closures carry the same provider invalid JSON envelope. Raw answers are not retained, so the underlying generation or transport cause is unknown. The window contains 16 such failed ledger events, including retries. No JSON repair, admission bypass or additional retry."
+  },
+  "deterministic_replay": {
+    "method": "For each retained card project testability, signal inputs, idea inputs, rule sketch, direction and universe. Use a fresh in-memory CompilerStore per row. Reconstruct only refusal outcome, dataset and reason from stored compile_outcomes for the proposer stub. Parse the CARD JSON from build_compile_prompt. For failures run is_model_answer_shape_failure and fixed_defect_for_skip_reason on skip_reason.",
+    "before": {
+      "matching_universe_of_32": 0,
+      "both_etf_identifiers_visible": false,
+      "needs_data": 44,
+      "not_expressible": 27,
+      "invalid_json": 8,
+      "drafts": 0
+    },
+    "after": {
+      "matching_universe_of_32": 32,
+      "both_etf_identifiers_visible": true,
+      "needs_data": 44,
+      "not_expressible": 27,
+      "invalid_json": 8,
+      "drafts": 0
+    },
+    "limits": "No fresh model answers, hosted writes, cache invalidation or requeue. Tests establish input fidelity and fail-closed behavior. They cannot predict future yield or demonstrate hosted acceptance."
+  },
+  "runtime_budget": "Only an existing in-memory prompt projection changes. The existing card schema bounds universe at 200 characters. No writer, schedule, retention, attempts or call cap changes.",
+  "manifest_sync_required": false,
+  "validation": {
+    "regressions": "Both new compiler tests failed with KeyError universe before and passed after the change.",
+    "command": "python3 -m pytest -q services/source_ingestion/tests/test_{hypothesis_card,hypothesis_compiler,hypothesis_compiler_wiring,hypothesis_extraction,distillation_worker}.py --tb=short",
+    "passed": 576,
+    "warnings": 55,
+    "exit_code": 0
+  }
+}
