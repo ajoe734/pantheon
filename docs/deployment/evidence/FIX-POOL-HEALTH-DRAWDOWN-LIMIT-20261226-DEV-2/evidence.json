@@ -1,26 +1,29 @@
 {
-  "r60": {
-    "scope": "Codex2 review of #9452 @7d39016e51: the three id-only receipts were one 'ref' source, dropped whenever the same id was already named, so a read of another kind proved the history complete.",
+  "r61": {
+    "scope": "Codex2 review of #9452 @cdbcb4fa2a: the binding switch list kept ids without their order, and the named-event cap counted entries instead of distinct ids.",
     "fixes": [
-      "Each receipt keeps its list: recent_lifecycle needs a lifecycle event type, a trace id (same derivation as the projection) and no other binding; counted_fill needs paper_fill_simulated and no foreign paper_account; switch_heartbeat needs a heartbeat of the awaited binding.",
-      "A receipt is no longer dropped because another source names the same id. The stored lifecycle identity also requires its trace id.",
-      "runtime_summary._event_trace_identity is the one trace derivation used by the projection and the proof."
+      "Each switch_heartbeat receipt keeps [previous id, is last], and the last one heartbeat_at. A listed or by-name read must stay strictly later than the previous one, and the last must be at heartbeat_at, else the history stays incomplete.",
+      "_MAX_NAMED_EVENTS=5000 now counts distinct ids. The entries have their own cap, _MAX_NAMED_EVIDENCE_BYTES=2800000, so every condition of an id is kept up to it. Past either cap the refusal marker is stored."
     ],
-    "trust_limit": "A receipt proves only that the read is of a kind its list admits, not its content. Counted fills are carried across bindings, so their binding is not checked.",
+    "trust_limit": "A switch receipt proves kind, binding and relative order, not content. A moved time that keeps the order is not detectable from ids alone.",
     "verification": [
-      "new and extended r59/r60 tests against the 7d39016e51 production files: 24 failed (first run) plus 4 failed switch heartbeat cases after their setup was corrected; all pass with this change",
-      "pytest -n 10 services/telemetry, control-plane/persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py, scripts/test_ci_runtime_suite_bounds.py: 2464 passed, 11 skipped, 319 subtests passed, 4 failed, exit 1. The failures were 3 tight-deadline suite-bound tests and 1 age_seconds off-by-one subtest",
-      "scripts/test_ci_runtime_suite_bounds.py and services/telemetry/test_runtime_summary_projection.py rerun without xdist: 158 passed, 60 subtests passed, exit 0"
+      "r61 and out_of_order r59 tests against the cdbcb4fa2a production file: 8 failed; all pass with this change",
+        "pytest -n 8 services/telemetry, persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py: 2465 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0"
     ],
     "runtime_budget": {
       "writers": "No new writer, table or schedule.",
       "trigger": "_pool_risk_older_writer_named_events is written once, at this writer's first contact with a paper summary.",
-      "hosted_count_and_bytes": "3 summaries. Each id-only receipt is now stored beside the other sources of the same id. The 5000 cap counts distinct reads, so receipts of an id already named add entries, not reads: at most 2516 such entries (recent lifecycle 512, counted fills 1000 current and 1000 held, switch heartbeats 4). <=7516 entries plus one refusal marker, each <= about 370 B compact: worst about 2.8 MB per summary, 8.4 MB for three. Hosted entry counts are not measured.",
+      "hosted_count_and_bytes": "3 summaries. Entries <=2800000 B of json.dumps text per summary plus one refusal marker (8.4 MB for three). On disk (indent=2): densest admitted fixture 37601 entries, 2.65 MB compact / 5.21 MB indented per summary. 2501 dual-observation fills: 6002 entries, 0.72 / 1.12 MB. 5000: 11000 entries, 1.36 / 2.10 MB. Hosted entry counts are not measured.",
       "growth_per_day": "0 B after the first write.",
-      "cap": "_MAX_NAMED_EVENTS=5000 distinct reads; past it the history stays unproven.",
+      "cap": "_MAX_NAMED_EVENTS=5000 distinct ids and _MAX_NAMED_EVIDENCE_BYTES=2800000; past either the history stays unproven.",
       "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist.",
-      "startup_read": "Named ids are fetched by the existing bounded by-name cursor (<=5000 ids, shared history byte budget). Past either bound, or for an id the database no longer holds, the history stays incomplete and the next startup retries."
+      "startup_read": "Unchanged: <=5000 distinct ids by the existing bounded by-name cursor."
     },
+    "manifest_sync_required": true
+  },
+  "r60": {
+    "note": "Kept verbatim under r60 in this blob (git cat-file -p <blob>); r61.runtime_budget replaces r60's.",
+    "blob": "777b340757617a90d46ec62cf17744106a034b67",
     "manifest_sync_required": true
   },
   "r59": {
@@ -302,13 +305,13 @@
         "name": "PoolRiskSnapshot older writer's named events",
         "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_older_writer_named_events",
         "cadence": "Written once per paper summary, at this writer's first contact with a summary the older writer left.",
-        "size": "<=5000 [id<=128, time<=40, kind<=64, binding<=64, source, digest 32] entries, about 370 B each: worst 1.85 MB per summary, 5.6 MB for three",
+        "size": "[id<=128, time<=40, kind<=64, binding<=64, source, facts] entries, <=2800000 B of json.dumps text per summary plus one marker; 8.4 MB for three (indent=2 on disk, densest fixture: 5.21 MB per summary)",
         "growth_per_day": "0 B",
-        "cap": "_MAX_NAMED_EVENTS=5000 plus one refusal marker; over-long values stored as null",
+        "cap": "_MAX_NAMED_EVENTS=5000 distinct ids, _MAX_NAMED_EVIDENCE_BYTES=2800000, plus one refusal marker; over-long values stored as null",
         "cleanup": "leaves with the summary on retirement; stripped from served_view()",
         "bound_proof": {
           "file": "services/telemetry/pool_risk_snapshot.py",
-          "contains": "_MAX_NAMED_EVENTS = 5000"
+          "contains": "_MAX_NAMED_EVIDENCE_BYTES = 2_800_000"
         }
       }
     ],

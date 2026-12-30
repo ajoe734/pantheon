@@ -1172,7 +1172,8 @@ LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only o
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
 LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
 NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding, source?, facts?] it held
-_MAX_NAMED_EVENTS = 5000  # the reader's event bound; more names than that can never be proven
+_MAX_NAMED_EVENTS = 5000  # distinct ids, the reader's event bound; more can never be proven
+_MAX_NAMED_EVIDENCE_BYTES = 2_800_000  # their entries as json.dumps text; past it nothing is proven
 _NAMED_METRICS = {  # summary metric -> the event keys that carry it
     "pnl": ("pnl",), "drawdown": ("drawdown", "drawdown_pct"), "sharpe_ratio": ("sharpe_ratio",),
     "avg_slippage_bps": ("avg_slippage_bps", "slippage_bps"), "total_trades": ("total_trades",),
@@ -1732,23 +1733,35 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
     lifecycle identity (``facts`` is its policy and trace), each counterfactual row and each quarter
     equity and order observation, held or waiting for a book. A receipt that keeps the id alone has
     its list as ``source`` (``_RECEIPTS``): the list still says what kind of event wrote it, even when
-    another source names the same id. ``time`` is the one stored
+    another source names the same id. The binding switch list only grew by strictly later beats, so
+    each of its receipts has ``[previous id, is last]`` as ``facts`` and the last one ``heartbeat_at``. ``time`` is the one stored
     for that source, which for a metric or observation is its as-of and not always the event's.
     ``facts`` fingerprints the value stored from it. A missing, or too long to keep, id, time or
-    binding stays ``None``, which nothing can match.
+    binding stays ``None``, which nothing can match. Past either cap, on the distinct ids to read or
+    on the bytes of the entries, a last entry that nothing can match is added.
     """
     named: list[list[Any]] = []
     seen: set[str] = set()
+    ids: set[Optional[str]] = set()
+    size, over = 0, False
 
     def add(event_id: Any, at: Any, kind: Any, binding: Any, *source: Any) -> None:
         entry = [_bounded_ladder_text(event_id, _MAX_NAMED_EVENT_ID_BYTES),
                  _bounded_ladder_text(at, _MAX_POLICY_OBSERVED_AT_BYTES),
                  _bounded_ladder_text(kind, _MAX_LADDER_BINDING_ID_BYTES),
                  _bounded_ladder_text(binding, _MAX_LADDER_BINDING_ID_BYTES), *source]
+        nonlocal size, over
         key = json.dumps(entry)
-        if key not in seen:
-            seen.add(key)
-            named.append(entry)
+        if key in seen:
+            return
+        seen.add(key)
+        if ((entry[0] not in ids and len(ids) >= _MAX_NAMED_EVENTS)
+                or size + len(key) > _MAX_NAMED_EVIDENCE_BYTES):
+            over = True
+            return
+        ids.add(entry[0])
+        size += len(key)
+        named.append(entry)
 
     from services.telemetry import runtime_summary  # it imports this module
 
@@ -1757,8 +1770,13 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
     switch = switch if isinstance(switch, Mapping) else {}
     held = switch.get("held")
     holders = (summary, held if isinstance(held, Mapping) else {})
-    refs: list[tuple[Any, Any, str]] = [
-        (event_id, current, "switch_heartbeat") for event_id in switch.get("heartbeat_ids") or ()]
+    beats = [event_id for event_id in switch.get("heartbeat_ids") or () if event_id]
+    for index, event_id in enumerate(beats):
+        last = index == len(beats) - 1
+        previous = _bounded_ladder_text(beats[index - 1], _MAX_NAMED_EVENT_ID_BYTES) if index else None
+        add(event_id, switch.get("heartbeat_at") if last else None, None, current,
+            "switch_heartbeat", [previous, last])
+    refs: list[tuple[Any, Any, str]] = []
     for holder in holders:
         bound = current if holder is summary else _current_runtime_binding_id(holder)
         for id_key, at_key, kind in (
@@ -1800,20 +1818,10 @@ def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
         refs.extend((event_id, bound, "recent_lifecycle")
                     for event_id in holder.get("recent_lifecycle_event_ids") or ())
         refs.extend((event_id, None, "counted_fill") for event_id in holder.get("_counted_fill_ids") or ())
-    # The cap is on what must be read: a receipt of an id named above adds a condition, not a read.
-    covered = {entry[0] for entry in named}
-    total = len(named)
     for event_id, bound, receipt in refs:
-        if not event_id:
-            continue
-        name = _bounded_ladder_text(event_id, _MAX_NAMED_EVENT_ID_BYTES)
-        if name not in covered:
-            covered.add(name)
-            total += 1
-        add(event_id, None, None, bound, receipt, None)
-    if total > _MAX_NAMED_EVENTS:
-        return [*named[:_MAX_NAMED_EVENTS], [None, None, None, None]]
-    return named
+        if event_id:
+            add(event_id, None, None, bound, receipt, None)
+    return [*named, [None, None, None, None]] if over else named
 
 
 def _source_facts(ev: Mapping[str, Any], source: str) -> list[tuple[Any, Any]]:
@@ -1900,6 +1908,20 @@ def _receipt_written_by(stored: Mapping[str, Any], ev: Mapping[str, Any], receip
         account is None or not runtime_summary._fill_paper_account_mismatch(identity, account))
 
 
+def _switch_order_holds(
+    found: Mapping[Any, tuple[Any, ...]], event_id: Any, at: Any, order: Sequence[Any],
+) -> bool:
+    """Whether a binding switch heartbeat is still later than the one before it, the last at ``at``."""
+    previous, last = order
+    seen_at = _parse(found[event_id][0])
+    if seen_at is None or (last and _parse(at) != seen_at):
+        return False
+    if previous is None:
+        return True
+    before = _parse(found[previous][0]) if previous in found else None
+    return before is not None and before < seen_at
+
+
 def _required_events(stored: Mapping[str, Any]) -> list[Sequence[Any]]:
     """Every event the history must hold: those named now and those the older writer named."""
     return [*(stored.get(NAMED_EVENTS_KEY) or []), *_summary_named_events(stored)]
@@ -1935,6 +1957,8 @@ def _named_event_unproven(
         if source and source[0] in _RECEIPTS:
             # Only the id and the list were kept, so only what that list admits can be required.
             if not _receipt_written_by(stored, ev, source[0], binding):
+                return True
+            if source[0] == "switch_heartbeat" and not _switch_order_holds(found, event_id, at, source[1]):
                 return True
             continue
         # An unreadable as-of is stored as the event gave it, so it matches only itself.

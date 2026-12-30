@@ -2324,6 +2324,8 @@ def test_r57_more_names_than_can_be_read_are_never_proven():
     rows = [dict(event_id=str(n), as_of="2026-12-08T04:00:00Z", binding_id="b") for n in range(5001)]
     named = prs._summary_named_events({"quarter_equity_observations": rows})
     assert len(named) == 5001 and named[-1] == [None] * 4
+    at_cap = prs._summary_named_events({"quarter_equity_observations": rows[:5000]})
+    assert len(at_cap) == 5000 and [None] * 4 not in at_cap
 
 
 @pytest.mark.parametrize("padding, complete", [(1, True), (17, False)])
@@ -2428,7 +2430,7 @@ def test_r59_a_lost_lifecycle_policy_is_not_complete(
 
 
 @pytest.mark.parametrize("start", ["upgrade", "no_source"])
-@pytest.mark.parametrize("fault", ["unlisted", "other_kind", "other_binding"])
+@pytest.mark.parametrize("fault", ["unlisted", "other_kind", "other_binding", "out_of_order", "moved_tail"])
 def test_r59_a_lost_binding_switch_heartbeat_is_not_complete(
     postgres, tmp_path, monkeypatch, start, fault,
 ):
@@ -2460,9 +2462,13 @@ def test_r59_a_lost_binding_switch_heartbeat_is_not_complete(
         _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, older, unlisted)
         return
     altered = dict(copy.deepcopy(beats[0]), metadata={})
-    if fault == "other_kind":
+    if fault == "out_of_order":
+        altered["created_at"] = f"{days[0]}T05:01:00Z"  # now later than the beat stored after it
+    elif fault == "moved_tail":
+        altered = dict(copy.deepcopy(beats[1]), created_at=f"{days[0]}T05:01:00Z")  # not heartbeat_at
+    elif fault == "other_kind":
         altered["event_type"] = "risk_evaluation"
-    else:
+    elif fault == "other_binding":
         altered.update(binding_id="rtb-paper-001", runtime_binding_id="rtb-paper-001")
         altered["metadata"] = {"runtime_binding_id": "rtb-paper-001"}
     # The database still holds every read; only the first heartbeat changed, and no inventory lists it.
@@ -2553,7 +2559,8 @@ def test_r60_each_receipt_admits_only_what_its_list_was_written_from(receipt, ch
     holder = {"recent_lifecycle": {"recent_lifecycle_event_ids": ["e"]},
               "counted_fill": {"_counted_fill_ids": ["e"]},
               "switch_heartbeat": {}}[receipt]
-    switch = {"heartbeat_ids": ["e"] if receipt == "switch_heartbeat" else []}
+    switch = {"heartbeat_ids": ["e"] if receipt == "switch_heartbeat" else [],
+              "heartbeat_at": "2026-12-08T03:00:00Z"}
     stored = dict(binding_id="b", runtime_id="rt", tenant_id="t", capital_pool_id="p",
                   deployment_stage="paper", _binding_switch=switch)
     if held:
@@ -2570,4 +2577,111 @@ def test_r60_a_receipt_of_a_named_id_does_not_use_up_the_cap():
     assert len(named) == 5002 and [None] * 4 not in named
     over = prs._summary_named_events(
         {"quarter_equity_observations": rows, "_counted_fill_ids": ["0", "new"]})
-    assert over[-1] == [None] * 4 and len(over) == 5001
+    assert over[-1] == [None] * 4 and len(over) == 5002  # the first id's receipt stays
+
+
+def _r61_fills(count):
+    """Events of ``count`` distinct fills and the summary their two observations each leave."""
+    events = [dict(event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"r61-{n}")), binding_id="b",
+                   event_type="paper_fill_simulated", metadata={},
+                   created_at=f"2026-12-08T03:{n // 100:02d}:{n % 60:02d}.{n:06d}+00:00",
+                   metrics={"order_quantity": 10, "fill_quantity": 10}) for n in range(count)]
+    rows = [row for e in events for row in runtime_summary._order_execution_observations(e)]
+    stored = dict(binding_id="b", order_execution_observations=rows,
+                  _counted_fill_ids=[e["event_id"] for e in events[-1000:]])
+    return events, stored
+
+
+@pytest.mark.parametrize("count, refused", [(2500, False), (2501, False), (5000, False), (5001, True)])
+def test_r61_the_cap_counts_distinct_ids_not_the_entries_of_one_id(count, refused):
+    events, stored = _r61_fills(count)
+    named = prs._summary_named_events(stored)
+    assert ([None] * 4 in named) is refused
+    assert len(named) == min(count, 5000) * 2 + min(count, 1000)  # past the cap one of them marks it
+    assert prs._named_event_unproven(stored, events, []) is refused
+    assert len(json.dumps(named)) <= prs._MAX_NAMED_EVIDENCE_BYTES + 3 * len(named)
+    if not refused:  # every condition of an id stays: losing one observation's value is caught
+        events[0]["metrics"]["order_quantity"] = 11
+        assert prs._named_event_unproven(stored, events, [])
+
+
+def test_r61_the_entries_have_their_own_byte_cap(monkeypatch):
+    events, stored = _r61_fills(10)
+    full = prs._summary_named_events(stored)
+    size = sum(len(json.dumps(entry)) for entry in full)
+    monkeypatch.setattr(prs, "_MAX_NAMED_EVIDENCE_BYTES", size)
+    assert prs._summary_named_events(stored) == full
+    monkeypatch.setattr(prs, "_MAX_NAMED_EVIDENCE_BYTES", size - 1)
+    over = prs._summary_named_events(stored)
+    assert over == [*full[:-1], [None] * 4]
+    assert prs._named_event_unproven(stored, events, [])
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r61_a_reordered_switch_heartbeat_does_not_move_the_ladder_start(
+    postgres, tmp_path, monkeypatch, start,
+):
+    """The only limit before 12/16 is on the first beat, whose older copy lost it and moved later."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r61"
+
+    def state(day, hour, binding, **kw):
+        event = snap._idle_state_snapshot(
+            day, runtime=rt, binding=binding, created=f"{day}T{hour}:00:00Z", fill_count=1, **kw)
+        event.update(tenant_id="tenant-dev", capital_pool_id=snap.POOL, event_id=f"{rt}-{day}-{hour}")
+        event["metadata"]["runtime_binding_id"] = binding
+        return event
+
+    def policy(event, version, **limits):
+        event["metadata"]["risk_policy_facts"].update(
+            risk_policy_version=f"{version}.0", risk_policy_digest=str(version) * 64, **limits)
+
+    none = dict(drawdown_risk_off=None, drawdown_warn=None)
+    old = state(date(2026, 12, 7), "06", "rtb-paper-001")
+    first = state(days[0], "03", "rtb-paper-002", effective_at=f"{days[0]}T03:00:00Z")
+    first["metadata"].pop("account_facts")
+    beats = [dict(copy.deepcopy(first), event_type="heartbeat", metrics={},
+                  event_id=f"{rt}-{days[0]}-{hour}", created_at=f"{days[0]}T{hour}:00:00Z")
+             for hour in ("04", "05")]
+    beats[1]["metadata"].pop("risk_policy_facts")
+    rest = [snap._r49_read("valuation", rt, d, binding="rtb-paper-002", account=False) for d in days[1:]]
+    for event in (old, first, *rest[:5]):
+        policy(event, 2, **none)
+    policy(beats[0], 3, drawdown_risk_off=0.05, drawdown_warn=0.025)
+    for event in rest[5:]:
+        policy(event, 4)
+    older = [old, first, *beats, *rest]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    altered = dict(copy.deepcopy(beats[0]), metadata={}, created_at=f"{days[0]}T05:01:00Z")
+    database = [altered if e["event_id"] == altered["event_id"] else e for e in older]
+    listed = [old, first, *rest]
+    fresh = _fresh(tmp_path, older)
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    source_db = postgres(database)
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, listed, _through(database))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, older, passes=False)
+    source_db = postgres(older)
+    inventory = [e for e in older if e["event_id"] != beats[1]["event_id"]]
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, inventory, _through(older))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, older, passes=False)
+
+
+def test_r61_the_switch_order_outlives_the_wait():
+    events = [dict(event_id=name, event_type="heartbeat", binding_id="b", metadata={},
+                   created_at=f"2026-12-08T0{hour}:00:00Z") for name, hour in (("one", 4), ("two", 5))]
+    stored = dict(binding_id="b", runtime_id="rt", tenant_id="t", capital_pool_id="p",
+                  deployment_stage="paper",
+                  _binding_switch={"heartbeat_ids": ["one", "two"], "heartbeat_at": events[1]["created_at"]})
+    assert prs.note_unseen_reads(stored)
+    del stored["_binding_switch"]  # the new binding's book ends the wait
+    stored = json.loads(json.dumps(stored))  # and the process restarts
+    assert not prs._named_event_unproven(stored, events, [])
+    events[0]["created_at"] = "2026-12-08T05:00:00Z"  # no longer strictly earlier
+    assert prs._named_event_unproven(stored, events, [])
