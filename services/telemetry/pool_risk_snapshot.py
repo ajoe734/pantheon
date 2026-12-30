@@ -1171,7 +1171,13 @@ HEARTBEAT_SEEN_KEY = "_pool_risk_heartbeat_seen"  # last heartbeat this writer f
 LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only over an older writer's policy
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
 LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
-NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding] it held by name
+NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding, source?] it held by name
+_MAX_NAMED_EVENTS = 5000  # the reader's event bound; more names than that can never be proven
+_NAMED_METRICS = {  # summary metric -> the event keys that carry it
+    "pnl": ("pnl",), "drawdown": ("drawdown", "drawdown_pct"), "sharpe_ratio": ("sharpe_ratio",),
+    "avg_slippage_bps": ("avg_slippage_bps", "slippage_bps"), "total_trades": ("total_trades",),
+}
+_NAMED_SERIES = {"quarter_equity_observations": "quarter", "order_execution_observations": "order"}
 _MAX_NAMED_EVENT_ID_BYTES = 128
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
@@ -1700,20 +1706,76 @@ def ladder_order_anchors(stored: Mapping[str, Any]) -> tuple[list[str], list[str
 
 
 def _summary_named_events(summary: Mapping[str, Any]) -> list[list[Any]]:
-    """The events a stored summary names: its last one and its last heartbeat.
+    """Every source event a stored summary names, as ``[id, time, kind, binding, source]``.
 
-    An id or time too long to keep stays ``None``, which nothing can match.
+    Its last one and last heartbeat (no ``source``), each metric, the retirement, and each quarter
+    equity and order observation, held or waiting for a book. ``time`` is the one stored for that
+    source, which for a metric or observation is its as-of and not always the event's. A missing,
+    or too long to keep, id or time stays ``None``, which nothing can match.
     """
-    named = []
+    named: list[list[Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+
+    def add(event_id: Any, at: Any, kind: Any, binding: Any, *source: str) -> None:
+        entry = [_bounded_ladder_text(event_id, _MAX_NAMED_EVENT_ID_BYTES),
+                 _bounded_ladder_text(at, _MAX_POLICY_OBSERVED_AT_BYTES),
+                 _bounded_ladder_text(kind, _MAX_LADDER_BINDING_ID_BYTES),
+                 _bounded_ladder_text(binding, _MAX_LADDER_BINDING_ID_BYTES), *source]
+        if tuple(entry) not in seen:
+            seen.add(tuple(entry))
+            named.append(entry)
+
+    current = _current_runtime_binding_id(summary)
     for id_key, at_key, kind in (
             ("last_event_id", "last_event_at", summary.get("last_event_type")),
             ("last_heartbeat_event_id", "last_heartbeat_at", "heartbeat")):
         if summary.get(id_key):
-            named.append([_bounded_ladder_text(summary[id_key], _MAX_NAMED_EVENT_ID_BYTES),
-                          _bounded_ladder_text(summary.get(at_key), _MAX_POLICY_OBSERVED_AT_BYTES),
-                          _bounded_ladder_text(kind, _MAX_LADDER_BINDING_ID_BYTES),
-                          _bounded_ladder_text(_current_runtime_binding_id(summary), _MAX_LADDER_BINDING_ID_BYTES)])
+            add(summary[id_key], summary.get(at_key), kind, current)
+    for metric in _NAMED_METRICS:
+        if summary.get(f"{metric}_event_id") or summary.get(f"{metric}_at"):
+            add(summary.get(f"{metric}_event_id"), summary.get(f"{metric}_at"), None,
+                summary.get(f"{metric}_binding_id"), metric)
+    if summary.get("retired_event_id"):
+        add(summary["retired_event_id"], summary.get("retired_at"), None,
+            summary.get("retired_binding_id"), "retired")
+    switch = summary.get("_binding_switch")
+    held = switch.get("held") if isinstance(switch, Mapping) else None
+    for holder in (summary, held if isinstance(held, Mapping) else {}):
+        for key, source in _NAMED_SERIES.items():
+            for row in holder.get(key) or ():
+                if isinstance(row, Mapping):
+                    add(row.get("event_id"), row.get("as_of"), None, row.get("binding_id"), source)
+    if len(named) > _MAX_NAMED_EVENTS:
+        return [*named[:_MAX_NAMED_EVENTS], [None, None, None, None]]
     return named
+
+
+def _source_times(ev: Mapping[str, Any], source: str) -> tuple[Any, ...]:
+    """The times ``ev`` can have given a summary's ``source``; none when it does not carry it."""
+    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+    metrics = ev.get("metrics") if isinstance(ev.get("metrics"), Mapping) else {}
+    created, kind = ev.get("created_at"), ev.get("event_type")
+    if source == "retired":
+        return (str(meta.get("retired_at") or "").strip() or created,) if kind == "runtime_retired" else ()
+    if source == "order":
+        if kind == "paper_fill_simulated":
+            return (meta.get("order_submitted_at") or created, created)
+        return (meta.get("order_submitted_at") or created,) if kind in ("order_submitted", "order_rejection") else ()
+    if meta.get("derived_from_threshold_evaluation") is True:
+        return ()
+    if source == "quarter":
+        perf = meta.get("performance_telemetry")
+        if (kind in ("heartbeat", "runtime_state_snapshot") and isinstance(perf, Mapping)
+                and perf.get("status") in ("marks_unavailable", "invalid_ledger", "invalid_drawdown_series")):
+            tried, at = _parse(perf.get("attempted_at")), _parse(created)
+            return (perf["attempted_at"] if tried is not None and at is not None and tried < at else created,)
+        if kind != "pnl_snapshot":
+            return ()
+        return (ev.get("pnl_as_of") or metrics.get("pnl_as_of") or meta.get("valuation_as_of") or created,)
+    if not any(key in metrics for key in _NAMED_METRICS.get(source, ())):
+        return ()
+    own = ev.get(f"{source}_as_of")
+    return (own if isinstance(own, str) and _parse(own.strip()) is not None else created,)
 
 
 def _required_events(stored: Mapping[str, Any]) -> list[Sequence[Any]]:
@@ -1729,14 +1791,14 @@ def _named_event_unproven(
     Another read of equal value does not stand in for it. One the list leaves out must be
     fetched by name and shown to be a read the history never holds, such as a plain heartbeat.
     """
-    found: dict[Any, tuple[Any, Any, Any]] = {}
+    found: dict[Any, tuple[Any, Any, Any, Mapping[str, Any]]] = {}
     for anchor in order_anchors:
         if anchor.get("omissible"):
-            found[anchor.get("event_id")] = (
-                anchor.get("created_at"), anchor.get("event_type"), anchor.get("binding_id"))
+            found[anchor.get("event_id")] = (anchor.get("created_at"), anchor.get("event_type"),
+                                             anchor.get("binding_id"), anchor.get("event") or {})
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-        found[ev.get("event_id")] = (ev.get("created_at"), ev.get("event_type"), _event_binding_id(ev, meta))
+        found[ev.get("event_id")] = (ev.get("created_at"), ev.get("event_type"), _event_binding_id(ev, meta), ev)
     required = list(_required_events(stored))
     pool_str = str(stored.get("capital_pool_id") or "").strip()
     evidence = stored.get(LADDER_EVIDENCE_KEY)
@@ -1744,11 +1806,13 @@ def _named_event_unproven(
     claim = entry.get(_LEGACY_POLICY_CLAIM) if isinstance(entry, Mapping) else None
     if isinstance(claim, Mapping) and claim.get("last_arrival_id"):
         required.append([claim["last_arrival_id"], claim.get("last_arrival"), None, claim.get("binding_id")])
-    for event_id, at, kind, binding in required:
+    for event_id, at, kind, binding, *source in required:
         if event_id not in found:
             return True
-        seen_at, seen_kind, seen_binding = found[event_id]
-        if _parse(at) is None or _parse(seen_at) != _parse(at):
+        seen_at, seen_kind, seen_binding, ev = found[event_id]
+        times = _source_times(ev, source[0]) if source else (seen_at,)
+        # An unreadable as-of is stored as the event gave it, so it matches only itself.
+        if at is None or not any(t == at or (_parse(at) is not None and _parse(t) == _parse(at)) for t in times):
             return True
         if (kind and seen_kind != kind) or (binding and seen_binding != binding):
             return True

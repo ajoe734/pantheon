@@ -1826,7 +1826,7 @@ def test_r52_a_tail_without_policy_keeps_the_older_writers_last_read(
         store = RuntimeSummaryProjectionStore(path=str(path))
         served = store.get(four["runtime_id"], tenant_id="tenant-dev")
         store.close()
-        assert not {snap.prs.LAST_ARRIVAL_KEY, snap.prs.LAST_SEEN_KEY} & set(served)
+        assert not {prs.LAST_ARRIVAL_KEY, prs.LAST_SEEN_KEY} & set(served)
     fresh = _fresh(tmp_path, full)
     if lost:  # the held read is missing: the ingest-last listed read says otherwise
         listed = [e for e in full if e["event_id"] != four["event_id"]]
@@ -1840,7 +1840,7 @@ def test_r52_a_tail_without_policy_keeps_the_older_writers_last_read(
         served = _upgrade(path, full, source, full, _through(full))
         assert served["pool_drawdown_ladder_history"]["history_complete"] is True
         assert _risk(served) == _risk(fresh)
-        assert not {snap.prs.LAST_ARRIVAL_KEY, snap.prs.LAST_SEEN_KEY} & set(served)
+        assert not {prs.LAST_ARRIVAL_KEY, prs.LAST_SEEN_KEY} & set(served)
     _assert_probes(monkeypatch, served, fresh, full, passes=not removed)
 
 
@@ -2167,3 +2167,110 @@ def test_r56_only_a_plain_heartbeat_still_stored_may_be_unlisted(
         if kept:
             assert _risk(served) == _risk(fresh)
         _assert_probes(monkeypatch, served, fresh, listed, passes=kept)
+
+
+# R57: every source the stored summary names is required, not only its last event and heartbeat.
+
+
+def _r57_case(source):
+    """``(older, listed, early)``: an early read alone states the ladder and feeds one stored source."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r57"
+    early = snap._r49_read("valuation", rt, days[0], "04")
+    if source in ("drawdown", "drawdown_as_of"):
+        early.update(event_type="drawdown_snapshot", metrics={"drawdown_pct": 0.01})
+        early.pop("pnl_as_of", None)
+        if source == "drawdown_as_of":  # the source's time is its as-of, not the event's
+            early["drawdown_as_of"] = f"{days[0]}T03:30:00Z"
+        rest = [snap._r49_read("idle", rt, d, **({} if n < 6 else dict(ver="4.0"))) for n, d in enumerate(days)]
+        for event in rest[:6]:
+            event["metadata"]["risk_policy_facts"].update(drawdown_risk_off=None, drawdown_warn=None)
+    else:
+        early["metrics"][source] = 1
+        rest = [snap._r49_read("valuation", rt, d, **({} if n < 6 else dict(ver="4.0")))
+                for n, d in enumerate(days)]
+        for event in rest[:6]:
+            event["metadata"]["risk_policy_facts"].update(drawdown_risk_off=None, drawdown_warn=None)
+    return [early, *rest], rest, early
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("source", [
+    "drawdown", "drawdown_as_of", "sharpe_ratio", "avg_slippage_bps", "total_trades",
+])
+def test_r57_a_lost_metric_source_is_not_complete(postgres, tmp_path, monkeypatch, start, source):
+    older, listed, early = _r57_case(source)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    stored = json.loads(path.read_text())
+    assert early["event_id"] in json.dumps(stored)  # the older file still points at the lost read
+    _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, older)
+
+
+@pytest.mark.parametrize("key", [
+    "pnl", "drawdown", "sharpe_ratio", "avg_slippage_bps", "total_trades", "retired",
+    "quarter_equity_observations", "order_execution_observations",
+])
+@pytest.mark.parametrize("fault", [None, "gone", "time", "binding", "id"])
+def test_r57_each_named_source_is_matched_by_id_time_and_binding(key, fault):
+    at, as_of = "2026-12-08T04:00:00Z", "2026-12-08T03:00:00Z"
+    event = dict(event_id="e", event_type="pnl_snapshot", binding_id="b", created_at=at, metadata={}, metrics={})
+    if key in prs._NAMED_METRICS:
+        event["metrics"][key] = 1
+        event[f"{key}_as_of"] = as_of
+        source = {f"{key}_event_id": "e", f"{key}_at": as_of, f"{key}_binding_id": "b"}
+    elif key == "retired":
+        event.update(event_type="runtime_retired", metadata={"retired_at": as_of})
+        source = dict(retired_event_id="e", retired_at=as_of, retired_binding_id="b")
+    else:
+        if key == "quarter_equity_observations":
+            event["pnl_as_of"] = as_of
+        else:
+            event.update(event_type="order_submitted", metadata={"order_submitted_at": as_of})
+        source = {key: [dict(event_id="e", as_of=as_of, binding_id="b")]}
+    stored = dict(binding_id="b", **source)
+    row = stored[key][0] if key in stored else stored
+    time_key = "as_of" if key in stored else "retired_at" if key == "retired" else f"{key}_at"
+    if fault == "gone":
+        event["event_id"] = "other"
+    elif fault == "time":
+        row[time_key] = at if key != "order_execution_observations" else "2026-12-08T02:00:00Z"
+    elif fault == "binding":
+        event["binding_id"] = "c"
+    elif fault == "id":
+        row["event_id" if key in stored else f"{key}_event_id"] = None
+    refused = prs._named_event_unproven(stored, [event], [])
+    # An id that was never written names nothing to look up, so it stays refused.
+    assert refused is bool(fault) or (fault == "id" and key == "retired")
+
+
+def test_r57_more_names_than_can_be_read_are_never_proven():
+    rows = [dict(event_id=str(n), as_of="2026-12-08T04:00:00Z", binding_id="b") for n in range(5001)]
+    named = prs._summary_named_events({"quarter_equity_observations": rows})
+    assert len(named) == 5001 and named[-1] == [None] * 4
+
+
+@pytest.mark.parametrize("padding, complete", [(1, True), (17, False)])
+def test_r57_both_reads_share_one_byte_budget(postgres, padding, complete):
+    anchor = _history(0, True)[0]
+    day = anchor["created_at"][:11]
+    anchor["created_at"] = f"{day}06:00:00+00:00"
+    named = {**anchor, "event_id": "named", "event_type": "heartbeat", "metadata": {},
+             "created_at": f"{day}02:00:00+00:00", "padding": "x" * (padding * 1024 * 1024)}
+    anchor["padding"] = named["padding"]
+    result = postgres([named, anchor]).pool_risk_ladder_events(**_scope([anchor]), order_event_ids=["named"])
+    assert result["complete"] is complete
+    assert complete or result["reason"] == "ladder_byte_limit"
+
+
+def test_r57_every_name_is_read_and_a_shared_one_only_once(postgres):
+    anchor = _history(0, True)[0]
+    day = anchor["created_at"][:11]
+    anchor["created_at"] = f"{day}06:00:00+00:00"
+    anchor["padding"] = "x" * (20 * 1024 * 1024)  # read by name and in the history: counted once
+    beats = [{**anchor, "event_id": f"beat-{n}", "event_type": "heartbeat", "metadata": {}, "padding": "",
+              "created_at": f"{day}02:{n // 60:02d}:{n % 60:02d}+00:00"} for n in range(250)]
+    names = [anchor["event_id"], *(b["event_id"] for b in beats)]
+    result = postgres([*beats, anchor]).pool_risk_ladder_events(**_scope([anchor]), order_event_ids=names)
+    assert result["complete"] and [e["event_id"] for e in result["events"]] == [anchor["event_id"]]
+    assert sorted(a["event_id"] for a in result["order_anchors"]) == sorted(names)

@@ -1294,7 +1294,11 @@ def build_postgres_event_reader(
             )
             SELECT event_id, event_type, created_at, ingested_seq,
                    count(*) OVER () AS total, row_number() OVER ordered AS ordinal,
-                   CASE WHEN sum(octet_length(payload::text)) OVER ordered <= 33554432
+                   event_id = ANY($3::text[]) AS held,
+                   -- One byte budget for both reads; a read already fetched by name is not sent again.
+                   CASE WHEN event_id = ANY($3::text[]) THEN NULL
+                        WHEN sum(CASE WHEN event_id = ANY($3::text[]) THEN 0
+                                      ELSE octet_length(payload::text) END) OVER ordered <= 33554432 - $4::bigint
                         THEN payload END AS payload
             FROM history
             WINDOW ordered AS (ORDER BY created_at, ingested_seq, event_id)
@@ -1304,14 +1308,15 @@ def build_postgres_event_reader(
         # their ingest position only. They are not events of the history.
         order_sql = f"""
             SELECT event_id, event_type, created_at, ingested_seq,
-                   CASE WHEN sum(octet_length(payload::text)) OVER (
-                            ORDER BY created_at, ingested_seq, event_id) <= 33554432
+                   count(*) OVER () AS total, row_number() OVER ordered AS ordinal,
+                   sum(octet_length(payload::text)) OVER ordered AS bytes,
+                   CASE WHEN sum(octet_length(payload::text)) OVER ordered <= 33554432
                         THEN payload END AS payload
             FROM (
                 SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
                 CROSS JOIN LATERAL (
                     (SELECT event_id, event_type, created_at, ingested_seq, payload FROM {table}
-                     WHERE {owned} AND event_id = ANY($3::text[]) LIMIT 8)
+                     WHERE {owned} AND event_id = ANY($3::text[]) LIMIT 5001)
                     UNION
                     (SELECT DISTINCT ON (created_at) event_id, event_type, created_at, ingested_seq, payload
                      FROM {table}
@@ -1319,9 +1324,13 @@ def build_postgres_event_reader(
                      ORDER BY created_at, ingested_seq)
                 ) probe
             ) named
+            WINDOW ordered AS (ORDER BY created_at, ingested_seq, event_id)
+            ORDER BY created_at, ingested_seq, event_id
         """
         pool = await _get_pool(5.0)
         anchors: list[dict[str, Any]] = []
+        named_events: dict[str, dict[str, Any]] = {}
+        used = 0
         events: list[dict[str, Any]] = []
         seen: dict[str, str] = {}
         total = None
@@ -1329,36 +1338,45 @@ def build_postgres_event_reader(
         async with pool.acquire(timeout=5.0) as conn:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
                 if order_event_ids:
-                    for row in await conn.fetch(
+                    order_cursor = await conn.cursor(
                         order_sql, binding_ids, identity["tenant_id"], order_event_ids, order_instants,
                         timeout=5.0,
-                    ):
-                        # A named read that cannot be checked proves no order, and hides what it was.
-                        if row["payload"] is None:
-                            return {"complete": False, "reason": "ladder_byte_limit"}
-                        event = _json.loads(row["payload"])
-                        if (not isinstance(event, dict) or event.get("event_id") != row["event_id"]
-                                or event.get("event_type") != row["event_type"]):
-                            return {"complete": False, "reason": "ladder_event_conflict"}
-                        bid = _ladder_binding(event, identity, binding_ids)
-                        if bid is None:
-                            return {"complete": False, "reason": "ladder_identity_conflict"}
-                        try:
-                            created = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
-                        except (KeyError, AttributeError, ValueError):
-                            created = None
-                        if (created != row["created_at"] or not isinstance(row["ingested_seq"], int)):
-                            return {"complete": False, "reason": "ladder_order_conflict"}
-                        meta = event.get("metadata") or {}
-                        # Whether the history selection below never holds this event.
-                        omissible = not (
-                            row["event_type"] in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
-                            or "risk_policy_facts" in meta
-                            or (row["event_type"] == "heartbeat" and "account_facts" in meta))
-                        anchors.append({"event_id": row["event_id"], "created_at": event["created_at"],
-                                        "ingested_seq": row["ingested_seq"], "event_type": row["event_type"],
-                                        "binding_id": bid, "omissible": omissible})
-                cursor = await conn.cursor(sql, binding_ids, identity["tenant_id"], timeout=5.0)
+                    )
+                    while page := await order_cursor.fetch(100, timeout=5.0):
+                        for row in page:
+                            if row["total"] > 5000 or len(anchors) >= 5000:
+                                return {"complete": False, "reason": "ladder_row_limit"}
+                            if row["ordinal"] != len(anchors) + 1:
+                                return {"complete": False, "reason": "ladder_page_gap"}
+                            # A named read that cannot be checked proves no order, and hides what it was.
+                            if row["payload"] is None:
+                                return {"complete": False, "reason": "ladder_byte_limit"}
+                            used = int(row["bytes"])
+                            event = _json.loads(row["payload"])
+                            if (not isinstance(event, dict) or event.get("event_id") != row["event_id"]
+                                    or event.get("event_type") != row["event_type"]):
+                                return {"complete": False, "reason": "ladder_event_conflict"}
+                            bid = _ladder_binding(event, identity, binding_ids)
+                            if bid is None:
+                                return {"complete": False, "reason": "ladder_identity_conflict"}
+                            try:
+                                created = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+                            except (KeyError, AttributeError, ValueError):
+                                created = None
+                            if (created != row["created_at"] or not isinstance(row["ingested_seq"], int)):
+                                return {"complete": False, "reason": "ladder_order_conflict"}
+                            meta = event.get("metadata") or {}
+                            # Whether the history selection below never holds this event.
+                            omissible = not (
+                                row["event_type"] in ("runtime_state_snapshot", "pnl_snapshot", "drawdown_snapshot")
+                                or "risk_policy_facts" in meta
+                                or (row["event_type"] == "heartbeat" and "account_facts" in meta))
+                            named_events[row["event_id"]] = event
+                            anchors.append({"event": event, "event_id": row["event_id"], "created_at": event["created_at"],
+                                            "ingested_seq": row["ingested_seq"], "event_type": row["event_type"],
+                                            "binding_id": bid, "omissible": omissible})
+                cursor = await conn.cursor(
+                    sql, binding_ids, identity["tenant_id"], list(named_events), used, timeout=5.0)
                 while True:
                     page = await cursor.fetch(100, timeout=5.0)
                     if not page:
@@ -1370,9 +1388,9 @@ def build_postgres_event_reader(
                             return {"complete": False, "reason": "ladder_row_limit"}
                         if row["total"] != total or row["ordinal"] != len(events) + 1:
                             return {"complete": False, "reason": "ladder_page_gap"}
-                        if row["payload"] is None:
+                        if not row["held"] and row["payload"] is None:
                             return {"complete": False, "reason": "ladder_byte_limit"}
-                        event = _json.loads(row["payload"])
+                        event = dict(named_events[row["event_id"]]) if row["held"] else _json.loads(row["payload"])
                         eid = row["event_id"]
                         if not isinstance(eid, str) or not eid.strip() or eid in seen:
                             return {"complete": False, "reason": "ladder_duplicate_or_invalid_event_id"}
@@ -1441,7 +1459,7 @@ def build_postgres_event_reader(
             if (any(not isinstance(eid, str) or not eid.strip() or bid not in binding_ids
                     for eid, bid in expected.items()) or set(expected.values()) != set(binding_ids)):
                 return {"complete": False, "reason": "ladder_invalid_coverage"}
-        if len(order_event_ids) > 8 or len(order_instants) > 8:
+        if len(order_event_ids) > 5000 or len(order_instants) > 8:
             return {"complete": False, "reason": "ladder_invalid_coverage"}
         try:
             instants = [datetime.fromisoformat(v.replace("Z", "+00:00")) for v in order_instants]
