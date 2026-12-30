@@ -312,7 +312,10 @@ jobs:
         timeout-minutes: 20
         env:
           SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: 900
-          DEV_DEPLOY_DEADLINE_SECONDS: 840
+          # Outer 1080s > inner 900s run-scheduled budget (+180s for startup, preflight, 60s plan exec,
+          # 15s schedule disable, remote outcome write) while leaving 120s below step timeout-minutes: 20
+          # (1200s) for dev_vm_ssh.sh copy-from receipt retrieval and cleanup.
+          DEV_DEPLOY_DEADLINE_SECONDS: 1080
           PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
           TARGET_ENV: dev
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
@@ -376,6 +379,48 @@ jobs:
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("FinMind KBar 1m outcome: status=%s reason=%s" % (d.get("status"), d.get("reason")))' "${REFRESH_OUTPUT_PATH}" || true
           if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d.get("receipt") if isinstance(d.get("receipt"), dict) else d; print("- FinMind KBar 1m (non-blocking): status=%s reason=%s intraday_status=%s" % (d.get("status"), d.get("reason"), r.get("intraday_status") or d.get("intraday_status") or "n/a"))' "${REFRESH_OUTPUT_PATH}" >> "${GITHUB_STEP_SUMMARY}" || true
+          fi
+          kbar_gate_rc=0
+          python3 - "${REFRESH_OUTPUT_PATH}" "${refresh_rc}" <<'PY' || kbar_gate_rc=$?
+          import json, pathlib, sys
+          ok_statuses = {"completed", "skipped", "noop", "not_yet_published"}
+          path = pathlib.Path(sys.argv[1])
+          rc_raw = (sys.argv[2] or "").strip()
+          try:
+              data = json.loads(path.read_text(encoding="utf-8"))
+          except Exception as exc:
+              print(f"::error::FinMind KBar 1m refresh failed: unreadable outcome receipt ({type(exc).__name__}) rc={rc_raw}")
+              sys.exit(1)
+          if not isinstance(data, dict):
+              print(f"::error::FinMind KBar 1m refresh failed: outcome receipt is not a JSON object rc={rc_raw}")
+              sys.exit(1)
+          status = str(data.get("status") or "").strip().lower()
+          reason = str(data.get("reason") or "").strip()
+          receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else {}
+          receipt_status = str(receipt.get("status") or "").strip().lower()
+          receipt_reason = str(receipt.get("reason") or "").strip()
+          intraday_status = str(receipt.get("intraday_status") or data.get("intraday_status") or "").strip().lower()
+          reasons = []
+          if status not in ok_statuses:
+              reasons.append(f"status={status or 'missing'}")
+          if reason.lower() == "transport_failed":
+              reasons.append("reason=transport_failed")
+          if receipt_status in {"failed", "error"}:
+              reasons.append(f"receipt.status={receipt_status}")
+          if receipt_reason.lower() == "transport_failed":
+              reasons.append("receipt.reason=transport_failed")
+          if intraday_status in {"failed", "error", "dlq"}:
+              reasons.append(f"intraday_status={intraday_status}")
+          if rc_raw != "0":
+              reasons.append(f"rc={rc_raw or 'unknown'}")
+          if reasons:
+              detail = f"reason={reason}" if reason and "reason=transport_failed" not in reasons else ""
+              extra = f" ({detail})" if detail else ""
+              print(f"::error::FinMind KBar 1m refresh failed visibly: {', '.join(reasons)}{extra}")
+              sys.exit(1)
+          PY
+          if [[ "${kbar_gate_rc}" != "0" ]]; then
+            exit "${kbar_gate_rc}"
           fi
           exit 0
 
