@@ -2971,6 +2971,26 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _pulse_withhold_unproven_from_carry(books: List[Tuple[Dict[str, Any], Any, Dict[str, Any]]]) -> None:
+    """A sum holding a carried flat book admits only proven books, whatever their pause reason.
+
+    Sums without a carried book, and each row's ranking, are left as they were.
+    """
+    def _sum_of(row: Dict[str, Any]) -> Tuple[Any, ...]:
+        ctx = row["performance_context"]
+        return row.get("deployment_stage"), ctx.get("pnl_currency"), ctx.get("pnl_definition")
+
+    carried = {_sum_of(row) for _, _, row in books if row["performance_context"].get("pnl_carry_basis")}
+    for binding, raw, row in books:
+        ctx = row["performance_context"]
+        if (_sum_of(row) not in carried or ctx.get("pnl_carry_basis") or ctx.get("source_status") != "available"
+                or (raw and _pulse_paused_book_is_proven(binding, raw, row))):
+            continue
+        ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
+        if ctx.get("market_input_paused") and ctx["valuation_status"] == "current":
+            ctx["valuation_status"] = "stale"
+
+
 def _trading_pulse_stage(row: Dict[str, Any]) -> str:
     return str(row.get("deployment_stage") or row.get("deployment_mode") or row.get("deploymentStage") or "").strip().lower()
 
@@ -5285,7 +5305,7 @@ class ManagementService:
         # Excluded identities never contribute even to diagnostic counters.
         retired_runtime_count = 0
 
-        runtime_rows = []
+        runtime_rows, books = [], []
         for index, binding in enumerate(runtime_bindings):
             if not isinstance(binding, dict):
                 continue
@@ -5348,6 +5368,8 @@ class ManagementService:
                 from urllib.parse import urlencode
                 row["links"]["journey"] = f"/management/trade-journeys/{row['latest_outcome']['journey_id']}?" + urlencode({"tenant_id": binding.get("tenant_id"), "environment": row["deployment_stage"]})
             runtime_rows.append(row)
+            books.append((binding, raw, row))
+        _pulse_withhold_unproven_from_carry(books)
 
         if store is not None and hasattr(store, "list_paper_live_drift_reports") and any(
             _trading_pulse_stage(row) in {"live", "canary"} for row in runtime_rows

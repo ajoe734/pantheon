@@ -2624,12 +2624,14 @@ def test_close_pause_open_book_must_match_holdings_and_valuation_one_to_one(chan
     _close_assert_only_flat_books_summed(store)
 
 
-def test_active_binding_does_not_use_the_paused_book_proof():
+@pytest.mark.parametrize("carried", [False, True], ids=["pure_active", "beside_carried_books"])
+def test_active_binding_uses_the_book_proof_only_beside_a_carried_book(carried):
     store = _ClosePauseStore()
     _close_refusal(_HEARTBEATS[1])(store)
-    store.runtime_bindings[0]["status"] = "active"
+    for binding in store.runtime_bindings[:1 if carried else 3]:
+        binding["status"] = "active"
     row = next(r for r in _close_pulse(store)["runtime_rows"] if r["persona_id"] == "close-a")
-    assert "pnl_comparison" not in row["performance_context"]["metric_reasons"]
+    assert ("pnl_comparison" in row["performance_context"]["metric_reasons"]) is carried
 
 
 def _close_admission(**changes):
@@ -3214,3 +3216,56 @@ def test_close_pause_rank_is_withheld_for_data_pauses_only(reason, withheld, tmp
     item = _close_item(store, tmp_path)
     assert (item["rank"] is None) is withheld
     assert ("inactive_runtime" in item["exclusion_codes"]) is withheld
+
+
+_UNVERIFIED_MIXES = {
+    "previous_close_quote": lambda tmp_path, monkeypatch: _close_projected_events(
+        _HEARTBEATS[1], positions=("2330",), closed=False, read=_close_listed(tmp_path, monkeypatch)),
+    "fill_after_book": lambda tmp_path, monkeypatch: _close_projected("2026-12-29T05:29:50Z"),
+}
+
+
+@pytest.mark.parametrize("reason", [
+    "market_input_stale_refresh", "market_input_non_official_lineage", "market_input_invalid",
+    "market_input_session_closed", None,
+], ids=["stale_refresh", "non_official", "invalid", "session_closed", "active"])
+@pytest.mark.parametrize("name", list(_UNVERIFIED_MIXES))
+def test_close_pause_carried_sum_admits_only_proven_books(name, reason, tmp_path, monkeypatch):
+    """close-b and close-c are carried; close-a has another pause reason, or runs."""
+    store = _ClosePauseStore()
+    _UNVERIFIED_MIXES[name](tmp_path, monkeypatch)(store)
+    binding = store.runtime_bindings[0]
+    if reason:
+        _close_admission(reason_code=reason)(store)
+    else:
+        binding.update(status="active", metadata={})
+    _close_assert_only_flat_books_summed(store)
+
+
+@pytest.mark.parametrize("reason", ["market_input_stale_refresh", None], ids=["stale_refresh", "active"])
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "today_quote"])
+def test_close_pause_carried_sum_keeps_a_proven_book_of_any_reason(positions, reason):
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[1], positions=positions)(store)
+    if reason:
+        _close_admission(reason_code=reason)(store)
+    else:
+        store.runtime_bindings[0].update(status="active", metadata={})
+    group, = _close_pulse(store)["summary"]["pnl_groups"]
+    assert (group["covered_runtime_count"], group["stale_runtime_count"]) == (3, 2)
+    assert group["value"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def test_close_pause_sum_without_a_carried_book_is_unchanged(tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _UNVERIFIED_MIXES["previous_close_quote"](tmp_path, monkeypatch)(store)
+    for binding in store.runtime_bindings:
+        binding.update(status="active", metadata={})
+    for name in ("close-b", "close-c"):
+        store.summaries[f"rt-{name}"] = _close_summary(name, _CLOSE_PNL[name], alive_at=_HEARTBEATS[1])
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3 and "stale_runtime_count" not in group
+    assert pulse["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+    assert not [r for r in pulse["runtime_rows"]
+                if r["performance_context"]["metric_reasons"].get("pnl_comparison")]
