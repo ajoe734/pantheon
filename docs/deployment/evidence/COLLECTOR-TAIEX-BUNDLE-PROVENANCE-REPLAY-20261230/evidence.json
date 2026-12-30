@@ -4,39 +4,59 @@
   "reviewer": "Claude",
   "register": "RC2 market-data, general ordered Collector intake. Continues #7356 and keeps #9190 publication timing.",
   "scope": "Local source and deterministic tests only. Independent review, CI and integration pending at preparation. No hosted access, external collection, deployment, migration or cleanup.",
-  "source_base": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
-  "tested_source_commit": "f9e07befdfe0968bfc24b95b2fa761ac920bbd38",
+  "source_base": "856db3f1577328cad339b3919bb77ec2720a777b",
+  "tested_source_commit": "8398c516a268e37b30068b52a070ba33027e94e3",
   "reproduction": {
     "test": "services/source_ingestion/tests/test_collector_market_provenance_bound.py::test_scheduled_taiex_overlapping_bundles",
     "red_commit": "f489104681",
     "command": "timeout 60 \"$PY\" -m pytest -q services/source_ingestion/tests/test_collector_market_provenance_bound.py -k scheduled_taiex --tb=short --show-capture=no",
     "exit": 1,
     "error": "frontier run failed before ingest result persisted: Collector market provenance is missing normalized rows",
-    "reason": "The completed run supplied the identical index-28 row, but the summary required index-28 in the new index-28 + index-29 bundle. The same-hash replay passed. The first mixed scheduled tick failed after the writer."
+    "reason": "The completed run supplied the identical index-28 row, but the summary required index-28 in the new index-28 + index-29 bundle. The same-hash replay passed. The first mixed scheduled tick failed after the writer.",
+    "review_return": {
+      "pr": 9551,
+      "red_commit": "78f1b7b19c",
+      "command": "timeout 90 \"$PY\" -m pytest -q services/source_ingestion/tests/test_collector_market_provenance_bound.py -k 'digest_receipt or partial_replay or scheduled_taiex' --tb=short --show-capture=no",
+      "exit": 1,
+      "failed": 4,
+      "passed": 1,
+      "failures": [
+        "The first tick including runs 1 through 4 wrote five rows for three distinct deliveries.",
+        "200 and 450 dates both failed after the scheduler reduced the list to a count and SHA-256.",
+        "The journal dropped the producing receipt. The surviving partial replay failed because its file also contained an unrelated origin."
+      ],
+      "mixed_followup": "On 5ff02c0d45 a 200-day history plus a new day wrote one row and reused 200. The journal omitted 400 reused file refs. Replaying all 201 or only the new day raised Collector cannot verify completed bundle receipt digest. Both cases are now asserted in test_taiex_digest_receipt_replay."
+    }
   },
   "contract": [
     "Verify the prior connector's completed receipt, its bundle evidence ID, and paired raw and normalized run files. Match connector, tenant, native collector source, dataset, trading day, native item ID, full content SHA-256 and event and available timestamps. Prefer an exact bundle match.",
     "Reuse references the physical bundle and partition that supplied the row. A replay carries prior summary IDs and any new group IDs. Only fresh rows go to the existing writer. An in-memory map carries origin and page paths until evidence aggregation. It is absent from serialized receipts.",
-    "Aggregate completed and current pages by original connector, tenant, Collector source, bundle hash, dataset and session. Recheck exact row coverage in referenced files. Keep one directory selector and digest per group. Preserve original raw URI lineage, capture, versions and PIT. No changes to keyed verification, acknowledgement, watermark or scheduler logic."
+    "Aggregate completed and current pages by original connector, tenant, Collector source, bundle hash, dataset and session. Recheck exact row coverage in referenced files. Keep one directory selector and digest per group. Preserve original raw URI lineage, capture, versions and PIT. No changes to keyed verification, acknowledgement, watermark or scheduler logic.",
+    "Within one tick collapse a repeated new row only with identical identity, physical bundle, capture and normalized payload. Retain distinct physical groups, revisions and original cursor handling.",
+    "New bundle summaries use deterministic group order. Validate compact proofs against the scheduler's ID count, final ID and ordered SHA-256 using full delivery order or reconstructed partition groups, including reverse date order. Check paired files and membership before reuse. Prefer the producer. Once it expires, each remaining completed replay can authorize only the groups it attests in that file.",
+    "Mixing fresh and reused rows adds one receipt checksum over the ingest run, count, final ID, full ordered ID digest and sorted written IDs. The written IDs must be included in the evidence. If journal compaction omits reused paths, this checksum proves only newly produced groups. It never expands the scope of a surviving replay."
   ],
   "verification": {
     "environment": "Repository provision_python_distribution.py --venv-dir under mktemp -d, Python 3.12. PY points to the provisioned interpreter.",
-    "command": "timeout 360 \"$PY\" -m pytest -q -rs --tb=short --show-capture=no services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_index_row_event_time.py \"services/source_ingestion/tests/test_market_data_storage.py\" \"services/source_ingestion/tests/test_tw_corporate_action_intake.py\" \"services/source_ingestion/tests/test_scheduled_connector.py\" \"services/source_ingestion/tests/test_collector_newest_session_progress.py\" \"services/source_ingestion/tests/test_collector_priority_metadata_reads.py\" \"services/source_ingestion/tests/test_collector_bundle_connector.py\" -k 'test_collector_market_provenance_bound or test_collector_index_row_event_time or test_market_data_storage or test_tw_corporate_action_intake or backfill_normalized_date_partition or completed_close_keeps_native_boundary or schedule_replays_after_reload or test_run_scheduled_frontier_retry or corrected_delivered_item or old_prefix_migrates or changed_bundle_sha or priority_republish or identical_suspension_bundle or publication or index_and_breadth or capture_time_for_revision'",
+    "command": "timeout 360 \"$PY\" -m pytest -q -rs --tb=short --show-capture=no services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_index_row_event_time.py \"services/source_ingestion/tests/test_market_data_storage.py\" \"services/source_ingestion/tests/test_tw_corporate_action_intake.py\" \"services/source_ingestion/tests/test_scheduled_connector.py\" \"services/source_ingestion/tests/test_collector_newest_session_progress.py\" \"services/source_ingestion/tests/test_collector_priority_metadata_reads.py\" \"services/source_ingestion/tests/test_collector_bundle_connector.py\" services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py -k 'test_ingest_receipt_snapshot_refs_bounded or test_collector_market_provenance_bound or test_collector_index_row_event_time or test_market_data_storage or test_tw_corporate_action_intake or backfill_normalized_date_partition or completed_close_keeps_native_boundary or schedule_replays_after_reload or test_run_scheduled_frontier_retry or corrected_delivered_item or old_prefix_migrates or changed_bundle_sha or priority_republish or identical_suspension_bundle or publication or index_and_breadth or capture_time_for_revision'",
     "exit": 0,
-    "passed": 169,
+    "passed": 198,
     "skipped": 3,
     "deselected": 273,
-    "seconds": 94.41,
+    "seconds": 311.03,
     "skips": "SOURCE_INGEST_TEST_POSTGRES_DSN unset. Legacy PostgreSQL reader, two-year reload and 30-day scale cases skipped. One FastAPI TestClient deprecation warning.",
     "coverage": [
       "Original controller tick via local TestClient, fixture transport, adapter, scheduler, real storage, evidence API, compact receipt reload and retry at the stored frontier deadline.",
       "TAIEX fetched 2026-12-30T07:00:00Z. Both trading dates retain 06:30Z publication and separate capture time. The 28th keeps run-1 and the 29th run-3. The corrected 29th and original versions have distinct source IDs, closes and matching API hashes.",
       "One changed final hash digit refuses the mixed revision before storage, preserves the watermark and produces a failed receipt. After source restoration, the same pending cursor succeeds. No natural wait.",
       "Same-session overlapping capped pages keep 2 original + 2 new rows across 3 normalized files and 2 summaries. All 4 reuse after reload. Wrong receipt bundle and missing compacted partition fail. Eleven negative sibling-file cases cover missing row, source/item, connector, tenant, dataset, date, full hash, both PIT fields, Collector source and bundle.",
-      "Adjacent large provenance, keyed storage, corrections, index publication, scheduled replay, corporate action recovery and suspension tests."
+      "Adjacent large provenance, keyed storage, corrections, index publication, scheduled replay, corporate action recovery and suspension tests.",
+      "A five-row controller delivery wrote three raw and three normalized rows, with three one-row summaries. Cursors reached run-4, run-5 on repeat and run-6 after revision. The API returned matching hashes for all three distinct source IDs.",
+      "200 and 450 dates through JsonlIngestScheduleStore reload, full and partial reuse, including pre-change descending ID order constructed from the original 450 actual bundle IDs. Invalid count, last ID, ordered digest and mixed producer checksum refused. 200 plus 1 reused all 201 on replay and reused the new date alone.",
+      "Real retention on a temporary journal after aging the original run and receipt by 32 days. Confirmed removal, then tested one surviving partial receipt and two complementary receipts. An unattested requested row still fails."
     ],
     "measurements": {
-      "method": "The scheduled test asserts byte equality of the raw and normalized date run files. A separate local run wrapped run_schedule_tick to count files and stat sizes under the writer root, then measured compact JSON bytes of the last receipt.to_dict() after each tick. 1 passed, 24 deselected, exit 0.",
+      "method": "The scheduled test checks partition bytes and prints the compact receipt payload without the journal envelope. The digest test measures initial file sizes and maximum journal receipt line including newline through replay. Sizes depend on paths and fixture content.",
       "columns": [
         "delivery",
         "new",
@@ -76,7 +96,7 @@
           4,
           5030,
           4752,
-          3656
+          3754
         ],
         [
           "mixed replay x3 each",
@@ -96,7 +116,7 @@
           6,
           7545,
           7128,
-          3656
+          3754
         ],
         [
           "revision replay after reload",
@@ -109,7 +129,30 @@
           3518
         ]
       ],
-      "fault": "Fault injection reserialized a local normalized file, temporarily adding 200 whitespace/encoding bytes. Zero files appended during rejection. Exact original bytes restored before retry."
+      "fault": "Fault injection reserialized a local normalized file, temporarily adding 200 whitespace/encoding bytes. Zero files appended during rejection. Exact original bytes restored before retry.",
+      "command": "timeout 150 \"$PY\" -m pytest -qs services/source_ingestion/tests/test_collector_market_provenance_bound.py -k 'digest_receipt or partial_replay or scheduled_taiex or same_session_overlap' --tb=short --show-capture=no",
+      "result": "7 passed, 23 deselected, 17.52s, exit 0",
+      "large_fixtures": [
+        {
+          "dates": 200,
+          "files": 400,
+          "bytes": 893270,
+          "max_receipt_line_bytes": 3328
+        },
+        {
+          "dates": 450,
+          "files": 900,
+          "bytes": 2010270,
+          "max_receipt_line_bytes": 2642
+        }
+      ]
+    },
+    "refreshed_base": "d94c44bb246f4f36d2368dc1a3b9aa0f544e23f3",
+    "refreshed_check": {
+      "commit": "5f49db4a17cc6ef2e0ae077ee84f79a7b1b71fca",
+      "unchanged": "git diff --exit-code 8398c516a2 HEAD -- services/source_ingestion returned 0",
+      "command": "timeout 150 \"$PY\" -m pytest -q services/source_ingestion/tests/test_collector_market_provenance_bound.py -k 'digest_receipt or partial_replay or scheduled_taiex or same_session_overlap' --tb=short --show-capture=no",
+      "result": "7 passed, 23 deselected, 19.66s, exit 0"
     }
   },
   "manifest_sync_required": true,
@@ -124,9 +167,9 @@
       "writer": "Existing MarketDataStorageWriter.write_run via IngestPipelineService._persist_collector_market_storage, existing receipt and evidence stores",
       "cadence": "One TAIEX connector, 86400 seconds. Existing retry and capped continuation behavior unchanged.",
       "count_at_hosted_scale": "Model only. One new index session per trading day gives 2 run files and 2 lines per day. 488 sessions gives 976 files and 1952 live provenance objects at four per bundle/date group. Zero automatic distillation jobs for these summaries.",
-      "size": "Fixture 2515 B raw + 2376 B normalized per new session or revision. 488 sessions at these widths project 2386808 B. Successful sample receipt payloads 2695 to 3656 B excluding journal framing. No new fields persisted.",
+      "size": "Fixture 2515 B raw + 2376 B normalized per new session or revision. 488 sessions at these widths project 2386808 B. Scheduled fixture receipt payloads 2695 to 3754 B excluding journal framing. One additional collector_written_ids_sha256 field on mixed receipts adds 98 B in compact JSON.",
       "growth_per_day": "Model 4891 B per one-row new session plus the existing receipt and four evidence objects for a new physical group. A replay of completed rows adds 0 run files, 0 lines and 0 partition bytes. Existing audit, receipt, adapter cache and evidence journal writes are outside the partition delta.",
-      "cap": "TAIEX default 500 rows per pull, 1000 run files at 500 distinct dates, 2445500 B at sample widths per such pull. This is a projection, not an absolute byte cap. One source/item/bundle/knowledge set and one partition selector per original bundle/dataset/date/tenant. No global TAIEX run file byte or count limit verified.",
+      "cap": "TAIEX default 500 rows per pull, 1000 run files at 500 distinct dates, 2445500 B at sample widths per such pull. This is a projection based on fixture widths. One source/item/bundle/knowledge set and one partition selector per original bundle/dataset/date/tenant. No global TAIEX run file byte or count limit verified.",
       "cleanup": "No changes to retention. Existing schedule journal compaction and 30-day default receipt retention with run, frontier, watermark and lineage pins. No automatic TAIEX run-file cleanup verified. In-memory proofs end with the call. Test files live in disposable worker storage.",
       "bound_proof": [
         "services/source_ingestion/connector_definitions.py (TAIEX and spec default)",
@@ -134,11 +177,30 @@
         "services/source_ingestion/tests/test_collector_market_provenance_bound.py",
         "docs/operations/storage-manifest.json (Source-ingest market_data_store tree, RC3)"
       ]
+    },
+    "proposed_receipt_entry": {
+      "owner": "source_ingestion (market-data)",
+      "kind": "jsonl",
+      "name": "Collector mixed delivery receipt",
+      "pattern": "ingest_schedule.jsonl (ingest_receipt.evidence_refs.collector_written_ids_sha256)",
+      "writer": "Existing JsonlIngestScheduleStore.upsert_receipt",
+      "cadence": "Existing completed Collector market ingests with both newly written and reused origins. TAIEX every 86400 s plus retries and capped continuations.",
+      "count_at_hosted_scale": "At most one extra field per qualifying receipt across market sources. Zero added journal rows, files or jobs.",
+      "size": "64 hex chars, 98 B including name and compact JSON delimiters.",
+      "growth_per_day": "98 B per mixed receipt before compaction. One daily mixed TAIEX pull models 98 B/day or 2940 B for 30 days excluding pins and additional attempts. All-new and pure replay receipts add zero bytes for this field. The manifest's 39-connector scale would add 3822 B/day if each had one mixed market pull, before retries or continuations.",
+      "cap": "One fixed-size checksum per mixed receipt. Existing 16384 B row budget, compaction and oversize alarm unchanged. No new global cap.",
+      "cleanup": "Default 30-day retention with pin exceptions, on load and at most daily on receipt writes. Existing journal rewrite retains one backup for seven days by default.",
+      "bound_proof": [
+        "services/source_ingestion/scheduler.py (compact_receipt_storage_refs and retention)",
+        "services/source_ingestion/tests/test_collector_market_provenance_bound.py",
+        "docs/operations/storage-manifest.json (ingest_schedule.jsonl)"
+      ]
     }
   },
   "residual_findings": [
     "RC3 market_data_store tree has no verified global file cap. Prior failed attempts and their orphan files remain untouched. A failure after new files are written and before a completed receipt can still leave files that cannot authorize reuse.",
     "Receipt coverage and matching run files are required. Missing proof fails closed when the referenced pair is incomplete. Expired receipts cannot authorize replay. Cross-checking raw files adds local reads on matching dates.",
-    "Serialized storage manifest sync remains with the designated owner. Hosted scheduled cursor, source readback and steady health remain with the existing market acceptance chain. No hosted result claimed."
+    "Serialized storage manifest sync remains with the designated owner. Hosted scheduled cursor, source readback and steady health remain with the existing market acceptance chain. No hosted result claimed.",
+    "A partial replay of a historical digest with unrecoverable ID order or omitted paths and no matching proof will fail closed. Reconstructing a compact proof can read normalized files beyond the dates requested. No historical rows or receipts were rewritten outside test fixtures."
   ]
 }
