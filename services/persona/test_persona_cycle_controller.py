@@ -3806,8 +3806,10 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
     controller.turn_runner = runner
     persona = owner.get("persona-cycle-test").model_dump(mode="json")
     use = {}
-    _, output, _ = controller._brokered_turn(persona, "daily prompt", use)
+    _, output, returned = controller._brokered_turn(persona, "daily prompt", use)
     assert len(output.proposals) == 1
+    assert captured_snapshot["result"]["canonical_ref"] in returned
+    assert output.proposals[0].case_file_item_ids == [] and not use["cited_native_targets"]
     assert use["measurement_delivery"]["added"] == 5, use
     # The HTTP app and production CycleOwners share the persistent Persona owner.
     view = persona_app.state.tool_measurement_owner.get_measurements(
@@ -5803,7 +5805,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115849, 32592), (14, 116064, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 116028, 32592), (14, 116243, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
