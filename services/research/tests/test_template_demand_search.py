@@ -3329,3 +3329,311 @@ def test_a_new_demand_is_searched_when_the_read_after_it_gets_no_answer(tmp_path
     assert (out['status'], out['step']) == ('failed', 'discover'), out
     row, = env.service.research_demand_store.list(env.discovery.TENANT)
     assert env.launches == [row['demand_id']]
+
+
+# --- RESEARCH-TEMPLATE-SEARCH-TRANSIENT-RETRY-20261230: bounded transient GET retries in _retrain_call ---
+
+def _fake_json_response(payload):
+    return io.BytesIO(json.dumps(payload).encode('utf-8'))
+
+
+def _fake_http_error(url, code, detail='owner error'):
+    import urllib.error
+
+    body = json.dumps({'detail': detail}).encode('utf-8')
+    return urllib.error.HTTPError(url, code, detail, {}, io.BytesIO(body))
+
+
+def _make_transient_error(kind, url='http://persona:8002/api/personas/p-1'):
+    import urllib.error
+
+    if kind == 'URLError':
+        return urllib.error.URLError('container restarting')
+    if kind == 'TimeoutError':
+        return TimeoutError('timed out')
+    if kind == 'OSError':
+        return OSError('connection reset')
+    return _fake_http_error(url, kind, f'HTTP {kind} transient')
+
+
+@pytest.mark.parametrize('error_kind', ['URLError', 'TimeoutError', 'OSError', 502, 503, 504])
+@pytest.mark.parametrize('failures', [1, 2])
+def test_retrain_call_get_retries_transient_errors_then_succeeds(
+    tmp_path, monkeypatch, configured_owners, error_kind, failures
+):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    url = 'http://persona:8002/api/personas/p-1'
+    attempts = []
+    sleeps = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append((request.get_method(), request.full_url, timeout))
+        if len(attempts) <= failures:
+            raise _make_transient_error(error_kind, url)
+        return _fake_json_response(HOSTED_PERSONA)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    result = module._retrain_call(
+        step='template_mandate',
+        service='persona',
+        method='GET',
+        url=url,
+        tenant_id='tenant-a',
+        token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+        sleep=sleeps.append,
+    )
+    assert result == HOSTED_PERSONA
+    assert len(attempts) == failures + 1
+    assert sleeps == ([0.5] if failures == 1 else [0.5, 1.0])
+    assert sum(sleeps) <= 2.0
+
+
+@pytest.mark.parametrize('error_kind', ['URLError', 'TimeoutError', 'OSError', 502, 503, 504])
+def test_retrain_call_get_exhausted_raises_exact_retrain_failure(
+    tmp_path, monkeypatch, configured_owners, error_kind
+):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    url = 'http://persona:8002/api/personas/p-1'
+    attempts = []
+    sleeps = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request.get_method())
+        raise _make_transient_error(error_kind, url)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._retrain_call(
+            step='template_mandate',
+            service='persona',
+            method='GET',
+            url=url,
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            sleep=sleeps.append,
+        )
+    assert exc_info.value.step == 'template_mandate'
+    if isinstance(error_kind, int):
+        assert exc_info.value.detail == f'persona returned HTTP {error_kind}: HTTP {error_kind} transient'
+    else:
+        err = _make_transient_error(error_kind, url)
+        assert exc_info.value.detail == f'persona request failed: {type(err).__name__}: {err}'
+    assert len(attempts) == 3
+    assert sleeps == [0.5, 1.0]
+    assert sum(sleeps) <= 2.0
+
+
+def test_retrain_call_get_total_backoff_capped_at_two_seconds(tmp_path, monkeypatch, configured_owners):
+    import urllib.error
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    attempts = []
+    sleeps = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request.get_method())
+        raise urllib.error.URLError('still reloading')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._retrain_call(
+            step='template_mandate',
+            service='persona',
+            method='GET',
+            url='http://persona:8002/api/personas/p-1',
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            max_attempts=10,
+            retry_backoffs=(1.5, 1.5),
+            sleep=sleeps.append,
+        )
+    assert exc_info.value.step == 'template_mandate'
+    assert len(attempts) == module._RETRAIN_GET_MAX_ATTEMPTS == 3
+    assert sleeps == [1.5, 0.5]
+    assert sum(sleeps) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize('method', ['POST', 'PUT', 'PATCH', 'DELETE'])
+@pytest.mark.parametrize('error_kind', ['URLError', 'TimeoutError', 'OSError', 502, 503, 504])
+def test_retrain_call_non_get_never_retries(tmp_path, monkeypatch, configured_owners, method, error_kind):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    url = 'http://registry:8087/api/registry/entries'
+    attempts = []
+    sleeps = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request.get_method())
+        raise _make_transient_error(error_kind, url)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._retrain_call(
+            step='register_candidate',
+            service='registry',
+            method=method,
+            url=url,
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_REGISTRY_SERVICE_TOKEN',
+            body={'ok': True} if method != 'DELETE' else None,
+            sleep=sleeps.append,
+        )
+    assert exc_info.value.step == 'register_candidate'
+    assert attempts == [method]
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    'status,expected_exc_name',
+    [
+        (400, '_OwnerRejection'),
+        (401, '_RetrainFailure'),
+        (403, '_RetrainFailure'),
+        (404, '_OwnerRejection'),
+        (408, '_RetrainFailure'),
+        (409, '_OwnerRejection'),
+        (422, '_OwnerRejection'),
+        (429, '_RetrainFailure'),
+        (500, '_RetrainFailure'),
+    ],
+)
+def test_retrain_call_4xx_and_non_transient_500_never_retry(
+    tmp_path, monkeypatch, configured_owners, status, expected_exc_name
+):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    url = 'http://persona:8002/api/personas/p-1'
+    attempts = []
+    sleeps = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request.get_method())
+        raise _fake_http_error(url, status, f'status {status}')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    expected_exc = getattr(module, expected_exc_name)
+    with pytest.raises(expected_exc) as exc_info:
+        module._retrain_call(
+            step='template_mandate',
+            service='persona',
+            method='GET',
+            url=url,
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            sleep=sleeps.append,
+        )
+    if expected_exc_name == '_OwnerRejection':
+        assert exc_info.value.status == status
+    else:
+        assert exc_info.value.step == 'template_mandate'
+    assert attempts == ['GET']
+    assert sleeps == []
+
+
+def test_retrain_call_value_error_and_missing_token_fail_closed_without_retry(
+    tmp_path, monkeypatch, configured_owners
+):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    attempts = []
+    sleeps = []
+
+    def bad_json_urlopen(request, timeout):
+        attempts.append(request.get_method())
+        return io.BytesIO(b'{not-json')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', bad_json_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._retrain_call(
+            step='template_mandate',
+            service='persona',
+            method='GET',
+            url='http://persona:8002/api/personas/p-1',
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            sleep=sleeps.append,
+        )
+    assert exc_info.value.step == 'template_mandate'
+    assert attempts == ['GET']
+    assert sleeps == []
+
+    attempts.clear()
+    monkeypatch.delenv('RESEARCH_PERSONA_SERVICE_TOKEN', raising=False)
+    monkeypatch.delenv('RESEARCH_PERSONA_SERVICE_TOKEN_FILE', raising=False)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._retrain_call(
+            step='template_mandate',
+            service='persona',
+            method='GET',
+            url='http://persona:8002/api/personas/p-1',
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            sleep=sleeps.append,
+        )
+    assert exc_info.value.step == 'template_mandate'
+    assert attempts == []
+    assert sleeps == []
+
+
+def test_template_search_context_recovers_from_transient_template_mandate_urlerror(
+    tmp_path, monkeypatch, configured_owners
+):
+    import urllib.error
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    demand = {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'demand_id': 'rd-retry-1'}
+    monkeypatch.setattr(module, '_load_template_search_governed_dataset', lambda *a, **kw: attested_view(history_days=10))
+    sleeps = []
+    monkeypatch.setattr(module, '_RETRAIN_GET_RETRY_SLEEP', sleeps.append)
+
+    # Case A: single URLError on template_mandate recovers cleanly.
+    persona_calls = []
+    registry_calls = []
+
+    def recover_urlopen(request, timeout):
+        if '/api/personas/' in request.full_url:
+            persona_calls.append(request.full_url)
+            if len(persona_calls) == 1:
+                raise urllib.error.URLError('container reload')
+            return _fake_json_response(HOSTED_PERSONA)
+        assert '/api/registry/alpha-templates' in request.full_url
+        registry_calls.append(request.full_url)
+        return _fake_json_response(entries('qlib_alpha158:KMID'))
+
+    monkeypatch.setattr(urllib.request, 'urlopen', recover_urlopen)
+    ctx = module._template_search_context(demand)
+    assert len(persona_calls) == 2
+    assert len(registry_calls) == 1
+    assert sleeps == [0.5]
+    assert ctx['universe'] == ['0050.TW', '2330.TW']
+    assert len(ctx['templates']) == 1
+
+    # Case B: exhausted URLErrors on template_mandate raise _RetrainFailure(step="template_mandate").
+    persona_calls.clear()
+    registry_calls.clear()
+    sleeps.clear()
+
+    def exhausted_urlopen(request, timeout):
+        if '/api/personas/' in request.full_url:
+            persona_calls.append(request.full_url)
+            raise urllib.error.URLError('container still down')
+        registry_calls.append(request.full_url)
+        return _fake_json_response(entries('qlib_alpha158:KMID'))
+
+    monkeypatch.setattr(urllib.request, 'urlopen', exhausted_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._template_search_context(demand)
+    assert exc_info.value.step == 'template_mandate'
+    assert len(persona_calls) == 3
+    assert len(registry_calls) == 0
+    assert sleeps == [0.5, 1.0]
+    assert sum(sleeps) <= 2.0

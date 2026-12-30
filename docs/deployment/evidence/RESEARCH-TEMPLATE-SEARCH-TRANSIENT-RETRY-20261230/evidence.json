@@ -1,0 +1,104 @@
+{
+  "task_id": "RESEARCH-TEMPLATE-SEARCH-TRANSIENT-RETRY-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_sha": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
+  "problem_register_refs": [
+    "docs/operations/problem-register.md:1391",
+    "docs/operations/problem-register.md:1476"
+  ],
+  "incident_context": {
+    "source": "Dev State Probes 52758674664",
+    "observed_at": "2026-12-30T10:35:41Z",
+    "demands": [
+      "rd-4ce801eb63a859cb49ec",
+      "rd-274954370399a74a80d6"
+    ],
+    "step": "template_mandate",
+    "failure": "template_search_unavailable:_RetrainFailure caused by single URLError during container reload"
+  },
+  "retry_policy": {
+    "max_attempts": 3,
+    "retry_backoffs_seconds": [
+      0.5,
+      1.0
+    ],
+    "max_total_backoff_seconds": 2.0,
+    "retryable_methods": [
+      "GET"
+    ],
+    "retryable_exceptions": [
+      "URLError",
+      "TimeoutError",
+      "OSError"
+    ],
+    "retryable_http_statuses": [
+      502,
+      503,
+      504
+    ],
+    "non_retryable_methods": [
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE"
+    ],
+    "non_retryable_http_statuses_checked": [
+      400,
+      401,
+      403,
+      404,
+      408,
+      409,
+      422,
+      429,
+      500
+    ],
+    "non_retryable_exceptions": [
+      "ValueError",
+      "http.client.IncompleteRead"
+    ],
+    "injectable_sleep": true,
+    "exhaustion_error": "_RetrainFailure(step)"
+  },
+  "new_persistent_writer": false,
+  "manifest_sync_required": false,
+  "hosted_writes": 0,
+  "runtime_budget": {
+    "cadence": "On existing idempotent GET calls in _retrain_call only (no new schedule or background job)",
+    "new_schedules": 0,
+    "new_persistent_writers": 0,
+    "additional_hosted_bytes_per_day": 0,
+    "cap": "At most 3 total attempts and <= 2.0s cumulative backoff per GET call",
+    "cleanup": "None required; no persistent state added"
+  },
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_template_demand_search.py -k \"retrain_call or recovers_from_transient_template_mandate\"",
+      "exit_code": 0,
+      "summary": "54 passed, 148 deselected, 653 warnings in 35.23s"
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_alpha_owner_gate_readback.py services/research/tests/test_template_search_process.py services/research/tests/test_retrain_oos_gate.py services/research/tests/test_family_state_frequency.py",
+      "exit_code": 0,
+      "summary": "34 passed, 366 warnings in 249.45s (0:04:09)"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_template_demand_search.py -k \"test_real_persona_reconcile_entry or test_template_runs_use_existing or test_real_worker_records_owner_failure or test_unconfigured_search_keeps_collector\"",
+      "exit_code": 0,
+      "summary": "5 passed, 197 deselected, 65 warnings in 58.13s"
+    }
+  ],
+  "notes": [
+    "All verification executed offline with injected sleep and local fixtures; zero hosted writes performed.",
+    "Earlier concurrent pytest runs (task-58 and task-59) timed out with exit 124 under host load (21.25 load avg on 12 vCPUs) and are excluded from passed counts; sequential runs above all exited 0.",
+    "Full test_template_demand_search.py (202 tests) will execute in CI Service suites."
+  ],
+  "files_changed": [
+    "services/research/main.py",
+    "services/research/tests/test_template_demand_search.py",
+    "docs/deployment/evidence/RESEARCH-TEMPLATE-SEARCH-TRANSIENT-RETRY-20261230/evidence.json"
+  ]
+}
