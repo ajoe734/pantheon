@@ -5803,7 +5803,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115585, 32592), (14, 115800, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115947, 32592), (14, 116162, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -6426,6 +6426,10 @@ def test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revisi
 
     for label, text in (("draft", draft_prompt), ("preview", preview_prompt), ("revision", rev_prompt)):
         assert len(text.encode("utf-8")) <= c.TURN_INPUT_BYTES_BUDGET, label
+        instructions = text.split("Observe:\n", 1)[0]
+        assert instructions.count("discovery.recheck") == 1, label
+        assert "approved_child_agent_id" in instructions and "no duplicate spawns" in instructions, label
+        assert "never evidence" in instructions and "owner readback on the original ticket" in instructions, label
         assert "sessions_yield" not in text, label
         assert "from this run's" not in text, label
         assert "verified owner canonical_ref/canonical_ids" not in text, label
