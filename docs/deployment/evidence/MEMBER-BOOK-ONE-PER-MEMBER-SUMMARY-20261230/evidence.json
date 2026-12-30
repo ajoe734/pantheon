@@ -46,7 +46,7 @@
   "runtime_budget": "Read-only view over the existing projection. No change to writers, retained bytes, event cadence, cleanup or storage limits. Zero additional writes and zero daily storage growth.",
   "manifest_sync_required": false,
   "residual_findings": [
-    "RC4 register row added in #9580 says the evaluator keeps the last record. persona_evaluator_agent.py:439-442 rejects duplicates before ranking as the corrected task states. Coordinator to reconcile the register wording. The separate continued marking of removed and superseded books remains with the existing register instance."
+    "RC4 register row added in #9580 says the evaluator keeps the last record. persona_evaluator_agent.py:439-442 rejects duplicates before ranking as the corrected task states. Resolved upstream by #9582 before handoff, confirmed on 4a96de6196. The separate continued marking of removed and superseded books remains with the existing register instance."
   ],
   "tested_blobs": {
     "services/telemetry/runtime_summary.py": "07991955e4221f0aabdaa739892c77c2eb5a4e9a",
