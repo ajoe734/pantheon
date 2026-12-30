@@ -2836,8 +2836,12 @@ def _pulse_paused_book_is_proven(
     sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
     if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
         return False
-    # Telemetry never serves this counter below the fills its book holds.
-    if raw.get("executed_trade_count") not in (None, covered):
+    # Telemetry never serves its fill counts below the fills its book holds; without
+    # ledger_fill_count, readers show total_trades. Event counters may lag the book.
+    served = [raw.get(k) for k in ("executed_trade_count", "ledger_fill_count")]
+    if served[1] is None:
+        served += [raw.get("total_trades"), metrics.get("total_trades")]
+    if any(count not in (None, covered) for count in served):
         return False
     # Telemetry publishes cash and its count together, copied from this book.
     ledger_cash, cash_fills = raw.get("ledger_cash"), raw.get("ledger_cash_fill_count")
