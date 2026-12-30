@@ -489,3 +489,59 @@ def test_r18_ssf_zero_underlying_with_a_venue_suffix_is_refused():
     payload["SingleStockFuturesMargining"][0]["UnderlyingSecurityCode"] = "0.TW"
     with pytest.raises(SourceEvidenceError, match="invalid"):
         execute_provider_owned_adapter(**call)
+
+
+def _dated_call(kind: str, day: str):
+    """One scheduled call of each dated chip source, every raw date stating ``day``."""
+    compact = day.replace("-", "")
+    if kind == "ssf":
+        call = ssf_call(2, 5000)
+        payload = call["fetch"]["request"]["payload"]
+        for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+            payload[table] = [{**row, "Date": compact} for row in payload[table]]
+        return call, payload["DailyMarketReportFut"]
+    cid = {"tx": "tw-taifex-tx-daily", "futures": "tw-taifex-institutional-positions", "put_call": "tw-taifex-put-call",
+           "margin": "tw-official-twse-margin-balances"}[kind]
+    if kind == "tx":
+        row = {"Date": compact, "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "一般",
+               **{key: "1" for key in ("Open", "High", "Low", "Last", "Volume", "SettlementPrice", "OpenInterest")}}
+    elif kind == "margin":
+        row = {"Code": "2330", "Date": compact, "MarginPurchaseBalance": "10", "ShortSaleBalance": "1"}
+    else:
+        name = "institutional_json_derived.json" if kind == "futures" else "put_call_ratio_json_recorded.json"
+        path = Path(__file__).parent / "fixtures/taifex_openapi_forms" / name
+        row = json.loads(path.read_text(encoding="utf-8-sig"))[0]
+        row = {**row, ("日期" if "日期" in row else "Date"): compact}
+    provider = chip_profile_provider(cid)
+    payload = [row]
+    if kind == "margin":
+        return scheduled(provider, "tw_margin_short_balance", payload, venues=["TWSE"]), payload
+    return scheduled(provider, provider.dataset, payload), payload
+
+
+@pytest.mark.parametrize("kind", ["ssf", "tx", "futures", "put_call", "margin"])
+@pytest.mark.parametrize("day,instant,refused", [
+    ("2026-12-25", "2026-12-26T08:25:00+08:00", "not a trading session"),
+    ("2026-12-28", "2026-12-26T08:25:00+08:00", "had not closed"),
+    ("2026-12-24", "2026-12-24T12:00:00+08:00", "had not closed"),
+    ("2026-12-24", "2026-12-24T14:00:00+08:00", None),
+    ("2026-12-23", "2026-12-26T08:25:00+08:00", None),
+])
+def test_r19_only_closed_sessions_are_written(monkeypatch, kind, day, instant, refused):
+    pin_clock(monkeypatch, instant)
+    call, _ = _dated_call(kind, day)
+    if refused:
+        with pytest.raises(SourceEvidenceError, match=refused):
+            execute_provider_owned_adapter(**call)
+    else:
+        assert {record.metadata["date"] for record in execute_provider_owned_adapter(**call)} == {day}
+
+
+@pytest.mark.parametrize("kind", ["ssf", "tx", "futures", "put_call", "margin"])
+@pytest.mark.parametrize("extra", [{"as_of_date": "2026-12-23"}, {"payload_raw_dates": {"Date": "20261223"}}])
+def test_r19_any_raw_date_layer_is_checked_before_the_write(monkeypatch, kind, extra):
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    call, rows = _dated_call(kind, TARGET)
+    rows[0].update(extra)
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        execute_provider_owned_adapter(**call)

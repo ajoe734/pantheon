@@ -422,6 +422,15 @@ def _is_chip_session_day(
     return day.weekday() < 5 and bool(is_session_day(day))
 
 
+def chip_write_session_error(session: date, acquired: datetime) -> str | None:
+    """Why rows of ``session`` cannot have been acquired at ``acquired``: a closed day, or a day not yet closed."""
+    if not _is_chip_session_day(session, governed_chip_session_day):
+        return f"row date {session.isoformat()!r} is not a trading session day"
+    if session > latest_closed_trading_session(acquired):
+        return f"session {session.isoformat()!r} had not closed when acquired at {acquired.isoformat()}"
+    return None
+
+
 def is_dateless_chip_rebuild_window(
     connector_id: str,
     at_time: datetime,
@@ -1168,6 +1177,10 @@ def _ssf_identity_error(meta, row):
                for v in stated) or len({v.strip() for v in stated}) > 1:
             return f"invalid or contradicting {key}: {stated!r}"
         got[key] = stated[0].strip() if stated else ""
+    # A tombstone states an empty family; any other stated family is the contract's own prefix.
+    families = [x["contract_family"] for x in (meta, row) if x.get("contract_family") not in (None, "")]
+    if any(family != got["contract"][:2] for family in families):
+        return f"contract_family {families!r} does not name contract {got['contract']!r}"
     if got["contract_id"] and got["contract"] and got["contract_month"] and (
             got["contract_id"] != f"ssf:{got['contract']}:{got['contract_month']}"):
         return f"contract_id {got['contract_id']!r} does not name {got['contract']} {got['contract_month']}"
@@ -1193,6 +1206,9 @@ def _ssf_raw_rows_error(row, meta, day):
                 return f"raw row refused: {exc}"
             if market and got["session"] != "一般":
                 return "raw market row is not a regular-session row"
+            bad = stated_row_date_conflicts((raw,), date.fromisoformat(day))
+            if bad:
+                return f"raw provider dates {bad} conflict with session {day}"
             if (got["contract"] != contract or got["month"] not in ((month,) if market else ("", month))
                     or got["date"] not in ((day,) if market else ("", day))
                     or got["underlying"] not in (("", underlying) if market else (underlying,))):
@@ -1214,6 +1230,37 @@ def _raw_session_error(row, meta, day):
                     return f"raw date refused: {exc}"
     stated.discard("")
     return None if stated == {day} else f"raw provider dates {sorted(stated)!r} do not prove session {day}"
+
+
+def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any]) -> str | None:
+    """Why a raw margin row (any ``raw_row`` level) names another security or balance than the stored values."""
+    from .connectors.taiwan_official import _FULL_MARKET_COLUMN_ALIASES, _balance, _squash_key
+
+    fields = ("symbol", "margin_previous_balance", "margin_balance", "short_previous_balance", "short_balance")
+    columns = {_squash_key(alias): field for field, aliases in zip(fields, _FULL_MARKET_COLUMN_ALIASES)
+               for alias in aliases}
+    symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
+    for holder in (meta, nrow):
+        level = holder.get("raw_row")
+        while isinstance(level, Mapping):
+            for key, value in level.items():
+                field = columns.get(_squash_key(str(key)))
+                if field is None:
+                    continue
+                if field == "symbol":
+                    # A row stored without a symbol is refused by the anchor rule, which says so.
+                    if symbol and str(value or "").strip() and str(value).strip().upper() != symbol:
+                        return f"raw security {value!r} is not stored symbol {symbol!r}"
+                    continue
+                try:
+                    raw = _balance(value)
+                except ValueError as exc:
+                    return f"raw balance refused: {exc}"
+                for layer in (meta, nrow):
+                    if field in layer and (isinstance(layer[field], bool) or layer[field] != raw):
+                        return f"{field} {layer[field]!r} does not match raw {str(key)!r}={value!r}"
+            level = level.get("raw_row")
+    return None
 
 
 def _margin_row_date_error(connector_id: str, row: Mapping[str, Any], meta: Mapping[str, Any], day: str) -> str | None:
@@ -1348,6 +1395,13 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     if any(x.get("source_ingest_run_id") not in (None, run_id) for x in (meta, row)):
         return e("record names another source_ingest_run_id")
     day = str(session)[:10]
+    declared = [x["dataset"] for x in (meta, row) if x.get("dataset") not in (None, "")]
+    if any(value != dataset for value in declared):
+        return e(f"record declares dataset {declared!r}, not {dataset!r}")
+    if ssf:
+        bad = stated_row_date_conflicts((meta, row), date.fromisoformat(day))
+        if bad:
+            return e(f"raw provider dates {bad} conflict with session {day}")
     if connector_id == "tw-finmind-broker-daily-report":
         provenance = record.get("provenance") if isinstance(record, dict) else None
         stated = {str(x.get(k) or "").strip()[:10] for x in (meta, row, provenance) if isinstance(x, dict)
@@ -1395,6 +1449,10 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         return e(f"session_chain layers contradict each other: {chains!r}")
     for chain in chains:
         problem = margin_session_chain_error(chain, connector_id, day) if margin else "session_chain on a non-margin source"
+        if problem:
+            return e(problem)
+    if margin:
+        problem = margin_row_value_error(meta, row)
         if problem:
             return e(problem)
     if not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
@@ -1572,6 +1630,11 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"
         )
     # Rows stored before PR 7655 carry date ''; any other date they hold was checked above.
+    problem = margin_row_value_error(meta, nrow)
+    if problem:
+        raise ChipSessionUndecidable(
+            f"{connector_id}: stored margin partition {session.isoformat()} holds an inconsistent row: {problem}"
+        )
     return any(str(v or "").strip() for v in (meta.get("date"), nrow.get("date")))
 
 

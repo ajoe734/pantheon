@@ -897,9 +897,14 @@ def _run_whole_market_storage_objects(
     store = keyed_dataset_store(root, "tw_broker_top")
     expected = expected_symbols if expected_symbols is not None else traded_share_symbols(root, trade_date)
     prior = read_whole_market_receipt(root, trade_date)
-    if prior and prior.get("status") == "complete" and store is not None:
+    if prior and prior.get("status") in ("complete", "already_complete") and store is not None:
         readback = _whole_market_readback(store, trade_date, expected)
         if readback["status"] == "complete":
+            if prior.get("trade_date") != trade_date:
+                # The receipt names another session: rewrite it from the verified partition, without a request.
+                prior = {**receipt, **readback, "status": "complete", "fresh": True,
+                         "finished_at": started.isoformat()}
+                _write_receipt(root, prior)
             return {**prior, **readback, "status": "already_complete", "fresh": True, "requests_made": 0,
                     "checked_at": started.isoformat()}
 
@@ -1158,7 +1163,8 @@ def run_whole_market_session(
     attempted = set(cursor.get("attempted_symbols", [])) & expected
     attempted.update(done & expected)
     if readback["status"] == "complete" and attempted >= expected:
-        cursor["complete"] = True
+        # A cursor rebuilt above must keep the symbols the partition proves, or the probe never passes.
+        cursor.update(attempted_symbols=sorted(attempted), complete=True)
         _save_cursor(path, cursor)
         return finish("already_complete", None)
     pending = expected - done

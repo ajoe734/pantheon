@@ -10930,3 +10930,51 @@ def test_r15_refused_rows_or_impossible_contracts_are_not_complete(tmp_path: Pat
     needle = "outside active scope" if fault == "bad_contract_id" else "storage evidence"
     assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
     assert preflight["status"] == "proceed", preflight
+
+
+@pytest.mark.parametrize("tamper", ["contract_family", "dataset", "as_of_date", "payload_raw_dates"])
+def test_r19_ssf_stored_identity_and_date_layers_are_refused_by_both_gates(tmp_path: Path, monkeypatch, tamper) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def change(meta: dict, stored: dict) -> None:
+        nrow = meta["normalized_row"]
+        if tamper == "contract_family":
+            nrow["contract_family"] = "ZZ"
+        elif tamper == "dataset":
+            nrow["dataset"] = "tw_broker_top"
+        elif tamper == "as_of_date":
+            nrow["raw_market_row"]["as_of_date"] = "2026-12-23"
+        else:
+            nrow["raw_market_row"]["payload_raw_dates"] = {"Date": "20261223"}
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2000.TWSE,2001.TWSE", tamper=change)
+    # The identity rule is part of the scope check, which reports before the storage proof does.
+    needle = "contract_family" if tamper == "contract_family" else "storage evidence"
+    assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("field,value", [("MarginPurchaseBalance", "999"), ("Code", "9999"), ("margin_balance", 1.5)])
+def test_r19_margin_raw_and_normalized_values_must_agree(tmp_path: Path, monkeypatch, field, value) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    cid = "tw-official-twse-margin-balances"
+
+    def change(meta: dict, stored: dict) -> None:
+        nrow = meta["normalized_row"]
+        (nrow if field == "margin_balance" else nrow["raw_row"])[field] = value
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf

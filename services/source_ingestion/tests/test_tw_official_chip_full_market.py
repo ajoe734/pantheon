@@ -1177,3 +1177,15 @@ def test_r18_a_date_on_any_layer_is_refused_before_the_write(tmp_path: Path, mon
     with pytest.raises(SourceEvidenceError, match="conflict"):
         _r11_margin_run(tmp_path, rows, 25)
     assert not (tmp_path / "normalized").exists()
+
+
+@pytest.mark.parametrize("column,value", [
+    ("融資今日餘額", "400"), ("融券今日餘額", "400"), ("融資前日餘額", "400"), ("股票代號", "6000"),
+])
+def test_r19_raw_row_that_disagrees_with_the_stored_values_proves_nothing(tmp_path, column, value) -> None:
+    records, write, fetch = _stored_1223(tmp_path, _r11_margin(10, 20))
+    write("2026-12-23", [{**r.metadata, "raw_row": {**r.metadata["raw_row"], column: value},
+                          "normalized_row": {**r.metadata["normalized_row"], "raw_row": {
+                              **r.metadata["normalized_row"]["raw_row"], column: value}}} for r in records])
+    with pytest.raises(SourceEvidenceError, match="inconsistent row"):
+        fetch(_r11_margin(20, 30))

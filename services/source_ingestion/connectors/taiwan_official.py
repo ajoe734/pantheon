@@ -2103,6 +2103,8 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                     f"{self.connector_id} {dataset} {row.get('symbol')}: raw dates {bad} conflict with "
                     f"session {row['date']}"
                 )
+        for session in sorted({r["date"] for r in out}):
+            _refuse_unacquirable_session(f"{self.connector_id} {dataset}", session, when)
         if len({r["date"] for r in out}) > 1:
             raise SourceEvidenceError(
                 f"{self.connector_id} {dataset}: mixed resolved session dates in one full-market batch: "
@@ -3337,6 +3339,34 @@ def chip_raw_row_session(raw: Mapping[str, Any]) -> str:
     return _extract_strict_chip_raw_date(_merge_nested_raw_row(raw), connector_id="chip raw row", dataset="chip")
 
 
+def _refuse_unacquirable_session(table: str, session: Any, acquired: datetime) -> None:
+    """Write gate: no rows for a closed day or for a session that had not closed when they were fetched."""
+    from ..chip_publication_schedule import chip_write_session_error
+
+    try:
+        problem = chip_write_session_error(date.fromisoformat(str(session)), acquired)
+    except ValueError as exc:
+        problem = f"invalid session {session!r}: {exc}"
+    if problem:
+        raise SourceEvidenceError(f"{table}: {problem}")
+
+
+def _refuse_unwritable_taifex_rows(dataset: str, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Every date any raw layer states is the row's session, and that session was collectable now."""
+    from ..chip_publication_schedule import stated_row_date_conflicts
+
+    now = datetime.now(timezone.utc)
+    for session in sorted({str(row.get("date")) for row in rows}):
+        _refuse_unacquirable_session(dataset, session, now)
+    for row in rows:
+        # ``event_time`` is left to the storage writer, which already refuses one outside the partition.
+        raws = [{k: v for k, v in (row.get(key) or {}).items() if k != "event_time"}
+                for key in ("raw_row", "raw_market_row", "raw_margin_row")]
+        bad = stated_row_date_conflicts(raws, date.fromisoformat(str(row["date"])))
+        if bad:
+            raise SourceEvidenceError(f"{dataset}: raw dates {bad} conflict with session {row['date']}")
+
+
 def ssf_raw_row_identity(row: Mapping[str, Any]) -> dict[str, str]:
     """Identity of one raw SSF row, read with the same column aliases and ``raw_row`` rules on write and readback.
 
@@ -4415,7 +4445,7 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
                 if max_records is not None
                 else (self.max_records if self.dataset == TAIFEX_SSF_DATASET else None)
             )
-            return taifex_ssf_normalized_rows(
+            rows = taifex_ssf_normalized_rows(
                 payload,
                 underlying_codes=resolved_codes,
                 api_endpoint=api_endpoint,
@@ -4423,14 +4453,18 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
                 available_time=available_time,
                 max_records=resolved_limit,
             )
+            _refuse_unwritable_taifex_rows(resolved_ds, rows)
+            return rows
         if resolved_ds == TAIFEX_TX_DAILY_DATASET:
-            return taifex_tx_daily_normalized_rows(
+            rows = taifex_tx_daily_normalized_rows(
                 payload,
                 contracts=contracts if contracts is not None else self.contracts,
                 api_endpoint=api_endpoint,
                 available_time=available_time,
                 max_records=max_records,
             )
+            _refuse_unwritable_taifex_rows(resolved_ds, rows)
+            return rows
         if resolved_ds not in ("taifex_futures_chip", "taifex_options_chip"):
             raise SourceEvidenceError(f"unsupported TAIFEX dataset: {resolved_ds}")
         payload = _decoded_payload(payload)
@@ -4536,6 +4570,7 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         if resolved_ds == "taifex_futures_chip":
             stated = {_extract_strict_chip_raw_date(r, connector_id=self.connector_id, dataset=resolved_ds) for r in rows}
             _refuse_mixed_sessions(resolved_ds, (stated - {""}) | {row["date"] for row in results})
+        _refuse_unwritable_taifex_rows(resolved_ds, results)
         return tuple(results)
 
     def source_health_from_result(self, result: Any) -> SourceHealth:

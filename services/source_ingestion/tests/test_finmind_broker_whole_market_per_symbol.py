@@ -892,3 +892,29 @@ def test_r18_pending_session_is_named_by_its_cursor_file(tmp_path, body, complet
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"trade_date": body, "complete": complete}))
     assert fbb.oldest_pending_broker_session(tmp_path, latest) == pending
+
+
+@pytest.mark.parametrize("damaged", ["cursor", "receipt"])
+def test_r19_evidence_naming_another_session_is_rebuilt_without_requests(tmp_path, monkeypatch, damaged):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
+    now, symbols = datetime(2026, 12, 26, 12, 25, tzinfo=timezone.utc), {str(2000 + i) for i in range(1000)}
+    clock = Clock()
+
+    def collect(fetcher, bulk=False):
+        return fbb.run_whole_market_session(
+            market_data_root=tmp_path, trade_date="2026-12-24", fetcher=fetcher, expected_symbols=symbols,
+            now=lambda: now, monotonic=clock.monotonic, sleep=clock.sleep, max_wall_seconds=2400,
+            storage_objects_enabled=bulk)
+
+    assert collect(_RawBody(None))["status"] == "complete"
+    path = (fbb._cursor_path if damaged == "cursor" else fbb._receipt_path)(tmp_path, "2026-12-24")
+    body = json.loads(path.read_text())
+    path.write_text(json.dumps({**body, "trade_date": "2026-12-23"}))
+    for _ in range(2):
+        again = _RawBody(None)
+        result = collect(again, bulk=damaged == "receipt")
+        assert (result["status"], result["trade_date"], again.calls) == ("already_complete", "2026-12-24", 0)
+    if damaged == "cursor":
+        assert fbb.verify_whole_market_session(tmp_path, "2026-12-24", expected_symbols=symbols)["passed"]
+    else:
+        assert fbb.read_whole_market_receipt(tmp_path, "2026-12-24")["trade_date"] == "2026-12-24"
