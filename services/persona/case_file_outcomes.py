@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 from datetime import date, datetime, timedelta, timezone
+from heapq import nsmallest
 from typing import Callable
 from urllib.parse import quote
 
@@ -22,6 +23,7 @@ OBSERVATION_TRADING_DAYS = 10
 MISSING_OUTCOME_DEADLINE_DAYS = 30
 CRITERION = "frozen_pool_net_of_costs_daily_return_sum"
 ACTOR = "persona-svc"
+DELIVERY_LIMIT = 5
 
 
 def _time(value):
@@ -33,6 +35,39 @@ def _time(value):
 
 def _id(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _is_memory_entry(item):
+    # Knowledge._memory_item also supplies institutional negative history.
+    # The controller's candidate facts have the same owner, but no entry.
+    return (item.get("source_owner") == "memory" and bool(item.get("source_id"))
+            and (item.get("group") == "lessons"
+                 or (item.get("group") == "similar_history" and item.get("memory_layer") == "negative_memory")))
+
+
+def _repair_targets(state):
+    # Original packets can expire. Their persisted citation ids retain the
+    # group and kind even if a candidate and a real entry shared a source id.
+    def without_statuses(ids):
+        return [i for i in ids if not i.startswith("facts:lesson_candidate_status:")]
+
+    outbox = state["outbox"]
+    for identity, row in state["decisions"].items():
+        if row["status"] == "observed" and identity not in outbox:
+            continue
+        for lesson in row["lessons"]:
+            lesson["item_ids"] = without_statuses(lesson["item_ids"])
+        row["lessons"] = [lesson for lesson in row["lessons"] if lesson["item_ids"]]
+    for identity, intent in list(outbox.items()):
+        if intent["status"] == "delivered":
+            continue  # retain the exact payload and receipt
+        payload = intent["payload"]
+        for mark in payload["marks"]:
+            detail = mark["mark"]
+            detail["cited_item_ids"] = without_statuses(detail["cited_item_ids"])
+        payload["marks"] = [m for m in payload["marks"] if m["mark"]["cited_item_ids"]]
+        if not payload["marks"]:
+            del outbox[identity]
 
 
 class CaseFileOutcomes:
@@ -71,6 +106,7 @@ class CaseFileOutcomes:
     def reconcile(self, persona_id: str, packets: dict) -> dict:
         """Capture cited ids before evaluation; freeze one result and retry its delivery."""
         def reduce(persona, state):
+            _repair_targets(state)
             owned = {pid: p for pid, p in packets.items() if self._owned(p, persona)}
             for pid, packet in owned.items():
                 cycle = packet["persona_cycle"]
@@ -86,7 +122,7 @@ class CaseFileOutcomes:
                     lessons = {}
                     for item_id in cited:
                         item = items.get(item_id) or {}
-                        if item.get("source_owner") == "memory" and item.get("source_id"):
+                        if _is_memory_entry(item):
                             layer = "institutional" if item.get("memory_layer") in {"institutional", "negative_memory"} else "persona"
                             target = lessons.setdefault((layer, item["source_id"]), [])
                             target.append(item_id)
@@ -210,10 +246,13 @@ class CaseFileOutcomes:
                 "reason": ";".join(sorted(set(reasons))) if reasons else CRITERION,
                 "evidence_refs": refs, "window_end": days[-1] if days else self.now().date().isoformat()}
 
-    def deliver(self, persona_id, *, limit=4):
+    def deliver(self, persona_id, *, limit=DELIVERY_LIMIT):
         state = self.personas.get(persona_id).metadata.get(STATE_KEY, {})
         report = []
-        for identity, intent in [i for i in state.get("outbox", {}).items() if i[1]["status"] != "delivered"][:limit]:
+        # Reach past four first-time refusals and rotate subsequent retries
+        # using the persisted attempt count, independent of JSON key order.
+        pending = ((key, value) for key, value in state.get("outbox", {}).items() if value["status"] != "delivered")
+        for identity, intent in nsmallest(limit, pending, key=lambda pair: pair[1]["attempts"]):
             try:
                 receipt = self.sender(copy.deepcopy(intent["payload"]))
                 expected = [(m["entry_id"], m["layer"], m["mark"]["decision_id"], m["mark"]["outcome"])
