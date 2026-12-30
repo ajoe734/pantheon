@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Fail-closed, idempotent, auditable reconciliation CLI for stale paper outbox temps.
+
+Defaults strictly to read-only dry-run mode (zero filesystem writes). Apply mode
+requires explicit ``--apply``, non-empty ``--operator-authorization``, and a
+receipt path/directory outside ``--state-root``.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from services.foundation.reliable_delivery import (  # noqa: E402
+    ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    extract_stale_temp_target,
+)
+from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E402
+    _RETIRED_BINDING_STORE_RE,
+    apply_paper_outbox_temp_reconciliation,
+    plan_paper_outbox_temp_reconciliation,
+)
+
+DEFAULT_STATE_ROOT = "/data/runtime/paper-performance"
+DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
+
+
+def _read_token_file(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8").strip()
+
+
+def _resolve_bearer_token(explicit: Optional[str], token_file: Optional[str]) -> Optional[str]:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    if token_file and token_file.strip():
+        return _read_token_file(token_file.strip())
+    return None
+
+
+def _http_get_json(
+    url: str,
+    *,
+    headers: Optional[Mapping[str, str]] = None,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+) -> tuple[int, Any, Optional[str]]:
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            body = resp.read().decode("utf-8")
+            return (status, json.loads(body), None)
+    except urllib.error.HTTPError as exc:
+        return (int(exc.code), None, f"HTTP {exc.code}: {exc.reason}")
+    except Exception as exc:  # noqa: BLE001
+        return (0, None, f"{type(exc).__name__}: {exc}")
+
+
+def _load_json_file(path: str) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _load_desired_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
+    if args.desired_state_file:
+        try:
+            data = _load_json_file(args.desired_state_file)
+        except Exception as exc:  # noqa: BLE001
+            return (None, f"failed to load --desired-state-file: {type(exc).__name__}: {exc}")
+        if not isinstance(data, Mapping):
+            return (None, "--desired-state-file root must be a JSON object")
+        return (data, None)
+    if args.runtime_manager_url:
+        try:
+            token = _resolve_bearer_token(args.runtime_manager_token, args.runtime_manager_token_file)
+        except Exception as exc:  # noqa: BLE001
+            return (None, f"failed to read runtime-manager token: {type(exc).__name__}: {exc}")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        base = args.runtime_manager_url.rstrip("/")
+        url = f"{base}/api/runtime-fleet/desired-state?stage=paper&include_excluded=true"
+        status, data, err = _http_get_json(url, headers=headers, timeout=args.http_timeout_seconds)
+        if status != 200 or not isinstance(data, Mapping):
+            return (None, f"desired-state HTTP lookup failed ({url}): {err or f'status={status}'}")
+        return (data, None)
+    return (None, None)
+
+
+def _load_fleet_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
+    if args.fleet_state_file:
+        try:
+            data = _load_json_file(args.fleet_state_file)
+        except Exception as exc:  # noqa: BLE001
+            return (None, f"failed to load --fleet-state-file: {type(exc).__name__}: {exc}")
+        if not isinstance(data, Mapping):
+            return (None, "--fleet-state-file root must be a JSON object")
+        return (data, None)
+    if args.reconciler_url:
+        base = args.reconciler_url.rstrip("/")
+        url = f"{base}/api/fleet/state"
+        status, data, err = _http_get_json(url, timeout=args.http_timeout_seconds)
+        if status != 200 or not isinstance(data, Mapping):
+            return (None, f"fleet-state HTTP lookup failed ({url}): {err or f'status={status}'}")
+        return (data, None)
+    return (None, None)
+
+
+def _load_retirement_proof(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
+    if not args.retirement_proof_file:
+        return (None, None)
+    try:
+        data = _load_json_file(args.retirement_proof_file)
+    except Exception as exc:  # noqa: BLE001
+        return (None, f"failed to load --retirement-proof-file: {type(exc).__name__}: {exc}")
+    if not isinstance(data, Mapping):
+        return (None, "--retirement-proof-file root must be a JSON object")
+    return (data, None)
+
+
+def _build_file_applied_checker(
+    applied_events_file: str,
+) -> tuple[Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]], Optional[str]]:
+    try:
+        raw = _load_json_file(applied_events_file)
+    except Exception as exc:  # noqa: BLE001
+        return (None, f"failed to load --applied-events-file: {type(exc).__name__}: {exc}")
+
+    complete = False
+    events_map: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, Mapping):
+                return (None, "--applied-events-file list entries must be objects")
+            eid = str(entry.get("event_id") or "").strip()
+            if not eid:
+                return (None, "--applied-events-file entry missing event_id")
+            if eid in events_map:
+                return (None, f"--applied-events-file contains duplicate event_id {eid!r}")
+            events_map[eid] = entry
+    elif isinstance(raw, Mapping):
+        complete = raw.get("complete") is True
+        events_field = raw.get("events")
+        if isinstance(events_field, Mapping):
+            for eid_key, entry in events_field.items():
+                if not isinstance(entry, Mapping):
+                    return (None, f"--applied-events-file events[{eid_key!r}] must be an object")
+                eid = str(entry.get("event_id") or eid_key).strip()
+                if eid != str(eid_key).strip():
+                    return (
+                        None,
+                        f"--applied-events-file key {eid_key!r} mismatches event_id {eid!r}",
+                    )
+                events_map[eid] = entry
+        elif isinstance(events_field, list):
+            for entry in events_field:
+                if not isinstance(entry, Mapping):
+                    return (None, "--applied-events-file events entries must be objects")
+                eid = str(entry.get("event_id") or "").strip()
+                if not eid:
+                    return (None, "--applied-events-file events entry missing event_id")
+                if eid in events_map:
+                    return (None, f"--applied-events-file contains duplicate event_id {eid!r}")
+                events_map[eid] = entry
+        else:
+            return (None, "--applied-events-file must contain 'events' object or list")
+    else:
+        return (None, "--applied-events-file root must be a JSON object or list")
+
+    def _check(record: Mapping[str, Any]) -> Mapping[str, Any]:
+        eid = str(record["event_id"])
+        entry = events_map.get(eid)
+        if entry is not None:
+            return {
+                "status": "applied",
+                "source": "applied_events_file",
+                "proof_ref": str(entry.get("proof_ref") or f"applied_events_file:{eid}"),
+                "event": entry,
+                **({"payload_sha256": entry["payload_sha256"]} if "payload_sha256" in entry else {}),
+            }
+        if complete:
+            return {"status": "not_found"}
+        return {
+            "status": "error",
+            "reason": "event_id absent from incomplete --applied-events-file",
+        }
+
+    return (_check, None)
+
+
+def _build_http_applied_checker(
+    *,
+    telemetry_url: str,
+    telemetry_token: Optional[str],
+    tenant_id: Optional[str],
+    timeout: float,
+) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
+    base = telemetry_url.rstrip("/")
+
+    def _check(record: Mapping[str, Any]) -> Mapping[str, Any]:
+        eid = str(record["event_id"])
+        encoded_eid = urllib.parse.quote(eid, safe="")
+        url = f"{base}/api/telemetry/events/{encoded_eid}"
+        headers: Dict[str, str] = {}
+        if telemetry_token:
+            headers["Authorization"] = f"Bearer {telemetry_token}"
+        if tenant_id:
+            headers["X-Tenant-Id"] = tenant_id
+        status, data, err = _http_get_json(url, headers=headers, timeout=timeout)
+        if status == 404:
+            return {"status": "not_found"}
+        if status != 200 or not isinstance(data, Mapping):
+            return {
+                "status": "error",
+                "reason": err or f"unexpected telemetry HTTP status {status}",
+            }
+        return {
+            "status": "applied",
+            "source": "telemetry_http",
+            "proof_ref": f"telemetry:{eid}",
+            "event": data,
+        }
+
+    return _check
+
+
+def _build_applied_event_checker(
+    args: argparse.Namespace,
+) -> tuple[Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]], Optional[str]]:
+    file_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None
+    http_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None
+
+    if args.applied_events_file:
+        file_checker, err = _build_file_applied_checker(args.applied_events_file)
+        if err:
+            return (None, err)
+
+    if args.telemetry_url:
+        try:
+            tok = _resolve_bearer_token(args.telemetry_token, args.telemetry_token_file)
+        except Exception as exc:  # noqa: BLE001
+            return (None, f"failed to read telemetry token: {type(exc).__name__}: {exc}")
+        http_checker = _build_http_applied_checker(
+            telemetry_url=args.telemetry_url,
+            telemetry_token=tok,
+            tenant_id=args.telemetry_tenant_id,
+            timeout=args.http_timeout_seconds,
+        )
+
+    if file_checker is not None and http_checker is not None:
+        def _combined(record: Mapping[str, Any]) -> Mapping[str, Any]:
+            res = file_checker(record)
+            if res.get("status") == "applied":
+                return res
+            return http_checker(record)
+
+        return (_combined, None)
+    return (file_checker or http_checker, None)
+
+
+def _discover_outbox_temp_candidates(state_root: Path) -> List[tuple[Path, Path]]:
+    candidates: List[tuple[Path, Path]] = []
+    with os.scandir(state_root) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".tmp"):
+                continue
+            target_name = extract_stale_temp_target(entry.name, _RETIRED_BINDING_STORE_RE)
+            if (
+                not target_name
+                or target_name.startswith(".")
+                or target_name.startswith("paper-account-")
+                or not target_name.endswith(".lifecycle-outbox.json")
+            ):
+                continue
+            try:
+                info = os.lstat(entry.path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            candidates.append((Path(entry.path), state_root / target_name))
+    candidates.sort(key=lambda pair: pair[0].name)
+    return candidates
+
+
+def _deterministic_receipt_path(receipt_dir: Path, temp_path: Path) -> Path:
+    digest = hashlib.sha256(str(temp_path).encode("utf-8")).hexdigest()[:12]
+    safe_name = temp_path.name.replace(os.sep, "_")
+    return receipt_dir / f"{safe_name}.{digest}.receipt.json"
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Fail-closed reconciliation tool for stale paper_lifecycle_telemetry_outbox.v1 "
+            ".tmp files under /data/runtime/paper-performance (dry-run by default)."
+        )
+    )
+    parser.add_argument("--state-root", default=DEFAULT_STATE_ROOT)
+    parser.add_argument(
+        "--temp-path",
+        help="Single .tmp file path to reconcile; omit to scan --state-root non-recursively.",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="Execute merge/archive/unlink. Default is read-only dry-run.",
+    )
+    parser.add_argument(
+        "--operator-authorization",
+        default="",
+        help="Required non-empty authorization reference when --apply is set.",
+    )
+    parser.add_argument(
+        "--receipt-path",
+        help="Receipt output path for single --temp-path --apply (must be outside --state-root).",
+    )
+    parser.add_argument(
+        "--receipt-dir",
+        help="Receipt directory for directory-scan --apply (must be outside --state-root).",
+    )
+    parser.add_argument(
+        "--min-age-seconds",
+        type=float,
+        default=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    )
+    parser.add_argument(
+        "--now-epoch",
+        type=float,
+        help="Optional epoch seconds override for deterministic replay/testing.",
+    )
+    parser.add_argument("--runtime-manager-url")
+    parser.add_argument("--runtime-manager-token")
+    parser.add_argument("--runtime-manager-token-file")
+    parser.add_argument("--desired-state-file")
+    parser.add_argument("--reconciler-url")
+    parser.add_argument("--fleet-state-file")
+    parser.add_argument("--retirement-proof-file")
+    parser.add_argument("--telemetry-url")
+    parser.add_argument("--telemetry-token")
+    parser.add_argument("--telemetry-token-file")
+    parser.add_argument("--telemetry-tenant-id")
+    parser.add_argument("--applied-events-file")
+    parser.add_argument(
+        "--http-timeout-seconds",
+        type=float,
+        default=DEFAULT_HTTP_TIMEOUT_SECONDS,
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.apply:
+        if not args.operator_authorization or not args.operator_authorization.strip():
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply",
+                        "status": "error",
+                        "error": "--apply requires non-empty --operator-authorization",
+                    }
+                )
+            )
+            return 2
+        if args.temp_path and not args.receipt_path:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply",
+                        "status": "error",
+                        "error": "--apply with --temp-path requires --receipt-path outside --state-root",
+                    }
+                )
+            )
+            return 2
+        if not args.temp_path and not args.receipt_dir:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply",
+                        "status": "error",
+                        "error": "--apply without --temp-path requires --receipt-dir outside --state-root",
+                    }
+                )
+            )
+            return 2
+
+    state_root = Path(args.state_root)
+    if args.temp_path:
+        temp_path = Path(args.temp_path)
+        if not temp_path.is_absolute():
+            temp_path = state_root / temp_path
+        target_name = extract_stale_temp_target(temp_path.name, _RETIRED_BINDING_STORE_RE)
+        if target_name is None or not target_name.endswith(".lifecycle-outbox.json"):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "blocked",
+                        "results": [
+                            {
+                                "status": "blocked",
+                                "action": "blocked",
+                                "temp_path": str(temp_path),
+                                "blocking_reasons": ["invalid_temp_target_pair"],
+                            }
+                        ],
+                    }
+                )
+            )
+            return 1 if args.apply else 0
+        if temp_path.parent != state_root:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "error": "--temp-path must reside directly inside --state-root",
+                    }
+                )
+            )
+            return 2
+        candidates = [(temp_path, state_root / target_name)]
+    else:
+        try:
+            root_info = os.lstat(state_root)
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "error": f"cannot stat --state-root {state_root}: {exc}",
+                    }
+                )
+            )
+            return 2
+        if not stat.S_ISDIR(root_info.st_mode):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "error": f"--state-root is not a directory: {state_root}",
+                    }
+                )
+            )
+            return 2
+        candidates = _discover_outbox_temp_candidates(state_root)
+
+    desired_state, desired_err = _load_desired_state(args)
+    fleet_state, fleet_err = _load_fleet_state(args)
+    retirement_proof, proof_err = _load_retirement_proof(args)
+    applied_checker, checker_err = _build_applied_event_checker(args)
+
+    load_errors = [e for e in (desired_err, fleet_err, proof_err, checker_err) if e]
+    if load_errors and (args.apply or candidates):
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "blocked",
+                    "blocking_reasons": ["input_load_error"],
+                    "errors": load_errors,
+                    "results": [],
+                }
+            )
+        )
+        return 1 if args.apply else 0
+
+    if not candidates:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "noop_no_candidates",
+                    "state_root": str(state_root),
+                    "candidate_count": 0,
+                    "results": [],
+                }
+            )
+        )
+        return 0
+
+    now_ns = int(float(args.now_epoch) * 1_000_000_000) if args.now_epoch is not None else None
+    results: List[Dict[str, Any]] = []
+    any_blocked = False
+
+    for temp_path, target_path in candidates:
+        if not args.apply:
+            plan = plan_paper_outbox_temp_reconciliation(
+                temp_path,
+                target_path,
+                min_age_seconds=args.min_age_seconds,
+                now_ns=now_ns,
+                desired_state=desired_state,
+                fleet_state=fleet_state,
+                retirement_proof=retirement_proof,
+                applied_event_checker=applied_checker,
+            )
+            results.append(plan)
+            if not plan["eligible_for_apply"]:
+                any_blocked = True
+        else:
+            receipt_path = (
+                Path(args.receipt_path)
+                if args.temp_path and args.receipt_path
+                else _deterministic_receipt_path(Path(args.receipt_dir), temp_path)
+            )
+            res = apply_paper_outbox_temp_reconciliation(
+                temp_path,
+                target_path,
+                receipt_path=receipt_path,
+                operator_authorization=args.operator_authorization,
+                min_age_seconds=args.min_age_seconds,
+                now_ns=now_ns,
+                desired_state=desired_state,
+                fleet_state=fleet_state,
+                retirement_proof=retirement_proof,
+                applied_event_checker=applied_checker,
+            )
+            results.append(res)
+            if res.get("status") not in ("reconciled", "already_reconciled"):
+                any_blocked = True
+
+    overall_status = (
+        ("blocked" if any_blocked else "reconciled")
+        if args.apply
+        else ("dry_run_blocked" if any_blocked else "dry_run_eligible")
+    )
+    print(
+        json.dumps(
+            {
+                "mode": "apply" if args.apply else "dry_run",
+                "status": overall_status,
+                "state_root": str(state_root),
+                "candidate_count": len(candidates),
+                "results": results,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    if args.apply:
+        return 1 if any_blocked else 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

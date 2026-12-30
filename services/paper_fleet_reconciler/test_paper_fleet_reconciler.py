@@ -6431,6 +6431,335 @@ class TestPaperFleetReconcilerDynamicBearerAuth(unittest.TestCase):
         )
 
 
+class TestPaperOutboxTempReconciliation(unittest.TestCase):
+    """Deterministic tests for fail-closed paper outbox temp reconciliation."""
+
+    @staticmethod
+    def _make_event_record(
+        *,
+        note: str = "ev",
+        now: str = "2026-10-15T00:00:00Z",
+        prior: Optional[Dict[str, Any]] = None,
+    ) -> tuple[Dict[str, Any], str, Dict[str, Any]]:
+        from services.trade_journey.correlation_envelope import (
+            mint_trade_envelope,
+            propagate_envelope,
+        )
+
+        if prior is None:
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now=now,
+            )
+            seq = 1
+        else:
+            parent_env = prior["payload"]["correlation_envelope"]
+            env = propagate_envelope(
+                parent_env,
+                producer="paper_runtime",
+                event_id=str(uuid.uuid4()),
+                event_time=now,
+            )
+            seq = int(prior["sequence_no"]) + 1
+        payload = {
+            "event_id": env["event_id"],
+            "aggregate_type": "trade_journey",
+            "aggregate_id": env["journey_id"],
+            "sequence_no": seq,
+            "causal_parent_id": env["causation_event_id"],
+            "correlation_envelope": env,
+            "note": note,
+        }
+        checkpoint = {
+            "sequence_no": seq,
+            "event_id": env["event_id"],
+            "correlation_envelope": env,
+        }
+        return (payload, env["journey_id"], checkpoint)
+
+    def _seed_outbox(self, path: Path, items: List[tuple[Dict[str, Any], str, Dict[str, Any]]]) -> Dict[str, Any]:
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        outbox = LifecycleTelemetryOutbox(path)
+        for payload, jid, checkpoint in items:
+            outbox.admit(payload=payload, journey_id=jid, checkpoint=checkpoint)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_automatic_reconcile_still_keeps_differing_pending_temp(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        old_ns = time.time_ns() - 6_523_020 * 10**9
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-diff-auto-keep"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.deadbeef.tmp"
+
+            ev1 = self._make_event_record(note="base-event")
+            self._seed_outbox(target, [ev1])
+            ev1_rec = json.loads(target.read_text(encoding="utf-8"))["pending"][0]
+            ev2 = self._make_event_record(note="unapplied-event", prior=ev1_rec)
+            self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+
+            orig_target = target.read_bytes()
+            orig_temp = temp.read_bytes()
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=_unit_leader_store(),
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+
+            self.assertTrue(temp.exists())
+            self.assertTrue(target.exists())
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertEqual(target.read_bytes(), orig_target)
+
+    def test_merge_unapplied_event_then_drain_allows_reconciler_cleanup(self) -> None:
+        from paper_fleet_reconciler import (
+            PaperFleetReconciler,
+            _binding_state_filename,
+            apply_paper_outbox_temp_reconciliation,
+            plan_paper_outbox_temp_reconciliation,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            receipt_path = Path(rd) / "reconcile.receipt.json"
+            bid = "retired-merge-drain"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.11223344.tmp"
+
+            ev1 = self._make_event_record(note="base-event")
+            target_state = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note="temp-only-event", prior=target_state["pending"][0])
+            self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+
+            desired_state = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet_state = {"workers": []}
+
+            plan = plan_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                now_ns=now_ns,
+                desired_state=desired_state,
+                fleet_state=fleet_state,
+            )
+            self.assertTrue(plan["eligible_for_apply"])
+            self.assertEqual(plan["action"], "merge_and_unlink")
+            self.assertEqual(plan["event_summary"]["merged_count"], 1)
+            self.assertEqual(plan["event_summary"]["already_in_target_count"], 1)
+
+            result = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=receipt_path,
+                operator_authorization="op-auth-2026-12-30T06:22:37Z",
+                now_ns=now_ns,
+                desired_state=desired_state,
+                fleet_state=fleet_state,
+            )
+            self.assertEqual(result["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertTrue(receipt_path.exists())
+
+            loaded = LifecycleTelemetryOutbox(target)
+            pending_ids = [r["event_id"] for r in loaded.pending()]
+            self.assertEqual(pending_ids, [ev1[0]["event_id"], ev2[0]["event_id"]])
+
+            # Pending target must survive reconciler cleanup until events drain.
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=_unit_leader_store(),
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertTrue(target.exists())
+
+            # Once drained, reconciler cleans up the retired outbox normally.
+            loaded.acknowledge_many(pending_ids)
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(target.exists())
+
+    def test_live_paused_active_worker_and_unverified_remain_protected_even_with_proof(self) -> None:
+        from paper_fleet_reconciler import (
+            _binding_state_filename,
+            apply_paper_outbox_temp_reconciliation,
+        )
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 90_000 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            bid = "protected-binding-1"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.aabbccdd.tmp"
+            ev1 = self._make_event_record(note="base")
+            self._seed_outbox(target, [ev1])
+            self._seed_outbox(temp, [ev1])
+            os.utime(temp, ns=(old_ns, old_ns))
+            orig_bytes = temp.read_bytes()
+
+            proof = {
+                "binding_id": bid,
+                "status": "retired",
+                "source": "operator_audit",
+                "verified_at": "2026-12-30T06:22:37Z",
+            }
+            cases = [
+                ("protected_live_binding", {"bindings": [_make_binding(bid, status="active")], "excluded": []}, {"workers": []}, proof),
+                ("protected_paused_binding", {"bindings": [], "excluded": [_make_binding(bid, status="paused")]}, {"workers": []}, proof),
+                ("protected_active_worker", {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}, {"workers": [{"binding_id": bid, "status": "running"}]}, proof),
+                ("protected_non_retired_binding", {"bindings": [], "excluded": [_make_binding(bid, status="draining")]}, {"workers": []}, proof),
+                ("unverified_binding_status", {"bindings": [], "excluded": []}, {"workers": []}, None),
+            ]
+            for idx, (expected_reason, desired, fleet, rproof) in enumerate(cases):
+                res = apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=Path(rd) / f"receipt-{idx}.json",
+                    operator_authorization="op-auth-2026-12-30T06:22:37Z",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                    retirement_proof=rproof,
+                )
+                self.assertEqual(res["status"], "blocked", expected_reason)
+                self.assertIn(expected_reason, res["blocking_reasons"])
+                self.assertTrue(temp.exists())
+                self.assertEqual(temp.read_bytes(), orig_bytes)
+                self.assertFalse((Path(rd) / f"receipt-{idx}.json").exists())
+
+    def test_lock_contention_and_toctou_hooks_fail_closed_without_creating_lock(self) -> None:
+        import fcntl
+
+        from paper_fleet_reconciler import (
+            _binding_state_filename,
+            apply_paper_outbox_temp_reconciliation,
+        )
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 90_000 * 10**9
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            root = Path(d)
+            bid = "retired-lock-toctou"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.55667788.tmp"
+            ev1 = self._make_event_record(note="base")
+            target_state = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note="extra", prior=target_state["pending"][0])
+            self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            orig_target = target.read_bytes()
+            orig_temp = temp.read_bytes()
+            desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet = {"workers": []}
+
+            # 1. Directory atomic_write_guard contention fails closed and creates no .lock file.
+            dir_fd = os.open(root, os.O_RDONLY)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                res = apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=Path(rd) / "dir-lock.json",
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                os.close(dir_fd)
+            self.assertEqual(res["status"], "blocked")
+            self.assertIn("directory_lock_contended", res["blocking_reasons"])
+            self.assertFalse(target.with_name(f".{target.name}.lock").exists())
+            self.assertFalse(target.with_name(f"{target.name}.lock").exists())
+
+            # 2. Existing target .lock contention fails closed.
+            lock_path = target.with_name(f"{target.name}.lock")
+            lock_path.write_text("", encoding="utf-8")
+            lfd = os.open(lock_path, os.O_RDONLY)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                res_lock = apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=Path(rd) / "file-lock.json",
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+                os.close(lfd)
+            self.assertEqual(res_lock["status"], "blocked")
+            self.assertIn("target_lock_contended", res_lock["blocking_reasons"])
+            lock_path.unlink()
+
+            # 3. _before_lock_hook drift aborts before modifying target or temp.
+            def _mutate_target() -> None:
+                target.write_bytes(orig_target + b" ")
+
+            res_before_lock = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=Path(rd) / "before-lock.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+                _before_lock_hook=_mutate_target,
+            )
+            self.assertEqual(res_before_lock["status"], "blocked")
+            self.assertIn("stat_changed_before_apply", res_before_lock["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            target.write_bytes(orig_target)
+
+            # 4. _before_unlink_hook drift keeps temp and leaves pending_unlink receipt.
+            def _touch_temp() -> None:
+                os.utime(temp, ns=(old_ns + 1_000_000_000, old_ns + 1_000_000_000))
+
+            unlink_receipt = Path(rd) / "before-unlink.json"
+            res_before_unlink = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=unlink_receipt,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+                _before_unlink_hook=_touch_temp,
+            )
+            self.assertEqual(res_before_unlink["status"], "blocked")
+            self.assertIn("temp_changed_before_unlink", res_before_unlink["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(json.loads(unlink_receipt.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+
 if __name__ == "__main__":
     import sys
     sys.path.insert(0, str(Path(__file__).parent))

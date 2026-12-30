@@ -1,0 +1,74 @@
+{
+  "task_id": "RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "problem_register_class": "RC3",
+  "delivery_state": "source_ready_for_review",
+  "operator_authorization": {
+    "authorized_at": "2026-12-30T06:22:37Z",
+    "command": "/goal 都處理到好",
+    "scope": "Build an idempotent, fail-closed, auditable reconciliation tool for the stale 17.4 MB paper-performance lifecycle-outbox .tmp residual from #9517. Zero live hosted deletion or hosted writes inside this task."
+  },
+  "addressed_incident": {
+    "source_pr": 9517,
+    "source_merge_commit": "6c8ce73c9786",
+    "residual_id": "paper-pending-disposition",
+    "hosted_path": "/data/runtime/paper-performance",
+    "temp_bytes": 17416364,
+    "temp_age_seconds": 6523020,
+    "target_bytes": 17405853,
+    "delta_bytes": 10511,
+    "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+    "duplicate_keys": false,
+    "pending_empty": false,
+    "classification": "protected_differing_pending"
+  },
+  "manifest_sync_required": false,
+  "storage_manifest_touched": false,
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_emitters": 0,
+    "cadence": "on-demand operator CLI only; 0 scheduled runs/day",
+    "size_and_count": "0 new files under /data/runtime/paper-performance; optional one-shot operator receipt JSON written outside state root only on explicit --apply",
+    "growth_per_day": 0,
+    "cap": "single-shot bounded CLI; refuses --receipt-path/--receipt-dir inside state_root; never creates .lock inodes",
+    "cleanup": "unlinks only verified stale temp after merge or exact event-ID already-applied proof and durable receipt write; automatic PaperFleetReconciler sweeps continue protecting differing-pending temps"
+  },
+  "changes": [
+    "services/paper_fleet_reconciler/paper_fleet_reconciler.py: added OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA, parse_strict_paper_outbox_file, classify_outbox_binding_protection, plan_paper_outbox_temp_reconciliation, apply_paper_outbox_temp_reconciliation, and fail-closed helpers without altering PaperFleetReconciler automatic sweep protection. Uses O_CREAT|O_EXCL|O_NOFOLLOW staging replacement under atomic_write_guard to avoid parent-directory flock deadlock, non-blocking LOCK_EX on existing target .lock files only (never O_CREAT), pre-unlink lock and temp stat verification, and full event-loss re-verification on resume_pending_unlink.",
+    "scripts/reconcile_paper_outbox_temp.py: added standalone dry-run-by-default CLI requiring explicit --apply, non-empty --operator-authorization, and --receipt-path/--receipt-dir outside --state-root. Supports desired-state, fleet-state, retirement-proof, and telemetry event-ID proof (HTTP and offline JSON), plus non-recursive directory scan mode.",
+    "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py: added TestPaperOutboxTempReconciliation proving automatic sweeps keep differing-pending temps, merge-then-drain allows subsequent reconciler cleanup, live/paused/active-worker/unverified bindings remain strictly protected even with retirement proof, and lock contention plus TOCTOU hooks fail closed without creating .lock files.",
+    "scripts/test_reconcile_paper_outbox_temp.py: added unit and CLI integration tests covering exact #9517 scale (17416364 B temp aged 6523020 s vs 17405853 B target), unapplied merge, already-applied HTTP and file proofs, hybrid and subset cases, conflicts, malformed JSON/schema/symlink/recent/absent-target fail-closed checks, tampered pending_unlink rejection, crash recovery, idempotent rerun, and directory-scan mode.",
+    "docs/deployment/evidence/RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230/evidence.json: recorded authorization, #9517 context, runtime budget, validation evidence, and residual hosted execution note."
+  ],
+  "validation": {
+    "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (inheriting $PANTHEON_DEPENDENCY_PYTHON).",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/paper_fleet_reconciler/test_paper_fleet_reconciler_state_read.py scripts/test_reconcile_paper_outbox_temp.py --tb=short -rs",
+        "exit_code": 0,
+        "result": "141 passed, 2 skipped, 17 subtests passed in 63.79s (0:01:03); 2 skipped tests require redis package for real Redis proof."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_component_boundary && git diff --check",
+        "exit_code": 0,
+        "result": "406 entries, 4 waivers, 0 failures (storage_manifest_check.v1 passed=true); test inventory ok; test wall-clock check: ok; 46 selector/boundary tests passed in 19.992s; git diff --check clean."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/reconcile_paper_outbox_temp.py --state-root <empty-mktemp-dir>",
+        "exit_code": 0,
+        "result": "noop_no_candidates with candidate_count=0; missing --operator-authorization and missing --receipt-path with --apply both exited 2."
+      }
+    ],
+    "live_hosted_changes": "None. Zero SSH writes, zero hosted deletions, zero recurring jobs added."
+  },
+  "residual_findings": [
+    {
+      "id": "hosted-17mb-temp-execution-pending",
+      "register_class": "RC3",
+      "owner": "paper fleet and Human/Ops",
+      "finding": "Hosted /data/runtime/paper-performance stale 17,416,364 B lifecycle-outbox .tmp file (residual paper-pending-disposition from #9517) remains untouched on hosted dev until separately executed after deployment using scripts/reconcile_paper_outbox_temp.py (read-only dry-run first, then explicit --apply with --operator-authorization and receipt path outside /data/runtime/paper-performance against live runtime-manager, reconciler, and telemetry endpoints)."
+    }
+  ]
+}

@@ -70,12 +70,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import fcntl
 
 from services.execution.lean_runtime.paper_runtime import (
-    _extract_verified_bridge, paper_account_identity, paper_account_state_filename,
+    LifecycleTelemetryOutbox,
+    _extract_verified_bridge,
+    paper_account_identity,
+    paper_account_state_filename,
 )
 from services.foundation.reliable_delivery import (
     ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
@@ -116,6 +119,7 @@ _RESUME_ALLOWED_SAFE_MODES = frozenset({"normal", "normal_restored"})
 _RETIRED_BINDING_STORE_RE = re.compile(
     r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json(?:\.lifecycle-outbox\.json(?:\.member-books\.json)?)?$"
 )
+OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA = "paper_outbox_temp_reconciliation_receipt.v1"
 _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES = 1024
 _INACTIVE_TEMP_SWEEP_MAX_RETRIES = 5
 _INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS = 1024
@@ -3422,6 +3426,1283 @@ class PaperFleetReconciler:
 # ---------------------------------------------------------------------------
 
 _RECONCILER: Optional[PaperFleetReconciler] = None
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed paper lifecycle outbox temp reconciliation
+# ---------------------------------------------------------------------------
+
+
+def _strict_json_loads(raw: bytes) -> Any:
+    """Decode strict UTF-8 JSON rejecting duplicate keys, NaN/Inf, and lone surrogates."""
+
+    def _reject_duplicate_pairs(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key!r}")
+            obj[key] = value
+        return obj
+
+    def _reject_constant(value: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    payload = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_reject_duplicate_pairs,
+        parse_constant=_reject_constant,
+    )
+    if b"\\u" in raw and PaperFleetReconciler._has_lone_surrogate(payload):
+        raise ValueError("JSON contains lone surrogate code point")
+    return payload
+
+
+def _canonical_json_sha256(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _fsync_dir(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dfd = os.open(directory, flags)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _is_path_within(path: Path, parent: Path) -> bool:
+    try:
+        resolved_path = os.path.normpath(str(path.resolve(strict=False)))
+        resolved_parent = os.path.normpath(str(parent.resolve(strict=False)))
+        if os.path.commonpath([resolved_path, resolved_parent]) == resolved_parent:
+            return True
+    except (OSError, ValueError):
+        return True
+    try:
+        abs_path = os.path.normpath(os.path.abspath(str(path)))
+        abs_parent = os.path.normpath(os.path.abspath(str(parent)))
+        return os.path.commonpath([abs_path, abs_parent]) == abs_parent
+    except ValueError:
+        return True
+
+
+def parse_strict_paper_outbox_file(path: Path) -> Dict[str, Any]:
+    """Read and strictly validate a ``paper_lifecycle_telemetry_outbox.v1`` file."""
+    path = Path(path)
+    kind, lsig = PaperFleetReconciler._lstat_file_state(path)
+    if kind == "absent":
+        return {"status": "absent", "error": f"file does not exist: {path}"}
+    if kind != "regular" or lsig is None:
+        return {"status": "non_regular", "error": f"file is not a regular non-symlink file: {path}"}
+    opened = _open_regular_readonly(path)
+    if opened is None:
+        return {"status": "unreadable", "error": f"unable to open regular file read-only: {path}"}
+    fd, finfo = opened
+    try:
+        if PaperFleetReconciler._stat_identity_sig(finfo) != lsig:
+            return {"status": "stat_changed", "error": f"file changed during open: {path}"}
+        read_status, raw = _read_exact(fd, finfo.st_size)
+        if read_status != "ok":
+            return {"status": "unreadable", "error": f"short read ({read_status}) on: {path}"}
+        try:
+            extra = os.read(fd, 1)
+        except OSError as exc:
+            return {"status": "unreadable", "error": f"trailing read failed: {exc}"}
+        if extra != b"":
+            return {"status": "stat_changed", "error": f"file grew during read: {path}"}
+        if not _fd_stat_unchanged(fd, finfo):
+            return {"status": "stat_changed", "error": f"file metadata changed during read: {path}"}
+    finally:
+        os.close(fd)
+
+    if PaperFleetReconciler._lstat_file_state(path) != ("regular", lsig):
+        return {"status": "stat_changed", "error": f"file lstat changed after read: {path}"}
+
+    try:
+        payload = _strict_json_loads(raw)
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        return {"status": "invalid_json", "error": f"invalid strict JSON: {exc}"}
+
+    if not isinstance(payload, dict):
+        return {"status": "invalid_schema", "error": "outbox root must be a JSON object"}
+
+    if "admitted_batches" in payload:
+        batches = payload["admitted_batches"]
+        if not isinstance(batches, list) or any(
+            not isinstance(b, str) or not b for b in batches
+        ):
+            return {
+                "status": "invalid_schema",
+                "error": "outbox admitted_batches must be a list of non-empty strings",
+            }
+
+    try:
+        LifecycleTelemetryOutbox._validate_state(payload)
+    except (TypeError, ValueError, KeyError) as exc:
+        return {"status": "invalid_schema", "error": f"outbox schema validation failed: {exc}"}
+
+    return {
+        "status": "ok",
+        "payload": payload,
+        "stat_sig": lsig,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+def _validate_retirement_proof(
+    retirement_proof: Any,
+    state_filename: str,
+) -> tuple[bool, Optional[str], Optional[str]]:
+    if not isinstance(retirement_proof, Mapping):
+        return (False, None, "retirement_proof must be a JSON object")
+    binding_id = retirement_proof.get("binding_id")
+    if not isinstance(binding_id, str) or not binding_id.strip():
+        return (False, None, "retirement_proof missing binding_id")
+    binding_id = binding_id.strip()
+    if _binding_state_filename(binding_id) != state_filename:
+        return (False, binding_id, "retirement_proof binding_id does not match target filename")
+    if retirement_proof.get("status") != "retired":
+        return (False, binding_id, "retirement_proof status must be 'retired'")
+    source = retirement_proof.get("source")
+    verified_at = retirement_proof.get("verified_at")
+    if not isinstance(source, str) or not source.strip():
+        return (False, binding_id, "retirement_proof missing source")
+    if not isinstance(verified_at, str) or not verified_at.strip():
+        return (False, binding_id, "retirement_proof missing verified_at")
+    return (True, binding_id, None)
+
+
+def classify_outbox_binding_protection(
+    target_name: str,
+    *,
+    desired_state: Optional[Mapping[str, Any]],
+    fleet_state: Optional[Mapping[str, Any]],
+    retirement_proof: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed binding protection check for an outbox target filename."""
+    base_result: Dict[str, Any] = {
+        "eligible": False,
+        "status": "invalid_target_name",
+        "binding_id": None,
+        "state_filename": None,
+        "reason": None,
+    }
+    if (
+        not target_name
+        or target_name.startswith(".")
+        or target_name.startswith("paper-account-")
+        or not target_name.endswith(".lifecycle-outbox.json")
+        or _RETIRED_BINDING_STORE_RE.fullmatch(target_name) is None
+    ):
+        base_result["reason"] = f"target is not a recognized per-binding lifecycle outbox: {target_name!r}"
+        return base_result
+
+    state_filename = target_name[: -len(".lifecycle-outbox.json")]
+    base_result["state_filename"] = state_filename
+
+    if not isinstance(desired_state, Mapping):
+        base_result["status"] = "missing_desired_state"
+        base_result["reason"] = "desired_state snapshot is required to verify binding status"
+        return base_result
+    desired_bindings = desired_state.get("bindings")
+    excluded_bindings = desired_state.get("excluded")
+    if not isinstance(desired_bindings, list) or not isinstance(excluded_bindings, list):
+        base_result["status"] = "missing_desired_state"
+        base_result["reason"] = "desired_state must contain list 'bindings' and list 'excluded'"
+        return base_result
+
+    if not isinstance(fleet_state, Mapping):
+        base_result["status"] = "missing_fleet_state"
+        base_result["reason"] = "fleet_state snapshot is required to verify active workers"
+        return base_result
+    workers = fleet_state.get("workers")
+    if not isinstance(workers, list):
+        base_result["status"] = "missing_fleet_state"
+        base_result["reason"] = "fleet_state must contain list 'workers'"
+        return base_result
+
+    matched_live: List[str] = []
+    for item in desired_bindings:
+        if not isinstance(item, Mapping):
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = "desired_state.bindings contains a non-object entry"
+            return base_result
+        bid = str(item.get("binding_id") or "").strip()
+        if bid and _binding_state_filename(bid) == state_filename:
+            matched_live.append(bid)
+    if matched_live:
+        base_result["status"] = "protected_live_binding"
+        base_result["binding_id"] = matched_live[0]
+        base_result["reason"] = f"binding {matched_live[0]} is live/active in desired_state"
+        return base_result
+
+    matched_active_workers: List[str] = []
+    for worker in workers:
+        if not isinstance(worker, Mapping):
+            base_result["status"] = "malformed_fleet_state"
+            base_result["reason"] = "fleet_state.workers contains a non-object entry"
+            return base_result
+        bid = str(worker.get("binding_id") or "").strip()
+        if bid and _binding_state_filename(bid) == state_filename:
+            if str(worker.get("status") or "") != "stopped":
+                matched_active_workers.append(bid)
+    if matched_active_workers:
+        base_result["status"] = "protected_active_worker"
+        base_result["binding_id"] = matched_active_workers[0]
+        base_result["reason"] = f"binding {matched_active_workers[0]} has a non-stopped worker"
+        return base_result
+
+    matched_excluded: List[Mapping[str, Any]] = []
+    for item in excluded_bindings:
+        if not isinstance(item, Mapping):
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = "desired_state.excluded contains a non-object entry"
+            return base_result
+        bid = str(item.get("binding_id") or "").strip()
+        if bid and _binding_state_filename(bid) == state_filename:
+            matched_excluded.append(item)
+
+    if matched_excluded:
+        statuses = {str(item.get("status") or "").strip() for item in matched_excluded}
+        first_bid = str(matched_excluded[0].get("binding_id") or "").strip()
+        base_result["binding_id"] = first_bid
+        if "paused" in statuses:
+            base_result["status"] = "protected_paused_binding"
+            base_result["reason"] = f"binding {first_bid} is paused and strictly protected"
+            return base_result
+        if statuses != {"retired"}:
+            base_result["status"] = "protected_non_retired_binding"
+            base_result["reason"] = (
+                f"binding {first_bid} has non-retired status(es): {sorted(statuses)}"
+            )
+            return base_result
+        base_result["eligible"] = True
+        base_result["status"] = "verified_retired"
+        base_result["reason"] = f"binding {first_bid} verified retired in desired_state.excluded"
+        return base_result
+
+    if retirement_proof is not None:
+        ok, proof_bid, err = _validate_retirement_proof(retirement_proof, state_filename)
+        base_result["binding_id"] = proof_bid
+        if ok:
+            base_result["eligible"] = True
+            base_result["status"] = "verified_retired_by_proof"
+            base_result["reason"] = f"binding {proof_bid} verified retired by explicit retirement_proof"
+            return base_result
+        base_result["status"] = "unverified_binding_status"
+        base_result["reason"] = err or "invalid retirement_proof"
+        return base_result
+
+    base_result["status"] = "unverified_binding_status"
+    base_result["reason"] = (
+        "binding absent from desired_state and no valid retirement_proof supplied; "
+        "absence alone never proves retirement"
+    )
+    return base_result
+
+
+def _verify_applied_event_result(
+    temp_record: Mapping[str, Any],
+    result: Any,
+) -> tuple[str, str, Optional[str]]:
+    if not isinstance(result, Mapping):
+        return ("error", "applied_event_checker returned non-mapping result", None)
+    status = str(result.get("status") or "").strip()
+    if status == "not_found":
+        return ("not_found", "", None)
+    if status != "applied":
+        reason = str(result.get("reason") or result.get("error") or "telemetry_verification_error")
+        return ("error", reason, None)
+
+    event_obj = result.get("event") if isinstance(result.get("event"), Mapping) else result
+    expected_eid = temp_record["event_id"]
+    proof_eid = event_obj.get("event_id")
+    if proof_eid != expected_eid:
+        return (
+            "mismatch",
+            f"proof event_id {proof_eid!r} does not match expected {expected_eid!r}",
+            None,
+        )
+
+    expected_jid = temp_record["journey_id"]
+    for key in ("aggregate_id", "journey_id"):
+        if key in event_obj and event_obj[key] is not None and event_obj[key] != expected_jid:
+            return (
+                "mismatch",
+                f"proof {key} {event_obj[key]!r} does not match expected {expected_jid!r}",
+                None,
+            )
+
+    if "sequence_no" in event_obj and event_obj["sequence_no"] is not None:
+        proof_seq = event_obj["sequence_no"]
+        if isinstance(proof_seq, bool) or proof_seq != temp_record["sequence_no"]:
+            return (
+                "mismatch",
+                f"proof sequence_no {proof_seq!r} does not match expected {temp_record['sequence_no']!r}",
+                None,
+            )
+
+    if "correlation_envelope" in event_obj and event_obj["correlation_envelope"] is not None:
+        if event_obj["correlation_envelope"] != temp_record["payload"]["correlation_envelope"]:
+            return (
+                "mismatch",
+                "proof correlation_envelope does not match pending record",
+                None,
+            )
+
+    if "payload_sha256" in result and result["payload_sha256"] is not None:
+        expected_sha = _canonical_json_sha256(temp_record["payload"])
+        if result["payload_sha256"] != expected_sha:
+            return (
+                "mismatch",
+                "proof payload_sha256 does not match pending record payload",
+                None,
+            )
+
+    source = str(result.get("source") or "telemetry")
+    disposition = (
+        "already_applied_by_proof"
+        if source == "applied_events_file"
+        else "already_applied_in_telemetry"
+    )
+    proof_ref = str(result.get("proof_ref") or f"{source}:{expected_eid}")
+    return (disposition, proof_ref, source)
+
+
+def _check_contiguous_records(records: List[Dict[str, Any]]) -> Optional[str]:
+    for prev, cur in zip(records, records[1:]):
+        if cur["sequence_no"] != prev["sequence_no"] + 1:
+            return (
+                f"non-contiguous sequence_no for journey {cur['journey_id']}: "
+                f"{prev['sequence_no']} -> {cur['sequence_no']}"
+            )
+        if cur["payload"]["causal_parent_id"] != prev["event_id"]:
+            return (
+                f"broken causal_parent_id for journey {cur['journey_id']} "
+                f"at sequence_no {cur['sequence_no']}"
+            )
+    return None
+
+
+def _checkpoint_from_record(record: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "sequence_no": record["sequence_no"],
+        "event_id": record["event_id"],
+        "correlation_envelope": deepcopy(record["payload"]["correlation_envelope"]),
+    }
+
+
+def _plan_paper_outbox_temp_reconciliation_internal(
+    temp_path: Path,
+    target_path: Path,
+    *,
+    min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    now_ns: Optional[int] = None,
+    desired_state: Optional[Mapping[str, Any]] = None,
+    fleet_state: Optional[Mapping[str, Any]] = None,
+    retirement_proof: Optional[Mapping[str, Any]] = None,
+    applied_event_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
+) -> tuple[Dict[str, Any], Optional[str]]:
+    temp_path = Path(temp_path)
+    target_path = Path(target_path)
+    blocking_reasons: List[str] = []
+    details: Dict[str, Any] = {}
+
+    plan: Dict[str, Any] = {
+        "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+        "temp_path": str(temp_path),
+        "target_path": str(target_path),
+        "eligible_for_apply": False,
+        "action": "blocked",
+        "blocking_reasons": blocking_reasons,
+        "details": details,
+        "age_seconds": None,
+        "binding_protection": None,
+        "temp_before": None,
+        "target_before": None,
+        "target_after": None,
+        "event_summary": {
+            "temp_pending_count": 0,
+            "target_pending_count": 0,
+            "already_in_target_count": 0,
+            "already_applied_in_telemetry_count": 0,
+            "already_applied_by_proof_count": 0,
+            "merged_count": 0,
+            "blocked_count": 0,
+            "already_in_target_event_ids": [],
+            "already_applied_event_ids": [],
+            "merged_event_ids": [],
+            "proof_refs": {},
+        },
+    }
+
+    if min_age_seconds < 0 or min_age_seconds != min_age_seconds:
+        blocking_reasons.append("invalid_min_age_seconds")
+        details["invalid_min_age_seconds"] = f"min_age_seconds must be non-negative: {min_age_seconds!r}"
+        return (plan, None)
+
+    if temp_path.parent != target_path.parent:
+        blocking_reasons.append("temp_target_parent_mismatch")
+        return (plan, None)
+
+    extracted = extract_stale_temp_target(temp_path.name, _RETIRED_BINDING_STORE_RE)
+    if (
+        extracted is None
+        or extracted != target_path.name
+        or not target_path.name.endswith(".lifecycle-outbox.json")
+        or target_path.name.startswith(".")
+        or target_path.name.startswith("paper-account-")
+    ):
+        blocking_reasons.append("invalid_temp_target_pair")
+        details["invalid_temp_target_pair"] = (
+            f"{temp_path.name!r} is not a recognized lifecycle-outbox temp sibling of {target_path.name!r}"
+        )
+        return (plan, None)
+
+    temp_kind, temp_sig = PaperFleetReconciler._lstat_file_state(temp_path)
+    target_kind, target_sig = PaperFleetReconciler._lstat_file_state(target_path)
+    if temp_kind != "regular" or temp_sig is None:
+        blocking_reasons.append("temp_not_regular")
+        details["temp_state"] = temp_kind
+        return (plan, None)
+    if target_kind != "regular" or target_sig is None:
+        blocking_reasons.append("target_not_regular")
+        details["target_state"] = target_kind
+        return (plan, None)
+
+    effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    temp_mtime_ns = temp_sig[3]
+    age_ns = effective_now_ns - temp_mtime_ns
+    plan["age_seconds"] = age_ns / 1_000_000_000
+    min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
+    if age_ns <= min_age_ns:
+        blocking_reasons.append("temp_too_recent")
+        details["temp_too_recent"] = (
+            f"age {plan['age_seconds']:.1f}s is not strictly greater than {min_age_seconds}s"
+        )
+
+    protection = classify_outbox_binding_protection(
+        target_path.name,
+        desired_state=desired_state,
+        fleet_state=fleet_state,
+        retirement_proof=retirement_proof,
+    )
+    plan["binding_protection"] = protection
+    if not protection["eligible"]:
+        blocking_reasons.append(protection["status"])
+        if protection.get("reason"):
+            details[protection["status"]] = protection["reason"]
+
+    parsed_temp = parse_strict_paper_outbox_file(temp_path)
+    parsed_target = parse_strict_paper_outbox_file(target_path)
+    if parsed_temp["status"] != "ok":
+        blocking_reasons.append(f"temp_{parsed_temp['status']}")
+        details["temp_parse_error"] = parsed_temp.get("error")
+        return (plan, None)
+    if parsed_target["status"] != "ok":
+        blocking_reasons.append(f"target_{parsed_target['status']}")
+        details["target_parse_error"] = parsed_target.get("error")
+        return (plan, None)
+
+    if parsed_temp["stat_sig"] != temp_sig or parsed_target["stat_sig"] != target_sig:
+        blocking_reasons.append("stat_changed_during_plan")
+        return (plan, None)
+
+    plan["temp_before"] = {
+        "bytes": parsed_temp["bytes"],
+        "sha256": parsed_temp["sha256"],
+        "stat_sig": list(parsed_temp["stat_sig"]),
+    }
+    plan["target_before"] = {
+        "bytes": parsed_target["bytes"],
+        "sha256": parsed_target["sha256"],
+        "stat_sig": list(parsed_target["stat_sig"]),
+    }
+
+    temp_payload = parsed_temp["payload"]
+    target_payload = parsed_target["payload"]
+    temp_pending = sorted(temp_payload["pending"], key=lambda rec: rec["admission_no"])
+    target_pending = sorted(target_payload["pending"], key=lambda rec: rec["admission_no"])
+    target_pending_by_id: Dict[str, Dict[str, Any]] = {
+        rec["event_id"]: rec for rec in target_pending
+    }
+    event_summary = plan["event_summary"]
+    event_summary["temp_pending_count"] = len(temp_pending)
+    event_summary["target_pending_count"] = len(target_pending)
+
+    events_to_merge: List[Dict[str, Any]] = []
+    for trec in temp_pending:
+        eid = trec["event_id"]
+        jid = trec["journey_id"]
+        if eid in target_pending_by_id:
+            target_rec = target_pending_by_id[eid]
+            if (
+                target_rec["journey_id"] == jid
+                and target_rec["sequence_no"] == trec["sequence_no"]
+                and target_rec["payload"] == trec["payload"]
+            ):
+                event_summary["already_in_target_count"] += 1
+                event_summary["already_in_target_event_ids"].append(eid)
+            else:
+                event_summary["blocked_count"] += 1
+                if "event_payload_conflict" not in blocking_reasons:
+                    blocking_reasons.append("event_payload_conflict")
+                details.setdefault("event_payload_conflicts", []).append(eid)
+            continue
+
+        if applied_event_checker is not None:
+            try:
+                raw_check = applied_event_checker(trec)
+            except Exception as exc:  # noqa: BLE001
+                event_summary["blocked_count"] += 1
+                if "telemetry_verification_error" not in blocking_reasons:
+                    blocking_reasons.append("telemetry_verification_error")
+                details.setdefault("telemetry_errors", []).append(f"{eid}: {type(exc).__name__}: {exc}")
+                continue
+            outcome, info, _source = _verify_applied_event_result(trec, raw_check)
+            if outcome in ("already_applied_in_telemetry", "already_applied_by_proof"):
+                if outcome == "already_applied_in_telemetry":
+                    event_summary["already_applied_in_telemetry_count"] += 1
+                else:
+                    event_summary["already_applied_by_proof_count"] += 1
+                event_summary["already_applied_event_ids"].append(eid)
+                event_summary["proof_refs"][eid] = info
+            elif outcome == "not_found":
+                events_to_merge.append(deepcopy(trec))
+            elif outcome == "mismatch":
+                event_summary["blocked_count"] += 1
+                if "telemetry_event_identity_mismatch" not in blocking_reasons:
+                    blocking_reasons.append("telemetry_event_identity_mismatch")
+                details.setdefault("telemetry_mismatches", []).append(f"{eid}: {info}")
+            else:
+                event_summary["blocked_count"] += 1
+                if "telemetry_verification_error" not in blocking_reasons:
+                    blocking_reasons.append("telemetry_verification_error")
+                details.setdefault("telemetry_errors", []).append(f"{eid}: {info}")
+            continue
+
+        t_chain = target_payload["chains"].get(jid)
+        if t_chain is not None and trec["sequence_no"] <= t_chain["sequence_no"]:
+            event_summary["blocked_count"] += 1
+            if "requires_telemetry_event_id_proof" not in blocking_reasons:
+                blocking_reasons.append("requires_telemetry_event_id_proof")
+            details.setdefault("events_requiring_proof", []).append(eid)
+            continue
+        events_to_merge.append(deepcopy(trec))
+
+    merged_text: Optional[str] = None
+    if events_to_merge:
+        target_pending_by_jid: Dict[str, List[Dict[str, Any]]] = {}
+        for rec in target_pending:
+            target_pending_by_jid.setdefault(rec["journey_id"], []).append(rec)
+        merge_by_jid: Dict[str, List[Dict[str, Any]]] = {}
+        for rec in events_to_merge:
+            merge_by_jid.setdefault(rec["journey_id"], []).append(rec)
+
+        merged_state: Dict[str, Any] = deepcopy(target_payload)
+        spliced_prefixes: Dict[str, List[Dict[str, Any]]] = {}
+        appended_records: List[Dict[str, Any]] = []
+        target_max_adm = max((r["admission_no"] for r in target_pending), default=0)
+
+        for jid, j_records in merge_by_jid.items():
+            j_records.sort(key=lambda r: (r["sequence_no"], r["admission_no"]))
+            t_chain = target_payload["chains"].get(jid)
+            if t_chain is None:
+                err = _check_contiguous_records(j_records)
+                if err is not None:
+                    blocking_reasons.append("unmergeable_historical_event")
+                    details.setdefault("merge_errors", []).append(err)
+                    continue
+                appended_records.extend(j_records)
+                merged_state["chains"][jid] = _checkpoint_from_record(j_records[-1])
+                continue
+
+            prefix_records = [r for r in j_records if r["sequence_no"] <= t_chain["sequence_no"]]
+            suffix_records = [r for r in j_records if r["sequence_no"] > t_chain["sequence_no"]]
+
+            if prefix_records:
+                fork_hit = any(
+                    r["sequence_no"] == t_chain["sequence_no"] and r["event_id"] != t_chain["event_id"]
+                    for r in prefix_records
+                )
+                if fork_hit:
+                    blocking_reasons.append("chain_divergence_conflict")
+                    details.setdefault("merge_errors", []).append(
+                        f"journey {jid} diverged at sequence_no {t_chain['sequence_no']}"
+                    )
+                    continue
+                err = _check_contiguous_records(prefix_records)
+                if err is not None:
+                    blocking_reasons.append("unmergeable_historical_event")
+                    details.setdefault("merge_errors", []).append(err)
+                    continue
+                t_j_pending = target_pending_by_jid.get(jid) or []
+                if t_j_pending:
+                    earliest = t_j_pending[0]
+                    if (
+                        prefix_records[-1]["sequence_no"] + 1 != earliest["sequence_no"]
+                        or earliest["payload"]["causal_parent_id"] != prefix_records[-1]["event_id"]
+                    ):
+                        blocking_reasons.append("unmergeable_historical_event")
+                        details.setdefault("merge_errors", []).append(
+                            f"historical prefix for journey {jid} does not attach cleanly to target pending sequence {earliest['sequence_no']}"
+                        )
+                        continue
+                else:
+                    last_p = prefix_records[-1]
+                    if (
+                        last_p["sequence_no"] != t_chain["sequence_no"]
+                        or last_p["event_id"] != t_chain["event_id"]
+                        or last_p["payload"]["correlation_envelope"] != t_chain["correlation_envelope"]
+                    ):
+                        blocking_reasons.append("unmergeable_historical_event")
+                        details.setdefault("merge_errors", []).append(
+                            f"historical prefix for journey {jid} does not match target chain checkpoint"
+                        )
+                        continue
+                spliced_prefixes[jid] = prefix_records
+
+            if suffix_records:
+                err = _check_contiguous_records(suffix_records)
+                if err is not None:
+                    blocking_reasons.append("unmergeable_historical_event")
+                    details.setdefault("merge_errors", []).append(err)
+                    continue
+                first_s = suffix_records[0]
+                if (
+                    first_s["sequence_no"] != t_chain["sequence_no"] + 1
+                    or first_s["payload"]["causal_parent_id"] != t_chain["event_id"]
+                ):
+                    blocking_reasons.append("unmergeable_historical_event")
+                    details.setdefault("merge_errors", []).append(
+                        f"suffix for journey {jid} does not chain cleanly from target sequence {t_chain['sequence_no']}"
+                    )
+                    continue
+                appended_records.extend(suffix_records)
+                merged_state["chains"][jid] = _checkpoint_from_record(suffix_records[-1])
+
+        if not blocking_reasons:
+            new_pending: List[Dict[str, Any]] = []
+            inserted_jids: Set[str] = set()
+            for rec in merged_state["pending"]:
+                jid = rec["journey_id"]
+                if jid in spliced_prefixes and jid not in inserted_jids:
+                    new_pending.extend(spliced_prefixes[jid])
+                    inserted_jids.add(jid)
+                new_pending.append(rec)
+            for jid, p_records in spliced_prefixes.items():
+                if jid not in inserted_jids:
+                    new_pending.extend(p_records)
+                    inserted_jids.add(jid)
+            appended_records.sort(key=lambda r: (r["admission_no"], r["journey_id"], r["sequence_no"]))
+            new_pending.extend(appended_records)
+
+            if spliced_prefixes:
+                # Re-number cleanly while preserving exact causal/admission order.
+                for idx, rec in enumerate(new_pending, start=1):
+                    rec["admission_no"] = idx
+            else:
+                next_adm = max(int(target_payload["next_admission_no"]), target_max_adm + 1)
+                for rec in appended_records:
+                    if rec["admission_no"] < next_adm:
+                        rec["admission_no"] = next_adm
+                    next_adm = rec["admission_no"] + 1
+                new_pending.sort(key=lambda r: r["admission_no"])
+
+            merged_state["pending"] = new_pending
+            max_assigned_adm = max((r["admission_no"] for r in new_pending), default=0)
+            merged_state["next_admission_no"] = max(
+                int(target_payload["next_admission_no"]),
+                int(temp_payload["next_admission_no"]),
+                max_assigned_adm + 1,
+            )
+
+            temp_batches = temp_payload.get("admitted_batches")
+            if (
+                isinstance(temp_batches, list)
+                and int(temp_payload["next_admission_no"]) > int(target_payload["next_admission_no"])
+            ):
+                merged_batches = list(merged_state.get("admitted_batches") or [])
+                seen_batches = set(merged_batches)
+                for batch_id in temp_batches:
+                    if batch_id not in seen_batches:
+                        merged_batches.append(batch_id)
+                        seen_batches.add(batch_id)
+                if merged_batches:
+                    merged_state["admitted_batches"] = merged_batches
+
+            try:
+                LifecycleTelemetryOutbox._validate_state(merged_state)
+            except (TypeError, ValueError, KeyError) as exc:
+                blocking_reasons.append("merged_state_validation_failed")
+                details["merged_state_validation_failed"] = str(exc)
+            else:
+                merged_text = json.dumps(merged_state, sort_keys=True, allow_nan=False)
+                merged_bytes = merged_text.encode("utf-8")
+                event_summary["merged_count"] = len(events_to_merge)
+                event_summary["merged_event_ids"] = [r["event_id"] for r in events_to_merge]
+                plan["target_after"] = {
+                    "bytes": len(merged_bytes),
+                    "sha256": hashlib.sha256(merged_bytes).hexdigest(),
+                    "pending_count": len(merged_state["pending"]),
+                }
+
+    if (
+        PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", temp_sig)
+        or PaperFleetReconciler._lstat_file_state(target_path) != ("regular", target_sig)
+    ):
+        if "stat_changed_during_plan" not in blocking_reasons:
+            blocking_reasons.append("stat_changed_during_plan")
+
+    if blocking_reasons:
+        plan["action"] = "blocked"
+        plan["eligible_for_apply"] = False
+        return (plan, None)
+
+    plan["eligible_for_apply"] = True
+    if merged_text is not None:
+        plan["action"] = "merge_and_unlink"
+    elif parsed_temp["sha256"] == parsed_target["sha256"]:
+        plan["action"] = "unlink_only_identical"
+        plan["target_after"] = {
+            "bytes": parsed_target["bytes"],
+            "sha256": parsed_target["sha256"],
+            "pending_count": len(target_pending),
+        }
+    else:
+        plan["action"] = "unlink_only_all_accounted"
+        plan["target_after"] = {
+            "bytes": parsed_target["bytes"],
+            "sha256": parsed_target["sha256"],
+            "pending_count": len(target_pending),
+        }
+    return (plan, merged_text)
+
+
+def plan_paper_outbox_temp_reconciliation(
+    temp_path: Path,
+    target_path: Path,
+    *,
+    min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    now_ns: Optional[int] = None,
+    desired_state: Optional[Mapping[str, Any]] = None,
+    fleet_state: Optional[Mapping[str, Any]] = None,
+    retirement_proof: Optional[Mapping[str, Any]] = None,
+    applied_event_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Read-only dry-run planner for reconciling a stale paper outbox ``.tmp`` file."""
+    plan, _merged_text = _plan_paper_outbox_temp_reconciliation_internal(
+        temp_path,
+        target_path,
+        min_age_seconds=min_age_seconds,
+        now_ns=now_ns,
+        desired_state=desired_state,
+        fleet_state=fleet_state,
+        retirement_proof=retirement_proof,
+        applied_event_checker=applied_event_checker,
+    )
+    return plan
+
+
+def _read_existing_receipt(receipt_path: Path) -> tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+    kind, _sig = PaperFleetReconciler._lstat_file_state(receipt_path)
+    if kind == "absent":
+        return ("absent", None, None)
+    if kind != "regular":
+        return ("non_regular", None, f"receipt path is not a regular non-symlink file: {receipt_path}")
+    opened = _open_regular_readonly(receipt_path)
+    if opened is None:
+        return ("unreadable", None, f"unable to read receipt file: {receipt_path}")
+    fd, finfo = opened
+    try:
+        st, raw = _read_exact(fd, finfo.st_size)
+        if st != "ok":
+            return ("unreadable", None, f"short read on receipt file: {receipt_path}")
+    finally:
+        os.close(fd)
+    try:
+        payload = _strict_json_loads(raw)
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        return ("invalid", None, f"invalid receipt JSON: {exc}")
+    if not isinstance(payload, dict):
+        return ("invalid", None, "receipt JSON root must be an object")
+    return ("ok", payload, None)
+
+
+def _acquire_existing_target_locks(
+    target_path: Path,
+) -> tuple[bool, List[tuple[Path, int, tuple[int, int, int, int, int, int]]], Optional[str]]:
+    """Acquire non-blocking LOCK_EX on any existing regular target lock files without O_CREAT."""
+    held: List[tuple[Path, int, tuple[int, int, int, int, int, int]]] = []
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    for lp in (
+        target_path.with_name(f".{target_path.name}.lock"),
+        target_path.with_name(f"{target_path.name}.lock"),
+    ):
+        kind, sig = PaperFleetReconciler._lstat_file_state(lp)
+        if kind == "absent":
+            continue
+        if kind != "regular" or sig is None:
+            _release_target_locks(held)
+            return (False, [], "target_lock_unverifiable")
+        fd = -1
+        try:
+            fd = os.open(lp, open_flags)
+            finfo = os.fstat(fd)
+            if not stat.S_ISREG(finfo.st_mode) or PaperFleetReconciler._stat_identity_sig(finfo) != sig:
+                os.close(fd)
+                _release_target_locks(held)
+                return (False, [], "target_lock_changed")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if fd >= 0:
+                os.close(fd)
+            _release_target_locks(held)
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return (False, [], "target_lock_contended")
+            return (False, [], "target_lock_unverifiable")
+        if PaperFleetReconciler._lstat_file_state(lp) != ("regular", sig):
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            _release_target_locks(held)
+            return (False, [], "target_lock_changed")
+        held.append((lp, fd, sig))
+    return (True, held, None)
+
+
+def _release_target_locks(
+    held: List[tuple[Path, int, tuple[int, int, int, int, int, int]]],
+) -> None:
+    for _lp, fd, _sig in reversed(held):
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _write_receipt_durable(receipt_path: Path, receipt: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    serialized = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    expected_sha = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    try:
+        atomic_write_text(receipt_path, serialized)
+    except OSError as exc:
+        return (False, f"receipt write failed: {exc}")
+    opened = _open_regular_readonly(receipt_path)
+    if opened is None:
+        return (False, "receipt verification open failed")
+    fd, finfo = opened
+    try:
+        st, raw = _read_exact(fd, finfo.st_size)
+    finally:
+        os.close(fd)
+    if st != "ok" or hashlib.sha256(raw).hexdigest() != expected_sha:
+        return (False, "receipt durability read-back verification failed")
+    return (True, None)
+
+
+def apply_paper_outbox_temp_reconciliation(
+    temp_path: Path,
+    target_path: Path,
+    *,
+    receipt_path: Path,
+    operator_authorization: str,
+    min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    now_ns: Optional[int] = None,
+    desired_state: Optional[Mapping[str, Any]] = None,
+    fleet_state: Optional[Mapping[str, Any]] = None,
+    retirement_proof: Optional[Mapping[str, Any]] = None,
+    applied_event_checker: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
+    _before_lock_hook: Optional[Callable[[], None]] = None,
+    _before_unlink_hook: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed, idempotent, auditable reconciliation of one stale outbox temp."""
+    temp_path = Path(temp_path)
+    target_path = Path(target_path)
+    receipt_path = Path(receipt_path)
+
+    def _blocked(reason: str, message: str = "", **extra: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "status": "blocked",
+            "action": "blocked",
+            "temp_path": str(temp_path),
+            "target_path": str(target_path),
+            "receipt_path": str(receipt_path),
+            "blocking_reasons": [reason],
+            "details": {reason: message} if message else {},
+        }
+        out.update(extra)
+        return out
+
+    if not isinstance(operator_authorization, str) or not operator_authorization.strip():
+        return _blocked(
+            "missing_operator_authorization",
+            "explicit non-empty operator_authorization is required for --apply",
+        )
+    auth_text = operator_authorization.strip()
+
+    if _is_path_within(receipt_path, target_path.parent):
+        return _blocked(
+            "receipt_path_inside_state_root",
+            f"receipt_path {receipt_path} must be outside state root {target_path.parent}",
+        )
+
+    receipt_state, existing_receipt, receipt_err = _read_existing_receipt(receipt_path)
+    if receipt_state in ("non_regular", "unreadable", "invalid"):
+        return _blocked("receipt_path_conflict", receipt_err or "existing receipt is invalid")
+
+    temp_kind, temp_lstat_sig = PaperFleetReconciler._lstat_file_state(temp_path)
+    if temp_kind == "absent":
+        if (
+            receipt_state == "ok"
+            and existing_receipt is not None
+            and existing_receipt.get("schema_version") == OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA
+            and existing_receipt.get("temp_path") == str(temp_path)
+            and existing_receipt.get("target_path") == str(target_path)
+            and existing_receipt.get("unlink_status") in ("unlinked", "pending_unlink")
+        ):
+            parsed_target = parse_strict_paper_outbox_file(target_path)
+            expected_after_sha = (
+                existing_receipt.get("target_after", {}).get("sha256")
+                if isinstance(existing_receipt.get("target_after"), Mapping)
+                else None
+            )
+            if parsed_target["status"] != "ok" or not expected_after_sha or parsed_target["sha256"] != expected_after_sha:
+                return _blocked(
+                    "idempotent_target_mismatch",
+                    "existing receipt target_after sha256 does not match current target file",
+                )
+            if existing_receipt.get("unlink_status") == "pending_unlink":
+                updated = deepcopy(existing_receipt)
+                updated["unlink_status"] = "unlinked"
+                updated["unlinked_at"] = _iso_now()
+                ok_w, w_err = _write_receipt_durable(receipt_path, updated)
+                if not ok_w:
+                    return _blocked("receipt_write_failed", w_err or "failed to finalize receipt")
+                existing_receipt = updated
+            return {
+                "status": "already_reconciled",
+                "action": existing_receipt.get("action"),
+                "temp_path": str(temp_path),
+                "target_path": str(target_path),
+                "receipt_path": str(receipt_path),
+                "unlink_status": "unlinked",
+                "event_summary": existing_receipt.get("event_summary"),
+                "temp_before": existing_receipt.get("temp_before"),
+                "target_before": existing_receipt.get("target_before"),
+                "target_after": existing_receipt.get("target_after"),
+                "binding_protection": existing_receipt.get("binding_protection"),
+            }
+        return _blocked(
+            "temp_absent_without_receipt",
+            "temp file is absent and no matching reconciliation receipt exists",
+        )
+
+    # Crash-recovery resume when a matching pending_unlink receipt exists and temp is still present.
+    resume_pending_unlink = False
+    if receipt_state == "ok" and existing_receipt is not None:
+        temp_parsed_for_resume = parse_strict_paper_outbox_file(temp_path) if temp_kind == "regular" else None
+        existing_temp_sha = (
+            existing_receipt.get("temp_before", {}).get("sha256")
+            if isinstance(existing_receipt.get("temp_before"), Mapping)
+            else None
+        )
+        if (
+            existing_receipt.get("schema_version") == OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA
+            and existing_receipt.get("temp_path") == str(temp_path)
+            and existing_receipt.get("target_path") == str(target_path)
+            and existing_receipt.get("unlink_status") == "pending_unlink"
+            and temp_parsed_for_resume is not None
+            and temp_parsed_for_resume["status"] == "ok"
+            and existing_temp_sha
+            and temp_parsed_for_resume["sha256"] == existing_temp_sha
+        ):
+            resume_pending_unlink = True
+        else:
+            return _blocked(
+                "receipt_path_conflict",
+                f"receipt already exists at {receipt_path} and is not a resumable pending_unlink receipt for this exact temp",
+            )
+
+    if resume_pending_unlink and existing_receipt is not None:
+        target_parsed_resume = parse_strict_paper_outbox_file(target_path)
+        expected_after_sha = (
+            existing_receipt.get("target_after", {}).get("sha256")
+            if isinstance(existing_receipt.get("target_after"), Mapping)
+            else None
+        )
+        if (
+            target_parsed_resume["status"] == "ok"
+            and expected_after_sha
+            and target_parsed_resume["sha256"] == expected_after_sha
+        ):
+            # Re-verify binding protection, age gate, and zero remaining unmerged
+            # events before completing unlink so a stale/tampered pending_unlink
+            # receipt can never bypass event-loss verification.
+            resume_plan, _resume_merged = _plan_paper_outbox_temp_reconciliation_internal(
+                temp_path,
+                target_path,
+                min_age_seconds=min_age_seconds,
+                now_ns=now_ns,
+                desired_state=desired_state,
+                fleet_state=fleet_state,
+                retirement_proof=retirement_proof,
+                applied_event_checker=applied_event_checker,
+            )
+            if not resume_plan["eligible_for_apply"]:
+                return {
+                    **resume_plan,
+                    "status": "blocked",
+                    "receipt_path": str(receipt_path),
+                }
+            if resume_plan["event_summary"]["merged_count"] != 0:
+                return _blocked(
+                    "resume_event_verification_failed",
+                    "temp still contains unmerged pending events not present in target_after",
+                )
+            pre_temp_sig = tuple(resume_plan["temp_before"]["stat_sig"])
+            pre_target_sig = tuple(resume_plan["target_before"]["stat_sig"])
+            if _before_lock_hook is not None:
+                _before_lock_hook()
+            with atomic_write_guard(target_path, blocking=False) as acquired:
+                if not acquired:
+                    return _blocked("directory_lock_contended", "unable to acquire atomic_write_guard")
+                ok_locks, held_locks, lock_err = _acquire_existing_target_locks(target_path)
+                if not ok_locks:
+                    return _blocked(lock_err or "target_lock_contended")
+                try:
+                    if (
+                        PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig)
+                        or PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig)
+                    ):
+                        return _blocked("stat_changed_before_apply", "temp or target changed before resume unlink")
+                    if _before_unlink_hook is not None:
+                        _before_unlink_hook()
+                    if any(
+                        PaperFleetReconciler._lstat_file_state(lp) != ("regular", lsig)
+                        for lp, _fd, lsig in held_locks
+                    ):
+                        return _blocked("target_lock_changed", "target lock file changed before resume unlink")
+                    if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig):
+                        return _blocked("temp_changed_before_unlink", "temp changed before unlink")
+                    os.unlink(temp_path)
+                    _fsync_dir(target_path.parent)
+                except OSError as exc:
+                    return _blocked("unlink_failed", str(exc))
+                finally:
+                    _release_target_locks(held_locks)
+            updated = deepcopy(existing_receipt)
+            updated["unlink_status"] = "unlinked"
+            updated["unlinked_at"] = _iso_now()
+            updated["resumed_from_pending_unlink"] = True
+            ok_w, w_err = _write_receipt_durable(receipt_path, updated)
+            if not ok_w:
+                return _blocked("receipt_write_failed", w_err or "failed to finalize resumed receipt")
+            return {
+                "status": "reconciled",
+                "action": updated.get("action"),
+                "temp_path": str(temp_path),
+                "target_path": str(target_path),
+                "receipt_path": str(receipt_path),
+                "unlink_status": "unlinked",
+                "resumed_from_pending_unlink": True,
+                "event_summary": updated.get("event_summary"),
+                "temp_before": updated.get("temp_before"),
+                "target_before": updated.get("target_before"),
+                "target_after": updated.get("target_after"),
+                "binding_protection": updated.get("binding_protection"),
+            }
+
+    plan, merged_text = _plan_paper_outbox_temp_reconciliation_internal(
+        temp_path,
+        target_path,
+        min_age_seconds=min_age_seconds,
+        now_ns=now_ns,
+        desired_state=desired_state,
+        fleet_state=fleet_state,
+        retirement_proof=retirement_proof,
+        applied_event_checker=applied_event_checker,
+    )
+    if not plan["eligible_for_apply"]:
+        return {
+            **plan,
+            "status": "blocked",
+            "receipt_path": str(receipt_path),
+        }
+
+    pre_temp_sig = tuple(plan["temp_before"]["stat_sig"])
+    pre_target_sig = tuple(plan["target_before"]["stat_sig"])
+
+    if _before_lock_hook is not None:
+        _before_lock_hook()
+
+    with atomic_write_guard(target_path, blocking=False) as acquired:
+        if not acquired:
+            return {
+                **plan,
+                "status": "blocked",
+                "action": "blocked",
+                "receipt_path": str(receipt_path),
+                "blocking_reasons": ["directory_lock_contended"],
+                "details": {"directory_lock_contended": "atomic_write_guard is currently held"},
+            }
+        ok_locks, held_locks, lock_err = _acquire_existing_target_locks(target_path)
+        if not ok_locks:
+            return {
+                **plan,
+                "status": "blocked",
+                "action": "blocked",
+                "receipt_path": str(receipt_path),
+                "blocking_reasons": [lock_err or "target_lock_contended"],
+            }
+        try:
+            if (
+                PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig)
+                or PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig)
+            ):
+                return {
+                    **plan,
+                    "status": "blocked",
+                    "action": "blocked",
+                    "receipt_path": str(receipt_path),
+                    "blocking_reasons": ["stat_changed_before_apply"],
+                    "details": {"stat_changed_before_apply": "temp or target changed before apply lock acquired"},
+                }
+
+            if plan["action"] == "merge_and_unlink":
+                if merged_text is None:
+                    return _blocked("internal_missing_merged_text", "merge_and_unlink missing merged payload")
+                # Never call atomic_write_text() here because atomic_write_guard already holds
+                # the parent directory flock and a second blocking flock would deadlock.
+                staging_path = target_path.parent / f".{target_path.name}.reconcile-{uuid.uuid4().hex}.tmp"
+                staging_fd = -1
+                try:
+                    staging_flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    staging_fd = os.open(staging_path, staging_flags, 0o600)
+                    merged_bytes = merged_text.encode("utf-8")
+                    view = memoryview(merged_bytes)
+                    written = 0
+                    while written < len(merged_bytes):
+                        n = os.write(staging_fd, view[written:])
+                        if n <= 0:
+                            raise OSError("short write to staging file")
+                        written += n
+                    os.fsync(staging_fd)
+                    os.close(staging_fd)
+                    staging_fd = -1
+                    os.replace(staging_path, target_path)
+                    _fsync_dir(target_path.parent)
+                except OSError as exc:
+                    return _blocked("target_merge_write_failed", str(exc))
+                finally:
+                    if staging_fd >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(staging_fd)
+                    with contextlib.suppress(OSError):
+                        os.unlink(staging_path)
+
+                post_target = parse_strict_paper_outbox_file(target_path)
+                if (
+                    post_target["status"] != "ok"
+                    or post_target["sha256"] != plan["target_after"]["sha256"]
+                ):
+                    return _blocked(
+                        "post_merge_verification_failed",
+                        "merged target failed strict post-write verification",
+                    )
+
+            receipt: Dict[str, Any] = {
+                "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                "operator_authorization": auth_text,
+                "reconciled_at": _iso_now(),
+                "action": plan["action"],
+                "temp_path": str(temp_path),
+                "target_path": str(target_path),
+                "age_seconds": plan["age_seconds"],
+                "binding_protection": plan["binding_protection"],
+                "temp_before": plan["temp_before"],
+                "target_before": plan["target_before"],
+                "target_after": plan["target_after"],
+                "event_summary": plan["event_summary"],
+                "unlink_status": "pending_unlink",
+                "unlinked_at": None,
+            }
+            ok_w, w_err = _write_receipt_durable(receipt_path, receipt)
+            if not ok_w:
+                return _blocked("receipt_write_failed", w_err or "failed to persist receipt before unlink")
+
+            if _before_unlink_hook is not None:
+                _before_unlink_hook()
+
+            if any(
+                PaperFleetReconciler._lstat_file_state(lp) != ("regular", lsig)
+                for lp, _fd, lsig in held_locks
+            ):
+                return _blocked(
+                    "target_lock_changed",
+                    "target lock file changed after receipt write and before unlink; receipt left as pending_unlink",
+                    receipt_path=str(receipt_path),
+                    unlink_status="pending_unlink",
+                )
+
+            if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig):
+                return _blocked(
+                    "temp_changed_before_unlink",
+                    "temp changed after receipt write and before unlink; receipt left as pending_unlink",
+                    receipt_path=str(receipt_path),
+                    unlink_status="pending_unlink",
+                )
+
+            try:
+                os.unlink(temp_path)
+                _fsync_dir(target_path.parent)
+            except OSError as exc:
+                return _blocked(
+                    "unlink_failed",
+                    f"unlink failed after receipt write: {exc}",
+                    receipt_path=str(receipt_path),
+                    unlink_status="pending_unlink",
+                )
+        finally:
+            _release_target_locks(held_locks)
+
+    receipt["unlink_status"] = "unlinked"
+    receipt["unlinked_at"] = _iso_now()
+    ok_final, final_err = _write_receipt_durable(receipt_path, receipt)
+    if not ok_final:
+        return _blocked(
+            "receipt_finalize_failed",
+            f"temp was unlinked but updating receipt to unlinked failed: {final_err}",
+            receipt_path=str(receipt_path),
+            unlink_status="unlinked_receipt_pending",
+        )
+
+    return {
+        "status": "reconciled",
+        "action": plan["action"],
+        "temp_path": str(temp_path),
+        "target_path": str(target_path),
+        "receipt_path": str(receipt_path),
+        "unlink_status": "unlinked",
+        "age_seconds": plan["age_seconds"],
+        "binding_protection": plan["binding_protection"],
+        "temp_before": plan["temp_before"],
+        "target_before": plan["target_before"],
+        "target_after": plan["target_after"],
+        "event_summary": plan["event_summary"],
+    }
 
 
 def _build_production_leader_store() -> Any:
