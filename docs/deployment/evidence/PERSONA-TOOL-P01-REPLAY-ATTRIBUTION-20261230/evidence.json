@@ -1,0 +1,154 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "PERSONA-TOOL-P01-REPLAY-ATTRIBUTION-20261230",
+  "title": "Replay verification attributes to exactly one original receipt",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "base_branch": "dev",
+  "resolves": "RES-P03-003 (docs/deployment/evidence/PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221/evidence.json), new writes only",
+  "manifest_sync_required": false,
+  "manifest_note": "No new or changed job, emitter or persistent writer. Same persona.personas metadata record, same CAS writer, same receipt, replay and work summary caps.",
+  "changes": {
+    "services/persona/tool_usage_measurements.py": [
+      "record_replay_receipt matches tenant, persona, work_ref, original_attempt_id and any supplied original_source_event_id, and backfills only that receipt",
+      "rejects without writing: 404 original_attempt_not_found, 409 original_attempt_ambiguous, 409 replay_provenance_mismatch (simulated and real)",
+      "an exact retry is deduplicated; a reused replay_receipt_id with different supplied content is 409 replay_receipt_conflict",
+      "work summaries link a replay only to a work holding a matching receipt of the same provenance",
+      "simulation classification reuses tool_experience._is_simulated_receipt and its producer tokens, matching the P03 consumer",
+      "review round 2: is_simulation is persisted on receipts and replays when normalization would otherwise turn simulated evidence into real; already-classified records and their digests are unchanged",
+      "review round 2: replay id reuse compares the simulation class in both directions",
+      "review round 2: an omitted original_source_event_id resolves only to a unique current match; the resolved id is stored with original_source_event_id_omitted=true, and a retry must repeat the omission",
+      "review round 2: work summaries require an exact source event; the loose source-less match is removed",
+      "review round 3: readback and dedup responses recompute work summaries from retained receipts and replays; only the stored work keys (capped set) are reused. Read-only, no migration",
+      "review round 3: replay_receipt_id, original_attempt_id, original_source_event_id and work_ref that are non-string or over length are 422 invalid_replay_identity before matching or dedup; a blank source is rejected, absent or null still means omitted",
+      "review round 4: tenant_id, persona_id, source_event_id, attempt_id, work_ref, producer and producer_revision on receipts, and tenant_id and persona_id on replays, are refused (422) when non-string, over length or carrying control characters, before matching or dedup",
+      "review round 4: the replay writer records bound_source_event_id on the receipt it backfills; a summary with no linked replay ignores a replay verdict that is neither bound nor the receipt's own ingested evidence (digest mismatch), showing pending or unavailable",
+      "review round 5: a work summary links only replays of the same simulation class as the receipt that decides the work; the other class cannot set its status, replay_count or replay ref",
+      "review round 5: replay verifier, status, replayed_at, digests, replay_receipt_ref, source_kind, simulation flags, tolerance and artifact_refs, and receipt simulation flags, source_kind and cost source, are 422 when wrong-typed, over length or carrying control characters; identity fields now also refuse tab and line breaks and trim ASCII spaces only; a blank replay_receipt_ref is rejected",
+      "review round 5: a historical replay backfill is also recognised by original_attempt_id when its stored replay_receipt_ref is empty; read-only, no migration",
+      "review round 6: identity and class-marker values with leading or trailing non-ASCII whitespace (including whitespace-only) are 422 without a write; work_ref readback trims ASCII spaces only, matching the writer; a blank replayed_at is 422, absent or null still means server-stamped",
+      "review round 7: a new replay stores original_receipt_digest; while that replay is retained, a new receipt with the same identity but different content is 409 receipt_conflict and the whole batch writes nothing; the exact original receipt is still accepted",
+      "review round 8: cost.cost_source simulation markers are classified like cost.source before billing normalization clears the source, so is_simulation is persisted; unknown-cost rules and tool_experience are unchanged"
+    ],
+    "services/persona/test_tool_usage_measurements.py": [
+      "added: same attempt across works and across two events in one work, reload readback, unchanged attempts and cost, exact retry, id reuse, rejection with byte-identical store",
+      "three-producer E2E now retargets original_source_event_id to the Broker receipt along with work_ref and attempt",
+      "added: consolidate_tool_measurements_for_experience counts a pending-receipt replay for its own work only; conflicting work_ref or attempt confers none",
+      "review round 2: 13 cases for simulation class across reload, id reuse in both directions, omitted source with a later e2 and with 200-cap eviction of e1 (receipts, tool filter, work and experience), and a stored source-less replay",
+      "review round 3: 4 historical-summary cases (later other-work event, e1 eviction; explicit and omitted source) and 9 identity rejection cases with byte-identical store",
+      "review round 4: 15 cases for identity aliasing at the limits, attempt-wide historical backfill (both receipt orders, same work, sim-harness, verified and diverged; reload, tool filter, dedup, experience, unchanged store) and verdicts that survive without a retained replay",
+      "review round 5: cases for mixed real and simulated replay in both orders, wrong-typed, control-character and over-length values with a byte-identical store, exact retry at the limits, and empty-ref historical backfill",
+      "review round 6: U+3000 and U+00A0 receipt and replay identity rejection with byte-identical store and no cross-work readback; blank, omitted and explicit replayed_at retries across time",
+      "review round 7: explicit and omitted source, conflicting receipt before and after 200-cap eviction, mixed batch writes nothing, replay retry deduplicated, exact original re-ingest and reload",
+      "review round 8: 6 cases (cost_source simulation, mock, fixture; zero and positive amount; explicit and omitted replay source): reload, exact retry, real resend conflict, rejected replay with byte-identical store, work and experience verified counts"
+    ],
+    "services/persona/test_tool_lifecycle_governance.py": [
+      "writes that relied on the old matching now assert rejection and no write, then seed the historical contaminated record explicitly with _inject_legacy_replay",
+      "P03 consumer assertions on that data are kept; round19 subcase C runs for both a current write and a historical backfilled record",
+      "lifecycle implementation unchanged; no test skipped"
+    ]
+  },
+  "verification": [
+    {
+      "command": "reproduction of the three review findings with _attribution_owner on the tree after merging origin/dev, before the fix",
+      "exit_code": 0,
+      "summary": "both flags accepted as real (verified=1); is_simulation, simulated and source_kind=mock retries deduplicated; other-tool filter showed verified, replay_count=1"
+    },
+    {
+      "command": "pytest -k experience_consolidation with origin/dev tool_usage_measurements.py in a scratch copy",
+      "exit_code": 1,
+      "summary": "pre-fix reproduction: 3 of 4 cases fail with verified=2; the distinct-attempt control passes"
+    },
+    {
+      "command": "new round 3 tests against the pre-fix source of ad05ec222d in a scratch copy",
+      "exit_code": 1,
+      "summary": "13 failed, 36 deselected"
+    },
+    {
+      "command": "round 4 tests against the source of b6a224bba9 in a scratch copy",
+      "exit_code": 1,
+      "summary": "14 failed, 50 passed"
+    },
+    {
+      "command": "frozen base 0693aaed writer records a w1/e1 replay over two works sharing an attempt, then read-only readback",
+      "exit_code": 0,
+      "summary": "w1 verified replay_count=1, w2 and tool_b filter pending, verified total 1, store unchanged"
+    },
+    {
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_usage_measurements.py",
+      "exit_code": 0,
+      "summary": "64 passed"
+    },
+    {
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_lifecycle_governance.py",
+      "exit_code": 0,
+      "summary": "42 passed"
+    },
+    {
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
+      "exit_code": 0,
+      "summary": "74 passed"
+    },
+    {
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "summary": "255 passed in 357.08s"
+    },
+    {
+      "command": "round 5: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, and test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, in three batches",
+      "exit_code": 0,
+      "summary": "96 passed, 42 passed, 74 passed"
+    },
+    {
+      "command": "round 5, after merging origin/dev: PYTHONHASHSEED=17 pytest services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "summary": "255 passed"
+    },
+    {
+      "command": "round 6: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, and test_persona_cycle_controller.py, in separate batches",
+      "exit_code": 0,
+      "summary": "100 passed, 42 passed, 74 passed, 255 passed; an earlier combined run hit the 600s limit during the cycle controller and is not counted"
+    },
+    {
+      "command": "new round 7 test against the source of 1f605bae64 in a scratch copy",
+      "exit_code": 1,
+      "summary": "2 failed, 100 deselected"
+    },
+    {
+      "command": "round 7: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, and test_persona_cycle_controller.py, in separate batches",
+      "exit_code": 0,
+      "summary": "102 passed, 42 passed, 74 passed, 255 passed"
+    },
+    {
+      "command": "round 8 tests against the source of d84cf08c20 in a scratch copy",
+      "exit_code": 1,
+      "summary": "6 failed, 102 deselected"
+    },
+    {
+      "command": "round 8: PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_usage_measurements.py services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
+      "exit_code": 0,
+      "summary": "224 passed"
+    },
+    {
+      "command": "round 8: PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "summary": "255 passed"
+    }
+  ],
+  "residual_findings": [
+    "Historical records are not migrated or rewritten. Receipts backfilled by the old writer keep that block on disk and in the raw receipts list; recomputed summaries ignore it unless a retained replay names the receipt.",
+    "Historical receipts and replays whose simulation flags were dropped at write time cannot be told apart from real ones. Re-sending such a record with its flags now returns 409.",
+    "A stored replay without original_source_event_id no longer counts in any recomputed work summary, including a historical diverged one.",
+    "An original receipt with source_kind=mock is still refused with 403 unverified_receipt_provenance and no write.",
+    "research verify_formal_experiment_replay emits the Research Authority source_event_id, attempt and work_ref, which differ from the Broker receipt identity. No production caller posts it to the Persona replay route; a future caller must send the Broker receipt identity or the write is rejected.",
+    "Replay id reuse is detected only while the earlier replay is within the 100-record cap.",
+    "Receipts whose longer identity was truncated by the earlier ingestion code are indistinguishable from the prefix. Re-sending the full value is now 422.",
+    "A correct old-writer backfill whose replay has left the 100-record cap cannot be told from a misattributed one, so it shows pending or unavailable. The verdict it overwrote cannot be restored.",
+    "A work holding both real and simulated receipts is still decided by outcome, then time, as before (P03 round18 relies on this), and its attempts and cost still include both. When the simulated receipt decides, real replays do not appear in that unfiltered Persona work summary; the replay and receipt are retained, and consumers that drop simulated receipts first still count them.",
+    "A retry of a replay stored before this change with a value that was coerced or truncated is now 422 instead of deduplicated. Receipt content fields that are not identity or class markers (for example effective_tool) are still normalized and truncated.",
+    "Replays stored before original_receipt_digest existed carry no binding: after their receipt is evicted, a different receipt with the same identity is still accepted. The binding also ends when the replay leaves the 100-record cap. The field adds one digest to each retained replay, within the same caps.",
+    "A receipt stored before round 8 whose only simulation marker was cost.cost_source with incomplete billing lost that marker and stays classified as real. Re-sending it unchanged now returns 409 receipt_conflict."
+  ],
+  "not_performed": "No hosted access, SSH, deployment, historical data change, approval change or lifecycle implementation change.",
+  "previous_candidate_ci": "d84cf08c20 on PR #9537 was returned by Codex2 for the cost.cost_source alias; its CI is not evidence for the new head."
+}
