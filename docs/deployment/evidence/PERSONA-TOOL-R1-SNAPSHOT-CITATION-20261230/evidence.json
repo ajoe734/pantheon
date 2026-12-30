@@ -1,0 +1,103 @@
+{
+  "task_id": "PERSONA-TOOL-R1-SNAPSHOT-CITATION-20261230",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC2 WP2.3 Persona tool R1, problem-register.md lines 1536 and 1818, P0-B and P1-A after #9549",
+  "source_base": "dc6b4b8df76a459b46ac9673b668773c9c382c66",
+  "source_blobs": {
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": "17d3937d95a8307f4413defa81aad5a0b23b2e93",
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": "471ef2f078ebf91869af7d8e755593d3de8bf02e",
+    "services/persona/persona_cycle_controller.py": "d22e579e4860bfde222edc79d839d2ff06620708",
+    "services/persona/test_persona_cycle_controller.py": "83524c6065aca365faf2e1a31cb47af09fdd7251",
+    "integrations/openclaw/persona_ooda_runtime.py": "61426931b827d4cbbd7435a2112fc247c4c230d3",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "c35e2f7ea83ae2075d509021217f23bfafefa532"
+  },
+  "hosted_observation_from_brief": {
+    "run": "52779733850",
+    "observed": "Three daily personas each queried twice. No native citation observed.",
+    "limits": "No hosted access or shared business data used. The observation does not establish reliance or predict adoption."
+  },
+  "isolated_reproduction": {
+    "base": "d94c44bb246f4f36d2368dc1a3b9aa0f544e23f3",
+    "method": "Before edits, used a temporary pytest with _seed_persona_owner_app and SQLite under mktemp. Set PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS to none or the two fixture personas. Registered each session, authorized native tool_call for v3, executed its target, recalled own memory and submitted no_action. Checked the unmodified output_from_tool_record and check_proposal_citations against an empty case. Independently read back both snapshot IDs via the tenant-scoped owner API.",
+    "result": "2 parametrized tests passed, 4 reads. For alpha and beta, v2 verified and v3 partial, neither result contained the full receipt. The raw snap-<name>-v1 and owner:receipt:snap-<name>-v1 failed validation. Only the internal capability_snapshot:snap-<name>-v1 positive control passed.",
+    "boundary": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts serializes result alone. A tool_call authorization carries no result or canonical IDs."
+  },
+  "controlled_after": {
+    "positive": "test_daily_snapshot_citation_from_visible_result_only submits only result.canonical_ref. Both tenants and both profiles match the owner readback and the successful Broker row. Only the v3 cited run yields effective=true for v3_tool_search under the existing acceptance.persona_day projection.",
+    "negatives": "With no inner execution, native authorization still records usage but no receipt. With an unused result, no citation is added. Neither is effective. The same persona in a run without a read, foreign receipt, source ref, raw ID and empty string fail citation checks. Unconfirmed snapshot, purpose, tenant or latest binding yields no daily receipt. Legacy, expiry, owner outage, revoked access, gateway degradation, historical pinning and no delegation are covered.",
+    "semantics": "The verified or partial catalog must have an explicit, live owner-confirmed binding. Only the capability status can be cited. No authority, research finding, investment basis, auto-citation or required lookup. No change to the validator or acceptance logic."
+  },
+  "prompt_utf8_bytes": {
+    "limit": 65536,
+    "neutral_unprojected_days_11_14": [
+      116028,
+      116243
+    ],
+    "dec23_fitted_draft_revision": [
+      65534,
+      65496
+    ],
+    "dec30_runnable_fixtures": [
+      {
+        "tickets": 1,
+        "draft": 65533,
+        "revision": 65532,
+        "excerpts_kept_each": 3
+      },
+      {
+        "tickets": 3,
+        "draft": 65534,
+        "revision": 65527,
+        "excerpts_kept_each": 10
+      }
+    ],
+    "method": "Measured _advisory_entry and _review_material_turn in test_persona_cycle_controller.py. Existing exact raw-size assertions were recalibrated by 179 bytes each. The cap, fixture material, fitting algorithm and excerpt assertions are unchanged.",
+    "earlier_failure": "Initial guidance failed four raw-length assertions and a 65630-byte Dec 23 revision floor. Shortened repeated guidance and reran with the original budget and material checks."
+  },
+  "environment": "Temporary isolated Python via scripts/dev/provision_python_distribution.py --venv-dir under mktemp. Commands below use py for that interpreter, b=services/openclaw-gateway-adapter, p=services/persona, r=integrations/openclaw. For the broker batch, exported tracked plugin and both test modules into mktemp, used the final test file with the same blob shown above, ran npm ci and npm run build there, and set PYTHONPATH to checkout and adapter. Scripted replay only.",
+  "validation": [
+    {
+      "command": "timeout 360 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings \"$b/test_persona_tool_broker.py\" \"$b/tests/test_persona_tool_r1_native_call_and_child_return.py\" -k 'p0b or p0c or native or wrapped or read_action_evidence_segment or tool_outside_the_profile or daily_snapshot or genuine_persona_owner or p1a or p1b_broker or p3a or p3c or per_run_call_limits or proposals_are_validated or authorization_is_recorded or daily_cycle_refuses or own_bank_recall'",
+      "exit_code": 0,
+      "passed": 104,
+      "deselected": 48
+    },
+    {
+      "command": "timeout 480 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings $p/test_persona_cycle_controller.py $r/test_persona_ooda_runtime.py -k 'test_persona_ooda_runtime or runnable or advisory or neutral_turn or child_discovery or returned or return_feedback or headroom or segment or updated_guidance or decision_view or budget or citation or tool_experience or snapshot or long or history_growth or refused_native or tool_use or tool_capability or turn_input or case_file_prompt or growing_full'",
+      "exit_code": 0,
+      "passed": 149,
+      "deselected": 167
+    },
+    {
+      "command": "timeout 320 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings $p/test_meeting_action_execution.py -k 'budget or returned or citation or long_research_note or return_source'",
+      "exit_code": 0,
+      "passed": 17,
+      "deselected": 128
+    },
+    {
+      "command": "timeout 120 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings $b/test_persona_tool_broker.py acceptance/test_persona_day.py -k 'daily_snapshot or capabilities_use_broker or unused_capabilities or grant_and_search_citations'",
+      "exit_code": 0,
+      "passed": 6,
+      "deselected": 230
+    },
+    {
+      "command": "timeout 120 npm test (temporary pantheon-persona-tools directory)",
+      "exit_code": 0,
+      "passed": 46
+    }
+  ],
+  "runtime_budget": {
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "extra_calls_per_day": 0,
+    "extra_persistent_rows_per_day": 0,
+    "extra_persistent_bytes_per_day": 0,
+    "retention_and_cleanup": "One optional string per successful eligible response, in memory only. Reuses the owner read and existing call receipt. No added persistent fields, retention or cleanup changes."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Existing _execute_tool_capability_request may append a bound snapshot to the downstream request evidence_refs. This is separate from the proposal's cited_case_file_item_ids and cannot demonstrate model adoption. Coordinator to track provenance separately under RC2 WP2.3. Unchanged here.",
+    "Existing _record_tool_use correlates a native target and a successful execution by tool name within a run. It cannot distinguish individual invocations if a direct call and native authorization for the same target coexist. No claim of per-invocation attribution."
+  ],
+  "hosted_follow_up": "Coordinator to confirm deployed manifest and steady services, then run the existing read-only schema probe with trusted same-run data and inspect acceptance/persona_day.py results separately. Future autonomous use is non-blocking monitoring. No hosted acceptance claimed."
+}

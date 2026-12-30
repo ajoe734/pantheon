@@ -1579,6 +1579,7 @@ def test_p0b_two_tenant_sessions_correlate_tool_broker_and_owner_readback(tmp_pa
 
 @pytest.mark.parametrize("native", [False, True], ids=["v2", "v3"])
 def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch, native):
+    from acceptance.persona_day import _tool_capabilities
     from services.persona import persona_cycle_controller as cc
 
     monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "true" if native else "false")
@@ -1630,7 +1631,12 @@ def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch,
         use, sources = {}, {}
         cc._record_tool_use(use, record, record["calls"], sources)
         cc._record_tool_citations(use, output, sources)
-        assert use["cited_native_targets"] == ([tool] if native and mode == "cite" else [])
+        adopted = native and mode == "cite"
+        assert use["cited_native_targets"] == ([tool] if adopted else [])
+        use["proposals_recorded"] = sum(c["outcome"] == "recorded" for c in record["calls"])
+        search = _tool_capabilities({"tool_use": use, "output": output.model_dump(mode="json")})["v3_tool_search"]
+        assert search["effective"] is adopted
+        assert search["offered"] is native and search["used"] is native
         assert output.proposals[0].case_file_item_ids == proposal["case_file_item_ids"]
         assert not use["child_spawn"]
         if result:
