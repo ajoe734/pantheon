@@ -95,6 +95,58 @@ def test_passes_on_a_real_dry_run_report_with_dual_snapshots(sweep, snapshots, s
     assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")]
 
 
+@pytest.mark.parametrize("mode", ["dry_run", "enforce"])
+def test_only_a_dry_run_can_supply_cutover_evidence(sweep, snapshots, serve, mode):
+    report = sweep(mode=mode)
+    requests = serve(report, _health(snapshots))
+    script = Path(__file__).parent / "probes" / "source-retention-dry-run"
+    state = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=10)
+    assert state.returncode == 0 and f"mode {mode}" in state.stdout
+    assert ("keyed: deleted rows 0" if mode == "enforce" else "keyed: would delete rows 0") in state.stdout
+    strict = subprocess.run([sys.executable, "-m", "acceptance.retention_dry_run"],
+                            capture_output=True, text=True, timeout=10)
+    assert strict.returncode == (1 if mode == "enforce" else 0)
+    assert bool(probe.retention_problems(report)) == (mode == "enforce")
+    assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")] * 2
+
+
+@pytest.mark.parametrize("change", [
+    {"last_run_status": "partial"}, {"last_run_status": "failed"}, {"last_run_status": "blocked"},
+    {"last_run_mode": "dry_run"}, {"mode": "dry_run"}, {"mode_problem": "unknown setting"},
+    {"last_run_mode_problem": True}, {"pins_resolved": False}, {"pins_resolved": 1},
+    {"alarm": "retention_not_run_for_2_trading_days"}, {"alarm": "volume_components_capacity_full"},
+    {"warrant_step": {"status": "blocked"}},
+])
+def test_enforcement_needs_a_healthy_matching_report(sweep, snapshots, serve, change):
+    serve(sweep(mode="enforce") | change, _health(snapshots))
+    assert probe.main() == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"deleted_rows": True}, {"deleted_partitions": -1}, {"deleted_bytes": None},
+    {"would_delete_rows": "1"}, {"blocked": "busy"}, {"refused": "over limit"}, {"note": "unavailable"},
+])
+def test_enforcement_checks_all_store_fields(sweep, snapshots, serve, change):
+    report = sweep(mode="enforce")
+    report["stores"]["volume_components"].update(change)
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+
+
+def test_enforcement_still_requires_matching_snapshots(sweep, snapshots, serve):
+    health = _health(snapshots)
+    health["latest_market_snapshot_journal"]["snapshot_current"]["mismatch_count"] = 1
+    serve(sweep(mode="enforce"), health)
+    assert probe.main() == 1
+
+
+def test_dry_run_cannot_claim_deletions(sweep, snapshots, serve):
+    report = sweep()
+    report["stores"]["keyed"]["deleted_rows"] = 1
+    serve(report, _health(snapshots))
+    assert probe.main(require_dry_run=True) == 1
+
+
 def test_store_names_match_the_sweeper():
     assert probe.STORES == ret.STORES
 

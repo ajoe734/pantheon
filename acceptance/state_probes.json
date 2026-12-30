@@ -20,6 +20,6 @@
     {"id": "paper-ledger-published-positions", "owner": "PAPER-LEDGER-PUBLISH-POSITIONS-20261210", "reason": "compares the runtime ledger file with the telemetry ledger_book and needs at least one open paper position; exits 77 while every account is flat"},
     {"id": "paper-risk-facts-available", "owner": "PAPER-RISK-FACTS-SINGLE-SOURCE-20261210", "reason": "reads the hosted ledger book, official sector list and daily bars through the producer's input builder; unavailable until the release that carries the task and the industry dataset is served"},
     {"id": "evolution-research-owner-readback", "owner": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104", "reason": "recounts data accumulated by daily sweeps, meetings and research runs against owner reads that only an operator can supply; not answerable at switch time"},
-    {"id": "source-retention-dry-run", "owner": "SOURCE-RETENTION-PINS-WIRED-20261224", "reason": "reads the retention dry run report of a trading day after 2026-12-24 and the snapshot dual-write mismatch count; depends on the daily retention cycle"}
+    {"id": "source-retention-dry-run", "owner": "SOURCE-RETENTION-PINS-WIRED-20261224", "reason": "checks the daily retention report against the configured mode and dual snapshots after 2026-12-24. Only strict dry_run evidence qualifies for cutover"}
   ]
 }
