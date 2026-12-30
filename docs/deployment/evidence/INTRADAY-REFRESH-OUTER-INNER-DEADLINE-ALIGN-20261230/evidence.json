@@ -5,8 +5,27 @@
   "problem_register_class": "RC2",
   "phase": "RC2-Intraday-Refresh",
   "target_repo": "pantheon",
-  "base_commit": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "base_commit": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "previous_base_commit": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "previous_reviewed_head": "ea4c238cc2bff316c92ba904eb9e626299bd3113",
+  "dev_merge_commit": "ad004be938a9cd8458ed7753d0203b2b5df1027b",
   "anchor_commit": "7a83db6cf6a44b44834ace8ccd483ea742eb229c",
+  "ci_return_diagnosis": {
+    "pr_number": 9528,
+    "previous_head_sha": "ea4c238cc2bff316c92ba904eb9e626299bd3113",
+    "branch_ci_run_id": 52699769089,
+    "smoke_acceptance": "success",
+    "failing_job_id": 163098033291,
+    "failing_job_name": "Service suites (runtime)",
+    "failing_suite": "openclaw-gateway-adapter",
+    "exit_code": 124,
+    "timeout_limit_seconds": 480,
+    "measured_seconds": 484,
+    "coordinator_receipt": "~/pantheon-acceptance-evidence/INTRADAY-REFRESH-OUTER-INNER-DEADLINE-ALIGN-20261230-9528-runtime-163098033291.json",
+    "coordinator_receipt_sha256": "0040ceec37b23bd6d0d4602c01aca79e1d2aa8a566dc1e2d3985b3a838a3fc9e",
+    "control_runs_summary": "4 control runs with identical services/openclaw-gateway-adapter (865bb9dbae), conftest.py (784af185c6), and .github/workflows/branch-ci.yml (c3e5cc813e) passed in 321-476s; dev dbf26c7ea0 job 163108044308 passed in 385s (1096 passed, 16 skipped, 35 subtests passed); zero evidence linking to intraday deadline alignment",
+    "resolution": "Merged current origin/dev (772958aba0f65d7ab4776c84102c3c86d8fcf7fe) cleanly onto PR #9528 without unrelated code edits, scope expansion, empty commits, or timeout/acceptance relaxation; re-verified offline suite and guards on the merged tree."
+  },
   "origin_incident": {
     "parent_task": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
     "runs": [
@@ -133,6 +152,36 @@
         "command": "git diff --check origin/dev && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
         "exit_code": 0,
         "result": "test inventory ok; test wall-clock check: ok (re-run exit 0); storage manifest passed=true (failures=0, entries=406)"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py scripts/test_intraday_refresh_deadline_alignment.py scripts/test_dev_remote_watchdog.py --tb=short",
+        "exit_code": 0,
+        "result": "109 passed in 88.12s (0:01:28)"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_script_size_bounds.py --tb=short",
+        "exit_code": 0,
+        "result": "6 passed in 2.04s (transport: bytes=497013 limit=524288 left=27275)"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py -k \"failure_record or transport\" --tb=short",
+        "exit_code": 0,
+        "result": "10 passed, 243 deselected in 1.60s"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"kbar or broker_window\" --tb=short",
+        "exit_code": 0,
+        "result": "38 passed, 259 deselected, 1 warning in 20.71s"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k test_dev_deploy_guarded_ssh_terminates_transport_on_deadline --tb=short",
+        "exit_code": 0,
+        "result": "1 passed, 317 deselected in 4.23s"
+      },
+      {
+        "command": "[post-merge origin/dev 772958aba0] git diff --check origin/dev && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
+        "exit_code": 0,
+        "result": "test inventory ok; test wall-clock check: ok; storage manifest passed=true (entries=406, failures=[], waivers=4)"
       }
     ]
   },
@@ -144,6 +193,12 @@
       "line": 1161,
       "owner_constraint": "Untouched here because scripts/test_dev_tw_market_refresh_workflow.py is held by active DEV-2 PR #9453.",
       "disposition": "Route to DEV-2 / RC2 workflow-test maintenance after PR #9453 merges."
+    },
+    {
+      "finding": "PR #9528 Branch CI run 52699769089 (head ea4c238cc2bff316c92ba904eb9e626299bd3113) passed Smoke acceptance and failed aggregate Service suites solely because job 163098033291 (Service suites (runtime)) hit the 480s timeout on openclaw-gateway-adapter (exit 124, measured 484s). Last frame conftest.py:217 pytest_runtest_setup -> _clear_transient_local_modules is not proof of root cause. 4 controls with identical services/openclaw-gateway-adapter (865bb9dbae), conftest.py (784af185c6), and .github/workflows/branch-ci.yml (c3e5cc813e) passed in 321-476s; dev dbf26c7ea0 job 163108044308 passed in 385s (1096 passed, 16 skipped, 35 subtests passed). Receipt: ~/pantheon-acceptance-evidence/INTRADAY-REFRESH-OUTER-INNER-DEADLINE-ALIGN-20261230-9528-runtime-163098033291.json SHA256 0040ceec37b23bd6d0d4602c01aca79e1d2aa8a566dc1e2d3985b3a838a3fc9e.",
+      "wp": "RC1",
+      "file": "services/openclaw-gateway-adapter",
+      "disposition": "Route to RC1 shared CI runtime timeout chain while preserving the real 480s limit and full test coverage."
     }
   ]
 }
