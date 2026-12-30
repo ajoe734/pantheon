@@ -735,6 +735,8 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             # unmerged temp event MUST fail closed before unlinking temp.
             temp_raw = temp.read_bytes()
             target_before_raw = target.read_bytes()
+            ev1_id = _ts["pending"][0]["event_id"]
+            ev2_id = temp_state["pending"][1]["event_id"]
             tampered_receipt = meta / "tampered.receipt.json"
             tampered_receipt.write_text(
                 json.dumps(
@@ -742,15 +744,32 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                         "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
                         "operator_authorization": OP_AUTH,
                         "reconciled_at": "2026-12-30T06:22:37Z",
-                        "action": "merge_and_unlink",
+                        "action": "unlink_only_all_accounted",
                         "temp_path": str(temp),
                         "target_path": str(target),
                         "age_seconds": HOSTED_AGE_SECONDS,
-                        "binding_protection": {"eligible": True, "status": "verified_retired"},
+                        "binding_protection": {
+                            "eligible": True,
+                            "status": "verified_retired",
+                            "binding_id": bid,
+                            "state_filename": _binding_state_filename(bid),
+                        },
                         "temp_before": {"bytes": len(temp_raw), "sha256": hashlib.sha256(temp_raw).hexdigest()},
                         "target_before": {"bytes": len(target_before_raw), "sha256": hashlib.sha256(target_before_raw).hexdigest()},
                         "target_after": {"bytes": len(target_before_raw), "sha256": hashlib.sha256(target_before_raw).hexdigest(), "pending_count": 1},
-                        "event_summary": {"merged_count": 0},
+                        "event_summary": {
+                            "temp_pending_count": 2,
+                            "target_pending_count": 1,
+                            "already_in_target_count": 1,
+                            "already_applied_in_telemetry_count": 0,
+                            "already_applied_by_proof_count": 1,
+                            "merged_count": 0,
+                            "blocked_count": 0,
+                            "already_in_target_event_ids": [ev1_id],
+                            "already_applied_event_ids": [ev2_id],
+                            "merged_event_ids": [],
+                            "proof_refs": {ev2_id: f"applied_events_file:{ev2_id}"},
+                        },
                         "unlink_status": "pending_unlink",
                         "unlinked_at": None,
                     }
@@ -787,11 +806,28 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                         "temp_path": str(temp),
                         "target_path": str(target),
                         "age_seconds": HOSTED_AGE_SECONDS,
-                        "binding_protection": {"eligible": True, "status": "verified_retired"},
+                        "binding_protection": {
+                            "eligible": True,
+                            "status": "verified_retired",
+                            "binding_id": bid,
+                            "state_filename": _binding_state_filename(bid),
+                        },
                         "temp_before": {"bytes": len(temp_raw), "sha256": hashlib.sha256(temp_raw).hexdigest()},
                         "target_before": {"bytes": len(target_before_raw), "sha256": hashlib.sha256(target_before_raw).hexdigest()},
                         "target_after": {"bytes": len(target_after_raw), "sha256": hashlib.sha256(target_after_raw).hexdigest(), "pending_count": 2},
-                        "event_summary": {"merged_count": 1},
+                        "event_summary": {
+                            "temp_pending_count": 2,
+                            "target_pending_count": 1,
+                            "already_in_target_count": 1,
+                            "already_applied_in_telemetry_count": 0,
+                            "already_applied_by_proof_count": 0,
+                            "merged_count": 1,
+                            "blocked_count": 0,
+                            "already_in_target_event_ids": [ev1_id],
+                            "already_applied_event_ids": [],
+                            "merged_event_ids": [ev2_id],
+                            "proof_refs": {},
+                        },
                         "unlink_status": "pending_unlink",
                         "unlinked_at": None,
                     }
@@ -1478,11 +1514,31 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                         "temp_path": str(temp),
                         "target_path": str(target),
                         "age_seconds": HOSTED_AGE_SECONDS,
-                        "binding_protection": {"eligible": True, "status": "verified_retired"},
+                        "binding_protection": {
+                            "eligible": True,
+                            "status": "verified_retired",
+                            "binding_id": bid,
+                            "state_filename": _binding_state_filename(bid),
+                        },
                         "temp_before": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest()},
                         "target_before": {"bytes": len(acked_bytes), "sha256": hashlib.sha256(acked_bytes).hexdigest()},
                         "target_after": {"bytes": len(acked_bytes), "sha256": hashlib.sha256(acked_bytes).hexdigest(), "pending_count": 0},
-                        "event_summary": {"merged_count": 0},
+                        "event_summary": {
+                            "temp_pending_count": 2,
+                            "target_pending_count": 0,
+                            "already_in_target_count": 0,
+                            "already_applied_in_telemetry_count": 2,
+                            "already_applied_by_proof_count": 0,
+                            "merged_count": 0,
+                            "blocked_count": 0,
+                            "already_in_target_event_ids": [],
+                            "already_applied_event_ids": [ev1_rec["event_id"], ev2_rec["event_id"]],
+                            "merged_event_ids": [],
+                            "proof_refs": {
+                                ev1_rec["event_id"]: f"telemetry:{ev1_rec['event_id']}",
+                                ev2_rec["event_id"]: f"telemetry:{ev2_rec['event_id']}",
+                            },
+                        },
                         "unlink_status": "pending_unlink",
                         "unlinked_at": None,
                     }
@@ -1673,6 +1729,364 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(receipt_path.read_bytes(), foreign)
             self.assertEqual(target.read_bytes(), orig_target)
             self.assertEqual(temp.read_bytes(), orig_temp)
+
+    def test_pr9532_r3_finding1_target_drift_during_staging_fsync_aborts_replace(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r3-f1"
+            temp, target, _target_state, temp_state = self._build_binding_files(root, bid)
+            orig_temp = temp.read_bytes()
+            ev3 = _make_event(note="writer-outside-lock", prior=temp_state["pending"][-1])
+            drifted_state = deepcopy(temp_state)
+            drifted_state["pending"].append(
+                {
+                    "admission_no": drifted_state["next_admission_no"],
+                    "journey_id": ev3[1],
+                    "event_id": ev3[0]["event_id"],
+                    "sequence_no": ev3[2]["sequence_no"],
+                    "payload": ev3[0],
+                }
+            )
+            drifted_state["next_admission_no"] += 1
+            drifted_state["chains"][ev3[1]] = ev3[2]
+            drifted_bytes = json.dumps(drifted_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            receipt_path = meta / "r3-f1.receipt.json"
+
+            orig_fsync = os.fsync
+            armed = {"done": False}
+
+            def _fsync_with_target_drift(fd: int) -> None:
+                orig_fsync(fd)
+                if not armed["done"]:
+                    armed["done"] = True
+                    target.write_bytes(drifted_bytes)
+
+            with patch.object(pfr.os, "fsync", side_effect=_fsync_with_target_drift):
+                rc, out = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(receipt_path),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(out["status"], "blocked")
+            self.assertIn("stat_changed_before_replace", out["results"][0]["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), drifted_bytes)
+            self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["pending"]), 3)
+            self.assertEqual(temp.read_bytes(), orig_temp)
+            self.assertFalse(receipt_path.exists())
+            staging_leftovers = [p for p in root.iterdir() if p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")]
+            self.assertEqual(staging_leftovers, [])
+
+    def test_pr9532_r3_finding2_nested_event_proof_rejected_http_and_file(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r3-f2"
+            temp, target, _target_state, temp_state = self._build_binding_files(root, bid)
+            orig_temp = temp.read_bytes()
+            ev1_rec, ev2_rec = temp_state["pending"][0], temp_state["pending"][1]
+            target_acked = deepcopy(temp_state)
+            target_acked["pending"] = []
+            target.write_text(json.dumps(target_acked, sort_keys=True), encoding="utf-8")
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            nested_contradictory = {
+                "event_id": ev2_rec["event_id"],
+                "status": "applied",
+                "event": {
+                    "event_id": ev2_rec["event_id"],
+                    "applied": False,
+                    "payload_sha256": "0" * 64,
+                },
+            }
+            nested_positive = {
+                "event_id": ev2_rec["event_id"],
+                "status": "applied",
+                "event": ev2_rec["payload"],
+            }
+            for label, payload in (("contradictory", nested_contradictory), ("positive_nested", nested_positive)):
+                with _MockTelemetryServer({ev1_rec["event_id"]: ev1_rec["payload"], ev2_rec["event_id"]: payload}) as srv:
+                    rc_h, out_h = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(meta / f"r3-f2-http-{label}.receipt.json"),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--telemetry-url", srv.url,
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                self.assertEqual(rc_h, 1, label)
+                self.assertIn("telemetry_verification_error", out_h["results"][0]["blocking_reasons"], label)
+                self.assertEqual(temp.read_bytes(), orig_temp, label)
+
+                proof_file = self._write_json(
+                    meta / f"r3-f2-{label}.json",
+                    {"complete": True, "events": [ev1_rec["payload"], payload]},
+                )
+                rc_f, out_f = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(meta / f"r3-f2-file-{label}.receipt.json"),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(proof_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_f, 1, label)
+                self.assertIn("input_load_error", out_f["blocking_reasons"], label)
+                self.assertEqual(temp.read_bytes(), orig_temp, label)
+
+    def test_pr9532_r3_finding3_payload_binding_null_worker_and_pre_unlink_refresh(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r3-f3"
+            other_bid = "rb-other-paused"
+            temp, target, _target_state, temp_state = self._build_binding_files(root, bid)
+            orig_target = target.read_bytes()
+            # 1. Temp extra payload naming another paused binding MUST fail closed.
+            bad_temp_state = deepcopy(temp_state)
+            bad_temp_state["pending"][1]["payload"]["binding_id"] = other_bid
+            bad_temp_state["pending"][1]["payload"]["runtime_binding_id"] = other_bid
+            bad_temp_bytes = json.dumps(bad_temp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            temp.write_bytes(bad_temp_bytes)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {
+                    "bindings": [],
+                    "excluded": [
+                        {"binding_id": bid, "status": "retired"},
+                        {"binding_id": other_bid, "status": "paused"},
+                    ],
+                },
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            rc_b, out_b = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(meta / "r3-f3-bind.receipt.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_b, 1)
+            self.assertIn("payload_binding_identity_mismatch", out_b["results"][0]["blocking_reasons"])
+            self.assertEqual(target.read_bytes(), orig_target)
+            self.assertEqual(temp.read_bytes(), bad_temp_bytes)
+
+            # 2. Running worker with null binding_id MUST fail closed.
+            clean_temp_bytes = json.dumps(temp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            temp.write_bytes(clean_temp_bytes)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            null_fleet_file = self._write_json(
+                meta / "fleet-null.json",
+                {"workers": [{"binding_id": None, "status": "running"}]},
+            )
+            rc_w, out_w = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(meta / "r3-f3-worker.receipt.json"),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(null_fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_w, 1)
+            self.assertIn("malformed_fleet_state", out_w["results"][0]["blocking_reasons"])
+            self.assertEqual(temp.read_bytes(), clean_temp_bytes)
+
+            # 3. Desired state flipping retired -> paused during receipt publication MUST block unlink.
+            orig_pub = pfr._publish_receipt_no_clobber
+            receipt_path = meta / "r3-f3-pub.receipt.json"
+
+            def _pub_then_pause(*args: Any, **kwargs: Any):
+                out = orig_pub(*args, **kwargs)
+                self._write_json(
+                    desired_file,
+                    {"bindings": [], "excluded": [{"binding_id": bid, "status": "paused"}]},
+                )
+                return out
+
+            with patch.object(pfr, "_publish_receipt_no_clobber", side_effect=_pub_then_pause):
+                rc_p, out_p = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(receipt_path),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+            self.assertEqual(rc_p, 1)
+            self.assertIn("protected_paused_binding", out_p["results"][0]["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+    def test_pr9532_r3_finding4_resume_temp_swap_and_stripped_receipt_blocked(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r3-f4"
+            temp, target, target_state, temp_state = self._build_binding_files(root, bid)
+            orig_target = target.read_bytes()
+            orig_temp = temp.read_bytes()
+            merged_bytes = json.dumps(temp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            subset_bytes = json.dumps(target_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            ev1_id = target_state["pending"][0]["event_id"]
+            ev2_id = temp_state["pending"][1]["event_id"]
+            desired = {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]}
+            fleet = {"workers": []}
+
+            def _valid_pending_receipt() -> Dict[str, Any]:
+                return {
+                    "schema_version": OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                    "operator_authorization": OP_AUTH,
+                    "reconciled_at": "2026-12-30T06:22:37Z",
+                    "action": "merge_and_unlink",
+                    "temp_path": str(temp),
+                    "target_path": str(target),
+                    "age_seconds": HOSTED_AGE_SECONDS,
+                    "binding_protection": {
+                        "eligible": True,
+                        "status": "verified_retired",
+                        "binding_id": bid,
+                        "state_filename": _binding_state_filename(bid),
+                    },
+                    "temp_before": {"bytes": len(orig_temp), "sha256": hashlib.sha256(orig_temp).hexdigest()},
+                    "target_before": {"bytes": len(orig_target), "sha256": hashlib.sha256(orig_target).hexdigest()},
+                    "target_after": {"bytes": len(merged_bytes), "sha256": hashlib.sha256(merged_bytes).hexdigest(), "pending_count": 2},
+                    "event_summary": {
+                        "temp_pending_count": 2,
+                        "target_pending_count": 1,
+                        "already_in_target_count": 1,
+                        "already_applied_in_telemetry_count": 0,
+                        "already_applied_by_proof_count": 0,
+                        "merged_count": 1,
+                        "blocked_count": 0,
+                        "already_in_target_event_ids": [ev1_id],
+                        "already_applied_event_ids": [],
+                        "merged_event_ids": [ev2_id],
+                        "proof_refs": {},
+                    },
+                    "unlink_status": "pending_unlink",
+                    "unlinked_at": None,
+                }
+
+            # 1. Replace temp with valid subset between initial receipt match and resume_plan.
+            target.write_bytes(merged_bytes)
+            r_swap = meta / "r3-f4-swap.receipt.json"
+            r_swap.write_text(json.dumps(_valid_pending_receipt(), indent=2), encoding="utf-8")
+            orig_parse = pfr.parse_strict_paper_outbox_file
+            swapped = {"done": False}
+
+            def _swap_after_target_resume_parse(path: Path) -> Dict[str, Any]:
+                out = orig_parse(path)
+                if not swapped["done"] and Path(path) == target:
+                    swapped["done"] = True
+                    temp.write_bytes(subset_bytes)
+                    os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+                return out
+
+            with patch.object(pfr, "parse_strict_paper_outbox_file", side_effect=_swap_after_target_resume_parse):
+                res_swap = apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=r_swap,
+                    operator_authorization=OP_AUTH,
+                    now_ns=FIXED_NOW_NS,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_swap["status"], "blocked")
+            self.assertIn("resume_temp_mismatch", res_swap["blocking_reasons"])
+            self.assertEqual(temp.read_bytes(), subset_bytes)
+            self.assertEqual(json.loads(r_swap.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 2. Pending receipt stripped of required audit fields MUST NOT resume or finalize.
+            temp.write_bytes(orig_temp)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            stripped = _valid_pending_receipt()
+            for key in ("event_summary", "operator_authorization", "action", "target_before"):
+                stripped.pop(key, None)
+            r_strip = meta / "r3-f4-stripped.receipt.json"
+            r_strip.write_text(json.dumps(stripped, indent=2), encoding="utf-8")
+            res_strip_resume = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=r_strip,
+                operator_authorization=OP_AUTH,
+                now_ns=FIXED_NOW_NS,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_strip_resume["status"], "blocked")
+            self.assertIn("receipt_path_conflict", res_strip_resume["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(json.loads(r_strip.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # Absent-temp finalize also rejects the stripped receipt.
+            temp.unlink()
+            res_strip_absent = apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=r_strip,
+                operator_authorization=OP_AUTH,
+                now_ns=FIXED_NOW_NS,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_strip_absent["status"], "blocked")
+            self.assertIn("receipt_path_conflict", res_strip_absent["blocking_reasons"])
+            self.assertEqual(json.loads(r_strip.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
 
 
 if __name__ == "__main__":

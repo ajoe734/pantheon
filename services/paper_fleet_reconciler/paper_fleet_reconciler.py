@@ -3598,16 +3598,73 @@ def parse_strict_paper_outbox_file(path: Path) -> Dict[str, Any]:
     }
 
 
+def _extract_snapshot_binding_id(
+    entry: Mapping[str, Any],
+    *,
+    field_label: str,
+) -> tuple[Optional[str], Optional[str]]:
+    raw_bid = entry.get("binding_id")
+    if not isinstance(raw_bid, str) or not raw_bid.strip():
+        return (None, f"{field_label} entry missing valid string binding_id")
+    bid = raw_bid.strip()
+    if "runtime_binding_id" in entry and entry["runtime_binding_id"] is not None:
+        raw_rbid = entry["runtime_binding_id"]
+        if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid.strip() != bid:
+            return (
+                None,
+                f"{field_label} entry has invalid or conflicting runtime_binding_id",
+            )
+    return (bid, None)
+
+
+def _validate_outbox_payload_binding_identities(
+    outbox_payload: Mapping[str, Any],
+    *,
+    state_filename: str,
+    expected_binding_id: Optional[str],
+    source_label: str,
+) -> List[str]:
+    mismatches: List[str] = []
+    stack: List[tuple[str, Any]] = [(source_label, outbox_payload)]
+    while stack:
+        path_label, node = stack.pop()
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if key in ("binding_id", "runtime_binding_id"):
+                    if not isinstance(value, str) or not value.strip() or value != value.strip():
+                        mismatches.append(f"{path_label}.{key}: invalid binding identity {value!r}")
+                    elif _binding_state_filename(value) != state_filename or (
+                        expected_binding_id is not None and value != expected_binding_id
+                    ):
+                        mismatches.append(
+                            f"{path_label}.{key}: {value!r} does not match target binding "
+                            f"{expected_binding_id or state_filename!r}"
+                        )
+                elif isinstance(value, (Mapping, list, tuple)):
+                    stack.append((f"{path_label}.{key}", value))
+        elif isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((f"{path_label}[{idx}]", item))
+    return mismatches
+
+
 def _validate_retirement_proof(
     retirement_proof: Any,
     state_filename: str,
 ) -> tuple[bool, Optional[str], Optional[str]]:
     if not isinstance(retirement_proof, Mapping):
         return (False, None, "retirement_proof must be a JSON object")
-    binding_id = retirement_proof.get("binding_id")
-    if not isinstance(binding_id, str) or not binding_id.strip():
+    raw_bid = retirement_proof.get("binding_id")
+    if not isinstance(raw_bid, str) or not raw_bid.strip():
         return (False, None, "retirement_proof missing binding_id")
-    binding_id = binding_id.strip()
+    binding_id = raw_bid.strip()
+    if raw_bid != binding_id:
+        return (False, binding_id, "retirement_proof binding_id must not contain surrounding whitespace")
+    if "runtime_binding_id" in retirement_proof and retirement_proof["runtime_binding_id"] is not None:
+        raw_rbid = retirement_proof["runtime_binding_id"]
+        if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid.strip() != binding_id:
+            return (False, binding_id, "retirement_proof has invalid or conflicting runtime_binding_id")
     if _binding_state_filename(binding_id) != state_filename:
         return (False, binding_id, "retirement_proof binding_id does not match target filename")
     if retirement_proof.get("status") != "retired":
@@ -3676,14 +3733,13 @@ def classify_outbox_binding_protection(
             base_result["status"] = "malformed_desired_state"
             base_result["reason"] = "desired_state.bindings contains a non-object entry"
             return base_result
-        bid = str(item.get("binding_id") or "").strip()
-        if bid and _binding_state_filename(bid) == state_filename:
+        bid, bid_err = _extract_snapshot_binding_id(item, field_label="desired_state.bindings")
+        if bid_err is not None or bid is None:
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = bid_err or "desired_state.bindings entry has invalid binding_id"
+            return base_result
+        if _binding_state_filename(bid) == state_filename:
             matched_live.append(bid)
-    if matched_live:
-        base_result["status"] = "protected_live_binding"
-        base_result["binding_id"] = matched_live[0]
-        base_result["reason"] = f"binding {matched_live[0]} is live/active in desired_state"
-        return base_result
 
     matched_active_workers: List[str] = []
     for worker in workers:
@@ -3691,30 +3747,62 @@ def classify_outbox_binding_protection(
             base_result["status"] = "malformed_fleet_state"
             base_result["reason"] = "fleet_state.workers contains a non-object entry"
             return base_result
-        bid = str(worker.get("binding_id") or "").strip()
-        if bid and _binding_state_filename(bid) == state_filename:
-            if str(worker.get("status") or "") != "stopped":
+        bid, bid_err = _extract_snapshot_binding_id(worker, field_label="fleet_state.workers")
+        if bid_err is not None or bid is None:
+            base_result["status"] = "malformed_fleet_state"
+            base_result["reason"] = bid_err or "fleet_state.workers entry has invalid binding_id"
+            return base_result
+        if _binding_state_filename(bid) == state_filename:
+            if worker.get("status") != "stopped":
                 matched_active_workers.append(bid)
+
+    matched_excluded: List[tuple[str, Mapping[str, Any]]] = []
+    for item in excluded_bindings:
+        if not isinstance(item, Mapping):
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = "desired_state.excluded contains a non-object entry"
+            return base_result
+        bid, bid_err = _extract_snapshot_binding_id(item, field_label="desired_state.excluded")
+        if bid_err is not None or bid is None:
+            base_result["status"] = "malformed_desired_state"
+            base_result["reason"] = bid_err or "desired_state.excluded entry has invalid binding_id"
+            return base_result
+        if _binding_state_filename(bid) == state_filename:
+            matched_excluded.append((bid, item))
+
+    if matched_live:
+        base_result["status"] = "protected_live_binding"
+        base_result["binding_id"] = matched_live[0]
+        base_result["reason"] = f"binding {matched_live[0]} is live/active in desired_state"
+        return base_result
+
     if matched_active_workers:
         base_result["status"] = "protected_active_worker"
         base_result["binding_id"] = matched_active_workers[0]
         base_result["reason"] = f"binding {matched_active_workers[0]} has a non-stopped worker"
         return base_result
 
-    matched_excluded: List[Mapping[str, Any]] = []
-    for item in excluded_bindings:
-        if not isinstance(item, Mapping):
-            base_result["status"] = "malformed_desired_state"
-            base_result["reason"] = "desired_state.excluded contains a non-object entry"
-            return base_result
-        bid = str(item.get("binding_id") or "").strip()
-        if bid and _binding_state_filename(bid) == state_filename:
-            matched_excluded.append(item)
-
     if matched_excluded:
-        statuses = {str(item.get("status") or "").strip() for item in matched_excluded}
-        first_bid = str(matched_excluded[0].get("binding_id") or "").strip()
+        matched_bids = {bid for bid, _item in matched_excluded}
+        if len(matched_bids) != 1:
+            base_result["status"] = "ambiguous_binding_identity"
+            base_result["reason"] = (
+                f"desired_state.excluded has conflicting binding_ids for {state_filename}: "
+                f"{sorted(matched_bids)}"
+            )
+            return base_result
+        first_bid = next(iter(matched_bids))
         base_result["binding_id"] = first_bid
+        statuses: Set[str] = set()
+        for _bid, item in matched_excluded:
+            raw_status = item.get("status")
+            if not isinstance(raw_status, str) or not raw_status.strip():
+                base_result["status"] = "malformed_desired_state"
+                base_result["reason"] = (
+                    f"desired_state.excluded entry for {first_bid} missing valid string status"
+                )
+                return base_result
+            statuses.add(raw_status.strip())
         if "paused" in statuses:
             base_result["status"] = "protected_paused_binding"
             base_result["reason"] = f"binding {first_bid} is paused and strictly protected"
@@ -3769,6 +3857,8 @@ def validate_positive_applied_event_proof(entry: Any) -> tuple[bool, Optional[st
         return (False, "proof entry contains 'error' field")
     if "not_found" in entry:
         return (False, "proof entry contains 'not_found' field")
+    if "event" in entry:
+        return (False, "unsupported nested 'event' field in applied event proof")
     for flag in _POSITIVE_APPLIED_BOOL_KEYS:
         if flag in entry and entry[flag] is not True:
             return (
@@ -3818,6 +3908,8 @@ def _verify_applied_event_result(
     if status == "not_found":
         if "error" in result or any(result.get(flag) is True for flag in _POSITIVE_APPLIED_BOOL_KEYS):
             return ("error", "contradictory not_found applied_event_checker result", None)
+        if "event" in result and result["event"] is not None:
+            return ("error", "contradictory not_found applied_event_checker result contains event", None)
         return ("not_found", "", None)
     if status not in _POSITIVE_APPLIED_PROOF_STATUSES:
         reason = str(result.get("reason") or result.get("error") or "telemetry_verification_error")
@@ -4106,6 +4198,28 @@ def _plan_paper_outbox_temp_reconciliation_internal(
 
     temp_payload = parsed_temp["payload"]
     target_payload = parsed_target["payload"]
+    prot_state_filename = protection.get("state_filename")
+    if isinstance(prot_state_filename, str) and prot_state_filename:
+        prot_bid = protection.get("binding_id")
+        expected_bid = prot_bid if isinstance(prot_bid, str) and prot_bid else None
+        binding_mismatches = [
+            *_validate_outbox_payload_binding_identities(
+                temp_payload,
+                state_filename=prot_state_filename,
+                expected_binding_id=expected_bid,
+                source_label="temp",
+            ),
+            *_validate_outbox_payload_binding_identities(
+                target_payload,
+                state_filename=prot_state_filename,
+                expected_binding_id=expected_bid,
+                source_label="target",
+            ),
+        ]
+        if binding_mismatches:
+            if "payload_binding_identity_mismatch" not in blocking_reasons:
+                blocking_reasons.append("payload_binding_identity_mismatch")
+            details.setdefault("payload_binding_identity_mismatches", []).extend(binding_mismatches)
     temp_pending = sorted(temp_payload["pending"], key=lambda rec: rec["admission_no"])
     target_pending = sorted(target_payload["pending"], key=lambda rec: rec["admission_no"])
     target_pending_by_id: Dict[str, Dict[str, Any]] = {
@@ -4816,6 +4930,18 @@ def _finalize_receipt_conditional(
             owned_inode = (st.st_dev, st.st_ino)
             _write_all_bytes(staging_fd, data)
             os.fsync(staging_fd)
+            post_fsync_st = os.fstat(staging_fd)
+            if (
+                not stat.S_ISREG(post_fsync_st.st_mode)
+                or (post_fsync_st.st_dev, post_fsync_st.st_ino) != owned_inode
+                or post_fsync_st.st_size != len(data)
+            ):
+                return (
+                    False,
+                    "receipt_finalize_failed",
+                    "owned receipt staging file failed post-fsync identity/size check",
+                )
+            expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
             os.close(staging_fd)
             staging_fd = -1
             if PaperFleetReconciler._lstat_file_state(receipt_path) != ("regular", expected_pending_sig):
@@ -4823,6 +4949,12 @@ def _finalize_receipt_conditional(
                     False,
                     "receipt_changed_before_finalize",
                     "receipt changed before conditional finalize",
+                )
+            if PaperFleetReconciler._lstat_file_state(staging_path) != ("regular", expected_staging_sig):
+                return (
+                    False,
+                    "receipt_finalize_failed",
+                    "owned receipt staging file identity changed before replace",
                 )
             os.replace(staging_path, receipt_path)
             staging_replaced = True
@@ -4840,6 +4972,202 @@ def _finalize_receipt_conditional(
     if inspected["status"] != "ok" or inspected["sha256"] != expected_final_sha:
         return (False, "receipt_finalize_failed", "receipt finalize read-back verification failed")
     return (True, None, None)
+
+
+def _is_lower_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+_VALID_RECONCILIATION_ACTIONS = frozenset(
+    {"merge_and_unlink", "unlink_only_identical", "unlink_only_all_accounted"}
+)
+_VALID_VERIFIED_PROTECTION_STATUSES = frozenset(
+    {"verified_retired", "verified_retired_by_proof"}
+)
+
+
+def _validate_event_id_list(value: Any, *, field_name: str, expected_count: int) -> tuple[Optional[Set[str]], Optional[str]]:
+    if not isinstance(value, list):
+        return (None, f"receipt event_summary.{field_name} must be a list")
+    seen: Set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            return (None, f"receipt event_summary.{field_name} contains invalid event_id")
+        if item in seen:
+            return (None, f"receipt event_summary.{field_name} contains duplicate event_id {item!r}")
+        seen.add(item)
+    if len(seen) != expected_count:
+        return (
+            None,
+            f"receipt event_summary.{field_name} length {len(seen)} != expected {expected_count}",
+        )
+    return (seen, None)
+
+
+def _validate_reconciliation_receipt(
+    receipt: Any,
+    *,
+    temp_path: Path,
+    target_path: Path,
+    allowed_unlink_statuses: Set[str],
+) -> tuple[bool, Optional[str]]:
+    if not isinstance(receipt, Mapping):
+        return (False, "receipt must be a JSON object")
+    if receipt.get("schema_version") != OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA:
+        return (False, "receipt schema_version mismatch")
+    if receipt.get("temp_path") != str(temp_path) or receipt.get("target_path") != str(target_path):
+        return (False, "receipt temp_path or target_path mismatch")
+    op_auth = receipt.get("operator_authorization")
+    if not isinstance(op_auth, str) or not op_auth.strip():
+        return (False, "receipt missing valid operator_authorization")
+    reconciled_at = receipt.get("reconciled_at")
+    if not isinstance(reconciled_at, str) or not reconciled_at.strip():
+        return (False, "receipt missing valid reconciled_at")
+    action = receipt.get("action")
+    if action not in _VALID_RECONCILIATION_ACTIONS:
+        return (False, f"receipt has invalid action: {action!r}")
+    age_seconds = receipt.get("age_seconds")
+    if (
+        not isinstance(age_seconds, (int, float))
+        or isinstance(age_seconds, bool)
+        or not math.isfinite(age_seconds)
+        or age_seconds < 0
+    ):
+        return (False, f"receipt has invalid age_seconds: {age_seconds!r}")
+    unlink_status = receipt.get("unlink_status")
+    if unlink_status not in allowed_unlink_statuses:
+        return (False, f"receipt unlink_status {unlink_status!r} not allowed")
+    if unlink_status == "unlinked":
+        unlinked_at = receipt.get("unlinked_at")
+        if not isinstance(unlinked_at, str) or not unlinked_at.strip():
+            return (False, "receipt with unlink_status='unlinked' missing valid unlinked_at")
+    elif unlink_status == "pending_unlink":
+        if "unlinked_at" not in receipt or receipt["unlinked_at"] is not None:
+            return (False, "receipt with unlink_status='pending_unlink' must have unlinked_at=null")
+
+    if not target_path.name.endswith(".lifecycle-outbox.json"):
+        return (False, "target_path is not a lifecycle outbox filename")
+    expected_state_filename = target_path.name[: -len(".lifecycle-outbox.json")]
+    bp = receipt.get("binding_protection")
+    if not isinstance(bp, Mapping):
+        return (False, "receipt missing valid binding_protection object")
+    if bp.get("eligible") is not True:
+        return (False, "receipt binding_protection.eligible must be true")
+    if bp.get("status") not in _VALID_VERIFIED_PROTECTION_STATUSES:
+        return (False, f"receipt binding_protection.status invalid: {bp.get('status')!r}")
+    bp_bid = bp.get("binding_id")
+    if not isinstance(bp_bid, str) or not bp_bid.strip() or bp_bid != bp_bid.strip():
+        return (False, "receipt binding_protection missing valid binding_id")
+    if _binding_state_filename(bp_bid) != expected_state_filename:
+        return (False, "receipt binding_protection.binding_id does not match target filename")
+    if "state_filename" in bp and bp["state_filename"] != expected_state_filename:
+        return (False, "receipt binding_protection.state_filename does not match target filename")
+
+    for snap_key in ("temp_before", "target_before", "target_after"):
+        snap = receipt.get(snap_key)
+        if not isinstance(snap, Mapping):
+            return (False, f"receipt missing valid {snap_key} snapshot")
+        if type(snap.get("bytes")) is not int or snap["bytes"] <= 0:
+            return (False, f"receipt {snap_key}.bytes must be a positive integer")
+        if not _is_lower_sha256(snap.get("sha256")):
+            return (False, f"receipt {snap_key}.sha256 must be 64-char lowercase hex")
+    temp_before = receipt["temp_before"]
+    target_before = receipt["target_before"]
+    target_after = receipt["target_after"]
+    if type(target_after.get("pending_count")) is not int or target_after["pending_count"] < 0:
+        return (False, "receipt target_after.pending_count must be a non-negative integer")
+
+    if action == "unlink_only_identical":
+        if (
+            temp_before["sha256"] != target_before["sha256"]
+            or target_before["sha256"] != target_after["sha256"]
+            or target_before["bytes"] != target_after["bytes"]
+        ):
+            return (False, "receipt unlink_only_identical snapshots do not match")
+    elif action == "unlink_only_all_accounted":
+        if (
+            target_before["sha256"] != target_after["sha256"]
+            or target_before["bytes"] != target_after["bytes"]
+        ):
+            return (False, "receipt unlink_only_all_accounted target snapshots do not match")
+
+    summary = receipt.get("event_summary")
+    if not isinstance(summary, Mapping):
+        return (False, "receipt missing valid event_summary object")
+    int_fields = (
+        "temp_pending_count",
+        "target_pending_count",
+        "already_in_target_count",
+        "already_applied_in_telemetry_count",
+        "already_applied_by_proof_count",
+        "merged_count",
+        "blocked_count",
+    )
+    for field in int_fields:
+        val = summary.get(field)
+        if type(val) is not int or val < 0:
+            return (False, f"receipt event_summary.{field} must be a non-negative integer")
+    if summary["blocked_count"] != 0:
+        return (False, "receipt event_summary.blocked_count must be 0")
+
+    in_target_ids, err = _validate_event_id_list(
+        summary.get("already_in_target_event_ids"),
+        field_name="already_in_target_event_ids",
+        expected_count=summary["already_in_target_count"],
+    )
+    if err is not None or in_target_ids is None:
+        return (False, err or "invalid already_in_target_event_ids")
+    expected_applied_count = (
+        summary["already_applied_in_telemetry_count"] + summary["already_applied_by_proof_count"]
+    )
+    applied_ids, err = _validate_event_id_list(
+        summary.get("already_applied_event_ids"),
+        field_name="already_applied_event_ids",
+        expected_count=expected_applied_count,
+    )
+    if err is not None or applied_ids is None:
+        return (False, err or "invalid already_applied_event_ids")
+    merged_ids, err = _validate_event_id_list(
+        summary.get("merged_event_ids"),
+        field_name="merged_event_ids",
+        expected_count=summary["merged_count"],
+    )
+    if err is not None or merged_ids is None:
+        return (False, err or "invalid merged_event_ids")
+
+    if (in_target_ids & applied_ids) or (in_target_ids & merged_ids) or (applied_ids & merged_ids):
+        return (False, "receipt event_summary event_id sets must be pairwise disjoint")
+
+    proof_refs = summary.get("proof_refs")
+    if not isinstance(proof_refs, Mapping):
+        return (False, "receipt event_summary.proof_refs must be a JSON object")
+    for pk, pv in proof_refs.items():
+        if not isinstance(pk, str) or not pk.strip() or pk != pk.strip():
+            return (False, "receipt event_summary.proof_refs contains invalid key")
+        if not isinstance(pv, str) or not pv.strip():
+            return (False, f"receipt event_summary.proof_refs[{pk!r}] must be a non-empty string")
+    if set(proof_refs.keys()) != applied_ids:
+        return (False, "receipt event_summary.proof_refs keys must match already_applied_event_ids")
+
+    accounted_temp = (
+        summary["already_in_target_count"]
+        + summary["already_applied_in_telemetry_count"]
+        + summary["already_applied_by_proof_count"]
+        + summary["merged_count"]
+    )
+    if accounted_temp != summary["temp_pending_count"]:
+        return (False, "receipt event_summary counts do not sum to temp_pending_count")
+    if summary["target_pending_count"] + summary["merged_count"] != target_after["pending_count"]:
+        return (False, "receipt event_summary target_pending_count + merged_count != target_after.pending_count")
+    if action == "merge_and_unlink" and summary["merged_count"] <= 0:
+        return (False, "receipt merge_and_unlink requires merged_count > 0")
+    if action != "merge_and_unlink" and summary["merged_count"] != 0:
+        return (False, f"receipt {action} requires merged_count == 0")
+    return (True, None)
 
 
 def apply_paper_outbox_temp_reconciliation(
@@ -4900,24 +5228,40 @@ def apply_paper_outbox_temp_reconciliation(
 
     temp_kind, temp_lstat_sig = PaperFleetReconciler._lstat_file_state(temp_path)
     if temp_kind == "absent":
-        if (
-            receipt_state == "ok"
-            and existing_receipt is not None
-            and existing_receipt.get("schema_version") == OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA
-            and existing_receipt.get("temp_path") == str(temp_path)
-            and existing_receipt.get("target_path") == str(target_path)
-            and existing_receipt.get("unlink_status") in ("unlinked", "pending_unlink")
-        ):
-            parsed_target = parse_strict_paper_outbox_file(target_path)
-            expected_after_sha = (
-                existing_receipt.get("target_after", {}).get("sha256")
-                if isinstance(existing_receipt.get("target_after"), Mapping)
-                else None
+        if receipt_state == "ok" and existing_receipt is not None:
+            ok_rec_schema, rec_schema_err = _validate_reconciliation_receipt(
+                existing_receipt,
+                temp_path=temp_path,
+                target_path=target_path,
+                allowed_unlink_statuses={"pending_unlink", "unlinked"},
             )
-            if parsed_target["status"] != "ok" or not expected_after_sha or parsed_target["sha256"] != expected_after_sha:
+            if not ok_rec_schema:
+                return _blocked(
+                    "receipt_path_conflict",
+                    f"existing receipt failed audit validation: {rec_schema_err}",
+                )
+            parsed_target = parse_strict_paper_outbox_file(target_path)
+            rec_target_after = existing_receipt["target_after"]
+            if (
+                parsed_target["status"] != "ok"
+                or parsed_target["sha256"] != rec_target_after["sha256"]
+                or parsed_target["bytes"] != rec_target_after["bytes"]
+                or len(parsed_target["payload"]["pending"]) != rec_target_after["pending_count"]
+            ):
                 return _blocked(
                     "idempotent_target_mismatch",
-                    "existing receipt target_after sha256 does not match current target file",
+                    "existing receipt target_after snapshot does not match current target file",
+                )
+            target_after_ids = {rec["event_id"] for rec in parsed_target["payload"]["pending"]}
+            rec_summary = existing_receipt["event_summary"]
+            expected_present_ids = set(rec_summary["already_in_target_event_ids"]) | set(
+                rec_summary["merged_event_ids"]
+            )
+            rec_applied_ids = set(rec_summary["already_applied_event_ids"])
+            if not expected_present_ids.issubset(target_after_ids) or (target_after_ids & rec_applied_ids):
+                return _blocked(
+                    "idempotent_target_mismatch",
+                    "current target pending event_ids do not match receipt event accounting",
                 )
             if existing_receipt.get("unlink_status") == "pending_unlink":
                 if existing_receipt_sig is None or not existing_receipt_sha256:
@@ -4956,21 +5300,24 @@ def apply_paper_outbox_temp_reconciliation(
     # Crash-recovery resume when a matching pending_unlink receipt exists and temp is still present.
     resume_pending_unlink = False
     if receipt_state == "ok" and existing_receipt is not None:
-        temp_parsed_for_resume = parse_strict_paper_outbox_file(temp_path) if temp_kind == "regular" else None
-        existing_temp_sha = (
-            existing_receipt.get("temp_before", {}).get("sha256")
-            if isinstance(existing_receipt.get("temp_before"), Mapping)
-            else None
+        ok_rec_schema, rec_schema_err = _validate_reconciliation_receipt(
+            existing_receipt,
+            temp_path=temp_path,
+            target_path=target_path,
+            allowed_unlink_statuses={"pending_unlink"},
         )
+        if not ok_rec_schema:
+            return _blocked(
+                "receipt_path_conflict",
+                f"existing receipt failed audit validation for resume: {rec_schema_err}",
+            )
+        temp_parsed_for_resume = parse_strict_paper_outbox_file(temp_path) if temp_kind == "regular" else None
+        existing_temp_before = existing_receipt["temp_before"]
         if (
-            existing_receipt.get("schema_version") == OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA
-            and existing_receipt.get("temp_path") == str(temp_path)
-            and existing_receipt.get("target_path") == str(target_path)
-            and existing_receipt.get("unlink_status") == "pending_unlink"
-            and temp_parsed_for_resume is not None
+            temp_parsed_for_resume is not None
             and temp_parsed_for_resume["status"] == "ok"
-            and existing_temp_sha
-            and temp_parsed_for_resume["sha256"] == existing_temp_sha
+            and temp_parsed_for_resume["sha256"] == existing_temp_before["sha256"]
+            and temp_parsed_for_resume["bytes"] == existing_temp_before["bytes"]
         ):
             resume_pending_unlink = True
         else:
@@ -4983,19 +5330,19 @@ def apply_paper_outbox_temp_reconciliation(
         if existing_receipt_sig is None or not existing_receipt_sha256:
             return _blocked("receipt_path_conflict", "existing pending receipt identity is unavailable")
         target_parsed_resume = parse_strict_paper_outbox_file(target_path)
-        expected_after_sha = (
-            existing_receipt.get("target_after", {}).get("sha256")
-            if isinstance(existing_receipt.get("target_after"), Mapping)
-            else None
-        )
+        rec_target_after = existing_receipt["target_after"]
+        rec_temp_before = existing_receipt["temp_before"]
+        rec_summary = existing_receipt["event_summary"]
+        rec_binding_id = existing_receipt["binding_protection"]["binding_id"]
         if (
             target_parsed_resume["status"] != "ok"
-            or not expected_after_sha
-            or target_parsed_resume["sha256"] != expected_after_sha
+            or target_parsed_resume["sha256"] != rec_target_after["sha256"]
+            or target_parsed_resume["bytes"] != rec_target_after["bytes"]
+            or len(target_parsed_resume["payload"]["pending"]) != rec_target_after["pending_count"]
         ):
             return _blocked(
                 "resume_target_mismatch",
-                "existing pending_unlink receipt target_after sha256 does not match current target file",
+                "existing pending_unlink receipt target_after snapshot does not match current target file",
                 receipt_path=str(receipt_path),
                 unlink_status="pending_unlink",
             )
@@ -5018,10 +5365,24 @@ def apply_paper_outbox_temp_reconciliation(
                 "status": "blocked",
                 "receipt_path": str(receipt_path),
             }
-        if resume_plan["target_before"]["sha256"] != expected_after_sha:
+        if (
+            resume_plan["temp_before"]["sha256"] != rec_temp_before["sha256"]
+            or resume_plan["temp_before"]["bytes"] != rec_temp_before["bytes"]
+        ):
+            return _blocked(
+                "resume_temp_mismatch",
+                "temp snapshot drifted from pending_unlink receipt temp_before during resume verification",
+                receipt_path=str(receipt_path),
+                unlink_status="pending_unlink",
+            )
+        if (
+            resume_plan["target_before"]["sha256"] != rec_target_after["sha256"]
+            or resume_plan["target_before"]["bytes"] != rec_target_after["bytes"]
+            or resume_plan["event_summary"]["target_pending_count"] != rec_target_after["pending_count"]
+        ):
             return _blocked(
                 "resume_target_mismatch",
-                "target sha256 drifted from pending_unlink receipt target_after during resume verification",
+                "target snapshot drifted from pending_unlink receipt target_after during resume verification",
                 receipt_path=str(receipt_path),
                 unlink_status="pending_unlink",
             )
@@ -5029,6 +5390,24 @@ def apply_paper_outbox_temp_reconciliation(
             return _blocked(
                 "resume_event_verification_failed",
                 "temp still contains unmerged pending events not present in target_after",
+                receipt_path=str(receipt_path),
+                unlink_status="pending_unlink",
+            )
+        plan_summary = resume_plan["event_summary"]
+        expected_present_ids = set(rec_summary["already_in_target_event_ids"]) | set(
+            rec_summary["merged_event_ids"]
+        )
+        if (
+            rec_summary["temp_pending_count"] != plan_summary["temp_pending_count"]
+            or expected_present_ids != set(plan_summary["already_in_target_event_ids"])
+            or set(rec_summary["already_applied_event_ids"]) != set(plan_summary["already_applied_event_ids"])
+            or rec_binding_id != resume_plan["binding_protection"].get("binding_id")
+        ):
+            return _blocked(
+                "resume_receipt_audit_mismatch",
+                "pending_unlink receipt event accounting or binding_id does not match resume plan",
+                receipt_path=str(receipt_path),
+                unlink_status="pending_unlink",
             )
         pre_temp_sig = tuple(resume_plan["temp_before"]["stat_sig"])
         pre_target_sig = tuple(resume_plan["target_before"]["stat_sig"])
@@ -5072,6 +5451,15 @@ def apply_paper_outbox_temp_reconciliation(
                             unlink_status="pending_unlink",
                             **extra_prot,
                         )
+                    if fresh_prot is None or fresh_prot.get("binding_id") != rec_binding_id:
+                        extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                        return _blocked(
+                            "ambiguous_binding_identity",
+                            "binding_id changed during resume protection refresh",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                            **extra_prot,
+                        )
                     refreshed_resume_protection = fresh_prot
                     if (
                         not _check_target_locks_intact(target_path, held_locks)
@@ -5087,13 +5475,37 @@ def apply_paper_outbox_temp_reconciliation(
                         )
                 if _before_unlink_hook is not None:
                     _before_unlink_hook()
+                if protection_state_provider is not None:
+                    ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
+                        target_path.name,
+                        protection_state_provider,
+                    )
+                    if not ok_prot:
+                        extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                        return _blocked(
+                            prot_reason or "protection_refresh_failed",
+                            prot_err or "binding protection check failed before resume unlink",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                            **extra_prot,
+                        )
+                    if fresh_prot is None or fresh_prot.get("binding_id") != rec_binding_id:
+                        extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                        return _blocked(
+                            "ambiguous_binding_identity",
+                            "binding_id changed during pre-unlink resume protection refresh",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                            **extra_prot,
+                        )
+                    refreshed_resume_protection = fresh_prot
                 ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
                     temp_path=temp_path,
                     target_path=target_path,
                     receipt_path=receipt_path,
                     expected_temp_sig=pre_temp_sig,
                     expected_target_sig=pre_target_sig,
-                    expected_target_sha256=expected_after_sha,
+                    expected_target_sha256=rec_target_after["sha256"],
                     expected_receipt_sig=existing_receipt_sig,
                     expected_receipt_sha256=existing_receipt_sha256,
                     held_locks=held_locks,
@@ -5162,6 +5574,11 @@ def apply_paper_outbox_temp_reconciliation(
             "receipt_path": str(receipt_path),
         }
 
+    expected_binding_id = (
+        plan["binding_protection"].get("binding_id")
+        if isinstance(plan.get("binding_protection"), Mapping)
+        else None
+    )
     pre_temp_sig = tuple(plan["temp_before"]["stat_sig"])
     pre_target_sig = tuple(plan["target_before"]["stat_sig"])
 
@@ -5171,6 +5588,7 @@ def apply_paper_outbox_temp_reconciliation(
     pending_receipt: Optional[Dict[str, Any]] = None
     pending_receipt_sig: Optional[tuple[int, int, int, int, int, int]] = None
     pending_receipt_sha256: Optional[str] = None
+    refreshed_pre_unlink_protection: Optional[Dict[str, Any]] = None
 
     with atomic_write_guard(target_path, blocking=False) as acquired:
         if not acquired:
@@ -5224,6 +5642,13 @@ def apply_paper_outbox_temp_reconciliation(
                         prot_err or "binding protection check failed under guard",
                         **extra_prot,
                     )
+                if fresh_prot is None or fresh_prot.get("binding_id") != expected_binding_id:
+                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                    return _blocked(
+                        "ambiguous_binding_identity",
+                        "binding_id changed during under-guard protection refresh",
+                        **extra_prot,
+                    )
                 plan["binding_protection"] = fresh_prot
                 if (
                     not _check_target_locks_intact(target_path, held_locks)
@@ -5265,8 +5690,64 @@ def apply_paper_outbox_temp_reconciliation(
                     merged_bytes = merged_text.encode("utf-8")
                     _write_all_bytes(staging_fd, merged_bytes)
                     os.fsync(staging_fd)
+                    post_fsync_st = os.fstat(staging_fd)
+                    if (
+                        not stat.S_ISREG(post_fsync_st.st_mode)
+                        or (post_fsync_st.st_dev, post_fsync_st.st_ino) != owned_staging_inode
+                        or post_fsync_st.st_size != len(merged_bytes)
+                    ):
+                        return _blocked(
+                            "staging_changed_before_replace",
+                            "owned staging file failed post-fsync identity/size verification",
+                        )
+                    expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
                     os.close(staging_fd)
                     staging_fd = -1
+                    if protection_state_provider is not None:
+                        ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
+                            target_path.name,
+                            protection_state_provider,
+                        )
+                        if not ok_prot:
+                            extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                            return _blocked(
+                                prot_reason or "protection_refresh_failed",
+                                prot_err or "binding protection check failed before replace",
+                                **extra_prot,
+                            )
+                        if fresh_prot is None or fresh_prot.get("binding_id") != expected_binding_id:
+                            extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                            return _blocked(
+                                "ambiguous_binding_identity",
+                                "binding_id changed during pre-replace protection refresh",
+                                **extra_prot,
+                            )
+                        plan["binding_protection"] = fresh_prot
+                    if not _check_target_locks_intact(target_path, held_locks):
+                        return _blocked(
+                            "target_lock_changed",
+                            "target lock file changed during staging I/O before replace",
+                        )
+                    if PaperFleetReconciler._lstat_file_state(target_path) != ("regular", pre_target_sig):
+                        return _blocked(
+                            "stat_changed_before_replace",
+                            "target changed during staging I/O before replace",
+                        )
+                    if PaperFleetReconciler._lstat_file_state(temp_path) != ("regular", pre_temp_sig):
+                        return _blocked(
+                            "stat_changed_before_replace",
+                            "temp changed during staging I/O before replace",
+                        )
+                    if PaperFleetReconciler._lstat_file_state(receipt_path)[0] != "absent":
+                        return _blocked(
+                            "receipt_path_conflict",
+                            f"receipt already exists at {receipt_path}",
+                        )
+                    if PaperFleetReconciler._lstat_file_state(staging_path) != ("regular", expected_staging_sig):
+                        return _blocked(
+                            "staging_changed_before_replace",
+                            "owned staging file identity changed before replace",
+                        )
                     os.replace(staging_path, target_path)
                     staging_replaced = True
                     _fsync_dir(target_path.parent)
@@ -5283,6 +5764,9 @@ def apply_paper_outbox_temp_reconciliation(
                 if (
                     post_target["status"] != "ok"
                     or post_target["sha256"] != plan["target_after"]["sha256"]
+                    or post_target["stat_sig"] is None
+                    or owned_staging_inode is None
+                    or (post_target["stat_sig"][0], post_target["stat_sig"][1]) != owned_staging_inode
                 ):
                     return _blocked(
                         "post_merge_verification_failed",
@@ -5318,6 +5802,31 @@ def apply_paper_outbox_temp_reconciliation(
 
             if _before_unlink_hook is not None:
                 _before_unlink_hook()
+
+            if protection_state_provider is not None:
+                ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
+                    target_path.name,
+                    protection_state_provider,
+                )
+                if not ok_prot:
+                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                    return _blocked(
+                        prot_reason or "protection_refresh_failed",
+                        prot_err or "binding protection check failed before unlink",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                        **extra_prot,
+                    )
+                if fresh_prot is None or fresh_prot.get("binding_id") != expected_binding_id:
+                    extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
+                    return _blocked(
+                        "ambiguous_binding_identity",
+                        "binding_id changed during pre-unlink protection refresh",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                        **extra_prot,
+                    )
+                refreshed_pre_unlink_protection = fresh_prot
 
             ok_pre, pre_code, pre_err = _verify_pre_unlink_state(
                 temp_path=temp_path,
@@ -5355,6 +5864,8 @@ def apply_paper_outbox_temp_reconciliation(
     assert pending_receipt_sig is not None
     assert pending_receipt_sha256 is not None
     final_receipt = deepcopy(pending_receipt)
+    if refreshed_pre_unlink_protection is not None:
+        final_receipt["binding_protection"] = refreshed_pre_unlink_protection
     final_receipt["unlink_status"] = "unlinked"
     final_receipt["unlinked_at"] = _iso_now()
     ok_final, _final_code, final_err = _finalize_receipt_conditional(
@@ -5379,7 +5890,7 @@ def apply_paper_outbox_temp_reconciliation(
         "receipt_path": str(receipt_path),
         "unlink_status": "unlinked",
         "age_seconds": plan["age_seconds"],
-        "binding_protection": plan["binding_protection"],
+        "binding_protection": final_receipt["binding_protection"],
         "temp_before": plan["temp_before"],
         "target_before": plan["target_before"],
         "target_after": plan["target_after"],

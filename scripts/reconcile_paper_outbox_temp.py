@@ -176,9 +176,10 @@ def _build_file_applied_checker(
         for entry in raw:
             if not isinstance(entry, Mapping):
                 return (None, "--applied-events-file list entries must be objects")
-            eid = str(entry.get("event_id") or "").strip()
-            if not eid:
+            raw_eid = entry.get("event_id")
+            if not isinstance(raw_eid, str) or not raw_eid.strip():
                 return (None, "--applied-events-file entry missing event_id")
+            eid = raw_eid.strip()
             err = _validate_and_register(eid, entry)
             if err:
                 return (None, err)
@@ -192,7 +193,13 @@ def _build_file_applied_checker(
             for eid_key, entry in events_field.items():
                 if not isinstance(entry, Mapping):
                     return (None, f"--applied-events-file events[{eid_key!r}] must be an object")
-                eid = str(entry.get("event_id") or eid_key).strip()
+                if "event_id" in entry:
+                    raw_eid = entry["event_id"]
+                    if not isinstance(raw_eid, str) or not raw_eid.strip():
+                        return (None, f"--applied-events-file events[{eid_key!r}] has invalid event_id")
+                    eid = raw_eid.strip()
+                else:
+                    eid = str(eid_key).strip()
                 if eid != str(eid_key).strip():
                     return (
                         None,
@@ -205,9 +212,10 @@ def _build_file_applied_checker(
             for entry in events_field:
                 if not isinstance(entry, Mapping):
                     return (None, "--applied-events-file events entries must be objects")
-                eid = str(entry.get("event_id") or "").strip()
-                if not eid:
+                raw_eid = entry.get("event_id")
+                if not isinstance(raw_eid, str) or not raw_eid.strip():
                     return (None, "--applied-events-file events entry missing event_id")
+                eid = raw_eid.strip()
                 err = _validate_and_register(eid, entry)
                 if err:
                     return (None, err)
