@@ -6233,7 +6233,30 @@ def _experience_pressure_turn(pressure, revision):
     return persona, obs, case, args
 
 
-def _expand_case_fields(case):
+def _vary_experience_pressure_inputs(persona, obs, case):
+    # Same Dec 30 floor with distinct source IDs, excerpts, bundles and
+    # observations. Only the owner packet, query and policy are shared.
+    persona["mandate"] = "M" * 1972
+    for group in case["groups"].values():
+        for i, row in enumerate(group["items"]):
+            if row["kind"] in ("removed_member", "search_excerpt", "lesson_candidate_status"):
+                row["source_id"] = str(i) + row["source_id"][1:]
+                row["excerpt"] = str(i) + row["excerpt"][1:]
+                if row["kind"] == "search_excerpt":
+                    row["evidence_bundle_id"] = str(i) + row["evidence_bundle_id"][1:]
+                if row["kind"] == "lesson_candidate_status":
+                    row["subject_fields"] = dict(
+                        lesson_candidate_id=row["source_id"], status="draft", reason="human_endorsement_required",
+                        human_endorsement_required=True, next_owner_route="operator_trade_journal_review",
+                        source_packet_id="x" * 75, source_recorded_at="x" * 18)
+            row["item_id"] = f"{row['group']}:{row['kind']}:{row['source_id']}"
+    obs["observations"] = [
+        dict(date=f"2026-12-{i+1:02d}", source_ref="pool_risk_snapshot:" + "x" * 45 + f":2026-12-{i+1:02d}:" + "a" * 12,
+             gross_notional=0.0, gross_limit=1.0, drawdown=i / 1000, drawdown_limit=0.2) for i in range(19)]
+    obs["telemetry"][0]["pool_observations"] = obs["observations"][-1:]
+
+
+def _expand_case_fields(case, actions=None):
     result = copy.deepcopy(case)
     for group in result["groups"].values():
         shared = group.pop("shared_by_kind", {})
@@ -6248,21 +6271,34 @@ def _expand_case_fields(case):
                 item["subject_fields"].update(fields.pop("subject_fields"))
             assert not (fields.keys() & item.keys())
             item.update(fields)
+            for lane in ("runnable", "verified_results"):
+                for idx, row in enumerate((actions or {}).get(lane, [])):
+                    for key in ("subject_fields", "evidence_refs"):
+                        value = item.get(key)
+                        if isinstance(value, dict) and "observe_ref" in value:
+                            value["observe_ref"] = value["observe_ref"].replace(
+                                f".{lane}[{idx}]", f".{lane}[ticket_id={row['ticket_id']}]")
     return result
 
 
 def _expand_observations(sent):
     cols = sent.pop("observation_columns")
-    sent["observations"] = [dict(zip(cols, values, strict=True)) for values in sent["observations"]]
+    common = sent.pop("observation_constants", {})
+    assert not set(cols).intersection(common)
+    sent["observations"] = [dict(zip(cols, values, strict=True), **common) for values in sent["observations"]]
 
 
 @pytest.mark.parametrize("revision", [False, True])
-@pytest.mark.parametrize("pressure", _P3B_PRESSURE, ids=["Dec28", "Dec29", "Dec30"])
-def test_p3b_pressure_preserves_complete_experience_and_meeting_material(pressure, revision):
+@pytest.mark.parametrize("pressure,varied", [
+    *[(p, False) for p in _P3B_PRESSURE], (_P3B_PRESSURE[-1], True),
+], ids=["Dec28", "Dec29", "Dec30", "Dec30-distinct"])
+def test_p3b_pressure_preserves_complete_experience_and_meeting_material(pressure, varied, revision):
     from services.persona.tool_experience import evaluate_tool_experience_decisions
 
     c = regime_consumer
     persona, obs, case, args = _experience_pressure_turn(pressure, revision)
+    if varied:
+        _vary_experience_pressure_inputs(persona, obs, case)
     before = copy.deepcopy((persona, obs, case, args))
     cuts = {}
     prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts)
@@ -6270,9 +6306,13 @@ def test_p3b_pressure_preserves_complete_experience_and_meeting_material(pressur
     assert (persona, obs, case, args) == before
     _, sent, cycle = _prompt_parts(prompt)
     first, second = obs["tool_experiences"]
-    assert sent["tool_experiences"] == [first]
-    assert cuts == {"tool_experiences": dict(before=sum(pressure[1]) + 3, after=pressure[1][0] + 2, removed=1)}
-    assert second["canonical_ref"] not in prompt
+    kept = 2 if pressure == _P3B_PRESSURE[0] and not revision else 1
+    assert sent["tool_experiences"] == obs["tool_experiences"][:kept]
+    if kept == 1:
+        assert cuts == {"tool_experiences": dict(before=sum(pressure[1]) + 3, after=pressure[1][0] + 2, removed=1)}
+        assert second["canonical_ref"] not in prompt
+    else:
+        assert not cuts
     assert "only shown Observe.tool_experiences canonical_ref" in prompt
     assert "if version or grant changed" in prompt
     assert ("ProposalCaseFiles: " in prompt) == revision
@@ -6282,27 +6322,30 @@ def test_p3b_pressure_preserves_complete_experience_and_meeting_material(pressur
     expected = c._compact_action_snapshot_fields(c._bound_prior_submission_excerpts(bounded, 0))
     expected = c._bound_action_source_excerpts(expected, 0, keep_meeting=True)
     _expand_observations(sent)
-    assert sent == {**expected, "tool_experiences": [first]}
+    assert sent == {**expected, "tool_experiences": obs["tool_experiences"][:kept]}
     excerpts = [r["excerpt"] for row in sent["meeting_actions"]["runnable"] for r in row["evidence_refs"]]
     assert len(excerpts) == 10 and sum(len(s.encode()) for s in excerpts) == 2821
     projected = c._project_case_file_for_prompt(c._project_case_history_for_prompt(case, removed=removed), bounded)
-    expanded = _expand_case_fields(cycle)
+    expanded = _expand_case_fields(cycle, sent["meeting_actions"])
     for group in ("facts", "similar_history", "lessons"):
         assert expanded["groups"][group] == projected["groups"][group]
     assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
 
-    shown = c._shown_tool_experience_refs(obs, cuts["tool_experiences"]["removed"])
-    assert shown == {first["canonical_ref"]}
+    shown = c._shown_tool_experience_refs(obs, cuts.get("tool_experiences", {}).get("removed", 0))
+    assert shown == {row["canonical_ref"] for row in sent["tool_experiences"]}
     proposal = CaseFileProposal(kind="no_action", reason="Recheck provider outage", evidence_refs=[],
                                 case_file_item_ids=[first["canonical_ref"]],
                                 parameters={"tool_experience_ref": first["canonical_ref"],
                                             "tool_experience_disposition": "adopted"})
     c.check_proposal_citations(proposal, case, shown)
-    for ref in (second["canonical_ref"], first["memory_id"], first["source_event_id"], *first["source_refs"],
+    for ref in (*(row["canonical_ref"] for row in obs["tool_experiences"][kept:]),
+                first["memory_id"], first["source_event_id"], *first["source_refs"],
                 "persona_memory:other-persona", "persona_memory:expired"):
         with pytest.raises(c.CaseFileCitationError):
             c.check_proposal_citations(proposal.model_copy(update={"case_file_item_ids": [ref]}), case, shown)
-    decision, = evaluate_tool_experience_decisions(sent["tool_experiences"], c.CaseFileTurnOutput(proposals=[proposal]))
+    decisions = evaluate_tool_experience_decisions(sent["tool_experiences"], c.CaseFileTurnOutput(proposals=[proposal]))
+    assert len(decisions) == kept and not any(d["cited_in_proposals"] for d in decisions[1:])
+    decision = decisions[0]
     assert decision["disposition"] == "stale_unverified_ignored"
     assert decision["canonical_ref"] == first["canonical_ref"] and decision["confounder_count"] == 2
 
@@ -6316,8 +6359,8 @@ def test_shared_fields_are_local_lossless_and_never_complete_legacy_rows():
     legacy[0].update(source_id="not-a-suffix", subject_fields={"status": None})
     case = {"groups": {"facts": {"items": [*rows, *legacy, {"case_file_ref": "CaseFile", "item_id": "a"}]}}}
     before = copy.deepcopy(case)
-    compact = c._share_case_fields(case)
-    assert compact != case == before and c._share_case_fields(compact) == compact
+    compact = c._share_case_fields(case, {})
+    assert compact != case == before and c._share_case_fields(compact, {}) == compact
     assert c._json_equal(_expand_case_fields(compact), before)
     assert "score" not in compact["groups"]["facts"]["shared_by_kind"]["lesson"]
     mixed = {"observations": [{"date": "one"}, {"other": "two"}]}
@@ -6402,7 +6445,7 @@ def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(mon
     assert (obs, case) == before
     _, observe, sent_case = _prompt_parts(prompt)
     _expand_observations(observe)
-    sent_case = _expand_case_fields(sent_case)
+    sent_case = _expand_case_fields(sent_case, observe["meeting_actions"])
     # The zero-preview floor must still match exactly after removing the restored text.
     stripped = c._bound_action_source_excerpts(observe, 0)
     assert {k: v for k, v in stripped.items() if k not in sections} == (

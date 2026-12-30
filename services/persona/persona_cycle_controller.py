@@ -791,7 +791,23 @@ def _common_fields(rows):
             if all(k in row and _json_equal(v, row[k]) for row in rows[1:])}
 
 
-def _share_case_fields(case):
+def _meeting_anchor_paths(observe):
+    """Shorten only unambiguous ticket selectors. Both paths target the same Observe row."""
+    actions = observe.get("meeting_actions") or {}
+    paths = {}
+    for lane in ("runnable", "verified_results"):
+        rows = actions.get(lane, [])
+        counts = Counter(r.get("ticket_id") for r in rows if isinstance(r.get("ticket_id"), str))
+        for index, row in enumerate(rows):
+            tid = row.get("ticket_id")
+            if isinstance(tid, str) and tid and counts[tid] == 1:
+                base = f"Observe.meeting_actions.{lane}"
+                for suffix in ("", ".evidence_refs"):
+                    paths[f"{base}[ticket_id={tid}]{suffix}"] = f"{base}[{index}]{suffix}"
+    return paths
+
+
+def _share_case_fields(case, paths):
     """Factor exact duplicates within a group and kind. Keep citation IDs and search previews local."""
     groups = dict(case.get("groups", {}))
     for name, group in groups.items():
@@ -803,6 +819,12 @@ def _share_case_fields(case):
         by_kind = {}
         for item in compact:
             kind = item.get("kind")
+            if kind in ("meeting_action_ticket", "meeting_action_result"):
+                for key in ("subject_fields", "evidence_refs"):
+                    value = item.get(key)
+                    ref = value.get("observe_ref") if isinstance(value, Mapping) else None
+                    if isinstance(ref, str) and ref in paths:
+                        item[key] = {**value, "observe_ref": paths[ref]}
             if isinstance(kind, str) and kind:
                 by_kind.setdefault(kind, []).append(item)
         shared = {}
@@ -843,11 +865,15 @@ def _share_case_fields(case):
 def _share_observation_keys(observe):
     """Retain every observation in order (including Observe.observations slice targets)."""
     rows = observe.get("observations")
-    if (not isinstance(rows, list) or len(rows) < 2 or "observation_columns" in observe
+    if (not isinstance(rows, list) or len(rows) < 2
+            or "observation_columns" in observe or "observation_constants" in observe
             or not all(isinstance(row, Mapping) and row.keys() == rows[0].keys() for row in rows)):
         return observe
-    columns = list(rows[0])
+    common = _common_fields(rows)
+    columns = [key for key in rows[0] if key not in common]
     table = {"observation_columns": columns, "observations": [[r[k] for k in columns] for r in rows]}
+    if common:
+        table["observation_constants"] = common
     if len(_compact_json(table).encode()) < len(_compact_json({"observations": rows}).encode()):
         return {**observe, **table}
     return observe
@@ -891,11 +917,15 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
         return _largest_fitting_preview(lambda n: render(with_meeting(n)),
                                         _action_source_excerpt_max_bytes(base), best, budget)
 
-    def previews(limit, cycle_case, proposal_cases):
-        return (_bound_search_excerpts(cycle_case, limit),
-                {k: _bound_search_excerpts(v, limit) for k, v in proposal_cases.items()})
+    def previews(limit, paths=None):
+        def project(cf):
+            bounded = _bound_search_excerpts(cf, limit)
+            return _share_case_fields(bounded, paths) if paths is not None else bounded
 
-    cycle, proposals = previews(0, case, cases)
+        return project(case), {k: project(v) for k, v in cases.items()}
+
+    paths = None
+    cycle, proposals = previews(0)
     floor = render(required, cycle, proposals)
     size = len(floor.encode())
     shown = required
@@ -906,12 +936,11 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
             and "tool_experiences" in _ADVISORY_OBSERVE_SECTIONS
             and len(render({**required, "tool_experiences": experiences[:1]}, cycle, proposals).encode()) > budget):
         compact = _share_observation_keys(required)
-        compact_case = _share_case_fields(case)
-        compact_cases = {k: _share_case_fields(v) for k, v in cases.items()}
-        zero = previews(0, compact_case, compact_cases)
+        anchors = _meeting_anchor_paths(required)
+        zero = previews(0, anchors)
         first = {**compact, "tool_experiences": experiences[:1]}
         if len(render(first, *zero).encode()) <= budget:
-            case, cases = compact_case, compact_cases
+            paths = anchors
             cycle, proposals = zero
             shown = compact
             floor = render(shown, cycle, proposals)
@@ -938,7 +967,7 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
         maximum = max((len(i["excerpt"].encode()) for cf in (case, *cases.values())
                        for i in cf.get("groups", {}).get("evidence", {}).get("items", [])
                        if i.get("kind") == "search_excerpt" and isinstance(i.get("excerpt"), str)), default=0)
-        return _largest_fitting_preview(lambda n: render(shown, *previews(n, case, cases)), maximum, floor, budget)
+        return _largest_fitting_preview(lambda n: render(shown, *previews(n, paths)), maximum, floor, budget)
     if failure_details is not None:
         # Fixed buckets, no owner-provided keys or text in the failure record.
         parts = {"case_file": len(_compact_json(cycle).encode()),
