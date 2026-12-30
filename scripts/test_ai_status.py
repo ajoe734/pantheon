@@ -5383,6 +5383,182 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(preflight[ai_status.DELIVERY_BINDING_KEY]["pr"], 4820)
         admission.assert_called_once()
 
+    @contextlib.contextmanager
+    def _archive_handoff(self, *, reviewer="Claude", author="Codex2"):
+        """Real handoff, isolated TaskStore and audit. Stub Git, GitHub and worker identity."""
+        task = self.state["tasks"][0]
+        task.update(status="in_progress", generation=2)
+        self.state["handoffs"] = []
+        archive = self._test_root / "archive/logs/ai-activity-log.jsonl-0001.gz"
+        archive.parent.mkdir(parents=True)
+        hop = audited_reassignment_event(new_owner="Codex", timestamp="2026-11-18T06:00:00Z")
+        archive.write_bytes(gzip.compress((json.dumps(hop) + "\n").encode()))
+        binding = self._review_admission_binding(dict(
+            kind="pull_request", pr=4820, head_sha="a" * 40, head_branch="task/REG-002", base="dev",
+        ))
+        commits = [(f"{i:040x}", author, "2026-11-18T05:00:00Z") for i in range(9)]
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            journal = Path(directory) / "events.jsonl"
+            ai_status.append_state_commit(journal, self.state, source="migration")
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "AI_NAME": "Codex", ai_status.TASK_STATE_STORE_MODE_ENV: "authoritative",
+                ai_status.TASK_STATE_EVENT_LOG_ENV: str(journal),
+                common.CANONICAL_TASK_STATE_IDENTITY_ENV: _canonical_state_identity_json(
+                    self._test_root, journal),
+            }))
+            for name in ("validate_status_command_runtime_binding", "validate_status_root_binding",
+                         "refresh_derived_status_views_if_current"):
+                stack.enter_context(mock.patch.object(ai_status, name))
+            stack.enter_context(mock.patch.object(ai_status, "reviewer_authored_head_message", return_value=""))
+            stack.enter_context(mock.patch.object(ai_status, "run_git_command", return_value=f"Reviewer: {reviewer}"))
+            stack.enter_context(mock.patch.object(ai_status, "_task_commit_agents", return_value=commits))
+            lease = stack.enter_context(mock.patch.object(ai_status, "validate_active_status_command_lease"))
+            admit = stack.enter_context(mock.patch.object(
+                ai_status, "resolve_handoff_delivery_binding", return_value=binding))
+            yield archive, journal, lease, admit
+
+    def test_archive_handoff_allows_other_writers_during_decode(self):
+        context = multiprocessing.get_context("fork")
+        start, supervisor, worker = (context.Event() for _ in range(3))
+        with self._archive_handoff() as (archive, journal, lease, admit):
+            config = ai_status.load_config()
+
+            def contend(runtime):
+                if runtime:
+                    assert start.wait(10)
+                    with ai_status.runtime_state_lock(config, shared=False, nonblocking=True):
+                        pass
+                    supervisor.set()
+                else:
+                    assert supervisor.wait(10)
+                    with (
+                        ai_status.runtime_state_lock(config, shared=True, nonblocking=True),
+                        ai_status.canonical_task_state_lock(shared=False, nonblocking=True),
+                        task_state_store._store_lock(journal, shared=False),
+                        ai_status.activity_audit_lock_file(self._test_log_file, shared=False, nonblocking=True),
+                    ):
+                        worker.set()
+
+            processes = [context.Process(target=contend, args=(runtime,)) for runtime in (True, False)]
+            for process in processes:
+                process.start()
+            opened = []
+            real_open = gzip.open
+
+            def decode(path, *args, **kwargs):
+                if path == archive:
+                    opened.append(path)
+                    start.set()
+                    self.assertTrue(worker.wait(15))
+                    self.assertEqual(lease.call_count, 1)
+                return real_open(path, *args, **kwargs)
+
+            try:
+                with (
+                    mock.patch.object(gzip, "open", decode),
+                    mock.patch.object(ai_status, "_verified_done_owner_reassignment",
+                                      wraps=ai_status._verified_done_owner_reassignment) as verify,
+                ):
+                    self.assertEqual(ai_status.main(["ai_status.py", "handoff", "REG-002", "Claude", "Review"]), 0)
+            finally:
+                for process in processes:
+                    process.join(10)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(5)
+                    self.assertEqual(process.exitcode, 0)
+            self.assertEqual(opened, [archive])
+            self.assertEqual(verify.call_count, 9)
+            self.assertEqual((lease.call_count, admit.call_count), (2, 2))
+            self.assertEqual(ai_status.load_state()["tasks"][0]["status"], "review")
+            self.assertIn("handoff", [json.loads(row)["type"] for row in self._test_log_file.read_text().splitlines()])
+
+    def test_archive_handoff_checks_current_task_lease_and_delivery_before_write(self):
+        with self._archive_handoff() as (_, journal, lease, admit):
+            binding = admit.return_value
+            args = ["ai_status.py", "handoff", "REG-002", "Claude", "Review"]
+            admit.side_effect = [binding, dict(binding, head_sha="b" * 40)]
+            with self.assertRaisesRegex(SystemExit, "delivery changed"):
+                ai_status.main(args)
+            admit.side_effect = None
+            lease.side_effect = [None, RuntimeError("lost lease")]
+            with self.assertRaisesRegex(RuntimeError, "lost lease"):
+                ai_status.main(args)
+            lease.side_effect = None
+            self.assertEqual(len(load_events(journal)), 1)
+            original = ai_status.canonical_external_mutation_preflight
+
+            def reassign(*args):
+                result = original(*args)
+                state = ai_status.load_state()
+                state["tasks"][0].update(generation=3, reviewer="Antigravity")
+                ai_status.append_state_commit(journal, state, source="test")
+                return result
+
+            with (
+                mock.patch.object(ai_status, "canonical_external_mutation_preflight", reassign),
+                self.assertRaisesRegex(SystemExit, "changed after external review evidence"),
+            ):
+                ai_status.main(args)
+            self.assertEqual(len(load_events(journal)), 2)
+            self.assertEqual(ai_status.load_state()["tasks"][0]["status"], "in_progress")
+            self.assertEqual(self._test_log_file.read_bytes(), b"")
+
+    def test_archive_handoff_rechecks_prefix_and_late_events(self):
+        with self._archive_handoff() as (archive, journal, _, _):
+            args = ["REG-002", "Claude", "Review"]
+            preflight = ai_status.canonical_external_mutation_preflight("handoff", args)
+            with mock.patch.object(ai_status, "canonical_external_mutation_preflight", return_value=preflight):
+                def refuse(reason):
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        ai_status.main(["ai_status.py", "handoff", *args])
+                    self.assertEqual(len(load_events(journal)), 1)
+
+                with mock.patch.object(ai_status, "_task_commit_agents", return_value=[]):
+                    refuse("commits changed")
+                # A conflicting late hop must invalidate the previously valid proof
+                # both before and after a real rotation.
+                hop = audited_reassignment_event(old_owner="Codex", new_owner="Claude2",
+                                                 timestamp="2026-11-18T07:00:00Z")
+                self._test_log_file.write_text(json.dumps(hop) + "\n")
+                refuse("no audited")
+                with (mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                      mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0)):
+                    self.assertIsNotNone(_rotate_activity_log_for_test(self._test_log_file))
+                refuse("no audited")
+                with self._test_log_file.open("ab") as log:
+                    log.write(b'{"k":1,"k":2}\n')
+                with self.assertRaises(common.DuplicateActivityJSONKeyError):
+                    ai_status.main(["ai_status.py", "handoff", *args])
+                earlier = archive.with_name(archive.name.replace("0001", "0000"))
+                earlier.write_bytes(gzip.compress(b'{}\n'))
+                refuse("sources changed")
+                earlier.unlink()
+                data, st = archive.read_bytes(), archive.stat()
+                earlier.write_bytes(data)
+                os.utime(earlier, ns=(st.st_atime_ns, st.st_mtime_ns))
+                earlier.replace(archive)
+                refuse("sources changed")
+                archive.unlink()
+                refuse("sources changed")
+
+    def test_archive_handoff_skips_clean_trailers_and_checks_reviewer_only_drift(self):
+        args = ["ai_status.py", "handoff", "REG-002", "Claude", "Review"]
+        with self._archive_handoff(author="Codex") as (archive, journal, _, admit):
+            with mock.patch.object(ai_status, "activity_audit_source_paths_unlocked") as paths:
+                ai_status.canonical_external_mutation_preflight("handoff", args[2:])
+                paths.assert_not_called()
+            admit.assert_called_once()
+            hop = audited_reassignment_event(old_owner="Codex", new_owner="Codex",
+                                             old_reviewer="Antigravity", new_reviewer="Claude")
+            archive.write_bytes(gzip.compress((json.dumps(hop) + "\n").encode()))
+            with (
+                mock.patch.object(ai_status, "run_git_command", return_value="Reviewer: Antigravity"),
+                self.assertRaisesRegex(SystemExit, "audited reassignment replaced"),
+            ):
+                ai_status.main(args)
+            self.assertEqual(len(load_events(journal)), 1)
+
     def test_failed_handoff_admission_never_recovers_pending_outboxes(self) -> None:
         task = self.state["tasks"][0]
         task["status"] = "in_progress"
