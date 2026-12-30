@@ -743,3 +743,15 @@ def test_r22_broker_published_session_is_requested_and_written(monkeypatch: pyte
         records = _broker_refresh({"symbols": ["2330"], "run_date": "2026-12-24"})
     assert opened.call_count == 1
     assert records and {r.source_id.split(":")[2] for r in records} == {"2026-12-24"}
+
+
+def test_r23_branch_detail_row_with_two_dates_is_refused() -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanBrokerDailyReportAdapter
+
+    row = {"date": "2026-12-24", "mdate": "2026-12-25", "stock_id": "2330", "securities_trader": "A",
+           "securities_trader_id": "1001", "buy": 1, "sell": 0}
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    with pytest.raises(SourceEvidenceError, match="also states dates"):
+        adapter.branch_detail_records_from_payload([row])
+    assert adapter.branch_detail_records_from_payload([{**row, "mdate": "2026-12-24"}])

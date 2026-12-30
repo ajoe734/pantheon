@@ -979,6 +979,10 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
             if not symbol or not date or not (broker or broker_id):
                 continue
+            day = parse_strict_finmind_broker_date(date)
+            conflicts = broker_stated_date_conflicts((row,), day) if day else []
+            if conflicts:
+                raise SourceEvidenceError(f"FinMind broker branch row of {date} also states dates {conflicts}")
             bucket = grouped.setdefault(
                 (date, symbol, broker_id, broker),
                 {"date": date, "symbol": symbol, "broker": broker, "broker_id": broker_id or None,

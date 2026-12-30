@@ -970,3 +970,30 @@ def test_r21_a_date_without_a_broker_report_costs_no_request_and_is_never_comple
 @pytest.mark.parametrize("day", ["2026-12-24", "2026-12-28"])
 def test_r21_a_published_trading_date_is_accepted(day: str) -> None:
     assert fbb.broker_trade_date_error(day, datetime(2026, 12, 28, 13, 0, tzinfo=timezone.utc)) is None
+
+
+@pytest.mark.parametrize("field", ["source_id_date", "connector_id", "event_time"])
+def test_r23_stored_identity_conflict_is_not_complete_and_is_fetched_again(tmp_path, monkeypatch, field):
+    owner = fm.FinMindTaiwanBrokerDailyReportAdapter
+    real, tampered = owner.compact_keyed_records, []
+
+    def tamper_first(self, *args, **kwargs):
+        records = real(self, *args, **kwargs)
+        if not tampered:
+            buy = next(r for r in records if ":buy:" in r["source_id"])
+            if field == "source_id_date":
+                buy["source_id"] = buy["source_id"].replace(DAY, "2026-11-27")
+            elif field == "connector_id":
+                buy["connector_id"] = "tw-other"
+            else:
+                buy["metadata"]["event_time"] = "2026-11-27T00:00:00+08:00"
+            tampered.append(buy)
+        return records
+
+    monkeypatch.setattr(owner, "compact_keyed_records", tamper_first)
+    result = run(tmp_path, Fetcher(), {"1101", "2330"})
+    assert tampered and result["status"] != "complete", result
+    check = fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols={"1101", "2330"}, now=NOW)
+    assert not check["passed"] and check["coverage"]["identity_conflict_count"] == 1, check
+    again = Fetcher()
+    assert run(tmp_path, again, {"1101", "2330"})["status"] != "already_complete" and again.calls
