@@ -1338,6 +1338,7 @@ def build_postgres_event_reader(
                             return {"complete": False, "reason": "ladder_order_conflict"}
                         previous = key
                         seen[eid] = bid
+                        event["ingested_seq"] = row["ingested_seq"]  # the order ingest accepted it
                         events.append(event)
         if total is None or len(events) != total:
             return {"complete": False, "reason": "ladder_page_gap"}

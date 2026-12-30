@@ -98,6 +98,17 @@ def postgres():
         pytest.skip(str(exc))
 
 
+def _unsequenced(result):
+    """A read without the ``ingested_seq`` every returned event carries, one distinct integer each."""
+    out = dict(result)
+    for key in ("events", "retained_events"):
+        if key in out:
+            sequences = [e["ingested_seq"] for e in out[key]]
+            assert all(isinstance(n, int) for n in sequences) and len(set(sequences)) == len(sequences)
+            out[key] = [{k: v for k, v in e.items() if k != "ingested_seq"} for e in out[key]]
+    return out
+
+
 @pytest.mark.parametrize("index", range(3))
 @pytest.mark.parametrize("idle", [True, False])
 def test_multi_binding_read(postgres, index, idle):
@@ -107,7 +118,7 @@ def test_multi_binding_read(postgres, index, idle):
     source = postgres([foreign, *reversed(events)])
     read = source.pool_risk_ladder_events
     result = read(**scope)
-    assert result == {"complete": True, "events": events}
+    assert _unsequenced(result) == {"complete": True, "events": events}
     policies = [e["metadata"].get("risk_policy_facts") for e in result["events"]]
     assert policies[:-20] == [None] * (3, 3, 7)[index]
     assert [p["risk_policy_version"] for p in policies[-20:]] == ["2.0"] * 6 + ["3.0"] * 14
@@ -115,7 +126,7 @@ def test_multi_binding_read(postgres, index, idle):
     # The same pool still supports the existing account anchor query.
     anchors = source.paper_account_snapshot(scope["binding_ids"], "tenant-dev")
     assert anchors["complete"] and len(anchors["events"]) == (0 if idle else 3)
-    assert read(**dict(scope, expected_event_bindings=None)) == {
+    assert _unsequenced(read(**dict(scope, expected_event_bindings=None))) == {
         "complete": False, "reason": "ladder_coverage_unverified", "retained_events": events,
     }
     assert not read(**dict(scope, tenant_id="foreign"))["complete"]
@@ -139,7 +150,7 @@ def test_same_day_overwrite_and_retention_loss(postgres, idle):
     # Same timestamp is resolved by ingested_seq, even for non-lexical ids.
     for order in ([late, early, pair, unavailable], events):
         read = postgres(order).pool_risk_ladder_events
-        assert read(**scope) == {"complete": True, "events": events}
+        assert _unsequenced(read(**scope)) == {"complete": True, "events": events}
     postgres(events[1:])
     assert read(**scope) == {"complete": False, "reason": "ladder_coverage_gap"}
 
@@ -149,7 +160,7 @@ def test_real_page_boundaries_and_limits(postgres):
     events = [dict(base, event_id=f"row-{n}", metadata={}) for n in range(5001)]
     for count in (100, 101, 5000):
         read = postgres(events[:count]).pool_risk_ladder_events
-        assert read(**_scope(events[:count])) == {"complete": True, "events": events[:count]}
+        assert _unsequenced(read(**_scope(events[:count]))) == {"complete": True, "events": events[:count]}
     postgres(events)
     assert read(**_scope(events[:-1])) == {"complete": False, "reason": "ladder_row_limit"}
     wide = [dict(e, padding="x" * 1024 * 1024) for e in events[:32]]
@@ -163,7 +174,7 @@ def test_alias_conflict_is_visible_to_reader(postgres):
     alias = dict(event, runtime_binding_id=event["binding_id"])
     del alias["binding_id"]
     read = postgres([alias]).pool_risk_ladder_events
-    assert read(**scope) == {"complete": True, "events": [alias]}
+    assert _unsequenced(read(**scope)) == {"complete": True, "events": [alias]}
     for conflict in (dict(alias, binding_id="wrong"), dict(event, tenant_id="other",
                      metadata=dict(event["metadata"], tenant_id="tenant-dev"))):
         postgres([conflict])
@@ -196,7 +207,7 @@ def test_pages_share_snapshot_and_deadlines(fake_reader):
     events = _history(1, False)
     rows = _rows(events)
     cursor.fetch.side_effect = [rows[:2], rows[2:], []]
-    assert read(**_scope(events)) == {"complete": True, "events": events}
+    assert _unsequenced(read(**_scope(events))) == {"complete": True, "events": events}
     factory.assert_awaited_once_with("isolated", min_size=1, max_size=4, timeout=5.0)
     pool.acquire.assert_called_once_with(timeout=5.0)
     conn.transaction.assert_called_once_with(isolation="repeatable_read", readonly=True)
@@ -422,6 +433,7 @@ def test_r34_account_heartbeat_is_read_and_a_plain_one_is_not(postgres, tmp_path
     result = postgres([early, *events, plain, later, third]).pool_risk_ladder_events(**_scope(events))
     # Two plain heartbeats after that day's close (one for a late write) besides the inventory.
     assert result["complete"] is True
+    result = _unsequenced(result)
     assert [e for e in result["events"] if not e["event_id"].startswith("plain-hb")] == events
     assert [e["event_id"] for e in result["events"] if e not in events] == ["plain-hb", "plain-hb-later"]
 
@@ -1767,3 +1779,65 @@ def test_r51_a_complete_start_matches_fresh_whatever_the_older_writer_saw(
         assert _risk(served) == _risk(fresh)
     if prefix:  # a removed limit fails the day; a later stated one passes it
         _assert_probes(monkeypatch, served, fresh, events, passes=not removed)
+
+
+def test_r52_a_resolved_read_does_not_prove_a_failed_one(postgres, tmp_path, monkeypatch):
+    prefix, today, omitted, carry = _r50_case("no_facts", True)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, prefix)
+    _upgrade(path, prefix, postgres(prefix), None, None)
+    later = snap._r49_read("idle", carry["runtime_id"], date(2026, 12, 28), binding=carry["binding_id"])
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for event in (*today, carry, later):
+        store.project_event(copy.deepcopy(event))
+    store.close()
+    full = [*prefix, *today, carry, later]
+    sibling = copy.deepcopy(omitted)  # same instant and binding, another event that resolved its policy
+    sibling["event_id"] += "-sibling"
+    sibling["metadata"]["risk_policy_facts"] = copy.deepcopy(later["metadata"]["risk_policy_facts"])
+    listed = [*(e for e in full if e is not omitted), sibling]
+    _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed, full)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("removed", [True, False])
+@pytest.mark.parametrize("tail", [("05", "snapshot"), ("07", "snapshot"), ("07", "heartbeat")])
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+def test_r52_a_tail_without_policy_keeps_the_older_writers_last_read(
+    postgres, tmp_path, monkeypatch, start, tail, removed, lost,
+):
+    """The older writer folded 06Z, 04Z, then a read with no policy; ingest kept that order."""
+    older, events = _r51_later_read("idle", "06z_first", True, removed)
+    hour, kind = tail
+    last = copy.deepcopy(older[-1])
+    last.update(event_id=f"{last['event_id']}-tail", created_at=f"{last['created_at'][:10]}T{hour}:00:00Z")
+    last["metadata"].pop("risk_policy_facts")
+    if kind == "heartbeat":
+        last["event_type"] = "heartbeat"
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [*older, last])
+    four = older[-1]
+    ingest = [*older, last]
+    ingest += [e for e in events if e["event_id"] not in {o["event_id"] for o in ingest}]
+    full = sorted(ingest, key=lambda e: e["created_at"])
+    if start == "no_source":
+        _boot_without_inventory(path, full)
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        served = store.get(four["runtime_id"], tenant_id="tenant-dev")
+        store.close()
+        assert not {snap.prs.LAST_ARRIVAL_KEY, snap.prs.LAST_SEEN_KEY} & set(served)
+    fresh = _fresh(tmp_path, full)
+    if lost:  # the held read is missing: the ingest-last listed read says otherwise
+        listed = [e for e in full if e["event_id"] != four["event_id"]]
+        source = postgres([e for e in ingest if e["event_id"] != four["event_id"]])
+        for _ in range(2):
+            served = _upgrade(path, listed, source, listed, _through(listed))
+            assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+            _assert_probes(monkeypatch, served, fresh, full, passes=False)
+    source = postgres(ingest)
+    for _ in range(2):
+        served = _upgrade(path, full, source, full, _through(full))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+        assert not {snap.prs.LAST_ARRIVAL_KEY, snap.prs.LAST_SEEN_KEY} & set(served)
+    _assert_probes(monkeypatch, served, fresh, full, passes=not removed)

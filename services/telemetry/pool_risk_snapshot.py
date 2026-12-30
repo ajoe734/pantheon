@@ -1663,27 +1663,38 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
     or a later read that removed a limit or found no facts. A claim with a read time needs the
     read of that instant. The older writer kept none, so its claim needs the day's latest listed
     read, the one a rebuild ends on; reads after its last arrival, once this writer noted it, are
-    ones it never saw. It did let a late delivery of an earlier day replace a later day's facts,
+    ones it never saw. It wrote in arrival order, so the policy read ingested last before its last
+    arrival also explains the claim, when that arrival and the latest instant it read are listed
+    in that order. It did let a late delivery of an earlier day replace a later day's facts,
     which only a last arrival before that day shows.
     """
     listed: dict[str, Any] = {}
+    ingested: list[tuple[int, datetime, bool, Optional[str], tuple[Any, ...]]] = []  # policy reads
+    arrivals: dict[datetime, int] = {}  # every listed event's instant -> its latest ingest position
     resolved: list[tuple[datetime, Optional[str], tuple[Any, ...]]] = []
     unresolved: list[tuple[datetime, Optional[str], str]] = []
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
         raw = meta.get("risk_policy_facts")
+        at, seq = _parse(ev.get("created_at")), ev.get("ingested_seq")
+        if at is not None and isinstance(seq, int):
+            arrivals[at] = max(seq, arrivals.get(at, seq))
         if not isinstance(raw, Mapping):
             continue
         day = _taipei_date(ev.get("created_at"))
         day_iso = day.isoformat() if day is not None else None
         _record_ladder_evidence_fact(listed, raw, day_iso)
-        at = _parse(ev.get("created_at"))
         if at is None:
             continue
         if raw.get("risk_policy_digest"):
             resolved.append((at, day_iso, _policy_key_facts(raw)))
         if raw.get("unavailable_reason"):
             unresolved.append((at, day_iso, str(raw["unavailable_reason"])))
+        if isinstance(seq, int):
+            if raw.get("risk_policy_digest"):
+                ingested.append((seq, at, True, day_iso, _policy_key_facts(raw)))
+            elif raw.get("unavailable_reason"):
+                ingested.append((seq, at, False, day_iso, str(raw["unavailable_reason"])))
 
     def found(reads: Sequence[tuple[Any, ...]], value: Any, day_iso: Optional[str], read_at: Any,
               seen_until: Optional[datetime], last_arrival: Any) -> bool:
@@ -1697,6 +1708,15 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
         if arrived is not None and seen_until is not None and arrived < seen_until and any(
                 seen_at == arrived and seen == value for seen_at, _, seen in dated):
             return True
+        # The older writer overwrote in arrival order: its last policy read is what it held.
+        cut = arrivals.get(arrived) if arrived is not None else None
+        if cut is not None and seen_until is not None and arrivals.get(seen_until, cut + 1) <= cut:
+            held = [read for read in ingested
+                    if read[0] <= cut and read[2] == (reads is resolved)
+                    and (day_iso is None or read[3] == day_iso)
+                    and read[1] <= seen_until]
+            if held and max(held, key=lambda read: read[0])[4] == value:
+                return True
         if not dated:
             return False
         latest = max(read[0] for read in dated)
@@ -4227,9 +4247,8 @@ def _stamped_reads_unlisted(
         )
 
     def failed(reason: str) -> Callable[[Any], bool]:
-        # A read without facts is how the writer itself comes to state that they were missing.
-        return lambda raw: (reason == "risk_policy_facts_missing" if raw is None
-                            else str(raw.get("unavailable_reason") or "risk_policy_facts_missing") == reason)
+        # The read's own outcome: a resolved one failed nothing; one without facts found them missing.
+        return lambda raw: str(_extract_policy_fields(raw)[0].get("unavailable_reason")) == reason
 
     def states(held: tuple[Any, ...]) -> Callable[[Any], bool]:
         def matches(raw: Any) -> bool:
@@ -8212,6 +8231,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         UNSEEN_READ_KEY,
         HEARTBEAT_SEEN_KEY,
         LAST_ARRIVAL_KEY,
+        LAST_SEEN_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
