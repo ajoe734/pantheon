@@ -1,0 +1,147 @@
+{
+  "task_id": "PERSONA-TOOL-R1-SNAPSHOT-CITATION-20261230",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC2 WP2.3 Persona tool R1, problem-register.md lines 1536 and 1818, P0-B and P1-A after #9549",
+  "source_base": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
+  "source_commit": "fa6f23a1e77439ed298f0eb359113735e0f79ea0",
+  "source_blobs": {
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": "17d3937d95a8307f4413defa81aad5a0b23b2e93",
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": "e09fb6ae85d1b0ff2b656bd13398a4becdcad5e3",
+    "services/persona/persona_cycle_controller.py": "de029ab63025ff754780ebd887317ab0c871005d",
+    "services/persona/test_persona_cycle_controller.py": "74c318f4740a712dc293216a6ca668400d234ae1",
+    "integrations/openclaw/persona_ooda_runtime.py": "61426931b827d4cbbd7435a2112fc247c4c230d3",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "c35e2f7ea83ae2075d509021217f23bfafefa532"
+  },
+  "hosted_observation_from_brief": {
+    "run": "52779733850",
+    "observed": "Three daily personas each queried twice. No native citation observed.",
+    "limits": "No hosted access or shared business data used. The observation does not establish reliance or predict adoption."
+  },
+  "isolated_reproduction": {
+    "base": "d94c44bb246f4f36d2368dc1a3b9aa0f544e23f3",
+    "method": "Before edits, used a temporary pytest with _seed_persona_owner_app and SQLite under mktemp. Set PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS to none or the two fixture personas. Registered each session, authorized native tool_call for v3, executed its target, recalled own memory and submitted no_action. Checked the unmodified output_from_tool_record and check_proposal_citations against an empty case. Independently read back both snapshot IDs via the tenant-scoped owner API.",
+    "result": "2 parametrized tests passed, 4 reads. For alpha and beta, v2 verified and v3 partial, neither result contained the full receipt. The raw snap-<name>-v1 and owner:receipt:snap-<name>-v1 failed validation. Only the internal capability_snapshot:snap-<name>-v1 positive control passed.",
+    "boundary": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts serializes result alone. A tool_call authorization carries no result or canonical IDs."
+  },
+  "controlled_after": {
+    "positive": "test_daily_snapshot_citation_from_visible_result_only submits only result.canonical_ref. Both tenants and both profiles match the owner readback and the successful Broker row. Only the v3 cited run yields effective=true for v3_tool_search under the existing acceptance.persona_day projection.",
+    "negatives": "With no inner execution, native authorization still records usage but no receipt. With an unused result, no citation is added. Neither is effective. The same persona in a run without a read, foreign receipt, source ref, raw ID and empty string fail citation checks. Unconfirmed snapshot, purpose, tenant or latest binding yields no daily receipt. Legacy, expiry, owner outage, revoked access, gateway degradation, historical pinning and no delegation are covered.",
+    "semantics": "The verified or partial catalog must have an explicit, live owner-confirmed binding. Only the capability status can be cited. No authority, research finding, investment basis, auto-citation or required lookup. No change to the validator or acceptance logic."
+  },
+  "native_order_replay": {
+    "previous_head": "71532de60af01326cb33a82f7a7ebe514b0aba54",
+    "method": "Isolated the late_snapshot and late_memory branches of test_daily_snapshot_citation_from_visible_result_only in temporary pytest copies. Ran each against both tenant fixtures using the same Broker and Persona owner setup. Printed _tool_capabilities before asserting effective. The committed test also checks cited_native_targets, counts and unchanged proposal IDs.",
+    "sequence": ["direct snapshot ok", "direct own memory ok", "tool_call authorized for one of those reads without a subsequent execution", "no_action recorded with that direct result's visible canonical_ref"],
+    "before": "4/4 returned offered=true, used=true, effective=true. Negative assertions failed as expected (exit 1).",
+    "after": "4/4 returned offered=true, used=true, effective=false (exit 0). All four proposals still passed output_from_tool_record and check_case_file_citations. An authorized, successful snapshot used in the proposal remains effective.",
+    "ordering": "Use the Broker's calls list in recorded order. One successful tool_call authorization covers one later same-target attempt in that run. Refused, unavailable or empty attempts consume a match without supplying a citation. Unordered overflow affects counters only. A result can match only submissions after it. Revisions can reuse earlier results and replace the cited set, with no carryover of pending authorizations.",
+    "controller_cases": "test_native_citation_consumes_one_ordered_attempt_per_authorization covers segment and granted reads, different receipts, repeated targets, failure, retry and overflow. test_native_citation_follows_proposal_order_and_run_boundaries covers repeated receipts, multiple submissions and revision. The acceptance module and proposal validator are unchanged."
+  },
+  "prompt_utf8_bytes": {
+    "limit": 65536,
+    "neutral_unprojected_days_11_14": [
+      116028,
+      116243
+    ],
+    "dec23_fitted_draft_revision": [
+      65534,
+      65496
+    ],
+    "dec30_runnable_fixtures": [
+      {
+        "tickets": 1,
+        "draft": 65533,
+        "revision": 65532,
+        "excerpts_kept_each": 3
+      },
+      {
+        "tickets": 3,
+        "draft": 65534,
+        "revision": 65527,
+        "excerpts_kept_each": 10
+      }
+    ],
+    "method": "Measured _advisory_entry and _review_material_turn in test_persona_cycle_controller.py. Existing exact raw-size assertions were recalibrated by 179 bytes each. The cap, fixture material, fitting algorithm and excerpt assertions are unchanged.",
+    "earlier_failure": "Initial guidance failed four raw-length assertions and a 65630-byte Dec 23 revision floor. Shortened repeated guidance and reran with the original budget and material checks."
+  },
+  "environment": "Temporary isolated Python via scripts/dev/provision_python_distribution.py --venv-dir under mktemp. Commands below use py for that interpreter, b=services/openclaw-gateway-adapter, p=services/persona, r=integrations/openclaw. The initial snapshot checks used a temporary plugin and test module export. The native order regression suites use full git archives with a local npm ci and npm run build. Scripted replay only.",
+  "initial_validation_base": "dc6b4b8df76a459b46ac9673b668773c9c382c66",
+  "validation": [
+    {
+      "command": "timeout 360 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings \"$b/test_persona_tool_broker.py\" \"$b/tests/test_persona_tool_r1_native_call_and_child_return.py\" -k 'p0b or p0c or native or wrapped or read_action_evidence_segment or tool_outside_the_profile or daily_snapshot or genuine_persona_owner or p1a or p1b_broker or p3a or p3c or per_run_call_limits or proposals_are_validated or authorization_is_recorded or daily_cycle_refuses or own_bank_recall'",
+      "exit_code": 0,
+      "passed": 104,
+      "deselected": 48
+    },
+    {
+      "command": "timeout 480 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings $p/test_persona_cycle_controller.py $r/test_persona_ooda_runtime.py -k 'test_persona_ooda_runtime or runnable or advisory or neutral_turn or child_discovery or returned or return_feedback or headroom or segment or updated_guidance or decision_view or budget or citation or tool_experience or snapshot or long or history_growth or refused_native or tool_use or tool_capability or turn_input or case_file_prompt or growing_full'",
+      "exit_code": 0,
+      "passed": 149,
+      "deselected": 167
+    },
+    {
+      "command": "timeout 320 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings $p/test_meeting_action_execution.py -k 'budget or returned or citation or long_research_note or return_source'",
+      "exit_code": 0,
+      "passed": 17,
+      "deselected": 128
+    },
+    {
+      "command": "timeout 120 $py -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings $b/test_persona_tool_broker.py acceptance/test_persona_day.py -k 'daily_snapshot or capabilities_use_broker or unused_capabilities or grant_and_search_citations'",
+      "exit_code": 0,
+      "passed": 6,
+      "deselected": 230
+    },
+    {
+      "command": "timeout 120 npm test (temporary pantheon-persona-tools directory)",
+      "exit_code": 0,
+      "passed": 46
+    }
+  ],
+  "native_order_validation": {
+    "setup": "Use a full git archive in mktemp, a temporary npm cache and the provisioned interpreter. Build integrations/openclaw/plugins/pantheon-persona-tools with npm ci --no-audit --no-fund and npm run build. Tests use the checkout root on PYTHONPATH, plus the adapter for the Broker batch.",
+    "initial_error": "A partial export containing only tests and the plugin omitted adapter and sibling modules. The combined suite exited 1 with 74 failures, 3 errors, 156 passes and 4 skips. Repeated with the full archive.",
+    "plugin": {"command": "timeout 120 npm test", "passed": 46, "exit_code": 0},
+    "broker_replay_and_acceptance": {
+      "command": "timeout 540 $py -m pytest -p no:cacheprovider -q --disable-warnings --tb=short -rs $b/test_persona_tool_broker.py $b/tests/test_persona_tool_r1_native_call_and_child_return.py acceptance/test_persona_day.py",
+      "passed": 233,
+      "skipped": 4,
+      "skip_reason": "Opt-in Hindsight and Postgres container probes were disabled.",
+      "exit_code": 0
+    },
+    "cycle_before_fixture_update": {
+      "command": "timeout 780 $py -m pytest -p no:cacheprovider -q --disable-warnings --tb=short -rs $p/test_persona_cycle_controller.py $r/test_persona_ooda_runtime.py $p/test_meeting_action_execution.py",
+      "passed": 461,
+      "skipped": 2,
+      "skip_reason": "Two meeting tests require an isolated RESEARCH_MEETING_TEST_DSN.",
+      "failed": 1,
+      "exit_code": 1,
+      "resolution": "At ace4db5f55 the tool_experience_elided test constructed an obsolete internal two-field key. fa6f23a1e7 changed only that fixture to produce sources through _record_tool_use. The original negative assertions are intact. Both reruns below include that test."
+    },
+    "cycle_after_fixture_update": {
+      "command": "timeout 360 $py -m pytest -p no:cacheprovider -q --disable-warnings --tb=short -rs $p/test_persona_cycle_controller.py -k 'citation or segment or native or tool_experience or snapshot or budget or advisory or neutral_turn or child or revision or runnable or decision_view or tool_use'",
+      "passed": 117,
+      "deselected": 149,
+      "exit_code": 0
+    },
+    "controller_order": {
+      "command": "timeout 160 $py -m pytest -p no:cacheprovider -q --disable-warnings --tb=short $p/test_persona_cycle_controller.py -k 'native_citation or tool_experience_elided or revision_replaces_initial or cycle_tool_use_counts or meeting_action_segment_citation or same_cycle_verified_tool_citations or updated_guidance_preserves or citation_controls'",
+      "passed": 10,
+      "exit_code": 0
+    }
+  },
+  "runtime_budget": {
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "extra_calls_per_day": 0,
+    "extra_persistent_rows_per_day": 0,
+    "extra_persistent_bytes_per_day": 0,
+    "retention_and_cleanup": "One optional string per successful eligible response. Pending counts and receipt buckets are in memory only, bounded by existing run calls and released with the cycle. No added persistent fields, retention or cleanup changes."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Existing _execute_tool_capability_request may append a bound snapshot to the downstream request evidence_refs. This is separate from the proposal's cited_case_file_item_ids and cannot demonstrate model adoption. Coordinator to track provenance separately under RC2 WP2.3. Unchanged here.",
+    "Broker rows lack a per-invocation link. A direct same-target read after an unconsumed authorization can look like its execution. Interleaved same-target attempts and identical receipts cannot identify which invocation the model used. An authorization available only in overflow cannot prove execution order.",
+    "Existing degraded gateway reads can record an internal snapshot canonical ID without exposing canonical_ref. When a binding is unconfirmed, capability_snapshot_ids can be empty and snapshot_not_queried_in_run is skipped. A mismatched bound snapshot is still rejected. Coordinator to assess separately under RC2 WP2.3."
+  ],
+  "hosted_follow_up": "Coordinator to confirm deployed manifest and steady services, then run the existing read-only schema probe with trusted same-run data and inspect acceptance/persona_day.py results separately. Future autonomous use is non-blocking monitoring. No hosted acceptance claimed."
+}

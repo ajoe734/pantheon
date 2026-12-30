@@ -9080,7 +9080,22 @@ class PersonaToolBroker:
             },
             "schema_lookup": schema_lookup,
         }
+        # A legacy owner can allow a daily call without confirming the pinned
+        # snapshot. Neither a run binding alone nor source_refs attest the read.
+        if run["purpose"] == PURPOSE_DAILY_CYCLE and (
+            owner_data is None or owner_data is not prefetched_owner_data
+            or owner_data.get("snapshot_id") != bound_snapshot
+            or owner_data.get("tenant_id", bound_tenant) != bound_tenant
+            or owner_data.get("run_purpose") != PURPOSE_DAILY_CYCLE
+            or owner_data.get("snapshot_binding") != "explicit_snapshot_id"
+            or owner_status != "ok" or not owner_executable
+        ):
+            return (payload, [], None)
+
         canonical_ids = [f"capability_snapshot:{bound_snapshot}"] if owner_data is not None else []
+        # A partial catalog can attest status without authorizing any tool.
+        if run["purpose"] == PURPOSE_DAILY_CYCLE and catalog_status in {"verified", "partial"}:
+            payload["canonical_ref"] = canonical_ids[0]
         return (payload, canonical_ids, None)
 
     def _actor(self, run: Dict[str, Any]) -> Dict[str, Any]:
