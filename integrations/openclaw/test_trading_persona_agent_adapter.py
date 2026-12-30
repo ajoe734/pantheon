@@ -4,10 +4,16 @@ Faked: the `openclaw` CLI runner (agent registry) and the Memory Plane HTTP read
 """
 from __future__ import annotations
 
+import fcntl
+import importlib.util
 import json
+import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -20,6 +26,7 @@ for entry in (str(ROOT), str(ADAPTER_DIR)):
         sys.path.insert(0, entry)
 
 import main as adapter_main  # noqa: E402
+from integrations.openclaw import persona_agent_sync as sync  # noqa: E402
 from services.persona.harness import HarnessVersion, digest  # noqa: E402
 
 SURFACE = {
@@ -195,104 +202,115 @@ def test_on_request_memory_refresh_before_a_cycle_turn_is_private_and_bound(env)
     assert foreign.status_code == 400
 
 
-def test_concurrent_persona_syncs_do_not_lose_each_others_tool_policy(env):
-    """Registry read-modify-write is serialized: both profiles keep read+proposal, exec denied."""
-    import threading
-    import time
+def _ensure_over_http(root, pid):
+    response = _post(TestClient(adapter_main.app), root, _persona(pid))
+    assert response.status_code == 201, response.text
+    agent = response.json()["agent"]
+    assert agent["agent_id"] == pid
+    assert agent["workspace_ref"] == str(root / pid)
+    assert agent["memory"] == {"status": "materialized"}
 
+
+def _assert_contended_sync(env, monkeypatch, first):
     root, cli, client = env
-    def slow(args):
-        proc = FakeCli.__call__(cli, args)  # snapshot is taken before the delay
-        if args[:3] == ["openclaw", "config", "get"]:
-            time.sleep(0.3)
+    lock_path = root.parent / "registry.lock"
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(lock_path))
+    monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(root.parent / "metadata.json"))
+    snapshot = threading.Event()
+    contended = threading.Event()
+    events = []
+    guard = 30
+
+    # HTTP re-enters the registry lock inside sync_persona_agents. Only a
+    # different thread can fail a nonblocking acquire on the real RLock.
+    lock = sync._registry_thread_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if lock.acquire(blocking=False):
+                return
+            events.append("blocked")
+            contended.set()
+            assert lock.acquire(timeout=guard), "registry lock never released"
+            events.append("acquired")
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def runner(args):
+        proc = cli(args)
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            # Ignore the HTTP preflight lookup. Pause after agents add, with
+            # the unmodified snapshot that will be written back by this sync.
+            rows = json.loads(proc.stdout)
+            if rows and rows[-1] == {"id": "persona-a"}:
+                events.append("snapshot-a")
+                snapshot.set()
+                assert contended.wait(guard), "no competing registry acquisition"
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            events.append("write-" + cli.agents[-1]["id"])
         return proc
 
-    results: dict = {}
+    def observe_flock(fd, operation):
+        # Both outermost calls must actually lock the same filesystem object.
+        assert os.path.samestat(os.fstat(fd), lock_path.stat())
+        fcntl.flock(fd, operation)
+        events.append({fcntl.LOCK_EX: "locked", fcntl.LOCK_UN: "released"}[operation])
 
-    def run(pid):
-        results[pid] = _post(TestClient(adapter_main.app), root, _persona(pid)).status_code
-
-    with patch.object(adapter_main, "_gateway_state_agent_runner", slow), patch(
-        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
-        side_effect=lambda *a, **kw: _Memory({"hits": []}),
+    with (
+        patch.object(sync, "_registry_thread_lock", ObservedLock()),
+        patch.object(sync, "fcntl", SimpleNamespace(LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN, flock=observe_flock)),
+        patch.object(sync, "_default_runner", runner),
+        patch.object(adapter_main, "_gateway_state_agent_runner", runner),
+        patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+              side_effect=lambda *a, **kw: _Memory({"hits": []})),
+        ThreadPoolExecutor(max_workers=2) as pool,
     ):
-        threads = [threading.Thread(target=run, args=(p,)) for p in ("persona-a", "persona-b")]
-        [t.start() for t in threads]
-        [t.join(30) for t in threads]
+        a = pool.submit(first)
+        try:
+            assert snapshot.wait(guard), "first sync never read agents.list"
+            b = pool.submit(_ensure_over_http, root, "persona-b")
+            a.result(timeout=guard)
+            b.result(timeout=guard)
+        finally:
+            contended.set()  # Unwind the snapshot wait even if scheduling failed.
 
-    assert results == {"persona-a": 201, "persona-b": 201}
-    by_id = {a["id"]: a for a in cli.agents}
-    assert set(by_id) == {"persona-a", "persona-b"}
-    for pid in by_id:
-        tools = by_id[pid]["tools"]
-        assert tools["allow"] == [
-        "read",
-        "persona_proposal_submit",
-        "persona_memory_recall",
-        "persona_mental_model_read",
-        "persona_capability_snapshot",
+    assert events == [
+        "locked", "snapshot-a", "blocked", "write-persona-a", "released",
+        "acquired", "locked", "write-persona-b", "released",
     ]
-        assert tools["exec"]["security"] == "deny"
-
-
-def test_standalone_cli_reconcile_and_http_ensure_share_one_registry_lock(env, tmp_path, monkeypatch):
-    """CLI (scripts/openclaw-sync-persona-agents.py) vs adapter HTTP: neither restores a stale snapshot."""
-    import importlib.util
-    import threading
-    import time
-
-    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "shared" / "registry.lock"))
-    root, cli, client = env
-    spec = importlib.util.spec_from_file_location(
-        "cli_sync", ROOT / "scripts" / "openclaw-sync-persona-agents.py")
-    cli_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli_mod)
-
-    from integrations.openclaw import persona_agent_sync as lib
-
-    def slow(args):
-        proc = FakeCli.__call__(cli, args)  # snapshot taken before the delay
-        if args[:3] == ["openclaw", "config", "get"]:
-            time.sleep(0.3)
-        return proc
-
-    def cli_runner(personas, **kw):
-        return lib.sync_persona_agents(
-            personas, runner=slow,
-            soul_writer=lambda w, s: None,  # default workspace root is gateway-only
-            runtime_policy=lib.persona_agent_runtime_policy(),
-        ).to_dict()
-
-    results: dict = {}
-
-    def run_cli():
-        results["cli"] = cli_runner([_persona("persona-a")])
-
-    def run_http():
-        time.sleep(0.1)  # CLI is mid read-modify-write
-        results["http"] = _post(TestClient(adapter_main.app), root, _persona("persona-b")).status_code
-
-    with patch.object(adapter_main, "_gateway_state_agent_runner", slow), patch(
-        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
-        side_effect=lambda *a, **kw: _Memory({"hits": []}),
-    ):
-        threads = [threading.Thread(target=run_cli), threading.Thread(target=run_http)]
-        [t.start() for t in threads]
-        [t.join(30) for t in threads]
-
-    assert results["cli"]["failed"] == [] and results["http"] == 201
-    assert callable(cli_mod.reconcile)
-    by_id = {a["id"]: a for a in cli.agents}
-    assert set(by_id) == {"persona-a", "persona-b"}
-    for agent in by_id.values():
-        assert agent["tools"]["allow"] == [
+    assert sorted(agent["id"] for agent in cli.agents) == ["persona-a", "persona-b"]
+    for pid in ("persona-a", "persona-b"):
+        profile = sync.readback_agent_tool_profile(cli, pid)
+        assert profile["agent_id"] == pid
+        assert profile["tools"]["allow"] == [
             "read",
             "persona_proposal_submit",
             "persona_memory_recall",
             "persona_mental_model_read",
             "persona_capability_snapshot",
         ]
-        assert agent["tools"]["exec"]["security"] == "deny"
+        assert profile["tools"]["exec"]["security"] == "deny"
+
+
+def test_concurrent_persona_syncs_do_not_lose_each_others_tool_policy(env, monkeypatch):
+    _assert_contended_sync(env, monkeypatch, lambda: _ensure_over_http(env[0], "persona-a"))
+
+
+def test_standalone_cli_reconcile_and_http_ensure_share_one_registry_lock(env, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "cli_sync", ROOT / "scripts" / "openclaw-sync-persona-agents.py")
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    def reconcile():
+        persona = {**_persona("persona-a"), "workspace_ref": str(env[0] / "persona-a")}
+        report = cli_mod.reconcile([persona])
+        assert report["failed"] == []
+        assert report["created"] == ["persona-a"]
+        assert report["memory_materialized"] == ["persona-a"]
+
+    _assert_contended_sync(env, monkeypatch, reconcile)
 
 
 def test_servant_ensure_initializes_fresh_nested_ledger_dir_and_replays(env, tmp_path):
