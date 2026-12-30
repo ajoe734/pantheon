@@ -12448,6 +12448,42 @@ def _persona_fleet_telemetry_is_eligible(
     return True
 
 
+# Metric owner tag -> every summary field that reports that observation.
+_PERSONA_FLEET_METRIC_FIELDS: Mapping[str, Tuple[str, ...]] = {
+    "pnl_binding_id": ("pnl", "total_pnl"),
+    "drawdown_binding_id": ("drawdown", "drawdown_pct", "max_drawdown"),
+    "sharpe_ratio_binding_id": ("sharpe", "sharpe_ratio"),
+    "fill_rate_binding_id": ("fill_rate",),
+    "total_trades_binding_id": ("total_trades",),
+}
+
+
+def _persona_fleet_telemetry_owned_metrics(
+    summary: Dict[str, Any],
+    resolution: _PersonaFleetRuntimeResolution,
+) -> Dict[str, Any]:
+    """Drop metrics whose own binding tag contradicts the resolution.
+
+    A runtime summary carries each metric forward separately, so one summary can
+    hold another binding's observation. Untagged metrics are kept.
+    """
+
+    foreign: Set[str] = set()
+    for tag, fields in _PERSONA_FLEET_METRIC_FIELDS.items():
+        owners = _persona_fleet_telemetry_tag_values(summary, (tag,))
+        if owners & resolution.retired_binding_ids or (
+            owners and resolution.binding_ids and not owners & resolution.binding_ids
+        ):
+            foreign.update(fields)
+    if not foreign:
+        return summary
+    owned = {key: value for key, value in summary.items() if key not in foreign}
+    nested = owned.get("summary")
+    if isinstance(nested, Mapping):
+        owned["summary"] = {key: value for key, value in nested.items() if key not in foreign}
+    return owned
+
+
 def _persona_fleet_telemetry_rank(
     summary: Mapping[str, Any],
     resolution: _PersonaFleetRuntimeResolution,
@@ -12514,7 +12550,7 @@ def _attribute_persona_fleet_telemetry(
     for summary in selected:
         if summary is not None and all(summary is not kept for kept in unique):
             unique.append(summary)
-    return unique
+    return [_persona_fleet_telemetry_owned_metrics(summary, resolution) for summary in unique]
 
 
 # --- _persona_fleet_count_by ---

@@ -4276,3 +4276,64 @@ def test_persona_fleet_and_health_return_null_runtime_for_retired_only_binding(
         assert "rt-old" not in rendered
         assert str(_MATRIX_RETIRED_PNL) not in rendered
         assert str(_MATRIX_RETIRED_DRAWDOWN) not in rendered
+
+
+@pytest.mark.parametrize(
+    ("metric_owners", "tags", "pnl", "drawdown", "status"),
+    (
+        # Both observations belong to the retired binding.
+        (("rb-old", "rb-old"), {}, None, None, "healthy"),
+        # Only PnL is stale on a summary that names the live binding.
+        (("rb-old", "rb-new"), {"runtime_id": "rt-same", "binding_id": "rb-new"}, None, 0.01, "healthy"),
+        # The live binding's own metrics still count.
+        (("rb-new", "rb-new"), {}, -500.0, 0.01, "degraded"),
+        # Legacy summaries without per-metric owners are unchanged.
+        ((None, None), {}, -500.0, 0.01, "degraded"),
+    ),
+)
+def test_persona_fleet_and_health_attribute_each_metric_to_its_binding(
+    metric_owners: tuple[str | None, str | None],
+    tags: dict[str, Any],
+    pnl: float | None,
+    drawdown: float | None,
+    status: str,
+) -> None:
+    retired = _matrix_runtime_record(
+        "runtime_binding_id", "rb-old", state="retired", day="01", runtime_id="rt-same"
+    )
+    del retired["persona_id"]
+    retired["retired_at"] = "2026-12-10T00:00:00Z"
+    active = _matrix_runtime_record(
+        "runtime_binding_id", "rb-new", state="active", day="29", runtime_id="rt-same"
+    )
+    pnl_owner, drawdown_owner = metric_owners
+    summary: dict[str, Any] = {
+        "id": "summary-1",
+        "persona_id": "persona-matrix",
+        "tenant_id": B3_ADMITTED_FIXTURE_TENANT_ID,
+        "deployment_stage": "paper",
+        "collected_at": "2026-12-29T12:00:00Z",
+        "pnl": -500.0,
+        "drawdown": 0.25 if drawdown_owner == "rb-old" else 0.01,
+        **tags,
+    }
+    if pnl_owner:
+        summary["pnl_binding_id"] = pnl_owner
+        summary["drawdown_binding_id"] = drawdown_owner
+
+    with tempfile.TemporaryDirectory() as td:
+        fleet, health = _matrix_entry_points(
+            td, records=[retired, active], summary=summary, league_runtime_id=None
+        )
+
+    has_metrics = pnl is not None or drawdown is not None
+    assert fleet["has_trading_telemetry"] is has_metrics
+    assert health["has_trading_telemetry"] is has_metrics
+    assert fleet["status"] == fleet["runtime_binding"]["health"] == status
+    assert fleet["performance_summary"].get("pnl") == pnl
+    for row in (fleet, health):
+        rendered = json.dumps(row, sort_keys=True)
+        if pnl is None:
+            assert "-500" not in rendered
+        if drawdown is None:
+            assert "0.25" not in rendered
