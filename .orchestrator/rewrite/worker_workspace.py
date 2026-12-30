@@ -4959,6 +4959,12 @@ def prepare_worker_workspace(
             pass
         return unchanged, intact
 
+    def discard_new_archive(unchanged: bool) -> None:
+        """Drop this call's copy, only while the checkout still holds it all."""
+        made = request.metadata.pop("owner_wip_new_archive", None)
+        if unchanged and made:
+            shutil.rmtree(made, ignore_errors=True)
+
     if request.reason == REASON_REVIEW_READY:
         cur_event = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
         if isinstance(cur_event, Mapping) and cur_event.get("status") in {"started", "waiting_approval"}:
@@ -5297,17 +5303,15 @@ def prepare_worker_workspace(
             if not safety_refusal and _checkout_stamp(worktree_path) != sealed_before:
                 drift = "worktree_changed_before_refresh"
         if drift:
-            # Only this call's copy, while the checkout still holds it all.
-            if unchanged and (made := request.metadata.pop("owner_wip_new_archive", None)):
-                shutil.rmtree(made, ignore_errors=True)
+            discard_new_archive(unchanged)
             refresh_ok, refresh_status = False, drift
         elif safety_refusal:
             refresh_ok, refresh_status = False, f"skipped_dirty_worktree: {safety_refusal}"
+        elif admission and not (unchanged and intact):
+            discard_new_archive(unchanged)
+            refresh_ok, refresh_status = False, "skipped_dirty_worktree: owner_wip_changed_before_refresh"
         elif admission:
-            refresh_ok, refresh_status = (
-                _resume_owner_wip_worktree(worktree_path, base_sha) if unchanged and intact
-                else (False, "skipped_dirty_worktree: owner_wip_changed_before_refresh")
-            )
+            refresh_ok, refresh_status = _resume_owner_wip_worktree(worktree_path, base_sha)
             # Freshly validated by the canonical checks above and the
             # post-merge workspace validation; only then may the launch
             # dirty-tree guard admit exactly this scoped owner WIP.
@@ -5460,8 +5464,11 @@ def prepare_worker_workspace(
     if not write_refusal:
         if wip_verify is None:
             write_refusal = pre_write_guard(allowed_untracked=set())
-        elif wip_expected is not None and owner_wip_holds(wip_expected) != (True, True):
-            write_refusal = "owner_wip_changed_before_context_write"
+        elif wip_expected is not None:
+            unchanged, intact = owner_wip_holds(wip_expected)
+            if not (unchanged and intact):
+                discard_new_archive(unchanged)
+                write_refusal = "owner_wip_changed_before_context_write"
     if write_refusal:
         return refuse(
             write_refusal, f"Cannot write worker context in {worktree_path}: {write_refusal}.",
