@@ -6194,6 +6194,45 @@ def _review_material_turn(widths, revision):
     return persona, obs, case, args
 
 
+# Dec 28–30: fixed mandate padding calibrated on 8eb0120e91 without previews
+# or advisory sections. Never recalibrate against the renderer under test.
+_P3B_PRESSURE = [
+    (1896, (3219, 2314), (1193, 211)),
+    (1871, (3511, 2324), (1463, 203)),
+    (1877, (3689, 2324), (1643, 203)),
+]
+
+
+def _experience_pressure_turn(pressure, revision):
+    from services.persona.tool_experience import _EXPERIENCE_PROMPT_TIP
+
+    widths = [[375, 402, 402, 340, 148, 148, 148], [340, 148], [370]]
+    persona, obs, case, args = _review_material_turn(widths, revision)
+    padding, sizes, source_sizes = pressure
+    persona["mandate"] = "M" * padding
+
+    def size(data):
+        return len(regime_consumer._compact_json(data).encode())
+
+    for i, exp in enumerate(obs["tool_experiences"]):
+        memory = f"pmem-{i}" + "a" * 35
+        refs = [f"work:{i}-{j}-" + "q" * 85 for j in range(source_sizes[i] // 105)]
+        refs.append(f"receipt:{i}-")
+        refs[-1] += "r" * (source_sizes[i] - size(refs))
+        assert size(refs) == source_sizes[i]
+        exp.update(memory_id=memory, canonical_ref="persona_memory:" + memory,
+                   source_event_id=f"event-{i}" + "b" * 34, source_refs=refs,
+                   tool_id=f"research-{i}".ljust(25, "t"), outcome="confounded",
+                   drift_reasons=["capability_snapshot_unavailable"],
+                   guidance_prompt=_EXPERIENCE_PROMPT_TIP,
+                   confounders=[dict(kind="provider_outage", detail="Shared upstream timeout across tools."),
+                                dict(kind="market_disruption", detail="Missing quotes in both comparisons.")],
+                   summary="同一資料源逾時，無法比較工具品質。 ")
+        exp["summary"] += "s" * (sizes[i] - size(exp))
+        assert size(exp) == sizes[i]
+    return persona, obs, case, args
+
+
 @pytest.mark.parametrize("revision", [False, True])
 @pytest.mark.parametrize("widths", [
     [[340, 148, 148]],
