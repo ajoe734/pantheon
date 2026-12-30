@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import io
+import math
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -2572,6 +2573,109 @@ def test_match_without_a_registered_template_family_is_closed_with_an_explicit_r
 
 def _attempted(row):
     return [r['template_id'] for r in row['discovery']['template_search']['attempts'].values()]
+
+
+def _signal_context():
+    # Two recorded symbols alone never meet the screen minimum. A third test
+    # name exercises actual orders without claiming another source instrument.
+    ds = governed_view()
+    days = sorted({r['date'] for r in ds['records']})[:130]
+    ds['records'] = [r for r in ds['records'] if r['date'] in days]
+    ds['records'] += [dict(r, instrument='9999.TW') for r in ds['records'] if r['instrument'] == '2330.TW']
+    ds['candidate_pool_market'] = market_from_dataset(ds)
+    ds['candidate_pool_market'].update(includes_delisted=True, includes_suspended=True)
+    names = ['VMA10', 'VSUMP20', 'WVMA5', 'CNTN10', 'KMID', 'VSUMD10']
+    return {'dataset': ds, 'universe': ['0050.TW', '2330.TW', '9999.TW'],
+            'templates': entries(*('qlib_alpha158:' + n for n in names))}
+
+
+def test_training_patterns_track_equal_orders_despite_different_formulas():
+    from services.research.template_demand_search import _training_sample, _signal_pattern
+    from services.research.vectorbt.adapter.vectorbt_adapter import GovernedVectorbtInputAdapter, _artifact_order_sizes
+
+    context = _signal_context()
+    ds = context['dataset']
+    market = ds['candidate_pool_market']
+    sample = _training_sample(market, ds, 0.7)
+    # Replay only the same first 90 sessions, entirely before the split at 91.
+    last = market['trading_sessions'][89]
+    prefix = {**ds, 'records': [r for r in ds['records'] if r['date'] <= last]}
+    assert len(prefix['records']) == 270
+    prepared = GovernedVectorbtInputAdapter().prepare(
+        {**prefix, 'strategy_id': 'offline', 'candidate_pool_market': market_from_dataset(prefix)})
+    orders, patterns = {}, {}
+    for view in context['templates']:
+        entry = view['entry']
+        tpl = entry['metadata']['alpha_template']
+        name = tpl['origin']['ref']
+        patterns[name] = _signal_pattern(tpl, sample)
+        artifact = compile_template(tpl, universe=context['universe'], demand={'tenant_id': 't', 'demand_id': 'rd'},
+                                    source_ref='registry:' + entry['registry_id'], dataset=prefix)
+        sizes = _artifact_order_sizes(prepared, artifact)
+        orders[name] = [(symbol, day, size) for symbol in sorted(sizes)
+                        for day, size in zip(prepared.dates_by_instrument[symbol], sizes[symbol])
+                        if math.isfinite(size)]
+    assert len(orders['VMA10']) == 87 and {size for _, _, size in orders['VMA10']} == {10}
+    for name in ('VMA10', 'VSUMP20', 'WVMA5', 'CNTN10'):
+        assert patterns[name] == bytes([1] * 90)
+        assert orders[name] == orders['VMA10']
+    assert len(orders['KMID']) == 66
+    assert len({patterns[n] for n in ('KMID', 'VSUMD10', 'CNTN10')}) == 3
+
+
+def test_training_order_resumes_from_receipt_ids_and_keeps_repeats(tmp_path):
+    search, store, demand, context = setup_search(tmp_path, run_budget=1)
+    context.update(_signal_context())
+    first = search.run(demand)
+    assert _attempted(first) == ['qlib_alpha158:CNTN10']
+    held = copy.deepcopy(first['discovery']['template_search']['attempts'])
+    search, _, demand, resumed = setup_search(tmp_path, run_budget=2)
+    resumed.update(context)
+    resumed['templates'].reverse()
+    result = search.run(demand)['discovery']['template_search']
+    assert {aid: result['attempts'][aid] for aid in held} == held
+    assert [result['attempts'][aid]['template_id'] for aid in result['run_attempt_ids']] == [
+        'qlib_alpha158:KMID', 'qlib_alpha158:VSUMD10']
+    assert result['templates_attempted'] == 2
+    search.run_budget = RUN_BUDGET
+    final = search.run(demand)['discovery']['template_search']
+    assert final['templates_attempted'] == 3 and len(final['attempts']) == 6
+    assert search.gate.get_family_total_trial_count('template:qlib_alpha158:volume') == 4
+    assert search.run(demand)['discovery']['template_search']['templates_attempted'] == 0
+
+
+def test_training_order_respects_requested_tier_and_configured_calendar(tmp_path, monkeypatch):
+    from services.research import template_demand_search as module
+
+    search, store, demand, context = setup_search(tmp_path, run_budget=4)
+    context.update(_signal_context())
+    _request_match(store, demand, ['volume'])
+    ds = context['dataset']
+    market = ds['candidate_pool_market']
+    # A shorter configured IS, including one extra no-bar session, must
+    # never expand to the default 70% or use a per-symbol positional split.
+    search.gate.config.in_sample_ratio = 0.6
+    market['trading_sessions'].append('2025-01-01')
+    split = int(131 * 0.6)
+    for payload in market['symbols'].values():
+        for bar in payload['bars'][split:]:
+            bar.update(close=-1234, open=-1234, volume=-1234)
+    original = module.evaluate_alpha_template_series
+    reads = []
+
+    def checked(tpl, env):
+        for values in env.values():
+            assert -1234 not in values
+            reads.append(len(values))
+        return original(tpl, env)
+
+    monkeypatch.setattr(module, 'evaluate_alpha_template_series', checked)
+    result = search.run(demand)
+    assert reads and set(reads) == {split - 1}
+    assert _attempted(result) == ['qlib_alpha158:' + n for n in ('VMA10', 'VSUMD10', 'VSUMP20', 'WVMA5')]
+    assert module._training_sample(market, ds, 0.001) is None
+    market['symbols']['0050.TW']['bars'][0]['available_time'] = '2099-01-01T00:00:00Z'
+    assert module._training_sample(market, ds, 0.6) is None
 
 
 @pytest.mark.parametrize('legacy_start', [False, True])

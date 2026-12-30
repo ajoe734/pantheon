@@ -32,6 +32,7 @@ from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import (
     AlphaTemplateValidationError,
     alpha_template_definition_checksum,
+    evaluate_alpha_template_series,
     validate_alpha_template,
 )
 from services.registry.candidate_pool import (
@@ -1369,8 +1370,65 @@ def _match_evaluations(requests, attempts, entries, tenant_id, seen, tried, excl
     return out
 
 
-def _ordered_template_views(entries, priority, tenant_id, seen):
-    """Keep the original family slots, rotating untried variants within each family."""
+def _training_sample(market, dataset, ratio):
+    """Bound the ordering hint to an aligned prefix of the screened gate's IS calendar."""
+    from services.registry.factor_rule import _parse_timestamp_utc
+
+    symbols = market.get("symbols") or {}
+    if not isinstance(ratio, (float, int)) or not 0 < ratio < 1:
+        return None
+    params = {}
+    attach_default_market_screen({}, params, [])
+    size, history = params["hc_default_min_size"], params["hc_default_history"]
+    if len(symbols) < size:
+        return None
+    # As in run_replication_backtest_protocol, cut on shared sessions, never
+    # an individual symbol's bar count. Reserve the last IS day for next-open fills.
+    calendar = sorted(set(market["trading_sessions"]) | {r["date"] for r in dataset["records"]})
+    stop = min(history + 30, int(len(calendar) * ratio) - 1)
+    if stop <= history:
+        return None
+    days = calendar[:stop]
+    sample = []
+    for symbol in sorted(symbols):
+        bars = (symbols[symbol].get("bars") or [])[:stop]
+        # The numeric series evaluator is safe only for same-day visible,
+        # gap-free inputs. Never backfill a late observation into an earlier day.
+        try:
+            aligned = len(bars) == stop and all(
+                bar["event_time"][:10] == day and
+                _parse_timestamp_utc(bar["available_time"]) <= _parse_timestamp_utc(day, is_decision_time=True)
+                for day, bar in zip(days, bars))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not aligned:
+            continue
+        sample.append(bars)
+        if len(sample) == size:
+            return history, sample
+    return None
+
+
+def _signal_pattern(template, sample):
+    """Proxy for positive_signal_long_v1, never proof of fills or grounds for exclusion."""
+    if any(i["dataset"] != "tw_price_volume" or i["availability_lag_days"]
+           or i.get("availability_lag_minutes") for i in template["inputs"]):
+        return None
+    history, symbols = sample
+    pattern = bytearray()
+    for bars in symbols:
+        try:
+            env = {i["name"]: [bar[i["field"]] for bar in bars] for i in template["inputs"]}
+            series = evaluate_alpha_template_series(template, env)
+        except (KeyError, AlphaTemplateValidationError, ArithmeticError):
+            return None
+        # The screen needs history *prior* bars. Strength is not order size.
+        pattern.extend(2 if not math.isfinite(v) else int(v > 0) for v in series[history:])
+    return bytes(pattern) if pattern.count(2) < len(pattern) else None
+
+
+def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, expired=None):
+    """Rotate formulas in their family slots, then prefer new signals within each priority tier."""
     def order(view):
         entry = view["entry"]
         tpl = (entry.get("metadata") or {}).get("alpha_template") or {}
@@ -1380,6 +1438,7 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
     slots = defaultdict(list)
     first = {}
     seen_counts = Counter()
+    patterns, covered = {}, set()
     for index, view in enumerate(ordered):
         entry = view["entry"]
         if (entry.get("artifact_type") != "alpha_template"
@@ -1394,6 +1453,13 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
                 continue
         except AlphaTemplateValidationError:
             continue
+        if sample and not (expired and expired()):
+            pattern = _signal_pattern(tpl, sample)
+            if pattern is not None:
+                if tpl["template_id"] in seen:
+                    covered.add(pattern)
+                else:
+                    patterns[entry["registry_id"]] = pattern
         family = (tpl["origin"]["library"], tpl["family"])
         # The expression references parameter names. Their values vary across siblings.
         shape = _digest([family, tpl["expression"], sorted(tpl["inputs"], key=lambda inp: inp["name"])])
@@ -1414,6 +1480,21 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
         variants = [ordered[index] for *_, index in sorted(ranked)]
         for (index, _), view in zip(positions, variants):
             ordered[index] = view
+    # Keep match priority absolute. Within each tier use the formula rotation
+    # above as the tie-breaker, deferring repeats without dropping any trial.
+    # Rebuild coverage from ids on this same prefix, never historical metrics.
+    if patterns:
+        tiers = defaultdict(list)
+        for index, view in enumerate(ordered):
+            tier, rid = order(view)
+            if rid in patterns:
+                pattern = patterns[rid]
+                tiers[tier].append((index, pattern in covered))
+                covered.add(pattern)
+        for positions in tiers.values():
+            ranked = [ordered[i] for i, _ in sorted(positions, key=lambda pair: pair[1])]
+            for (index, _), view in zip(positions, ranked):
+                ordered[index] = view
     return ordered
 
 
@@ -1625,7 +1706,10 @@ class TemplateDemandSearch:
             priority = {fam for req in pending_requests for fam in req["families"]}
 
             release_free_memory()
-            for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen):
+            ratio = getattr(getattr(self.gate, "config", None), "in_sample_ratio", None)
+            sample = _training_sample(market, dataset, ratio)
+            for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen,
+                                                sample=sample, expired=expired):
                 if checkpoint and expired():
                     record["reason"] = "run_time_budget_exhausted"
                     break
