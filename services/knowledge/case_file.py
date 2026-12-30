@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -222,6 +223,10 @@ def search_timeout_seconds(env: Optional[Mapping[str, str]] = None) -> float:
 # every query it serves, so an attempt whose response was lost may leave its own row under the same request_id.
 SEARCH_QUERY_MAX_ATTEMPTS = 2
 SEARCH_RETRY_BACKOFF_SECONDS = 0.25
+# A research demand is composed inside a caller that waits 15 s (the Persona cycle's owner call), so its
+# retry may only use what is left of this budget, counted from the start of the composition; the rest is
+# for saving the demand and answering.
+RESEARCH_DEMAND_SEARCH_BUDGET_SECONDS = 13.0
 
 
 def _is_search_timeout(reason: str) -> bool:
@@ -229,8 +234,12 @@ def _is_search_timeout(reason: str) -> bool:
 
 
 def _search_query(endpoint: Optional[OwnerEndpoint], *, tenant_id: str, body: dict,
-                  sleep: Callable[[float], None]) -> Any:
-    """POST the identical evidence query, at most twice; the last failure is the one reported."""
+                  sleep: Callable[[float], None], deadline: Optional[float],
+                  clock: Callable[[], float]) -> Any:
+    """POST the identical evidence query, at most twice; the last failure is the one reported.
+
+    With a ``deadline`` the retry waits no longer than the time left before it, and is skipped when
+    less than the minimum Search timeout would remain."""
     timeout = search_timeout_seconds()
     for attempt in range(1, SEARCH_QUERY_MAX_ATTEMPTS + 1):
         try:
@@ -239,6 +248,11 @@ def _search_query(endpoint: Optional[OwnerEndpoint], *, tenant_id: str, body: di
         except OwnerUnavailable as exc:
             if attempt == SEARCH_QUERY_MAX_ATTEMPTS or not _is_search_timeout(exc.reason):
                 raise
+            if deadline is not None:
+                left = math.floor((deadline - clock() - SEARCH_RETRY_BACKOFF_SECONDS) * 10) / 10
+                if left < SEARCH_TIMEOUT_BOUNDS[0]:
+                    raise
+                timeout = min(timeout, left)
             sleep(SEARCH_RETRY_BACKOFF_SECONDS)
 
 
@@ -2331,7 +2345,8 @@ def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> 
 
 
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
-              facts: Optional[_Group] = None, *, sleep: Callable[[float], None] = time.sleep) -> None:
+              facts: Optional[_Group] = None, *, sleep: Callable[[float], None] = time.sleep,
+              deadline: Optional[float] = None, clock: Callable[[], float] = time.monotonic) -> None:
     question = build_evidence_question(
         subject,
         registry_underlyings=facts.known_underlyings if facts else (),
@@ -2370,7 +2385,8 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
     # Keep the request that was actually sent even when Search returns nothing or is unavailable.
     g.search = {"search_query": query, "search_request_id": body["request_id"]}
     try:
-        resp = _search_query(owners.search, tenant_id=subject.tenant_id, body=body, sleep=sleep) or {}
+        resp = _search_query(owners.search, tenant_id=subject.tenant_id, body=body, sleep=sleep,
+                             deadline=deadline, clock=clock) or {}
     except OwnerUnavailable as exc:
         # Keep only exact refusal codes and the timeout signal the probe already rejects.
         # Other HTTP detail can contain arbitrary owner text.
@@ -2482,18 +2498,23 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
                       budgets: Budgets = Budgets(),
                       now: Optional[Callable[[], datetime]] = None,
                       record_search_request: bool = False,
-                      sleep: Callable[[float], None] = time.sleep) -> dict:
+                      sleep: Callable[[float], None] = time.sleep,
+                      clock: Callable[[], float] = time.monotonic) -> dict:
     """Compose a schema-valid case file; raises CaseFileError when the subject is unusable.
 
     ``record_search_request`` (meeting composer only) adds the bounded Search request actually sent to the
     evidence group even when it returned nothing; the default output stays exactly schema-conformant.
-    ``sleep`` waits out the backoff before the single Search timeout retry."""
+    ``sleep`` waits out the backoff before the single Search timeout retry; ``clock`` times the
+    research-demand budget that bounds that retry."""
     _validate(subject, caller)
+    deadline = (clock() + RESEARCH_DEMAND_SEARCH_BUDGET_SECONDS
+                if subject.decision_type == "research_demand" else None)
     groups = {n: _Group(n) for n in GROUPS}
     subject = _facts(subject, owners, budgets, groups["facts"]) or subject
     _history(subject, caller, owners, budgets, groups["similar_history"])
     _lessons(subject, caller, owners, budgets, groups["lessons"])
-    _evidence(subject, caller, owners, budgets, groups["evidence"], groups["facts"], sleep=sleep)
+    _evidence(subject, caller, owners, budgets, groups["evidence"], groups["facts"], sleep=sleep,
+              deadline=deadline, clock=clock)
     rendered = {n: g.render(budgets, record_search_request) for n, g in groups.items()}
     # total character budget: trim tail items from the largest group until it fits
     def size() -> int:
