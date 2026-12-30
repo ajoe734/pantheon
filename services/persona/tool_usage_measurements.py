@@ -176,6 +176,8 @@ _UNVERIFIED_COST_SOURCES = frozenset({
 })
 _SELF_ASSESSOR_PREFIXES = ("persona:", "model:", "llm:", "agent:", "self")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Identity fields also refuse tabs and line breaks, which trimming would silently remove.
+_IDENTITY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def measurement_projection_enabled() -> bool:
@@ -218,13 +220,42 @@ def _exact_identity(
     value = raw.get(key)
     if value is None:
         return None
-    if isinstance(value, str) and not _CONTROL_CHARS_RE.search(value):
-        text = value.strip()
+    if isinstance(value, str) and not _IDENTITY_CONTROL_RE.search(value):
+        text = value.strip(" ")
         if len(text) <= max_chars:
             return text
     raise ToolMeasurementError(
         reason, 422, f"{key} must be a string of at most {max_chars} characters without control characters"
     )
+
+
+def _require_exact_class_markers(raw: Mapping[str, Any], reason: str) -> None:
+    """Refuse simulation markers whose type would silently classify the evidence as real."""
+    for key in ("is_simulation", "simulated"):
+        if raw.get(key) is not None and not isinstance(raw[key], bool):
+            raise ToolMeasurementError(reason, 422, f"{key} must be a boolean")
+    _exact_identity(raw, "source_kind", 64, reason)
+
+
+def _require_exact_replay_values(raw: Mapping[str, Any]) -> None:
+    """Refuse tolerance and artifact_refs values that normalization would drop or shorten."""
+    tolerance = raw.get("tolerance")
+    refs = raw.get("artifact_refs")
+    valid = tolerance is None or isinstance(tolerance, Mapping) and all(
+        v is None or isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        for v in (tolerance.get("abs_tol"), tolerance.get("rel_tol"))
+    )
+    if refs is not None:
+        valid = valid and isinstance(refs, (list, tuple)) and len(refs) <= MAX_EVIDENCE_REFS_PER_RECEIPT
+        valid = valid and all(isinstance(item, str) for item in refs)
+    if not valid:
+        raise ToolMeasurementError(
+            "invalid_replay_identity",
+            422,
+            f"tolerance values must be finite numbers; artifact_refs at most {MAX_EVIDENCE_REFS_PER_RECEIPT} strings",
+        )
+    for item in refs or ():
+        _exact_identity({"artifact_refs": item}, "artifact_refs", MAX_REF_CHARS)
 
 
 def _canonical_digest(payload: Any) -> str:
@@ -677,6 +708,11 @@ def validate_and_normalize_receipt(
             extra={"forbidden_fields": violations[:10]},
         )
 
+    _require_exact_class_markers(raw, "invalid_receipt_identity")
+    raw_cost = raw.get("cost") if isinstance(raw.get("cost"), Mapping) else {}
+    for key in ("source", "cost_source"):
+        _exact_identity(raw_cost, key, 120, "invalid_receipt_identity")
+
     source_kind = _sanitize_text(raw.get("source_kind") or "", max_chars=64).lower()
     if source_kind in FORBIDDEN_RECEIPT_SOURCE_KINDS:
         raise ToolMeasurementError(
@@ -810,6 +846,8 @@ def validate_and_normalize_replay_receipt(
             403,
             f"replay receipt contains forbidden field(s): {', '.join(violations[:5])}",
         )
+    _require_exact_class_markers(raw, "invalid_replay_identity")
+    _require_exact_replay_values(raw)
     tenant_id = _exact_identity(raw, "tenant_id", 120)
     persona_id = _exact_identity(raw, "persona_id", 120)
     if not tenant_id or tenant_id != str(expected_tenant_id or "").strip():
@@ -824,8 +862,16 @@ def validate_and_normalize_replay_receipt(
     if original_source_event_id == "":
         raise ToolMeasurementError("invalid_replay_identity", 422, "original_source_event_id must not be blank")
     work_ref = _exact_identity(raw, "work_ref", 200)
-    verifier = _sanitize_text(raw.get("verifier") or "", max_chars=120)
-    status_val = _sanitize_text(raw.get("status") or "", max_chars=32).lower()
+    verifier = _exact_identity(raw, "verifier", 120)
+    status_val = (_exact_identity(raw, "status", 32) or "").lower()
+    replayed_at = _exact_identity(raw, "replayed_at", 64)
+    digests = {
+        key: _exact_identity(raw, key, 128) or "unknown"
+        for key in ("input_digest", "result_digest", "code_digest", "env_digest")
+    }
+    replay_receipt_ref = _exact_identity(raw, "replay_receipt_ref", MAX_REF_CHARS)
+    if replay_receipt_ref == "" and raw["replay_receipt_ref"]:
+        raise ToolMeasurementError("invalid_replay_identity", 422, "replay_receipt_ref must not be blank")
     if not replay_receipt_id or not original_attempt_id or not work_ref or not verifier:
         raise ToolMeasurementError(
             "replay_receipt_identity_incomplete",
@@ -857,19 +903,13 @@ def validate_and_normalize_replay_receipt(
         "persona_id": persona_id,
         "verifier": verifier,
         "status": status_val,
-        "replayed_at": _sanitize_text(raw.get("replayed_at") or _utc_now(now_fn), max_chars=64),
-        "input_digest": _sanitize_text(raw.get("input_digest") or "unknown", max_chars=128) or "unknown",
-        "result_digest": _sanitize_text(raw.get("result_digest") or "unknown", max_chars=128) or "unknown",
-        "code_digest": _sanitize_text(raw.get("code_digest") or "unknown", max_chars=128) or "unknown",
-        "env_digest": _sanitize_text(raw.get("env_digest") or "unknown", max_chars=128) or "unknown",
+        "replayed_at": replayed_at or _utc_now(now_fn),
+        **digests,
         "tolerance": {
             "abs_tol": float(abs_tol) if isinstance(abs_tol, (int, float)) and not isinstance(abs_tol, bool) else None,
             "rel_tol": float(rel_tol) if isinstance(rel_tol, (int, float)) and not isinstance(rel_tol, bool) else None,
         },
-        "replay_receipt_ref": _sanitize_text(
-            raw.get("replay_receipt_ref") or f"replay_receipt:{replay_receipt_id}",
-            max_chars=MAX_REF_CHARS,
-        ),
+        "replay_receipt_ref": replay_receipt_ref or f"replay_receipt:{replay_receipt_id}"[:MAX_REF_CHARS],
         "artifact_refs": _clean_evidence_refs(raw.get("artifact_refs")),
         "recorded_at": _utc_now(now_fn),
     }
@@ -923,7 +963,8 @@ def _has_unattributed_backfill(receipt: Mapping[str, Any]) -> bool:
     bound. Anything else came from the older attempt-wide backfill and proves nothing on its own.
     """
     repro = receipt.get("reproducibility") or {}
-    if not repro.get("replay_receipt_ref") or repro.get("bound_source_event_id") == receipt.get("source_event_id"):
+    written_by_replay = repro.get("replay_receipt_ref") or repro.get("original_attempt_id")
+    if not written_by_replay or repro.get("bound_source_event_id") == receipt.get("source_event_id"):
         return False
     body = {k: v for k, v in receipt.items() if k not in ("recorded_at", "receipt_digest")}
     return _canonical_digest(body) != receipt.get("receipt_digest")
@@ -1029,13 +1070,14 @@ def _recompute_work_summary(
             alpha_statuses.append(ast)
 
     # Link independent replay receipts for this work without adding attempts or cost.
+    # Only replays of the same class as the receipt deciding this work may speak for it.
+    decided_simulated = _is_simulated_evidence(best_attempt)
+    same_class = [r for r in sorted_receipts if _is_simulated_evidence(r) == decided_simulated]
     linked_replays = [
         dict(rp)
         for rp in replays
-        if any(
-            _replay_identifies_receipt(rp, rec) and _is_simulated_evidence(rp) == _is_simulated_evidence(rec)
-            for rec in sorted_receipts
-        )
+        if _is_simulated_evidence(rp) == decided_simulated
+        and any(_replay_identifies_receipt(rp, rec) for rec in same_class)
     ]
     repro_status = str((best_attempt.get("reproducibility") or {}).get("status") or "unavailable")
     latest_replay_ref: str | None = None
