@@ -8,13 +8,14 @@ owner tenant; the shared market-state measurement is a market fact and is not te
 from __future__ import annotations
 
 import os
-from typing import Any, Optional
+import re
+from typing import Any, Mapping, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel
 
-from ..models import utc_now_iso
-from .evaluator import MARKET, EvaluationRefused, RegimeEvaluator
+from ..models import ArtifactState, ArtifactType, utc_now_iso
+from .evaluator import HORIZONS, MARKET, MODEL_AXES, EvaluationRefused, RegimeEvaluator, select_model_sets
 from .store import get_regime_store
 
 router = APIRouter()
@@ -122,6 +123,131 @@ def _scoped(ctx, row: dict) -> bool:
     return row.get("owner_tenant") in (BUILTIN_TENANT, svc._caller_tenant(ctx))
 
 
+_CHECKSUM_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
+_LINEAGE_REF_KEYS = (
+    "parent_registry_ids",
+    "source_run_ids",
+    "source_dataset_refs",
+    "source_strategy_spec_id",
+)
+
+
+def validate_regime_candidate_for_approval(entry: Any) -> dict[str, Any]:
+    """Fail-closed check that a Registry entry is a validated paper regime model candidate.
+
+    Canonical approval always flows through ``RegistryService.advance_artifact_state`` backed
+    by an authoritative unscoped Governance ``ApprovalDecision``; this helper adds regime
+    validation/metadata checks without widening paper auto-approval or bypassing auth.
+    """
+    from ..split_api import RegistryError
+
+    data = entry.to_dict() if hasattr(entry, "to_dict") else (dict(entry) if isinstance(entry, Mapping) else None)
+    if not isinstance(data, Mapping):
+        raise RegistryError("Regime candidate entry must be a mapping or RegistryEntry")
+
+    art_type = data.get("artifact_type")
+    art_type_val = art_type.value if hasattr(art_type, "value") else art_type
+    if art_type_val != ArtifactType.MODEL_ARTIFACT.value:
+        raise RegistryError(f"Regime candidate must be a model_artifact, got {art_type_val!r}")
+
+    art_state = data.get("artifact_state")
+    art_state_val = art_state.value if hasattr(art_state, "value") else art_state
+    if art_state_val != ArtifactState.CANDIDATE.value:
+        raise RegistryError(f"Regime candidate must be in candidate state, got {art_state_val!r}")
+
+    checksum = data.get("checksum")
+    if not isinstance(checksum, str) or not _CHECKSUM_HEX_RE.fullmatch(checksum):
+        raise RegistryError("Regime candidate checksum must be a 64-character lowercase SHA-256 hex digest")
+
+    lineage = data.get("lineage")
+    if not isinstance(lineage, Mapping) or not any(lineage.get(k) for k in _LINEAGE_REF_KEYS):
+        raise RegistryError("Regime candidate must carry non-empty lineage references")
+
+    metadata = data.get("metadata")
+    if not isinstance(metadata, Mapping):
+        raise RegistryError("Regime candidate metadata is required")
+    if metadata.get("regime_classifier") is not True:
+        raise RegistryError("Regime candidate metadata.regime_classifier must be true")
+    if metadata.get("scope") != "paper":
+        raise RegistryError("Regime candidate metadata.scope must be 'paper'")
+    if metadata.get("market") != MARKET:
+        raise RegistryError(f"Regime candidate metadata.market must be {MARKET!r}")
+    axis = metadata.get("axis")
+    horizon = metadata.get("horizon")
+    if axis not in MODEL_AXES:
+        raise RegistryError(f"Regime candidate metadata.axis is invalid: {axis!r}")
+    if horizon not in HORIZONS:
+        raise RegistryError(f"Regime candidate metadata.horizon is invalid: {horizon!r}")
+    if not isinstance(metadata.get("model"), dict):
+        raise RegistryError("Regime candidate metadata.model must be an object")
+    if metadata.get("validation_status") != "validated":
+        raise RegistryError(f"Regime candidate metadata.validation_status must be 'validated', got {metadata.get('validation_status')!r}")
+
+    eval_summary = data.get("evaluation_summary")
+    validation = eval_summary.get("validation") if isinstance(eval_summary, Mapping) else None
+    if not isinstance(validation, Mapping):
+        raise RegistryError("Regime candidate evaluation_summary.validation is required")
+    if (
+        validation.get("status") != "validated"
+        or validation.get("passed") is not True
+        or validation.get("reason") != "validation_passed"
+    ):
+        raise RegistryError("Regime candidate validation report did not pass")
+    if validation.get("axis") is not None and validation.get("axis") != axis:
+        raise RegistryError("Regime candidate validation.axis does not match metadata.axis")
+    if validation.get("horizon") is not None and validation.get("horizon") != horizon:
+        raise RegistryError("Regime candidate validation.horizon does not match metadata.horizon")
+
+    return {
+        "registry_id": data.get("registry_id"),
+        "version": data.get("version"),
+        "axis": axis,
+        "horizon": horizon,
+        "market": metadata["market"],
+        "scope": metadata["scope"],
+        "checksum": checksum,
+    }
+
+
+def promote_regime_candidate(
+    registry_service: Any,
+    registry_id: str,
+    *,
+    approval_decision_id: str,
+    command_key: str,
+    actor: dict[str, Any],
+    expected_version: str,
+    expected_updated_at: str,
+    expected_artifact_state: ArtifactState = ArtifactState.CANDIDATE,
+):
+    """Promote a validated paper regime candidate to ``approved`` via Governance authority.
+
+    Delegates Governance decision verification, tenant scoping, CAS, and receipt replay to
+    ``RegistryService.advance_artifact_state``. Never accepts a caller-supplied approver.
+    """
+    current = registry_service.get(registry_id).entry
+    has_receipt = (
+        current.artifact_state == ArtifactState.APPROVED
+        and registry_service.get_command_receipt(
+            registry_id, command_key, actor=actor, command_type="advance"
+        )
+        is not None
+    )
+    if not has_receipt:
+        validate_regime_candidate_for_approval(current)
+    return registry_service.advance_artifact_state(
+        registry_id,
+        ArtifactState.APPROVED,
+        approver=None,
+        approval_decision_id=approval_decision_id,
+        command_key=command_key,
+        actor=actor,
+        expected_artifact_state=expected_artifact_state,
+        expected_version=expected_version,
+        expected_updated_at=expected_updated_at,
+    )
+
+
 @router.post("/api/registry/regime/evaluate")
 def evaluate(body: EvaluateRequest, authorization: Optional[str] = Header(default=None),
              x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
@@ -134,9 +260,23 @@ def evaluate(body: EvaluateRequest, authorization: Optional[str] = Header(defaul
         ctx, header_tenant = svc._strategy_spec_read_scope(authorization, x_tenant_id)
         strategies = svc.list_regime_evaluation_strategies(ctx, header_tenant)
         models = svc.list_regime_evaluation_models()
-        result = RegimeEvaluator(get_regime_store(), lambda: observations, clock=lambda: now).evaluate(
-            session=session, market=body.market, models=models, strategies=strategies,
-            verify_inputs=body.verify_inputs)
+        selected = select_model_sets(models, body.market)
+        if not selected:
+            raise EvaluationRefused("no_regime_model", "no approved or candidate regime model artifact")
+        store = get_regime_store()
+        combined_sets: list[dict[str, Any]] = []
+        for status, chosen in selected.items():
+            scoped = RegimeEvaluator(
+                store.for_model_status(status), lambda: observations, clock=lambda: now
+            ).evaluate(
+                session=session,
+                market=body.market,
+                models=list(chosen.values()),
+                strategies=strategies,
+                verify_inputs=body.verify_inputs,
+            )
+            combined_sets.extend(scoped["sets"])
+        result: dict[str, Any] = {"market": body.market, "session": session, "sets": combined_sets}
         if body.latest_complete_session:
             result = {**result, "requested_session": body.session, "evaluated_session": session}
         return result
