@@ -1,0 +1,219 @@
+{
+  "task_id": "FIX-PERSONA-TOOL-GATEWAY-REVISION-DRIFT-20261230",
+  "problem_register_class": "RC2 WP2.2",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause": [
+    "The final grant revocation produced a verified effective r5 with an explicitly empty grant map. Its 11 tools have the baseline v3 digest. Revision identity also records the owner lineage.",
+    "In resolve_persona_ensure_runtime_policy both the owner and existing-target branches retained the persisted label only for truthy live grants. Daily ensure therefore substituted the generic computed v3 label. _reconcile_agent_model_policy rewrote the sidecar even with no tools change. The verified owner receipt and snapshot still named r5.",
+    "The daily-cycle packet records both labels across the passing and failing runs. The shared file mtime is corroboration only. git diff 95402742e8 588dac6d6f showed no change to persona_agent_sync.py, adapter main.py, persona_cycle_controller.py, tool_profile_revisions.py or the revision probe verifier. The re-deploy exposed persistent drift."
+  ],
+  "read_only_proof": {
+    "probe": "probe:persona-tool-profile-revision-readback",
+    "artifact": "gh run download <run_id> --pattern acceptance-state-verdict-* (acceptance-state-verdict.json). Status here is for the named probe only. Every listed run checked the same active revision and snapshot as the GET below.",
+    "identity_note": "52758674664 checked out 5084c45818 but served f07190f9f7. Release identity uses servedPair.backendSha, verified equal to probeRevision.",
+    "runs": [
+      {
+        "run_id": "52693742958",
+        "generated_at": "2026-12-30T06:26:31Z",
+        "served_backend": "95402742e86c1477e1cf82bf38b80b0fc41fc5e4",
+        "checkout": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+        "status": "passed",
+        "exit_code": 0,
+        "failures": [],
+        "verdict_sha256": "14b22c799bfd79301fb7a2b8aab41e6901c5ccb30070c91981667b692f0f2fc3"
+      },
+      {
+        "run_id": "52713569435",
+        "generated_at": "2026-12-30T08:47:26Z",
+        "served_backend": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+        "checkout": "59f5634830106cea689cb32148dca563ad318dd6",
+        "status": "passed",
+        "exit_code": 0,
+        "failures": [],
+        "verdict_sha256": "78a0f3c5ac9bd425a391d53ca3261a867e438ea8f18d668b70f02a62c96de090"
+      },
+      {
+        "run_id": "52726278424",
+        "generated_at": "2026-12-30T10:06:54Z",
+        "served_backend": "588dac6d6f73547f615fd31012d2ac1a59ead0e5",
+        "checkout": "0693aaedb812bbe240407de5b9cc194aef9ab503",
+        "status": "failed",
+        "exit_code": 1,
+        "failures": [
+          "gateway_profile_revision_mismatch"
+        ],
+        "verdict_sha256": "055c8e02a299c695677c467ac1bbe72dbf79c201f449a9ca8061d512579ec347"
+      },
+      {
+        "run_id": "52738119138",
+        "generated_at": "2026-12-30T11:19:37Z",
+        "served_backend": "d976ce43428d756c8a463c89cf5392a631f2c48c",
+        "checkout": "91a2eab3be74a6a3946545664c504528c352cc66",
+        "status": "failed",
+        "exit_code": 1,
+        "failures": [
+          "gateway_profile_revision_mismatch"
+        ],
+        "verdict_sha256": "8601c3c37620cfe8c39129a6c617e6a118ecf197b08629992915c9ddab848758"
+      },
+      {
+        "run_id": "52758674664",
+        "generated_at": "2026-12-30T13:29:11Z",
+        "served_backend": "f07190f9f713f4139889bbeba7b4e1aeff1d6bd2",
+        "checkout": "5084c458185f8ca0971694e73d4d7852a0b9be00",
+        "status": "failed",
+        "exit_code": 1,
+        "failures": [
+          "gateway_profile_revision_mismatch"
+        ],
+        "verdict_sha256": "e9484de8eeac204b9feb866e319a2efef42239b5a6f4e7600f40b5b2d0ecda63"
+      },
+      {
+        "run_id": "52780824230",
+        "generated_at": "2026-12-30T15:36:02Z",
+        "served_backend": "5084c458185f8ca0971694e73d4d7852a0b9be00",
+        "checkout": "dd8942ca4fb77b575e4322de8d8ea11c646e8d1b",
+        "status": "failed",
+        "exit_code": 1,
+        "failures": [
+          "gateway_profile_revision_mismatch"
+        ],
+        "verdict_sha256": "b6577f0847dadce8c968498817e596a55b4efbd35471dbfa3f8615e562018df9"
+      }
+    ],
+    "prior_receipt": "docs/deployment/evidence/FIX-PERSONA-TOOL-MCP-READBACK-HOSTED-REGRESSION-20261228/evidence.json#hosted_remediation_step2_governance_revoke",
+    "hosted_packet": {
+      "source": "/data/bff/ooda_packets.json, packet_snapshot payload.persona_cycle",
+      "packet_id": "ooda-persona-34a39182890e0e7c9622c95e17e361715fa823d9a74d7d4e61ab691617b75ea2",
+      "created_at": "2026-12-30T10:02:13Z",
+      "updated_at": "2026-12-30T10:05:05Z",
+      "agent_ensure_status": "ready",
+      "agent_ensure_revision": "persona-tool-profile-v3:ae7b25e09afd",
+      "tool_use_revision": "ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd"
+    },
+    "sidecar": {
+      "mtime": "2026-12-30T10:04:36.568429Z",
+      "bytes": 2154,
+      "records": 7,
+      "read": "readback_agent_tool_profile_from_agents over mounted agents.list and verified sidecar agreed with adapter GET."
+    },
+    "endpoints": [
+      "GET /api/personas/persona-2448c7053e33ea48da47/tool-profile",
+      "GET /api/openclaw-adapter/agents/persona/persona-2448c7053e33ea48da47/tool-profile"
+    ],
+    "hosted_before_fix": {
+      "at": "2026-12-30T15:32:03.895761+00:00",
+      "persona_id": "persona-2448c7053e33ea48da47",
+      "owner": {
+        "revision_id": "ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd",
+        "state": "effective",
+        "revision_number": 5,
+        "config_digest": "ae7b25e09afdeb47f470dacdbe3edae33823bed1facf906df36aeedcb63b4b50",
+        "active_grants": {},
+        "allowed_tools": [
+          "read",
+          "persona_proposal_submit",
+          "persona_memory_recall",
+          "persona_mental_model_read",
+          "persona_capability_snapshot",
+          "read_action_evidence_segment",
+          "tool_search",
+          "tool_describe",
+          "tool_call",
+          "sessions_spawn",
+          "sessions_yield"
+        ],
+        "snapshot_id": "snap-persona-2448c7053e33ea48da47-ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd"
+      },
+      "receipt": {
+        "verified": true,
+        "verified_revision": "ptp-persona-2448c7053e33ea48da47-r5:ae7b25e09afd",
+        "config_digest": "ae7b25e09afdeb47f470dacdbe3edae33823bed1facf906df36aeedcb63b4b50",
+        "synced_at": "2026-12-29T21:55:52.273056Z",
+        "pending_retry": false
+      },
+      "gateway": {
+        "profile_revision": "persona-tool-profile-v3:ae7b25e09afd",
+        "config_digest": "ae7b25e09afdeb47f470dacdbe3edae33823bed1facf906df36aeedcb63b4b50",
+        "computed_revision": "persona-tool-profile-v3:ae7b25e09afd",
+        "pantheon_tool_grants": {}
+      },
+      "allow_count": 11,
+      "same_allow": true
+    }
+  },
+  "fix": "Retain the effective explicitly empty revision when the rebuilt governed profile matches its full config digest. With no owner state preserve a matching verified agent and tenant sidecar. A full owner ensure repairs a prior generic label. No changes to allow lists, explicit sync, exact readback checks, broker or probe.",
+  "verification": {
+    "environment": "scripts/dev/provision_python_distribution.py --venv-dir <temporary-venv> --print-python",
+    "regression": "test_v3_r4_daily_offer_after_profile_transition[revoke] before fix exited 1 (expected ptp r5, observed generic v3), then passed. Exercises final revoke, ordinary and sidecar-only ensure, label drift rejection and repair, rollback, scope and filtered-grant negatives.",
+    "replay": "Local resolve_persona_ensure_runtime_policy with hosted_before_fix.owner as the active row and persona_agent_runtime_policy() as base. Source 588dac6d6f returned the observed Gateway label, patched source returned the exact r5. Both retained 11 tools, the same full digest and no grants. Exit 0.",
+    "suites": [
+      {
+        "command": "python -m pytest -q integrations/openclaw/test_persona_agent_sync.py services/persona/test_tool_profile_revisions.py --tb=short",
+        "exit_code": 0,
+        "output": "107 passed, 5 warnings in 66.01s (0:01:06)"
+      },
+      {
+        "command": "python -m pytest -q integrations/openclaw/test_trading_persona_agent_adapter.py acceptance/test_persona_tool_probes.py --tb=short",
+        "exit_code": 0,
+        "output": "173 passed, 7 warnings in 24.37s"
+      }
+    ]
+  },
+  "hosted_follow_up": {
+    "status": "pending deployment and verification",
+    "action": "Verify the served manifest and all steady services on the merged release. For existing drift use an authorized ordinary agent ensure with the current full Persona owner record. Repeat it to check idempotence. A thin request alone cannot recover lost owner identity. No hosted writes performed here.",
+    "check": "Run acceptance/probes/persona-tool-profile-revision-readback in the persona service. Require exit 0, gateway_checked=true, no failures, exact active revision on owner, daily snapshot and Gateway, and continued absence of revoked market_data_get_snapshot. A skip is insufficient."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "proposed_manifest_entry": {
+      "name": "pantheon-agent-governance-metadata.json",
+      "owner": "persona tool profile / PERSONA-TOOL-R1 P1-B",
+      "kind": "atomic_json_sidecar",
+      "pattern": "<OpenClaw state dir>/pantheon-agent-governance-metadata.json",
+      "cadence": "Existing sync, grant, revoke, rollback or ordinary ensure under agent_registry_lock. No new timer. One ensure per eligible persona per daily cycle. An unchanged record triggers no sidecar write.",
+      "count_at_hosted_scale": "1 persistent file with 7 agent records observed on Dev, plus at most one active temporary replacement under the lock.",
+      "size": "2154 bytes observed before repair. The r5 label adds 12 bytes to the affected record once. Existing manifest estimate under 4 KB per agent and under 256 KB for the hosted file.",
+      "growth_per_day": "0 net bytes/day at fixed membership and unchanged grants after convergence. No appended history.",
+      "cap": "One current record per agent id, one file. Size estimates are not enforced byte quotas.",
+      "cleanup": "Replace the keyed record in place. fsync and os.replace consume the temporary sibling on success. No new files, retention or cleanup job.",
+      "bound_proof": "integrations/openclaw/persona_agent_sync.py _reconcile_agent_model_policy compares record != desired_record and assigns doc[\"agents\"][spec.persona_id] before _write_governance_metadata. Existing manifest task PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209."
+    },
+    "registration": "Serialized manifest owner to reconcile the existing entry. No duplicate registration."
+  },
+  "residual_findings": {
+    "unrelated_failed_probes_by_run": {
+      "probe:persona-pool-refill": [
+        "52693742958",
+        "52713569435",
+        "52726278424",
+        "52738119138",
+        "52758674664",
+        "52780824230"
+      ],
+      "probe:source-retention-dry-run": [
+        "52693742958",
+        "52713569435",
+        "52726278424",
+        "52738119138",
+        "52758674664",
+        "52780824230"
+      ],
+      "probe:discovery-pipeline": [
+        "52713569435",
+        "52726278424",
+        "52738119138",
+        "52758674664",
+        "52780824230"
+      ],
+      "probe:case-file-research-evidence": [
+        "52738119138",
+        "52758674664",
+        "52780824230"
+      ]
+    },
+    "disposition": "Route existing independent failures to the respective probe owners. No changes to those chains."
+  }
+}
