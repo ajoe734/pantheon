@@ -166,6 +166,22 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             },
         }
 
+    def test_archive_damaged_during_publication_keeps_the_checkout(self) -> None:
+        for name in ("files/draft notes.txt", "diff-staged.patch"):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                before = self._snapshot()
+
+                def publish(binding, name=name):
+                    (Path(binding["archive_path"]) / name).unlink()
+                    return True
+
+                ok, status, _ = self._quarantine(publish)
+                self.assertFalse(ok, status)
+                self.assertEqual(self._snapshot(), before)
+
     def _quarantine(
         self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None
     ):
@@ -6238,6 +6254,233 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             with self.subTest(name="positive_control", requeue=requeue):
                 launches, _, _ = self._planned_exit_resume(requeue=requeue)
                 self.assertEqual(launches, [1], requeue)
+
+    def test_change_to_an_already_read_file_is_never_leased(self) -> None:
+        earlier = lambda: self.worktree / "docs" / "evidence" / "new.json"
+        held: list = []
+
+        def hold_writer():
+            handle = earlier().open("r+b")
+            held.append(handle)
+            self.addCleanup(handle.close)
+
+        def lock():
+            gitdir = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+            (gitdir / "index.lock").write_bytes(b"x")
+
+        for name, action in {
+            "edit": lambda: earlier().write_text("late\n"),
+            "out of scope": lambda: (self.worktree / "unrelated.txt").write_text("late\n"),
+            "writer": hold_writer,
+            "index lock": lock,
+        }.items():
+            real, real_snapshot = worker_workspace._bounded_file_digest, worker_workspace._owner_wip_snapshot
+            snapshots, fired = [], []
+
+            def snapshot(*args):
+                snapshots.append(1)
+                return real_snapshot(*args)
+
+            def digest(path, limit, action=action):
+                if len(snapshots) == 3 and path == self.worktree / "scoped_service.py" and not fired:
+                    fired.append(1)
+                    action()
+                return real(path, limit)
+
+            with self.subTest(name), \
+                    mock.patch.object(worker_workspace, "_owner_wip_snapshot", snapshot), \
+                    mock.patch.object(worker_workspace, "_bounded_file_digest", digest):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertTrue(fired)
+                self.assertEqual(launches, [])
+
+    def test_duplicate_wake_does_not_hold_the_lease(self) -> None:
+        def wake(run="run-0", worker=None):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                events["evt-dupe"] = {
+                    "status": "completed", "skip_reason": "task_already_active",
+                    "active_run_id": run, "processed_at": "2026-12-29T00:00:00Z",
+                    "intent": dict(events["evt-0"]["intent"]),
+                }
+                if worker:
+                    state["workers"]["run-0"] = self._worker(**worker)
+            return corrupt
+
+        for name, corrupt, expected in (
+            ("holder record removed", wake(), [1]),
+            ("holder retained", wake(worker={"status": "completed"}), [1]),
+            ("holder alive", wake(worker={"status": "running"}), []),
+            ("holder unknown", wake(run="run-unknown"), []),
+        ):
+            with self.subTest(name):
+                launches, _, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+
+    def test_contradicting_run_identity_and_null_records_refuse(self) -> None:
+        def lease(**fields):
+            return lambda state: state["worker_worktrees"]["leases"][self.task_id].update(fields)
+
+        def retried(**worker):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"].update(status="queued", lease_released_at=None)
+                state["workers"]["run-0"] = self._worker(status="retry_queued", pid=None, **worker)
+            return corrupt
+
+        for name, corrupt in {
+            "lease active run": lease(active_run_id="still-running"),
+            "lease unreleased owner": lease(lease_owner="other", lease_acquired_at="2026-12-29T00:00:00Z"),
+            "lease future release": lease(lease_released_at="2099-01-01T00:00:00Z"),
+            "worker snapshot run": retried(request_snapshot={"metadata": {"run_id": "other"}}),
+            "worker active run": retried(active_run_id="other"),
+        }.items():
+            with self.subTest(name):
+                before_after: list = []
+
+                def apply(state, corrupt=corrupt):
+                    corrupt(state)
+                    before_after.append(self._full_snapshot())
+
+                launches, _, _ = self._planned_exit_resume(apply)
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before_after[0])
+        for runtime in (None, {"leases": None}):
+            with self.subTest(null=runtime):
+                self.doCleanups()
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                state["worker_worktrees"] = runtime
+                before = self._full_snapshot()
+                (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+                self.assertFalse(ok, error)
+                self.assertEqual(state["worker_worktrees"], runtime)
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(
+                    worker_workspace._conflicting_lease_refusal(state, task_id=self.task_id), "lease",
+                )
+                self.assertFalse(worker_workspace.cleanup_inactive_worker_worktrees(config, state))
+
+    def test_done_cleanup_keeps_tree_on_late_change_wrong_branch_or_lost_link(self) -> None:
+        import test_supervisor as ts_mod
+
+        def done_fixture(directory):
+            fix = ts_mod.LostLeaseWorkspaceRecoveryTests()
+            fix.setUp()
+            self.addCleanup(fix.doCleanups)
+            _repo, task, state, workspace = fix._started_workspace(directory)
+            fix.config["worker_worktree_cleanup"] = {
+                "enabled": True, "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True, "force_remove_archived_dirty": True,
+                "archive_root": str(directory / "disposal-archive"),
+            }
+            fix._seed_status(fix.config, dict(task, status="done"))
+            (workspace / "a.txt").write_text("a\n")
+            (workspace / "b.txt").write_text("b\n")
+            return fix, state, workspace
+
+        def run(name, mutate=None, during_compare=None, after_archive=None):
+            with self.subTest(name), tempfile.TemporaryDirectory(prefix="cleanup-r20-") as d:
+                fix, state, workspace = done_fixture(Path(d))
+                if mutate:
+                    mutate(fix, state, workspace)
+                real_digest = worker_workspace._bounded_file_digest
+                real_compare = worker_workspace._disposal_archive_matches
+                real_archive = worker_workspace._archive_dirty_worktree
+                comparing: list = []
+
+                def digest(path, limit):
+                    if comparing and during_compare and path == workspace / "b.txt":
+                        during_compare(fix, workspace)
+                    return real_digest(path, limit)
+
+                def compare(*args, **kwargs):
+                    comparing.append(1)
+                    return real_compare(*args, **kwargs)
+
+                def archive(*args, **kwargs):
+                    result = real_archive(*args, **kwargs)
+                    if after_archive:
+                        after_archive(result)
+                    return result
+
+                with mock.patch.object(worker_workspace, "_bounded_file_digest", digest), \
+                        mock.patch.object(worker_workspace, "_disposal_archive_matches", compare), \
+                        mock.patch.object(worker_workspace, "_archive_dirty_worktree", archive):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                removed = state["worker_worktree_cleanup"]["last_run"]["removed"]
+                control = not (mutate or during_compare or after_archive)
+                self.assertEqual(removed, 1 if control else 0)
+                self.assertEqual(workspace.exists(), not control)
+
+        def hold(fix, workspace):
+            handle = (workspace / "a.txt").open("r+b")
+            self.addCleanup(handle.close)
+
+        def lock(fix, workspace):
+            gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+            (gitdir / "index.lock").write_bytes(b"x")
+
+        run("control")
+        run("edit earlier file", during_compare=lambda _f, w: (w / "a.txt").write_text("late\n"))
+        run("writer on earlier file", during_compare=hold)
+        run("index lock", during_compare=lock)
+        run("other branch", mutate=lambda f, s, w: f._git(w, "switch", "-qc", "task/OTHER"))
+        run("lease names another branch", mutate=lambda f, s, w: next(
+            iter(s["worker_worktrees"]["leases"].values())).update(branch="task/OTHER"))
+
+        def with_link(fix, state, workspace):
+            os.symlink("a.txt", workspace / "link")
+
+        with self.subTest("archived link lost"), tempfile.TemporaryDirectory(prefix="cleanup-r20-") as d:
+            fix, state, workspace = done_fixture(Path(d))
+            with_link(fix, state, workspace)
+            real_archive = worker_workspace._archive_dirty_worktree
+
+            def drop_link(*args, **kwargs):
+                result = real_archive(*args, **kwargs)
+                (result / "files" / "link").unlink()
+                return result
+
+            with mock.patch.object(worker_workspace, "_archive_dirty_worktree", drop_link):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+            self.assertTrue((workspace / "link").is_symlink())
+
+    def test_currentbase_keeps_ignored_file_and_rechecks_on_retry(self) -> None:
+        def recover(existing=None):
+            return worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                declared_paths=self.declared_paths, source_branch=self.source_branch,
+                owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                publish_provenance=self.publish_provenance, existing_provenance=existing,
+            )
+
+        added = self._git(
+            self.repo, "diff", "--name-only", "--diff-filter=A",
+            f"{self.source_branch}...{self.current_dev_sha}",
+        ).splitlines()
+        self.assertTrue(added)
+        local = self.worktree / added[0]
+        exclude = Path(self._git(self.worktree, "rev-parse", "--git-path", "info/exclude"))
+        exclude = exclude if exclude.is_absolute() else self.worktree / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        original = exclude.read_bytes() if exclude.exists() else b""
+        exclude.write_bytes(original + f"\n{added[0]}\n".encode())
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text("local draft\n")
+        ok, status, _ = recover()
+        self.assertFalse(ok, status)
+        self.assertEqual(local.read_text(), "local draft\n")
+        local.unlink()
+        exclude.write_bytes(original)
+
+        ok, status, prov = recover()
+        self.assertTrue(ok, status)
+        self.assertEqual(recover(prov)[:2], (True, "already_recovered"))
+        with (self.worktree / "scoped_service.py").open("r+b"):
+            self.assertFalse(recover(prov)[0])
+        (self.worktree / "outside.txt").write_text("late\n")
+        self.assertFalse(recover(prov)[0])
 
     def test_recover_currentbase_refuses_open_writer_git_op_hidden_edit_and_callback_dirt(self) -> None:
         target = self.worktree / "scoped_service.py"

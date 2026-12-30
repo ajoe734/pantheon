@@ -1968,6 +1968,21 @@ def _lease_is_occupied(lease: Mapping[str, Any]) -> bool:
             return True
         if layer.get("status") not in (None, "", "released"):
             return True
+        # A lease written here names no run and carries no lease times. Any
+        # that does must show a readable, past release after its acquisition.
+        times = {
+            key: _parse_iso_utc(value) if isinstance(value, str) else None
+            for key in ("lease_acquired_at", "lease_released_at")
+            if (value := layer.get(key)) not in (None, "")
+        }
+        if any(moment is None or moment.tzinfo is None or moment > now for moment in times.values()):
+            return True
+        released = times.get("lease_released_at")
+        if released is None:
+            if times or any(layer.get(key) for key in ("lease_owner", "run_id", "active_run_id")):
+                return True
+        elif times.get("lease_acquired_at", released) > released:
+            return True
         expiry = layer.get("lease_expires_at")
         if expiry not in (None, ""):
             parsed = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
@@ -1976,14 +1991,19 @@ def _lease_is_occupied(lease: Mapping[str, Any]) -> bool:
     return False
 
 
+def _runtime_leases(state: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Worktree leases; {} when the fields are absent, None when null or malformed."""
+    bucket = state.get("worker_worktrees", {})
+    leases = bucket.get("leases", {}) if isinstance(bucket, Mapping) else None
+    return leases if isinstance(leases, Mapping) else None
+
+
 def _conflicting_lease_refusal(
     state: Mapping[str, Any], *, task_id: str, worktree_path: Path | None = None,
 ) -> str | None:
     """Check own lease occupancy and foreign leases bound to this task or path."""
-    leases = (state.get("worker_worktrees") or {}).get("leases")
+    leases = _runtime_leases(state)
     if leases is None:
-        return None
-    if not isinstance(leases, Mapping):
         return "lease"
     for key, other in leases.items():
         if key == task_id:
@@ -2974,12 +2994,29 @@ def _run_exit_proven(
         and worker.get("task_id") == intent.get("task_id")
         and agent
         and canonical(config, agent) == canonical(config, str(intent.get("target_agent") or ""))
+        and (_run_names(worker, "run_id", "lease_owner", "active_run_id") or set()) <= {run}
         and str(worker.get("status") or "") in _EXITED_WORKER_STATUSES
         and not _worker_has_active_layer(worker, _EXITED_WORKER_STATUSES)
         and (record is None or not _delivery_has_active_or_unreleased_layer(record))
         and not _record_has_live_pid(worker)
         and not _record_has_live_pid(record)
     )
+
+
+def _duplicate_wake_holder(record: Any) -> str | None:
+    """The run a skipped duplicate wake deferred to, if the record held nothing."""
+    if (
+        _checked_record_layers(record) is None
+        or record.get("status") != "completed"
+        or record.get("skip_reason") != "task_already_active"
+        or _has_lease_trace(record)
+        or _record_has_live_pid(record)
+        or _delivery_has_active_or_unreleased_layer(record)
+        or _run_names(record, "lease_owner", "run_id", "retry_parent_run_id", "approval_parent_run_id")
+    ):
+        return None
+    holders = _run_names(record, "active_run_id") or set()
+    return next(iter(holders)) if len(holders) == 1 else None
 
 
 def _unreleased_delivery(
@@ -2990,9 +3027,10 @@ def _unreleased_delivery(
     A retry drops the run name but keeps the lease time; its parent run's exit
     record then has to account for it.
     """
-    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
+    lease = (_runtime_leases(state) or {}).get(task_id)
     lease = lease if isinstance(lease, Mapping) else {}
-    for event_id, record in _activity_touching(state, task_id, worktree_path)[0].items():
+    touching = _activity_touching(state, task_id, worktree_path)[0]
+    for event_id, record in touching.items():
         if _delivery_has_active_or_unreleased_layer(record):
             return True
         valid_released, invalid_release = _release_timestamp_state(record)
@@ -3004,6 +3042,20 @@ def _unreleased_delivery(
             return True
         if valid_released:
             continue
+        if holder := _duplicate_wake_holder(record):
+            # Its holder is judged through the delivery that actually leased;
+            # without one, only the holder's own exit record will do.
+            worker = (state.get("workers") or {}).get(holder)
+            if worker is not None:
+                if _worker_has_active_layer(worker, _EXITED_WORKER_STATUSES):
+                    return True
+                continue
+            if any(
+                holder in (_run_names(other, "lease_owner", "run_id") or set())
+                for key, other in touching.items() if key != event_id
+            ):
+                continue
+            return True
         if not (named or _has_lease_trace(record)):
             continue
         if _delivery_intent(record) is None:
@@ -3259,6 +3311,53 @@ def _check_quiet_checkout(worktree_path: Path) -> None:
         raise RuntimeError("unmerged_index")
     if _worktree_has_live_process(worktree_path):
         raise RuntimeError("live_process")
+
+
+def _checkout_stamp(worktree_path: Path) -> tuple[Any, ...]:
+    """Identity of HEAD, the index and every dirty path, without reading content.
+
+    ctime is included, so a change that is later undone still differs.
+    """
+    paths = [
+        worktree_path / name.rstrip("/")
+        for entry in _git_porcelain_z_entries(worktree_path)
+        for name in (entry["path"], entry.get("orig_path"))
+        if name
+    ]
+    for path in list(paths):
+        if path.is_dir() and not path.is_symlink():
+            paths.extend(sorted(path.rglob("*")))
+    seen: list[tuple[Any, ...]] = []
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            seen.append((str(path),))
+            continue
+        seen.append((
+            str(path), info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns,
+        ))
+    return (
+        _index_git(worktree_path, "rev-parse", "--symbolic-full-name", "HEAD"),
+        _index_git(worktree_path, "rev-parse", "HEAD"),
+        _index_git(worktree_path, "ls-files", "-v", "--stage", "-z"),
+        tuple(seen),
+    )
+
+
+def _stable_read(worktree_path: Path, read: Callable[[], Any]) -> Any:
+    """Return read() only if the checkout stayed quiet and unchanged throughout.
+
+    A per-file read cannot see a change to a file it has already passed, so
+    writers, git state and every identity are checked again after the last one.
+    """
+    before = _checkout_stamp(worktree_path)
+    result = read()
+    _check_quiet_checkout(worktree_path)
+    if _checkout_stamp(worktree_path) != before:
+        raise RuntimeError("checkout_changed_during_verification")
+    return result
 
 
 def _checkout_writer_refusal(
@@ -3544,6 +3643,14 @@ def _owner_wip_snapshot(
     config: dict[str, Any], worktree_path: Path, branch: str, artifacts: list[str],
 ) -> tuple[str, str]:
     """Validate scope, branch, processes and git state; return (HEAD, WIP digest)."""
+    return _stable_read(
+        worktree_path, lambda: _read_owner_wip(config, worktree_path, branch, artifacts),
+    )
+
+
+def _read_owner_wip(
+    config: dict[str, Any], worktree_path: Path, branch: str, artifacts: list[str],
+) -> tuple[str, str]:
     _check_visible_index(worktree_path)
     if _index_git(worktree_path, "symbolic-ref", "--short", "HEAD").strip() != branch:
         raise RuntimeError("branch_changed")
@@ -4188,6 +4295,9 @@ def _quarantine_recovery_worktree(
             return False, "recovery_branch_changed_after_archive", binding
         if not publish_archive(binding):
             return False, "recovery_archive_publication_failed", binding
+        published_manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+        if published_manifest != manifest or _verify_archive_payloads(archive_dir, manifest)[0]:
+            return False, "recovery_archive_changed_after_publication", binding
 
         # Publication can block on canonical persistence and projection. A
         # source or index edit during that interval must not be overwritten by
@@ -4514,19 +4624,12 @@ def prepare_worker_workspace(
         })
         return False, message
 
-    raw_ww = state.get("worker_worktrees")
-    if raw_ww is not None and not isinstance(raw_ww, dict):
+    leases = _runtime_leases(state)
+    if leases is None:
         return refuse(
             "lease",
             f"Cannot lease isolated worker worktree for {workspace_task_id}: malformed worker_worktrees.",
         )
-    raw_leases = raw_ww.get("leases") if isinstance(raw_ww, dict) else None
-    if raw_leases is not None and not isinstance(raw_leases, dict):
-        return refuse(
-            "lease",
-            f"Cannot lease isolated worker worktree for {workspace_task_id}: malformed worker_worktrees.leases.",
-        )
-    leases = raw_leases if isinstance(raw_leases, dict) else {}
 
     if request.reason == REASON_REVIEW_READY:
         cur_event = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
@@ -5166,7 +5269,7 @@ def prepare_worker_workspace(
 
 def _git_dirty_entries(cwd: Path | None = None) -> list[dict[str, str]]:
     proc = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
          "--ignore-submodules=none"],
         cwd=cwd or _REPO_ROOT,
         capture_output=True,
@@ -5651,6 +5754,17 @@ def _disposal_archive_matches(
 ) -> bool:
     """Verify disposal archive is complete and matches the live checkout exactly."""
     try:
+        return _stable_read(worktree_path, lambda: _compare_disposal_archive(
+            archive_dir, worktree_path, max_file_bytes=max_file_bytes,
+        ))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
+def _compare_disposal_archive(
+    archive_dir: Path, worktree_path: Path, *, max_file_bytes: int,
+) -> bool:
+    try:
         manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
         if (
             not isinstance(manifest, dict)
@@ -5747,6 +5861,11 @@ def _disposal_archive_matches(
             if _bounded_file_digest(source, max_file_bytes)[:2] != (checksums[rel_path], file_modes[rel_path]):
                 return False
             live_files.add(rel_path)
+        # The archived links and trees themselves, not just their manifest rows.
+        for rel_path, target in archived_symlinks.items():
+            saved = files_root / rel_path.rstrip("/")
+            if not saved.is_symlink() or os.readlink(saved) != target:
+                return False
         return (
             live_files == set(checksums)
             and sorted(live_deleted) == sorted(manifest["deleted_files"])
@@ -5780,22 +5899,15 @@ def _cleanup_worktree_protection(
     if any(_paths_overlap(wt_path, live) for live in live_paths):
         return "active", "live_process_path"
     if exists:
-        if _worktree_has_live_process(wt_path):
-            return "active", "live_process"
         try:
-            _check_visible_index(wt_path)
-            if _index_git(wt_path, "ls-files", "-u"):
-                return "skipped", "unmerged_index"
-            gitdir = Path(_index_git(wt_path, "rev-parse", "--absolute-git-dir").strip())
-            try:
-                (gitdir / "index.lock").lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                return "skipped", "index_lock"
-            _check_index_operation(gitdir)
+            _check_checkout_clean_state(wt_path)
         except (OSError, RuntimeError) as exc:
-            return "skipped", f"unsafe_git_state:{exc}"
+            reason = str(exc)
+            if reason == "live_process":
+                return "active", reason
+            if reason in {"unmerged_index", "index_lock"}:
+                return "skipped", reason
+            return "skipped", f"unsafe_git_state:{reason}"
     else:
         try:
             _scan_process_users((str(wt_path),), prefix="leased_checkout")
@@ -5830,11 +5942,24 @@ def _cleanup_worktree_protection(
     is_non_terminal_task = (
         task_row is not None and task_status not in _TERMINAL_TASK_STATUSES
     )
+    default_branch = worker_task_branch(config, effective_task_id) if effective_task_id else ""
+    recorded_branch = str(lease.get("branch") or branch or "")
+    if exists and recorded_branch:
+        # A finished or missing task row does not make another branch ours.
+        try:
+            actual_branch = _index_git(wt_path, "symbolic-ref", "--quiet", "--short", "HEAD").strip()
+        except (OSError, RuntimeError):
+            return "skipped", "resumable_git_state"
+        if (
+            actual_branch != recorded_branch
+            or (branch and actual_branch != branch)
+            or (default_branch and not task_branch_matches(actual_branch, default_branch))
+            or (not is_terminal_task and default_branch and actual_branch != default_branch)
+        ):
+            return "skipped", "branch_attribution_pending"
     if not is_terminal_task:
         if any(lease.get(key) for key in ("wip_resume", "prelaunch_admission", "recovery_workspace")):
             return "skipped", "resumable_lease"
-        recorded_branch = str(lease.get("branch") or branch or "")
-        default_branch = worker_task_branch(config, effective_task_id) if effective_task_id else ""
         if (
             effective_task_id
             and recorded_branch
@@ -5842,20 +5967,7 @@ def _cleanup_worktree_protection(
             and recorded_branch != default_branch
         ):
             return "skipped", "branch_attribution_pending"
-        protected_lease = is_non_terminal_task or bool(effective_task_id) or bool(lease)
-        if exists and protected_lease:
-            try:
-                actual_branch = _index_git(
-                    wt_path, "symbolic-ref", "--quiet", "--short", "HEAD",
-                ).strip()
-            except (OSError, RuntimeError):
-                return "skipped", "resumable_git_state"
-            if (
-                not actual_branch
-                or (recorded_branch and actual_branch != recorded_branch)
-                or (effective_task_id and default_branch and actual_branch != default_branch)
-            ):
-                return "skipped", "branch_attribution_pending"
+        if exists and (is_non_terminal_task or effective_task_id or lease):
             try:
                 if _git_porcelain_z_entries(wt_path):
                     return "skipped", "resumable_wip"
@@ -5892,12 +6004,9 @@ def _cleanup_registered_worker_worktrees(
     worktree_settings = worker_worktree_settings(config)
     base_root = _worker_worktree_base_root(config, worktree_settings)
     status_root = config_path(config, "status_file").parents[0]
-    raw_ww = state.get("worker_worktrees")
-    if raw_ww is not None and not isinstance(raw_ww, dict):
+    if _runtime_leases(state) is None:
         return False
     leases = state.setdefault("worker_worktrees", {}).setdefault("leases", {})
-    if not isinstance(leases, dict):
-        return False
     active_roots = active_worker_workspace_roots(config, state)
     live_paths = _scan_process_paths_in_root(base_root) if base_root.exists() else set()
     canonical_tasks: Mapping[str, Any] | None = None
@@ -6085,7 +6194,7 @@ def _cleanup_registered_worker_worktrees(
         except RuntimeError:
             continue
         repository_root = record_binding[1] if record_binding is not None else lease_source
-        branch = str(lease.get("branch") or _worktree_record_branch(record) or "")
+        branch = str(_worktree_record_branch(record) or lease.get("branch") or "")
         candidates.append(
             (str(workspace_id), lease, wt_path, branch, repository_root)
         )
@@ -6171,7 +6280,7 @@ def _cleanup_registered_worker_worktrees(
 
         status_proc = subprocess.run(
             [
-                "git", "-C", str(wt_path), "status", "--porcelain",
+                "git", "--no-optional-locks", "-C", str(wt_path), "status", "--porcelain",
                 "--untracked-files=all", "--ignore-submodules=none",
             ],
             capture_output=True,
@@ -6181,13 +6290,6 @@ def _cleanup_registered_worker_worktrees(
         if status_proc.returncode != 0:
             summary["failed"] += 1
             summary["details"].append({"path": str(wt_path), "error": (status_proc.stderr or status_proc.stdout or "").strip()})
-            continue
-
-        try:
-            _check_checkout_clean_state(wt_path, include_leases=True)
-        except (OSError, RuntimeError) as exc:
-            summary["failed"] += 1
-            summary["details"].append({"path": str(wt_path), "error": str(exc)})
             continue
 
         force_remove = False
@@ -7703,6 +7805,18 @@ def recover_currentbase_worktree(
         if not cur_d.stdout: cur_d = subprocess.run(["git", "-C", str(repo_root), "diff", "--binary", res_base, h, "--", *declared_paths], capture_output=True)
         if hashlib.sha256(cur_d.stdout).hexdigest() != patch_sha: return False, "target_branch_patch_mismatch", None
         if not isinstance(existing_provenance, Mapping) or any(existing_provenance.get(k) != prov.get(k) for k in ("task_id", "repository_id", "owner", "task_generation", "source_branch", "source_head", "base_sha", "target_branch", "patch_sha256", "worktree_path", "declared_paths")): return False, "recovery_provenance_mismatch", None
+        # Only the restored patch may be pending: staged, in scope, nobody writing.
+        try:
+            _check_checkout_clean_state(worktree_path, include_leases=True)
+            staged_names = ("diff", "--cached", "--name-only", "-z")
+            if (
+                any(entry["status"][1] != " " for entry in _git_porcelain_z_entries(worktree_path))
+                or _index_git(worktree_path, *staged_names)
+                != _index_git(worktree_path, *staged_names, "--", *declared_paths)
+            ):
+                return False, "worktree_dirty_cannot_recover", None
+        except (OSError, RuntimeError) as exc:
+            return False, str(exc), None
         return True, "already_recovered", prov
     if curr != source_branch: return False, "source_branch_mismatch", None
     if not callable(publish_provenance): return False, "publication_callback_required", None
@@ -7734,7 +7848,7 @@ def recover_currentbase_worktree(
     if post_err := check_quiet_visible_clean():
         return False, post_err, None
     if subprocess.run(["git", "-C", str(repo_root), "update-ref", b_ref, source_head, ""], capture_output=True).returncode != 0: return False, "source_backup_failed", None
-    if subprocess.run(["git", "-C", str(worktree_path), "checkout", "-b", target_branch, res_base], capture_output=True).returncode != 0: return False, "checkout_target_branch_failed", None
+    if subprocess.run(["git", "-C", str(worktree_path), "checkout", "--no-overwrite-ignore", "-b", target_branch, res_base], capture_output=True).returncode != 0: return False, "checkout_target_branch_failed", None
     if diff_p.stdout and subprocess.run(["git", "-C", str(worktree_path), "apply", "--index", "-"], input=diff_p.stdout, capture_output=True).returncode != 0: return False, "patch_apply_failed", None
     return True, "currentbase_recovered", prov
 
