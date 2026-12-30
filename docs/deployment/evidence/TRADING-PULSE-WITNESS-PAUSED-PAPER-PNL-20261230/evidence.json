@@ -4,8 +4,8 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
- "code_commit": "030dad2e3a3a549d34573fee8db948940d3faf0a",
+ "base_commit": "35489d829db1e31364a4560eac2bc4a34f44c324",
+ "code_commit": "5e7f328dd8c042bfd81a483cea54aced431bdabe",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
@@ -66,28 +66,29 @@
   "Review of 92e16914b6 (supersedes the max-of-source-times bound and the total_trades fallback above): the paused-book proof judges currency on the summary, metrics, account_facts, ledger_book, paper_account, book account_facts and samples; cash and initial_cash on every layer; ledger_cash and ledger_cash_fill_count only together; without ledger_fill_count both total_trades and metrics.total_trades must equal the book fill_count; a future source time raises no valuation bound (also in the non-stale recovery path). Qinghe-only mutations run on both witnesses with agreeing-claim positives; 57 of the new cases selected by name failed on the previous helper.",
   "Review of 63da6d7e02 (supersedes the carried-row-only context count check): the probe compares every supplied identity, stage, status, position_count, positions and trade-count claim of runtime_rows, inline pulse.rankings and ranking block items with the registry and telemetry reads; served_trade_count reads total_trades when ledger_fill_count is absent or null in both witnesses. The BFF test projection now uses _project_operator_runtime_state_row and seeds metrics from total_trades. On the previous implementation 39 of the 55 new cases failed.",
   "Review of 520401e20e: the paused-book proof refuses a ledger_cash_as_of later than the report carrying it (collected_at, else last_event_at), as well as later than the book; the probe compares every supplied last_fill time of a projection and its telemetry_summary (runtime rows, inline rankings, ranking items) with the independent read. Without the fix 7 of the new cases fail (both witnesses for the cash bound; rows, telemetry_summary and inline for last_fill).",
-  "Review of f380f14bc6 (supersedes the max-of-source-times bound of every earlier entry): the book and every valuation are bounded by collected_at, and by last_event_at only when collected_at is absent; a future or unreadable time still bounds nothing. One further case is proven: when collected_at equals last_event_at, a later valid _binding_latest_event_at (the telemetry owner's own same-binding event watermark, already in the summary read) is the bound, so a heartbeat delivered after a newer event no longer drops a proven book. The ledger cash time is still bounded by the report time. 68 new cases cover fresh and paused boundaries with and without summary scalars in both witnesses, and all 10 delivery orders through the product projection and list read; 18 of them fail on f380f14bc6."
+  "Review of f380f14bc6 (supersedes the max-of-source-times bound of every earlier entry): the book and every valuation are bounded by collected_at, and by last_event_at only when collected_at is absent; a future or unreadable time still bounds nothing. One further case is proven: when collected_at equals last_event_at, a later valid _binding_latest_event_at (the telemetry owner's own same-binding event watermark, already in the summary read) is the bound, so a heartbeat delivered after a newer event no longer drops a proven book. The ledger cash time is still bounded by the report time. 68 new cases cover fresh and paused boundaries with and without summary scalars in both witnesses, and all 10 delivery orders through the product projection and list read; 18 of them fail on f380f14bc6.",
+  "Review of ff355f1bb7: with collected_at and last_event_at both absent, the paused-book proof bounded by staleness.last_known_at without checking it against the binding start. The adopted report time (collected_at, else last_event_at, else last_known_at) is now read once (_report_value) and must be readable, not future and not before activated_at (else created_at); the cash first-seen bound uses the same time; _binding_latest_event_at raises only the valuation bound. Replayed first: activated_at or created_at 06:00:00Z with last_known_at 05:57:13Z, with and without summary scalars, gave 4/4 false accepts (three members, 17978.110563); now two (16072.833438). A 14-case attribution matrix x 2 start fields x scalar x 2 witnesses adds 112 cases; 16 of them (before-start and watermark-only) fail on the previous helper."
  ],
  "changed_sha256": {
-  "acceptance/trading_pulse_facts.py": "04c8750e7317e37c50cdc0eae356ccf50a8cf44241ce42a3b28f111bc5ae7702",
+  "acceptance/trading_pulse_facts.py": "152dbd07775e5e5cfcddf8766a98b76441b23258b4425b6ce3ea41a14c92193c",
   "acceptance/probes/trading-pulse-operator": "6d4afb2140c6c74641bae0d1cc7e3fd32249f74e678f1f058aad172411d22ac4",
-  "acceptance/test_trading_pulse_operator.py": "19e94e98280171e2ad19f83f7aed4cff909eb081295502c8ff8c4d5ae719d0cc",
+  "acceptance/test_trading_pulse_operator.py": "b714c7f16926d7acf0a9c87236d4392f0464097cc85e94e649be633daae6d31f",
   "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
-  "scripts/test_run_dev_trading_pulse_readonly_qa.py": "3ba59155b17eb8955014d7d20500d9f62646064f5fe6dd0a230c78a57030bd75"
+  "scripts/test_run_dev_trading_pulse_readonly_qa.py": "2254b771a59da3b2211d4bc60674a9e72862be0067ed1738c4d02c9ae5c88692"
  },
  "validation": [
   {
-   "command": "python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
+   "command": ".venv-pantheon/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
    "exit_code": 0,
-   "result": "1183 passed"
+   "result": "1295 passed, 0 skipped, no timeout (run on the merged tree and again before commit 5e7f328dd8)"
   },
   {
-   "command": "python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
+   "command": ".venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
    "exit_code": 0,
    "result": "6 passed, 521 deselected"
   },
   {
-   "command": "python3 -m pytest -q scripts/test_cross_repo_release_controller.py -k trading_pulse",
+   "command": ".venv-pantheon/bin/python -m pytest -q scripts/test_cross_repo_release_controller.py -k trading_pulse",
    "exit_code": 0,
    "result": "1 passed, 133 deselected"
   },
@@ -99,17 +100,17 @@
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
    "exit_code": 0,
-   "result": "passed=true, entries=408"
+   "result": "passed; production +1181/-131, test +2656/-4 (before this evidence refresh)"
   },
   {
    "command": "git diff --check origin/dev...HEAD",
    "exit_code": 0,
-   "result": "production +1173/-131, test +2574/-4, docs/evidence +199 (before this evidence refresh)"
+   "result": "clean"
   },
   {
    "command": "isolated 128-case Qinghe time matrix (collected_at, last_event_at, ledger_cash_as_of each 29/30/31s or absent around a 23:36:30Z book, with and without summary scalars)",
    "exit_code": 0,
-   "result": "128 cases: 66 product and witness keep 3 members and the probe passes; 42 both drop Qinghe (no subtotal failure; without scalars the row is still reported); 20 product keeps 3, witness refuses (see residual_findings)."
+   "result": "Historical, not rerun at this head. 128 cases: 66 product and witness keep 3 members and the probe passes; 42 both drop Qinghe (no subtotal failure; without scalars the row is still reported); 20 product keeps 3, witness refuses (see residual_findings)."
   }
  ],
  "runtime_budget": {
@@ -202,11 +203,29 @@
    "owning_work_package": "Trading Pulse stdlib witness",
    "finding": "A late delivery is proven only in the native shape (collected_at equal to last_event_at, later same-binding _binding_latest_event_at). The watermark is the owner's latest accepted event of the binding, not specifically the valuation event. Other rewound shapes stay unproven.",
    "disposition": "Intentional boundary; no BFF change and no extra read."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Trading Pulse product readback (_pulse_matching_record, outside this task's artifacts)",
+   "finding": "The BFF join reads collected_at or last_event_at and skips the binding-start check when both are absent. Measured on the merged dev projection: with activated_at or created_at 06:00:00Z and only last_known_at 05:57:13Z the product counts three members (17978.110563), both witnesses two (16072.833438). Open PR #9555 (head 456d26ca13422124b1df70239132ccc76448d1be, BFF-MGMT-PAPER-PAUSED-BOOK-SOURCE-TIME-20261230) does not change _pulse_matching_record; its diff bounds the book by source event times, and was read, not run.",
+   "disposition": "Witness fails closed. BFF join tightening belongs to the BFF card; no BFF file changed here."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Trading Pulse stdlib witness",
+   "finding": "Fresh (not heartbeat-stale) scalar recovery applies no binding-start check, and no time bound when collected_at and last_event_at are both absent.",
+   "disposition": "Outside the paused/fallback-time scope of this rework; fresh behaviour left unchanged for reviewer judgement."
   }
  ],
  "review": {
   "status": "pending",
   "assigned_reviewer": "Codex",
   "family_independence": "Claude2 owner (rework), Antigravity2 earlier heads, Codex reviewer; distinct model families."
- }
+ },
+ "time_entry_inventory": [
+  "Paused-book proof (_proven_flat_paper_book, used by ledger_pnl_facts stale/market-input recovery, carried_stale_book, pnl_groups and both consumers): report attribution, binding start, book, valuation and cash first-seen times all use the one adopted report time and its bound. Fixed here.",
+  "Fresh scalar recovery (ledger_pnl_facts, heartbeat not stale): bounds valuations by collected_at/last_event_at when supplied; it adopts no last_known_at, applies no binding-start check and, with both times absent, no bound. Unchanged fresh behaviour; see residual_findings.",
+  "Currency (ledger_currency, _book_currency_evidence) and subtotal (pnl_groups, pnl_scope): no report time of their own; book currency evidence is cut at the proven valuation end."
+ ],
+ "historical_receipts_not_rerun": "Earlier handoff reported 140+7 passed, one 180 s timeout and an old probe exit 77; the hosted probe 77 and failed browser QA stay as recorded in hosted_receipt. Nothing hosted was rerun here."
 }
