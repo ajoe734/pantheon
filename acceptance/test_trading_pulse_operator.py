@@ -1824,6 +1824,11 @@ def test_paused_flat_paper_known_zero_preserved_top_level_and_reconciled():
     "valuation_failure", "book_cash_mismatch", "book_initial_mismatch", "book_costs_mismatch",
     "stale_ledger_cash_fill_count",
     "mixed_currency", "unknown_currency", "ambiguous_simultaneous",
+    "conflicting_raw_runtime_binding_id",
+    "later_foreign_binding_obs",
+    "tied_foreign_binding_obs",
+    "later_foreign_runtime_obs",
+    "last_fill_after_valuation_before_book",
 ])
 def test_paused_flat_paper_fail_closed_mutations(mutation):
     pid, _, rid, bid, pred, sym, pnl, realized, costs, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
@@ -1932,6 +1937,18 @@ def test_paused_flat_paper_fail_closed_mutations(mutation):
         raw["last_fill"].pop("currency")
     elif mutation == "ambiguous_simultaneous":
         raw["quarter_equity_observations"].append({**obs, "pnl": 0.0, "equity": 100000.0})
+    elif mutation == "conflicting_raw_runtime_binding_id":
+        raw["runtime_binding_id"] = "another-binding"
+    elif mutation == "later_foreign_binding_obs":
+        raw["quarter_equity_observations"].append({
+            **obs, "binding_id": "foreign", "as_of": "2026-12-08T00:00:00Z"})
+    elif mutation == "tied_foreign_binding_obs":
+        raw["quarter_equity_observations"].append({**obs, "binding_id": "foreign"})
+    elif mutation == "later_foreign_runtime_obs":
+        raw["quarter_equity_observations"].append({
+            **obs, "runtime_id": "rt-foreign", "as_of": "2026-12-08T00:00:00Z"})
+    elif mutation == "last_fill_after_valuation_before_book":
+        raw["last_fill"]["at"] = "2026-12-07T23:36:00Z"
 
     out = ledger_pnl_facts(raw, bid, binding=binding)
     assert out.get("pnl") is None
@@ -1991,3 +2008,210 @@ def test_probe_rejects_smuggled_or_mislabeled_carried_stale_groups(attack):
         expected = "ranked_comparison_scope_mismatch"
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert not report["passed"] and expected in report["failed"], report
+
+
+@pytest.mark.parametrize("mutation", [
+    "conflicting_runtime_binding_id",
+    "later_foreign_binding_obs",
+    "tied_foreign_binding_obs",
+    "last_fill_after_valuation_before_book",
+])
+def test_paused_three_row_world_rejects_conflicting_binding_foreign_obs_and_late_fill(mutation):
+    people, bindings, raws = paused_three_row_world()
+    baseline_world = _build_bff_pulse_world(people, bindings, copy.deepcopy(raws))
+    q_rid = _PAUSED_ROOT_ROWS[1][2]
+    q_bid = _PAUSED_ROOT_ROWS[1][3]
+    q_obs = raws[q_rid]["quarter_equity_observations"][0]
+
+    if mutation == "conflicting_runtime_binding_id":
+        raws[q_rid]["runtime_binding_id"] = "another-binding"
+    elif mutation == "later_foreign_binding_obs":
+        raws[q_rid]["quarter_equity_observations"].append({
+            **q_obs, "binding_id": "foreign", "as_of": "2026-12-08T00:00:00Z"})
+    elif mutation == "tied_foreign_binding_obs":
+        raws[q_rid]["quarter_equity_observations"].append({**q_obs, "binding_id": "foreign"})
+    elif mutation == "last_fill_after_valuation_before_book":
+        raws[q_rid]["last_fill"]["at"] = "2026-12-07T23:36:00Z"
+
+    # Witness must not recover Qinghe PnL and must recompute the 2-member cohort matching #9491 BFF.
+    assert ledger_pnl_facts(raws[q_rid], q_bid, binding=bindings[1]).get("pnl") is None
+    facts = [
+        {"persona_id": b["persona_id"], "runtime_id": b["runtime_id"], "stage": "paper",
+         "binding_id": b["binding_id"], "binding": b,
+         "raw": ledger_pnl_facts(raws[b["runtime_id"]], b["binding_id"], binding=b)}
+        for b in bindings
+    ]
+    group, = pnl_groups(facts, include_members=True, include_runtime_counts=True)
+    assert group["stale_runtime_count"] == 2
+    assert group["covered_runtime_count"] == group["covered_persona_count"] == 2
+    assert group["eligible_runtime_count"] == group["eligible_persona_count"] == 3
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    assert group["value"] == pytest.approx(16072.833438, abs=1e-6)
+
+    if mutation in {"conflicting_runtime_binding_id", "later_foreign_binding_obs"}:
+        bff_world = _build_bff_pulse_world(people, bindings, raws)
+        bff_group, = bff_world["pulse"]["summary"]["pnl_groups"]
+        assert bff_group["covered_runtime_count"] == 2
+        assert bff_group["stale_runtime_count"] == 2
+        assert bff_group["value"] == pytest.approx(16072.833438, abs=1e-6)
+        assert group["value"] == pytest.approx(bff_group["value"], abs=1e-6)
+
+    # Probe must reject the stale 3-member baseline Pulse DTO against mutated raw facts.
+    stale_pulse_world = copy.deepcopy(baseline_world)
+    stale_pulse_world["raw"] = raws
+    if mutation == "conflicting_runtime_binding_id":
+        with pytest.raises(probe.Unverifiable, match="independent_telemetry_scope_changed"):
+            probe.check(after_close_fetcher(stale_pulse_world), "tenant-dev")
+    else:
+        report = probe.check(after_close_fetcher(stale_pulse_world), "tenant-dev")
+        assert not report["passed"]
+        assert "pnl_group_value_mismatch" in report["failed"]
+        assert "pnl_group_denominator_mismatch" in report["failed"]
+
+
+def test_last_fill_equal_to_valuation_end_before_book_still_reconciles():
+    people, bindings, raws = paused_three_row_world()
+    q_rid = _PAUSED_ROOT_ROWS[1][2]
+    q_bid = _PAUSED_ROOT_ROWS[1][3]
+    raws[q_rid]["last_fill"]["at"] = _PAUSED_ROOT_ROWS[1][10]  # 2026-12-07T23:35:59Z
+    facts = ledger_pnl_facts(raws[q_rid], q_bid, binding=bindings[1])
+    assert facts["pnl"] == round(_PAUSED_ROOT_ROWS[1][6], 6)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "conflicting_runtime_binding_id",
+    "later_foreign_binding_obs",
+    "tied_foreign_binding_obs",
+    "last_fill_after_end",
+])
+def test_non_stale_ledger_pnl_facts_rejects_binding_conflict_foreign_obs_and_late_fill(mutation):
+    raw = lineage_ledger_fixture()
+    obs = raw["quarter_equity_observations"][-1]
+    if mutation == "conflicting_runtime_binding_id":
+        raw["runtime_binding_id"] = "another-binding"
+    elif mutation == "later_foreign_binding_obs":
+        raw["quarter_equity_observations"].append({
+            **obs, "binding_id": "foreign", "as_of": "2026-12-04T00:00:00Z"})
+    elif mutation == "tied_foreign_binding_obs":
+        raw["quarter_equity_observations"].append({**obs, "binding_id": "foreign"})
+    elif mutation == "last_fill_after_end":
+        raw["last_fill"] = {"symbol": "0050.TWSE", "currency": "TWD", "at": "2026-12-04T00:00:00Z"}
+    assert ledger_pnl_facts(raw, "binding_3").get("pnl") is None
+
+
+@pytest.mark.parametrize("attack,expected_codes", [
+    ("ctx_currency_usd", ("row_pnl_currency_mismatch",)),
+    ("row_currency_usd", ("row_pnl_currency_mismatch",)),
+    ("telemetry_currency_usd", ("row_pnl_currency_mismatch",)),
+    ("current_and_drop_carry_basis", ("carried_row_provenance_mismatch", "carried_row_membership_mismatch")),
+    ("only_source_status_available", ("carried_row_provenance_mismatch",)),
+    ("only_valuation_status_current", ("carried_row_provenance_mismatch",)),
+    ("only_market_input_paused_false", ("carried_row_provenance_mismatch",)),
+    ("only_drop_carry_basis", ("carried_row_membership_mismatch",)),
+    ("wrong_carry_basis", ("carried_row_membership_mismatch",)),
+    ("wrong_period_start", ("carried_row_scope_mismatch",)),
+    ("wrong_pnl_definition", ("carried_row_scope_mismatch",)),
+    ("runtime_counts_both_one", ("pnl_group_denominator_mismatch",)),
+    ("covered_runtime_count_one", ("pnl_group_denominator_mismatch",)),
+    ("eligible_runtime_count_one", ("pnl_group_denominator_mismatch",)),
+    ("covered_runtime_count_bool", ("pnl_group_denominator_mismatch",)),
+    ("missing_covered_runtime_count", ("pnl_group_denominator_mismatch",)),
+    ("missing_eligible_runtime_count", ("pnl_group_denominator_mismatch",)),
+    ("member_ids_missing_one", ("pnl_group_member_mismatch",)),
+    ("member_ids_extra", ("pnl_group_member_mismatch",)),
+    ("member_ids_wrong", ("pnl_group_member_mismatch",)),
+    ("member_ids_duplicate", ("pnl_group_member_mismatch",)),
+    ("member_ids_empty", ("pnl_group_member_mismatch",)),
+    ("member_ids_not_list", ("pnl_group_member_mismatch",)),
+])
+def test_probe_rejects_corrupted_carried_row_provenance_runtime_counts_and_member_ids(attack, expected_codes):
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    q_rid = _PAUSED_ROOT_ROWS[1][2]
+    q_row = next(r for r in world["pulse"]["runtime_rows"] if r["runtime_id"] == q_rid)
+    q_ctx = q_row["performance_context"]
+    group = world["pulse"]["summary"]["pnl_groups"][0]
+
+    if attack == "ctx_currency_usd":
+        q_ctx["pnl_currency"] = "USD"
+    elif attack == "row_currency_usd":
+        q_row["pnl_currency"] = "USD"
+    elif attack == "telemetry_currency_usd":
+        q_row["telemetry_summary"]["pnl_currency"] = "USD"
+    elif attack == "current_and_drop_carry_basis":
+        q_ctx["source_status"] = "available"
+        q_ctx["valuation_status"] = "current"
+        q_ctx.pop("pnl_carry_basis")
+    elif attack == "only_source_status_available":
+        q_ctx["source_status"] = "available"
+    elif attack == "only_valuation_status_current":
+        q_ctx["valuation_status"] = "current"
+    elif attack == "only_market_input_paused_false":
+        q_ctx["market_input_paused"] = False
+    elif attack == "only_drop_carry_basis":
+        q_ctx.pop("pnl_carry_basis")
+    elif attack == "wrong_carry_basis":
+        q_ctx["pnl_carry_basis"] = "other"
+    elif attack == "wrong_period_start":
+        q_ctx["pnl_period_start_at"] = "2026-11-11T00:00:00Z"
+    elif attack == "wrong_pnl_definition":
+        q_ctx["pnl_definition"] = "net_ledger_pnl"
+    elif attack == "runtime_counts_both_one":
+        group["covered_runtime_count"] = 1
+        group["eligible_runtime_count"] = 1
+    elif attack == "covered_runtime_count_one":
+        group["covered_runtime_count"] = 1
+    elif attack == "eligible_runtime_count_one":
+        group["eligible_runtime_count"] = 1
+    elif attack == "covered_runtime_count_bool":
+        group["covered_runtime_count"] = True
+    elif attack == "missing_covered_runtime_count":
+        group.pop("covered_runtime_count")
+    elif attack == "missing_eligible_runtime_count":
+        group.pop("eligible_runtime_count")
+    elif attack == "member_ids_missing_one":
+        group["member_runtime_ids"] = ["rt-3252fa75", "rt-3b65a843"]
+    elif attack == "member_ids_extra":
+        group["member_runtime_ids"] = ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b", "rt-extra"]
+    elif attack == "member_ids_wrong":
+        group["member_runtime_ids"] = ["rt-3252fa75", "rt-3b65a843", "rt-wrong"]
+    elif attack == "member_ids_duplicate":
+        group["member_runtime_ids"] = ["rt-3252fa75", "rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+    elif attack == "member_ids_empty":
+        group["member_runtime_ids"] = []
+    elif attack == "member_ids_not_list":
+        group["member_runtime_ids"] = "rt-3252fa75"
+
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"], (attack, report)
+    for code in expected_codes:
+        assert code in report["failed"], (attack, code, report["failed"])
+
+
+def test_probe_accepts_exact_member_runtime_ids_and_rejects_spurious_carry_basis_on_non_carried_rows():
+    people, bindings, raws = paused_three_row_world()
+    world = _build_bff_pulse_world(people, bindings, raws)
+    world["pulse"]["summary"]["pnl_groups"][0]["member_runtime_ids"] = [
+        "rt-3252fa75", "rt-3b65a843", "rt-ad81501b",
+    ]
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+    # Unproven paused row must not claim pnl_carry_basis.
+    people_u, bindings_u, raws_u = paused_three_row_world()
+    rid0 = _PAUSED_ROOT_ROWS[0][2]
+    raws_u[rid0]["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    world_u = _build_bff_pulse_world(people_u, bindings_u, raws_u)
+    row0_u = next(r for r in world_u["pulse"]["runtime_rows"] if r["runtime_id"] == rid0)
+    row0_u["performance_context"]["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
+    report_u = probe.check(after_close_fetcher(world_u), "tenant-dev")
+    assert not report_u["passed"] and "carried_row_membership_mismatch" in report_u["failed"]
+
+    # Fresh active row must not claim pnl_carry_basis.
+    fresh = fixture()
+    fresh["pulse"]["runtime_rows"][0]["performance_context"]["pnl_carry_basis"] = (
+        "flat_ledger_book_market_input_paused"
+    )
+    report_f = probe.check(fetcher(fresh), "tenant-a")
+    assert not report_f["passed"] and "carried_row_membership_mismatch" in report_f["failed"]

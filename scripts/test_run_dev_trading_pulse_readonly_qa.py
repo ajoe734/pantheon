@@ -1391,3 +1391,78 @@ def test_browser_witness_paused_flat_paper_known_zero(tmp_path):
     assert row["source_status"] == "stale" and row["return_on_capital"] is None
     group, = src["pnl_groups"]
     assert (group["value"], group["source_status"], group["stale_runtime_count"]) == (0.0, "stale", 1)
+
+
+def test_browser_witness_rejects_conflicting_raw_runtime_binding_id(tmp_path):
+    from acceptance.test_trading_pulse_operator import paused_three_row_world, _PAUSED_ROOT_ROWS
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    raws[_PAUSED_ROOT_ROWS[1][2]]["runtime_binding_id"] = "another-binding"
+
+    class PausedDevNet(Net):
+        def __call__(self, url, method, headers, body, timeout):
+            path = url.split("mvl-cap.tw", 1)[1]
+            if path == "/bff/me":
+                return 200, {"data": {"tenant_id": "tenant-dev"}}
+            if path == "/api/v1/personas":
+                return 200, {"data": people}
+            if path == "/api/v1/runtime-bindings":
+                return 200, {"data": bindings}
+            if path.startswith("/api/v1/knowledge/strategy-specs/"):
+                return 200, {**SPEC, "owner_tenant": "tenant-dev"}
+            if path.startswith("/api/v1/telemetry/"):
+                return 200, {"data": raws[path.split("/")[-2]]}
+            if path.startswith("/bff/management/trade-journeys/j1") and "/timeline" not in path:
+                return 200, {"data": {**JOURNEY, "persona_id": people[0]["id"]}}
+            return super().__call__(url, method, headers, body, timeout)
+
+    net, cli = PausedDevNet(), Cli()
+    ev = qa.Caller(make(tmp_path, tenant_id="tenant-dev"), ENV, http=net, cli_runner=cli).run()
+    assert ev["outcome"] == "unproven" and ev["reason_code"] == "telemetry_scope"
+    assert not any("--mode" in argv for argv, _ in cli.calls)
+
+
+@pytest.mark.parametrize("mutation", [
+    "later_foreign_binding_obs",
+    "tied_foreign_binding_obs",
+    "last_fill_after_valuation_before_book",
+])
+def test_browser_witness_recomputes_two_member_stale_cohort_on_foreign_obs_or_late_fill(tmp_path, mutation):
+    from acceptance.test_trading_pulse_operator import (
+        paused_three_row_world, _PAUSED_ROOT_ROWS, _build_bff_pulse_world,
+    )
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    q_rid = _PAUSED_ROOT_ROWS[1][2]
+    q_obs = raws[q_rid]["quarter_equity_observations"][0]
+    if mutation == "later_foreign_binding_obs":
+        raws[q_rid]["quarter_equity_observations"].append({
+            **q_obs, "binding_id": "foreign", "as_of": "2026-12-08T00:00:00Z"})
+    elif mutation == "tied_foreign_binding_obs":
+        raws[q_rid]["quarter_equity_observations"].append({**q_obs, "binding_id": "foreign"})
+    elif mutation == "last_fill_after_valuation_before_book":
+        raws[q_rid]["last_fill"]["at"] = "2026-12-07T23:36:00Z"
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    by_rid = {r["runtime_id"]: r for r in src["rows"]}
+    q_row = by_rid[q_rid]
+    assert q_row["pnl"] is None and q_row["pnl_period_end_at"] is None
+    assert q_row["source_status"] == "stale" and q_row["return_on_capital"] is None
+
+    group, = src["pnl_groups"]
+    assert group["source_status"] == "stale"
+    assert group["stale_runtime_count"] == 2
+    assert group["covered_persona_count"] == 2
+    assert group["eligible_persona_count"] == 3
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    assert group["value"] == pytest.approx(16072.833438, abs=1e-6)
+
+    if mutation == "later_foreign_binding_obs":
+        bff_world = _build_bff_pulse_world(people, bindings, raws)
+        bff_group, = bff_world["pulse"]["summary"]["pnl_groups"]
+        assert group["value"] == pytest.approx(bff_group["value"], abs=1e-6)
+        assert group["stale_runtime_count"] == bff_group["stale_runtime_count"] == 2

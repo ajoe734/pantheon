@@ -47,7 +47,7 @@ from urllib.parse import quote, urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
     capital_return, carried_stale_cohorts, fill_rate_facts, ledger_currency, ledger_pnl_facts,
-    pnl_definition, pnl_groups, source_stale,
+    pnl_definition, pnl_groups, raw_binding_matches, source_stale,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -333,10 +333,8 @@ class Caller:
                                  "runtime_id": runtime})
                 continue
             raw = self._get(bff, f"/api/v1/telemetry/{quote(runtime, safe='')}/summary")
-            if not isinstance(raw, dict) or raw.get("tenant_id") != tenant or (
-                    raw.get("binding_id") or raw.get("runtime_binding_id")) != bid or (
-                    raw.get("runtime_id") not in (None, "") and raw.get("runtime_id") != runtime) or (
-                    raw.get("pnl_binding_id") not in (None, "") and raw.get("pnl_binding_id") != bid):
+            if not isinstance(raw, dict) or raw.get("tenant_id") != tenant or not raw_binding_matches(raw, bid) or (
+                    raw.get("runtime_id") not in (None, "") and raw.get("runtime_id") != runtime):
                 raise Unproven("telemetry_scope", "ledger telemetry is not scoped to the tested binding")
             ledger[runtime] = raw
             raw = ledger_pnl_facts(raw, bid, binding=b)
