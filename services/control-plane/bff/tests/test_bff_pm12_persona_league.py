@@ -2741,6 +2741,47 @@ def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
         assert group["value"] == pytest.approx(1316.522438)
 
 
+def _close_b_binding(store):
+    return next(b for b in store.runtime_bindings if b["persona_id"] == "close-b")
+
+
+@pytest.mark.parametrize("contradict", [
+    lambda store: store.summaries["rt-close-b"].update(ledger_cash_fill_count=3),
+    lambda store: _close_b_binding(store).update(deployment_mode="live"),
+    lambda store: store.summaries["rt-close-b"].update(currency="TWD", ledger_currency="USD"),
+    lambda store: store.summaries["rt-close-b"].pop("ledger_cash_fill_count"),
+    lambda store: store.summaries["rt-close-b"].pop("ledger_cash"),
+], ids=["cash_fill_count", "deployment_mode", "currency", "cash_without_count", "count_without_cash"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_excludes_a_self_contradicting_book(contradict, alive_at, tmp_path):
+    store = _ClosePauseStore()
+    store.summaries = {f"rt-{n}": _close_summary(n, pnl, alive_at=alive_at) for n, pnl in _CLOSE_PNL.items()}
+    contradict(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert pulse["summary"]["total_pnl"] is None
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(16072.837509)
+    assert not any(r.get("ranking_eligible") for r in pulse["rankings"] if r["persona_id"] == "close-b")
+    ranked = {i["persona_id"]: i for i in _close_ranking(store, tmp_path)["items"]}
+    assert ranked["close-b"]["eligible"] is False and ranked["close-b"]["rank"] is None
+
+
+@pytest.mark.parametrize("field", ["pnl_currency", "currency", "ledger_currency"])
+def test_close_pause_sums_a_book_naming_one_currency(field):
+    store = _ClosePauseStore()
+    store.summaries["rt-close-b"][field] = "TWD"
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def test_close_pause_sums_a_book_publishing_no_ledger_cash_pair():
+    store = _ClosePauseStore()
+    summary = store.summaries["rt-close-b"]
+    summary["cash"] = summary.pop("ledger_cash")
+    summary.pop("ledger_cash_fill_count")
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
 @pytest.mark.parametrize("booked_by", ["rb-close-a", "rb-old"], ids=["current_book", "covered_predecessor"])
 def test_close_pause_sums_a_book_whose_lineage_covers_both_bindings(booked_by):
     store = _ClosePauseStore()

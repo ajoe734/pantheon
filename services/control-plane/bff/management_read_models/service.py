@@ -2776,6 +2776,14 @@ def _pulse_paused_book_is_proven(
     account = book.get("paper_account")
     if account is not None and (not isinstance(account, dict) or account.get("deployment_mode") != "paper"):
         return False
+    if str(binding.get("deployment_mode") or "paper").strip().lower() != "paper":
+        return False
+    # The currency resolver takes the first field it finds; the others must agree.
+    metrics, top_facts = (raw.get(k) if isinstance(raw.get(k), dict) else {} for k in ("metrics", "account_facts"))
+    named = (raw.get("pnl_currency"), metrics.get("pnl_currency"), raw.get("currency"),
+             raw.get("ledger_currency"), top_facts.get("currency"))
+    if len({c for c in map(_normalize_iso_currency, named) if c}) > 1:
+        return False
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if any(raw.get(k) not in (None, "", bid) for k in ("binding_id", "runtime_binding_id")):
         return False
@@ -2815,6 +2823,10 @@ def _pulse_paused_book_is_proven(
         return False
     sequence = (raw.get("_counted_fill_through") or 0) + int(ahead or "0", 16).bit_length()
     if max([sequence, *counts, *(fill[0] for fill in since or [])]) > covered:
+        return False
+    # Telemetry publishes cash and its count together, copied from this book.
+    ledger_cash, cash_fills = raw.get("ledger_cash"), raw.get("ledger_cash_fill_count")
+    if (ledger_cash, cash_fills) != (None, None) and (ledger_cash is None or cash_fills != covered):
         return False
     unknown = _parse_time(None)
     booked_at = _parse_time(book.get("event_time"))
