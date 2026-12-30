@@ -91,7 +91,16 @@ def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
 
 
 def pid_is_alive(pid: int | None) -> bool:
-    return _supervisor_module().pid_is_alive(pid)
+    """A recorded PID that cannot be judged counts as alive: leave its files alone."""
+    if pid is None or pid == "":
+        return False
+    # waitpid treats negative values as "any child" or a process group.
+    if type(pid) is not int or pid < 0:
+        return True
+    try:
+        return _supervisor_module().pid_is_alive(pid)
+    except OverflowError:
+        return True
 
 
 def _parse_iso_utc(value: str | None) -> datetime | None:
@@ -1646,11 +1655,47 @@ def _delivery_intent(record: Any) -> Mapping[str, Any] | None:
     return intent
 
 
-def _delivery_task_id(record: Any) -> str | None:
-    """The task a queue record names, however malformed the rest of it is."""
-    intent = record.get("intent") if isinstance(record, Mapping) else None
-    task_id = intent.get("task_id") if isinstance(intent, Mapping) else None
-    return task_id if isinstance(task_id, str) and task_id else None
+def _delivery_task_ids(record: Any) -> set[str]:
+    """Every task a queue record names, however malformed the rest of it is."""
+    def layer(value: Any) -> Mapping[str, Any]:
+        return value if isinstance(value, Mapping) else {}
+
+    intent = layer(record.get("intent") if isinstance(record, Mapping) else None)
+    metadata = layer(intent.get("metadata"))
+    names = (
+        intent.get("task_id"), layer(intent.get("task")).get("id"),
+        metadata.get("task_id"), layer(metadata.get("task")).get("id"),
+    )
+    return {name for name in names if isinstance(name, str) and name}
+
+
+def _run_names(record: Mapping[str, Any], *keys: str) -> set[str] | None:
+    """Run identities under keys; None if a recorded one is not a string."""
+    values = [record.get(key) for key in keys]
+    values = [value for value in values if value is not None and value != ""]
+    if not all(isinstance(value, str) for value in values):
+        return None
+    return set(values)
+
+
+def _lease_released(record: Mapping[str, Any]) -> bool:
+    """True only for a readable release time that is not before the acquisition."""
+    def moment(value: Any) -> datetime | None:
+        parsed = _parse_iso_utc(value) if isinstance(value, str) else None
+        return parsed if parsed and parsed.tzinfo else None
+
+    released = moment(record.get("lease_released_at"))
+    if released is None:
+        return False
+    acquired = record.get("lease_acquired_at")
+    if acquired is None or acquired == "":
+        return True
+    started = moment(acquired)
+    return started is not None and started <= released
+
+
+def _has_launch_trace(record: Mapping[str, Any]) -> bool:
+    return any(record.get(key) not in (None, "") for key in _LAUNCH_TRACES)
 
 
 def _exited_owner_resume_refusal(
@@ -1701,7 +1746,7 @@ def _exited_owner_resume_refusal(
         return refusal
     # Empty run fields prove nothing once a delivery was started and cleared.
     never_launched = (
-        not any(record.get(key) for key in _LAUNCH_TRACES)
+        not _has_launch_trace(record)
         and (lease.get("wip_resume") or {}).get("event_id") == event_id
     )
     if not (exited or never_launched):
@@ -1717,14 +1762,14 @@ def _prior_run_state(
     intent = record.get("intent") or {}
     # Exit evidence must belong to the run that held this delivery. A requeue
     # erases that identity, so an older retry/approval parent cannot stand in.
-    named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
+    named = _run_names(record, "lease_owner", "run_id")
+    parents = _run_names(record, "retry_parent_run_id", "approval_parent_run_id")
+    if named is None or parents is None:
+        return "queue.run_identity", False
     if len(named) > 1:
         return "queue.run_conflict", False
     if not named and not record.get("requeued_at"):
-        named = {
-            str(record[key])
-            for key in ("retry_parent_run_id", "approval_parent_run_id") if record.get(key)
-        }
+        named = parents
         # Both parents can be set and neither is known to be the newer one.
         if len(named) > 1:
             return "queue.run_conflict", False
@@ -1733,8 +1778,7 @@ def _prior_run_state(
     if run and run in (state.get("workers") or {}) and not proven:
         return "writer_identity_conflict", False
     released = bool(
-        run and record.get("status") in {"completed", "failed"}
-        and record.get("lease_released_at")
+        run and record.get("status") in {"completed", "failed"} and _lease_released(record)
     )
     return None, released or proven
 
@@ -1851,7 +1895,7 @@ def _run_exit_proven(
     canonical = _supervisor_module().canonical_agent_name
     agent = str(worker.get("logical_agent_id") or worker.get("agent_id") or "")
     return bool(
-        str(worker.get("run_id") or "") == run
+        worker.get("run_id") == run
         and worker.get("queue_event_id") == event_id
         and worker.get("task_id") == intent.get("task_id")
         and agent
@@ -1866,10 +1910,12 @@ def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
     lease = lease if isinstance(lease, Mapping) else {}
     for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
-        if _delivery_task_id(record) != task_id:
+        if task_id not in _delivery_task_ids(record):
             continue
-        named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
-        if not named or record.get("lease_released_at"):
+        named = _run_names(record, "lease_owner", "run_id")
+        if named is None:
+            return True
+        if not named or _lease_released(record):
             continue
         intent = _delivery_intent(record)
         if intent is None or len(named) > 1 or not _run_exit_proven(
@@ -1903,17 +1949,22 @@ def _resume_conflict_refusal(
         return refusal
     events = (state.get("queue") or {}).get("events") or {}
     for key, record in events.items():
-        named_task = _delivery_task_id(record)
-        if named_task not in (None, task_id):
+        named_tasks = _delivery_task_ids(record)
+        if named_tasks and task_id not in named_tasks:
             continue
         status = record.get("status") if isinstance(record, Mapping) else None
-        if _delivery_intent(record) is None:
-            # Ours, or possibly ours and not visibly at rest: unknown refuses.
-            if named_task or status not in ("queued", "pending", "completed", "failed"):
-                return "queue.malformed"
-        elif (named_task or key == queue_event_id) and status in (
-            "started", "waiting_approval", "suspended_approval",
-        ):
+        intent = _delivery_intent(record)
+        if not named_tasks:
+            # Possibly ours: ignored only when visibly at rest.
+            if status in ("completed", "failed") or (
+                status in ("queued", "pending")
+                and (_run_names(record, "lease_owner", "run_id") == set() or _lease_released(record))
+            ):
+                continue
+            return "queue.unidentified"
+        if intent is None:
+            return "queue.malformed"
+        if status in ("started", "waiting_approval", "suspended_approval"):
             return "queue.in_flight"
     workers = _workers_touching(state, task_id, worktree_path)
     if any(
@@ -1937,7 +1988,7 @@ def _resume_conflict_refusal(
         target and _supervisor_module().canonical_agent_name(config, target) != actor
     ):
         return "writer_identity_conflict"
-    named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
+    named = _run_names(record, "lease_owner", "run_id") or set()
     leased = [
         worker for run, worker in (state.get("workers") or {}).items()
         if run in named or worker.get("queue_event_id") == leased_id
@@ -1952,7 +2003,7 @@ def _resume_conflict_refusal(
     refusal, exited = _prior_run_state(config, state, leased_id, record, lease)
     if refusal:
         return refusal
-    if not exited and any(record.get(key) for key in _LAUNCH_TRACES):
+    if not exited and _has_launch_trace(record):
         return "writer_exit_unproven"
     return None
 
@@ -3132,8 +3183,15 @@ def prepare_worker_workspace(
             refresh_ok, refresh_status = False, f"skipped_dirty_worktree: {safety_refusal}"
         elif admission:
             wip_verify, (wip_head, wip_digest) = admission
-            refresh_ok, refresh_status = _resume_owner_wip_worktree(
-                worktree_path, base_sha
+            # Archiving took time: nothing is fast-forwarded or written unless
+            # branch, HEAD, processes, git state and WIP still hold.
+            try:
+                unchanged = wip_verify() == (wip_head, wip_digest)
+            except (OSError, RuntimeError, ValueError):
+                unchanged = False
+            refresh_ok, refresh_status = (
+                _resume_owner_wip_worktree(worktree_path, base_sha) if unchanged
+                else (False, "skipped_dirty_worktree: owner_wip_changed_before_refresh")
             )
             # Freshly validated by the canonical checks above and the
             # post-merge workspace validation; only then may the launch

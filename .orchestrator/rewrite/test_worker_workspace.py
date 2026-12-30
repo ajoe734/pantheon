@@ -3083,6 +3083,108 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 launches, _, _ = self._planned_exit_resume(corrupt)
                 self.assertEqual(launches, expected)
 
+    def test_change_during_archive_compare_leaves_checkout_unadvanced(self) -> None:
+        def upstream():
+            self._advance_base("unrelated.py")
+
+        def switch():
+            self._git(self.worktree, "switch", "-qc", "wrong")
+
+        def hard_link_writer():
+            alias = self.root / "alias.py"
+            os.link(self.worktree / "unrelated.py", alias)
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+                 str(alias)],
+                cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            self.addCleanup(holder.communicate)
+            holder.stdout.readline()
+
+        for name, action, expected in (
+            ("quiet", lambda: None, [1]),
+            ("wrong branch", switch, []),
+            ("hard link writer", hard_link_writer, []),
+        ):
+            def during(action=action):
+                upstream()
+                action()
+                during.seen = self._full_snapshot()
+
+            # The base moves only during the compare, so a fast-forward is possible.
+            with self.subTest(name), self._at_archive_compare(1, during):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), during.seen)
+                    self.assertEqual(
+                        (self.worktree / "unrelated.py").read_text(), "# initial dev code\n",
+                    )
+
+    def test_in_flight_delivery_of_unknown_task_refuses(self) -> None:
+        def other(status, intent, **record):
+            return lambda state: state["queue"]["events"].update({"evt-2": {
+                "status": status, "intent": intent,
+                "run_id": "run-2", "lease_owner": "run-2", **record,
+            }})
+
+        mine = {"task_id": self.task_id}
+        # Sorted after this card's delivery, so process_queue has not closed it yet.
+        live = {"created_at": "2099-01-01T00:00:00Z"}
+        for name, corrupt, expected in (
+            ("empty intent", other("started", {}), []),
+            ("metadata task", other("started", {"metadata": mine}), []),
+            ("metadata embedded task", other("started", {"metadata": {"task": {"id": self.task_id}}}), []),
+            ("waiting", other("waiting_approval", {}), []),
+            ("unknown status", other("running", live), []),
+            ("queued unreleased", other("queued", live), []),
+            ("conflicting names", other("started", {"task_id": "OTHER", "metadata": mine}), []),
+            ("ended", other("completed", {}), [1]),
+            ("released", other("queued", {}, lease_released_at="2026-12-29T00:00:00Z"), [1]),
+            ("other task", other("started", {"task_id": "OTHER"}), [1]),
+        ):
+            with self.subTest(name):
+                launches, before, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), before)
+
+    def test_malformed_run_identity_or_release_time_is_not_exit_proof(self) -> None:
+        def leased(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"].update(fields)
+
+        earlier = {
+            "lease_acquired_at": "2026-12-29T00:00:01Z",
+            "lease_released_at": "2026-12-29T00:00:00Z",
+        }
+        for name, corrupt, expected in (
+            ("unreadable release", leased(lease_released_at="unknown"), []),
+            ("release list", leased(lease_released_at=["2026-12-29T00:00:00Z"]), []),
+            ("release without zone", leased(lease_released_at="2026-12-29T00:00:00"), []),
+            ("release before acquisition", leased(**earlier), []),
+            ("unreadable acquisition", leased(lease_acquired_at="unknown"), []),
+            ("owner list", leased(lease_owner=["run-0"]), []),
+            ("empty owner list", leased(lease_owner=[]), []),
+            ("run number", leased(run_id=7), []),
+            ("parent list", leased(retry_parent_run_id=["run-0"]), []),
+            ("ordered times", leased(lease_acquired_at="2026-12-28T00:00:00Z"), [1]),
+        ):
+            with self.subTest(name):
+                launches, before, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), before)
+
+    def test_unjudgeable_worker_pid_refuses_without_raising(self) -> None:
+        for pid in ("invalid", -1, 2**80, [], True):
+            with self.subTest(pid=pid):
+                launches, before, _ = self._planned_exit_resume(
+                    lambda state: state["workers"].update({"run-0": self._worker(pid=pid)}),
+                )
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+
     # -- real planner -> reservation -> process_queue reopen regression ------
 
     def _real_flow_fixture(self, *, owner="Claude2", reviewer="Codex"):
