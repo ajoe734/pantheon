@@ -2512,6 +2512,14 @@ PAUSED_SOURCE_MUTATIONS = {
         r, o, drop=("runtime_id",)),
     "currency_from_unbound_obs": lambda b, r, o: _currency_only_from_earlier_sample(
         r, o, drop=("binding_id",)),
+    "currency_from_obs_ahead_of_book_fills": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, fill_count=9),
+    "currency_from_obs_period_after_as_of": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, period_start_at="2026-12-08T00:00:00Z"),
+    "earlier_obs_ahead_of_book_fills": lambda b, r, o: _tie(r, o, as_of="2026-12-07T23:34:59Z", fill_count=9),
+    "earlier_obs_in_other_currency": lambda b, r, o: _tie(r, o, as_of="2026-12-07T23:34:59Z", currency="USD"),
+    "earlier_obs_mark_in_other_currency": lambda b, r, o: _tie(
+        r, o, as_of="2026-12-07T23:34:59Z", mark_refs=[{"quote_currency": "USD"}]),
     "currency_from_foreign_binding_ref": lambda b, r, o: _currency_only_from(r, ref={"binding_id": "foreign"}),
     "currency_from_foreign_tenant_mark": lambda b, r, o: _currency_only_from(r, mark={"tenant_id": "foreign"}),
     "currency_from_foreign_runtime_mark": lambda b, r, o: _currency_only_from(r, mark={"runtime_id": "foreign"}),
@@ -2576,9 +2584,10 @@ def test_formal_witness_accepts_product_two_member_subtotal(mutation, scalar):
     assert report["passed"], report
 
 
-def test_formal_witness_takes_currency_from_an_authorized_earlier_sample():
+@pytest.mark.parametrize("patch", [{}, {"fill_count": 7}, {"period_start_at": "2026-12-07T23:34:59Z"}])
+def test_formal_witness_takes_currency_from_an_authorized_earlier_sample(patch):
     people, bindings, raws = paused_three_row_world()
-    _currency_only_from_earlier_sample(*_qinghe(bindings, raws)[1:])
+    _currency_only_from_earlier_sample(*_qinghe(bindings, raws)[1:], **patch)
     world = _build_bff_pulse_world(people, bindings, raws)
     group, = world["pulse"]["summary"]["pnl_groups"]
     assert group["covered_runtime_count"] == 3

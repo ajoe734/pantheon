@@ -110,7 +110,7 @@ def _ledger_currency_facts(raw, binding_id):
                 continue
             mixed = mixed or str(ledger.get("pnl_currency_status") or "").strip().lower() == "mixed"
             facts.update(codes(ledger, "pnl_currency", "currency", "quote_currency"))
-    refs = list(raw.get("mark_refs") or [])
+    refs, history = list(raw.get("mark_refs") or []), set()
     for observation in raw.get("quarter_equity_observations") or []:
         if not isinstance(observation, dict) or observation.get("status") != "known":
             continue
@@ -120,6 +120,9 @@ def _ledger_currency_facts(raw, binding_id):
                 or (binding_id and observation.get("binding_id") not in allowed)):
             continue
         if raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != raw.get("pnl_at"):
+            history.update(codes(observation, "currency", "pnl_currency"))
+            for ref in observation.get("mark_refs") or []:
+                history.update(codes(ref, "quote_currency", "currency"))
             continue
         facts.update(codes(observation, "currency", "pnl_currency"))
         refs += observation.get("mark_refs") or []
@@ -130,6 +133,10 @@ def _ledger_currency_facts(raw, binding_id):
     facts.update(declared)
     conflict = bool(claims and (mixed or len(claims) > 1 or facts - claims))
     every = facts | claims
+    # A summary scalar must not hide a second currency in the same stale ledger's history.
+    if history and (_heartbeat_stale(raw) or _telemetry_degraded(raw)):
+        mixed = mixed or len(every | history) > 1
+        conflict = conflict or bool(claims and history - claims)
     mixed = mixed or len(every) > 1 or str(raw.get("pnl_currency_status") or "").strip().lower() == "mixed"
     if mixed or not every or (unlabelled_position and not (claims or declared)):
         return None, conflict, mixed
@@ -380,7 +387,7 @@ def _claims_equal(record, keys, expected):
                for key in keys if record.get(key) is not None)
 
 
-def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids):
+def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids, end):
     """raw with only the currency evidence attributable to this paper book.
 
     A record may inherit the summary's identity by omitting a claim, but every
@@ -402,12 +409,18 @@ def _book_currency_evidence(raw, runtime, tenant, bindings, account_ids):
     def own(records):
         return [r for r in records or [] if mine(r)]
 
+    def dated(observation):
+        start, at = _time(observation.get("period_start_at")), _time(observation.get("as_of"))
+        return start is not None and at is not None and start <= at <= end
+
     scoped = {**raw,
               "_marks_by_symbol": {s: m for s, m in (raw.get("_marks_by_symbol") or {}).items()
                                    if mine(m) and m.get("binding_id") in bindings},
               "mark_refs": own(raw.get("mark_refs")),
               "quarter_equity_observations": [{**o, "mark_refs": own(o.get("mark_refs"))}
-                                              for o in own(raw.get("quarter_equity_observations"))]}
+                                              for o in own(raw.get("quarter_equity_observations")) if dated(o)],
+              # Every dated sample of this book is currency evidence, with or without a summary scalar.
+              "pnl_at": None}
     for key in ("ledgers", "constituent_ledgers", "member_virtual_books"):
         scoped[key] = own(raw.get(key))
     for key in ("metrics", "account_facts", "last_fill"):
@@ -572,8 +585,15 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     if filled_at is not None and filled_at > end:
         return None
-    currency, conflict = ledger_currency(raw, binding_id)
+    # Judged as a stale book: any authorized sample naming another currency refuses it.
+    currency, conflict = ledger_currency({**raw, "stale": True}, binding_id)
     if currency is None or conflict:
+        return None
+    # A sample counting more fills than the book holds means the book does not cover them.
+    if any(o.get("status") == "known" and o.get("runtime_id") == runtime and o.get("binding_id") in obs_allowed
+           and o.get("tenant_id") in (None, tenant)
+           and (type(o.get("fill_count")) is not int or not 0 <= o["fill_count"] <= covered)
+           for o in raw_observations):
         return None
     for container, keys in (
         (raw, ("currency", "ledger_currency", "pnl_currency")),
@@ -654,7 +674,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     if any(value != values[0] for value in values[1:]):
         return None
     # Claims above can contradict the currency; only this book's evidence can prove it.
-    evidence = _book_currency_evidence(raw, runtime, tenant, obs_allowed, account_ids)
+    evidence = _book_currency_evidence(raw, runtime, tenant, obs_allowed, account_ids, end)
     if ledger_currency(evidence, binding_id) != (currency, False):
         return None
 

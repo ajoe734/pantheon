@@ -1445,6 +1445,8 @@ def test_browser_witness_recomputes_two_member_cohort_on_mutated_source(tmp_path
     _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
     q_row = {r["runtime_id"]: r for r in src["rows"]}[_PAUSED_ROOT_ROWS[1][2]]
     assert q_row["return_on_capital"] is None
+    if not scalar:
+        assert q_row["pnl"] is None
 
     group, = src["pnl_groups"]
     assert group["source_status"] == "stale"
