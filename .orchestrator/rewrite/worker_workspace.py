@@ -4235,31 +4235,41 @@ def _verify_archive_payloads(
 def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: int) -> bool:
     """Delete source only if it is still the archived file and nobody has it.
 
-    It is moved aside first, so a later write to the path makes a new file that
-    stays. The write lease then excludes every opener until the delete is done.
+    A second name keeps the content until the delete is confirmed, and the
+    write lease excludes every other opener meanwhile.
     """
     held = holding / "source"
-    os.rename(source, held)
+    os.link(source, held, follow_symlinks=False)
+    removed = False
     try:
         with ExitStack() as guards:
             fd = _take_write_lease(held, guards, prefix="recovery_source")
-            info = os.fstat(fd)
-            digest = hashlib.sha256()
-            while chunk := os.read(fd, 1 << 20):
-                digest.update(chunk)
-            if (
-                stat.S_ISREG(info.st_mode)
-                and digest.hexdigest() == checksum
-                and stat.S_IMODE(info.st_mode) == mode
-            ):
-                held.unlink()
-                return True
+
+            def archived() -> bool:
+                digest, offset = hashlib.sha256(), 0
+                while chunk := os.pread(fd, 1 << 20, offset):
+                    digest.update(chunk)
+                    offset += len(chunk)
+                info = os.fstat(fd)
+                return (
+                    stat.S_ISREG(info.st_mode)
+                    and digest.hexdigest() == checksum
+                    and stat.S_IMODE(info.st_mode) == mode
+                )
+
+            if not archived() or not os.path.samestat(os.fstat(fd), source.lstat()):
+                return False
+            source.unlink()
+            # An open already under way now waits on the lease.
+            if fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK and archived():
+                removed = True
+            else:
+                os.link(held, source, follow_symlinks=False)  # never over a new file
     finally:
-        if os.path.lexists(held):
-            # Never over whatever took the path meanwhile; then it stays held.
-            os.link(held, source, follow_symlinks=False)
+        # Otherwise the held name stays: it may be the only copy of a change.
+        if removed or (os.path.lexists(source) and os.path.samestat(source.lstat(), held.lstat())):
             held.unlink()
-    return False
+    return removed
 
 
 def _restore_would_overwrite_untracked(worktree_path: Path) -> bool:

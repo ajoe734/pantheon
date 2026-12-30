@@ -655,10 +655,14 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
     def test_retry_after_restore_before_untracked_cleanup_reuses_the_same_archive(self) -> None:
         self._dirty_worktree()
         publish = mock.Mock(return_value=True)
-        with mock.patch.object(
-            worker_workspace, "_remove_archived_source",
-            side_effect=PermissionError("interrupted before untracked cleanup"),
-        ):
+        real_unlink = Path.unlink
+
+        def unlink_until_interruption(path, *args, **kwargs):
+            if path == self.worktree / "draft notes.txt":
+                raise PermissionError("interrupted before untracked cleanup")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", new=unlink_until_interruption):
             ok, status, binding = self._quarantine(publish)
         self.assertFalse(ok, status)
         publish.assert_called_once_with(binding)
