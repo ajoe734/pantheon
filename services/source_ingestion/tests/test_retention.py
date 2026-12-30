@@ -114,7 +114,7 @@ def world(tmp_path, _template):
                            old=_template.old, recent=_template.recent, tmp=tmp_path)
 
 
-def _sweeper(w, *, mode="delete", pins=None, snapshot=None, today=TODAY, extra_env=None, **kw):
+def _sweeper(w, *, mode="enforce", pins=None, snapshot=None, today=TODAY, extra_env=None, **kw):
     env = {ret.MODE_ENV: mode, **(extra_env or {})}
     pin_path = w.tmp / "pins.json"
     if not pin_path.exists():
@@ -281,8 +281,21 @@ def test_bars_of_a_pinned_run_survive_retention_and_expiry(world):
 
 def test_unresolved_pins_delete_nothing_at_all(world, tmp_path):
     before = {d: world.bars.read_manifest(d)["bytes"] for d in world.bars.dates()}
-    for pins in (PinSource([]), PinSource([tmp_path / "missing-evidence-dir"])):
+    valid = tmp_path / "valid.json"
+    valid.write_text('{"ingest_run_id": "pinned"}')
+    unreadable = tmp_path / "unreadable.json"
+    unreadable.write_text("{bad json")
+    unresolved = tmp_path / "unresolved.json"
+    unresolved.write_text(json.dumps({"dataset_id": "gmd-2026-11-14-" + "a" * 40}))
+    sources = [PinSource([])] + [
+        PinSource([valid, bad], run_files_root=world.root)
+        for bad in (tmp_path / "missing.json", unreadable, unresolved)
+    ]
+    for pins in sources:
         report = _sweeper(world, pins=pins).run()
+        assert report["mode"] == "enforce" and not report["pins"]["resolved"]
+        assert all(s["deleted_rows"] == s["deleted_partitions"] == s["deleted_bytes"] == 0
+                   for s in report["stores"].values())
         assert report["status"] == "blocked" and "pins_unresolved" in report["reason"]
         assert {d: world.bars.read_manifest(d)["bytes"] for d in world.bars.dates()} == before
     assert "pins_unresolved" in _sweeper(world).health()["last_run_reason"]
@@ -824,11 +837,12 @@ def _compose_default(value: str) -> str:
     return value[value.index(":-") + 2:-1] if value.startswith("${") else value
 
 
-def test_compose_keeps_retention_report_only_and_mounts_the_evidence_read_only():
+def test_compose_enforces_retention_and_mounts_the_evidence_read_only():
     service = _compose_source_ingest()
     env = service["environment"]
-    assert env["SOURCE_INGEST_RETENTION_SWEEP_MODE"] == "dry_run"  # fixed, not overridable from the host
-    assert env["SOURCE_INGEST_RECEIPT_RETENTION_DAYS"] == "0"
+    assert env[ret.MODE_ENV] == "enforce"  # fixed, not overridable from the host
+    assert env["SOURCE_INGEST_RECEIPT_RETENTION_DAYS"] == "30"
+    assert ret.ALLOW_LARGE_ENV not in env
     volumes = service["volumes"]
     assert "runtime-data:/data/runtime:ro" in volumes
     assert "research-orchestrator-data:/data/research-orchestrator:ro" in volumes
@@ -891,6 +905,16 @@ def test_the_daily_run_on_hosted_row_shapes_reports_would_delete_counts_per_stor
     assert {d: world.bars.read_manifest(d) for d in world.bars.dates()} == before
     assert {"2026-01-02", "2026-01-03"} <= set(community.partitions())
     assert snap.snapshot_current_stats()["record_count"] == 40 + len(WARRANTS_EXPIRED) + 10
+
+    mode = _compose_source_ingest()["environment"][ret.MODE_ENV]
+    sweeper = _sweeper(world, mode=mode, pins=pins, snapshot=snap)
+    applied = sweeper.run()
+    assert applied["mode"] == "enforce" and applied["status"] == "completed", applied["reason"]
+    assert sweeper.health()["pins_resolved"] is True
+    assert applied["stores"]["keyed"]["deleted_partitions"] == 1
+    assert set(community.partitions()) == {"2026-01-02", *_weekdays("2026-11-12", 10)}
+    assert applied["stores"]["daily_bars"]["deleted_rows"] == stores["daily_bars"]["would_delete_rows"]
+    assert all(world.bars.read_manifest(d) == before[d] for d in pins.trade_dates())
 
 
 # ---- 11. receipt retention bounds what a start loads (SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225) --------

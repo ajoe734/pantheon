@@ -104,7 +104,7 @@ class Env:
     def pin(self, **doc) -> None:
         (self.evidence / "pin.json").write_text(json.dumps(doc), encoding="utf-8")
 
-    def sweeper(self, *, mode: str = "delete", pins: bool = True, override: bool = True, **kwargs):
+    def sweeper(self, *, mode: str = "enforce", pins: bool = True, override: bool = True, **kwargs):
         environ = {ret.MODE_ENV: mode, ret.ALLOW_LARGE_ENV: "1" if override else "",
                    "INTRADAY_STORE_ROOT": str(self.intraday)}
         if pins and not list(self.evidence.iterdir()):
