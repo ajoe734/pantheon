@@ -50,19 +50,20 @@ def _clock(monkeypatch):
     cb._METADATA_CACHE.clear()
 
 
-def make(dataset, rows, run="run-1", finished=None):
+def make(dataset, rows, run="run-1", finished=None, *, close_by_item=None):
     """rows: list of (item_id, trade_date, fetched_at)."""
     finished = finished or max(f for _, _, f in rows)
     base_path = f"bundles/{SOURCE}/{finished[:10]}/{run}"
     files, items, out = {}, [], []
     for item_id, trade_date, fetched in rows:
-        body = json.dumps({"id": item_id, "d": trade_date}).encode()
+        correction = {"close": close_by_item[item_id]} if item_id in (close_by_item or {}) else {}
+        body = json.dumps({"id": item_id, "d": trade_date, **correction}).encode()
         sha = hashlib.sha256(body).hexdigest()
         items.append({"item_id": item_id, "url": "https://www.twse.com.tw/x", "http_status": 200,
                       "content_sha256": sha, "bytes": len(body), "raw_path": f"raw/{sha}.json"})
         files[f"{base_path}/raw/{sha}.json"] = body
         out.append({"id": item_id, "url": "https://www.twse.com.tw/x", "fetched_at": fetched,
-                    "dataset": dataset, "trade_date": trade_date, **DATASETS[dataset]})
+                    "dataset": dataset, "trade_date": trade_date, **DATASETS[dataset], **correction})
     manifest = {"schema_version": "collector_bundle.v1", "source_id": SOURCE, "run_id": run,
                 "collector_version": "1.0.0", "started_at": finished, "finished_at": finished,
                 "fetch_policy_hash": "fixture", "robots_decision": "allowed", "terms_ref": "https://example.test/t",
