@@ -4351,6 +4351,10 @@ COMPILER_FAILED_MARKER = "hypothesis_compiler_failed"
 # ``_distill_one`` outcome for a job sent back to retry_wait because the
 # extraction model/adapter did not answer (never a Registry call).
 EXTRACTION_RETRY_OUTCOME = "extraction_retry"
+# Ledger outcomes representing a paid-possible extraction call (matches #8137 acceptance probe).
+_ANSWER_SHAPE_PAID_OUTCOMES: frozenset[str] = frozenset({
+    "card", "no_hypothesis", "rejected", "failed", "unavailable",
+})
 
 
 def _with_hypothesis_card(source: SourceRecord, card: Mapping[str, Any]) -> SourceRecord:
@@ -4731,6 +4735,19 @@ class DistillationWorker:
         summary["tick_extraction_seconds"] = round(self._tick_extraction_seconds, 3)
         return summary
 
+    def _prior_answer_shape_paid_outcome(self, job: DistillationJob) -> tuple[str, str] | None:
+        """Return ``(outcome, detail)`` if this job already spent its answer-shape retry."""
+        events_fn = getattr(getattr(self._hypothesis_extractor, "ledger", None), "events", None)
+        if not callable(events_fn):
+            return None
+        prefix = f"{MODEL_ANSWER_SHAPE_RETRY}:{job.job_id}: "
+        for event in reversed(events_fn(job.source_id)):
+            outcome = str(event.get("outcome") or "")
+            detail = str(event.get("detail") or "")
+            if outcome in _ANSWER_SHAPE_PAID_OUTCOMES and detail.startswith(prefix):
+                return outcome, detail[len(prefix):]
+        return None
+
     def _job_lease_seconds(self) -> float:
         """A started job's lease outlives one extraction call plus margin.
 
@@ -4946,6 +4963,36 @@ class DistillationWorker:
                         job.job_id, reason=reason, processed_at=now, claim_token=job.lease_token,
                     )
                     return "skipped", reason.split(":")[0]
+                answer_shape_retry = (
+                    bool(job.defect_reattempts)
+                    and next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY
+                )
+                if answer_shape_retry:
+                    saved_card = (
+                        self._hypothesis_extractor.ledger.get_card(source.source_id, version_key)
+                        if version_key
+                        else None
+                    )
+                    if saved_card is None:
+                        prior_retry = self._prior_answer_shape_paid_outcome(job)
+                        if prior_retry is not None:
+                            prior_outcome, prior_detail = prior_retry
+                            if job.error and is_extraction_unavailable_failure(job.error):
+                                reason = job.error
+                            else:
+                                prefix = {
+                                    "unavailable": EXTRACTION_UNAVAILABLE_MARKER,
+                                    "rejected": "hypothesis_rejected",
+                                    "failed": "hypothesis_extraction_failed",
+                                }.get(prior_outcome, "no_hypothesis")
+                                reason = f"{prefix}: {prior_detail}" if prior_detail else prefix
+                            self._queue.mark_skipped(
+                                job.job_id,
+                                reason=reason,
+                                processed_at=now,
+                                claim_token=job.lease_token,
+                            )
+                            return "skipped", reason.split(":", 1)[0]
                 required_call_seconds = self._extraction_call_required_seconds()
                 if (
                     self._tick_extraction_seconds >= self._tick_extraction_budget
@@ -4981,8 +5028,7 @@ class DistillationWorker:
                         outcome = self._hypothesis_extractor.extract(source, digest=version_key or "")
                 finally:
                     self._tick_extraction_seconds += max(0.0, self._tick_clock() - started)
-                if (job.defect_reattempts
-                        and next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY
+                if (answer_shape_retry
                         and (outcome.extra or {}).get("event_id") is not None
                         and outcome.detail != "cached"):
                     self._hypothesis_extractor.ledger.tag_model_answer_shape_retry(
@@ -5018,6 +5064,21 @@ class DistillationWorker:
                         )
                         return "skipped", EXTRACTION_ATTEMPTS_EXHAUSTED_REASON
                     if outcome.status == "unavailable":
+                        if answer_shape_retry:
+                            # The single additional paid-possible attempt for model answer-shape
+                            # variability was spent and recorded; close instead of backoff-retrying.
+                            reason = (
+                                f"{EXTRACTION_UNAVAILABLE_MARKER}: {outcome.detail}"
+                                if outcome.detail
+                                else EXTRACTION_UNAVAILABLE_MARKER
+                            )
+                            self._queue.mark_skipped(
+                                job.job_id,
+                                reason=reason,
+                                processed_at=now,
+                                claim_token=job.lease_token,
+                            )
+                            return "skipped", EXTRACTION_UNAVAILABLE_MARKER
                         # The model or adapter did not answer: not a delivered
                         # outcome. Retry with backoff; never store no_hypothesis.
                         failure_status = self._queue.mark_retry_or_dead_letter(
