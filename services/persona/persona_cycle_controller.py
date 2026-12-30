@@ -741,9 +741,9 @@ def _advisory_cuts(before, after):
     return cuts
 
 
-def _largest_fitting_preview(render, maximum, best, budget):
+def _largest_fitting_preview(render, maximum, best, budget, *, minimum=1):
     """Start from a known fit, including when a truncation marker costs more than the preview."""
-    lo, hi = 1, maximum
+    lo, hi = minimum, maximum
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = render(mid)
@@ -756,18 +756,19 @@ def _largest_fitting_preview(render, maximum, best, budget):
 
 def _fit_partial_meeting_excerpts(shown, minimal, render, floor, budget):
     """Only runnable meeting excerpts remain. Try a shared UTF-8 cap across all snapshots."""
-    def fit(obs):
+    def fit(obs, minimum=1):
         return _largest_fitting_preview(
             lambda n: render(_bound_action_source_excerpts(obs, n)),
-            _action_source_excerpt_max_bytes(obs), floor, budget)
+            _action_source_excerpt_max_bytes(obs), floor, budget, minimum=minimum)
 
-    best = fit(shown)
+    # Aim for at least a short phrase (~20 Han characters) per source.
+    # Otherwise the truncation markers can crowd out all but a few bytes.
+    best = fit(shown, minimum=64)
     if best != floor:
         return best
 
-    # Truncation markers alone may exceed the spare bytes. Restore whole
-    # short excerpts in place on the private floor copy, keeping row omissions
-    # until all of that row's missing text is accounted for.
+    # Restore whole short excerpts on the private floor copy, or as much
+    # of one as fits. Keep the omission flag while any source is missing.
     rows = shown["meeting_actions"]["runnable"]
     candidates = sorted((len(_compact_json(ref["excerpt"]).encode()), i, j)
                         for i, row in enumerate(rows) for j, ref in enumerate(row.get("evidence_refs", []))

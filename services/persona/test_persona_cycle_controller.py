@@ -6053,8 +6053,8 @@ def _advisory_entry(c, revision):
     return persona, obs, case, build
 
 
-@pytest.mark.parametrize("remaining", [0, 225, 690])
-def test_runnable_partial_previews_keep_snapshot_identity_and_segment_position(remaining):
+@pytest.mark.parametrize("remaining,visible", [(0, 0), (225, 1), (365, 1), (690, 3)])
+def test_runnable_partial_previews_keep_snapshot_identity_and_segment_position(remaining, visible):
     c = regime_consumer
     persona = {"persona_id": "p"}
     case = {"groups": {}}
@@ -6080,7 +6080,7 @@ def test_runnable_partial_previews_keep_snapshot_identity_and_segment_position(r
     assert "excerpt" not in segment and segment["excerpt_kept_bytes"] == 0
     assert segment["continuation_hint"] == dict(note["continuation_hint"], next_offset_bytes=60, remaining_bytes=2940)
     assert len(meetings) == 3
-    assert sum("excerpt" in ref for ref in meetings) == {0: 0, 225: 1, 690: 3}[remaining]
+    assert sum("excerpt" in ref for ref in meetings) == visible
     for ref, source in zip(meetings, refs):
         assert ref["artifact_id"] == source["artifact_id"]
         assert ticket["source_snapshots"][ref["snapshot"]] == {
@@ -6088,7 +6088,7 @@ def test_runnable_partial_previews_keep_snapshot_identity_and_segment_position(r
         assert "continuation_hint" not in ref
         if "excerpt" in ref:
             assert ref["excerpt_truncated"] and ref["excerpt_original_bytes"] == 1200
-            assert ref["excerpt"] and source["excerpt"].startswith(ref["excerpt"])
+            assert len(ref["excerpt"]) >= 20 and source["excerpt"].startswith(ref["excerpt"])
             assert ref["excerpt_kept_bytes"] == len(ref["excerpt"].encode())
 
 
