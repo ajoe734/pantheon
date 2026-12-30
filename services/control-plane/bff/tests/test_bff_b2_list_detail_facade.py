@@ -340,6 +340,10 @@ class _ListDetailFacadeTestStore:
     def get_ranking(self, ranking_id: Optional[str]) -> Optional[dict[str, Any]]:
         return {"id": "rk-snap-001", "ranking_snapshot_id": "rk-snap-001", "snapshot_id": "rk-snap-001", "quarter": "2026Q2", "status": "admitted", "rankings": []}
 
+    def get_latest_ranking_snapshot(self, *, surface: str = "quarterly") -> Optional[dict[str, Any]]:
+        # Keep strategy reads on this fixture instead of the default Postgres reader.
+        return self.get_quarterly_ranking_snapshot(None) if surface == "quarterly" else None
+
     def get_quarterly_ranking_snapshot(self, snapshot_id: Optional[str]) -> Optional[dict[str, Any]]:
         return self.get_ranking_snapshot(snapshot_id)
 
@@ -719,7 +723,7 @@ def _fresh_client(td: str) -> TestClient:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _persona_jwt(monkeypatch, role: str = "operator") -> str:
+def _persona_jwt(monkeypatch, *, tenant: str = "tenant-alpha", role: str = "operator") -> str:
     from services.runtime_auth_inbound import encode_jwt_hs256
 
     secret = "memory-auth-test-secret-0123456789abcdef"
@@ -727,15 +731,24 @@ def _persona_jwt(monkeypatch, role: str = "operator") -> str:
         monkeypatch.setenv(name, secret)
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
     return encode_jwt_hs256(
-        {"sub": "op-mem", "operator_id": "op-mem", "roles": [role], "tenant_id": "tenant-alpha", "exp": 4102444800},
+        {"sub": "op-mem", "operator_id": "op-mem", "roles": [role], "tenant_id": tenant, "exp": 4102444800},
         secret=secret,
     )
 
 
+@pytest.fixture(autouse=True)
+def _local_persona_owners(monkeypatch):
+    # The detail projections must see only owners configured by this test.
+    for owner in ("CAPITAL", "CONSULTATION", "MEMORY", "PERSONA", "RESEARCH", "REGISTRY"):
+        for suffix in ("API_URL", "SERVICE_URL"):
+            monkeypatch.delenv(f"PANTHEON_{owner}_{suffix}", raising=False)
+    for name in ("MEMORY_URL", "PANTHEON_RESEARCH_ORCHESTRATOR_API_URL",
+                 "RESEARCH_ORCHESTRATOR_URL", "RESEARCH_ORCHESTRATOR_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def persona_headers(monkeypatch):
-    for name in ("PANTHEON_MEMORY_API_URL", "PANTHEON_MEMORY_SERVICE_URL", "MEMORY_URL"):
-        monkeypatch.delenv(name, raising=False)
     return {"Authorization": f"Bearer {_persona_jwt(monkeypatch)}"}
 
 
@@ -1001,6 +1014,9 @@ def test_bff_persona_detail_found(persona_headers) -> None:
             data = body["data"]
             assert data["id"] == pid
             assert data["name"] == "Detail Persona"
+            # A provisioning reference alone is not a running paper binding.
+            assert data["paperRuntime"] is None
+            assert data["paperRuntimeUnavailableReason"] == "no_paper_binding"
             assert "state" in data
             assert "archetype" in data
         finally:
@@ -1153,10 +1169,10 @@ class _MemFakeResponse:
 
 
 def test_bff_persona_memory_reads_canonical_memory_plane(persona_headers, monkeypatch) -> None:
-    captured = {}
+    captured = {"requests": []}
 
     def fake_urlopen(request, timeout):
-        captured["url"] = request.full_url
+        captured["requests"].append(request)
         captured["headers"] = {k.lower(): v for k, v in request.header_items()}
         return _MemFakeResponse(
             {
@@ -1188,7 +1204,9 @@ def test_bff_persona_memory_reads_canonical_memory_plane(persona_headers, monkey
             assert source["available"] is True
             assert source["workspace_is_source_of_truth"] is False
             assert source["fallback_used"] is False
-            url = urlsplit(captured["url"])
+            request, = captured["requests"]
+            assert request.get_method() == "GET"
+            url = urlsplit(request.full_url)
             assert (url.netloc, url.path) == ("memory:8080", "/api/memory/retrieve")
             query = parse_qs(url.query, keep_blank_values=True)
             assert query["actor_id"] == ["op-mem"]
@@ -1535,7 +1553,7 @@ def test_bff_rebalance_detail_unauthorized() -> None:
 # 15. GET /api/v1/operator/persona-management/{persona_id} Readiness & Linkage
 # ---------------------------------------------------------------------------
 
-def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_running_health() -> None:
+def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_running_health(monkeypatch) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
@@ -1634,7 +1652,7 @@ def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_
 
             resp = client.get(
                 f"/api/v1/operator/persona-management/{persona_id}",
-                headers=OPERATOR_HEADERS,
+                headers={"Authorization": f"Bearer {_persona_jwt(monkeypatch, tenant='tenant-default')}"},
             )
             assert resp.status_code == 200, resp.text
             payload = resp.json()["data"]
@@ -1659,7 +1677,7 @@ def test_persona_management_resolves_bound_deployment_plans_approvals_and_paper_
             facade_state.read_store = original
 
 
-def test_persona_management_keeps_unreconciled_research_only_degraded() -> None:
+def test_persona_management_keeps_unreconciled_research_only_degraded(monkeypatch) -> None:
     with tempfile.TemporaryDirectory() as td:
         original = facade_state.read_store
         try:
@@ -1678,7 +1696,7 @@ def test_persona_management_keeps_unreconciled_research_only_degraded() -> None:
 
             resp = client.get(
                 f"/api/v1/operator/persona-management/{persona_id}",
-                headers=OPERATOR_HEADERS,
+                headers={"Authorization": f"Bearer {_persona_jwt(monkeypatch, tenant='tenant-default')}"},
             )
             assert resp.status_code == 200, resp.text
             payload = resp.json()["data"]
@@ -2040,6 +2058,38 @@ def test_persona_management_detail_does_not_compute_rich_source_health_or_unused
         assert len(body["data"]["approvals"]) == 1
 
 
+def _expected_detail_from_directory(legacy_dto: dict[str, Any]) -> dict[str, Any]:
+    """Extend the unbounded directory projection from the fixture's owner facts."""
+    # Only rb-0 belongs to persona-0. Its active plan supersedes the
+    # provisioning plan, and a running binding has no pause metadata.
+    return {
+        **legacy_dto,
+        "runtimeBindingId": "rb-0",
+        "runtimeId": "rt-0",
+        "deploymentPlanId": "plan-unlisted-0",
+        "paperRuntime": {
+            "runtimeId": "rt-0", "runtimeBindingId": "rb-0", "status": "running",
+            "pauseReason": None, "pausedAt": None, "pausedBy": None,
+            "pauseExpiresAt": None, "pausePolicy": None,
+        },
+        "paperRuntimeUnavailableReason": None,
+        # No Capital readback, strategy pool, cycle packets or panel owners.
+        # Missing observations stay explicit, including all nullable fields.
+        "riskPolicyChange": {
+            "requestedRisk": None, "effectiveRisk": None, "status": "unavailable",
+            "policyVersion": None, "approvalId": None,
+        },
+        "strategyPool": {
+            "current": None, "versions": None, "memberVirtualBooks": None,
+            "health": None, "cycles": None, "openDemands": None, "memberRules": None,
+        },
+        "personaCycle": {
+            "dayStatus": None, "cycle": None, "memorySummary": None,
+            "consultationMemos": None, "harness": None, "harnessExperiences": None,
+        },
+    }
+
+
 def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: pytest.MonkeyPatch) -> None:
     """AC3 & AC4: Detail responses stay field-for-field identical and CPU time drops by >= 50%."""
     import time
@@ -2101,7 +2151,11 @@ def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: 
             legacy_raw = directory.records_by_id["persona-0"]
             legacy_routed = len(store.list_strategy_specs(persona_id="persona-0") or [])
             legacy_dto = persona_service._project_persona_dto(legacy_raw, overlay=None, routed_strategies=legacy_routed)
-            assert json.dumps(r_bff.json()["data"], sort_keys=True) == json.dumps(legacy_dto, sort_keys=True)
+            expected = _expected_detail_from_directory(legacy_dto)
+            assert json.dumps(r_bff.json()["data"], sort_keys=True) == json.dumps(expected, sort_keys=True)
+            surfaces = r_bff.json()["meta"]["surfaces"]
+            assert surfaces["persona_cycles"]["reason"] == "cycle_owner_unavailable"
+            assert surfaces["persona_memory_summary"]["reason"] == "memory_owner_unconfigured"
 
             legacy_fleet = persona_service._project_persona_fleet_item(
                 store.get_persona("persona-0"),
