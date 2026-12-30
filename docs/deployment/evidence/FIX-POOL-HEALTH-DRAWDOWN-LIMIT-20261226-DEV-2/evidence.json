@@ -37,48 +37,8 @@
     "manifest_sync_required": true
   },
   "r51": {
-    "scope": "Codex2 reopen of #9452 @5b4d467f0d: a row stamped by this writer survived an omitted read; a last arrival moved back hid a newer read; a first complete start refused history the older writer never saw.",
-    "fixes": [
-      "A row this writer stamped (_policy_observed_at, _observed_at, policy_unavailable.observed_at) needs a listed read of that instant with the same limits or failure reason, and the same binding on the row's own day. A read without facts lists risk_policy_facts_missing only.",
-      "Older-writer claims and rows are judged against reads up to the latest instant that writer is known to have read (max of last_event_at and _binding_latest_event_at), not its last arrival; later listed reads are ones it never saw.",
-      "When the last arrival moved time back, the read at exactly that instant can also explain an older-writer claim."
-    ],
-    "ci_grouping": {
-      "reason": "Serial telemetry passed CI in 392 s at fd0f9664ee (run 162511217179, 1865 tests) and hit the 480 s bound at a3dcbb606d (162453719513). Scaling local per-test times to that run puts this head above 480 s (estimate, about 515 s).",
-      "change": "Same job and step: suite telemetry ignores test_pool_risk_snapshot.py and test_pool_risk_ladder_event_reader.py; suite telemetry-pool-risk runs exactly those two. Bounds, stack dump, timeouts, triggers, gates and permissions are unchanged.",
-      "coverage": "collect-only: 829 + 1343 = 2172 ids, union equals services/telemetry, no duplicates; ci_test_inventory check ok.",
-      "estimate": "About 190 s and 340 s on the CI runner by the same scaling; only the remote run proves it."
-    },
-    "persisted_state": "No new writer, table or schedule. Adds _pool_risk_older_writer_latest_event_at (91 B indent=2 ceiling per summary, 273 B for three) and legacy_policy.latest_read (67 B ceiling per pool evidence entry, 536 B per summary at 8 entries, 1,608 B for three), written only when the older writer's last arrival moved time back; 0 B/day.",
-    "proposed_manifest_entry": "Unchanged writer: the existing runtime summary projection store; register these ceilings with the earlier entries.",
-    "limits": [
-      "A live read newer than the configured inventory keeps a stamped row refused until the inventory lists it.",
-      "An older-writer store whose claim cannot be tied to a listed read stays incomplete and retries, even if the inventory is in fact complete.",
-      "A read delivered to the database after the older writer stopped but timed before its latest read cannot be told apart from one it saw.",
-      "An older writer that never recorded its latest read time is bounded by nothing once this writer has touched the store."
-    ],
-    "verification": [
-      {
-        "command": "pytest -q -n 6 test_pool_risk_ladder_event_reader.py -k r51 (isolated PostgreSQL) with 5b4d467f0d pool_risk_snapshot.py",
-        "result": "29 failed, 17 passed"
-      },
-      {
-        "command": "pytest -q -n 6 services/telemetry --ignore=<the two pool-risk files>",
-        "result": "826 passed, 3 skipped, 320 subtests, exit 0, 175 s"
-      },
-      {
-        "command": "pytest -q -n 6 test_pool_risk_snapshot.py test_pool_risk_ladder_event_reader.py",
-        "result": "1339 passed, 4 skipped, exit 0, 210 s"
-      },
-      {
-        "command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
-        "result": "53 passed, exit 0"
-      },
-      {
-        "command": "both groups serial and concurrent, local load average about 14, 580 s bound",
-        "result": "both exit 124; not counted as passed"
-      }
-    ],
+    "note": "r51 is verbatim under r51 in this blob (git cat-file -p <blob>); r51.persisted_state stands.",
+    "blob": "ec2a5f609b9feeab478e7aab4a866ee34395691c",
     "manifest_sync_required": true
   },
   "r50": {
