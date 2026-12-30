@@ -3608,3 +3608,48 @@ def test_close_pause_a_forged_latest_event_cannot_date_a_book_past_the_read_cloc
 def test_close_pause_another_bindings_latest_event_proves_nothing():
     _close_assert_uncovered(_close_reordered_pulse(
         lambda summary: summary.update(_OTHER_BINDING)))
+
+
+@pytest.mark.parametrize("kept", [(), ("last_event_at",)], ids=["no_times", "last_event_only"])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+def test_close_pause_latest_event_cannot_stand_in_for_times_before_the_binding_start(start, kept):
+    store = _ClosePauseStore()
+    store.runtime_bindings[1][start] = "2026-12-29T05:30:01Z"
+    summary = store.summaries["rt-close-b"]
+    for key in {"collected_at", "last_event_at"} - set(kept):
+        del summary[key]
+    summary["_binding_latest_event_at"] = summary["staleness"]["last_known_at"] = _HEARTBEATS[0]
+    _close_assert_uncovered(_close_pulse(store)["summary"])
+
+
+@pytest.mark.parametrize("last_event_at", [None, "2026-12-29T05:30:01Z"], ids=["missing", "disagrees"])
+def test_close_pause_latest_event_past_collection_needs_agreeing_times(last_event_at):
+    def apply(summary):
+        _close_valuation_dated("2026-12-29T05:30:01Z")(summary)
+        summary.update(_binding_latest_event_at="2026-12-29T05:30:01Z", last_event_at=last_event_at)
+        assert summary["collected_at"] == summary["ledger_book"]["event_time"] == _HEARTBEATS[0]
+
+    _close_assert_uncovered(_close_reordered_pulse(apply, _HEARTBEATS[0]))
+
+
+def test_close_pause_sums_a_valuation_delivered_before_an_older_heartbeat():
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[0], _close_later_valuation("2026-12-29T05:30:01Z"))(store)
+    summary = store.summaries["rt-close-a"]
+    assert summary["collected_at"] == summary["last_event_at"] == _HEARTBEATS[0] < summary["pnl_at"]
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("metrics", [None, {"pnl_currency": "TWD"}], ids=["unnamed", "twd"])
+def test_close_pause_refuses_a_ledger_whose_earlier_valuation_names_another_currency(
+    metrics, alive_at, tmp_path, monkeypatch
+):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, _USD_VALUATION,
+                            _close_later_valuation("2026-12-29T05:29:50Z", metrics=metrics),
+                            read=_close_listed(tmp_path, monkeypatch))(store)
+    pulse = _close_pulse(store)["summary"]
+    group, = pulse["pnl_groups"]
+    assert (group["currency"], group["covered_runtime_count"]) == ("TWD", 2)
+    assert group["value"] == pytest.approx(1316.522438) and pulse["total_pnl"] is None
