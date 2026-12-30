@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import stat
 import sys
@@ -38,16 +39,21 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _extract_optional_tenant_ids,
     _inspect_receipt,
     _is_accepted_receipt_filename,
+    _is_finite_non_negative_number,
     _is_path_within,
+    _json_exact_equal,
     _path_parent_matches_root,
     _raw_dir_has_final_dot_component,
     _raw_path_has_final_dot_or_sep,
+    _read_json_file_checked,
     _resolve_dir_path_filesystem_order,
+    _stat_protection_source_file_identity,
     _strict_json_loads,
     _validate_paper_scope_fields,
     _validate_reconciliation_receipt,
     _validate_refreshed_protection_binding,
     _validate_strict_tenant_id_value,
+    _verify_protection_source_file_identities,
     apply_paper_outbox_temp_reconciliation,
     classify_outbox_binding_protection,
     extract_strict_event_tenant_id,
@@ -113,7 +119,10 @@ def _http_get_json(
 
 
 def _load_json_file(path: str) -> Any:
-    return _strict_json_loads(Path(path).read_bytes())
+    data, _ident, err = _read_json_file_checked(path)
+    if err is not None:
+        raise ValueError(err)
+    return data
 
 
 def _load_desired_state(args: argparse.Namespace) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
@@ -191,15 +200,108 @@ def _load_retirement_proof(args: argparse.Namespace) -> tuple[Optional[Mapping[s
     return (data, None)
 
 
-def _load_protection_inputs(args: argparse.Namespace) -> Dict[str, Any]:
-    desired_state, desired_err = _load_desired_state(args)
-    fleet_state, fleet_err = _load_fleet_state(args)
-    retirement_proof, proof_err = _load_retirement_proof(args)
+def _load_protection_inputs(
+    args: argparse.Namespace,
+    *,
+    source_paths: Optional[Mapping[str, Path]] = None,
+) -> Dict[str, Any]:
+    dual_desired = args.desired_state_file is not None and args.runtime_manager_url is not None
+    dual_fleet = args.fleet_state_file is not None and args.reconciler_url is not None
+    if dual_desired or dual_fleet:
+        desired_state, desired_err = _load_desired_state(args)
+        fleet_state, fleet_err = _load_fleet_state(args)
+        retirement_proof, proof_err = _load_retirement_proof(args)
+        return {
+            "desired_state": desired_state,
+            "fleet_state": fleet_state,
+            "retirement_proof": retirement_proof,
+            "errors": [e for e in (desired_err, fleet_err, proof_err) if e],
+            "error_code": None,
+            "source_file_identities": {},
+        }
+
+    file_sources: Dict[str, Path] = {}
+    sp = source_paths or {}
+    if args.desired_state_file is not None and args.desired_state_file.strip():
+        file_sources["desired_state"] = sp.get("desired_state") or Path(args.desired_state_file)
+    if args.fleet_state_file is not None and args.fleet_state_file.strip():
+        file_sources["fleet_state"] = sp.get("fleet_state") or Path(args.fleet_state_file)
+    if args.retirement_proof_file is not None and args.retirement_proof_file.strip():
+        file_sources["retirement_proof"] = (
+            sp.get("retirement_proof") or Path(args.retirement_proof_file)
+        )
+
+    pre_identities = {
+        label: _stat_protection_source_file_identity(src_path)
+        for label, src_path in file_sources.items()
+    }
+
+    desired_is_http = args.runtime_manager_url is not None
+    fleet_is_http = args.reconciler_url is not None
+
+    desired_state: Optional[Mapping[str, Any]] = None
+    desired_err: Optional[str] = None
+    fleet_state: Optional[Mapping[str, Any]] = None
+    fleet_err: Optional[str] = None
+    retirement_proof: Optional[Mapping[str, Any]] = None
+    proof_err: Optional[str] = None
+    error_code: Optional[str] = None
+    drift_errors: List[str] = []
+
+    if desired_is_http and not fleet_is_http:
+        # Read file-backed fleet/proof first, then fetch authoritative desired-state HTTP last.
+        fleet_state, fleet_err = _load_fleet_state(args)
+        retirement_proof, proof_err = _load_retirement_proof(args)
+        desired_state, desired_err = _load_desired_state(args)
+    elif desired_is_http and fleet_is_http:
+        # Revalidate authoritative desired-state HTTP after slow fleet/proof lookups.
+        desired_state, desired_err = _load_desired_state(args)
+        fleet_state, fleet_err = _load_fleet_state(args)
+        retirement_proof, proof_err = _load_retirement_proof(args)
+        if desired_err is None and fleet_err is None and proof_err is None:
+            desired_reval, desired_reval_err = _load_desired_state(args)
+            if desired_reval_err is not None or desired_reval is None:
+                desired_err = (
+                    desired_reval_err
+                    or "desired-state HTTP revalidation returned empty response"
+                )
+            elif not _json_exact_equal(desired_state, desired_reval):
+                error_code = "protection_source_drifted"
+                drift_errors.append(
+                    "desired-state HTTP response changed during protection snapshot load"
+                )
+    else:
+        desired_state, desired_err = _load_desired_state(args)
+        fleet_state, fleet_err = _load_fleet_state(args)
+        retirement_proof, proof_err = _load_retirement_proof(args)
+
+    load_errs_by_label = {
+        "desired_state": desired_err,
+        "fleet_state": fleet_err,
+        "retirement_proof": proof_err,
+    }
+    verified_identities: Dict[str, tuple[Path, tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]]] = {}
+    for label, src_path in file_sources.items():
+        if load_errs_by_label.get(label) is not None:
+            continue
+        pre_id = pre_identities.get(label)
+        post_id = _stat_protection_source_file_identity(src_path)
+        if pre_id is None or post_id is None or post_id != pre_id:
+            error_code = "protection_source_drifted"
+            drift_errors.append(
+                f"protection source {label} ({src_path}) changed during protection snapshot load"
+            )
+        else:
+            verified_identities[label] = (src_path, post_id)
+
+    errors = [e for e in (desired_err, fleet_err, proof_err, *drift_errors) if e]
     return {
         "desired_state": desired_state,
         "fleet_state": fleet_state,
         "retirement_proof": retirement_proof,
-        "errors": [e for e in (desired_err, fleet_err, proof_err) if e],
+        "errors": errors,
+        "error_code": error_code if drift_errors else None,
+        "source_file_identities": {} if errors else verified_identities,
     }
 
 
@@ -990,13 +1092,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
 
     excluded_input_paths: Set[Path] = set()
-    for flag_name, flag_val, should_exclude in (
-        ("--desired-state-file", args.desired_state_file, True),
-        ("--fleet-state-file", args.fleet_state_file, True),
-        ("--retirement-proof-file", args.retirement_proof_file, True),
-        ("--applied-events-file", args.applied_events_file, True),
-        ("--runtime-manager-token-file", args.runtime_manager_token_file, False),
-        ("--telemetry-token-file", args.telemetry_token_file, False),
+    canonical_protection_paths: Dict[str, Path] = {}
+    for flag_name, flag_val, should_exclude, prot_key in (
+        ("--desired-state-file", args.desired_state_file, True, "desired_state"),
+        ("--fleet-state-file", args.fleet_state_file, True, "fleet_state"),
+        ("--retirement-proof-file", args.retirement_proof_file, True, "retirement_proof"),
+        ("--applied-events-file", args.applied_events_file, True, None),
+        ("--runtime-manager-token-file", args.runtime_manager_token_file, False, None),
+        ("--telemetry-token-file", args.telemetry_token_file, False, None),
     ):
         if flag_val is not None:
             if _raw_path_has_final_dot_or_sep(flag_val):
@@ -1029,6 +1132,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             if should_exclude:
                 excluded_input_paths.add(canon_input)
+            if prot_key is not None:
+                canonical_protection_paths[prot_key] = canon_input
 
     if args.receipt_path is not None and args.receipt_dir is not None:
         print(
@@ -1361,17 +1466,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         or (not is_single_temp and (pending_receipt_candidates or unresolved_receipt_results))
     )
 
-    initial_protection = _load_protection_inputs(args)
+    initial_protection = _load_protection_inputs(
+        args,
+        source_paths=canonical_protection_paths,
+    )
     applied_checker, checker_err = _build_applied_event_checker(args)
 
     load_errors = [*initial_protection["errors"], *([checker_err] if checker_err else [])]
     if load_errors and (args.apply or has_work):
+        load_blocking_reasons: List[str] = []
+        if initial_protection["errors"]:
+            load_blocking_reasons.append(
+                initial_protection.get("error_code") or "input_load_error"
+            )
+        if checker_err and "input_load_error" not in load_blocking_reasons:
+            load_blocking_reasons.append("input_load_error")
         print(
             json.dumps(
                 {
                     "mode": "apply" if args.apply else "dry_run",
                     "status": "blocked",
-                    "blocking_reasons": ["input_load_error"],
+                    "blocking_reasons": load_blocking_reasons,
                     "errors": load_errors,
                     "results": [],
                 }
@@ -1393,7 +1508,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
-    now_ns = int(float(args.now_epoch) * 1_000_000_000) if args.now_epoch is not None else None
+    now_ns: Optional[int] = None
+    if args.now_epoch is not None:
+        if not _is_finite_non_negative_number(args.now_epoch) or not math.isfinite(
+            float(args.now_epoch) * 1_000_000_000
+        ):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_now_epoch"],
+                        "error": f"--now-epoch must be a finite non-negative number: {args.now_epoch!r}",
+                    }
+                )
+            )
+            return 2
+        now_ns = int(float(args.now_epoch) * 1_000_000_000)
     results: List[Dict[str, Any]] = []
     any_blocked = False
     prot_used_count = 0
@@ -1405,7 +1536,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     def _refresh_protection() -> Dict[str, Any]:
-        return _load_protection_inputs(args)
+        return _load_protection_inputs(args, source_paths=canonical_protection_paths)
 
     # Phase 1: Recover deterministic pending_unlink receipts BEFORE any fresh candidate
     # mutation so shared targets never advance ahead of receipt finalization.
@@ -1481,6 +1612,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         prot = initial_protection if prot_used_count == 0 else _refresh_protection()
         prot_used_count += 1
         if prot["errors"]:
+            err_code = prot.get("error_code") or "protection_refresh_failed"
             results.append(
                 {
                     "status": "blocked",
@@ -1490,12 +1622,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "target_path": str(cand_target),
                     "receipt_path": str(receipt_path),
                     "unlink_status": "pending_unlink",
-                    "blocking_reasons": ["protection_refresh_failed"],
-                    "details": {"protection_refresh_failed": "; ".join(prot["errors"])},
+                    "blocking_reasons": [err_code],
+                    "details": {err_code: "; ".join(prot["errors"])},
                 }
             )
             blocked_targets[target_key] = (
-                f"pending receipt {receipt_path} could not be finalized due to protection_refresh_failed"
+                f"pending receipt {receipt_path} could not be finalized due to {err_code}"
             )
             any_blocked = True
             continue
@@ -1753,6 +1885,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         prot = initial_protection if prot_used_count == 0 else _refresh_protection()
         prot_used_count += 1
         if prot["errors"]:
+            err_code = prot.get("error_code") or "protection_refresh_failed"
             results.append(
                 {
                     "status": "blocked",
@@ -1760,8 +1893,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "eligible_for_apply": False,
                     "temp_path": str(temp_path),
                     "target_path": str(target_path),
-                    "blocking_reasons": ["protection_refresh_failed"],
-                    "details": {"protection_refresh_failed": "; ".join(prot["errors"])},
+                    "blocking_reasons": [err_code],
+                    "details": {err_code: "; ".join(prot["errors"])},
                 }
             )
             any_blocked = True
@@ -1785,10 +1918,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bound_tenant = args.telemetry_tenant_id or plan.get("tenant_id")
                 refreshed = _refresh_protection()
                 if refreshed["errors"]:
+                    err_code = refreshed.get("error_code") or "protection_refresh_failed"
                     plan["eligible_for_apply"] = False
                     plan["action"] = "blocked"
-                    plan["blocking_reasons"].append("protection_refresh_failed")
-                    plan["details"]["protection_refresh_failed"] = "; ".join(refreshed["errors"])
+                    plan["blocking_reasons"].append(err_code)
+                    plan["details"][err_code] = "; ".join(refreshed["errors"])
                 else:
                     fresh_binding = classify_outbox_binding_protection(
                         target_path.name,
@@ -1818,6 +1952,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 plan["blocking_reasons"].append(reason_key)
                             if drift_err:
                                 plan["details"][reason_key] = drift_err
+                        else:
+                            ok_src, src_err = _verify_protection_source_file_identities(
+                                refreshed.get("source_file_identities")
+                            )
+                            if not ok_src:
+                                plan["eligible_for_apply"] = False
+                                plan["action"] = "blocked"
+                                if "protection_source_drifted" not in plan["blocking_reasons"]:
+                                    plan["blocking_reasons"].append("protection_source_drifted")
+                                plan["details"]["protection_source_drifted"] = (
+                                    src_err or "protection source drifted during dry-run refresh"
+                                )
+            elif plan["eligible_for_apply"]:
+                ok_src, src_err = _verify_protection_source_file_identities(
+                    prot.get("source_file_identities")
+                )
+                if not ok_src:
+                    plan["eligible_for_apply"] = False
+                    plan["action"] = "blocked"
+                    if "protection_source_drifted" not in plan["blocking_reasons"]:
+                        plan["blocking_reasons"].append("protection_source_drifted")
+                    plan["details"]["protection_source_drifted"] = (
+                        src_err or "protection source drifted during dry-run planning"
+                    )
             results.append(plan)
             if not plan["eligible_for_apply"]:
                 any_blocked = True

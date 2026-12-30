@@ -3506,6 +3506,115 @@ def _json_exact_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Return True only for finite, non-negative int/float values (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        fval = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return False
+    return math.isfinite(fval) and value >= 0
+
+
+def _format_invalid_age_value(value: Any) -> str:
+    """Format an invalid age value without crashing on huge integers."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        return f"<int bit_length={value.bit_length()}>"
+    return repr(value)
+
+
+def _stat_protection_source_file_identity(
+    path: Union[str, Path],
+) -> Optional[tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]]:
+    """Capture O(1) (lstat_sig, stat_sig) for a regular or symlink-to-regular file."""
+    try:
+        linfo = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISREG(linfo.st_mode):
+        sig = PaperFleetReconciler._stat_identity_sig(linfo)
+        return (sig, sig)
+    if stat.S_ISLNK(linfo.st_mode):
+        try:
+            sinfo = os.stat(path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(sinfo.st_mode):
+            return None
+        return (
+            PaperFleetReconciler._stat_identity_sig(linfo),
+            PaperFleetReconciler._stat_identity_sig(sinfo),
+        )
+    return None
+
+
+def _read_json_file_checked(
+    path: Union[str, Path],
+) -> tuple[
+    Any,
+    Optional[tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]],
+    Optional[str],
+]:
+    """Read strict JSON from a regular/symlink-to-regular file, failing closed on mid-read drift."""
+    id_before = _stat_protection_source_file_identity(path)
+    if id_before is None:
+        return (None, None, f"protection source file is missing or not a regular file: {path}")
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        finfo = os.fstat(fd)
+        if (
+            not stat.S_ISREG(finfo.st_mode)
+            or PaperFleetReconciler._stat_identity_sig(finfo) != id_before[1]
+        ):
+            return (None, None, f"protection source file changed during open: {path}")
+        st, raw = _read_exact(fd, finfo.st_size)
+        if st != "ok":
+            return (None, None, f"short read on protection source file: {path}")
+        extra = os.read(fd, 1)
+        if extra != b"" or not _fd_stat_unchanged(fd, finfo):
+            return (None, None, f"protection source file changed during read: {path}")
+    except OSError as exc:
+        return (None, None, f"{type(exc).__name__}: {exc}")
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    id_after = _stat_protection_source_file_identity(path)
+    if id_after != id_before:
+        return (None, None, f"protection source file changed after read: {path}")
+    try:
+        parsed = _strict_json_loads(raw)
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        return (None, None, f"invalid strict JSON: {exc}")
+    return (parsed, id_after, None)
+
+
+def _verify_protection_source_file_identities(
+    source_file_identities: Any,
+) -> tuple[bool, Optional[str]]:
+    """Verify O(1) identities of all recorded protection source files."""
+    if source_file_identities is None:
+        return (True, None)
+    if not isinstance(source_file_identities, Mapping):
+        return (False, "source_file_identities must be a mapping")
+    for label, entry in source_file_identities.items():
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            return (False, f"malformed source_file_identities entry for {label!r}")
+        src_path, expected_id = entry
+        if expected_id is None:
+            return (False, f"missing expected identity for protection source {label}")
+        current_id = _stat_protection_source_file_identity(src_path)
+        if current_id is None or current_id != expected_id:
+            return (
+                False,
+                f"protection source {label} ({src_path}) changed or became unreadable",
+            )
+    return (True, None)
+
+
 def _verify_target_before_unlink(
     target_path: Path,
     expected_sig: tuple[int, int, int, int, int, int],
@@ -4127,6 +4236,82 @@ def _extract_optional_tenant_ids(
     return (next(iter(distinct)) if distinct else None, None)
 
 
+def _extract_receipt_tenant_id(receipt: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Validate and reconcile tenant_id values across receipt and binding_protection metadata."""
+    found: List[tuple[str, str]] = []
+
+    def _collect_from(obj: Mapping[str, Any], *, label: str, allow_null_top_tenant: bool) -> Optional[str]:
+        if "tenant_id" in obj and not (allow_null_top_tenant and obj["tenant_id"] is None):
+            val, err = _validate_strict_tenant_id_value(obj["tenant_id"], label=f"{label}.tenant_id")
+            if err is not None or val is None:
+                return err or f"invalid {label}.tenant_id"
+            found.append((f"{label}.tenant_id", val))
+        if "lookup_tenant_id" in obj:
+            val, err = _validate_strict_tenant_id_value(
+                obj["lookup_tenant_id"],
+                label=f"{label}.lookup_tenant_id",
+            )
+            if err is not None or val is None:
+                return err or f"invalid {label}.lookup_tenant_id"
+            found.append((f"{label}.lookup_tenant_id", val))
+        meta = obj.get("metadata")
+        if isinstance(meta, Mapping):
+            for key in ("tenant_id", "lookup_tenant_id"):
+                if key in meta:
+                    val, err = _validate_strict_tenant_id_value(
+                        meta[key],
+                        label=f"{label}.metadata.{key}",
+                    )
+                    if err is not None or val is None:
+                        return err or f"invalid {label}.metadata.{key}"
+                    found.append((f"{label}.metadata.{key}", val))
+        pe = obj.get("policy_envelope")
+        if isinstance(pe, Mapping):
+            for key in ("tenant_id", "lookup_tenant_id"):
+                if key in pe:
+                    val, err = _validate_strict_tenant_id_value(
+                        pe[key],
+                        label=f"{label}.policy_envelope.{key}",
+                    )
+                    if err is not None or val is None:
+                        return err or f"invalid {label}.policy_envelope.{key}"
+                    found.append((f"{label}.policy_envelope.{key}", val))
+            pe_meta = pe.get("metadata")
+            if isinstance(pe_meta, Mapping):
+                for key in ("tenant_id", "lookup_tenant_id"):
+                    if key in pe_meta:
+                        val, err = _validate_strict_tenant_id_value(
+                            pe_meta[key],
+                            label=f"{label}.policy_envelope.metadata.{key}",
+                        )
+                        if err is not None or val is None:
+                            return err or f"invalid {label}.policy_envelope.metadata.{key}"
+                        found.append((f"{label}.policy_envelope.metadata.{key}", val))
+        env = obj.get("correlation_envelope")
+        if isinstance(env, Mapping) and "tenant_id" in env:
+            val, err = _validate_strict_tenant_id_value(
+                env["tenant_id"],
+                label=f"{label}.correlation_envelope.tenant_id",
+            )
+            if err is not None or val is None:
+                return err or f"invalid {label}.correlation_envelope.tenant_id"
+            found.append((f"{label}.correlation_envelope.tenant_id", val))
+        return None
+
+    rec_err = _collect_from(receipt, label="receipt", allow_null_top_tenant=True)
+    if rec_err is not None:
+        return (None, rec_err)
+    bp = receipt.get("binding_protection")
+    if isinstance(bp, Mapping):
+        bp_err = _collect_from(bp, label="receipt.binding_protection", allow_null_top_tenant=True)
+        if bp_err is not None:
+            return (None, bp_err)
+    distinct = {val for _path, val in found}
+    if len(distinct) > 1:
+        return (None, f"receipt has conflicting tenant_id values: {found!r}")
+    return (next(iter(distinct)) if distinct else None, None)
+
+
 def extract_strict_event_tenant_id(payload: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
     """Extract and validate one unambiguous tenant_id from a telemetry event payload."""
     if not isinstance(payload, Mapping):
@@ -4296,6 +4481,7 @@ def _validate_protection_evidence_health(
     check_root_status: bool = False,
     require_retired_flags: bool = False,
     allow_null_last_error: bool = False,
+    allowed_root_retired_statuses: Optional[frozenset[str]] = None,
     _check_metadata: bool = True,
 ) -> Optional[str]:
     """Reject explicit failure, incomplete, truncated, or contradictory protection evidence."""
@@ -4352,8 +4538,21 @@ def _validate_protection_evidence_health(
             "lifecycle_state",
             "lifecycle_status",
         ):
-            if state_key in obj and obj[state_key] != "retired":
-                return f"{label} has contradictory {state_key!r} for retired binding: {obj[state_key]!r}"
+            if state_key in obj:
+                if state_key == "status" and allowed_root_retired_statuses is not None:
+                    if (
+                        not isinstance(obj[state_key], str)
+                        or obj[state_key] not in allowed_root_retired_statuses
+                    ):
+                        return (
+                            f"{label} has contradictory {state_key!r} for retired binding: "
+                            f"{obj[state_key]!r}"
+                        )
+                elif obj[state_key] != "retired":
+                    return (
+                        f"{label} has contradictory {state_key!r} for retired binding: "
+                        f"{obj[state_key]!r}"
+                    )
         if "health" in obj:
             raw_health = obj["health"]
             if not isinstance(raw_health, str) or raw_health not in _PROTECTION_POSITIVE_STATUSES:
@@ -5845,14 +6044,14 @@ def _plan_paper_outbox_temp_reconciliation_internal(
     plan["temp_path"] = str(temp_path)
     plan["target_path"] = str(target_path)
 
-    if (
-        isinstance(min_age_seconds, bool)
-        or not isinstance(min_age_seconds, (int, float))
-        or not math.isfinite(min_age_seconds)
-        or min_age_seconds < 0
+    if not _is_finite_non_negative_number(min_age_seconds) or not math.isfinite(
+        float(min_age_seconds) * 1_000_000_000
     ):
         blocking_reasons.append("invalid_min_age_seconds")
-        details["invalid_min_age_seconds"] = f"min_age_seconds must be a finite non-negative number: {min_age_seconds!r}"
+        details["invalid_min_age_seconds"] = (
+            "min_age_seconds must be a finite non-negative number: "
+            f"{_format_invalid_age_value(min_age_seconds)}"
+        )
         return (plan, None)
 
     normalized_expected_tenant: Optional[str] = None
@@ -6742,7 +6941,7 @@ def _refresh_binding_protection(
         return (
             False,
             None,
-            "protection_refresh_failed",
+            str(refreshed.get("error_code") or "protection_refresh_failed"),
             f"binding protection refresh failed: {errors}",
         )
     protection = classify_outbox_binding_protection(
@@ -6758,6 +6957,26 @@ def _refresh_binding_protection(
             str(protection["status"]),
             str(protection.get("reason") or protection["status"]),
         )
+    ok_src, src_err = _verify_protection_source_file_identities(
+        refreshed.get("source_file_identities")
+    )
+    if not ok_src:
+        return (
+            False,
+            protection,
+            "protection_source_drifted",
+            src_err or "protection source file drifted during refresh",
+        )
+    src_checker = refreshed.get("source_identity_checker")
+    if callable(src_checker):
+        ok_chk, chk_err = src_checker()
+        if not ok_chk:
+            return (
+                False,
+                protection,
+                "protection_source_drifted",
+                chk_err or "protection source drifted during refresh",
+            )
     return (True, protection, None, None)
 
 
@@ -7141,13 +7360,8 @@ def _validate_reconciliation_receipt(
     if not isinstance(action, str) or action not in _VALID_RECONCILIATION_ACTIONS:
         return (False, f"receipt has invalid action: {action!r}")
     age_seconds = receipt.get("age_seconds")
-    if (
-        not isinstance(age_seconds, (int, float))
-        or isinstance(age_seconds, bool)
-        or not math.isfinite(age_seconds)
-        or age_seconds < 0
-    ):
-        return (False, f"receipt has invalid age_seconds: {age_seconds!r}")
+    if not _is_finite_non_negative_number(age_seconds):
+        return (False, f"receipt has invalid age_seconds: {_format_invalid_age_value(age_seconds)}")
     unlink_status = receipt.get("unlink_status")
     if not isinstance(unlink_status, str) or unlink_status not in allowed_unlink_statuses:
         return (False, f"receipt unlink_status {unlink_status!r} not allowed")
@@ -7238,42 +7452,28 @@ def _validate_reconciliation_receipt(
     bp_scope_err = _validate_paper_scope_fields(bp, label="receipt.binding_protection")
     if bp_scope_err is not None:
         return (False, bp_scope_err)
+    rec_health_err = _validate_protection_evidence_health(
+        receipt,
+        label="receipt",
+        check_root_status=False,
+        require_retired_flags=True,
+        allow_null_last_error=False,
+    )
+    if rec_health_err is not None:
+        return (False, rec_health_err)
     bp_health_err = _validate_protection_evidence_health(
         bp,
         label="receipt.binding_protection",
         check_root_status=False,
+        require_retired_flags=True,
+        allow_null_last_error=False,
+        allowed_root_retired_statuses=_VALID_VERIFIED_PROTECTION_STATUSES,
     )
     if bp_health_err is not None:
         return (False, bp_health_err)
-    if isinstance(bp.get("metadata"), Mapping):
-        bp_meta_err = _validate_protection_evidence_health(
-            bp["metadata"],
-            label="receipt.binding_protection.metadata",
-            check_root_status=False,
-            require_retired_flags=True,
-            allow_null_last_error=False,
-            _check_metadata=False,
-        )
-        if bp_meta_err is not None:
-            return (False, bp_meta_err)
-    receipt_tid: Optional[str] = None
-    if "tenant_id" in receipt and receipt["tenant_id"] is not None:
-        receipt_tid, rt_err = _validate_strict_tenant_id_value(
-            receipt["tenant_id"],
-            label="receipt.tenant_id",
-        )
-        if rt_err is not None:
-            return (False, rt_err)
-    bp_tid: Optional[str] = None
-    if "tenant_id" in bp and bp["tenant_id"] is not None:
-        bp_tid, bt_err = _validate_strict_tenant_id_value(
-            bp["tenant_id"],
-            label="receipt.binding_protection.tenant_id",
-        )
-        if bt_err is not None:
-            return (False, bt_err)
-    if receipt_tid is not None and bp_tid is not None and receipt_tid != bp_tid:
-        return (False, "receipt tenant_id conflicts with binding_protection.tenant_id")
+    _receipt_tid, rt_err = _extract_receipt_tenant_id(receipt)
+    if rt_err is not None:
+        return (False, rt_err)
 
     for snap_key in ("temp_before", "target_before", "target_after"):
         snap = receipt.get(snap_key)
@@ -8214,6 +8414,36 @@ def apply_paper_outbox_temp_reconciliation(
         out.update(extra)
         return out
 
+    latest_protection_snapshot: Dict[str, Any] = {}
+
+    def _tracked_protection_provider() -> Mapping[str, Any]:
+        assert protection_state_provider is not None
+        latest_protection_snapshot.clear()
+        refreshed = protection_state_provider()
+        if isinstance(refreshed, Mapping):
+            if "source_file_identities" in refreshed:
+                latest_protection_snapshot["source_file_identities"] = refreshed.get(
+                    "source_file_identities"
+                )
+            if callable(refreshed.get("source_identity_checker")):
+                latest_protection_snapshot["source_identity_checker"] = refreshed.get(
+                    "source_identity_checker"
+                )
+        return refreshed
+
+    def _verify_latest_protection_sources() -> tuple[bool, Optional[str]]:
+        ok_src, src_err = _verify_protection_source_file_identities(
+            latest_protection_snapshot.get("source_file_identities")
+        )
+        if not ok_src:
+            return (False, src_err or "protection source file drifted before mutation")
+        src_checker = latest_protection_snapshot.get("source_identity_checker")
+        if callable(src_checker):
+            ok_chk, chk_err = src_checker()
+            if not ok_chk:
+                return (False, chk_err or "protection source drifted before mutation")
+        return (True, None)
+
     def _verify_archive_then_protection_gate(
         *,
         fast_check: Callable[[], tuple[bool, Optional[str], Optional[str]]],
@@ -8255,9 +8485,10 @@ def apply_paper_outbox_temp_reconciliation(
                 )
             local_prot: Optional[Dict[str, Any]] = None
             if protection_state_provider is not None:
+                latest_protection_snapshot.clear()
                 ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
                     target_path.name,
-                    protection_state_provider,
+                    _tracked_protection_provider,
                 )
                 if not ok_prot:
                     prot_extra = dict(extra)
@@ -8297,6 +8528,16 @@ def apply_paper_outbox_temp_reconciliation(
                         _blocked(
                             fast_p_code or fast_after_protection_code,
                             fast_p_err or fast_after_protection_msg,
+                            **extra,
+                        ),
+                    )
+                ok_src_p, src_p_err = _verify_latest_protection_sources()
+                if not ok_src_p:
+                    return (
+                        None,
+                        _blocked(
+                            "protection_source_drifted",
+                            src_p_err or "protection source drifted before mutation",
                             **extra,
                         ),
                     )
@@ -8361,6 +8602,17 @@ def apply_paper_outbox_temp_reconciliation(
                     **extra,
                 ),
             )
+        if protection_state_provider is not None:
+            ok_src_final, src_final_err = _verify_latest_protection_sources()
+            if not ok_src_final:
+                return (
+                    None,
+                    _blocked(
+                        "protection_source_drifted",
+                        src_final_err or "protection source drifted immediately before mutation",
+                        **extra,
+                    ),
+                )
         return (fresh_prot_out, None)
 
     if not isinstance(operator_authorization, str) or not operator_authorization.strip():
@@ -8451,14 +8703,11 @@ def apply_paper_outbox_temp_reconciliation(
             rec_tid_vals: Set[str] = set(target_tenants_after)
             if normalized_expected_tenant is not None:
                 rec_tid_vals.add(normalized_expected_tenant)
-            for t_candidate in (
-                existing_receipt.get("tenant_id"),
-                existing_receipt.get("binding_protection", {}).get("tenant_id")
-                if isinstance(existing_receipt.get("binding_protection"), Mapping)
-                else None,
-            ):
-                if isinstance(t_candidate, str) and t_candidate:
-                    rec_tid_vals.add(t_candidate)
+            rec_tid_val, rec_tid_err = _extract_receipt_tenant_id(existing_receipt)
+            if rec_tid_err is not None:
+                return _blocked("event_tenant_mismatch", rec_tid_err)
+            if rec_tid_val is not None:
+                rec_tid_vals.add(rec_tid_val)
             if target_t_errs_after or len(rec_tid_vals) > 1:
                 return _blocked(
                     "event_tenant_mismatch",
@@ -8738,7 +8987,14 @@ def apply_paper_outbox_temp_reconciliation(
         rec_summary = existing_receipt["event_summary"]
         rec_binding_id = existing_receipt["binding_protection"]["binding_id"]
         rec_bp_tenant_id = existing_receipt["binding_protection"].get("tenant_id")
-        rec_tenant_id = existing_receipt.get("tenant_id") or rec_bp_tenant_id
+        rec_tenant_id, rec_tid_err = _extract_receipt_tenant_id(existing_receipt)
+        if rec_tid_err is not None:
+            return _blocked(
+                "event_tenant_mismatch",
+                rec_tid_err,
+                receipt_path=str(receipt_path),
+                unlink_status="pending_unlink",
+            )
         if (
             target_parsed_resume["status"] != "ok"
             or target_parsed_resume["sha256"] != rec_target_after["sha256"]
@@ -8909,9 +9165,10 @@ def apply_paper_outbox_temp_reconciliation(
                         unlink_status="pending_unlink",
                     )
                 if protection_state_provider is not None:
+                    latest_protection_snapshot.clear()
                     ok_prot, fresh_prot, prot_reason, prot_err = _refresh_binding_protection(
                         target_path.name,
-                        protection_state_provider,
+                        _tracked_protection_provider,
                     )
                     if not ok_prot:
                         extra_prot = {"binding_protection": fresh_prot} if fresh_prot is not None else {}
@@ -8947,6 +9204,14 @@ def apply_paper_outbox_temp_reconciliation(
                         return _blocked(
                             "stat_changed_before_apply",
                             "state changed during resume protection refresh",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                        )
+                    ok_src_r, src_r_err = _verify_latest_protection_sources()
+                    if not ok_src_r:
+                        return _blocked(
+                            "protection_source_drifted",
+                            src_r_err or "protection source drifted during resume protection refresh",
                             receipt_path=str(receipt_path),
                             unlink_status="pending_unlink",
                         )

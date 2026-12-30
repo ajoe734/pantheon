@@ -11002,6 +11002,650 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                 self.assertTrue(temp_a.exists(), case_name)
                 self.assertFalse(temp_c.exists(), case_name)
 
+    def test_pr9532_r19_coherent_protection_across_reads_and_gates_17mb(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+
+        def _make_desired(bid: str, mode: str) -> Dict[str, Any]:
+            if mode == "retired":
+                return {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]}
+            if mode == "paused":
+                return {"bindings": [], "excluded": [{"binding_id": bid, "status": "paused"}]}
+            if mode == "active":
+                return {"bindings": [{"binding_id": bid, "status": "active"}], "excluded": []}
+            raise AssertionError(f"unexpected mode: {mode}")
+
+        def _start_server(handler_cls: type[BaseHTTPRequestHandler]) -> tuple[HTTPServer, threading.Thread, str]:
+            srv = HTTPServer(("127.0.0.1", 0), handler_cls)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return (srv, th, f"http://127.0.0.1:{srv.server_port}")
+
+        def _stop_server(srv: HTTPServer, th: threading.Thread) -> None:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+
+        def _fleet_body(workers: List[Dict[str, Any]]) -> bytes:
+            return json.dumps({"status": "healthy", "workers": workers}).encode("utf-8")
+
+        def _desired_body(bid: str, mode: str) -> bytes:
+            return json.dumps(_make_desired(bid, mode)).encode("utf-8")
+
+        # 1. Exact Codex reproducer: --desired-state-file retired + localhost --reconciler-url.
+        #    When pending_unlink receipt first exists, fleet HTTP handler atomically replaces
+        #    desired.json with paused or active before replying healthy workers=[].
+        for drift_mode in ("paused", "active"):
+            with self.subTest(f"fresh_pre_unlink_file_desired_http_fleet_{drift_mode}"):
+                with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                    root = Path(state_d)
+                    meta = Path(meta_d)
+                    bid = f"rb-r19-pu-{drift_mode}"
+                    temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                        root,
+                        bid,
+                        target_bytes=HOSTED_TARGET_BYTES,
+                        temp_bytes=HOSTED_TEMP_BYTES,
+                    )
+                    raw_temp = temp.read_bytes()
+                    desired_file = self._write_json(meta / "desired.json", _make_desired(bid, "retired"))
+                    receipt_path = meta / "archive" / "r19.receipt.json"
+                    triggered = [False]
+
+                    class _DriftOnReceiptHandler(BaseHTTPRequestHandler):
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            if not triggered[0] and receipt_path.exists():
+                                triggered[0] = True
+                                _atomic_write_json(desired_file, _make_desired(bid, drift_mode))
+                            body = _fleet_body([])
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+
+                    srv, th, srv_url = _start_server(_DriftOnReceiptHandler)
+                    try:
+                        rc, out = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(receipt_path),
+                                "--desired-state-file", str(desired_file),
+                                "--reconciler-url", srv_url,
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                    finally:
+                        _stop_server(srv, th)
+                    self.assertTrue(triggered[0])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out["status"], "blocked")
+                    self.assertIn("protection_source_drifted", out["results"][0]["blocking_reasons"])
+                    self.assertEqual(out["results"][0].get("unlink_status"), "pending_unlink")
+                    self.assertEqual(temp.read_bytes(), raw_temp)
+                    self.assertEqual(temp.stat().st_size, HOSTED_TEMP_BYTES)
+                    self.assertEqual(
+                        json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"],
+                        "pending_unlink",
+                    )
+
+        # 2. Fresh pre-replace: staging sibling detected by fleet HTTP handler -> replaces desired.json.
+        for drift_mode in ("paused", "active"):
+            with self.subTest(f"fresh_pre_replace_file_desired_http_fleet_{drift_mode}"):
+                with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                    root = Path(state_d)
+                    meta = Path(meta_d)
+                    bid = f"rb-r19-rep-{drift_mode}"
+                    temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                        root,
+                        bid,
+                        target_bytes=HOSTED_TARGET_BYTES,
+                        temp_bytes=HOSTED_TEMP_BYTES,
+                    )
+                    raw_temp = temp.read_bytes()
+                    raw_target = target.read_bytes()
+                    desired_file = self._write_json(meta / "desired.json", _make_desired(bid, "retired"))
+                    receipt_path = meta / "archive" / "r19-rep.receipt.json"
+                    triggered = [False]
+
+                    class _DriftOnStagingHandler(BaseHTTPRequestHandler):
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            has_staging = any(
+                                p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")
+                                for p in root.iterdir()
+                            )
+                            if not triggered[0] and has_staging:
+                                triggered[0] = True
+                                _atomic_write_json(desired_file, _make_desired(bid, drift_mode))
+                            body = _fleet_body([])
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+
+                    srv, th, srv_url = _start_server(_DriftOnStagingHandler)
+                    try:
+                        rc, out = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(receipt_path),
+                                "--desired-state-file", str(desired_file),
+                                "--reconciler-url", srv_url,
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                    finally:
+                        _stop_server(srv, th)
+                    self.assertTrue(triggered[0])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out["status"], "blocked")
+                    self.assertIn("protection_source_drifted", out["results"][0]["blocking_reasons"])
+                    self.assertEqual(target.read_bytes(), raw_target)
+                    self.assertEqual(target.stat().st_size, HOSTED_TARGET_BYTES)
+                    self.assertEqual(temp.read_bytes(), raw_temp)
+                    self.assertFalse(receipt_path.exists())
+                    leftover_staging = [
+                        p for p in root.iterdir()
+                        if p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")
+                    ]
+                    self.assertEqual(leftover_staging, [])
+
+        # 3. Resume unlink: pending_unlink receipt exists -> fleet HTTP handler replaces desired.json
+        #    during final pre-unlink gate before replying workers=[].
+        for drift_mode in ("paused", "active"):
+            with self.subTest(f"resume_pre_unlink_file_desired_http_fleet_{drift_mode}"):
+                with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                    root = Path(state_d)
+                    meta = Path(meta_d)
+                    bid = f"rb-r19-res-{drift_mode}"
+                    temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                        root,
+                        bid,
+                        target_bytes=HOSTED_TARGET_BYTES,
+                        temp_bytes=HOSTED_TEMP_BYTES,
+                    )
+                    raw_temp = temp.read_bytes()
+                    desired_file = self._write_json(meta / "desired.json", _make_desired(bid, "retired"))
+                    fleet_file = self._write_json(meta / "fleet.json", {"status": "healthy", "workers": []})
+                    receipt_path = meta / "archive" / "r19-res.receipt.json"
+                    real_pre_unlink = pfr._verify_pre_unlink_state
+
+                    def _interrupt_once(**kwargs: Any):
+                        raise RuntimeError("simulated_crash_before_unlink")
+
+                    with patch.object(pfr, "_verify_pre_unlink_state", side_effect=_interrupt_once):
+                        with self.assertRaisesRegex(RuntimeError, "simulated_crash_before_unlink"):
+                            _run_cli(
+                                [
+                                    "--state-root", str(root),
+                                    "--temp-path", str(temp),
+                                    "--apply",
+                                    "--operator-authorization", OP_AUTH,
+                                    "--receipt-path", str(receipt_path),
+                                    "--desired-state-file", str(desired_file),
+                                    "--fleet-state-file", str(fleet_file),
+                                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                                ]
+                            )
+                    self.assertTrue(receipt_path.exists())
+                    orig_receipt_bytes = receipt_path.read_bytes()
+                    self.assertEqual(
+                        json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"],
+                        "pending_unlink",
+                    )
+
+                    seen_pre_unlink = [False]
+                    triggered = [False]
+
+                    def _mark_pre_unlink(**kwargs: Any):
+                        seen_pre_unlink[0] = True
+                        return real_pre_unlink(**kwargs)
+
+                    class _DriftOnResumeFinalHandler(BaseHTTPRequestHandler):
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            if seen_pre_unlink[0] and not triggered[0]:
+                                triggered[0] = True
+                                _atomic_write_json(desired_file, _make_desired(bid, drift_mode))
+                            body = _fleet_body([])
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+
+                    srv, th, srv_url = _start_server(_DriftOnResumeFinalHandler)
+                    try:
+                        with patch.object(pfr, "_verify_pre_unlink_state", side_effect=_mark_pre_unlink):
+                            rc, out = _run_cli(
+                                [
+                                    "--state-root", str(root),
+                                    "--temp-path", str(temp),
+                                    "--apply",
+                                    "--operator-authorization", OP_AUTH,
+                                    "--receipt-path", str(receipt_path),
+                                    "--desired-state-file", str(desired_file),
+                                    "--reconciler-url", srv_url,
+                                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                                ]
+                            )
+                    finally:
+                        _stop_server(srv, th)
+                    self.assertTrue(seen_pre_unlink[0])
+                    self.assertTrue(triggered[0])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out["status"], "blocked")
+                    self.assertIn("protection_source_drifted", out["results"][0]["blocking_reasons"])
+                    self.assertEqual(temp.read_bytes(), raw_temp)
+                    self.assertEqual(receipt_path.read_bytes(), orig_receipt_bytes)
+
+        # 4. Both HTTP (--runtime-manager-url + --reconciler-url): reconciler flips
+        #    runtime-manager state from retired to paused/active during pre-replace and
+        #    pre-unlink; plus stable HTTP+HTTP positive control.
+        for phase, drift_mode in (
+            ("pre_replace", "paused"),
+            ("pre_replace", "active"),
+            ("pre_unlink", "paused"),
+            ("pre_unlink", "active"),
+            ("stable", "retired"),
+        ):
+            with self.subTest(f"http_http_{phase}_{drift_mode}"):
+                with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                    root = Path(state_d)
+                    meta = Path(meta_d)
+                    bid = f"rb-r19-hh-{phase}-{drift_mode}"
+                    temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                        root,
+                        bid,
+                        target_bytes=HOSTED_TARGET_BYTES,
+                        temp_bytes=HOSTED_TEMP_BYTES,
+                    )
+                    raw_temp = temp.read_bytes()
+                    raw_target = target.read_bytes()
+                    receipt_path = meta / "archive" / "r19-hh.receipt.json"
+                    rm_mode = ["retired"]
+                    triggered = [False]
+
+                    class _RmHandler(BaseHTTPRequestHandler):
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            body = _desired_body(bid, rm_mode[0])
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+
+                    class _RecHandler(BaseHTTPRequestHandler):
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            if not triggered[0]:
+                                if phase == "pre_replace":
+                                    has_staging = any(
+                                        p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")
+                                        for p in root.iterdir()
+                                    )
+                                    if has_staging:
+                                        triggered[0] = True
+                                        rm_mode[0] = drift_mode
+                                elif phase == "pre_unlink" and receipt_path.exists():
+                                    triggered[0] = True
+                                    rm_mode[0] = drift_mode
+                            body = _fleet_body([])
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+
+                    rm_srv, rm_th, rm_url = _start_server(_RmHandler)
+                    rec_srv, rec_th, rec_url = _start_server(_RecHandler)
+                    try:
+                        rc, out = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(receipt_path),
+                                "--runtime-manager-url", rm_url,
+                                "--reconciler-url", rec_url,
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                    finally:
+                        _stop_server(rec_srv, rec_th)
+                        _stop_server(rm_srv, rm_th)
+                    if phase == "stable":
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(out["status"], "reconciled")
+                        self.assertFalse(temp.exists())
+                        self.assertEqual(
+                            json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"],
+                            "unlinked",
+                        )
+                    else:
+                        self.assertTrue(triggered[0])
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(out["status"], "blocked")
+                        self.assertIn("protection_source_drifted", out["results"][0]["blocking_reasons"])
+                        self.assertEqual(temp.read_bytes(), raw_temp)
+                        if phase == "pre_replace":
+                            self.assertEqual(target.read_bytes(), raw_target)
+                            self.assertFalse(receipt_path.exists())
+                        else:
+                            self.assertEqual(
+                                json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"],
+                                "pending_unlink",
+                            )
+
+        # 5. Mixed HTTP desired (--runtime-manager-url) + file fleet (--fleet-state-file):
+        #    runtime-manager handler replaces fleet.json with running worker before replying retired.
+        with self.subTest("mixed_http_desired_file_fleet_drift"):
+            with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                root = Path(state_d)
+                meta = Path(meta_d)
+                bid = "rb-r19-mixed-df"
+                temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                    root,
+                    bid,
+                    target_bytes=HOSTED_TARGET_BYTES,
+                    temp_bytes=HOSTED_TEMP_BYTES,
+                )
+                raw_temp = temp.read_bytes()
+                raw_target = target.read_bytes()
+                fleet_file = self._write_json(meta / "fleet.json", {"status": "healthy", "workers": []})
+                receipt_path = meta / "archive" / "r19-df.receipt.json"
+                triggered = [False]
+
+                class _DriftFleetFileHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        if not triggered[0]:
+                            triggered[0] = True
+                            _atomic_write_json(
+                                fleet_file,
+                                {"status": "healthy", "workers": [{"binding_id": bid, "status": "running"}]},
+                            )
+                        body = _desired_body(bid, "retired")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, th, srv_url = _start_server(_DriftFleetFileHandler)
+                try:
+                    rc, out = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(receipt_path),
+                            "--runtime-manager-url", srv_url,
+                            "--fleet-state-file", str(fleet_file),
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                finally:
+                    _stop_server(srv, th)
+                self.assertTrue(triggered[0])
+                self.assertEqual(rc, 1)
+                self.assertEqual(out["status"], "blocked")
+                self.assertIn("protection_source_drifted", out["blocking_reasons"])
+                self.assertEqual(target.read_bytes(), raw_target)
+                self.assertEqual(temp.read_bytes(), raw_temp)
+                self.assertFalse(receipt_path.exists())
+
+        # 6. At-mutation drift after _refresh_binding_protection returns (during final
+        #    _stat_archive_dir_bounded right before os.replace / os.unlink): caught by O(1)
+        #    source-identity gate with zero scandir calls.
+        for target_op in ("replace", "unlink"):
+            with self.subTest(f"at_mutation_drift_{target_op}"):
+                with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                    root = Path(state_d)
+                    meta = Path(meta_d)
+                    bid = f"rb-r19-mut-{target_op}"
+                    temp, target, _tgt_st, _tmp_st = self._build_binding_files(
+                        root,
+                        bid,
+                        target_bytes=HOSTED_TARGET_BYTES,
+                        temp_bytes=HOSTED_TEMP_BYTES,
+                    )
+                    raw_temp = temp.read_bytes()
+                    raw_target = target.read_bytes()
+                    desired_file = self._write_json(meta / "desired.json", _make_desired(bid, "retired"))
+                    fleet_file = self._write_json(meta / "fleet.json", {"status": "healthy", "workers": []})
+                    receipt_path = meta / "archive" / f"r19-mut-{target_op}.receipt.json"
+                    real_stat_arch = pfr._stat_archive_dir_bounded
+                    real_scandir = os.scandir
+                    state = {"fired": False, "post_refresh_scandir": 0, "armed": False}
+                    real_refresh = pfr._refresh_binding_protection
+
+                    def _spy_refresh(*args: Any, **kwargs: Any):
+                        res = real_refresh(*args, **kwargs)
+                        has_staging = any(
+                            p.name.startswith(f".{target.name}.") and p.name.endswith(".tmp")
+                            for p in root.iterdir()
+                        )
+                        if (target_op == "replace" and has_staging) or (
+                            target_op == "unlink" and receipt_path.exists()
+                        ):
+                            state["armed"] = True
+                            state["post_refresh_scandir"] = 0
+                        return res
+
+                    def _spy_stat_arch(archive_dir: Path, **kwargs: Any):
+                        if state["armed"] and not state["fired"]:
+                            state["fired"] = True
+                            _atomic_write_json(desired_file, _make_desired(bid, "paused"))
+                        return real_stat_arch(archive_dir, **kwargs)
+
+                    def _spy_scandir(path: Any = "."):
+                        if state["armed"]:
+                            state["post_refresh_scandir"] += 1
+                        return real_scandir(path)
+
+                    with (
+                        patch.object(pfr, "_refresh_binding_protection", side_effect=_spy_refresh),
+                        patch.object(pfr, "_stat_archive_dir_bounded", side_effect=_spy_stat_arch),
+                        patch.object(os, "scandir", side_effect=_spy_scandir),
+                    ):
+                        rc, out = _run_cli(
+                            [
+                                "--state-root", str(root),
+                                "--temp-path", str(temp),
+                                "--apply",
+                                "--operator-authorization", OP_AUTH,
+                                "--receipt-path", str(receipt_path),
+                                "--desired-state-file", str(desired_file),
+                                "--fleet-state-file", str(fleet_file),
+                                "--now-epoch", str(FIXED_NOW_EPOCH),
+                            ]
+                        )
+                    self.assertTrue(state["fired"])
+                    self.assertEqual(state["post_refresh_scandir"], 0)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out["status"], "blocked")
+                    self.assertIn("protection_source_drifted", out["results"][0]["blocking_reasons"])
+                    self.assertEqual(temp.read_bytes(), raw_temp)
+                    if target_op == "replace":
+                        self.assertEqual(target.read_bytes(), raw_target)
+                        self.assertFalse(receipt_path.exists())
+                    else:
+                        self.assertEqual(
+                            json.loads(receipt_path.read_text(encoding="utf-8"))["unlink_status"],
+                            "pending_unlink",
+                        )
+
+    def test_pr9532_r19_receipt_retired_flags_metadata_tenant_and_huge_age_17mb(self) -> None:
+        from unittest.mock import patch
+
+        from services.paper_fleet_reconciler import paper_fleet_reconciler as pfr
+
+        def _mutate_bp_live(rec: Dict[str, Any]) -> None:
+            rec["binding_protection"]["live"] = True
+
+        def _mutate_rec_live(rec: Dict[str, Any]) -> None:
+            rec["live"] = True
+
+        def _mutate_bp_meta_tenant(rec: Dict[str, Any]) -> None:
+            meta_obj = dict(rec["binding_protection"].get("metadata") or {})
+            meta_obj["tenant_id"] = "other"
+            rec["binding_protection"]["metadata"] = meta_obj
+
+        def _mutate_rec_meta_tenant(rec: Dict[str, Any]) -> None:
+            meta_obj = dict(rec.get("metadata") or {})
+            meta_obj["tenant_id"] = "other"
+            rec["metadata"] = meta_obj
+
+        def _mutate_huge_age(rec: Dict[str, Any]) -> None:
+            rec["age_seconds"] = 10**400
+
+        cases = (
+            ("bp_live_true", _mutate_bp_live),
+            ("receipt_live_true", _mutate_rec_live),
+            ("bp_meta_tenant_other", _mutate_bp_meta_tenant),
+            ("receipt_meta_tenant_other", _mutate_rec_meta_tenant),
+            ("huge_age_int_10e400", _mutate_huge_age),
+        )
+
+        for case_name, mutator in cases:
+            with self.subTest(case_name):
+                with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+                    root = Path(state_d)
+                    meta = Path(meta_d)
+                    archive = meta / "archive"
+                    bid_a = f"rb-r19-a-{case_name}"
+                    bid_c = f"rb-r19-c-{case_name}"
+                    temp_a, _target_a, _tgt_a, _tmp_a = self._build_binding_files(
+                        root,
+                        bid_a,
+                        target_bytes=HOSTED_TARGET_BYTES,
+                        temp_bytes=HOSTED_TEMP_BYTES,
+                    )
+                    temp_c, _target_c, _tgt_c, _tmp_c = self._build_binding_files(
+                        root,
+                        bid_c,
+                    )
+                    raw_temp_a = temp_a.read_bytes()
+                    desired_file = self._write_json(
+                        meta / "desired.json",
+                        {
+                            "bindings": [],
+                            "excluded": [
+                                {"binding_id": bid_a, "status": "retired"},
+                                {"binding_id": bid_c, "status": "retired"},
+                            ],
+                        },
+                    )
+                    fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+                    det_a = pfr._deterministic_receipt_path(archive, temp_a)
+
+                    def _interrupt_pre_unlink(**kwargs: Any):
+                        raise RuntimeError("stop_at_pre_unlink")
+
+                    with patch.object(pfr, "_verify_pre_unlink_state", side_effect=_interrupt_pre_unlink):
+                        with self.assertRaisesRegex(RuntimeError, "stop_at_pre_unlink"):
+                            _run_cli(
+                                [
+                                    "--state-root", str(root),
+                                    "--temp-path", str(temp_a),
+                                    "--apply",
+                                    "--operator-authorization", OP_AUTH,
+                                    "--receipt-path", str(det_a),
+                                    "--desired-state-file", str(desired_file),
+                                    "--fleet-state-file", str(fleet_file),
+                                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                                ]
+                            )
+                    self.assertTrue(det_a.exists())
+                    rec_obj = json.loads(det_a.read_text(encoding="utf-8"))
+                    self.assertEqual(rec_obj["tenant_id"], "default")
+                    mutator(rec_obj)
+                    det_a.write_text(json.dumps(rec_obj, sort_keys=True), encoding="utf-8")
+                    tampered_bytes = det_a.read_bytes()
+
+                    # Batch CLI apply must reject A with structured JSON (no OverflowError),
+                    # preserve tampered receipt and temp A, and still reconcile unrelated C.
+                    rc_batch, out_batch = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--receipt-dir", str(archive),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_batch, 1, case_name)
+                    self.assertEqual(out_batch["status"], "blocked", case_name)
+                    self.assertTrue(
+                        any(
+                            r.get("receipt_path") == str(det_a)
+                            and "unresolved_pending_receipt" in r.get("blocking_reasons", [])
+                            for r in out_batch["results"]
+                        ),
+                        case_name,
+                    )
+                    self.assertEqual(temp_a.read_bytes(), raw_temp_a, case_name)
+                    self.assertEqual(det_a.read_bytes(), tampered_bytes, case_name)
+                    self.assertFalse(temp_c.exists(), case_name)
+
+                    # Single-temp CLI apply also rejects cleanly with receipt_path_conflict.
+                    rc_single, out_single = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp_a),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(det_a),
+                            "--desired-state-file", str(desired_file),
+                            "--fleet-state-file", str(fleet_file),
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_single, 1, case_name)
+                    self.assertIn(
+                        "receipt_path_conflict",
+                        out_single["results"][0]["blocking_reasons"],
+                        case_name,
+                    )
+                    self.assertEqual(temp_a.read_bytes(), raw_temp_a, case_name)
+                    self.assertEqual(det_a.read_bytes(), tampered_bytes, case_name)
+
 
 if __name__ == "__main__":
     unittest.main()

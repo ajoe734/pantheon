@@ -12361,6 +12361,267 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
                 )
                 self.assertFalse(ok_bad, label)
 
+    def test_pr9532_r19_direct_service_source_identities_receipt_metadata_and_huge_age(self) -> None:
+        from copy import deepcopy
+        import hashlib
+        from unittest.mock import patch
+        import paper_fleet_reconciler as pfr
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+
+        def _make_pair(pair_root: Path, bid: str, *, identical: bool = False) -> tuple[Path, Path, bytes, bytes]:
+            target = pair_root / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = pair_root / f"{target.name}.11223344.tmp"
+            ev1 = self._make_event_record(note=f"{bid}-1")
+            st1 = self._seed_outbox(target, [ev1])
+            if identical:
+                self._seed_outbox(temp, [ev1])
+            else:
+                ev2 = self._make_event_record(note=f"{bid}-2", prior=st1["pending"][0])
+                self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            return (temp, target, target.read_bytes(), temp.read_bytes())
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            archive = meta / "archive"
+            bid = "rb-r19-direct"
+            temp, target, raw_target, raw_temp = _make_pair(root, bid, identical=True)
+            desired_ok = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet_ok = {"workers": []}
+            src_file = meta / "desired.json"
+            src_file.write_text(json.dumps(desired_ok), encoding="utf-8")
+
+            # 1. Source identity helpers: regular, symlink-to-regular, missing, mid-read drift.
+            parsed, ident, err = pfr._read_json_file_checked(src_file)
+            self.assertIsNone(err)
+            self.assertEqual(parsed, desired_ok)
+            self.assertIsNotNone(ident)
+            self.assertEqual(
+                pfr._verify_protection_source_file_identities({"desired_state": (src_file, ident)}),
+                (True, None),
+            )
+            sym_file = meta / "desired-link.json"
+            sym_file.symlink_to(src_file)
+            sym_parsed, sym_ident, sym_err = pfr._read_json_file_checked(sym_file)
+            self.assertIsNone(sym_err)
+            self.assertEqual(sym_parsed, desired_ok)
+            self.assertEqual(
+                pfr._verify_protection_source_file_identities({"desired_state": (sym_file, sym_ident)}),
+                (True, None),
+            )
+            missing_id = pfr._stat_protection_source_file_identity(meta / "absent.json")
+            self.assertIsNone(missing_id)
+            ok_miss, _err_miss = pfr._verify_protection_source_file_identities(
+                {"desired_state": (meta / "absent.json", ident)}
+            )
+            self.assertFalse(ok_miss)
+            ok_bad_entry, _err_bad = pfr._verify_protection_source_file_identities(
+                {"desired_state": "malformed"}
+            )
+            self.assertFalse(ok_bad_entry)
+
+            # Atomically replace src_file -> identity check fails closed.
+            tmp_replace = meta / "desired.new.json"
+            tmp_replace.write_text(
+                json.dumps({"bindings": [], "excluded": [_make_binding(bid, status="paused")]}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_replace, src_file)
+            ok_drift, drift_msg = pfr._verify_protection_source_file_identities(
+                {"desired_state": (src_file, ident)}
+            )
+            self.assertFalse(ok_drift)
+            self.assertIn("changed", drift_msg or "")
+
+            # Restore retired src_file for direct apply tests.
+            src_file.write_text(json.dumps(desired_ok), encoding="utf-8")
+
+            # 2. Direct apply: source identity drift at pre-replace, pre-unlink, and resume.
+            for mode in ("replace", "unlink", "resume"):
+                with self.subTest(f"direct_apply_drift_{mode}"):
+                    case_root = meta / f"state-{mode}"
+                    case_root.mkdir(parents=True, exist_ok=True)
+                    case_arch = meta / f"arch-{mode}"
+                    case_temp, case_target, c_raw_target, c_raw_temp = _make_pair(case_root, bid)
+                    case_rcpt = case_arch / "direct.receipt.json"
+                    case_src = meta / f"src-{mode}.json"
+                    case_src.write_text(json.dumps(desired_ok), encoding="utf-8")
+                    orig_id = pfr._stat_protection_source_file_identity(case_src)
+                    self.assertIsNotNone(orig_id)
+
+                    if mode == "resume":
+                        with patch.object(
+                            pfr,
+                            "_verify_pre_unlink_state",
+                            side_effect=RuntimeError("pause_for_resume"),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "pause_for_resume"):
+                                pfr.apply_paper_outbox_temp_reconciliation(
+                                    case_temp,
+                                    case_target,
+                                    receipt_path=case_rcpt,
+                                    operator_authorization="op-auth-r19",
+                                    now_ns=now_ns,
+                                    desired_state=desired_ok,
+                                    fleet_state=fleet_ok,
+                                )
+                        self.assertTrue(case_rcpt.exists())
+
+                    call_state = {"n": 0}
+
+                    def _drift_provider():
+                        call_state["n"] += 1
+                        cur_id = pfr._stat_protection_source_file_identity(case_src)
+                        if (mode == "replace" and call_state["n"] == 2) or (
+                            mode == "unlink" and call_state["n"] == 3
+                        ) or (mode == "resume" and call_state["n"] == 2):
+                            tmp_d = case_src.with_name(f".{case_src.name}.new")
+                            tmp_d.write_text(
+                                json.dumps({"bindings": [], "excluded": [_make_binding(bid, status="paused")]}),
+                                encoding="utf-8",
+                            )
+                            os.replace(tmp_d, case_src)
+                        return {
+                            "desired_state": desired_ok,
+                            "fleet_state": fleet_ok,
+                            "retirement_proof": None,
+                            "errors": [],
+                            "source_file_identities": {"desired_state": (case_src, cur_id)},
+                        }
+
+                    res = pfr.apply_paper_outbox_temp_reconciliation(
+                        case_temp,
+                        case_target,
+                        receipt_path=case_rcpt,
+                        operator_authorization="op-auth-r19",
+                        now_ns=now_ns,
+                        desired_state=desired_ok,
+                        fleet_state=fleet_ok,
+                        protection_state_provider=_drift_provider,
+                    )
+                    self.assertEqual(res["status"], "blocked", mode)
+                    self.assertIn("protection_source_drifted", res["blocking_reasons"], mode)
+                    self.assertEqual(case_temp.read_bytes(), c_raw_temp, mode)
+                    if mode == "replace":
+                        self.assertEqual(case_target.read_bytes(), c_raw_target, mode)
+                        self.assertFalse(case_rcpt.exists(), mode)
+                    else:
+                        self.assertEqual(
+                            json.loads(case_rcpt.read_text(encoding="utf-8"))["unlink_status"],
+                            "pending_unlink",
+                            mode,
+                        )
+
+            # 3. _validate_reconciliation_receipt retired flags, metadata tenant agreement,
+            #    and huge JSON integer age_seconds=10**400.
+            ev1_id = json.loads(raw_target.decode("utf-8"))["pending"][0]["event_id"]
+            base_rec = {
+                "schema_version": pfr.OUTBOX_TEMP_RECONCILIATION_RECEIPT_SCHEMA,
+                "operator_authorization": "op-auth-r19",
+                "reconciled_at": "2026-12-30T00:00:00Z",
+                "action": "unlink_only_identical",
+                "temp_path": str(temp.resolve()),
+                "target_path": str(target.resolve()),
+                "tenant_id": "default",
+                "age_seconds": 90000.0,
+                "unlink_status": "pending_unlink",
+                "unlinked_at": None,
+                "binding_protection": {
+                    "eligible": True,
+                    "status": "verified_retired",
+                    "binding_id": bid,
+                    "tenant_id": "default",
+                    "metadata": {"tenant_id": "default", "retired": True, "live": False},
+                },
+                "temp_before": {"bytes": len(raw_temp), "sha256": hashlib.sha256(raw_temp).hexdigest()},
+                "target_before": {"bytes": len(raw_target), "sha256": hashlib.sha256(raw_target).hexdigest()},
+                "target_after": {
+                    "bytes": len(raw_target),
+                    "sha256": hashlib.sha256(raw_target).hexdigest(),
+                    "pending_count": 1,
+                },
+                "event_summary": {
+                    "temp_pending_count": 1,
+                    "target_pending_count": 1,
+                    "already_in_target_count": 1,
+                    "already_applied_in_telemetry_count": 0,
+                    "already_applied_by_proof_count": 0,
+                    "merged_count": 0,
+                    "blocked_count": 0,
+                    "already_in_target_event_ids": [ev1_id],
+                    "already_applied_event_ids": [],
+                    "merged_event_ids": [],
+                    "proof_refs": {},
+                },
+            }
+            ok_ctrl, err_ctrl = pfr._validate_reconciliation_receipt(
+                base_rec,
+                temp_path=temp,
+                target_path=target,
+                allowed_unlink_statuses={"pending_unlink"},
+            )
+            self.assertTrue(ok_ctrl, err_ctrl)
+
+            for label, fn in (
+                ("bp_live_true", lambda r: r["binding_protection"].__setitem__("live", True)),
+                ("bp_paused_true", lambda r: r["binding_protection"].__setitem__("paused", True)),
+                ("bp_retired_false", lambda r: r["binding_protection"].__setitem__("retired", False)),
+                ("bp_binding_status_active", lambda r: r["binding_protection"].__setitem__("binding_status", "active")),
+                ("rec_live_true", lambda r: r.__setitem__("live", True)),
+                ("rec_meta_live_true", lambda r: r.__setitem__("metadata", {"live": True})),
+                ("bp_meta_tenant_other", lambda r: r["binding_protection"]["metadata"].__setitem__("tenant_id", "other")),
+                ("bp_pe_tenant_other", lambda r: r["binding_protection"].__setitem__("policy_envelope", {"tenant_id": "other"})),
+                ("rec_meta_tenant_other", lambda r: r.__setitem__("metadata", {"tenant_id": "other"})),
+                ("rec_lookup_tenant_other", lambda r: r.__setitem__("lookup_tenant_id", "other")),
+                ("bp_meta_tenant_null", lambda r: r["binding_protection"]["metadata"].__setitem__("tenant_id", None)),
+                ("huge_age_10e400", lambda r: r.__setitem__("age_seconds", 10**400)),
+                ("neg_age", lambda r: r.__setitem__("age_seconds", -1)),
+                ("bool_age", lambda r: r.__setitem__("age_seconds", True)),
+            ):
+                bad_rec = deepcopy(base_rec)
+                fn(bad_rec)
+                ok_bad, bad_err = pfr._validate_reconciliation_receipt(
+                    bad_rec,
+                    temp_path=temp,
+                    target_path=target,
+                    allowed_unlink_statuses={"pending_unlink"},
+                )
+                self.assertFalse(ok_bad, label)
+                self.assertIsNotNone(bad_err, label)
+
+            # _discover_pending_receipt_candidates rejects huge age_seconds=10**400 without OverflowError.
+            archive.mkdir(parents=True, exist_ok=True)
+            det_huge = pfr._deterministic_receipt_path(archive, temp)
+            huge_rec = deepcopy(base_rec)
+            huge_rec["age_seconds"] = 10**400
+            det_huge.write_text(json.dumps(huge_rec), encoding="utf-8")
+            discovered = pfr._discover_pending_receipt_candidates(
+                archive,
+                root,
+                discovered_temp_paths={temp},
+            )
+            self.assertEqual(discovered["pending_candidates"], [])
+            self.assertEqual(len(discovered["unresolved_results"]), 1)
+            self.assertIn(
+                "unresolved_pending_receipt",
+                discovered["unresolved_results"][0]["blocking_reasons"],
+            )
+
+            # plan_paper_outbox_temp_reconciliation rejects min_age_seconds=10**400 cleanly.
+            huge_plan = pfr.plan_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                min_age_seconds=10**400,
+                now_ns=now_ns,
+                desired_state=desired_ok,
+                fleet_state=fleet_ok,
+            )
+            self.assertFalse(huge_plan["eligible_for_apply"])
+            self.assertIn("invalid_min_age_seconds", huge_plan["blocking_reasons"])
+
 
 if __name__ == "__main__":
     import sys
