@@ -4,7 +4,7 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "a6082024be519f8e1d0e86485c3c7783afd41fe6",
+ "base_commit": "b4db13bc731b597e86d6df9db9b172f3a4cd7c85",
  "code_commit": "e9a4d9233d6c92fe95f7a41f70d2090b2e4ad9de",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
@@ -84,7 +84,7 @@
   {
    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
    "exit_code": 0,
-   "result": "1521 passed (after merging dev a6082024be, head a8a033e0a5)"
+   "result": "1521 passed (after merging dev b4db13bc73, head 58d799e919)"
   },
   {
    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k trading_pulse",
