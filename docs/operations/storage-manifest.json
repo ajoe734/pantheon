@@ -616,7 +616,18 @@
      },
      "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204"
     }
-   ]
+   ],
+   "mixed_delivery": {
+    "task": "COLLECTOR-TAIEX-BUNDLE-PROVENANCE-REPLAY-20261230",
+    "pattern": "ingest_schedule.jsonl (ingest_receipt.evidence_refs.collector_written_ids_sha256)",
+    "writer": "Existing JsonlIngestScheduleStore.upsert_receipt",
+    "cadence": "Existing completed Collector market ingests with both newly written and reused origins. TAIEX every 86400 s plus retries and capped continuations.",
+    "count_at_hosted_scale": "At most one extra field per qualifying receipt across market sources. Zero added journal rows, files or jobs.",
+    "size": "64 hex chars, 98 B including name and compact JSON delimiters.",
+    "growth_per_day": "98 B per mixed receipt before compaction. One daily mixed TAIEX pull models 98 B/day or 2940 B for 30 days excluding pins and additional attempts. All-new and pure replay receipts add zero bytes for this field. The manifest's 39-connector scale would add 3822 B/day if each had one mixed market pull, before retries or continuations.",
+    "cap": "One fixed-size checksum per mixed receipt. Existing 16384 B row budget, compaction and oversize alarm unchanged. No new global cap.",
+    "cleanup": "Default 30-day retention with pin exceptions, on load and at most daily on receipt writes. Existing journal rewrite retains one backup for seven days by default."
+   }
   },
   {
    "bound_status": "unreviewed",
@@ -3171,20 +3182,16 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_proof": {
-    "contains": "QUEUE_CAP_BYTES = 100_000_000",
-    "file": "services/source_ingestion/distillation_worker.py"
-   },
-   "bound_status": "bounded",
-   "cadence": "Event-driven SQLite admissions plus the existing controller tick every 60 s by default, up to 1440 maintenance passes/day before work time.",
-   "cap": "100000000 bytes for the main file when reclaimable. Retained jobs, snapshots within retention, unresolved letters, indexes and permanent deduplication identities can exceed it. Report the compacted size and keep the daily exceeded_size alert active.",
-   "cleanup": "Per tick prune up to 500 done/skipped/failed payloads and terminal inbox receipts after 7 days and inspect up to 500 resolved letters after 30 days, protecting active redrive counters. SQLite VACUUM on size pressure or 64 MiB reclaimed, then TRUNCATE checkpoint. Requires 15 s remaining, including on partial ticks. Retry from durable counters and page state after restart. Never unlink WAL or evict active jobs.",
-   "growth_driver": "One snapshot and outbox identity per admitted version, inbox on claim, letter on exhaustion. Controller catch-up admits up to 100 per tick plus independent ingest. Variable payload sizes. Scale replay reclaimed 500 x 184332 = 92166000 payload bytes per tick for 10 ticks, then packed 925646848 to 1503232 bytes. WAL and VACUUM scratch are transient and additional.",
-   "growth_per_day": "Hosted report 50606980900 measured +1346596 bytes/day before repair. Daily growth budget 50000000 bytes. Up to 720000 terminal payloads and 720000 resolved candidates per day at default cadence. Protected identities accumulate with unique versions.",
+   "bound_status": "unbounded",
+   "cadence": "Event-driven admissions, claims and terminal acks. Existing 60 s controller interval, up to 1,440 maintenance passes/day before processing time. No new scheduler, file or emitter.",
+   "cap": "QUEUE_CAP_BYTES = 100000000 is a vacuum_due trigger and main-file compaction target. Protected work and permanent identities can exceed it. Keep the 100000000 B size and 50000000 B/day growth alerts. WAL and SHM are additional. Allow up to twice the database size free for VACUUM.",
+   "cleanup": "Pack one eligible verified 1024–262144 B terminal market skip on completion if smaller. Restore before redispatch. At 64 MiB or after initial folding, process at most 500 indexed skip candidates/tick. Preserve the most recent 24 h of admissions and completions in place. Apply the #9517 codec to eligible legacy market skips there. Older canonical skips with expired payloads, market skips and typed l2_irrelevant closures can move atomically to lossless blocks. Default seven-day expiry replaces at most 500 terminal payloads and removes their terminal receipts per tick across both representations. Inspect up to 500 resolved letters per tick after 30 days. Keep active redrive counters, unresolved letters and all identities. Existing durable debt, free-page, cap and deadline gates drive VACUUM and TRUNCATE checkpoint. SQLite owns scratch cleanup and crash recovery. Allow 15 s remaining for VACUUM, retry from durable counters and page state. Never unlink WAL or evict active jobs.",
+   "growth_driver": "One snapshot and outbox identity per admitted version, inbox on claim, letter on exhaustion. Controller catch-up admits up to 100 per tick plus independent ingest. Variable payload sizes. Scale replay reclaimed 500 x 184332 = 92166000 payload bytes per tick for 10 ticks, then packed 925646848 to 1503232 bytes. WAL and VACUUM scratch are transient and additional. One SQLite family with 200527 jobs at the #9517 readback, including 172644 pruned identities. distillation_skip_blocks and distillation_skip_lookup below are internal allocations, counted once.",
+   "growth_per_day": "Hosted report 50606980900 measured +1346596 bytes/day before repair. Daily growth budget 50000000 bytes. Up to 720000 terminal payloads and 720000 resolved candidates per day at default cadence. Protected identities accumulate with unique versions. Before #9517 and #9533, runs 52505644019 and 52614291327 measured 493068288 B (3 files) then 528609280 B (1 file) over 36668 s, normalized +83744455 B/day across the family. No post-change hosted rate inferred.",
    "kind": "compose_path",
    "measured": {
-    "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925"
+    "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report. 528609280 B reported, 529043456 B in subsequent read-only attribution",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925. Run 52614291327 and docs/deployment/evidence/RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229/evidence.json"
    },
    "name": "/data/source-ingest/distill_job_queue.jsonl",
    "owner": "compose:source-ingest",
@@ -3194,7 +3201,12 @@
     "services/source_ingestion/distillation_controller.py"
    ],
    "register_class": "RC3",
-   "task": "RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)",
+   "compaction_trigger": {
+    "contains": "QUEUE_CAP_BYTES = 100_000_000",
+    "file": "services/source_ingestion/distillation_worker.py"
+   },
+   "previous_task": "RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221"
   },
   {
    "bound_status": "unreviewed",
@@ -7404,16 +7416,29 @@
     "contains": "CLOSED_COMPACT_AFTER = timedelta(days=60)",
     "file": "services/research/research_demand.py"
    },
-   "cadence": "one search per open demand per daily persona cycle; one search evaluates at most 10 new templates (RUN_BUDGET) and starts no new one once 600 s have passed since it began (RUN_TIME_BUDGET_SECONDS); child timeout 1200 s. The file is rewritten whole after each new receipt (again after registering a passing one) and at run end. Same-day reused receipts and retried registrations are written too and are not counted in the 10",
-   "cap": "an attempt is kept per template at most once per demand, so at most the 171 registered time-series templates per demand: 171 x 29092 B = about 4974732 B at the measured mean (a count limit, not a byte limit); a demand lives 30 days (DEMAND_TTL); the per-run excluded list is replaced on each run, not accumulated (about 100 B x 171 = 17 KB)",
+   "cadence": "one search per open demand per daily persona cycle; at most 10 fresh evaluations per demand per UTC day across restarts (RUN_BUDGET) and starts no new evaluation once 600 s have passed since it began (RUN_TIME_BUDGET_SECONDS); child timeout 1200 s. The file is rewritten whole after each new receipt (again after registering a passing one) and at run end. Same-day reused receipts and retried registrations are written too and are not counted in the 10",
+   "cap": "an attempt is kept per template at most once per demand, so at most the 171 registered time-series templates per demand: 171 x 29092 B = about 4974732 B at the measured mean (catalogue scale, no whole-file byte limit); a demand lives 30 days (DEMAND_TTL); the per-run excluded list is replaced on each run, not accumulated (about 100 B x 171 = 17 KB)",
    "cleanup": "ResearchDemandStore._expire: a closed (expired or satisfied) demand drops the gate and artifact bodies of its attempts 60 days after expires_at (CLOSED_COMPACT_AFTER) and keeps the readable receipt fields; demand rows themselves are not deleted (a few hundred bytes each without attempts)",
-   "count_at_hosted_scale": "4 open demands as assumed by TEMPLATE-SEARCH-RUN-BUDGET-20261224 evidence (the earlier entry assumed 3 personas x 1 open demand); at most one open demand per (tenant, persona, short_measure), so about 12 for 3 personas x 4 measures; the hosted file was not read",
-   "growth_per_day": "at most 10 new receipts per open demand per day = 291502 B measured (about 0.29 MB); 4 open demands: 1166008 B (about 1.2 MB) per day; 12 open demands: about 3.5 MB per day. Reused receipts are extra. A demand is limited to 171 receipts, about 5 MB over its life, reached in 18 daily runs at 10 a day. Before compaction (bodies are kept until 60 days after expiry, so up to about 90 days, about 3 demand generations per slot): about 60 MB for 4 demand slots (estimate from the measured mean, not measured)",
+   "count_at_hosted_scale": "4 open demands as assumed by TEMPLATE-SEARCH-RUN-BUDGET-20261224 evidence (the earlier entry assumed 3 personas x 1 open demand); at most one open demand per (tenant, persona, short_measure), so about 12 for 3 personas x 4 measures; the original receipt estimate was offline. The discovery.last_run budget records the shared file measurement",
+   "growth_per_day": "10 fresh evaluations per open demand per UTC day model 291502 B from local measurements (about 0.29 MB); 4 open demands: 1166008 B (about 1.2 MB) per day; 12 open demands: about 3.5 MB per day. Reused receipts are extra. A demand is limited to 171 receipts, about 5 MB over its life, reached in 18 daily runs at 10 a day. Before compaction (bodies are kept until 60 days after expiry, so up to about 90 days, about 3 demand generations per slot): about 60 MB for 4 demand slots (estimate from the measured mean, not measured)",
    "name": "research_demands.json (template search receipts)",
    "owner": "research",
    "size_per_attempt": "10 receipts measured locally (TEMPLATE-SEARCH-RUN-BUDGET-20261224, all rejected, no registrar): 4691-21906 B compact, mean 13105 B; mean 29092 B each in the indented (indent=2) demand file. A passing attempt adds the compiled artifact (about 6 to 10 KB, earlier estimate) and the registration receipt, not re-measured. A measured mean, not an enforced byte limit. Under 1 KB after compaction (earlier estimate, not re-measured)",
    "task": "TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125",
-   "writer": "services/research/research_demand.py ResearchDemandStore.record_template_search (one atomic rewrite of the file per recorded receipt)"
+   "writer": "services/research/research_demand.py ResearchDemandStore.record_template_search (one atomic rewrite of the file per recorded receipt)",
+   "restart_continuity": {
+    "task": "TEMPLATE-SEARCH-RESTART-CONTINUITY-20261230",
+    "cadence": "Existing atomic whole-file writes after terminal gate receipts, registration and search end. Readiness exhaustion uses one failure write instead of a child failure. No writes per poll.",
+    "count_at_hosted_scale": "One file and transient replacement. Four open demands, at most 40 new gates per day at this scale.",
+    "size": "Local rejection double, 2 demands with 6 seed and 16 target receipts, 27832 B. Of this 863 B are logical identifiers for the zero-to-ten case. Real gate payloads follow the manifest estimate of 29092 B per full rejection.",
+    "growth_per_day": "Existing estimate 291502 B per demand, 1166008 B/day at 4 or 3498024 B/day at 12, plus reuse and registration. Identifier overhead about 51 B per new receipt plus one replaced field per search, roughly 2.1 KB/day for 40 fresh receipts plus reuse. Baseline overlaps the parent estimate. Template ordering (#9558) adds zero stored bytes.",
+    "cap": "10 fresh per demand UTC day. One receipt per template per demand, 171 at manifest scale. Count bounds, no whole-file byte cap.",
+    "cleanup": "30-day demand TTL. Gate and artifact bodies compact 60 days after expiry on closed demands. Compact receipts and demand rows remain. No new history array.",
+    "bound_proof": {
+     "file": "services/research/template_demand_search.py",
+     "contains": "spent + new_attempts >= self.run_budget"
+    }
+   }
   },
   {
    "bound_proof": {
@@ -8099,6 +8124,14 @@
    "bound_proof": {
     "file": ".github/workflows/dev-storage-budget.yml",
     "contains": "retention-days: 30"
+   },
+   "storage_attribution": {
+    "task": "RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229",
+    "cadence": "Existing daily 03:17 UTC and manual Dev Storage Budget runs.",
+    "size_and_count": "One existing JSON report per run. Two new metadata objects, fixed queue counters and at most 16 stale paper temp summaries, zero hosted files. SQL progress limit 45 s, process alarms 50 s and 30 s. Docker exec bounded to 55 s and 35 s.",
+    "growth_per_day": "0 hosted bytes/day. Less than 16 KiB expected additional artifact metadata per scheduled day. No file contents exported.",
+    "cap": "16 paper rows plus truncation flag, bounded streaming inspection, no payload values in report.",
+    "cleanup": "Existing GitHub Actions 30-day artifact expiry. No change to paper cleanup or hosted storage."
    }
   },
   {
@@ -8594,12 +8627,12 @@
     "contains": "RESEARCH_STORE_MAX_RUNS",
     "file": "services/research/store.py"
    },
-   "bound_status": "bounded",
+   "bound_status": "unbounded",
    "cadence": "Event-driven, one rewrite per research run create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer; regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day; template_search (TEMPLATE-SEARCH-RUN-BUDGET-20261224): one run per open demand per daily persona cycle, at most 10 new evaluations and none started after 600 s",
-   "cap": "At most 5000 run records (env RESEARCH_STORE_MAX_RUNS); non-terminal tasks/runs are never pruned",
+   "cap": "RESEARCH_STORE_MAX_RUNS defaults to a pruning target of 5000 records. Active records are protected even if they alone exceed the target. No whole-file byte cap (RC3 WP3.1).",
    "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
-   "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_STORE_MAX_RUNS (default 5000) records",
-   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net; regime fit adds at most one row per tenant and day: 1717 B unavailable, 1795 B registry_rejected (dev 2f16ed411e); a completed fit adds 32916-62489 B once per 30 or 182 days; template_search adds at most about 291502 B of new receipts per open demand per day: 1166008 B (about 1.2 MB) with 4 open demands, about 5 MB per demand over its life; reused and retried receipts are extra",
+   "count_at_hosted_scale": "One file plus one transient .tmp sibling, target RESEARCH_STORE_MAX_RUNS (default 5000), subject to active records.",
+   "growth_per_day": "0 today from P2-C (tools off on hosted); (records/day) x record size before pruning, then variable with active work and row sizes; regime fit adds at most one row per tenant and day: 1717 B unavailable, 1795 B registry_rejected (dev 2f16ed411e); a completed fit adds 32916-62489 B once per 30 or 182 days; template_search models about 291502 B of new receipts per open demand per day: 1166008 B (about 1.2 MB) with 4 open demands, about 5 MB per demand over its life; reused and retried receipts are extra",
    "kind": "owner_json_store",
    "name": "research_runs.json",
    "owner": "research",
@@ -8609,7 +8642,20 @@
    "register_class": "RC3",
    "size": "other research flows about 2 KB per run (earlier estimate, not re-measured). regime_classifier_fit rows measured on disk (indent=2): 1717 B unavailable, 1795 B registry_rejected, 32916 B completed with 2 of 7 axes fitted (index only), 62489 B completed with 6 of 7 (all series, synthetic). File of N equal rows = N x row + 2 B; at the 5000 cap: 5000 x 1795 + 2 = 8975002 B (current dev when a model passes validation), 5000 x 62489 + 2 = 312445002 B (if every row were the largest completed fit), and the .tmp sibling doubles it during a rewrite. The cap counts records, not bytes. Script: docs/deployment/evidence/DEV-FIX-337A13588D85AA49/evidence.json. template_search rows hold only that run's receipts (run_attempt_ids) plus demand_receipt_count, about 29 KB per receipt: 291502 B for 10 new receipts (measured as demand-file growth, 293442 - 1940 B, not as a run row); the 10 limit covers new evaluations only, so same-day reused receipts (compact reference and summary) and retried registrations (full receipt) add to a row, up to 171 receipts (about 4974732 B if all were full). At the 5000 cap with 291502 B rows: about 1457510002 B, and the .tmp sibling doubles it; more than the fit figures above",
    "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
-   "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
+   "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)",
+   "restart_continuity": {
+    "task": "TEMPLATE-SEARCH-RESTART-CONTINUITY-20261230",
+    "cadence": "Same running and terminal updates, one row per existing run or explicit retry. Startup resumes in place.",
+    "count_at_hosted_scale": "One file and transient replacement, 4 daily rows at assumed scale plus explicit retries.",
+    "size": "Local rejection double, 17062 B for one 10+6 run, including 954 B of checkpoint metadata measured by removing template_search_id, template_search_started_at and logical_run_id from indent=2 JSON. Full gate bodies cost more.",
+    "growth_per_day": "About 1.2 MB/day at 4 open demands, 3.5 MB/day at 12, plus reused references and operator retry snapshots. The fixture adds about 3.8 KB/day of metadata at 4. Each retry can hold the same logical evidence, up to the demand catalogue, with no added run on restart. Baseline overlaps the parent estimate. Template ordering (#9558) adds zero stored bytes.",
+    "cap": "Prune toward 5000 run records by default while protecting active runs. Logical receipt list bounded by demand catalogue. No byte cap. The 600 s search limit includes readiness, child timeout remains 1200 s.",
+    "cleanup": "Existing prune_record_map removes oldest terminal records above RESEARCH_STORE_MAX_RUNS. Active runs retained. Temporary replacement removed by atomic rename.",
+    "bound_proof": {
+     "file": "services/research/store.py",
+     "contains": "RESEARCH_STORE_MAX_RUNS"
+    }
+   }
   },
   {
    "bound_proof": {
@@ -8926,7 +8972,18 @@
    "cleanup": "None by the read-only measurement probe (never modifies hosted data). Existing dataset-specific retention policies remain owned by source_ingestion",
    "readers": [
     "scripts/measure_hosted_storage.py"
-   ]
+   ],
+   "taiex_replay": {
+    "task": "COLLECTOR-TAIEX-BUNDLE-PROVENANCE-REPLAY-20261230",
+    "pattern": "market_data_store/{raw/collector-tw-twse-taiex-history,normalized}/tw_index_daily/date=YYYY-MM-DD/<ingest_run_id>.jsonl",
+    "writer": "Existing MarketDataStorageWriter.write_run via IngestPipelineService._persist_collector_market_storage, existing receipt and evidence stores",
+    "cadence": "One TAIEX connector, 86400 seconds. Existing retry and capped continuation behavior unchanged.",
+    "count_at_hosted_scale": "Model only. One new index session per trading day gives 2 run files and 2 lines per day. 488 sessions gives 976 files and 1952 live provenance objects at four per bundle/date group. Zero automatic distillation jobs for these summaries.",
+    "size": "Fixture 2515 B raw + 2376 B normalized per new session or revision. 488 sessions at these widths project 2386808 B. Scheduled fixture receipt payloads 2695 to 3754 B excluding journal framing. One additional collector_written_ids_sha256 field on mixed receipts adds 98 B in compact JSON.",
+    "growth_per_day": "Model 4891 B per one-row new session plus the existing receipt and four evidence objects for a new physical group. A replay of completed rows adds 0 run files, 0 lines and 0 partition bytes. Existing audit, receipt, adapter cache and evidence journal writes are outside the partition delta.",
+    "cap": "TAIEX default 500 rows per pull, 1000 run files at 500 distinct dates, 2445500 B at sample widths per such pull. This is a projection based on fixture widths. One source/item/bundle/knowledge set and one partition selector per original bundle/dataset/date/tenant. No global TAIEX run file byte or count limit verified.",
+    "cleanup": "No changes to retention. Existing schedule journal compaction and 30-day default receipt retention with run, frontier, watermark and lineage pins. No automatic TAIEX run-file cleanup verified. In-memory proofs end with the call. Test files live in disposable worker storage."
+   }
   },
   {
    "name": "Startup/reconcile stale JSON-store temp sweep",
@@ -9276,6 +9333,49 @@
    ],
    "bound_status": "unbounded",
    "register_class": "RC3"
+  },
+  {
+   "name": "~/.local/state/pantheon-native-rollout/wait.json",
+   "kind": "cache",
+   "owner": "Development tooling / scripts/native_rollout/rollout.py",
+   "task": "NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226",
+   "writer": "wait_for_workers_or_drain via save",
+   "cadence": "At most once per 180s timer tick while busy workers wait for an eligible candidate under --schedule (never written on dry-run).",
+   "count_at_hosted_scale": "One file on the development host, zero product-host files.",
+   "size": "283 B observed 2026-12-29 13:59:43 UTC. Under 1 KiB expected, no byte quota.",
+   "growth_per_day": "0 bytes/day retained (atomic temp-replace overwrite of fixed 6-key object).",
+   "cap": "1 file, fixed 6-key JSON payload (at, from, first_candidate, target, started_at, limit_seconds).",
+   "cleanup": "Unlinked when workers become idle, when --schedule finds no eligible candidate, or after verified promotion.",
+   "readers": [
+    "scripts/native_rollout/rollout.py"
+   ],
+   "bound_proof": {
+    "file": "scripts/native_rollout/rollout.py",
+    "contains": "WORKER_WAIT_LIMIT_SECONDS = 900"
+   }
+  },
+  {
+   "name": "research_demands.json discovery.last_run seed_read and read_resume",
+   "kind": "owner_json_store",
+   "owner": "research",
+   "task": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229",
+   "writer": "HttpPoolCyclePorts.record_discovery via ResearchDemandStore.record_discovery in services/research/research_demand.py",
+   "cadence": "Daily persona cycle at 10:00 UTC on weekdays, one atomic rewrite per recorded discovery.",
+   "count_at_hosted_scale": "Four active demand slots with one current seed summary and at most two opaque continuation positions each. Same file as template receipts, missing datasets and case files.",
+   "size": "Dev 2026-12-30 15:26 UTC 8691806 B total. Subtracting seed_read and read_resume under identical indent=2 serialization gave 541 B each, 2164 B total. Offline normal/wide samples 374/2396 B per row. Failure fixture with retained positions and partial flag 2239 B.",
+   "growth_per_day": "No additional records for stable demand slots. Budget 2560 B/row or 10240 B initially for four. Three new retained rows/day would add about 7680 B/day.",
+   "cap": "Two ASCII tokens of at most 1024 characters each plus a 64-character scope digest and scalar seed counts, flags and stop label. The existing demand document has no global byte cap. The 2560 B is a planning allowance.",
+   "cleanup": "Replace last_run, retaining prior cursors on transient failure. Drop exhausted or rejected positions. Satisfaction or 30-day expiry stops discovery. Closed rows retain last_run after template body compaction (RC3 WP3.1).",
+   "readers": [
+    "services/persona/pool_autonomy_cycle.py",
+    "services/research/research_demand.py"
+   ],
+   "bound_status": "unbounded",
+   "register_class": "RC3",
+   "bound_proof": {
+    "file": "services/persona/pool_autonomy_cycle.py",
+    "contains": "def _page_token("
+   }
   }
  ]
 }
